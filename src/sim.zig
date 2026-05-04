@@ -2150,7 +2150,14 @@ test "search_products — empty database returns no matches" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2176,7 +2183,14 @@ test "search_products — finds matching product by name" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2184,8 +2198,7 @@ test "search_products — finds matching product by name" {
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid_p1 ++ "\",\"name\":\"Searchable Widget\",\"price_cents\":1000,\"inventory\":1}");
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid_p1 ++ "\",\"name\":\"Searchable Widget\",\"price_cents\":1000,\"inventory\":1}");
     _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
@@ -2208,7 +2221,14 @@ test "list_collections — empty database returns 200" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2234,7 +2254,14 @@ test "list_collections — created collection appears in list" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2242,8 +2269,7 @@ test "list_collections — created collection appears in list" {
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/collections",
-        "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Featured\"}");
+    io.inject_post(0, "/collections", "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Featured\"}");
     _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
@@ -2266,7 +2292,14 @@ test "get_collection — missing renders not-found body (always-200)" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2295,7 +2328,14 @@ test "get_collection — happy path returns 200 with collection name" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2303,8 +2343,7 @@ test "get_collection — happy path returns 200 with collection name" {
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/collections",
-        "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Spring Lineup\"}");
+    io.inject_post(0, "/collections", "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Spring Lineup\"}");
     _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
@@ -2327,7 +2366,14 @@ test "list_orders — empty database returns 200" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2353,7 +2399,14 @@ test "page_load_login — GET /login returns 200 with form" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2380,7 +2433,14 @@ test "add_collection_member — product added appears in collection" {
     defer tracer.deinit(std.testing.allocator);
 
     var server = try Server.init(
-        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
     );
     server.wire_connections();
     defer server.deinit(std.testing.allocator);
@@ -2389,14 +2449,12 @@ test "add_collection_member — product added appears in collection" {
     run_ticks(&server, &io, 10);
 
     // Create product.
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid_p1 ++ "\",\"name\":\"Member Widget\",\"price_cents\":500,\"inventory\":10}");
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid_p1 ++ "\",\"name\":\"Member Widget\",\"price_cents\":500,\"inventory\":10}");
     _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
     // Create collection.
-    io.inject_post(0, "/collections",
-        "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Bundle\"}");
+    io.inject_post(0, "/collections", "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Bundle\"}");
     _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
