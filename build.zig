@@ -574,6 +574,40 @@ pub fn build(b: *std.Build) void {
     const tidy_step = b.step("tidy", "Run tidy.zig discipline checks");
     tidy_step.dependOn(&run_tidy_tests.step);
 
+    // --- Integration tests (TB-shape: spawn binary, hit boundary) ---
+    //
+    // Mirrors `tigerbeetle/src/integration_tests.zig` + the build wiring at
+    // `tigerbeetle/build.zig:991-1018`. The test binary itself contains no
+    // tiger-web code; it spawns the pre-built `./tiger-web` and asserts
+    // CLI/binary-shape properties (boots, listens, serves, exits clean).
+    //
+    // Handler-pipeline coverage does NOT live here — that belongs in
+    // `src/sim.zig` and (forthcoming) `src/state_machine_tests.zig`,
+    // which run deterministically in-process against the native handlers.
+    {
+        const integration_tests_options = b.addOptions();
+        integration_tests_options.addOptionPath("tiger_web_exe", exe.getEmittedBin());
+
+        const integration_tests = b.addTest(.{
+            .name = "test-integration",
+            .root_source_file = b.path("src/integration_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        integration_tests.root_module.addImport("stdx", stdx_module);
+        integration_tests.root_module.addOptions("test_options", integration_tests_options);
+
+        const run_integration_tests = b.addRunArtifact(integration_tests);
+        run_integration_tests.has_side_effects = true;
+        run_integration_tests.step.dependOn(b.getInstallStep());
+
+        const test_integration_step = b.step(
+            "test-integration",
+            "Run binary-spawn integration tests",
+        );
+        test_integration_step.dependOn(&run_integration_tests.step);
+    }
+
     // --- Cross-language adapter tests (requires npx tsx) ---
     // Protocol vectors + round-trip tests validate TS serde against committed vectors.
     {
