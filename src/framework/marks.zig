@@ -13,7 +13,11 @@ const builtin = @import("builtin");
 
 /// Marks are active in test builds and in executables that opt in via
 /// `pub const enable_marks = true;` in their root source file (e.g. sim.zig).
-pub const enabled = builtin.is_test or (if (@hasDecl(@import("root"), "enable_marks")) @import("root").enable_marks else false);
+pub const enabled = builtin.is_test or
+    (if (@hasDecl(@import("root"), "enable_marks"))
+        @import("root").enable_marks
+    else
+        false);
 
 const GlobalStateType = if (enabled) struct {
     mark_name: ?[]const u8 = null,

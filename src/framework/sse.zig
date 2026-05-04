@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 
 /// SSE response headers — Content-Type: text/event-stream, Connection: close.
@@ -10,17 +11,17 @@ pub fn encode_headers(buf: []u8, set_cookie_header: ?[]const u8) usize {
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++
         "Connection: close\r\n";
-    @memcpy(buf[pos..][0..status_line.len], status_line);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_line.len], status_line);
     pos += status_line.len;
 
     if (set_cookie_header) |cookie_hdr| {
         assert(cookie_hdr.len > 0);
-        @memcpy(buf[pos..][0..cookie_hdr.len], cookie_hdr);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..cookie_hdr.len], cookie_hdr);
         pos += cookie_hdr.len;
     }
 
     const crlf = "\r\n";
-    @memcpy(buf[pos..][0..crlf.len], crlf);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..crlf.len], crlf);
     pos += crlf.len;
 
     return pos;
@@ -33,14 +34,14 @@ pub fn encode_patch_event(buf: []u8, content: []const u8) usize {
 
     const event_line = "event: datastar-patch-elements\n" ++
         "data: elements ";
-    @memcpy(buf[pos..][0..event_line.len], event_line);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..event_line.len], event_line);
     pos += event_line.len;
 
-    @memcpy(buf[pos..][0..content.len], content);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..content.len], content);
     pos += content.len;
 
     const end = "\n\n";
-    @memcpy(buf[pos..][0..end.len], end);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..end.len], end);
     pos += end.len;
 
     return pos;
@@ -53,14 +54,14 @@ pub fn encode_signal_event(buf: []u8, content: []const u8) usize {
 
     const event_line = "event: datastar-patch-signals\n" ++
         "data: signals ";
-    @memcpy(buf[pos..][0..event_line.len], event_line);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..event_line.len], event_line);
     pos += event_line.len;
 
-    @memcpy(buf[pos..][0..content.len], content);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..content.len], content);
     pos += content.len;
 
     const end = "\n\n";
-    @memcpy(buf[pos..][0..end.len], end);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..end.len], end);
     pos += end.len;
 
     return pos;
@@ -104,13 +105,18 @@ pub fn encode_render_result(buf: []u8, result: anytype) usize {
             } else if (comptime std.mem.eql(u8, event_type, "signal")) {
                 pos += encode_signal_event(buf[pos..], content);
             } else {
-                @compileError("unknown render event type: \"" ++ event_type ++ "\". Valid: patch, signal");
+                @compileError(
+                    "unknown render event type: \"" ++ event_type ++ "\". Valid: patch, signal",
+                );
             }
         }
         return pos;
     }
 
-    @compileError("render must return []const u8 or a tuple of .{ event_type, content }, got " ++ @typeName(T));
+    @compileError(
+        "render must return []const u8 or a tuple of .{ event_type, content }, " ++
+            "got " ++ @typeName(T),
+    );
 }
 
 /// Coerce string literals to []const u8.

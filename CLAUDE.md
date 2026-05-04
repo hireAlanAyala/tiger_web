@@ -233,19 +233,22 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests |
 | `wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 
-### Scripts (`scripts/`) — CI gates, devhub uploader, perf
+### Scripts (`src/scripts/`) — CI gates, devhub uploader, perf
 
 | File | Role |
 |---|---|
-| `scripts/cfo.zig` | Continuous Fuzzing Orchestrator — picks fuzzers from `Fuzzer` enum + weights, runs continuously, reports seeds. Names MUST match `fuzz_tests.zig` enum tags |
-| `scripts/devhub.zig` | Per-commit metrics + coverage uploader to `tiger-web-devhubdb` Pages site |
-| `scripts/ci.zig` | CI driver — orchestrates `zig build ci -- {test,fuzz,clients}` modes |
-| `scripts/style_check.zig` | Mechanical TIGER_STYLE checks — throwaway markers, 70-line limit, assertion density |
-| `scripts/bench_check.zig` | Benchmark structural-shape lint — runs in `unit-test` |
-| `scripts/bench_calibrate.zig` | Recalibrate budgets in `*_benchmark.zig` from a fresh measurement |
-| `scripts/coverage.zig` | kcov runner — emits `coverage/index.html` consumed by devhub |
-| `scripts/metrics.zig` | Tooling-agnostic counters (assertion density, coverage marks, fuzzer count) for the testing page |
-| `scripts/perf.zig` | `perf record` driver for hot-path profiling |
+| `src/scripts/cfo.zig` | Continuous Fuzzing Orchestrator — picks fuzzers from `Fuzzer` enum (cross-checked against `src/fuzzers.zig` at comptime), runs continuously, reports seeds |
+| `src/scripts/devhub.zig` | Per-commit metrics + coverage uploader to `tiger-web-devhubdb` Pages site; iterates over `src/fuzzers.zig` for kcov coverage |
+| `src/scripts/ci.zig` | CI driver — orchestrates `zig build ci -- {smoke,test,fuzz,clients}` modes |
+| `src/scripts/bench_calibrate.zig` | Recalibrate budgets in `*_benchmark.zig` from a fresh measurement |
+| `src/scripts/perf.zig` | `perf record` driver for hot-path profiling |
+
+### Source-level discipline files (`src/`) — TB-style mechanical lints
+
+| File | Role |
+|---|---|
+| `src/tidy.zig` | Sole mechanical-discipline checker (subsumes prior style_check/bench_check/metrics/coverage scripts). Run via `zig build tidy`. Includes benchmark discipline (every `*_benchmark.zig` references budgets doc + calls `assert_budget`) |
+| `src/fuzzers.zig` | Single source of truth for the real-fuzzer name list. Comptime-validated against `fuzz_tests.zig:Fuzzers` and `cfo.zig:Fuzzer` |
 
 ## Conventions
 

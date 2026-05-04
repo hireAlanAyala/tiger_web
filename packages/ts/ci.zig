@@ -6,7 +6,6 @@
 //!   2. Fuzz + round-trip (no server needed — fast)
 //!   3. SHM integration (spawns server — slow)
 
-const std = @import("std");
 const Shell = @import("../../shell.zig");
 
 pub fn run(shell: *Shell) !void {

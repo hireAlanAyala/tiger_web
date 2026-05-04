@@ -11,11 +11,11 @@
 //! TS sidecar (52K) tells us the exact Node.js runtime cost.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const posix = std.posix;
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("protocol.zig");
-const message = @import("message.zig");
 
 const REGION_HEADER_SIZE = 64;
 const SLOT_HEADER_SIZE = 64;
@@ -30,11 +30,17 @@ pub fn main() !void {
     var args = std.process.args();
     _ = args.next(); // skip binary name
     const shm_name = args.next() orelse {
-        std.io.getStdErr().writer().print("Usage: zig-sidecar <shm-name> <socket-path>\n", .{}) catch {};
+        std.io.getStdErr().writer().print(
+            "Usage: zig-sidecar <shm-name> <socket-path>\n",
+            .{},
+        ) catch {};
         std.process.exit(1);
     };
     const socket_path = args.next() orelse {
-        std.io.getStdErr().writer().print("Usage: zig-sidecar <shm-name> <socket-path>\n", .{}) catch {};
+        std.io.getStdErr().writer().print(
+            "Usage: zig-sidecar <shm-name> <socket-path>\n",
+            .{},
+        ) catch {};
         std.process.exit(1);
     };
 
@@ -53,7 +59,14 @@ pub fn main() !void {
     }
 
     // Read header to get slot_count and frame_max.
-    const header_map = posix.mmap(null, REGION_HEADER_SIZE, posix.PROT.READ | posix.PROT.WRITE, .{ .TYPE = .SHARED }, shm_fd, 0) catch {
+    const header_map = posix.mmap(
+        null,
+        REGION_HEADER_SIZE,
+        posix.PROT.READ | posix.PROT.WRITE,
+        .{ .TYPE = .SHARED },
+        shm_fd,
+        0,
+    ) catch {
         try stdout.print("error: mmap header failed\n", .{});
         std.process.exit(1);
     };
@@ -68,13 +81,23 @@ pub fn main() !void {
 
     // Remap full region.
     _ = posix.munmap(header_map);
-    const region_map = posix.mmap(null, region_size, posix.PROT.READ | posix.PROT.WRITE, .{ .TYPE = .SHARED }, shm_fd, 0) catch {
+    const region_map = posix.mmap(
+        null,
+        region_size,
+        posix.PROT.READ | posix.PROT.WRITE,
+        .{ .TYPE = .SHARED },
+        shm_fd,
+        0,
+    ) catch {
         try stdout.print("error: mmap region failed\n", .{});
         std.process.exit(1);
     };
     const region: [*]u8 = @ptrCast(region_map);
 
-    try stdout.print("[zig-sidecar] mapped {s}: {d} bytes, {d} slots\n", .{ shm_name, region_size, slot_count });
+    try stdout.print(
+        "[zig-sidecar] mapped {s}: {d} bytes, {d} slots\n",
+        .{ shm_name, region_size, slot_count },
+    );
 
     // --- Connect Unix socket + send READY ---
     const sock_fd = try connect_and_ready(socket_path);
@@ -159,7 +182,12 @@ pub fn main() !void {
 
             // Bump sidecar_seq.
             const sidecar_seq_ptr: *u32 = @ptrCast(@alignCast(hdr + 4));
-            @atomicStore(u32, sidecar_seq_ptr, @atomicLoad(u32, sidecar_seq_ptr, .monotonic) + 1, .release);
+            @atomicStore(
+                u32,
+                sidecar_seq_ptr,
+                @atomicLoad(u32, sidecar_seq_ptr, .monotonic) + 1,
+                .release,
+            );
 
             calls_processed += 1;
         }
@@ -177,24 +205,39 @@ fn build_minimal_result(name: []const u8, _: []const u8) MinimalResult {
 
     if (std.mem.eql(u8, name, "handle_render")) {
         // [status_len: u16 BE]["ok"][session_action: u8][write_count: u8][dispatch_count: u8][html]
-        std.mem.writeInt(u16, buf[pos..][0..2], 2, .big); pos += 2; // status_len
-        buf[pos] = 'o'; pos += 1;
-        buf[pos] = 'k'; pos += 1;
-        buf[pos] = 0; pos += 1; // session_action = none
-        buf[pos] = 0; pos += 1; // write_count = 0
-        buf[pos] = 0; pos += 1; // dispatch_count = 0
+        std.mem.writeInt(u16, buf[pos..][0..2], 2, .big);
+        pos += 2; // status_len
+        buf[pos] = 'o';
+        pos += 1;
+        buf[pos] = 'k';
+        pos += 1;
+        buf[pos] = 0;
+        pos += 1; // session_action = none
+        buf[pos] = 0;
+        pos += 1; // write_count = 0
+        buf[pos] = 0;
+        pos += 1; // dispatch_count = 0
         const html = "<div>zig-sidecar</div>";
-        @memcpy(buf[pos..][0..html.len], html);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..html.len], html);
         pos += html.len;
     } else if (std.mem.eql(u8, name, "route_prefetch")) {
-        // Minimal route result: [operation: u8][id: 16 bytes][body_len: u16 BE][query_count: u8][key_count: u8]
-        buf[pos] = 1; pos += 1; // operation value (any non-zero)
-        @memset(buf[pos..][0..16], 0); pos += 16; // id = zero
-        std.mem.writeInt(u16, buf[pos..][0..2], 2, .big); pos += 2; // body_len
-        buf[pos] = '{'; pos += 1;
-        buf[pos] = '}'; pos += 1;
-        buf[pos] = 0; pos += 1; // query_count = 0
-        buf[pos] = 0; pos += 1; // key_count = 0
+        // Minimal route result:
+        // [operation: u8][id: 16 bytes][body_len: u16 BE]
+        // [query_count: u8][key_count: u8]
+        buf[pos] = 1;
+        pos += 1; // operation value (any non-zero)
+        @memset(buf[pos..][0..16], 0);
+        pos += 16; // id = zero
+        std.mem.writeInt(u16, buf[pos..][0..2], 2, .big);
+        pos += 2; // body_len
+        buf[pos] = '{';
+        pos += 1;
+        buf[pos] = '}';
+        pos += 1;
+        buf[pos] = 0;
+        pos += 1; // query_count = 0
+        buf[pos] = 0;
+        pos += 1; // key_count = 0
     }
 
     return .{ .data = buf, .len = pos };
@@ -204,7 +247,7 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
     const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
 
     var addr: posix.sockaddr.un = .{ .path = undefined };
-    @memcpy(addr.path[0..path.len], path);
+    stdx.copy_disjoint(.exact, u8, addr.path[0..path.len], path);
     addr.path[path.len] = 0;
     try posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
 

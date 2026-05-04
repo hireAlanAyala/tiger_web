@@ -234,11 +234,13 @@ pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
 
     const clients = try gpa.alloc(Client, client_count);
     defer gpa.free(clients);
+
     const histograms = try gpa.alloc([histogram_buckets]u64, client_count);
     defer gpa.free(histograms);
+
     @memset(histograms, [_]u64{0} ** histogram_buckets);
 
-    var runner: Runner = .{ .io = &io, .active = client_count };
+    var runner: Runner = .{ .io = &io, .active = client_count, .timer = undefined };
 
     for (clients, histograms, 0..) |*client, *hist, i| {
         const seed: u64 = seed_base ^ @as(u64, i);
@@ -262,7 +264,7 @@ pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
             .read_len = 0,
             .header_end = null,
             .content_length = null,
-            .request_start = undefined,
+            .request_start_ns = 0,
             .write_buf = undefined,
             .read_buf = undefined,
         };
@@ -270,7 +272,8 @@ pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
         io.connect(fd, addr, &client.completion, @ptrCast(client), on_connect);
     }
 
-    const start_instant = std.time.Instant.now() catch @panic("clock unavailable");
+    var timer = std.time.Timer.start() catch @panic("clock unavailable");
+    runner.timer = &timer;
 
     // Drive the ring until every client has reached a terminal state.
     // `run_for_ns(tick_ns)` blocks in io_uring_enter until there's
@@ -280,10 +283,7 @@ pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
         io.run_for_ns(tick_ns);
     }
 
-    const elapsed_ns = blk: {
-        const now = std.time.Instant.now() catch @panic("clock unavailable");
-        break :blk now.since(start_instant);
-    };
+    const elapsed_ns = timer.read();
     assert(elapsed_ns > 0);
 
     // Merge per-client histograms.
@@ -321,7 +321,10 @@ fn parse_op_mix(spec: []const u8) !OpMixArray {
             return error.BadOpsSpec;
         }
         const op = resolve_op(name) orelse {
-            log.err("--ops: unsupported operation '{s}' — supported: {s}", .{ name, supported_names_str });
+            log.err(
+                "--ops: unsupported operation '{s}' — supported: {s}",
+                .{ name, supported_names_str },
+            );
             return error.UnsupportedOp;
         };
         const weight = std.fmt.parseInt(u32, weight_str, 10) catch {
@@ -402,6 +405,7 @@ const State = enum {
 const Runner = struct {
     io: *IO,
     active: u32,
+    timer: *std.time.Timer,
 };
 
 const Client = struct {
@@ -430,7 +434,7 @@ const Client = struct {
     content_length: ?u32,
 
     // Timing — valid only while state == reading.
-    request_start: std.time.Instant,
+    request_start_ns: u64,
 };
 
 fn on_connect(ctx_raw: *anyopaque, result: i32) void {
@@ -456,7 +460,7 @@ fn advance_send(client: *Client) void {
     assert(client.write_len > 0);
     assert(client.write_len <= client.write_buf.len);
     client.write_offset = 0;
-    client.request_start = std.time.Instant.now() catch @panic("clock unavailable");
+    client.request_start_ns = client.runner.timer.read();
     client.state = .writing;
     submit_send(client);
 }
@@ -549,8 +553,7 @@ fn on_recv(ctx_raw: *anyopaque, result: i32) void {
 
             const is_success = status >= 200 and status < 300;
             if (is_success) {
-                const now = std.time.Instant.now() catch @panic("clock unavailable");
-                const duration_ns: u64 = now.since(client.request_start);
+                const duration_ns: u64 = client.runner.timer.read() - client.request_start_ns;
                 // Transplanted from TB `benchmark_load.zig:876`.
                 const duration_ms: u64 = duration_ns / std.time.ns_per_ms;
                 const bucket: usize = @min(duration_ms, histogram_buckets - 1);
@@ -565,7 +568,8 @@ fn on_recv(ctx_raw: *anyopaque, result: i32) void {
             // request.
             const extra: u32 = client.read_len - body_end;
             if (extra > 0) {
-                std.mem.copyForwards(
+                stdx.copy_left(
+                    .exact,
                     u8,
                     client.read_buf[0..extra],
                     client.read_buf[body_end..client.read_len],
@@ -627,7 +631,9 @@ fn build_request(prng: *PRNG, op: Operation, buf: *[write_buf_size]u8) u32 {
 
     const header = std.fmt.bufPrint(
         buf,
-        "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n",
+        "{s} {s} HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1\r\nContent-Length: {d}\r\n" ++
+            "Connection: keep-alive\r\n\r\n",
         .{ method_path.method, method_path.path, body.len },
     ) catch @panic("write_header_max too small");
     assert(header.len > 0);
@@ -635,7 +641,7 @@ fn build_request(prng: *PRNG, op: Operation, buf: *[write_buf_size]u8) u32 {
 
     if (body.len > 0) {
         assert(header.len + body.len <= buf.len);
-        @memcpy(buf[header.len..][0..body.len], body);
+        stdx.copy_disjoint(.exact, u8, buf[header.len..][0..body.len], body);
     }
     const total: u32 = @intCast(header.len + body.len);
     assert(total > 0);
@@ -731,7 +737,10 @@ fn probe_server(port: u16) !void {
     assert(port > 0);
     const addr = try std.net.Address.parseIp4("127.0.0.1", port);
     var stream = std.net.tcpConnectToAddress(addr) catch |err| {
-        log.err("cannot connect to 127.0.0.1:{d}: {s} — is the server running?", .{ port, @errorName(err) });
+        log.err(
+            "cannot connect to 127.0.0.1:{d}: {s} — is the server running?",
+            .{ port, @errorName(err) },
+        );
         return error.ServerUnreachable;
     };
     stream.close();
@@ -764,7 +773,11 @@ fn report(
 
     print_percentiles_histogram(stdout, "benchmark_latency", histogram);
 
-    log.warn("closed-loop harness: coordinated omission applies to tail latencies — see docs/internal/decision-benchmark-tracking.md", .{});
+    log.warn(
+        "closed-loop harness: coordinated omission applies to tail latencies — " ++
+            "see docs/internal/decision-benchmark-tracking.md",
+        .{},
+    );
 }
 
 // Verbatim transplant from TB `benchmark_load.zig:1045-1068`, with

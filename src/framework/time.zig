@@ -383,5 +383,8 @@ test "TimeSim advance" {
     time_sim.epoch = 1_700_000_000 * std.time.ns_per_s;
     const time = time_sim.time();
     time_sim.advance(3600);
-    try testing.expectEqual(@as(i64, 1_700_000_000 * std.time.ns_per_s + 3600 * std.time.ns_per_s), time.realtime());
+    try testing.expectEqual(
+        @as(i64, 1_700_000_000 * std.time.ns_per_s + 3600 * std.time.ns_per_s),
+        time.realtime(),
+    );
 }

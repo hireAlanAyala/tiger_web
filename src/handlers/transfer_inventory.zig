@@ -9,7 +9,12 @@ pub const Prefetch = struct {
     target: ?t.ProductRow,
 };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.transfer_inventory), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.transfer_inventory),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     if (pools.product_ids.len < 2) return null;
@@ -17,11 +22,17 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     var dst_idx = prng.int_inclusive(usize, pools.product_ids.len - 1);
     if (dst_idx == src_idx) dst_idx = (src_idx + 1) % pools.product_ids.len;
     const message = @import("../message.zig");
-    return t.Message.init(.transfer_inventory, pools.product_ids[src_idx], prng.int(u128) | 1, message.InventoryTransfer{
+    const transfer = message.InventoryTransfer{
         .target_id = pools.product_ids[dst_idx],
         .quantity = prng.range_inclusive(u32, 1, 1000),
         .reserved = .{0} ** 12,
-    });
+    };
+    return t.Message.init(
+        .transfer_inventory,
+        pools.product_ids[src_idx],
+        prng.int(u128) | 1,
+        transfer,
+    );
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -52,12 +63,16 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 // [prefetch] .transfer_inventory
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     return .{
-        .source = storage.query(t.ProductRow,
+        .source = storage.query(
+            t.ProductRow,
             "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-            .{msg.id}),
-        .target = storage.query(t.ProductRow,
+            .{msg.id},
+        ),
+        .target = storage.query(
+            t.ProductRow,
             "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-            .{msg.body_as(t.InventoryTransfer).target_id}),
+            .{msg.body_as(t.InventoryTransfer).target_id},
+        ),
     };
 }
 
@@ -82,11 +97,27 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 
     db.execute(
         t.sql.products.update,
-        .{ source.id, source.name[0..source.name_len], source.description[0..source.description_len], source.price_cents, source.inventory, source.version, source.flags.active },
+        .{
+            source.id,
+            source.name[0..source.name_len],
+            source.description[0..source.description_len],
+            source.price_cents,
+            source.inventory,
+            source.version,
+            source.flags.active,
+        },
     );
     db.execute(
         t.sql.products.update,
-        .{ target.id, target.name[0..target.name_len], target.description[0..target.description_len], target.price_cents, target.inventory, target.version, target.flags.active },
+        .{
+            target.id,
+            target.name[0..target.name_len],
+            target.description[0..target.description_len],
+            target.price_cents,
+            target.inventory,
+            target.version,
+            target.flags.active,
+        },
     );
     return .{};
 }

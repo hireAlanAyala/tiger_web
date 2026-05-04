@@ -6,8 +6,8 @@ coverage-first.
 
 ## Status
 
-- [x] Metrics script (`zig build scripts -- metrics`)
-- [x] Coverage diagnostic (`zig build scripts -- coverage`)
+- [x] Metrics script — *removed 2026-05-01.* The duplicate-scanner cleanup (audit P0) folded mechanical scanning into `src/tidy.zig`; the testing-page numbers are now sourced from devhubdb data, not a one-shot script. If a developer-facing metrics command is needed again, add `--metrics` to `zig build tidy`.
+- [x] Coverage diagnostic — *removed 2026-05-01.* `scripts/coverage.zig` was a developer-facing duplicate of the kcov logic in `devhub.zig:devhub_coverage`. Run `zig build scripts -- devhub --sha=$(git rev-parse HEAD) --dry-run` to get coverage locally.
 - [x] CFO lifetime seed counter (`fuzzing/totals.json`)
 - [x] README testing section (philosophy + stats)
 - [x] Decision doc: no per-operation storage fault injection

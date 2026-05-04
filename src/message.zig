@@ -550,7 +550,7 @@ pub const Message = extern struct {
     pub fn set_credential(self: *Message, cookie_val: ?[]const u8) void {
         if (cookie_val) |cv| {
             assert(cv.len <= credential_max);
-            @memcpy(self.credential[0..cv.len], cv);
+            stdx.copy_disjoint(.exact, u8, self.credential[0..cv.len], cv);
             self.credential_len = @intCast(cv.len);
         } else {
             self.credential_len = 0;
@@ -574,7 +574,7 @@ pub const Message = extern struct {
         const T = @TypeOf(event);
         if (T != void) {
             comptime assert(@sizeOf(T) <= body_max);
-            @memcpy(msg.body[0..@sizeOf(T)], std.mem.asBytes(&event));
+            stdx.copy_disjoint(.exact, u8, msg.body[0..@sizeOf(T)], std.mem.asBytes(&event));
         }
         return msg;
     }
@@ -633,7 +633,9 @@ pub const list_max = 18;
 /// upper bounds used to prove list responses fit in send_buf_max.
 const html_escape_factor = 5;
 /// product card: tags(~200) + escaped_name + escaped_desc + uuid(32) + numbers(40)
-const product_card_rendered_max = 200 + product_name_max * html_escape_factor + product_description_max * html_escape_factor + 32 + 40;
+const product_card_rendered_max = 200 +
+    product_name_max * html_escape_factor +
+    product_description_max * html_escape_factor + 32 + 40;
 /// collection card: tags(~80) + escaped_name + uuid(32)
 const collection_card_rendered_max = 80 + collection_name_max * html_escape_factor + 32;
 /// order row: tags(~120) + uuid(32) + numbers(60) + status(20)
@@ -835,7 +837,6 @@ pub const Result = union(enum) {
     empty: void,
 };
 
-
 /// Response from the state machine back through the codec layer.
 pub const MessageResponse = struct {
     status: Status,
@@ -852,7 +853,6 @@ pub const MessageResponse = struct {
         anonymous = 0,
         authenticated = 1,
     };
-
 
     pub const empty_ok = MessageResponse{
         .status = .ok,
@@ -897,7 +897,7 @@ pub fn wal_root() Message {
         .name_len = 0x08,
         .flags = @bitCast(@as(u8, 0x09)),
     };
-    @memcpy(entry.body[0..@sizeOf(Product)], std.mem.asBytes(&sentinel));
+    stdx.copy_disjoint(.exact, u8, entry.body[0..@sizeOf(Product)], std.mem.asBytes(&sentinel));
     entry.set_checksum();
     assert(entry.valid_checksum());
     assert(entry.operation == .root);
@@ -918,8 +918,8 @@ test "Product name and description slices" {
     p.inventory = 10;
     p.version = 1;
     p.flags = .{ .active = true };
-    @memcpy(p.name[0..5], "Shirt");
-    @memcpy(p.description[0..12], "A nice shirt");
+    stdx.copy_disjoint(.exact, u8, p.name[0..5], "Shirt");
+    stdx.copy_disjoint(.exact, u8, p.description[0..12], "A nice shirt");
     try std.testing.expectEqualSlices(u8, p.name_slice(), "Shirt");
     try std.testing.expectEqualSlices(u8, p.description_slice(), "A nice shirt");
 }
@@ -945,11 +945,10 @@ test "Operation is_mutation: reads are pinned, else defaults to mutation" {
     // via `else => true`. New sidecar-only operations (worker completions)
     // automatically get the mutation default — no test edits needed.
     const reads = [_]Operation{
-        .root, .page_load_dashboard, .page_load_login,
-        .logout,
-        .list_products, .list_collections, .list_orders,
-        .get_product, .get_collection, .get_order,
-        .get_product_inventory, .search_products,
+        .root,        .page_load_dashboard,   .page_load_login,
+        .logout,      .list_products,         .list_collections,
+        .list_orders, .get_product,           .get_collection,
+        .get_order,   .get_product_inventory, .search_products,
     };
 
     for (reads) |op| {

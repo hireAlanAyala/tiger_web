@@ -5,9 +5,14 @@ const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok };
 
-pub const Prefetch = struct { collections: ?t.BoundedList(t.CollectionRow, t.list_max) };
+pub const Prefetch = struct { collections: ?t.BoundedListType(t.CollectionRow, t.list_max) };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.list_collections), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.list_collections),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
@@ -18,7 +23,9 @@ pub fn input_valid(msg: t.Message) bool {
     const lp = msg.body_as(t.ListParams);
     if (lp.name_prefix_len > t.product_name_max) return false;
     const prefix = lp.name_prefix[0..lp.name_prefix_len];
-    for (prefix) |b| { if (b == 0) return false; }
+    for (prefix) |b| {
+        if (b == 0) return false;
+    }
     if (!@import("std").unicode.utf8ValidateSlice(prefix)) return false;
     return true;
 }
@@ -39,13 +46,19 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     const params = msg.body_as(t.ListParams);
     if (params.cursor != 0) {
-        return .{ .collections = storage.query_all(t.CollectionRow, t.list_max,
+        return .{ .collections = storage.query_all(
+            t.CollectionRow,
+            t.list_max,
             "SELECT id, name, active FROM collections WHERE active = 1 AND id > ?1 ORDER BY id LIMIT ?2;",
-            .{ params.cursor, @as(u32, t.list_max) }) };
+            .{ params.cursor, @as(u32, t.list_max) },
+        ) };
     }
-    return .{ .collections = storage.query_all(t.CollectionRow, t.list_max,
+    return .{ .collections = storage.query_all(
+        t.CollectionRow,
+        t.list_max,
         "SELECT id, name, active FROM collections WHERE active = 1 ORDER BY id LIMIT ?1;",
-        .{@as(u32, t.list_max)}) };
+        .{@as(u32, t.list_max)},
+    ) };
 }
 
 // [handle] .list_collections
@@ -54,7 +67,6 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     _ = db;
     return .{};
 }
-
 
 // [render] .list_collections
 pub fn render(ctx: Context) []const u8 {
@@ -74,8 +86,10 @@ pub fn render(ctx: Context) []const u8 {
 
     if (items.len == t.list_max) {
         const last_id = items[items.len - 1].id;
-        pos += t.html.raw(ctx.render_buf[pos..],
-            "<div data-on-intersect=\"@get('/collections?cursor=");
+        pos += t.html.raw(
+            ctx.render_buf[pos..],
+            "<div data-on-intersect=\"@get('/collections?cursor=",
+        );
         pos += t.html.uuid(ctx.render_buf[pos..], last_id);
         pos += t.html.raw(ctx.render_buf[pos..], "')\"></div>");
     }

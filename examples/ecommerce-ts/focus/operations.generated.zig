@@ -39,11 +39,17 @@ pub const Operation = enum(u8) {
     pub fn is_mutation(op: Operation) bool {
         return switch (op) {
             .root,
-            .page_load_dashboard, .page_load_login,
+            .page_load_dashboard,
+            .page_load_login,
             .logout,
-            .list_products, .list_collections, .list_orders,
-            .get_product, .get_collection, .get_order,
-            .get_product_inventory, .search_products,
+            .list_products,
+            .list_collections,
+            .list_orders,
+            .get_product,
+            .get_collection,
+            .get_order,
+            .get_product_inventory,
+            .search_products,
             => false,
             else => true,
         };

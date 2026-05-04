@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const builtin = @import("builtin");
 const posix = std.posix;
 const assert = std.debug.assert;
@@ -78,8 +79,18 @@ pub const IO = struct {
         );
         errdefer posix.close(fd);
 
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
-        posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        posix.setsockopt(
+            fd,
+            posix.SOL.SOCKET,
+            posix.SO.REUSEADDR,
+            &std.mem.toBytes(@as(c_int, 1)),
+        ) catch {};
+        posix.setsockopt(
+            fd,
+            posix.IPPROTO.TCP,
+            posix.TCP.NODELAY,
+            &std.mem.toBytes(@as(c_int, 1)),
+        ) catch {};
 
         try posix.bind(fd, &address.any, address.getOsSockLen());
         try posix.listen(fd, 128);
@@ -98,15 +109,19 @@ pub const IO = struct {
         assert(path.len < 108);
 
         var unlink_path: [108]u8 = undefined;
-        @memcpy(unlink_path[0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, unlink_path[0..path.len], path);
         unlink_path[path.len] = 0;
         posix.unlinkZ(@ptrCast(unlink_path[0 .. path.len + 1])) catch {};
 
-        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
+        const fd = try posix.socket(
+            posix.AF.UNIX,
+            posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
+            0,
+        );
         errdefer posix.close(fd);
 
         var addr: posix.sockaddr.un = .{ .path = undefined };
-        @memcpy(addr.path[0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, addr.path[0..path.len], path);
         addr.path[path.len] = 0;
 
         try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
@@ -123,13 +138,43 @@ pub const IO = struct {
     /// (KEEPIDLE, KEEPINTVL, KEEPCNT, USER_TIMEOUT, NODELAY) are
     /// guarded — macOS doesn't expose the same TCP constants.
     pub fn set_tcp_options(fd: fd_t) void {
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        posix.setsockopt(
+            fd,
+            posix.SOL.SOCKET,
+            posix.SO.KEEPALIVE,
+            &std.mem.toBytes(@as(c_int, 1)),
+        ) catch {};
         if (is_linux) {
-            posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
-            posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.KEEPIDLE, &std.mem.toBytes(@as(c_int, 60))) catch {};
-            posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.KEEPINTVL, &std.mem.toBytes(@as(c_int, 10))) catch {};
-            posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.KEEPCNT, &std.mem.toBytes(@as(c_int, 3))) catch {};
-            posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.USER_TIMEOUT, &std.mem.toBytes(@as(c_int, 90_000))) catch {};
+            posix.setsockopt(
+                fd,
+                posix.IPPROTO.TCP,
+                posix.TCP.NODELAY,
+                &std.mem.toBytes(@as(c_int, 1)),
+            ) catch {};
+            posix.setsockopt(
+                fd,
+                posix.IPPROTO.TCP,
+                posix.TCP.KEEPIDLE,
+                &std.mem.toBytes(@as(c_int, 60)),
+            ) catch {};
+            posix.setsockopt(
+                fd,
+                posix.IPPROTO.TCP,
+                posix.TCP.KEEPINTVL,
+                &std.mem.toBytes(@as(c_int, 10)),
+            ) catch {};
+            posix.setsockopt(
+                fd,
+                posix.IPPROTO.TCP,
+                posix.TCP.KEEPCNT,
+                &std.mem.toBytes(@as(c_int, 3)),
+            ) catch {};
+            posix.setsockopt(
+                fd,
+                posix.IPPROTO.TCP,
+                posix.TCP.USER_TIMEOUT,
+                &std.mem.toBytes(@as(c_int, 90_000)),
+            ) catch {};
         }
     }
 
@@ -141,12 +186,24 @@ pub const IO = struct {
     /// latency gain; the synchronous variant matches our server
     /// tick model cleanly.
     pub fn try_accept(_: *IO, listen_fd: fd_t) ?fd_t {
-        const fd = posix.accept(listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch return null;
+        const fd = posix.accept(
+            listen_fd,
+            null,
+            null,
+            posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
+        ) catch return null;
         return fd;
     }
 
     /// Submit an async recv through io_uring.
-    pub fn recv(self: *IO, fd: fd_t, buffer: []u8, completion: *Completion, context: *anyopaque, callback: CallbackFn) void {
+    pub fn recv(
+        self: *IO,
+        fd: fd_t,
+        buffer: []u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: CallbackFn,
+    ) void {
         assert(buffer.len > 0);
         assert(completion.operation == .none);
         completion.context = context;
@@ -162,14 +219,25 @@ pub const IO = struct {
         );
     }
 
-    fn recv_bridge(completion: *Completion, _: *InnerIO.Completion, result: InnerIO.RecvError!usize) void {
+    fn recv_bridge(
+        completion: *Completion,
+        _: *InnerIO.Completion,
+        result: InnerIO.RecvError!usize,
+    ) void {
         completion.operation = .none;
         const bytes: i32 = if (result) |n| @intCast(n) else |_| -1;
         completion.callback(completion.context, bytes);
     }
 
     /// Submit an async send through io_uring.
-    pub fn send(self: *IO, fd: fd_t, buffer: []const u8, completion: *Completion, context: *anyopaque, callback: CallbackFn) void {
+    pub fn send(
+        self: *IO,
+        fd: fd_t,
+        buffer: []const u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: CallbackFn,
+    ) void {
         assert(buffer.len > 0);
         assert(completion.operation == .none);
         completion.context = context;
@@ -185,7 +253,11 @@ pub const IO = struct {
         );
     }
 
-    fn send_bridge(completion: *Completion, _: *InnerIO.Completion, result: InnerIO.SendError!usize) void {
+    fn send_bridge(
+        completion: *Completion,
+        _: *InnerIO.Completion,
+        result: InnerIO.SendError!usize,
+    ) void {
         completion.operation = .none;
         const bytes: i32 = if (result) |n| @intCast(n) else |_| -1;
         completion.callback(completion.context, bytes);
@@ -210,7 +282,12 @@ pub const IO = struct {
             0,
         );
         errdefer posix.close(fd);
-        posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        posix.setsockopt(
+            fd,
+            posix.IPPROTO.TCP,
+            posix.TCP.NODELAY,
+            &std.mem.toBytes(@as(c_int, 1)),
+        ) catch {};
         return fd;
     }
 
@@ -248,7 +325,11 @@ pub const IO = struct {
         );
     }
 
-    fn connect_bridge(completion: *Completion, _: *InnerIO.Completion, result: InnerIO.ConnectError!void) void {
+    fn connect_bridge(
+        completion: *Completion,
+        _: *InnerIO.Completion,
+        result: InnerIO.ConnectError!void,
+    ) void {
         completion.operation = .none;
         const code: i32 = if (result) |_| 0 else |_| -1;
         completion.callback(completion.context, code);
@@ -289,5 +370,4 @@ pub const IO = struct {
             log.err("io_uring run_for_ns error: {}", .{err});
         };
     }
-
 };

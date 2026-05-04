@@ -42,28 +42,14 @@ pub fn main(shell: *Shell, gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
     cleanup(shell);
 
     log.info("starting server...", .{});
-    var server = try shell.spawn(
-        .{
-            .stdin_behavior = .Pipe,
-            .stdout_behavior = .Pipe,
-            .stderr_behavior = .Inherit,
-        },
+    var port_buf: [6]u8 = undefined;
+    const spawn_result = try shell.spawn_server_read_port(
+        &port_buf,
         "zig-out/bin/tiger-web start --port=0 --db={db}",
         .{ .db = perf_db_path },
     );
-
-    var port_buf: [6]u8 = undefined;
-    const port_n = server.stdout.?.read(&port_buf) catch {
-        log.err("failed to read port from server", .{});
-        _ = server.kill() catch {};
-        std.process.exit(1);
-    };
-    if (port_n == 0) {
-        log.err("server exited before writing port", .{});
-        std.process.exit(1);
-    }
-    const port_end = if (port_n > 0 and port_buf[port_n - 1] == '\n') port_n - 1 else port_n;
-    const port = port_buf[0..port_end];
+    var server = spawn_result.child;
+    const port = spawn_result.port;
 
     log.info("server on port {s}, attaching perf...", .{port});
 
@@ -75,7 +61,10 @@ pub fn main(shell: *Shell, gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
         .{ .pid = pid_str },
     );
 
-    // Small delay to let perf attach before load starts.
+    // Small delay to let perf attach before load starts. 200ms is a
+    // conservative empirical value: `perf record -p PID` takes a few tens
+    // of ms to install its instrumentation, and we'd rather burn 200ms
+    // once than miss the first request's samples.
     std.time.sleep(200 * std.time.ns_per_ms);
 
     log.info("running benchmark: {d} connections, {d} requests...", .{
@@ -84,7 +73,11 @@ pub fn main(shell: *Shell, gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
     });
     var conns_buf: [8]u8 = undefined;
     var reqs_buf: [12]u8 = undefined;
-    const conns_str = std.fmt.bufPrint(&conns_buf, "{d}", .{cli_args.connections}) catch unreachable;
+    const conns_str = std.fmt.bufPrint(
+        &conns_buf,
+        "{d}",
+        .{cli_args.connections},
+    ) catch unreachable;
     const reqs_str = std.fmt.bufPrint(&reqs_buf, "{d}", .{cli_args.requests}) catch unreachable;
     try shell.exec(
         "zig-out/bin/tiger-web benchmark --port={port} --connections={conns} --requests={reqs}",

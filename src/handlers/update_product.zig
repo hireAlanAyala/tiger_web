@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
@@ -9,12 +10,22 @@ pub const Prefetch = struct {
     existing: ?t.ProductRow,
 };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.update_product), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.update_product),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
     const id = fuzz.pick_or_random_id(prng, pools.product_ids);
-    return t.Message.init(.update_product, id, prng.int(u128) | 1, fuzz.gen_product_with_id(prng, id));
+    return t.Message.init(
+        .update_product,
+        id,
+        prng.int(u128) | 1,
+        fuzz.gen_product_with_id(prng, id),
+    );
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -24,7 +35,8 @@ pub fn input_valid(msg: t.Message) bool {
     if (p.description_len > t.product_description_max) return false;
     if (p.flags.padding != 0) return false;
     if (!@import("std").unicode.utf8ValidateSlice(p.name[0..p.name_len])) return false;
-    if (!@import("std").unicode.utf8ValidateSlice(p.description[0..p.description_len])) return false;
+    const desc = p.description[0..p.description_len];
+    if (!@import("std").unicode.utf8ValidateSlice(desc)) return false;
     return true;
 }
 
@@ -40,9 +52,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 
 // [prefetch] .update_product
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
-    return .{ .existing = storage.query(t.ProductRow,
+    return .{ .existing = storage.query(
+        t.ProductRow,
         "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-        .{msg.id}) };
+        .{msg.id},
+    ) };
 }
 
 // [handle] .update_product
@@ -57,10 +71,15 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 
     var entity = std.mem.zeroes(t.Product);
     entity.id = row.id;
-    @memcpy(entity.name[0..event.name_len], event.name[0..event.name_len]);
+    stdx.copy_disjoint(.exact, u8, entity.name[0..event.name_len], event.name[0..event.name_len]);
     entity.name_len = event.name_len;
     if (event.description_len > 0)
-        @memcpy(entity.description[0..event.description_len], event.description[0..event.description_len]);
+        stdx.copy_disjoint(
+            .exact,
+            u8,
+            entity.description[0..event.description_len],
+            event.description[0..event.description_len],
+        );
     entity.description_len = event.description_len;
     entity.price_cents = event.price_cents;
     entity.inventory = event.inventory;
@@ -69,7 +88,15 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 
     db.execute(
         t.sql.products.update,
-        .{ entity.id, entity.name[0..entity.name_len], entity.description[0..entity.description_len], entity.price_cents, entity.inventory, entity.version, entity.flags.active },
+        .{
+            entity.id,
+            entity.name[0..entity.name_len],
+            entity.description[0..entity.description_len],
+            entity.price_cents,
+            entity.inventory,
+            entity.version,
+            entity.flags.active,
+        },
     );
     return .{};
 }
@@ -89,12 +116,12 @@ fn parse_update_json(body: []const u8, path_id: u128) ?t.Product {
 
     const name = t.parse.json_string_field(body, "name") orelse return null;
     if (name.len == 0 or name.len > t.product_name_max) return null;
-    @memcpy(p.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, p.name[0..name.len], name);
     p.name_len = @intCast(name.len);
 
     if (t.parse.json_string_field(body, "description")) |desc| {
         if (desc.len > t.product_description_max) return null;
-        @memcpy(p.description[0..desc.len], desc);
+        stdx.copy_disjoint(.exact, u8, p.description[0..desc.len], desc);
         p.description_len = @intCast(desc.len);
     }
 

@@ -133,7 +133,7 @@ fn build_body(buffer: *[512]u8) usize {
     for (writes) |w| {
         std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(w.sql.len), .big);
         pos += 2;
-        @memcpy(buffer[pos..][0..w.sql.len], w.sql);
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..w.sql.len], w.sql);
         pos += w.sql.len;
 
         buffer[pos] = 2; // param_count
@@ -148,7 +148,7 @@ fn build_body(buffer: *[512]u8) usize {
         pos += 1;
         std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(w.name.len), .big);
         pos += 2;
-        @memcpy(buffer[pos..][0..w.name.len], w.name);
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..w.name.len], w.name);
         pos += w.name.len;
     }
 
@@ -161,12 +161,12 @@ fn build_body(buffer: *[512]u8) usize {
     for (dispatches) |d| {
         buffer[pos] = @intCast(d.name.len);
         pos += 1;
-        @memcpy(buffer[pos..][0..d.name.len], d.name);
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..d.name.len], d.name);
         pos += d.name.len;
 
         std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(d.args.len), .big);
         pos += 2;
-        @memcpy(buffer[pos..][0..d.args.len], d.args);
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..d.args.len], d.args);
         pos += d.args.len;
     }
 

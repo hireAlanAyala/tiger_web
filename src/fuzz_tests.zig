@@ -16,35 +16,28 @@ const fuzz = @import("fuzz_lib.zig");
 
 const log = std.log.scoped(.fuzz);
 
-/// Per-scope filtering — silence framework infrastructure, keep fuzzer output.
-/// Matches sim.zig pattern: root owns std_options, custom logFn.
+/// Per-scope filtering — silence framework infrastructure, keep fuzzer
+/// output. Declarative `log_scope_levels` matches TB's pattern in
+/// `tigerbeetle/src/fuzz_tests.zig:24-32` (no custom `logFn`).
 pub const std_options: std.Options = .{
-    .log_level = .debug,
-    .logFn = fuzz_log,
+    .log_level = .info,
+    .log_scope_levels = &[_]std.log.ScopeLevel{
+        .{ .scope = .server, .level = .err },
+        .{ .scope = .connection, .level = .err },
+        .{ .scope = .storage, .level = .err },
+        .{ .scope = .wal, .level = .err },
+        .{ .scope = .io, .level = .err },
+        .{ .scope = .tracer, .level = .err },
+        .{ .scope = .app, .level = .err },
+    },
 };
 
-fn fuzz_log(
-    comptime message_level: std.log.Level,
-    comptime scope: @Type(.enum_literal),
-    comptime format: []const u8,
-    args: anytype,
-) void {
-    const max_level: std.log.Level = switch (scope) {
-        .fuzz => .info,
-        .server, .connection, .storage, .wal, .io, .tracer, .app => .err,
-        else => .info,
-    };
-    if (@intFromEnum(message_level) <= @intFromEnum(max_level)) {
-        std.log.defaultLog(message_level, scope, format, args);
-    }
-}
+// Real-fuzzer set lives in `fuzzers.zig` (single source of truth shared
+// with cfo.zig + devhub.zig). The two synthetic entries below — `canary`
+// and `smoke` — only exist in this dispatcher: canary always fails on
+// some seeds (tests CI failure handling), smoke is the aggregate runner.
+const fuzzer_registry = @import("fuzzers.zig");
 
-// When adding a real fuzzer below, also add it to the inline-for
-// list in `scripts/devhub.zig:devhub_coverage`. The coverage
-// pipeline hardcodes the fuzzer set; a new entry here that's
-// missing there silently drops its coverage from the kcov report.
-// `canary` and `smoke` are excluded by design (canary always fails,
-// smoke is the aggregate).
 const Fuzzers = .{
     .state_machine = @import("fuzz.zig"),
     .replay = @import("replay_fuzz.zig"),
@@ -58,6 +51,18 @@ const Fuzzers = .{
     // Quickly run all fuzzers as a smoke test
     .smoke = {},
 };
+
+// Comptime: every name in `fuzzers.zig` must have a matching field
+// here. Catches drift if `fuzzers.zig` adds a new entry without the
+// `@import` line above (would otherwise compile-fail later in main_smoke).
+comptime {
+    for (fuzzer_registry.names) |name| {
+        if (!@hasField(@TypeOf(Fuzzers), name)) {
+            @compileError("fuzzers.zig lists '" ++ name ++
+                "' but fuzz_tests.zig:Fuzzers has no matching @import");
+        }
+    }
+}
 
 const FuzzersEnum = std.meta.FieldEnum(@TypeOf(Fuzzers));
 
@@ -73,6 +78,33 @@ pub fn main() !void {
     fuzz.limit_ram();
 
     var gpa_allocator: std.heap.GeneralPurposeAllocator(.{}) = .{};
+    // Disable "hint" argument for mmap call, which was observed to cause stack overflow.
+    // See https://ziggit.dev/t/stack-probe-puzzle/10291/3 for the full story.
+    // Verbatim from TB `src/fuzz_tests.zig:73-98`.
+    gpa_allocator.backing_allocator = .{
+        .ptr = std.heap.page_allocator.ptr,
+        .vtable = &comptime .{
+            .alloc = struct {
+                fn alloc(
+                    ctx: *anyopaque,
+                    len: usize,
+                    ptr_align: std.mem.Alignment,
+                    ret_addr: usize,
+                ) ?[*]u8 {
+                    @atomicStore(
+                        @TypeOf(std.heap.next_mmap_addr_hint),
+                        &std.heap.next_mmap_addr_hint,
+                        null,
+                        .monotonic,
+                    );
+                    return std.heap.page_allocator.vtable.alloc(ctx, len, ptr_align, ret_addr);
+                }
+            }.alloc,
+            .remap = std.heap.page_allocator.vtable.remap,
+            .resize = std.heap.page_allocator.vtable.resize,
+            .free = std.heap.page_allocator.vtable.free,
+        },
+    };
     const gpa = gpa_allocator.allocator();
     defer {
         // Leak detection — catches fuzzers that allocate without freeing.

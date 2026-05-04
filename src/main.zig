@@ -5,7 +5,7 @@ const IO = @import("framework/io.zig").IO;
 const App = @import("app.zig");
 // Resolve Handlers (needs IO for sidecar), then construct SM.
 // SM is handler-agnostic — pure framework services.
-const StateMachine = App.StateMachineWith(App.Storage);
+const StateMachine = App.StateMachineWithType(App.Storage);
 const ServerType = @import("framework/server.zig").ServerType;
 const TimeOS = @import("framework/time.zig").TimeOS;
 const Trace = @import("trace.zig");
@@ -120,7 +120,8 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         secret_key,
     );
 
-    const listen_fd = try io.open_listener(std.net.Address.parseIp4("0.0.0.0", opts.port) catch unreachable);
+    const listen_addr = std.net.Address.parseIp4("0.0.0.0", opts.port) catch unreachable;
+    const listen_fd = try io.open_listener(listen_addr);
     const actual_port = resolve_port(listen_fd, opts.port);
     if (opts.port_signal) |signal| signal.store(actual_port, .release);
 
@@ -134,7 +135,16 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         .log_trace = opts.log_trace,
     });
 
-    var server = try Server.init(allocator, &io, &sm, &tracer, listen_fd, time_real.time(), &wal, pending_index);
+    var server = try Server.init(
+        allocator,
+        &io,
+        &sm,
+        &tracer,
+        listen_fd,
+        time_real.time(),
+        &wal,
+        pending_index,
+    );
     server.wire_connections();
 
     if (App.sidecar_enabled) {
@@ -157,6 +167,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .startup_trace_writer = null,
         };
         defer state.admin.deinit();
+
         log_startup_opts(opts, actual_port);
         emit_readiness_signal(opts.port, actual_port);
         run_loop(&state);
@@ -170,6 +181,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .startup_trace_writer = null,
         };
         defer state.admin.deinit();
+
         log_startup_opts(opts, actual_port);
         emit_readiness_signal(opts.port, actual_port);
         run_loop(&state);
@@ -189,7 +201,11 @@ fn cmd_trace(cli: TraceArgs) void {
 
     // Connect to admin socket.
     var path_buf: [64]u8 = undefined;
-    const admin_path = std.fmt.bufPrint(&path_buf, "/tmp/tiger_web_admin_{d}.sock", .{port}) catch unreachable;
+    const admin_path = std.fmt.bufPrint(
+        &path_buf,
+        "/tmp/tiger_web_admin_{d}.sock",
+        .{port},
+    ) catch unreachable;
 
     const stdout = std.io.getStdOut().writer();
     stdout.print("connecting to server at :{d}...\n", .{port}) catch {};
@@ -201,7 +217,7 @@ fn cmd_trace(cli: TraceArgs) void {
     };
     var addr: std.posix.sockaddr.un = .{ .family = std.posix.AF.UNIX, .path = undefined };
     @memset(&addr.path, 0);
-    @memcpy(addr.path[0..admin_path.len], admin_path);
+    stdx.copy_disjoint(.exact, u8, addr.path[0..admin_path.len], admin_path);
     std.posix.connect(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.un)) catch {
         stdout.print("could not connect to {s}\n", .{admin_path}) catch {};
         stdout.print("is the server running on port {d}?\n", .{port}) catch {};
@@ -213,7 +229,7 @@ fn cmd_trace(cli: TraceArgs) void {
     // Send start_trace command with max bytes.
     var cmd_buf: [48]u8 = undefined;
     const cmd = std.fmt.bufPrint(&cmd_buf, "start_trace {d}\n", .{max_bytes}) catch unreachable;
-    _ = std.posix.send(fd, cmd, 0) catch {
+    _ = std.posix.sendto(fd, cmd, 0, null, 0) catch {
         stdout.print("failed to send command\n", .{}) catch {};
         std.process.exit(1);
     };
@@ -254,7 +270,7 @@ fn cmd_trace(cli: TraceArgs) void {
     // Send stop_trace command. Set a receive timeout so we don't
     // hang if the server is slow or the connection is broken.
     stdout.print("\nstopping trace...\n", .{}) catch {};
-    _ = std.posix.send(fd, "stop_trace\n", 0) catch {
+    _ = std.posix.sendto(fd, "stop_trace\n", 0, null, 0) catch {
         stdout.print("failed to send stop command\n", .{}) catch {};
         std.posix.close(fd);
         return;
@@ -262,7 +278,12 @@ fn cmd_trace(cli: TraceArgs) void {
 
     // Set 2-second receive timeout for the response.
     const timeout = std.posix.timeval{ .sec = 2, .usec = 0 };
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
+    std.posix.setsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&timeout),
+    ) catch {};
 
     const stop_n = std.posix.recv(fd, &resp_buf, 0) catch 0;
     if (stop_n > 0) {
@@ -280,15 +301,19 @@ pub fn cmd_schema(cli: SchemaArgs) void {
 
     if (std.mem.eql(u8, cli.action, "reset")) {
         // Delete the database file and recreate from schema.
-        std.fs.cwd().deleteFile(cli.db) catch |err| {
-            if (err != error.FileNotFound) {
+        std.fs.cwd().deleteFile(cli.db) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
                 stdout.print("error: could not delete {s}: {}\n", .{ cli.db, err }) catch {};
                 std.process.exit(1);
-            }
+            },
         };
         stdout.print("deleted {s}\n", .{cli.db}) catch {};
     } else if (!std.mem.eql(u8, cli.action, "apply")) {
-        stdout.print("error: unknown schema action '{s}' — use 'apply' or 'reset'\n", .{cli.action}) catch {};
+        stdout.print(
+            "error: unknown schema action '{s}' — use 'apply' or 'reset'\n",
+            .{cli.action},
+        ) catch {};
         std.process.exit(1);
     }
 
@@ -349,16 +374,6 @@ fn parse_size(raw: []const u8) u64 {
     return number * multiplier;
 }
 
-/// Parse --trace-max value. Required when --trace is set.
-fn parse_trace_max(cli: StartArgs) u64 {
-    if (!cli.trace) return 0;
-    const raw = cli.@"trace-max" orelse {
-        log.err("--trace-max is required when using --trace (e.g. --trace-max=50mb)", .{});
-        std.process.exit(1);
-    };
-    return parse_size(raw);
-}
-
 /// Generate a trace filename from the current timestamp.
 /// Format: trace-YYYY-MM-DD-HHMMSS.json (30 chars + sentinel)
 const trace_path_len = "trace-YYYY-MM-DD-HHMMSS.json".len;
@@ -400,26 +415,6 @@ fn collect_sidecar_argv(args: *std.process.ArgIterator) ?[]const []const u8 {
     return if (argc > 0) sidecar_argv_buf[0..argc] else null;
 }
 
-/// Validate CLI config and return the secret key.
-fn validate_config(cli: StartArgs) *const [auth.key_length]u8 {
-    if (cli.log_trace and !cli.log_debug) {
-        log.err("--log-debug must be provided when using --log-trace", .{});
-        std.process.exit(1);
-    }
-    log_level_runtime = if (cli.log_debug) .debug else .info;
-
-    const dev_default_key = "tiger-web-dev-default-key-0!!!!!";
-    const secret_env = std.posix.getenv("SECRET_KEY") orelse blk: {
-        log.warn("SECRET_KEY not set — using development default (not safe for production)", .{});
-        break :blk dev_default_key;
-    };
-    if (secret_env.len != auth.key_length) {
-        log.err("SECRET_KEY must be exactly {d} bytes, got {d}", .{ auth.key_length, secret_env.len });
-        std.process.exit(1);
-    }
-    return secret_env[0..auth.key_length];
-}
-
 /// Read back the actual port when port=0 (OS-assigned).
 fn resolve_port(listen_fd: IO.fd_t, requested: u16) u16 {
     if (requested != 0) return requested;
@@ -436,26 +431,6 @@ fn wire_sidecar(server: *Server, cli: StartArgs, allocator: std.mem.Allocator) !
     else
         null;
     try server.wire_sidecar(allocator, sidecar_path);
-}
-
-/// Init supervisor if sidecar argv was provided.
-/// Optional — no `--` args means external supervision mode.
-fn init_supervisor(sidecar_argv: ?[]const []const u8, allocator: std.mem.Allocator) !?Supervisor {
-    if (!App.sidecar_enabled) return null;
-    const argv = sidecar_argv orelse return null;
-    const count = App.sidecar_count;
-    var sup = try Supervisor.init(allocator, argv, count);
-    try sup.spawn_all();
-    return sup;
-}
-
-fn log_startup(cli: StartArgs, actual_port: u16) void {
-    log_startup_opts(.{
-        .port = cli.port,
-        .db = cli.db,
-        .log_debug = cli.log_debug,
-        .log_trace = cli.log_trace,
-    }, actual_port);
 }
 
 fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
@@ -481,7 +456,10 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
         break :blk dev_default_key;
     };
     if (secret_env.len != auth.key_length) {
-        log.err("SECRET_KEY must be exactly {d} bytes, got {d}", .{ auth.key_length, secret_env.len });
+        log.err(
+            "SECRET_KEY must be exactly {d} bytes, got {d}",
+            .{ auth.key_length, secret_env.len },
+        );
         return error.InvalidConfig;
     }
     return secret_env[0..auth.key_length];
@@ -510,7 +488,11 @@ const AdminSocket = struct {
             .path_buf = undefined,
             .path_len = 0,
         };
-        const path = std.fmt.bufPrint(&self.path_buf, "/tmp/tiger_web_admin_{d}.sock", .{port}) catch unreachable;
+        const path = std.fmt.bufPrint(
+            &self.path_buf,
+            "/tmp/tiger_web_admin_{d}.sock",
+            .{port},
+        ) catch unreachable;
         self.path_len = path.len;
 
         // Remove stale socket file.
@@ -518,9 +500,13 @@ const AdminSocket = struct {
 
         var addr: std.posix.sockaddr.un = .{ .family = std.posix.AF.UNIX, .path = undefined };
         @memset(&addr.path, 0);
-        @memcpy(addr.path[0..self.path_len], path);
+        stdx.copy_disjoint(.exact, u8, addr.path[0..self.path_len], path);
 
-        const fd = std.posix.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0) catch |err| {
+        const fd = std.posix.socket(
+            std.posix.AF.UNIX,
+            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK,
+            0,
+        ) catch |err| {
             log.warn("admin socket failed: {}", .{err});
             return self;
         };
@@ -559,19 +545,26 @@ const AdminSocket = struct {
 
         // Accept new client if none connected.
         if (self.client_fd < 0) {
-            const fd = std.posix.accept(self.listen_fd, null, null, std.posix.SOCK.NONBLOCK) catch return null;
+            const fd = std.posix.accept(
+                self.listen_fd,
+                null,
+                null,
+                std.posix.SOCK.NONBLOCK,
+            ) catch return null;
             self.client_fd = fd;
         }
 
         // Try to read a command. Non-blocking — EAGAIN means
         // no data yet (client still connected, waiting).
         var buf: [48]u8 = undefined;
-        const n = std.posix.recv(self.client_fd, &buf, 0) catch |err| {
-            if (err == error.WouldBlock) return null; // no data yet, keep connection
-            // Real error — close.
-            std.posix.close(self.client_fd);
-            self.client_fd = -1;
-            return null;
+        const n = std.posix.recv(self.client_fd, &buf, 0) catch |err| switch (err) {
+            error.WouldBlock => return null, // no data yet, keep connection
+            else => {
+                // Real error — close.
+                std.posix.close(self.client_fd);
+                self.client_fd = -1;
+                return null;
+            },
         };
         if (n == 0) {
             // Client closed.
@@ -592,7 +585,7 @@ const AdminSocket = struct {
 
     fn respond(self: *AdminSocket, msg: []const u8) void {
         if (self.client_fd < 0) return;
-        _ = std.posix.send(self.client_fd, msg, 0) catch {};
+        _ = std.posix.sendto(self.client_fd, msg, 0, null, 0) catch {};
     }
 };
 
@@ -639,7 +632,10 @@ fn run_loop(state: *RunState) void {
         // Stop tracing when size limit reached.
         if (state.active_writer()) |tw| {
             if (tw.limit_reached() and !state.trace_limit_logged) {
-                log.info("trace file limit reached ({d} bytes), tracing stopped", .{tw.bytes_written});
+                log.info(
+                    "trace file limit reached ({d} bytes), tracing stopped",
+                    .{tw.bytes_written},
+                );
                 state.tracer.options.writer = null;
                 state.trace_limit_logged = true;
                 state.admin.respond("stopped: limit reached\n");
@@ -656,18 +652,29 @@ fn run_loop(state: *RunState) void {
                     const path = generate_trace_path();
                     state.runtime_trace_file = std.fs.cwd().createFile(&path, .{}) catch |err| {
                         var resp_buf: [64]u8 = undefined;
-                        const resp = std.fmt.bufPrint(&resp_buf, "error: {}\n", .{err}) catch "error\n";
+                        const resp = std.fmt.bufPrint(
+                            &resp_buf,
+                            "error: {}\n",
+                            .{err},
+                        ) catch "error\n";
                         state.admin.respond(resp);
                         break;
                     };
-                    state.runtime_trace_writer = TraceWriter.init(state.runtime_trace_file.?, max_bytes);
+                    state.runtime_trace_writer = TraceWriter.init(
+                        state.runtime_trace_file.?,
+                        max_bytes,
+                    );
                     const writer = state.runtime_trace_writer.?.any();
                     writer.writeAll("[\n") catch {};
                     state.tracer.options.writer = writer;
                     state.trace_limit_logged = false;
                     log.info("runtime tracing started: {s}", .{@as([]const u8, &path)});
                     var resp_buf: [80]u8 = undefined;
-                    const resp = std.fmt.bufPrint(&resp_buf, "started: {s}\n", .{@as([]const u8, &path)}) catch "started\n";
+                    const resp = std.fmt.bufPrint(
+                        &resp_buf,
+                        "started: {s}\n",
+                        .{@as([]const u8, &path)},
+                    ) catch "started\n";
                     state.admin.respond(resp);
                 }
             },
@@ -676,7 +683,11 @@ fn run_loop(state: *RunState) void {
                     log.info("runtime tracing stopped ({d} bytes)", .{tw.bytes_written});
                     state.tracer.options.writer = null;
                     var resp_buf: [80]u8 = undefined;
-                    const resp = std.fmt.bufPrint(&resp_buf, "stopped: {d} bytes\n", .{tw.bytes_written}) catch "stopped\n";
+                    const resp = std.fmt.bufPrint(
+                        &resp_buf,
+                        "stopped: {d} bytes\n",
+                        .{tw.bytes_written},
+                    ) catch "stopped\n";
                     state.admin.respond(resp);
                     state.close_runtime_trace();
                 } else {

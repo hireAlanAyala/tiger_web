@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 
 const constants = @import("./constants.zig");
@@ -255,7 +256,6 @@ test "Queue: push/pop/peek/remove/empty" {
 }
 
 test "Queue: fuzz" {
-    const stdx = @import("stdx");
     const fuzz = @import("./testing/fuzz.zig");
 
     const Item = struct {

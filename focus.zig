@@ -22,7 +22,7 @@ const stdx = @import("stdx");
 // TB-aligned module imports (build.zig wires these). focus.zig
 // lives at root because @embedFile("packages/...") + ("templates/...")
 // requires it inside Zig's package boundary; the src/ entry points
-// it references go through modules rather than `@import("src/X.zig")`
+// it references go through modules rather than relative `src/...zig` paths
 // relative paths. Matches TB's pattern of `vsr`, `stdx` as modules.
 const tiger_web = @import("tiger_web");
 const scanner = tiger_web.scanner;
@@ -94,6 +94,7 @@ pub fn main() !void {
         .ok => {},
         .leak => @panic("memory leak"),
     };
+
     const gpa = gpa_allocator.allocator();
 
     var args = try std.process.argsWithAllocator(gpa);
@@ -122,12 +123,12 @@ fn cmd_new(args: NewArgs) !void {
     const stdout = std.io.getStdOut().writer();
 
     // Create project directory.
-    std.fs.cwd().makeDir(name) catch |err| {
-        if (err == error.PathAlreadyExists) {
+    std.fs.cwd().makeDir(name) catch |err| switch (err) {
+        error.PathAlreadyExists => {
             stderr.print("error: '{s}' already exists.\n", .{name}) catch {};
             std.process.exit(1);
-        }
-        return err;
+        },
+        else => return err,
     };
 
     // Write template files. No framework code — that lives in the "focus" npm package.
@@ -153,9 +154,9 @@ fn cmd_new(args: NewArgs) !void {
         }
         const file = try dir.createFile(path, .{});
         defer file.close();
+
         try file.writeAll(content);
     }
-
 
     try stdout.print(
         \\
@@ -184,6 +185,7 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     // Arena for scanner (allocates freely, freed after scan completes).
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+
     const allocator = arena.allocator();
 
     // Read and parse .focus file.
@@ -194,8 +196,9 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     };
 
     // Ensure focus/ directory exists for generated output.
-    std.fs.cwd().makeDir("focus") catch |err| {
-        if (err != error.PathAlreadyExists) return err;
+    std.fs.cwd().makeDir("focus") catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
     };
 
     // Step 1: Run the annotation scanner (linked in-process — no subprocess).
@@ -306,7 +309,11 @@ fn start_dev_server(gpa: std.mem.Allocator, args: DevArgs, db_name: []const u8) 
     // PID-scoped paths avoid collisions between concurrent focus dev sessions.
     const server_pid = std.c.getpid();
     var sock_path_buf: [64]u8 = undefined;
-    const sock_path = std.fmt.bufPrint(&sock_path_buf, "/tmp/focus-dev-{d}.sock", .{server_pid}) catch unreachable;
+    const sock_path = std.fmt.bufPrint(
+        &sock_path_buf,
+        "/tmp/focus-dev-{d}.sock",
+        .{server_pid},
+    ) catch unreachable;
     var shm_buf: [32]u8 = undefined;
     const shm_name = std.fmt.bufPrint(&shm_buf, "tiger-{d}", .{server_pid}) catch unreachable;
 
@@ -385,7 +392,10 @@ fn dev_watch_loop(
 
     while (true) {
         if (shutdown_requested.load(.acquire)) {
-            try stdout.print("\n{s}[dev]{s}     shutting down...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
+            try stdout.print(
+                "\n{s}[dev]{s}     shutting down...\n",
+                .{ color("\x1b[36m"), color("\x1b[0m") },
+            );
             sidecar.kill();
             return;
         }
@@ -402,11 +412,16 @@ fn dev_watch_loop(
         const poll_ms: i32 = if (deadline) |dl| blk: {
             const remaining_ns = dl - std.time.nanoTimestamp();
             if (remaining_ns <= 0) {
-                try stdout.print("{s}[dev]{s}     timeout reached, shutting down\n", .{ color("\x1b[36m"), color("\x1b[0m") });
+                try stdout.print(
+                    "{s}[dev]{s}     timeout reached, shutting down\n",
+                    .{ color("\x1b[36m"), color("\x1b[0m") },
+                );
                 sidecar.kill();
                 return;
             }
-            const remaining_ms: i32 = @intCast(@min(@divFloor(remaining_ns, std.time.ns_per_ms), 1000));
+            const remaining_ms_clamped =
+                @min(@divFloor(remaining_ns, std.time.ns_per_ms), 1000);
+            const remaining_ms: i32 = @intCast(remaining_ms_clamped);
             break :blk remaining_ms;
         } else 1000;
 
@@ -416,21 +431,33 @@ fn dev_watch_loop(
             const new_schema_mtime = get_file_mtime("schema.sql");
             if (new_schema_mtime != schema_mtime and new_schema_mtime != 0) {
                 schema_mtime = new_schema_mtime;
-                try stdout.print("{s}[watch]{s}   schema.sql changed — restart focus dev to apply\n", .{ color("\x1b[33m"), color("\x1b[0m") });
+                try stdout.print(
+                    "{s}[watch]{s}   schema.sql changed — restart focus dev to apply\n",
+                    .{ color("\x1b[33m"), color("\x1b[0m") },
+                );
             }
             continue;
         }
 
-        try stdout.print("{s}[watch]{s}   change detected, rebuilding...\n", .{ color("\x1b[33m"), color("\x1b[0m") });
+        try stdout.print(
+            "{s}[watch]{s}   change detected, rebuilding...\n",
+            .{ color("\x1b[33m"), color("\x1b[0m") },
+        );
         cmd_build(gpa, .{ .path = path, .@"--" = {} }) catch {
-            try stdout.print("{s}[watch]{s}   build failed — sidecar not restarted\n", .{ color("\x1b[33m"), color("\x1b[0m") });
+            try stdout.print(
+                "{s}[watch]{s}   build failed — sidecar not restarted\n",
+                .{ color("\x1b[33m"), color("\x1b[0m") },
+            );
             continue;
         };
 
         sidecar.kill();
         std.time.sleep(500 * std.time.ns_per_ms); // bus deadline
         sidecar.* = try SidecarChild.spawn(gpa, &.{ "sh", "-c", start_cmd });
-        try stdout.print("{s}[watch]{s}   sidecar restarted\n", .{ color("\x1b[33m"), color("\x1b[0m") });
+        try stdout.print(
+            "{s}[watch]{s}   sidecar restarted\n",
+            .{ color("\x1b[33m"), color("\x1b[0m") },
+        );
     }
 }
 
@@ -441,7 +468,12 @@ fn dev_watch_loop(
 /// Read .focus file from cwd. Returns null and prints error on failure.
 fn read_dot_focus(allocator: std.mem.Allocator) ?[]const u8 {
     return std.fs.cwd().readFileAlloc(allocator, ".focus", 4096) catch {
-        stderr.print("error: no .focus file — run 'focus new' or create one with:\n  build = <your build command>\n  start = <your sidecar command>\n", .{}) catch {};
+        stderr.print(
+            "error: no .focus file — run 'focus new' or create one with:\n" ++
+                "  build = <your build command>\n" ++
+                "  start = <your sidecar command>\n",
+            .{},
+        ) catch {};
         return null;
     };
 }
@@ -506,10 +538,22 @@ const package_files = .{
     .{ "node_modules/focus/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{ "node_modules/focus/src/shm_client.ts", @embedFile("packages/ts/src/shm_client.ts") },
     .{ "node_modules/focus/src/codegen.ts", @embedFile("packages/ts/src/codegen.ts") },
-    .{ "node_modules/focus/src/protocol_generated.ts", @embedFile("packages/ts/src/protocol_generated.ts") },
-    .{ "node_modules/focus/src/bin/focus-sidecar.ts", @embedFile("packages/ts/src/bin/focus-sidecar.ts") },
-    .{ "node_modules/focus/src/bin/focus-codegen.ts", @embedFile("packages/ts/src/bin/focus-codegen.ts") },
-    .{ "node_modules/focus/native/shm.node", @embedFile("packages/ts/native/dist/" ++ native_platform() ++ "/shm.node") },
+    .{
+        "node_modules/focus/src/protocol_generated.ts",
+        @embedFile("packages/ts/src/protocol_generated.ts"),
+    },
+    .{
+        "node_modules/focus/src/bin/focus-sidecar.ts",
+        @embedFile("packages/ts/src/bin/focus-sidecar.ts"),
+    },
+    .{
+        "node_modules/focus/src/bin/focus-codegen.ts",
+        @embedFile("packages/ts/src/bin/focus-codegen.ts"),
+    },
+    .{
+        "node_modules/focus/native/shm.node",
+        @embedFile("packages/ts/native/dist/" ++ native_platform() ++ "/shm.node"),
+    },
 };
 
 /// Extract the embedded focus package to node_modules/focus/ if missing or stale.
@@ -537,6 +581,7 @@ fn ensure_package() void {
             return;
         };
         defer file.close();
+
         file.writeAll(content) catch {};
     }
 
@@ -548,6 +593,7 @@ fn ensure_package() void {
     for (bins) |bin_path| {
         const f = cwd.openFile(bin_path, .{}) catch continue;
         defer f.close();
+
         f.chmod(0o755) catch {};
     }
 
@@ -555,8 +601,16 @@ fn ensure_package() void {
     cwd.makePath("node_modules/.bin") catch {};
     cwd.deleteFile("node_modules/.bin/focus-codegen") catch {};
     cwd.deleteFile("node_modules/.bin/focus-sidecar") catch {};
-    cwd.symLink("../focus/src/bin/focus-codegen.ts", "node_modules/.bin/focus-codegen", .{}) catch {};
-    cwd.symLink("../focus/src/bin/focus-sidecar.ts", "node_modules/.bin/focus-sidecar", .{}) catch {};
+    cwd.symLink(
+        "../focus/src/bin/focus-codegen.ts",
+        "node_modules/.bin/focus-codegen",
+        .{},
+    ) catch {};
+    cwd.symLink(
+        "../focus/src/bin/focus-sidecar.ts",
+        "node_modules/.bin/focus-sidecar",
+        .{},
+    ) catch {};
 }
 
 // =============================================================
@@ -683,7 +737,10 @@ fn run_server(config: *const ServerConfig) void {
         .ready_signal = config.ready_signal,
         .quiet = true,
     }) catch |err| {
-        stderr.print("{s}[server]{s}  fatal: {}\n", .{ color("\x1b[31m"), color("\x1b[0m"), err }) catch {};
+        stderr.print(
+            "{s}[server]{s}  fatal: {}\n",
+            .{ color("\x1b[31m"), color("\x1b[0m"), err },
+        ) catch {};
         std.process.exit(1);
     };
 }
@@ -707,7 +764,7 @@ fn apply_schema(db_name: []const u8) void {
 fn to_sentinel(s: []const u8) [128]u8 {
     var buf: [128]u8 = .{0} ** 128;
     const len = @min(s.len, buf.len - 1);
-    @memcpy(buf[0..len], s[0..len]);
+    stdx.copy_disjoint(.exact, u8, buf[0..len], s[0..len]);
     return buf;
 }
 
@@ -727,6 +784,7 @@ const FileWatcher = struct {
             // Watch the directory and all subdirectories recursively.
             const real_path = std.fs.cwd().realpathAlloc(gpa, path) catch null;
             defer if (real_path) |rp| gpa.free(rp);
+
             const watch_root = real_path orelse path;
 
             try add_watches_recursive(fd, gpa, watch_root);
@@ -757,7 +815,10 @@ const FileWatcher = struct {
             return true;
         } else {
             // macOS: poll every second, up to timeout.
-            const iterations: u32 = if (timeout_ms < 0) std.math.maxInt(u32) else @intCast(@divTrunc(@as(u32, @intCast(timeout_ms)), 1000) + 1);
+            const iterations: u32 = if (timeout_ms < 0) std.math.maxInt(u32) else blk: {
+                const t: u32 = @intCast(timeout_ms);
+                break :blk @intCast(@divTrunc(t, 1000) + 1);
+            };
             for (0..iterations) |_| {
                 std.time.sleep(1 * std.time.ns_per_s);
                 const new_mtime = get_dir_mtime(self.path) catch continue;
@@ -783,15 +844,23 @@ const FileWatcher = struct {
             var offset: usize = 0;
             while (offset < len) {
                 const event: *const std.os.linux.inotify_event = @alignCast(@ptrCast(&buf[offset]));
-                if (event.mask & std.os.linux.IN.CREATE != 0 and event.mask & std.os.linux.IN.ISDIR != 0) {
+                const is_create = event.mask & std.os.linux.IN.CREATE != 0;
+                const is_dir = event.mask & std.os.linux.IN.ISDIR != 0;
+                if (is_create and is_dir) {
                     // New directory created — add a watch.
                     if (event.getName()) |name| {
                         var path_buf: [512]u8 = undefined;
-                        if (std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ self.path, name })) |sub_path| {
+                        const sub_opt = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{
+                            self.path,
+                            name,
+                        });
+                        if (sub_opt) |sub_path| {
                             _ = std.posix.inotify_add_watch(
                                 self.inotify_fd,
                                 sub_path,
-                                std.os.linux.IN.MODIFY | std.os.linux.IN.CREATE | std.os.linux.IN.DELETE,
+                                std.os.linux.IN.MODIFY |
+                                    std.os.linux.IN.CREATE |
+                                    std.os.linux.IN.DELETE,
                             ) catch {};
                         } else |_| {}
                     }
@@ -816,6 +885,7 @@ fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !voi
     // Watch the root directory itself.
     const root_z = try gpa.dupeZ(u8, root);
     defer gpa.free(root_z);
+
     _ = try std.posix.inotify_add_watch(
         fd,
         root_z,
@@ -825,6 +895,7 @@ fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !voi
     // Walk subdirectories.
     var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch return;
     defer dir.close();
+
     var walker = dir.walk(gpa) catch return;
     defer walker.deinit();
 
@@ -832,6 +903,7 @@ fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !voi
         if (entry.kind != .directory) continue;
         const sub_path = std.fmt.allocPrintZ(gpa, "{s}/{s}", .{ root, entry.path }) catch continue;
         defer gpa.free(sub_path);
+
         _ = std.posix.inotify_add_watch(
             fd,
             sub_path,
@@ -844,6 +916,7 @@ fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !voi
 fn get_dir_mtime(path: []const u8) !i128 {
     var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
     defer dir.close();
+
     var walker = try dir.walk(std.heap.page_allocator);
     defer walker.deinit();
 
@@ -861,6 +934,7 @@ fn get_dir_mtime(path: []const u8) !i128 {
 fn get_file_mtime(path: []const u8) i128 {
     const file = std.fs.cwd().openFile(path, .{}) catch return 0;
     defer file.close();
+
     const stat = file.stat() catch return 0;
     return stat.mtime;
 }

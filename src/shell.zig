@@ -646,6 +646,50 @@ pub fn spawn(
     return child;
 }
 
+/// Tiger-web addition (no TB analog): spawn a `tiger-web start --port=0` and
+/// return the child plus the port string written to its stdout. Centralizes
+/// the spawn-and-read-port pattern shared by `scripts/perf.zig` and
+/// `scripts/devhub.zig:run_sla_benchmark`.
+///
+/// **Caller owns shutdown.** This helper does not register a defer for the
+/// returned child. The two callers shut down differently: perf.zig kills
+/// perf first then the server; devhub.zig closes stdin then SIGTERMs.
+/// Returning the child unowned keeps the helper's contract narrow.
+///
+/// The returned port slice borrows `port_buffer`; keep it alive for the
+/// caller's lifetime.
+pub fn spawn_server_read_port(
+    shell: *Shell,
+    port_buffer: *[6]u8,
+    comptime cmd: []const u8,
+    cmd_args: anytype,
+) !struct { child: std.process.Child, port: []const u8 } {
+    var child = try shell.spawn(.{
+        .stdin_behavior = .Pipe,
+        .stdout_behavior = .Pipe,
+        .stderr_behavior = .Inherit,
+    }, cmd, cmd_args);
+    errdefer {
+        if (child.stdin) |stdin| stdin.close();
+        _ = std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
+        _ = child.wait() catch {};
+    }
+
+    const port_n = child.stdout.?.read(port_buffer) catch {
+        log.err("server failed to write port to stdout", .{});
+        return error.ServerStartupFailed;
+    };
+    if (port_n == 0) return error.ServerExitedBeforePort;
+
+    // Validate at the boundary: the port line is external-process input,
+    // not an internal invariant. A bare "\n" (port_n=1, trim=0) is
+    // malformed output, not a programming bug — return an error rather
+    // than panic.
+    const trim = if (port_buffer[port_n - 1] == '\n') port_n - 1 else port_n;
+    if (trim == 0) return error.InvalidPortLine;
+    return .{ .child = child, .port = port_buffer[0..trim] };
+}
+
 /// On GitHub Actions runners, `git commit` fails with an "Author identity unknown" error.
 ///
 /// This function sets up appropriate environmental variables to correct that error.

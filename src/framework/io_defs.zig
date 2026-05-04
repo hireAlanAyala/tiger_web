@@ -1,8 +1,6 @@
 //! Shared IO definitions — imported by io/linux.zig.
 //! Ported from TigerBeetle's src/io.zig (Linux-only subset).
 
-const std = @import("std");
-
 pub const DirectIO = enum {
     direct_io_required,
     direct_io_optional,

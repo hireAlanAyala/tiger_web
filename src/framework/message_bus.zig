@@ -50,7 +50,7 @@ const log = marks.wrap_log(std.log.scoped(.message_bus));
 ///   const SidecarConn = ConnectionType(IO, .{ .send_queue_max = 2, .frame_max = 256 * 1024 });
 pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
     return struct {
-        const Self = @This();
+        const Connection = @This();
 
         // --- Frame format ---
         // [payload_len: u32 BE][crc32: u32 LE][payload bytes]
@@ -184,7 +184,11 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         // or close decisions (sidecar: crc_error → terminate).
         // connection_index: which connection closed.
         // May be null if consumer doesn't need close notification.
-        on_close_fn: ?*const fn (context: *anyopaque, connection_index: u8, reason: CloseReason) void,
+        on_close_fn: ?*const fn (
+            context: *anyopaque,
+            connection_index: u8,
+            reason: CloseReason,
+        ) void,
         /// Which slot this connection occupies in the bus's connections
         /// array. Passed to on_frame_fn and on_close_fn so the consumer
         /// knows which connection sent the frame or closed.
@@ -201,7 +205,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         /// zeros all state, kicks off recv loop.
         /// Called by MessageBus after accept, or directly in tests.
         pub fn init(
-            self: *Self,
+            self: *Connection,
             io: *IO,
             pool: *Pool,
             fd: IO.fd_t,
@@ -212,6 +216,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             assert(self.state == .closed);
             assert(self.recv_message == null);
             defer self.invariants();
+
             self.io = io;
             self.pool = pool;
             self.fd = fd;
@@ -236,13 +241,13 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         /// the message pointer. Convenience wrapper around
         /// send_message for callers that have the payload in a
         /// separate buffer.
-        pub fn send_frame(self: *Self, data: []const u8) void {
+        pub fn send_frame(self: *Connection, data: []const u8) void {
             if (self.state != .connected) return;
             assert(data.len <= frame_max);
             assert(!self.send_queue.full());
 
             const message = self.pool.get_message();
-            @memcpy(message.buffer[frame_header_size..][0..data.len], data);
+            stdx.copy_disjoint(.exact, u8, message.buffer[frame_header_size..][0..data.len], data);
             self.send_message(message, @intCast(data.len));
         }
 
@@ -257,13 +262,14 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         /// TB pattern: caller gets message from pool, builds content,
         /// transfers ownership via send_message. No half-built messages
         /// in the queue.
-        pub fn send_message(self: *Self, message: *Message, payload_len: u32) void {
+        pub fn send_message(self: *Connection, message: *Message, payload_len: u32) void {
             assert(message.references > 0); // caller must own the message
             if (self.state != .connected) {
                 self.pool.unref(message);
                 return;
             }
             defer self.invariants();
+
             assert(payload_len <= frame_max);
             assert(!self.send_queue.full());
 
@@ -282,19 +288,21 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         /// Must only be called when recv is not in-flight (recv_submitted
         /// = false). In practice, called from on_frame_fn during
         /// try_drain_recv where recv_submitted is already cleared.
-        pub fn suspend_recv(self: *Self) void {
+        pub fn suspend_recv(self: *Connection) void {
             assert(self.state == .connected);
             assert(!self.recv_suspended);
             defer self.invariants();
+
             self.recv_suspended = true;
         }
 
         /// Resume receiving after suspend. Drains any buffered data
         /// first, then re-submits io.recv.
-        pub fn resume_recv(self: *Self) void {
+        pub fn resume_recv(self: *Connection) void {
             assert(self.state == .connected);
             assert(self.recv_suspended);
             defer self.invariants();
+
             self.recv_suspended = false;
             self.try_drain_recv();
         }
@@ -308,10 +316,15 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         ///
         /// .shutdown: call posix.shutdown (signal peer, e.g. on error)
         /// .no_shutdown: skip shutdown (peer already closed, orderly)
-        pub fn terminate(self: *Self, how: enum { shutdown, no_shutdown }, reason: CloseReason) void {
+        pub fn terminate(
+            self: *Connection,
+            how: enum { shutdown, no_shutdown },
+            reason: CloseReason,
+        ) void {
             if (self.state == .terminating) return;
             assert(self.state != .closed);
             defer self.invariants();
+
             self.close_reason = reason;
             if (how == .shutdown) {
                 self.io.shutdown(self.fd, .both);
@@ -332,11 +345,11 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         // Recv internals
         // =====================================================================
 
-        fn recv_buf(self: *Self) []u8 {
+        fn recv_buf(self: *Connection) []u8 {
             return self.recv_message.?.buffer;
         }
 
-        fn submit_recv(self: *Self) void {
+        fn submit_recv(self: *Connection) void {
             assert(self.state == .connected);
             assert(!self.recv_submitted);
             assert(!self.recv_suspended);
@@ -353,8 +366,9 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         }
 
         fn recv_callback(ctx: *anyopaque, result: i32) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
+            const self: *Connection = @ptrCast(@alignCast(ctx));
             defer self.invariants();
+
             self.recv_submitted = false;
 
             if (self.state == .terminating) {
@@ -388,7 +402,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         }
 
         /// Validate as many complete frames as possible.
-        fn advance(self: *Self) void {
+        fn advance(self: *Connection) void {
             const buf = self.recv_buf();
             while (true) {
                 const frame_start = self.advance_pos;
@@ -408,7 +422,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
                 const stored_crc = std.mem.readInt(u32, buf[frame_start + 4 ..][0..4], .little);
                 var crc = Crc32.init();
                 crc.update(buf[frame_start..][0..4]);
-                crc.update(buf[frame_start + 8 ..][0..total - 8]);
+                crc.update(buf[frame_start + 8 ..][0 .. total - 8]);
                 if (crc.final() != stored_crc) {
                     self.terminate(.shutdown, .crc_error);
                     return;
@@ -420,7 +434,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
 
         /// Deliver validated, unconsumed frames to the consumer.
         /// Compacts the recv buffer once after all frames are drained.
-        fn try_drain_recv(self: *Self) void {
+        fn try_drain_recv(self: *Connection) void {
             const buf = self.recv_buf();
             while (self.advance_pos > self.process_pos) {
                 const len = std.mem.readInt(u32, buf[self.process_pos..][0..4], .big);
@@ -443,7 +457,12 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             if (self.process_pos > 0) {
                 const remaining = self.recv_pos - self.process_pos;
                 if (remaining > 0) {
-                    stdx.copy_left(.exact, u8, buf[0..remaining], buf[self.process_pos..][0..remaining]);
+                    stdx.copy_left(
+                        .exact,
+                        u8,
+                        buf[0..remaining],
+                        buf[self.process_pos..][0..remaining],
+                    );
                 }
                 self.recv_pos = remaining;
                 self.advance_pos -= self.process_pos;
@@ -466,7 +485,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             return frame_header_size + std.mem.readInt(u32, message.buffer[0..4], .big);
         }
 
-        fn do_send(self: *Self) void {
+        fn do_send(self: *Connection) void {
             assert(self.state == .connected);
             self.send_now();
             if (self.state != .connected) return;
@@ -474,12 +493,15 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             self.submit_send();
         }
 
-        fn send_now(self: *Self) void {
+        fn send_now(self: *Connection) void {
             while (self.send_queue.head()) |message| {
                 const total_len = send_msg_len(message);
 
                 while (self.send_pos < total_len) {
-                    const n = self.io.send_now(self.fd, message.buffer[self.send_pos..total_len]) orelse return;
+                    const n = self.io.send_now(
+                        self.fd,
+                        message.buffer[self.send_pos..total_len],
+                    ) orelse return;
                     self.send_pos += @intCast(n);
                 }
 
@@ -490,7 +512,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             }
         }
 
-        fn submit_send(self: *Self) void {
+        fn submit_send(self: *Connection) void {
             assert(!self.send_submitted);
             assert(!self.send_queue.empty());
             const message = self.send_queue.head().?;
@@ -506,8 +528,9 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         }
 
         fn send_callback(ctx: *anyopaque, result: i32) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
+            const self: *Connection = @ptrCast(@alignCast(ctx));
             defer self.invariants();
+
             self.send_submitted = false;
 
             if (self.state == .terminating) {
@@ -538,14 +561,14 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         // Termination (3-phase, TB pattern)
         // =====================================================================
 
-        fn terminate_join(self: *Self) void {
+        fn terminate_join(self: *Connection) void {
             assert(self.state == .terminating);
             if (self.recv_submitted) return;
             if (self.send_submitted) return;
             self.terminate_close();
         }
 
-        fn terminate_close(self: *Self) void {
+        fn terminate_close(self: *Connection) void {
             assert(self.state == .terminating);
             assert(!self.recv_submitted);
             assert(!self.send_submitted);
@@ -587,7 +610,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         // Invariants
         // =====================================================================
 
-        pub fn invariants(self: *const Self) void {
+        pub fn invariants(self: *const Connection) void {
             // Position chain.
             assert(self.process_pos <= self.advance_pos);
             assert(self.advance_pos <= self.recv_pos);
@@ -654,10 +677,12 @@ pub const Options = struct {
 ///
 /// Parameterized at comptime so each consumer declares its bounds:
 ///   const SidecarBus = MessageBusType(IO, .{ .send_queue_max = 2, .frame_max = 256 * 1024 });
-///   const SidecarBus = MessageBusType(IO, .{ .send_queue_max = 2, .frame_max = 256 * 1024, .connections_max = 2 });
+///   const SidecarBus = MessageBusType(IO, .{
+///       .send_queue_max = 2, .frame_max = 256 * 1024, .connections_max = 2,
+///   });
 pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
     return struct {
-        const Self = @This();
+        const MessageBus = @This();
         pub const Connection = ConnectionType(IO, options);
         const Pool = Connection.Pool;
 
@@ -696,7 +721,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// the socket. This supports cases where the callback context
         /// (e.g., the server) is created after the bus.
         pub fn init_pool(
-            self: *Self,
+            self: *MessageBus,
             allocator: std.mem.Allocator,
             io: *IO,
             context: *anyopaque,
@@ -738,7 +763,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// Full init — init pool + start listening. Convenience for
         /// cases where the callback context is available at init time.
         pub fn init_listener(
-            self: *Self,
+            self: *MessageBus,
             allocator: std.mem.Allocator,
             io: *IO,
             path: []const u8,
@@ -753,11 +778,11 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// Start listening on the given unix socket path.
         /// Called after init_pool when the callback context wasn't
         /// available at init time (two-phase init).
-        pub fn start_listener(self: *Self, path: []const u8) void {
+        pub fn start_listener(self: *MessageBus, path: []const u8) void {
             self.listen(path);
         }
 
-        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+        pub fn deinit(self: *MessageBus, allocator: std.mem.Allocator) void {
             for (&self.connections) |*conn| {
                 assert(conn.state == .closed);
             }
@@ -767,7 +792,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// Create a unix socket listener via the IO layer.
         /// All POSIX syscalls live in IO.open_unix_listener — the bus
         /// never calls posix directly. TB pattern: IO owns the kernel seam.
-        fn listen(self: *Self, path: []const u8) void {
+        fn listen(self: *MessageBus, path: []const u8) void {
             for (&self.connections) |*conn| assert(conn.state == .closed);
             self.listen_fd = self.io.open_unix_listener(path) catch |err| {
                 log.warn("listen: {}", .{err});
@@ -778,7 +803,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
 
         /// Tick all connections — force-close stuck terminating connections.
         /// Called every server tick. Cost: O(connections_max) = O(2).
-        pub fn tick_connections(self: *Self) void {
+        pub fn tick_connections(self: *MessageBus) void {
             Connection.current_tick +%= 1;
             for (&self.connections) |*conn| {
                 if (conn.state != .terminating) continue;
@@ -798,13 +823,20 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// Accept pending connections — drain until EAGAIN.
         /// Direct non-blocking accept, no epoll. The right primitive
         /// for listen sockets: one fd, poll every tick, no ONESHOT race.
-        pub fn tick_accept(self: *Self) void {
+        pub fn tick_accept(self: *MessageBus) void {
             if (self.listen_fd == -1) return;
             for (&self.connections, 0..) |*conn, i| {
                 if (conn.state != .closed) continue;
                 const accepted_fd = self.io.try_accept(self.listen_fd) orelse return;
                 log.info("accepted fd={d} slot={d}", .{ accepted_fd, i });
-                conn.init(self.io, &self.pool, accepted_fd, self.context, self.on_frame_fn, self.on_close_fn);
+                conn.init(
+                    self.io,
+                    &self.pool,
+                    accepted_fd,
+                    self.context,
+                    self.on_frame_fn,
+                    self.on_close_fn,
+                );
             }
         }
 
@@ -817,7 +849,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
 
         /// Set which connection send_message routes to.
         /// Called by the server after READY handshake or failover.
-        pub fn set_active(self: *Self, index: ?u8) void {
+        pub fn set_active(self: *MessageBus, index: ?u8) void {
             if (index) |i| {
                 assert(i < connections_max);
                 assert(self.connections[i].state == .connected);
@@ -825,12 +857,16 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
             self.active = index;
         }
 
-        pub fn send_frame(self: *Self, data: []const u8) void {
+        pub fn send_frame(self: *MessageBus, data: []const u8) void {
             const conn = self.active_connection() orelse return;
             conn.send_frame(data);
         }
 
-        pub fn send_message(self: *Self, message: *Connection.Message, payload_len: u32) void {
+        pub fn send_message(
+            self: *MessageBus,
+            message: *Connection.Message,
+            payload_len: u32,
+        ) void {
             const conn = self.active_connection() orelse {
                 self.pool.unref(message);
                 return;
@@ -838,40 +874,40 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
             conn.send_message(message, payload_len);
         }
 
-        pub fn suspend_recv(self: *Self) void {
+        pub fn suspend_recv(self: *MessageBus) void {
             const conn = self.active_connection() orelse return;
             conn.suspend_recv();
         }
 
-        pub fn resume_recv(self: *Self) void {
+        pub fn resume_recv(self: *MessageBus) void {
             const conn = self.active_connection() orelse return;
             conn.resume_recv();
         }
 
         /// Whether the active connection is established.
-        pub fn is_connected(self: *const Self) bool {
+        pub fn is_connected(self: *const MessageBus) bool {
             const i = self.active orelse return false;
             return self.connections[i].state == .connected;
         }
 
         /// Whether the active connection's send queue can accept a message.
-        pub fn can_send(self: *const Self) bool {
+        pub fn can_send(self: *const MessageBus) bool {
             const i = self.active orelse return false;
             return !self.connections[i].send_queue.full();
         }
 
         /// Get a message from the shared pool.
-        pub fn get_message(self: *Self) *Connection.Message {
+        pub fn get_message(self: *MessageBus) *Connection.Message {
             return self.pool.get_message();
         }
 
         /// Return a message to the shared pool.
-        pub fn unref(self: *Self, message: *Connection.Message) void {
+        pub fn unref(self: *MessageBus, message: *Connection.Message) void {
             self.pool.unref(message);
         }
 
         /// Terminate the active connection.
-        pub fn terminate(self: *Self) void {
+        pub fn terminate(self: *MessageBus) void {
             const conn = self.active_connection() orelse return;
             if (conn.state == .connected) {
                 conn.terminate(.shutdown, .shutdown);
@@ -879,7 +915,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         }
 
         /// Terminate a specific connection by index.
-        pub fn terminate_connection(self: *Self, index: u8) void {
+        pub fn terminate_connection(self: *MessageBus, index: u8) void {
             assert(index < connections_max);
             if (self.connections[index].state == .connected) {
                 self.connections[index].terminate(.shutdown, .shutdown);
@@ -888,22 +924,34 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
 
         /// Connect an existing fd to connection slot 0.
         /// Used by fuzzers — single connection only.
-        pub fn connect_fd(self: *Self, fd: IO.fd_t) void {
+        pub fn connect_fd(self: *MessageBus, fd: IO.fd_t) void {
             assert(self.connections[0].state == .closed);
-            self.connections[0].init(self.io, &self.pool, fd, self.context, self.on_frame_fn, self.on_close_fn);
+            self.connections[0].init(
+                self.io,
+                &self.pool,
+                fd,
+                self.context,
+                self.on_frame_fn,
+                self.on_close_fn,
+            );
             self.active = 0;
         }
 
         // --- Connection-indexed methods (Stage 3: per-slot dispatch) ---
 
         /// Send a frame to a specific connection by index.
-        pub fn send_frame_to(self: *Self, index: u8, data: []const u8) void {
+        pub fn send_frame_to(self: *MessageBus, index: u8, data: []const u8) void {
             assert(index < connections_max);
             self.connections[index].send_frame(data);
         }
 
         /// Send a message to a specific connection by index.
-        pub fn send_message_to(self: *Self, index: u8, message: *Connection.Message, payload_len: u32) void {
+        pub fn send_message_to(
+            self: *MessageBus,
+            index: u8,
+            message: *Connection.Message,
+            payload_len: u32,
+        ) void {
             assert(index < connections_max);
             if (self.connections[index].state != .connected) {
                 self.pool.unref(message);
@@ -913,26 +961,26 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         }
 
         /// Whether a specific connection is established.
-        pub fn is_connection_ready(self: *const Self, index: u8) bool {
+        pub fn is_connection_ready(self: *const MessageBus, index: u8) bool {
             assert(index < connections_max);
             return self.connections[index].state == .connected;
         }
 
         /// Whether a specific connection can accept a message.
-        pub fn can_send_to(self: *const Self, index: u8) bool {
+        pub fn can_send_to(self: *const MessageBus, index: u8) bool {
             assert(index < connections_max);
             if (self.connections[index].state != .connected) return false;
             return !self.connections[index].send_queue.full();
         }
 
         /// Suspend recv on a specific connection.
-        pub fn suspend_recv_to(self: *Self, index: u8) void {
+        pub fn suspend_recv_to(self: *MessageBus, index: u8) void {
             assert(index < connections_max);
             self.connections[index].suspend_recv();
         }
 
         /// Resume recv on a specific connection.
-        pub fn resume_recv_to(self: *Self, index: u8) void {
+        pub fn resume_recv_to(self: *MessageBus, index: u8) void {
             assert(index < connections_max);
             self.connections[index].resume_recv();
         }
@@ -941,7 +989,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// into Bus.Connection for a constant.
         pub const frame_header_size = Connection.frame_header_size;
 
-        fn active_connection(self: *Self) ?*Connection {
+        fn active_connection(self: *MessageBus) ?*Connection {
             const i = self.active orelse return null;
             return &self.connections[i];
         }
@@ -969,7 +1017,7 @@ fn test_build_frame(buf: []u8, payload: []const u8) []const u8 {
     assert(total <= buf.len);
 
     std.mem.writeInt(u32, buf[0..4], len, .big);
-    @memcpy(buf[8..][0..payload.len], payload);
+    stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
 
     var crc = Crc32.init();
     crc.update(buf[0..4]);
@@ -996,16 +1044,42 @@ const TestIO = struct {
         const Op = enum { none, recv, send };
     };
 
-    pub fn recv(_: *TestIO, fd: fd_t, buffer: []u8, completion: *Completion, context: *anyopaque, callback: *const fn (*anyopaque, i32) void) void {
-        completion.* = .{ .fd = fd, .operation = .recv, .context = context, .callback = callback, .buffer = buffer };
+    pub fn recv(
+        _: *TestIO,
+        fd: fd_t,
+        buffer: []u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque, i32) void,
+    ) void {
+        completion.* = .{
+            .fd = fd,
+            .operation = .recv,
+            .context = context,
+            .callback = callback,
+            .buffer = buffer,
+        };
     }
 
-    pub fn send(_: *TestIO, fd: fd_t, buffer: []const u8, completion: *Completion, context: *anyopaque, callback: *const fn (*anyopaque, i32) void) void {
-        completion.* = .{ .fd = fd, .operation = .send, .context = context, .callback = callback, .buffer_const = buffer };
+    pub fn send(
+        _: *TestIO,
+        fd: fd_t,
+        buffer: []const u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque, i32) void,
+    ) void {
+        completion.* = .{
+            .fd = fd,
+            .operation = .send,
+            .context = context,
+            .callback = callback,
+            .buffer_const = buffer,
+        };
     }
 
     pub fn send_now(_: *TestIO, fd: fd_t, buffer: []const u8) ?usize {
-        const result = posix.send(fd, buffer, posix.MSG.DONTWAIT | posix.MSG.NOSIGNAL);
+        const result = posix.sendto(fd, buffer, posix.MSG.DONTWAIT | posix.MSG.NOSIGNAL, null, 0);
         return result catch null;
     }
 
@@ -1037,7 +1111,13 @@ const TestIO = struct {
             },
             .send => {
                 const buf = completion.buffer_const.?;
-                const result = posix.send(completion.fd, buf, posix.MSG.DONTWAIT | posix.MSG.NOSIGNAL);
+                const result = posix.sendto(
+                    completion.fd,
+                    buf,
+                    posix.MSG.DONTWAIT | posix.MSG.NOSIGNAL,
+                    null,
+                    0,
+                );
                 const n: i32 = if (result) |bytes| @intCast(bytes) else |_| -1;
                 completion.callback(completion.context, n);
             },
@@ -1047,7 +1127,10 @@ const TestIO = struct {
 };
 
 const test_frame_max = 256 * 1024;
-const TestConnection = ConnectionType(TestIO, .{ .send_queue_max = 4, .frame_max = test_frame_max });
+const TestConnection = ConnectionType(
+    TestIO,
+    .{ .send_queue_max = 4, .frame_max = test_frame_max },
+);
 
 /// Test context that records delivered frames.
 const TestContext = struct {
@@ -1067,13 +1150,20 @@ const TestContext = struct {
         const self: *TestContext = @ptrCast(@alignCast(ctx_ptr));
         assert(self.frame_count < 16);
         const i = self.frame_count;
-        @memcpy(self.frame_bufs[i][0..frame.len], frame);
+        stdx.copy_disjoint(.exact, u8, self.frame_bufs[i][0..frame.len], frame);
         self.frames[i] = self.frame_bufs[i][0..frame.len];
         self.frame_count += 1;
     }
 };
 
-fn test_init_conn(conn: *TestConnection, io: *TestIO, pool: *TestConnection.Pool, fd: TestIO.fd_t, ctx: *anyopaque, on_frame_fn: *const fn (*anyopaque, u8, []const u8) void) void {
+fn test_init_conn(
+    conn: *TestConnection,
+    io: *TestIO,
+    pool: *TestConnection.Pool,
+    fd: TestIO.fd_t,
+    ctx: *anyopaque,
+    on_frame_fn: *const fn (*anyopaque, u8, []const u8) void,
+) void {
     conn.state = .closed;
     conn.recv_message = null;
     conn.init(io, pool, fd, ctx, on_frame_fn, null);
@@ -1083,6 +1173,7 @@ test "Connection: send and receive a frame" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1093,7 +1184,7 @@ test "Connection: send and receive a frame" {
     const payload = "hello, message bus!";
     var frame_buf: [1024]u8 = undefined;
     const frame = test_build_frame(&frame_buf, payload);
-    const written = posix.send(client_fd, frame, 0) catch unreachable;
+    const written = posix.sendto(client_fd, frame, 0, null, 0) catch unreachable;
     assert(written == frame.len);
 
     TestIO.tick(&conn.recv_completion);
@@ -1111,6 +1202,7 @@ test "Connection: send queue delivers multiple frames in order" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1157,6 +1249,7 @@ test "Connection: CRC mismatch terminates" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1167,7 +1260,7 @@ test "Connection: CRC mismatch terminates" {
     var frame_buf: [1024]u8 = undefined;
     const frame = test_build_frame(&frame_buf, "corrupted");
     frame_buf[4] ^= 0x01;
-    const written = posix.send(client_fd, frame, 0) catch unreachable;
+    const written = posix.sendto(client_fd, frame, 0, null, 0) catch unreachable;
     assert(written == frame.len);
 
     TestIO.tick(&conn.recv_completion);
@@ -1181,6 +1274,7 @@ test "Connection: orderly shutdown (0 bytes)" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1198,6 +1292,7 @@ test "Connection: backpressure suspend and resume" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1210,7 +1305,7 @@ test "Connection: backpressure suspend and resume" {
         fn on_frame(ctx_ptr: *anyopaque, _: u8, frame: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             const i = self.frame_count;
-            @memcpy(self.frame_bufs[i][0..frame.len], frame);
+            stdx.copy_disjoint(.exact, u8, self.frame_bufs[i][0..frame.len], frame);
             self.frames[i] = self.frame_bufs[i][0..frame.len];
             self.frame_count += 1;
             if (self.frame_count == 1) {
@@ -1232,8 +1327,8 @@ test "Connection: backpressure suspend and resume" {
 
     var buf1: [1024]u8 = undefined;
     var buf2: [1024]u8 = undefined;
-    _ = posix.send(client_fd, test_build_frame(&buf1, "first"), 0) catch unreachable;
-    _ = posix.send(client_fd, test_build_frame(&buf2, "second"), 0) catch unreachable;
+    _ = posix.sendto(client_fd, test_build_frame(&buf1, "first"), 0, null, 0) catch unreachable;
+    _ = posix.sendto(client_fd, test_build_frame(&buf2, "second"), 0, null, 0) catch unreachable;
 
     TestIO.tick(&conn.recv_completion);
 
@@ -1261,6 +1356,7 @@ test "Connection: send_message zero-copy path" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1271,7 +1367,12 @@ test "Connection: send_message zero-copy path" {
     // Zero-copy: get message from pool, build payload directly, send.
     const message = pool.get_message();
     const payload = "zero-copy!";
-    @memcpy(message.buffer[TestConnection.frame_header_size..][0..payload.len], payload);
+    stdx.copy_disjoint(
+        .exact,
+        u8,
+        message.buffer[TestConnection.frame_header_size..][0..payload.len],
+        payload,
+    );
     conn.send_message(message, payload.len);
 
     // Read from client side and verify.
@@ -1324,6 +1425,7 @@ test "Connection: re-entrancy — send_frame from on_frame" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1355,7 +1457,7 @@ test "Connection: re-entrancy — send_frame from on_frame" {
     const payload = "request";
     var frame_buf: [1024]u8 = undefined;
     const frame = test_build_frame(&frame_buf, payload);
-    const written = posix.send(client_fd, frame, 0) catch unreachable;
+    const written = posix.sendto(client_fd, frame, 0, null, 0) catch unreachable;
     assert(written == frame.len);
 
     // Tick recv — delivers the frame, on_frame sends a reply.
@@ -1391,6 +1493,7 @@ test "Connection: re-entrancy — terminate from on_frame" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 
@@ -1418,8 +1521,8 @@ test "Connection: re-entrancy — terminate from on_frame" {
     // The second must NOT be delivered (try_drain_recv stops).
     var buf1: [1024]u8 = undefined;
     var buf2: [1024]u8 = undefined;
-    _ = posix.send(client_fd, test_build_frame(&buf1, "first"), 0) catch unreachable;
-    _ = posix.send(client_fd, test_build_frame(&buf2, "second"), 0) catch unreachable;
+    _ = posix.sendto(client_fd, test_build_frame(&buf1, "first"), 0, null, 0) catch unreachable;
+    _ = posix.sendto(client_fd, test_build_frame(&buf2, "second"), 0, null, 0) catch unreachable;
 
     // Tick recv — delivers first frame, on_frame terminates.
     TestIO.tick(&conn.recv_completion);
@@ -1445,6 +1548,7 @@ test "Connection: peer death delivers recv completion within 1 tick" {
     var io = TestIO{};
     var pool = try TestConnection.Pool.init(testing.allocator, 8);
     defer pool.deinit(testing.allocator);
+
     const pair = test_socketpair();
     const client_fd = pair[1];
 

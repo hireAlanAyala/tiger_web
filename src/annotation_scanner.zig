@@ -121,7 +121,8 @@ const PrefetchQuery = struct {
 const ParamSpec = struct {
     source: enum { id, body_field, literal_int, body_json_array },
     field: []const u8, // body field name when source = .body_field or .body_json_array
-    subfield: []const u8 = "", // nested field for body_json_array (e.g., "product_id" from items[].product_id)
+    /// Nested field for body_json_array (e.g. "product_id" from items[].product_id).
+    subfield: []const u8 = "",
     int_val: i64, // value when source = .literal_int
 };
 
@@ -176,7 +177,10 @@ fn comment_prefix(path: []const u8) ?[]const u8 {
 /// Parse an annotation from a line. Returns the phase and operation name,
 /// or null if the line is not a valid annotation.
 /// Format: `{prefix} [{phase}] .{operation}`
-fn parse_annotation(line: []const u8, prefix: []const u8) ?struct { phase: Phase, operation: []const u8 } {
+fn parse_annotation(
+    line: []const u8,
+    prefix: []const u8,
+) ?struct { phase: Phase, operation: []const u8 } {
     var trimmed = line;
     while (trimmed.len > 0 and (trimmed[0] == ' ' or trimmed[0] == '\t')) {
         trimmed = trimmed[1..];
@@ -243,7 +247,10 @@ fn is_empty(line: []const u8) bool {
 /// Parse a match directive from a comment line.
 /// Format: `{prefix} match {METHOD} {/path/pattern}`
 /// Returns null if the line is not a match directive.
-fn parse_match_directive(line: []const u8, prefix: []const u8) ?struct { method: RouteMatch.Method, pattern: []const u8 } {
+fn parse_match_directive(
+    line: []const u8,
+    prefix: []const u8,
+) ?struct { method: RouteMatch.Method, pattern: []const u8 } {
     var trimmed = line;
     while (trimmed.len > 0 and (trimmed[0] == ' ' or trimmed[0] == '\t')) {
         trimmed = trimmed[1..];
@@ -262,13 +269,20 @@ fn parse_match_directive(line: []const u8, prefix: []const u8) ?struct { method:
     // Parse HTTP method.
     const method_end = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
     const method_str = rest[0..method_end];
-    const method: RouteMatch.Method =
-        if (std.ascii.eqlIgnoreCase(method_str, "GET")) .get
-        else if (std.ascii.eqlIgnoreCase(method_str, "POST")) .post
-        else if (std.ascii.eqlIgnoreCase(method_str, "PUT")) .put
-        else if (std.ascii.eqlIgnoreCase(method_str, "DELETE")) .delete
-        else if (std.ascii.eqlIgnoreCase(method_str, "PATCH")) .patch
-        else return null;
+    const method: RouteMatch.Method = parse_method: {
+        const Pair = struct { name: []const u8, method: RouteMatch.Method };
+        const pairs = [_]Pair{
+            .{ .name = "GET", .method = .get },
+            .{ .name = "POST", .method = .post },
+            .{ .name = "PUT", .method = .put },
+            .{ .name = "DELETE", .method = .delete },
+            .{ .name = "PATCH", .method = .patch },
+        };
+        for (pairs) |p| {
+            if (std.ascii.eqlIgnoreCase(method_str, p.name)) break :parse_method p.method;
+        }
+        return null;
+    };
 
     rest = rest[method_end..];
     while (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
@@ -278,8 +292,9 @@ fn parse_match_directive(line: []const u8, prefix: []const u8) ?struct { method:
 
     // Trim trailing whitespace.
     var pattern_end = rest.len;
-    while (pattern_end > 0 and (rest[pattern_end - 1] == ' ' or rest[pattern_end - 1] == '\t' or rest[pattern_end - 1] == '\r')) {
-        pattern_end -= 1;
+    while (pattern_end > 0) : (pattern_end -= 1) {
+        const c = rest[pattern_end - 1];
+        if (c != ' ' and c != '\t' and c != '\r') break;
     }
     if (pattern_end == 0) return null;
 
@@ -329,7 +344,9 @@ fn validate_route_pattern(pattern: []const u8) ?[]const u8 {
         if (segment[0] == ':') {
             if (segment.len == 1) return "empty param name after :";
             for (segment[1..]) |ch| {
-                if (!std.ascii.isAlphanumeric(ch) and ch != '_') return "invalid character in param name";
+                if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
+                    return "invalid character in param name";
+                }
             }
         }
 
@@ -342,7 +359,10 @@ fn validate_route_pattern(pattern: []const u8) ?[]const u8 {
 /// Map internal phase names back to user-facing names for error messages.
 /// Parse `// @param json_array field.subfield` directive.
 /// Returns field and subfield, or null if not a param directive.
-fn parse_param_directive(line: []const u8, prefix: []const u8) ?struct { field: []const u8, subfield: []const u8 } {
+fn parse_param_directive(
+    line: []const u8,
+    prefix: []const u8,
+) ?struct { field: []const u8, subfield: []const u8 } {
     const trimmed = std.mem.trimLeft(u8, line, " \t");
     if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
     const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
@@ -351,7 +371,11 @@ fn parse_param_directive(line: []const u8, prefix: []const u8) ?struct { field: 
 
     // Parse: json_array field.subfield
     if (!std.mem.startsWith(u8, rest, "json_array ")) return null;
-    const spec = std.mem.trimRight(u8, std.mem.trimLeft(u8, rest["json_array ".len..], " \t"), " \t\r");
+    const spec = std.mem.trimRight(
+        u8,
+        std.mem.trimLeft(u8, rest["json_array ".len..], " \t"),
+        " \t\r",
+    );
 
     // Split field.subfield
     const dot = std.mem.indexOfScalar(u8, spec, '.') orelse return null;
@@ -599,14 +623,18 @@ fn extract_statuses_from_body(
                     var name_end = name_start;
                     while (name_end < content.len) {
                         if (is_terminator(content[name_end], pat.terminators)) break;
-                        if (!std.ascii.isAlphanumeric(content[name_end]) and content[name_end] != '_') break;
+                        const c = content[name_end];
+                        if (!std.ascii.isAlphanumeric(c) and c != '_') break;
                         name_end += 1;
                     }
                     if (name_end > name_start) {
                         // If pattern has a suffix, verify it follows the identifier.
                         if (pat.suffix) |suffix| {
                             var check = name_end;
-                            while (check < content.len and (content[check] == ' ' or content[check] == '\t')) check += 1;
+                            while (check < content.len) : (check += 1) {
+                                const c = content[check];
+                                if (c != ' ' and c != '\t') break;
+                            }
                             if (check + suffix.len <= content.len and
                                 std.mem.eql(u8, content[check..][0..suffix.len], suffix))
                             {
@@ -626,7 +654,7 @@ fn extract_statuses_from_body(
 }
 
 /// Extract statuses from a handle() body. Always includes "ok" because
-/// HandlerContext defaults status to .ok — the variant must exist.
+/// HandlerContextType defaults status to .ok — the variant must exist.
 /// Bodyless handles (read-only) return only ok, set by the caller.
 fn extract_statuses_from_handle(
     content: []const u8,
@@ -668,7 +696,8 @@ fn scan_file_content(
     var prev_annotation: ?struct { phase: Phase, operation: []const u8, line: u32 } = null;
     var pending_match: ?RouteMatch = null;
     var pending_id_field: ?[]const u8 = null; // [worker] // id field_name
-    var pending_params: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints;
+    var pending_params: [max_annotation_param_hints]?ParamHint =
+        .{null} ** max_annotation_param_hints;
     var pending_param_count: u8 = 0;
 
     while (lines.next()) |line| {
@@ -683,10 +712,16 @@ fn scan_file_content(
                     if (ann.phase == .translate and next_ann == null) {
                         if (parse_match_directive(line, prefix)) |m| {
                             if (pending_match != null) {
-                                try stderr.print("error: {s}:{d}: duplicate match directive for [route] .{s}\n", .{ path, line_num, ann.operation });
+                                try stderr.print(
+                                    "error: {s}:{d}: duplicate match directive for [route] .{s}\n",
+                                    .{ path, line_num, ann.operation },
+                                );
                                 errors += 1;
                             } else if (validate_route_pattern(m.pattern)) |err| {
-                                try stderr.print("error: {s}:{d}: invalid route pattern '{s}': {s}\n", .{ path, line_num, m.pattern, err });
+                                try stderr.print(
+                                    "error: {s}:{d}: invalid route pattern '{s}': {s}\n",
+                                    .{ path, line_num, m.pattern, err },
+                                );
                                 errors += 1;
                             } else {
                                 pending_match = .{
@@ -702,8 +737,13 @@ fn scan_file_content(
                         // Only valid after `// match`. Multiple allowed.
                         if (pending_match != null) {
                             if (parse_query_directive(line, prefix)) |name| {
-                                if (pending_match.?.query_params.len >= RouteMatch.max_query_params) {
-                                    try stderr.print("error: {s}:{d}: too many query params (max {d})\n", .{ path, line_num, RouteMatch.max_query_params });
+                                const qp_full = pending_match.?.query_params.len >=
+                                    RouteMatch.max_query_params;
+                                if (qp_full) {
+                                    try stderr.print(
+                                        "error: {s}:{d}: too many query params (max {d})\n",
+                                        .{ path, line_num, RouteMatch.max_query_params },
+                                    );
                                     errors += 1;
                                 } else {
                                     pending_match.?.query_params.add(try allocator.dupe(u8, name));
@@ -733,7 +773,10 @@ fn scan_file_content(
                     if (ann.phase == .worker and next_ann == null) {
                         if (parse_id_directive(line, prefix)) |id_field| {
                             if (pending_id_field != null) {
-                                try stderr.print("error: {s}:{d}: duplicate id directive for [worker] .{s}\n", .{ path, line_num, ann.operation });
+                                try stderr.print(
+                                    "error: {s}:{d}: duplicate id directive for [worker] .{s}\n",
+                                    .{ path, line_num, ann.operation },
+                                );
                                 errors += 1;
                             } else {
                                 pending_id_field = try allocator.dupe(u8, id_field);
@@ -745,7 +788,11 @@ fn scan_file_content(
                     // `// match` on non-route phases is an error.
                     if (ann.phase != .translate and ann.phase != .worker and next_ann == null) {
                         if (parse_match_directive(line, prefix) != null) {
-                            try stderr.print("error: {s}:{d}: match directive only valid after [route], not [{s}]\n", .{ path, line_num, user_phase_name(ann.phase) });
+                            try stderr.print(
+                                "error: {s}:{d}: " ++
+                                    "match directive only valid after [route], not [{s}]\n",
+                                .{ path, line_num, user_phase_name(ann.phase) },
+                            );
                             errors += 1;
                             prev_annotation = null;
                             pending_match = null;
@@ -757,7 +804,10 @@ fn scan_file_content(
                     // Other phases without a body are warnings/errors.
                     if (ann.phase == .execute) {
                         if (!is_valid_operation(ann.operation)) {
-                            try stderr.print("error: {s}:{d}: unknown operation '.{s}'\n", .{ path, ann.line, ann.operation });
+                            try stderr.print(
+                                "error: {s}:{d}: unknown operation '.{s}'\n",
+                                .{ path, ann.line, ann.operation },
+                            );
                             errors += 1;
                         } else {
                             try annotations.append(.{
@@ -769,7 +819,10 @@ fn scan_file_content(
                             });
                         }
                     } else if (next_ann == null) {
-                        try stderr.print("warning: {s}:{d}: annotation followed by comment, skipping\n", .{ path, ann.line });
+                        try stderr.print(
+                            "warning: {s}:{d}: annotation followed by comment, skipping\n",
+                            .{ path, ann.line },
+                        );
                     } else {
                         try stderr.print("error: {s}:{d}: [{s}] .{s} requires a function body\n", .{
                             path, ann.line, user_phase_name(ann.phase), ann.operation,
@@ -782,7 +835,11 @@ fn scan_file_content(
                     pending_id_field = null;
 
                     if (next_ann) |na| {
-                        prev_annotation = .{ .phase = na.phase, .operation = na.operation, .line = line_num };
+                        prev_annotation = .{
+                            .phase = na.phase,
+                            .operation = na.operation,
+                            .line = line_num,
+                        };
                     }
                 } else {
                     // Non-empty, non-comment, non-annotation = code. Register.
@@ -813,10 +870,17 @@ fn scan_file_content(
             }
         } else {
             if (parse_annotation(line, prefix)) |ann| {
-                prev_annotation = .{ .phase = ann.phase, .operation = ann.operation, .line = line_num };
+                prev_annotation = .{
+                    .phase = ann.phase,
+                    .operation = ann.operation,
+                    .line = line_num,
+                };
             } else if (parse_match_directive(line, prefix) != null) {
                 // match directive outside any annotation.
-                try stderr.print("error: {s}:{d}: match directive without preceding [route] annotation\n", .{ path, line_num });
+                try stderr.print(
+                    "error: {s}:{d}: match directive without preceding [route] annotation\n",
+                    .{ path, line_num },
+                );
                 errors += 1;
             }
         }
@@ -835,7 +899,10 @@ fn scan_file_content(
                 });
             }
         } else {
-            try stderr.print("warning: {s}:{d}: annotation at end of file, no code follows\n", .{ path, ann.line });
+            try stderr.print(
+                "warning: {s}:{d}: annotation at end of file, no code follows\n",
+                .{ path, ann.line },
+            );
         }
         // Free pending match if it was duped but never stored on an annotation.
         if (pending_match) |rm| rm.deinit(allocator);
@@ -859,6 +926,7 @@ pub const ScanOptions = struct {
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
+
     const allocator = arena.allocator();
 
     var args = std.process.args();
@@ -943,7 +1011,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
             try files.append(.{ .path = path, .content = content });
 
-            const scan_errors = try scan_file_content(allocator, content, prefix, path, &annotations);
+            const scan_errors = try scan_file_content(
+                allocator,
+                content,
+                prefix,
+                path,
+                &annotations,
+            );
             errors += scan_errors;
         }
     }
@@ -952,7 +1026,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     for (annotations.items, 0..) |a, i| {
         for (annotations.items[i + 1 ..]) |b| {
             if (a.phase == b.phase and std.mem.eql(u8, a.operation, b.operation)) {
-                try stderr.print("error: duplicate handler for [{s}] .{s}\n  --> {s}:{d}\n  --> {s}:{d}\n", .{
+                try stderr.print("error: duplicate handler for [{s}] .{s}\n" ++
+                    "  --> {s}:{d}\n  --> {s}:{d}\n", .{
                     user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
                 });
                 errors += 1;
@@ -969,11 +1044,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         const a_match = a.route_match orelse continue;
         for (annotations.items[i + 1 ..]) |b| {
             const b_match = b.route_match orelse continue;
-            if (a_match.method == b_match.method and std.mem.eql(u8, a_match.pattern, b_match.pattern)) {
-                try stderr.print("warning: shared route pattern {s} {s} — handlers must disambiguate\n  --> {s}:{d} (.{s})\n  --> {s}:{d} (.{s})\n", .{
+            const same_method = a_match.method == b_match.method;
+            const same_pattern = std.mem.eql(u8, a_match.pattern, b_match.pattern);
+            if (same_method and same_pattern) {
+                try stderr.print("warning: shared route pattern {s} {s} — " ++
+                    "handlers must disambiguate\n" ++
+                    "  --> {s}:{d} (.{s})\n  --> {s}:{d} (.{s})\n", .{
                     @tagName(a_match.method), a_match.pattern,
-                    a.file, a_match.line, a.operation,
-                    b.file, b_match.line, b.operation,
+                    a.file,                   a_match.line,
+                    a.operation,              b.file,
+                    b_match.line,             b.operation,
                 });
             }
         }
@@ -990,6 +1070,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // Collect all unique operation names from annotations.
     var all_ops = std.StringHashMap(bool).init(allocator); // value = is_worker
     defer all_ops.deinit();
+
     for (annotations.items) |ann| {
         if (ann.phase == .worker) {
             try all_ops.put(ann.operation, true);
@@ -1016,7 +1097,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     }
                 }
                 if (!found) {
-                    try stderr.print("error: worker .{s} missing [{s}] phase\n", .{ op, user_phase_name(phase) });
+                    try stderr.print(
+                        "error: worker .{s} missing [{s}] phase\n",
+                        .{ op, user_phase_name(phase) },
+                    );
                     errors += 1;
                 }
             }
@@ -1032,7 +1116,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     }
                 }
                 if (!found) {
-                    try stderr.print("error: missing handler for [{s}] .{s}\n", .{ user_phase_name(phase), op });
+                    try stderr.print(
+                        "error: missing handler for [{s}] .{s}\n",
+                        .{ user_phase_name(phase), op },
+                    );
                     errors += 1;
                 }
             }
@@ -1068,7 +1155,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
         } else unreachable;
 
-        const handle_statuses = extract_statuses_from_handle(content, ann.line, adapter.handle_patterns);
+        const handle_statuses = extract_statuses_from_handle(
+            content,
+            ann.line,
+            adapter.handle_patterns,
+        );
         try op_statuses.append(.{ .operation = ann.operation, .statuses = handle_statuses });
 
         // Single-status handlers (just ok) don't need a switch in render —
@@ -1088,7 +1179,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         } else unreachable;
 
         const render_adapter = find_adapter(render_ann.file) orelse continue;
-        const render_statuses = extract_statuses_from_body(render_content, render_ann.line, render_adapter.render_patterns);
+        const render_statuses = extract_statuses_from_body(
+            render_content,
+            render_ann.line,
+            render_adapter.render_patterns,
+        );
 
         // Check: every handle status must be handled in render.
         for (handle_statuses.slice()) |status| {
@@ -1155,14 +1250,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
                     if (!sql_starts_with_select(sql)) {
-                        try stderr.print("error: {s}:{d}: [prefetch] .{s} SQL must be SELECT: \"{s}...\"\n", .{
+                        try stderr.print("error: {s}:{d}: [prefetch] .{s} " ++
+                            "SQL must be SELECT: \"{s}...\"\n", .{
                             ann.file, ann.line, ann.operation, sql_preview(sql),
                         });
                         errors += 1;
                     }
                 }
                 if (!found_sql and body_references_sql(body, .prefetch)) {
-                    try stderr.print("warning: {s}:{d}: [prefetch] .{s} has SQL reference but no string literal — cannot validate\n", .{
+                    try stderr.print("warning: {s}:{d}: [prefetch] .{s} has SQL reference " ++
+                        "but no string literal — cannot validate\n", .{
                         ann.file, ann.line, ann.operation,
                     });
                 }
@@ -1172,20 +1269,30 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 // If extraction fails → 2-RT fallback (sidecar declares SQL at runtime).
                 // No error, no annotation needed — automatic detection.
                 if (found_sql) {
-                    if (extract_prefetch_queries(allocator, body, quote, ann.param_hints, ann.param_hint_count)) |pqs| {
+                    const pqs_opt = extract_prefetch_queries(
+                        allocator,
+                        body,
+                        quote,
+                        ann.param_hints,
+                        ann.param_hint_count,
+                    );
+                    if (pqs_opt) |pqs| {
                         for (annotations.items) |*a| {
-                            if (a.phase == .prefetch and std.mem.eql(u8, a.operation, ann.operation)) {
+                            const same_op = std.mem.eql(u8, a.operation, ann.operation);
+                            if (a.phase == .prefetch and same_op) {
                                 a.prefetch_queries = pqs;
                                 break;
                             }
                         }
                     } else {
-                        try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch (SQL not statically extractable)\n", .{
+                        try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch " ++
+                            "(SQL not statically extractable)\n", .{
                             ann.file, ann.line, ann.operation,
                         });
                         // Mark extraction as failed so emitter uses null (2-RT).
                         for (annotations.items) |*a| {
-                            if (a.phase == .prefetch and std.mem.eql(u8, a.operation, ann.operation)) {
+                            const same_op = std.mem.eql(u8, a.operation, ann.operation);
+                            if (a.phase == .prefetch and same_op) {
                                 a.extraction_failed = true;
                                 break;
                             }
@@ -1199,14 +1306,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
                     if (!sql_starts_with_write(sql)) {
-                        try stderr.print("error: {s}:{d}: [handle] .{s} SQL must be INSERT/UPDATE/DELETE: \"{s}...\"\n", .{
+                        try stderr.print("error: {s}:{d}: [handle] .{s} " ++
+                            "SQL must be INSERT/UPDATE/DELETE: \"{s}...\"\n", .{
                             ann.file, ann.line, ann.operation, sql_preview(sql),
                         });
                         errors += 1;
                     }
                 }
                 if (!found_sql and body_references_sql(body, .execute)) {
-                    try stderr.print("warning: {s}:{d}: [handle] .{s} has execute() call but no SQL string literal — cannot validate\n", .{
+                    try stderr.print("warning: {s}:{d}: [handle] .{s} has execute() call " ++
+                        "but no SQL string literal — cannot validate\n", .{
                         ann.file, ann.line, ann.operation,
                     });
                 }
@@ -1217,14 +1326,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
                     if (!sql_starts_with_select(sql)) {
-                        try stderr.print("error: {s}:{d}: [render] .{s} SQL must be SELECT: \"{s}...\"\n", .{
+                        try stderr.print("error: {s}:{d}: [render] .{s} " ++
+                            "SQL must be SELECT: \"{s}...\"\n", .{
                             ann.file, ann.line, ann.operation, sql_preview(sql),
                         });
                         errors += 1;
                     }
                 }
                 if (!found_sql and body_references_sql(body, .render)) {
-                    try stderr.print("warning: {s}:{d}: [render] .{s} has SQL reference but no string literal — cannot validate\n", .{
+                    try stderr.print("warning: {s}:{d}: [render] .{s} has SQL reference " ++
+                        "but no string literal — cannot validate\n", .{
                         ann.file, ann.line, ann.operation,
                     });
                 }
@@ -1244,7 +1355,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // Generate operations enum from registry + discovered annotations.
     if (operations_zig_path != null or registry_path != null) {
-        try generate_operations(allocator, annotations.items, registry_path, operations_zig_path, stdout);
+        try generate_operations(
+            allocator,
+            annotations.items,
+            registry_path,
+            operations_zig_path,
+            stdout,
+        );
     }
 
     // Write manifest if requested.
@@ -1328,7 +1445,12 @@ const SqlStringIterator = struct {
     fn next(self: *SqlStringIterator) ?[]const u8 {
         while (self.pos < self.body.len) {
             // Find next quote.
-            const start = std.mem.indexOfScalarPos(u8, self.body, self.pos, self.quote) orelse return null;
+            const start = std.mem.indexOfScalarPos(
+                u8,
+                self.body,
+                self.pos,
+                self.quote,
+            ) orelse return null;
             self.pos = start + 1;
 
             // Find closing quote (skip escaped quotes).
@@ -1358,7 +1480,10 @@ const SqlStringIterator = struct {
 fn sql_first_keyword(sql: []const u8) ?[]const u8 {
     // Skip leading whitespace.
     var start: usize = 0;
-    while (start < sql.len and (sql[start] == ' ' or sql[start] == '\t' or sql[start] == '\n')) start += 1;
+    while (start < sql.len) : (start += 1) {
+        const c = sql[start];
+        if (c != ' ' and c != '\t' and c != '\n') break;
+    }
     if (start >= sql.len) return null;
 
     // Find end of first word.
@@ -1369,7 +1494,10 @@ fn sql_first_keyword(sql: []const u8) ?[]const u8 {
 
 /// Check if a word is a known SQL keyword (case-insensitive).
 fn is_sql_keyword(word: []const u8) bool {
-    const keywords = [_][]const u8{ "SELECT", "INSERT", "UPDATE", "DELETE", "select", "insert", "update", "delete" };
+    const keywords = [_][]const u8{
+        "SELECT", "INSERT", "UPDATE", "DELETE",
+        "select", "insert", "update", "delete",
+    };
     for (keywords) |kw| {
         if (std.ascii.eqlIgnoreCase(word, kw)) return true;
     }
@@ -1450,7 +1578,10 @@ fn extract_prefetch_queries(
         const sql_start = std.mem.indexOfScalarPos(u8, body, pos, quote) orelse return null;
         var sql_end = sql_start + 1;
         while (sql_end < body.len) : (sql_end += 1) {
-            if (body[sql_end] == '\\') { sql_end += 1; continue; }
+            if (body[sql_end] == '\\') {
+                sql_end += 1;
+                continue;
+            }
             if (body[sql_end] == quote) break;
         }
         if (sql_end >= body.len) return null;
@@ -1462,7 +1593,14 @@ fn extract_prefetch_queries(
 
         // Extract params — everything between the SQL closing quote and the
         // closing ) of the db.query() call. Skip the comma after the SQL string.
-        const params = extract_param_specs(allocator, body, pos, quote, param_hints, hint_count) orelse return null;
+        const params = extract_param_specs(
+            allocator,
+            body,
+            pos,
+            quote,
+            param_hints,
+            hint_count,
+        ) orelse return null;
         pos = params.end_pos;
 
         queries[query_count] = .{
@@ -1573,7 +1711,12 @@ fn extract_param_specs(
                 if (param_hints[count]) |hint| {
                     switch (hint.source) {
                         .json_array => {
-                            specs[count] = .{ .source = .body_json_array, .field = hint.field, .subfield = hint.subfield, .int_val = 0 };
+                            specs[count] = .{
+                                .source = .body_json_array,
+                                .field = hint.field,
+                                .subfield = hint.subfield,
+                                .int_val = 0,
+                            };
                         },
                     }
                 } else return null;
@@ -1597,7 +1740,10 @@ fn parse_int_literal(s: []const u8) ?i64 {
     var val: i64 = 0;
     var neg = false;
     var i: usize = 0;
-    if (s[0] == '-') { neg = true; i = 1; }
+    if (s[0] == '-') {
+        neg = true;
+        i = 1;
+    }
     if (i >= s.len) return null;
     while (i < s.len) : (i += 1) {
         if (s[i] < '0' or s[i] > '9') return null;
@@ -1625,13 +1771,17 @@ fn extract_return_keys(body: []const u8, expected_count: usize) ?[max_prefetch_q
     // Parse keys: `key1: expr, key2: expr`.
     while (pos < body.len and count < max_prefetch_queries) {
         // Skip whitespace.
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\n' or body[pos] == '\r')) pos += 1;
+        while (pos < body.len) : (pos += 1) {
+            const c = body[pos];
+            if (c != ' ' and c != '\t' and c != '\n' and c != '\r') break;
+        }
         if (pos >= body.len or body[pos] == '}') break;
 
         // Read identifier — stop at `:`, `,`, `}`, space, or newline.
         const key_start = pos;
         while (pos < body.len and body[pos] != ':' and body[pos] != ',' and
-            body[pos] != '}' and body[pos] != ' ' and body[pos] != '\n' and body[pos] != '\r') pos += 1;
+            body[pos] != '}' and body[pos] != ' ' and
+            body[pos] != '\n' and body[pos] != '\r') pos += 1;
         if (pos == key_start) return null;
 
         keys[count] = body[key_start..pos];
@@ -1690,9 +1840,11 @@ fn generate_operations(
     operations_zig_path: ?[]const u8,
     stdout: anytype,
 ) !void {
-    // Collect unique operation names from annotations (excluding worker phase — those are worker function names, not operations).
+    // Collect unique operation names from annotations (excluding worker
+    // phase — those are worker function names, not operations).
     var op_set = std.StringHashMap(void).init(allocator);
     defer op_set.deinit();
+
     for (annotations) |ann| {
         if (ann.phase == .worker) {
             // Worker operations are discovered from [handle]/[render]
@@ -1707,6 +1859,7 @@ fn generate_operations(
     // Load existing registry.
     var registry = std.ArrayList(RegistryEntry).init(allocator);
     defer registry.deinit();
+
     var next_value: u8 = 1; // 0 is reserved for root
 
     if (registry_path) |path| {
@@ -1714,11 +1867,14 @@ fn generate_operations(
         if (reg_content.len > 0) {
             var parsed = try std.json.parseFromSlice(std.json.Value, allocator, reg_content, .{});
             defer parsed.deinit();
+
             if (parsed.value == .object) {
                 var it = parsed.value.object.iterator();
                 while (it.next()) |entry| {
                     const val: u8 = @intCast(entry.value_ptr.integer);
-                    try registry.append(.{ .name = try allocator.dupe(u8, entry.key_ptr.*), .value = val });
+                    try registry.append(
+                        .{ .name = try allocator.dupe(u8, entry.key_ptr.*), .value = val },
+                    );
                     if (val >= next_value) next_value = val + 1;
                 }
             }
@@ -1728,7 +1884,10 @@ fn generate_operations(
     // Ensure root is in registry.
     var has_root = false;
     for (registry.items) |r| {
-        if (std.mem.eql(u8, r.name, "root")) { has_root = true; break; }
+        if (std.mem.eql(u8, r.name, "root")) {
+            has_root = true;
+            break;
+        }
     }
     if (!has_root) {
         try registry.append(.{ .name = "root", .value = 0 });
@@ -1740,11 +1899,17 @@ fn generate_operations(
         const name = entry.key_ptr.*;
         var found = false;
         for (registry.items) |r| {
-            if (std.mem.eql(u8, r.name, name)) { found = true; break; }
+            if (std.mem.eql(u8, r.name, name)) {
+                found = true;
+                break;
+            }
         }
         if (!found) {
             try registry.append(.{ .name = try allocator.dupe(u8, name), .value = next_value });
-            try stdout.print("note: new operation '.{s}' assigned value {d}\n", .{ name, next_value });
+            try stdout.print(
+                "note: new operation '.{s}' assigned value {d}\n",
+                .{ name, next_value },
+            );
             next_value += 1;
         }
     }
@@ -1803,6 +1968,7 @@ fn generate_operations(
 
         const file = try std.fs.cwd().createFile(path, .{});
         defer file.close();
+
         try file.writeAll(buf.items);
         try stdout.print("Operations: {s}\n", .{path});
     }
@@ -1820,6 +1986,7 @@ fn generate_operations(
 
         const file = try std.fs.cwd().createFile(path, .{});
         defer file.close();
+
         try file.writeAll(buf.items);
     }
 }
@@ -1855,7 +2022,8 @@ fn emit_manifest(
         // `git diff --exit-code` drift check. Codegen locates function
         // bodies by searching for the `// [phase] .operation` annotation
         // marker, which is stable under line-number drift.
-        try w.print("    {{ \"phase\": \"{s}\", \"operation\": \"{s}\", \"file\": \"{s}\", \"has_body\": {s}", .{
+        try w.print("    {{ \"phase\": \"{s}\", \"operation\": \"{s}\", " ++
+            "\"file\": \"{s}\", \"has_body\": {s}", .{
             @tagName(ann.phase), ann.operation, ann.file, if (ann.has_body) "true" else "false",
         });
 
@@ -1901,6 +2069,7 @@ fn emit_manifest(
 
     const file = try std.fs.cwd().createFile(out_path, .{});
     defer file.close();
+
     try file.writeAll(buf.items);
 }
 
@@ -1944,7 +2113,8 @@ fn emit_routes_zig(
             // Count literal segments (non-param). More literals = more specific.
             if (std.mem.eql(u8, pattern, "/")) return 0;
             var score: u32 = 0;
-            var rest: []const u8 = if (pattern.len > 0 and pattern[0] == '/') pattern[1..] else pattern;
+            const has_leading_slash = pattern.len > 0 and pattern[0] == '/';
+            var rest: []const u8 = if (has_leading_slash) pattern[1..] else pattern;
             while (rest.len > 0) {
                 const slash = std.mem.indexOfScalar(u8, rest, '/');
                 const seg = if (slash) |s| rest[0..s] else rest;
@@ -1990,7 +2160,8 @@ fn emit_routes_zig(
     );
 
     for (routes.items) |route| {
-        try w.print("    .{{ .operation = .{s}, .method = .{s}, .pattern = \"{s}\", .query_params = &.{{", .{
+        try w.print("    .{{ .operation = .{s}, .method = .{s}, " ++
+            ".pattern = \"{s}\", .query_params = &.{{", .{
             route.operation, route.method, route.pattern,
         });
         for (route.query_params.names[0..route.query_params.len], 0..) |name, qi| {
@@ -2050,6 +2221,7 @@ fn emit_routes_zig(
 
     const file = try std.fs.cwd().createFile(out_path, .{});
     defer file.close();
+
     try file.writeAll(buf.items);
 }
 
@@ -2082,6 +2254,7 @@ fn emit_handlers_zig(
 
     var buf = std.ArrayList(u8).init(allocator);
     defer buf.deinit();
+
     const w = buf.writer();
 
     try w.writeAll(
@@ -2152,7 +2325,10 @@ fn emit_handlers_zig(
         } else null;
         if (info) |op| {
             if (op.is_zig) {
-                try w.print("        .{s} => prefetch_one(@import(\"../{s}\"), .{s}, ro, msg),\n", .{ op_name, op.file, op_name });
+                try w.print(
+                    "        .{s} => prefetch_one(@import(\"../{s}\"), .{s}, ro, msg),\n",
+                    .{ op_name, op.file, op_name },
+                );
             } else {
                 try w.print("        .{s} => null,\n", .{op_name});
             }
@@ -2187,7 +2363,10 @@ fn emit_handlers_zig(
         } else null;
         if (info) |op| {
             if (op.is_zig) {
-                try w.print("        .{s} => execute_one(@import(\"../{s}\"), .{s}, cache, msg, fw, db),\n", .{ op_name, op.file, op_name });
+                try w.print(
+                    "        .{s} => execute_one(@import(\"../{s}\"), .{s}, cache, msg, fw, db),\n",
+                    .{ op_name, op.file, op_name },
+                );
             } else {
                 try w.print("        .{s} => unreachable,\n", .{op_name});
             }
@@ -2224,7 +2403,11 @@ fn emit_handlers_zig(
         } else null;
         if (info) |op| {
             if (op.is_zig) {
-                try w.print("        .{s} => render_one(@import(\"../{s}\"), .{s}, cache, status, fw, render_buf, storage),\n", .{ op_name, op.file, op_name });
+                try w.print(
+                    "        .{s} => render_one(@import(\"../{s}\"), " ++
+                        ".{s}, cache, status, fw, render_buf, storage),\n",
+                    .{ op_name, op.file, op_name },
+                );
             } else {
                 try w.print("        .{s} => unreachable,\n", .{op_name});
             }
@@ -2331,6 +2514,7 @@ fn emit_handlers_zig(
 
     const file = try std.fs.cwd().createFile(out_path, .{});
     defer file.close();
+
     try file.writeAll(buf.items);
 }
 
@@ -2344,6 +2528,7 @@ fn emit_prefetch_zig(
 ) !void {
     var buf = std.ArrayList(u8).init(allocator);
     defer buf.deinit();
+
     const w = buf.writer();
 
     try w.writeAll(
@@ -2442,10 +2627,23 @@ fn emit_prefetch_zig(
                 for (q.params, 0..) |p, pi| {
                     if (pi > 0) try w.print(", ", .{});
                     switch (p.source) {
-                        .id => try w.print(".{{ .source = .id, .field = \"\", .int_val = 0 }}", .{}),
-                        .body_field => try w.print(".{{ .source = .body_field, .field = \"{s}\", .int_val = 0 }}", .{p.field}),
-                        .literal_int => try w.print(".{{ .source = .literal_int, .field = \"\", .int_val = {d} }}", .{p.int_val}),
-                        .body_json_array => try w.print(".{{ .source = .body_json_array, .field = \"{s}\", .subfield = \"{s}\", .int_val = 0 }}", .{ p.field, p.subfield }),
+                        .id => try w.print(
+                            ".{{ .source = .id, .field = \"\", .int_val = 0 }}",
+                            .{},
+                        ),
+                        .body_field => try w.print(
+                            ".{{ .source = .body_field, .field = \"{s}\", .int_val = 0 }}",
+                            .{p.field},
+                        ),
+                        .literal_int => try w.print(
+                            ".{{ .source = .literal_int, .field = \"\", .int_val = {d} }}",
+                            .{p.int_val},
+                        ),
+                        .body_json_array => try w.print(
+                            ".{{ .source = .body_json_array, " ++
+                                ".field = \"{s}\", .subfield = \"{s}\", .int_val = 0 }}",
+                            .{ p.field, p.subfield },
+                        ),
                     }
                 }
                 try w.print("}},\n", .{});
@@ -2466,6 +2664,7 @@ fn emit_prefetch_zig(
 
     const file = try std.fs.cwd().createFile(out_path, .{});
     defer file.close();
+
     try file.writeAll(buf.items);
 }
 
@@ -2762,7 +2961,8 @@ test "scan: route with match directive" {
     try std.testing.expect(result.annotations.items[0].has_body);
     try std.testing.expect(result.annotations.items[0].route_match != null);
     try std.testing.expectEqual(result.annotations.items[0].route_match.?.method, .get);
-    try std.testing.expect(std.mem.eql(u8, result.annotations.items[0].route_match.?.pattern, "/products/:id"));
+    const pat = result.annotations.items[0].route_match.?.pattern;
+    try std.testing.expect(std.mem.eql(u8, pat, "/products/:id"));
 }
 
 test "scan: route without match directive" {
@@ -2853,7 +3053,13 @@ test "scan: route with match at EOF does not leak" {
 
 fn test_scan(content: []const u8) !struct { annotations: std.ArrayList(Annotation), errors: u32 } {
     var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
-    const errors = try scan_file_content(std.testing.allocator, content, "//", "test.zig", &annotations);
+    const errors = try scan_file_content(
+        std.testing.allocator,
+        content,
+        "//",
+        "test.zig",
+        &annotations,
+    );
     return .{ .annotations = annotations, .errors = errors };
 }
 
@@ -3155,7 +3361,11 @@ test "integration: extracted handle statuses match declared Status enum" {
         const start_line = handle_line orelse continue;
 
         // Extract statuses from handle body.
-        const extracted = extract_statuses_from_handle(content, start_line, zig_adapter.handle_patterns);
+        const extracted = extract_statuses_from_handle(
+            content,
+            start_line,
+            zig_adapter.handle_patterns,
+        );
 
         // Parse declared Status enum from "pub const Status = enum { ... };".
         var declared = StatusSet{};
@@ -3326,7 +3536,8 @@ test "sql: sql_starts_with_write" {
 
 test "sql: body_references_sql detects execute calls" {
     try std.testing.expect(body_references_sql("db.execute(sql, params)", .execute));
-    try std.testing.expect(!body_references_sql("self.execute(callback)", .execute)); // not db.execute
+    // not db.execute
+    try std.testing.expect(!body_references_sql("self.execute(callback)", .execute));
     try std.testing.expect(!body_references_sql("return \"ok\"", .execute));
     try std.testing.expect(body_references_sql("{ sql: variable }", .prefetch));
     try std.testing.expect(!body_references_sql("return {}", .prefetch));

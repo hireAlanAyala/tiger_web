@@ -24,7 +24,14 @@ pub const IdPools = struct {
 /// if query_raw is called (indicating a test bug).
 pub const DummyStorage = struct {
     pub const QueryMode = enum { query, query_all };
-    pub fn query_raw(_: *const DummyStorage, _: []const u8, _: []const u8, _: u8, _: QueryMode, _: []u8) ?[]const u8 {
+    pub fn query_raw(
+        _: *const DummyStorage,
+        _: []const u8,
+        _: []const u8,
+        _: u8,
+        _: QueryMode,
+        _: []u8,
+    ) ?[]const u8 {
         @panic("DummyStorage.query_raw called — test should not generate QUERY frames");
     }
 };

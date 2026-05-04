@@ -84,7 +84,6 @@ comptime {
 // for recv_buf_max, send_buf_max, max_header_size, body_max. Not duplicated
 // here because http.zig is imported by everything that needs buffer sizes.
 
-
 // ---------------------------------------------------------------------------
 // Auth — cookie signing.
 // ---------------------------------------------------------------------------

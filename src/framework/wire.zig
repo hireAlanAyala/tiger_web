@@ -4,6 +4,7 @@
 //! used over SHM. No app-level imports — safe for standalone framework tests.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 
 pub const CallTag = enum(u8) {
@@ -43,10 +44,10 @@ pub fn build_call(buffer: []u8, request_id: u32, name: []const u8, args: []const
     pos += 4;
     std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(name.len), .big);
     pos += 2;
-    @memcpy(buffer[pos..][0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, buffer[pos..][0..name.len], name);
     pos += name.len;
     if (args.len > 0) {
-        @memcpy(buffer[pos..][0..args.len], args);
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..args.len], args);
         pos += args.len;
     }
 

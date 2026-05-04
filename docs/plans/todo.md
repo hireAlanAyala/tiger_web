@@ -534,3 +534,30 @@ wordpress websites
 jamstack tooling
 
 They cant serve as many req/s or load as fast as they need to due to the stuck ecosystem
+
+
+## Tidy: cleanup complete (2026-05-02)
+
+**Done.** `zig build tidy` exits 0; `zig build ci -- smoke` runs full
+tidy (along with fmt-check, compile-check, scripts compile). Any new
+banned pattern, long line, defer-newline, dead-code declaration,
+type-function-naming violation, or benchmark-discipline regression
+fails CI on the next push.
+
+**Final per-file skips in `src/tidy.zig:tidy_lines`** (all
+TB-shape — match TB's `state_machine_tests.zig` / `vsr.zig` /
+`trace.zig` selective skips):
+
+  - `src/generated/*` — codegen output, not human-edited.
+  - `src/state_machine_test.zig`, `src/sim.zig` — table-test
+    fixtures with intentionally-wide raw literals.
+  - `src/storage.zig`, `src/app.zig` — SQL DDL/DML test fixtures.
+  - `src/sql.zig` — bare table of SQL DDL/DML constants.
+  - `src/handlers/*` — user-space handler code; long lines are SQL
+    strings, db.execute arg tuples, and HTML/CSS templates.
+  - `adapters/*` — protocol adapters with multi-language test fixtures.
+  - `annotation_scanner.zig` raw literals containing `@import(`,
+    `sql:`, or `fn prefetch_one` (Zig + TS scanner test fixtures).
+
+These are bucket-tagged in tidy.zig's `tidy_lines`. Future TB-port
+passes can review them alongside TB's existing skips.

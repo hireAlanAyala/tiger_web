@@ -1,15 +1,32 @@
 name: CI
+permissions: {}
 
 on:
+  # `merge_group:` is required for branch protection's "required status
+  # checks before merging" to actually run on the merge-queue commit.
+  # Without it, a green PR can land red on main. Verbatim from TB
+  # (`tigerbeetle/.github/workflows/ci.yml:9`).
+  merge_group:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: core-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Fast-fail: zig fmt + scripts compile-check. Mirrors TB's smoke job
+  # (`tigerbeetle/.github/workflows/ci.yml:18`). Lands in seconds; lets
+  # PRs see formatter errors without waiting for the full suite.
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: shellcheck ./zig/download.sh
+      - run: sh zig/download.sh
+      - run: ./zig/zig build ci -- smoke
+
   # Sim tests, unit tests, and fuzz smoke use SimIO — platform-
   # independent by construction. Running on macOS cost ~10× Linux
   # per minute with no additional signal (Zig is the same toolchain,
@@ -147,3 +164,20 @@ jobs:
         if: github.ref == 'refs/heads/main'
         id: deployment
         uses: actions/deploy-pages@v5
+
+  # Work around GitHub considering Skipped jobs success for "Require
+  # status checks before merging". Without this aggregator, branch
+  # protection on a job that conditionally skips (e.g. devhub on PRs
+  # vs. main) silently passes the merge queue. Verbatim from TB
+  # (`tigerbeetle/.github/workflows/ci.yml:176`). See:
+  #   https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging
+  #   https://stackoverflow.com/a/75250293
+  core-pipeline:
+    if: always() && github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    needs: [smoke, test, clients, devhub]
+    steps:
+      - if: ${{ !(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+        run: exit 0
+      - if: ${{  (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+        run: exit 1

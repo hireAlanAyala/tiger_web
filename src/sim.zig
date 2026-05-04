@@ -6,19 +6,17 @@
 //! Matches TigerBeetle's seeded unit test pattern.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const message = @import("message.zig");
 const http = @import("framework/http.zig");
-const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const Storage = App.Storage;
 const StateMachine = App.SM;
 const ServerType = @import("framework/server.zig").ServerType;
-const ConnectionType = @import("framework/connection.zig").ConnectionType;
 const marks = @import("framework/marks.zig");
 const PRNG = @import("stdx").PRNG;
 const time_mod = @import("framework/time.zig");
-const TimeSim = time_mod.TimeSim;
 const init_time = time_mod.init_time;
 const Trace = @import("trace.zig");
 const auth = @import("framework/auth.zig");
@@ -37,8 +35,6 @@ test {
 // Keep format_u32 and write_cookie_header available for test code below.
 const format_u32 = sim_io.format_u32;
 const write_cookie_header = sim_io.write_cookie_header;
-
-const log = marks.wrap_log(std.log.scoped(.sim));
 
 const Server = ServerType(App, SimIO, App.Storage);
 const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
@@ -103,16 +99,6 @@ fn body_contains(body: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, body, needle) != null;
 }
 
-fn count_occurrences(haystack: []const u8, needle: []const u8) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
-        count += 1;
-        pos = idx + needle.len;
-    }
-    return count;
-}
-
 /// Cap address space so a runaway test can't eat all system memory.
 /// Matches TB's testing/fuzz.zig limit_ram().
 fn limit_address_space() void {
@@ -125,7 +111,6 @@ fn limit_address_space() void {
 }
 
 const test_uuid1 = "aabbccdd11223344aabbccdd11223344";
-const test_uuid2 = "aabbccdd11223344aabbccdd11223345";
 
 // =====================================================================
 // Infrastructure tests — deterministic replay, connection plumbing
@@ -136,21 +121,30 @@ test "deterministic replay — same seed same result" {
 
     for (0..2) |run| {
         var seed_prng = PRNG.from_seed_testing();
-    var io = SimIO.init(seed_prng.int(u64));
+        var io = SimIO.init(seed_prng.int(u64));
         var storage = try App.Storage.init(":memory:");
         defer storage.deinit();
+
         var sm = StateMachine.init(&storage, 0, test_key);
         var time_sim = init_time(.{});
         var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
         defer tracer.deinit(std.testing.allocator);
-        var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
+
+        var server = try Server.init(
+            std.testing.allocator,
+            &io,
+            &sm,
+            &tracer,
+            1,
+            time_sim.time(),
+            null,
+            .{},
+        );
         server.wire_connections();
         defer server.deinit(std.testing.allocator);
 
         io.connect_client(0, server.listen_fd);
-        io.inject_post(0, "/products",
-            "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}"
-        );
+        io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}");
         const create_resp = run_until_response(&server, &io, 0, 500) orelse
             return error.TestUnexpectedResult;
         try std.testing.expectEqual(create_resp.status_code, 200);
@@ -171,12 +165,23 @@ test "pipelining — back-to-back requests on one connection" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -184,9 +189,7 @@ test "pipelining — back-to-back requests on one connection" {
 
     // Send POST, wait for response, clear, then GET (sequential — Connection: close
     // prevents pipelining).
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"PipeWidget\",\"price_cents\":100}"
-    );
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"PipeWidget\",\"price_cents\":100}");
     const create_resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(create_resp.status_code, 200);
@@ -204,21 +207,30 @@ test "connection drops and reconnects — state machine survives" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
 
     // Create a product before the drop.
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Survivor\",\"price_cents\":100}"
-    );
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Survivor\",\"price_cents\":100}");
     const create_resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(create_resp.status_code, 200);
@@ -245,12 +257,23 @@ test "timeout — partial request triggers close" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -296,12 +319,23 @@ test "mark: disconnect triggers recv peer closed" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -318,21 +352,30 @@ test "mark: send fault triggers send error" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
 
     // Create a product so there's something to GET.
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"TestProduct\",\"price_cents\":100}"
-    );
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"TestProduct\",\"price_cents\":100}");
     _ = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
@@ -350,12 +393,23 @@ test "mark: disconnected client triggers recv close" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -378,12 +432,23 @@ test "mark: garbage bytes trigger invalid HTTP" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -400,12 +465,23 @@ test "mark: unknown route triggers unmapped request" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -416,11 +492,11 @@ test "mark: unknown route triggers unmapped request" {
     var req_buf: [http.recv_buf_max]u8 = undefined;
     var pos: usize = 0;
     const req_line = "GET /unknown HTTP/1.1\r\n";
-    @memcpy(req_buf[pos..][0..req_line.len], req_line);
+    stdx.copy_disjoint(.exact, u8, req_buf[pos..][0..req_line.len], req_line);
     pos += req_line.len;
     pos += write_cookie_header(req_buf[pos..]);
     const end = "\r\n";
-    @memcpy(req_buf[pos..][0..end.len], end);
+    stdx.copy_disjoint(.exact, u8, req_buf[pos..][0..end.len], end);
     pos += end.len;
     io.inject_bytes(0, req_buf[0..pos]);
     run_ticks(&server, &io, 50);
@@ -432,12 +508,23 @@ test "first request without cookie gets identity + Set-Cookie" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -459,12 +546,23 @@ test "request with valid cookie — no Set-Cookie header" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -484,12 +582,23 @@ test "mark: accept failure logs warning" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     // 100% accept fault — try_accept returns null every tick.
@@ -514,21 +623,30 @@ test "storage busy fault — prefetch retries next tick then succeeds" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     // Create a product first (no faults).
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}"
-    );
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}");
     _ = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
@@ -560,12 +678,23 @@ test "storage err fault — renders dashboard page" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -596,12 +725,23 @@ test "concurrent connections — busy client deferred, ready client served" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     // Connect two clients and let them establish.
@@ -610,9 +750,7 @@ test "concurrent connections — busy client deferred, ready client served" {
     run_ticks(&server, &io, 10);
 
     // Create a product (no faults).
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}"
-    );
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}");
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
@@ -645,12 +783,23 @@ test "interleaved writes — update and delete same entity across connections" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     // Connect two clients and let them establish.
@@ -659,18 +808,14 @@ test "interleaved writes — update and delete same entity across connections" {
     run_ticks(&server, &io, 10);
 
     // Create the product first (single client, no race).
-    io.inject_post(0, "/products",
-        "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Original\",\"price_cents\":100}"
-    );
+    io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Original\",\"price_cents\":100}");
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
     // Inject competing writes simultaneously: client 0 updates, client 1 deletes.
     // Partial delivery byte counts determine which completes first — the test
     // must accept either ordering and assert the invariant holds regardless.
-    io.inject_put(0, "/products/" ++ test_uuid1,
-        "{\"name\":\"Updated\",\"version\":1}"
-    );
+    io.inject_put(0, "/products/" ++ test_uuid1, "{\"name\":\"Updated\",\"version\":1}");
     io.inject_delete(1, "/products/" ++ test_uuid1);
 
     // Both should succeed — the product exists when each is prefetched.
@@ -711,12 +856,23 @@ test "two-phase order — create on client 0, complete on client 1" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -724,14 +880,18 @@ test "two-phase order — create on client 0, complete on client 1" {
     run_ticks(&server, &io, 10);
 
     // Create a product.
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
     // Client 0 creates an order.
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":5}]}",
     );
     const create_resp = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
@@ -740,7 +900,9 @@ test "two-phase order — create on client 0, complete on client 1" {
     clear_and_reconnect(&io, &server, 0);
 
     // Client 1 (the "worker") completes the order.
-    io.inject_post(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     const complete_resp = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -760,32 +922,49 @@ test "two-phase order — failed completion restores inventory" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     io.connect_client(1, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":10}]}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
     // Worker reports failure.
-    io.inject_post(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"failed\"}",
     );
     const resp = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -804,25 +983,40 @@ test "two-phase order — completion after timeout expires" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     io.connect_client(1, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":10}]}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
@@ -832,7 +1026,9 @@ test "two-phase order — completion after timeout expires" {
     time_sim.advance(message.order_timeout_seconds + 1);
 
     // Worker tries to complete — order_expired error in the SSE fragment.
-    io.inject_post_datastar(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post_datastar(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     const resp = run_until_close_response(&server, &io, 1, 2000) orelse return error.TestUnexpectedResult;
@@ -851,32 +1047,49 @@ test "two-phase order — idempotent same-result retry" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     io.connect_client(1, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":5}]}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
     // First completion succeeds.
-    io.inject_post(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     const resp1 = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -884,7 +1097,9 @@ test "two-phase order — idempotent same-result retry" {
     clear_and_reconnect(&io, &server, 1);
 
     // Same-result retry is idempotent — returns OK (worker crash recovery).
-    io.inject_post(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     const resp2 = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -902,25 +1117,40 @@ test "two-phase order — poll pending then complete (worker pattern)" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     io.connect_client(1, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":3}]}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
@@ -935,7 +1165,9 @@ test "two-phase order — poll pending then complete (worker pattern)" {
     clear_and_reconnect(&io, &server, 1);
 
     // Worker completes.
-    io.inject_post(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     _ = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -957,12 +1189,23 @@ test "cancel order — client cancels, worker completion rejected" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
@@ -970,13 +1213,17 @@ test "cancel order — client cancels, worker completion rejected" {
     run_ticks(&server, &io, 10);
 
     // Setup: product + order.
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":10}]}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
@@ -990,7 +1237,9 @@ test "cancel order — client cancels, worker completion rejected" {
     clear_and_reconnect(&io, &server, 0);
 
     // Worker tries to complete — rejected (order not pending, error in SSE fragment).
-    io.inject_post_datastar(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post_datastar(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     const complete_resp = run_until_close_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -1009,32 +1258,49 @@ test "cancel order — cancel already confirmed is rejected" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
-    var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 2, time_sim.time(), null, .{});
-        server.wire_connections();
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        2,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
     defer server.deinit(std.testing.allocator);
 
     io.connect_client(0, server.listen_fd);
     io.connect_client(1, server.listen_fd);
     run_ticks(&server, &io, 10);
 
-    io.inject_post(0, "/products",
+    io.inject_post(
+        0,
+        "/products",
         "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
-    io.inject_post(0, "/orders",
+    io.inject_post(
+        0,
+        "/orders",
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":5}]}",
     );
     _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     clear_and_reconnect(&io, &server, 0);
 
     // Worker completes first.
-    io.inject_post(1, "/orders/" ++ test_order_uuid ++ "/complete",
+    io.inject_post(
+        1,
+        "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
     _ = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
@@ -1300,7 +1566,13 @@ const Fuzzer = struct {
         const src_id = self.product_ids[src_idx];
         const dst_id = self.product_ids[dst_idx];
 
-        const path = path_with_two_ids(&self.path_buf, "/products/", src_id, "/transfer-inventory/", dst_id);
+        const path = path_with_two_ids(
+            &self.path_buf,
+            "/products/",
+            src_id,
+            "/transfer-inventory/",
+            dst_id,
+        );
         const qty = prng.range_inclusive(u32, 1, 50);
         const body = self.gen_transfer_body(qty);
         if (prng.boolean()) {
@@ -1393,7 +1665,13 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const col_id = self.pick_known_collection(prng);
         const prod_id = self.pick_known_product(prng);
-        const path = path_with_two_ids(&self.path_buf, "/collections/", col_id, "/products/", prod_id);
+        const path = path_with_two_ids(
+            &self.path_buf,
+            "/collections/",
+            col_id,
+            "/products/",
+            prod_id,
+        );
         if (prng.boolean()) {
             io.inject_bytes(client, build_simple_request_datastar(&self.body_buf, "POST ", path));
             _ = run_until_close_response(server, io, client, 500);
@@ -1410,7 +1688,13 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const col_id = self.pick_known_collection(prng);
         const prod_id = self.pick_known_product(prng);
-        const path = path_with_two_ids(&self.path_buf, "/collections/", col_id, "/products/", prod_id);
+        const path = path_with_two_ids(
+            &self.path_buf,
+            "/collections/",
+            col_id,
+            "/products/",
+            prod_id,
+        );
         if (prng.boolean()) {
             io.inject_bytes(client, build_simple_request_datastar(&self.body_buf, "DELETE ", path));
             _ = run_until_close_response(server, io, client, 500);
@@ -1689,7 +1973,7 @@ const BufWriter = struct {
     pos: usize = 0,
 
     fn raw(self: *BufWriter, s: []const u8) void {
-        @memcpy(self.buf[self.pos..][0..s.len], s);
+        stdx.copy_disjoint(.exact, u8, self.buf[self.pos..][0..s.len], s);
         self.pos += s.len;
     }
 
@@ -1791,6 +2075,7 @@ fn run_fuzz(seed: u64) !void {
         var io = SimIO.init(prng.int(u64));
         var storage = try App.Storage.init(":memory:");
         defer storage.deinit();
+
         var sim_fault_prng = PRNG.from_seed(prng.int(u64));
         App.fault_prng = &sim_fault_prng;
         App.fault_busy_ratio = PRNG.ratio(prng.range_inclusive(u64, 5, 20), 100);
@@ -1799,7 +2084,17 @@ fn run_fuzz(seed: u64) !void {
         var time_sim = init_time(.{});
         var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
         defer tracer.deinit(std.testing.allocator);
-        var server = try Server.init(std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{});
+
+        var server = try Server.init(
+            std.testing.allocator,
+            &io,
+            &sm,
+            &tracer,
+            1,
+            time_sim.time(),
+            null,
+            .{},
+        );
         server.wire_connections();
         defer server.deinit(std.testing.allocator);
 
@@ -1840,4 +2135,3 @@ test "PRNG fuzz — full stack seed 3" {
     var prng = PRNG.from_seed_testing();
     try run_fuzz(0xf003 ^ prng.int(u64));
 }
-

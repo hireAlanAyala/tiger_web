@@ -5,6 +5,7 @@
 //! response fields and calls these functions.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const message = @import("message.zig");
 const protocol = @import("protocol.zig");
@@ -17,34 +18,8 @@ const PRNG = @import("stdx").PRNG;
 const log = marks.wrap_log(std.log.scoped(.app));
 
 // All 24 handler modules — used for PrefetchCache type construction
-// and prefetch/handle/render dispatch. Routing uses the generated route
-// table (generated/routes.generated.zig), not this tuple.
-const handlers = .{
-    @import("handlers/get_product.zig"),
-    @import("handlers/create_product.zig"),
-    @import("handlers/list_products.zig"),
-    @import("handlers/update_product.zig"),
-    @import("handlers/delete_product.zig"),
-    @import("handlers/get_product_inventory.zig"),
-    @import("handlers/search_products.zig"),
-    @import("handlers/transfer_inventory.zig"),
-    @import("handlers/create_collection.zig"),
-    @import("handlers/get_collection.zig"),
-    @import("handlers/list_collections.zig"),
-    @import("handlers/delete_collection.zig"),
-    @import("handlers/add_collection_member.zig"),
-    @import("handlers/remove_collection_member.zig"),
-    @import("handlers/create_order.zig"),
-    @import("handlers/get_order.zig"),
-    @import("handlers/list_orders.zig"),
-    @import("handlers/complete_order.zig"),
-    @import("handlers/cancel_order.zig"),
-    @import("handlers/page_load_dashboard.zig"),
-    @import("handlers/page_load_login.zig"),
-    @import("handlers/request_login_code.zig"),
-    @import("handlers/verify_login_code.zig"),
-    @import("handlers/logout.zig"),
-};
+// Routing uses the generated route table
+// (generated/routes.generated.zig); no top-level handler tuple here.
 
 pub const Message = message.Message;
 pub const MessageResponse = message.MessageResponse;
@@ -108,13 +83,18 @@ pub fn HandlersType(comptime StorageParam: type) type {
         // Adding this type as a field on the SM costs zero bytes.
 
         pub const Cache = PrefetchCache;
-        pub const FwCtx = @import("framework/handler.zig").FrameworkCtx(message.PrefetchIdentity);
+        pub const FwCtx = @import("framework/handler.zig")
+            .FrameworkCtxType(message.PrefetchIdentity);
 
         pub fn is_handler_pending(_: *const @This()) bool {
             return false;
         }
 
-        pub fn handler_prefetch(_: *@This(), storage: *StorageParam, msg: *const Message) ?PrefetchCache {
+        pub fn handler_prefetch(
+            _: *@This(),
+            storage: *StorageParam,
+            msg: *const Message,
+        ) ?PrefetchCache {
             if (fault_prng) |prng| {
                 if (prng.chance(fault_busy_ratio)) {
                     log.mark.debug("storage: busy fault injected", .{});
@@ -125,7 +105,14 @@ pub fn HandlersType(comptime StorageParam: type) type {
             return gen_handlers.dispatch_prefetch(ro, msg);
         }
 
-        pub fn query_dispatch_fn(ctx: *anyopaque, sql: []const u8, params_buf: []const u8, param_count: u8, mode: protocol.QueryMode, out_buf: []u8) ?[]const u8 {
+        pub fn query_dispatch_fn(
+            ctx: *anyopaque,
+            sql: []const u8,
+            params_buf: []const u8,
+            param_count: u8,
+            mode: protocol.QueryMode,
+            out_buf: []u8,
+        ) ?[]const u8 {
             const s: *StorageParam = @ptrCast(@alignCast(ctx));
             const ro = StorageParam.ReadView.init(s);
             return ro.query_raw(sql, params_buf, param_count, mode, out_buf);
@@ -141,7 +128,12 @@ pub fn HandlersType(comptime StorageParam: type) type {
             return gen_handlers.dispatch_execute(cache, msg, fw, db);
         }
 
-        pub fn handler_route(_: *@This(), method: http.Method, raw_path: []const u8, body: []const u8) ?Message {
+        pub fn handler_route(
+            _: *@This(),
+            method: http.Method,
+            raw_path: []const u8,
+            body: []const u8,
+        ) ?Message {
             const parse = @import("framework/parse.zig");
             const gen = @import("generated/routes.generated.zig");
 
@@ -199,8 +191,8 @@ pub fn HandlersType(comptime StorageParam: type) type {
 // and sidecar (external runtime via CALL/RESULT protocol over
 // message bus). Both implement the same Handlers interface.
 //
-// The server resolves HandlersFor(Storage, IO) and passes the concrete
-// Handlers type to HandlersFor(Storage, IO). The SM never
+// The server resolves HandlersForType(Storage, IO) and passes the concrete
+// Handlers type to HandlersForType(Storage, IO). The SM never
 // sees IO — it receives only the resolved Handlers type. This matches
 // TB's pattern: the Replica resolves types, the SM is pure business logic.
 // Tests use SM (native-only alias) — they don't need sidecar.
@@ -208,7 +200,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
 
 /// Construct SM — framework services (auth, transactions).
 /// SM doesn't see handlers or tracer — those are on the server.
-pub fn StateMachineWith(comptime StorageParam: type) type {
+pub fn StateMachineWithType(comptime StorageParam: type) type {
     return state_machine.StateMachineType(StorageParam);
 }
 
@@ -226,7 +218,7 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 /// Resolve the Handlers type based on sidecar_enabled.
 /// Native path: full handler dispatch (route/prefetch/execute/render).
 /// Sidecar path: no-op stub — all dispatch goes through ShmDispatch.
-pub fn HandlersFor(comptime StorageParam: type, comptime IOParam: type) type {
+pub fn HandlersForType(comptime StorageParam: type, comptime IOParam: type) type {
     _ = IOParam;
     if (sidecar_enabled) return SidecarHandlersStub;
     const H = HandlersType(StorageParam);
@@ -240,7 +232,7 @@ pub fn HandlersFor(comptime StorageParam: type, comptime IOParam: type) type {
 /// handler methods even though the SHM path never calls them.
 const SidecarHandlersStub = struct {
     pub const Cache = void;
-    pub const FwCtx = @import("framework/handler.zig").FrameworkCtx(message.PrefetchIdentity);
+    pub const FwCtx = @import("framework/handler.zig").FrameworkCtxType(message.PrefetchIdentity);
 
     connection_index: u8 = 0,
 
@@ -259,13 +251,34 @@ const SidecarHandlersStub = struct {
     pub fn handler_prefetch(_: *@This(), _: anytype, _: *const Message) ?Cache {
         unreachable;
     }
-    pub fn handler_execute(_: *@This(), _: Cache, _: Message, _: FwCtx, _: anytype) state_machine.HandleResult {
+    pub fn handler_execute(
+        _: *@This(),
+        _: Cache,
+        _: Message,
+        _: FwCtx,
+        _: anytype,
+    ) state_machine.HandleResult {
         unreachable;
     }
-    pub fn handler_render(_: *@This(), _: Cache, _: Operation, _: message.Status, _: FwCtx, _: []u8, _: anytype) ?[]const u8 {
+    pub fn handler_render(
+        _: *@This(),
+        _: Cache,
+        _: Operation,
+        _: message.Status,
+        _: FwCtx,
+        _: []u8,
+        _: anytype,
+    ) ?[]const u8 {
         unreachable;
     }
-    pub fn query_dispatch_fn(_: *anyopaque, _: []const u8, _: []const u8, _: u8, _: protocol.QueryMode, _: []u8) ?[]const u8 {
+    pub fn query_dispatch_fn(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: u8,
+        _: protocol.QueryMode,
+        _: []u8,
+    ) ?[]const u8 {
         unreachable;
     }
 };
@@ -330,7 +343,7 @@ pub fn translate(method: http.Method, raw_path: []const u8, body: []const u8) ?M
 // Split into two phases matching the SM's prefetch/commit lifecycle:
 // - dispatch_prefetch: calls handler.prefetch() via ReadOnlyStorage,
 //   returns ?PrefetchCache (null = busy).
-// - dispatch_execute: unpacks PrefetchCache, constructs HandlerContext,
+// - dispatch_execute: unpacks PrefetchCache, constructs HandlerContextType,
 //   calls handler.handle(), applies writes via callback.
 //
 // The SM owns the cross-cutting concerns (auth, tracer).
@@ -338,7 +351,6 @@ pub fn translate(method: http.Method, raw_path: []const u8, body: []const u8) ?M
 // Render scratch buffer — module-level, single-threaded. Used by the
 // full-page path to avoid aliasing between render output and send_buf.
 pub var render_scratch_buf: [http.send_buf_max]u8 = undefined;
-
 
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
@@ -412,7 +424,12 @@ pub fn encode_response(
                 ") — reduce items per page or shrink templates");
         }
         if (html.len > 0) {
-            @memcpy(send_buf[http_response.header_reserve..][0..html.len], html);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                send_buf[http_response.header_reserve..][0..html.len],
+                html,
+            );
         }
         return .{
             .status = status,
@@ -429,8 +446,6 @@ pub fn encode_response(
 // =====================================================================
 // Tests
 // =====================================================================
-
-const TestSM = SM; // Tests use the same SM type as production
 
 // extract_cache tests removed — the sidecar cache protocol needs redesign
 // extract_cache tests removed — sidecar has its own pipeline, no shared cache.

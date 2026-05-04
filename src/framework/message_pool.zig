@@ -21,7 +21,7 @@ const StackType = stdx.StackType;
 /// init and reused. Matches TB's MessagePool pattern.
 pub fn MessagePoolType(comptime buf_max: u32) type {
     return struct {
-        const Self = @This();
+        const MessagePool = @This();
 
         pub const Message = struct {
             buffer: *[buf_max]u8,
@@ -48,7 +48,7 @@ pub fn MessagePoolType(comptime buf_max: u32) type {
         pub fn init(
             allocator: mem.Allocator,
             messages_max: u32,
-        ) error{OutOfMemory}!Self {
+        ) error{OutOfMemory}!MessagePool {
             assert(messages_max > 0);
 
             const buffers = try allocator.alloc([buf_max]u8, messages_max);
@@ -74,7 +74,7 @@ pub fn MessagePoolType(comptime buf_max: u32) type {
             };
         }
 
-        pub fn deinit(pool: *Self, allocator: mem.Allocator) void {
+        pub fn deinit(pool: *MessagePool, allocator: mem.Allocator) void {
             // All messages must have been returned to the pool.
             assert(pool.free_list.count() == pool.messages_max);
             allocator.free(pool.messages);
@@ -85,7 +85,7 @@ pub fn MessagePoolType(comptime buf_max: u32) type {
         /// Get an unused message with a buffer of buf_max bytes.
         /// The returned message has exactly one reference.
         /// Panics if the pool is exhausted — size the pool correctly.
-        pub fn get_message(pool: *Self) *Message {
+        pub fn get_message(pool: *MessagePool) *Message {
             const message = pool.free_list.pop().?;
             assert(message.link.next == null);
             assert(message.references == 0);
@@ -95,7 +95,7 @@ pub fn MessagePoolType(comptime buf_max: u32) type {
 
         /// Decrement the reference count. When it reaches zero, the
         /// message is returned to the pool for reuse.
-        pub fn unref(pool: *Self, message: *Message) void {
+        pub fn unref(pool: *MessagePool, message: *Message) void {
             assert(message.link.next == null);
             message.references -= 1;
             if (message.references == 0) {
@@ -124,7 +124,7 @@ test "MessagePool: get, ref, unref lifecycle" {
     try testing.expectEqual(@as(u32, 1), msg.references);
 
     // Write into buffer.
-    @memcpy(msg.buffer[0..5], "hello");
+    stdx.copy_disjoint(.exact, u8, msg.buffer[0..5], "hello");
 
     // Ref — references = 2.
     const msg2 = msg.ref();

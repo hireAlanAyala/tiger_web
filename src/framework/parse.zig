@@ -22,7 +22,9 @@ pub fn json_string_field(json: []const u8, field: []const u8) ?[]const u8 {
 
         if (std.mem.eql(u8, json[abs_q + 1 ..][0..field.len], field)) {
             const after_field = abs_q + 1 + field.len;
-            if (after_field + 3 <= json.len and std.mem.eql(u8, json[after_field..][0..3], "\":\"")) {
+            const has_colon_quote = after_field + 3 <= json.len and
+                std.mem.eql(u8, json[after_field..][0..3], "\":\"");
+            if (has_colon_quote) {
                 const val_start = after_field + 3;
                 const val_end = std.mem.indexOf(u8, json[val_start..], "\"") orelse return null;
                 return json[val_start..][0..val_end];
@@ -78,8 +80,10 @@ pub fn json_bool_field(json: []const u8, field: []const u8) ?bool {
             const after_field = abs_q + 1 + field.len;
             if (after_field + 2 <= json.len and std.mem.eql(u8, json[after_field..][0..2], "\":")) {
                 const val_start = after_field + 2;
-                if (val_start + 4 <= json.len and std.mem.eql(u8, json[val_start..][0..4], "true")) return true;
-                if (val_start + 5 <= json.len and std.mem.eql(u8, json[val_start..][0..5], "false")) return false;
+                if (val_start + 4 <= json.len and
+                    std.mem.eql(u8, json[val_start..][0..4], "true")) return true;
+                if (val_start + 5 <= json.len and
+                    std.mem.eql(u8, json[val_start..][0..5], "false")) return false;
                 return null;
             }
         }
@@ -103,7 +107,11 @@ pub fn query_param(query: []const u8, key: []const u8) ?[]const u8 {
         const rest = query[pos..];
         if (rest.len > key.len and std.mem.startsWith(u8, rest, key) and rest[key.len] == '=') {
             const value_start = pos + key.len + 1;
-            const value_end = std.mem.indexOf(u8, query[value_start..], "&") orelse query.len - value_start;
+            const value_end = std.mem.indexOf(
+                u8,
+                query[value_start..],
+                "&",
+            ) orelse query.len - value_start;
             return query[value_start..][0..value_end];
         }
         pos = if (std.mem.indexOfPos(u8, query, pos, "&")) |amp| amp + 1 else query.len;
@@ -178,7 +186,8 @@ pub fn match_route(path: []const u8, comptime pattern: []const u8) ?RouteParams 
 
     // Strip leading slash from both — then split on /.
     const path_rest = path[1..];
-    comptime var pat_rest: []const u8 = if (pattern.len > 0 and pattern[0] == '/') pattern[1..] else pattern;
+    const has_leading_slash = pattern.len > 0 and pattern[0] == '/';
+    comptime var pat_rest: []const u8 = if (has_leading_slash) pattern[1..] else pattern;
 
     var params = RouteParams{};
 
@@ -290,7 +299,10 @@ test "match_route: single param" {
 }
 
 test "match_route: two params" {
-    const r = match_route("/products/abc/transfer_inventory/def", "/products/:id/transfer_inventory/:sub_id").?;
+    const r = match_route(
+        "/products/abc/transfer_inventory/def",
+        "/products/:id/transfer_inventory/:sub_id",
+    ).?;
     try std.testing.expectEqual(@as(u8, 2), r.len);
     try std.testing.expectEqualSlices(u8, r.get("id").?, "abc");
     try std.testing.expectEqualSlices(u8, r.get("sub_id").?, "def");

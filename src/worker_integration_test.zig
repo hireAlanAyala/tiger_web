@@ -7,6 +7,7 @@
 //! No sidecar, no SimIO — tests the worker infrastructure in isolation.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const testing = std.testing;
 const assert = std.debug.assert;
 const message = @import("message.zig");
@@ -35,12 +36,12 @@ fn build_dispatch(name: []const u8, args: []const u8) struct { data: [256]u8, le
     var pos: usize = 0;
     buf[pos] = @intCast(name.len);
     pos += 1;
-    @memcpy(buf[pos..][0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
     pos += name.len;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(args.len), .big);
     pos += 2;
     if (args.len > 0) {
-        @memcpy(buf[pos..][0..args.len], args);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
         pos += args.len;
     }
     return .{ .data = buf, .len = pos };
@@ -58,7 +59,15 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     // Simulate a handler committing SQL writes + a worker dispatch.
     const dispatch_section = build_dispatch("charge_payment", "test_args");
     var scratch: [8192]u8 = undefined;
-    wal.append_writes(.create_order, 1000, "", 0, dispatch_section.data[0..dispatch_section.len], 1, &scratch);
+    wal.append_writes(
+        .create_order,
+        1000,
+        "",
+        0,
+        dispatch_section.data[0..dispatch_section.len],
+        1,
+        &scratch,
+    );
     const dispatch_op = wal.op - 1; // op of the entry we just wrote
 
     // Add to pending index (same as server.add_dispatches_to_pending).
@@ -72,8 +81,8 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         .dispatched_at = 1000,
         .state = .pending,
     };
-    @memcpy(d.name[0.."charge_payment".len], "charge_payment");
-    @memcpy(d.args[0.."test_args".len], "test_args");
+    stdx.copy_disjoint(.exact, u8, d.name[0.."charge_payment".len], "charge_payment");
+    stdx.copy_disjoint(.exact, u8, d.args[0.."test_args".len], "test_args");
     assert(pending.add(d));
 
     // Verify: pending index has one dispatch.
@@ -101,11 +110,20 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     try testing.expectEqual(pd.PendingDispatch.State.in_flight, pd_mut.state);
 
     // --- Phase 3: Simulate sidecar worker RESULT ---
-    simulate_worker_result(&worker_dispatch, slot, worker_dispatch.entries[slot].request_id, .success, "result_json");
+    simulate_worker_result(
+        &worker_dispatch,
+        slot,
+        worker_dispatch.entries[slot].request_id,
+        .success,
+        "result_json",
+    );
 
     // Poll for completions.
     worker_dispatch.poll_completions(&DummyStorage{});
-    try testing.expectEqual(WorkerDispatch.Entry.State.completed, worker_dispatch.entries[slot].state);
+    try testing.expectEqual(
+        WorkerDispatch.Entry.State.completed,
+        worker_dispatch.entries[slot].state,
+    );
 
     // --- Phase 4: Process completion — WAL entry + pending resolve ---
     const completed = worker_dispatch.take_completed().?;
@@ -151,7 +169,15 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
 
     const dispatch_section = build_dispatch("slow_worker", "");
     var scratch: [8192]u8 = undefined;
-    wal.append_writes(.create_order, 2000, "", 0, dispatch_section.data[0..dispatch_section.len], 1, &scratch);
+    wal.append_writes(
+        .create_order,
+        2000,
+        "",
+        0,
+        dispatch_section.data[0..dispatch_section.len],
+        1,
+        &scratch,
+    );
     const dispatch_op = wal.op - 1;
 
     // Add to pending index.
@@ -165,7 +191,7 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
         .dispatched_at = 2000,
         .state = .pending,
     };
-    @memcpy(d.name[0.."slow_worker".len], "slow_worker");
+    stdx.copy_disjoint(.exact, u8, d.name[0.."slow_worker".len], "slow_worker");
     assert(pending.add(d));
 
     var worker_dispatch = WorkerDispatch.init_test();
@@ -177,7 +203,10 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     pd_mut.state = .in_flight;
 
     // No RESULT — check deadline after threshold.
-    const expired = worker_dispatch.check_deadlines(100 + constants.worker_deadline_ticks + 1, constants.worker_deadline_ticks);
+    const expired = worker_dispatch.check_deadlines(
+        100 + constants.worker_deadline_ticks + 1,
+        constants.worker_deadline_ticks,
+    );
     try testing.expect(expired != null);
     try testing.expectEqual(dispatch_op, expired.?.dispatch_op);
 
@@ -193,6 +222,7 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
         var recovered = PendingIndex{};
         var wal2 = Wal.init(test_wal_path(), &recovered);
         defer wal2.deinit();
+
         try testing.expectEqual(@as(u8, 0), recovered.pending_count());
     }
 }
@@ -219,7 +249,7 @@ fn simulate_worker_result(
     s.response[pos] = @intFromEnum(flag);
     pos += 1;
     if (data.len > 0) {
-        @memcpy(s.response[pos..][0..data.len], data);
+        stdx.copy_disjoint(.exact, u8, s.response[pos..][0..data.len], data);
         pos += data.len;
     }
 

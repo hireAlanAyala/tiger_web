@@ -6,11 +6,16 @@ pub const Status = enum { ok, not_found };
 
 pub const Prefetch = struct { order: ?t.OrderRow };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.get_order), t.Identity, Status);
+pub const Context = t.HandlerContextType(Prefetch, t.EventType(.get_order), t.Identity, Status);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
-    return t.Message.init(.get_order, fuzz.pick_or_random_id(prng, pools.order_ids), prng.int(u128) | 1, {});
+    return t.Message.init(
+        .get_order,
+        fuzz.pick_or_random_id(prng, pools.order_ids),
+        prng.int(u128) | 1,
+        {},
+    );
 }
 
 // [route] .get_order
@@ -23,9 +28,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 
 // [prefetch] .get_order
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
-    return .{ .order = storage.query(t.OrderRow,
+    return .{ .order = storage.query(
+        t.OrderRow,
         "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1;",
-        .{msg.id}) };
+        .{msg.id},
+    ) };
 }
 
 // [handle] .get_order
@@ -35,7 +42,6 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
         return .{ .status = .not_found };
     return .{};
 }
-
 
 // [render] .get_order
 pub fn render(ctx: Context) []const u8 {

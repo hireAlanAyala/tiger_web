@@ -100,7 +100,7 @@ comptime {
 /// sign, and width (none used here). Benchmarked at ~100x slower on
 /// ReleaseFast (5 ns/call vs <1 ns/call over 70M iterations).
 pub fn format_u32(buf: *[10]u8, val: u32) []const u8 {
-    comptime std.debug.assert(std.fmt.count("{d}", .{std.math.maxInt(u32)}) == 10);
+    comptime assert(std.fmt.count("{d}", .{std.math.maxInt(u32)}) == 10);
     if (val == 0) {
         buf[0] = '0';
         return buf[0..1];
@@ -118,7 +118,7 @@ pub fn format_u32(buf: *[10]u8, val: u32) []const u8 {
 /// Format a u64 as a decimal string into a caller-provided buffer.
 /// See format_u32 for rationale.
 pub fn format_u64(buf: *[20]u8, val: u64) []const u8 {
-    comptime std.debug.assert(std.fmt.count("{d}", .{std.math.maxInt(u64)}) == 20);
+    comptime assert(std.fmt.count("{d}", .{std.math.maxInt(u64)}) == 20);
     if (val == 0) {
         buf[0] = '0';
         return buf[0..1];
@@ -138,10 +138,10 @@ pub fn format_u64(buf: *[20]u8, val: u64) []const u8 {
 /// Fixed-capacity list backed by an array. No allocations.
 /// Used as the return type for multi-row queries (query_all).
 ///
-/// Different from BoundedArrayType: BoundedList is a read-only result
+/// Different from BoundedArrayType: BoundedListType is a read-only result
 /// shape (no insert/remove/swap). BoundedArrayType is a full mutable
 /// dynamic-within-capacity array. Different types, different purposes.
-pub fn BoundedList(comptime T: type, comptime max: usize) type {
+pub fn BoundedListType(comptime T: type, comptime max: usize) type {
     return struct {
         items: [max]T = undefined,
         len: usize = 0,
@@ -164,18 +164,31 @@ test "format_u64 edge cases" {
     var buf: [20]u8 = undefined;
     try std.testing.expectEqualSlices(u8, format_u64(&buf, 0), "0");
     try std.testing.expectEqualSlices(u8, format_u64(&buf, 1), "1");
-    try std.testing.expectEqualSlices(u8, format_u64(&buf, std.math.maxInt(u64)), "18446744073709551615");
+    try std.testing.expectEqualSlices(
+        u8,
+        format_u64(&buf, std.math.maxInt(u64)),
+        "18446744073709551615",
+    );
 }
 
 test "parse_uuid" {
     try std.testing.expectEqual(parse_uuid("00000000000000000000000000000000"), 0);
     try std.testing.expectEqual(parse_uuid("00000000000000000000000000000001"), 1);
-    try std.testing.expectEqual(parse_uuid("0123456789abcdef0123456789abcdef"), 0x0123456789abcdef0123456789abcdef);
-    try std.testing.expectEqual(parse_uuid("ffffffffffffffffffffffffffffffff"), std.math.maxInt(u128));
+    try std.testing.expectEqual(
+        parse_uuid("0123456789abcdef0123456789abcdef"),
+        0x0123456789abcdef0123456789abcdef,
+    );
+    try std.testing.expectEqual(
+        parse_uuid("ffffffffffffffffffffffffffffffff"),
+        std.math.maxInt(u128),
+    );
     try std.testing.expectEqual(parse_uuid(""), null);
     try std.testing.expectEqual(parse_uuid("0"), null);
     try std.testing.expectEqual(parse_uuid("AABBCCDD11223344AABBCCDD11223344"), null); // uppercase
-    try std.testing.expectEqual(parse_uuid("0000000000000000000000000000000g"), null); // invalid char
+    try std.testing.expectEqual(
+        parse_uuid("0000000000000000000000000000000g"),
+        null,
+    ); // invalid char
 }
 
 test "write_uuid_to_buf" {

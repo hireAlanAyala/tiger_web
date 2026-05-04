@@ -93,7 +93,10 @@ test "benchmark: route_match" {
     for (probes) |p| {
         if (p.expect) |expected| {
             const got = match_any(p.method, p.path) orelse
-                std.debug.panic("route_match: probe {s} {s} unmatched", .{ @tagName(p.method), p.path });
+                std.debug.panic(
+                    "route_match: probe {s} {s} unmatched",
+                    .{ @tagName(p.method), p.path },
+                );
             if (got != expected) {
                 std.debug.panic(
                     "route_match: probe {s} {s} resolved to {}, want {}",

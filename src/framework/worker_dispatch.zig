@@ -36,6 +36,7 @@
 //! (See shm_bus.zig header for why busy-poll, not io_uring FUTEX_WAIT.)
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const posix = std.posix;
 const constants = @import("constants.zig");
@@ -51,7 +52,7 @@ const parse_result = wire.parse_result;
 
 pub fn WorkerDispatchType(comptime max_entries: u8) type {
     return struct {
-        const Self = @This();
+        const WorkerDispatch = @This();
 
         // =============================================================
         // SHM layout — identical to ShmBus, standalone to avoid
@@ -132,13 +133,17 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         // =============================================================
 
         /// Create the worker SHM region.
-        pub fn create(self: *Self, name: []const u8) !void {
+        pub fn create(self: *WorkerDispatch, name: []const u8) !void {
             assert(self.region == null);
             assert(name.len > 0);
 
             // Build null-terminated path: "/name"
             var path_buf: [128]u8 = undefined;
-            const path = std.fmt.bufPrintZ(&path_buf, "/{s}", .{name}) catch return error.NameTooLong;
+            const path = std.fmt.bufPrintZ(
+                &path_buf,
+                "/{s}",
+                .{name},
+            ) catch return error.NameTooLong;
 
             // Clean stale region.
             _ = std.c.shm_unlink(path.ptr);
@@ -174,9 +179,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             log.info("worker shm: region={d}B, {d} slots", .{ @sizeOf(Region), max_entries });
         }
 
-        pub fn deinit(self: *Self) void {
+        pub fn deinit(self: *WorkerDispatch) void {
             if (self.region) |r| {
-                posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(r)))[0..@sizeOf(Region)]);
+                const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(r));
+                posix.munmap(ptr[0..@sizeOf(Region)]);
                 self.region = null;
             }
             if (self.shm_fd >= 0) {
@@ -186,8 +192,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// Create a test-only instance backed by anonymous mmap (no /dev/shm).
-        pub fn init_test() Self {
-            var self = Self{};
+        pub fn init_test() WorkerDispatch {
+            var self = WorkerDispatch{};
             const ptr = posix.mmap(
                 null,
                 @sizeOf(Region),
@@ -204,9 +210,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return self;
         }
 
-        pub fn deinit_test(self: *Self) void {
+        pub fn deinit_test(self: *WorkerDispatch) void {
             if (self.region) |r| {
-                posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(r)))[0..@sizeOf(Region)]);
+                const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(r));
+                posix.munmap(ptr[0..@sizeOf(Region)]);
                 self.region = null;
             }
         }
@@ -216,7 +223,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         // =============================================================
 
         /// Find the first free slot. Returns null if all slots occupied.
-        pub fn acquire_slot(self: *const Self) ?u8 {
+        pub fn acquire_slot(self: *const WorkerDispatch) ?u8 {
             assert(self.region != null);
             for (&self.entries, 0..) |*entry, i| {
                 if (entry.state == .free) return @intCast(i);
@@ -228,7 +235,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// Dispatch a worker CALL to the given SHM slot.
         /// Returns false if the CALL frame is too large (name + args exceed frame_max).
         pub fn dispatch(
-            self: *Self,
+            self: *WorkerDispatch,
             slot_index: u8,
             name: []const u8,
             args: []const u8,
@@ -238,7 +245,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(slot_index < max_entries);
             assert(self.region != null);
             assert(self.entries[slot_index].state == .free);
-            assert(self.entries[slot_index].dispatch_op == 0); // Pair: free state implies no active dispatch.
+            // Pair: free state implies no active dispatch.
+            assert(self.entries[slot_index].dispatch_op == 0);
             assert(name.len > 0);
             assert(dispatch_op > 0);
 
@@ -252,7 +260,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 name,
                 args,
             ) orelse {
-                log.warn("CALL frame too large: name_len={d} args_len={d}", .{ name.len, args.len });
+                log.warn(
+                    "CALL frame too large: name_len={d} args_len={d}",
+                    .{ name.len, args.len },
+                );
                 return false;
             };
 
@@ -280,7 +291,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// Poll all in-flight slots for RESULT or QUERY frames from the sidecar.
         /// RESULT terminates the exchange (entry → completed).
         /// QUERY executes SQL and writes QUERY_RESULT (entry stays in_flight).
-        pub fn poll_completions(self: *Self, storage: anytype) void {
+        pub fn poll_completions(self: *WorkerDispatch, storage: anytype) void {
             const region = self.region orelse return;
 
             for (&self.entries, 0..) |*entry, i| {
@@ -318,7 +329,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// Handle a RESULT frame — mark the entry completed with result data.
-        fn handle_result(self: *Self, entry: *Entry, frame: []const u8) void {
+        fn handle_result(self: *WorkerDispatch, entry: *Entry, frame: []const u8) void {
             _ = self;
             assert(entry.state == .in_flight);
             const result = parse_result(frame) orelse return;
@@ -326,7 +337,12 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             entry.result_flag = result.flag;
             const copy_length = @min(result.data.len, constants.worker_result_max);
-            @memcpy(entry.result_data[0..copy_length], result.data[0..copy_length]);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                entry.result_data[0..copy_length],
+                result.data[0..copy_length],
+            );
             entry.result_len = copy_length;
             entry.state = .completed;
             assert(entry.state == .completed);
@@ -336,7 +352,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// The entry stays in_flight; the worker continues after receiving
         /// the QUERY_RESULT.
         fn handle_query(
-            self: *Self,
+            self: *WorkerDispatch,
             entry: *const Entry,
             slot: *SlotPair,
             frame: []const u8,
@@ -361,13 +377,25 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             // Validate mode byte — reject unknown values.
             if (mode_byte != 0x00 and mode_byte != 0x01) {
-                log.warn("worker slot {d}: unknown QUERY mode={d}, skipping.", .{ slot_index, mode_byte });
+                log.warn(
+                    "worker slot {d}: unknown QUERY mode={d}, skipping.",
+                    .{ slot_index, mode_byte },
+                );
                 return;
             }
 
             var query_result_buffer: [constants.frame_max]u8 = undefined;
-            const query_mode = if (mode_byte == 0x01) @as(@TypeOf(storage.*).QueryMode, .query_all) else .query;
-            const row_set = storage.query_raw(sql, params_data, param_count, query_mode, &query_result_buffer);
+            const query_mode = if (mode_byte == 0x01) @as(
+                @TypeOf(storage.*).QueryMode,
+                .query_all,
+            ) else .query;
+            const row_set = storage.query_raw(
+                sql,
+                params_data,
+                param_count,
+                query_mode,
+                &query_result_buffer,
+            );
 
             // Build QUERY_RESULT and write to the slot's request area.
             write_query_result(slot, request_id, query_id, row_set);
@@ -376,7 +404,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.server_seqs[slot_index] +%= 1;
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
-            log.debug("worker slot {d}: QUERY handled, sql_length={d}.", .{ slot_index, sql_length });
+            log.debug(
+                "worker slot {d}: QUERY handled, sql_length={d}.",
+                .{ slot_index, sql_length },
+            );
         }
 
         /// Build a QUERY_RESULT frame into the slot's request area.
@@ -395,7 +426,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             pos += 2;
             if (row_set) |rs| {
                 assert(pos + rs.len <= slot_data_size);
-                @memcpy(slot.request[pos..][0..rs.len], rs);
+                stdx.copy_disjoint(.exact, u8, slot.request[pos..][0..rs.len], rs);
                 pos += @intCast(rs.len);
             }
 
@@ -405,7 +436,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// Return the first completed entry, or null.
-        pub fn take_completed(self: *Self) ?*Entry {
+        pub fn take_completed(self: *WorkerDispatch) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.state == .completed) return entry;
             }
@@ -415,7 +446,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// Return the first in-flight entry past its deadline, or null.
         /// `current_tick` is the server's monotonic tick count.
         /// `deadline_ticks` is the max ticks before a dispatch is dead.
-        pub fn check_deadlines(self: *Self, current_tick: u32, deadline_ticks: u32) ?*Entry {
+        pub fn check_deadlines(
+            self: *WorkerDispatch,
+            current_tick: u32,
+            deadline_ticks: u32,
+        ) ?*Entry {
             assert(deadline_ticks > 0);
             for (&self.entries) |*entry| {
                 if (entry.state != .in_flight) continue;
@@ -425,7 +460,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// Release an entry back to free.
-        pub fn release(self: *Self, entry: *Entry) void {
+        pub fn release(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state != .free); // Negative space: releasing a free entry is a bug.
             assert(entry.state == .completed or entry.state == .in_flight);
             assert(entry.dispatch_op > 0); // Pair: active entries always have a dispatch op.
@@ -436,7 +471,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// Get the entry index from a pointer (pointer arithmetic).
-        fn entry_index(self: *const Self, entry: *const Entry) u8 {
+        fn entry_index(self: *const WorkerDispatch, entry: *const Entry) u8 {
             const base = @intFromPtr(&self.entries);
             const ptr = @intFromPtr(entry);
             assert(ptr >= base);
@@ -445,7 +480,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return @intCast(offset / @sizeOf(Entry));
         }
 
-        pub fn invariants(self: *const Self) void {
+        pub fn invariants(self: *const WorkerDispatch) void {
             var in_flight: u8 = 0;
             var completed: u8 = 0;
             for (&self.entries, 0..) |*entry, i| {
@@ -473,7 +508,6 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             }
             assert(in_flight + completed <= max_entries);
         }
-
     };
 }
 
@@ -486,7 +520,14 @@ const testing = std.testing;
 // Local DummyStorage for tests — can't import fuzz_lib.zig (outside module path).
 const DummyStorage = struct {
     pub const QueryMode = enum { query, query_all };
-    pub fn query_raw(_: *const DummyStorage, _: []const u8, _: []const u8, _: u8, _: QueryMode, _: []u8) ?[]const u8 {
+    pub fn query_raw(
+        _: *const DummyStorage,
+        _: []const u8,
+        _: []const u8,
+        _: u8,
+        _: QueryMode,
+        _: []u8,
+    ) ?[]const u8 {
         @panic("DummyStorage.query_raw called — test should not generate QUERY frames");
     }
 };
@@ -547,7 +588,11 @@ test "WorkerDispatch: poll detects completion" {
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
     try testing.expectEqual(ResultFlag.success, wd.entries[0].result_flag);
-    try testing.expectEqualSlices(u8, "result_data_123", wd.entries[0].result_data[0..wd.entries[0].result_len]);
+    try testing.expectEqualSlices(
+        u8,
+        "result_data_123",
+        wd.entries[0].result_data[0..wd.entries[0].result_len],
+    );
 }
 
 test "WorkerDispatch: take_completed returns entry" {
@@ -580,7 +625,11 @@ test "WorkerDispatch: failure result" {
     wd.poll_completions(&DummyStorage{});
 
     try testing.expectEqual(ResultFlag.failure, wd.entries[0].result_flag);
-    try testing.expectEqualSlices(u8, "error: timeout", wd.entries[0].result_data[0..wd.entries[0].result_len]);
+    try testing.expectEqualSlices(
+        u8,
+        "error: timeout",
+        wd.entries[0].result_data[0..wd.entries[0].result_len],
+    );
 }
 
 test "WorkerDispatch: deadline detection" {
@@ -659,7 +708,7 @@ fn simulate_result(
     slot.response[pos] = @intFromEnum(flag);
     pos += 1;
     if (data.len > 0) {
-        @memcpy(slot.response[pos..][0..data.len], data);
+        stdx.copy_disjoint(.exact, u8, slot.response[pos..][0..data.len], data);
         pos += data.len;
     }
 

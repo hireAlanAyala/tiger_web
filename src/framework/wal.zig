@@ -68,6 +68,7 @@
 //! (WAL lies).
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const cs = @import("checksum.zig");
 const pd = @import("pending_dispatch.zig");
@@ -269,14 +270,22 @@ pub fn WalType(comptime Operation: type) type {
             const entry_buf = &recovery_buffer;
 
             while (scan_offset < file_size) {
-                const n = std.posix.pread(read_fd, entry_buf[0..@sizeOf(EntryHeader)], scan_offset) catch break;
+                const n = std.posix.pread(
+                    read_fd,
+                    entry_buf[0..@sizeOf(EntryHeader)],
+                    scan_offset,
+                ) catch break;
                 if (n < @sizeOf(EntryHeader)) break;
 
                 const hdr: *const EntryHeader = @ptrCast(@alignCast(entry_buf.ptr));
                 if (hdr.entry_len < @sizeOf(EntryHeader) or hdr.entry_len > entry_max) break;
                 if (scan_offset + hdr.entry_len > file_size) break;
 
-                const full_n = std.posix.pread(read_fd, entry_buf[0..hdr.entry_len], scan_offset) catch break;
+                const full_n = std.posix.pread(
+                    read_fd,
+                    entry_buf[0..hdr.entry_len],
+                    scan_offset,
+                ) catch break;
                 if (full_n != hdr.entry_len) break;
 
                 if (hdr.parent != last_valid_checksum and entries_read > 0) break;
@@ -341,10 +350,23 @@ pub fn WalType(comptime Operation: type) type {
                             .dispatched_at = hdr.timestamp,
                             .state = .pending,
                         };
-                        @memcpy(dispatch.name[0..parsed.name.len], parsed.name);
-                        @memcpy(dispatch.args[0..parsed.args.len], parsed.args);
+                        stdx.copy_disjoint(
+                            .exact,
+                            u8,
+                            dispatch.name[0..parsed.name.len],
+                            parsed.name,
+                        );
+                        stdx.copy_disjoint(
+                            .exact,
+                            u8,
+                            dispatch.args[0..parsed.args.len],
+                            parsed.args,
+                        );
                         if (!idx.add(dispatch)) {
-                            log.warn("recovery: skipping dispatch op={d} (full or duplicate)", .{hdr.op});
+                            log.warn(
+                                "recovery: skipping dispatch op={d} (full or duplicate)",
+                                .{hdr.op},
+                            );
                             break;
                         }
                     }
@@ -352,20 +374,29 @@ pub fn WalType(comptime Operation: type) type {
                 @intFromEnum(EntryFlags.completion) => {
                     // Validate — recovery reads from disk (untrusted).
                     if (hdr.completes_op == 0) {
-                        log.warn("corrupt completion entry at op={d}: completes_op=0, skipping", .{hdr.op});
+                        log.warn(
+                            "corrupt completion entry at op={d}: completes_op=0, skipping",
+                            .{hdr.op},
+                        );
                         return;
                     }
                     idx.resolve(hdr.completes_op, .completed);
                 },
                 @intFromEnum(EntryFlags.dead_dispatch) => {
                     if (hdr.completes_op == 0) {
-                        log.warn("corrupt dead_dispatch entry at op={d}: completes_op=0, skipping", .{hdr.op});
+                        log.warn(
+                            "corrupt dead_dispatch entry at op={d}: completes_op=0, skipping",
+                            .{hdr.op},
+                        );
                         return;
                     }
                     idx.resolve(hdr.completes_op, .dead);
                 },
                 else => {
-                    log.warn("unknown entry_flags={d} at op={d}, skipping", .{ @intFromEnum(hdr.entry_flags), hdr.op });
+                    log.warn(
+                        "unknown entry_flags={d} at op={d}, skipping",
+                        .{ @intFromEnum(hdr.entry_flags), hdr.op },
+                    );
                     return;
                 },
             }
@@ -514,12 +545,22 @@ pub fn WalType(comptime Operation: type) type {
             hdr.entry_len = entry_len;
 
             // Assemble entry in buf: header + sections.
-            @memcpy(buf[0..@sizeOf(EntryHeader)], std.mem.asBytes(hdr));
+            stdx.copy_disjoint(.exact, u8, buf[0..@sizeOf(EntryHeader)], std.mem.asBytes(hdr));
             if (section_a.len > 0) {
-                @memcpy(buf[@sizeOf(EntryHeader)..][0..section_a.len], section_a);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    buf[@sizeOf(EntryHeader)..][0..section_a.len],
+                    section_a,
+                );
             }
             if (section_b.len > 0) {
-                @memcpy(buf[@sizeOf(EntryHeader) + section_a.len ..][0..section_b.len], section_b);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    buf[@sizeOf(EntryHeader) + section_a.len ..][0..section_b.len],
+                    section_b,
+                );
             }
 
             // Compute checksum over everything after the checksum field.
@@ -527,7 +568,12 @@ pub fn WalType(comptime Operation: type) type {
             hdr.checksum = cs.checksum(buf[checksum_offset..entry_len]);
 
             // Write checksum back into buf.
-            @memcpy(buf[@offsetOf(EntryHeader, "checksum")..][0..@sizeOf(u128)], std.mem.asBytes(&hdr.checksum));
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                buf[@offsetOf(EntryHeader, "checksum")..][0..@sizeOf(u128)],
+                std.mem.asBytes(&hdr.checksum),
+            );
 
             // Write entry to file.
             if (!write_all(wal.fd, buf[0..entry_len])) {

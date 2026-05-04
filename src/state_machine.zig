@@ -3,8 +3,6 @@ const assert = std.debug.assert;
 const message = @import("message.zig");
 const auth = @import("framework/auth.zig");
 // Tracer removed from SM — owned by server. See framework/trace.zig.
-const marks = @import("framework/marks.zig");
-const log = marks.wrap_log(std.log.scoped(.state_machine));
 const PRNG = @import("stdx").PRNG;
 
 /// Storage result — the availability contract between framework and database.
@@ -38,7 +36,7 @@ pub fn input_valid(msg: message.Message) bool {
     return switch (msg.operation) {
         .root => false,
         inline else => |comptime_op| {
-            const H = comptime handlers.HandlerModule(comptime_op);
+            const H = comptime handlers.HandlerModuleType(comptime_op);
             if (H == void) return true; // sidecar-only — no native validation
             if (@hasDecl(H, "input_valid")) return H.input_valid(msg);
             return true; // no custom validation
@@ -75,7 +73,11 @@ pub fn StateMachineType(comptime Storage: type) type {
         /// each process_inbox call. Used for order timeout_at.
         now: i64,
 
-        pub fn init(storage: *Storage, prng_seed: u64, secret_key: *const [auth.key_length]u8) StateMachine {
+        pub fn init(
+            storage: *Storage,
+            prng_seed: u64,
+            secret_key: *const [auth.key_length]u8,
+        ) StateMachine {
             return .{
                 .storage = storage,
                 .prng = PRNG.from_seed(prng_seed),
@@ -105,7 +107,10 @@ pub fn StateMachineType(comptime Storage: type) type {
         /// Resolve cookie credential → identity. Cross-cutting auth concern
         /// owned by the SM, not the handlers. Returns the identity — caller
         /// stores it per-slot.
-        pub fn resolve_credential(self: *StateMachine, msg: message.Message) message.PrefetchIdentity {
+        pub fn resolve_credential(
+            self: *StateMachine,
+            msg: message.Message,
+        ) message.PrefetchIdentity {
             if (msg.credential_slice()) |cv| {
                 if (auth.verify_cookie(cv, self.secret_key)) |verified| {
                     return .{

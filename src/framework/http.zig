@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const auth = @import("auth.zig");
 
 /// Maximum HTTP header size. Requests with headers exceeding this are rejected.
@@ -476,7 +477,7 @@ test "fuzz — parse_request with structured mutations" {
 
         // Method.
         const method = methods[@intCast(splitmix64(&prng) % methods.len)];
-        @memcpy(buf[pos..][0..method.len], method);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..method.len], method);
         pos += method.len;
         buf[pos] = ' ';
         pos += 1;
@@ -494,7 +495,7 @@ test "fuzz — parse_request with structured mutations" {
 
         // Version.
         const version = versions[@intCast(splitmix64(&prng) % versions.len)];
-        @memcpy(buf[pos..][0..version.len], version);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..version.len], version);
         pos += version.len;
 
         // CRLF.
@@ -503,18 +504,20 @@ test "fuzz — parse_request with structured mutations" {
         pos += 2;
 
         // Maybe add a body for PUT/POST.
-        const body_len: usize = if (std.mem.eql(u8, method, "PUT") or std.mem.eql(u8, method, "POST"))
+        const has_body_method = std.mem.eql(u8, method, "PUT") or
+            std.mem.eql(u8, method, "POST");
+        const body_len: usize = if (has_body_method)
             @intCast(1 + splitmix64(&prng) % 64)
         else
             0;
 
         if (body_len > 0) {
             const cl = "Content-Length: ";
-            @memcpy(buf[pos..][0..cl.len], cl);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..cl.len], cl);
             pos += cl.len;
             var cl_buf: [10]u8 = undefined;
             const cl_str = format_u32(&cl_buf, @intCast(body_len));
-            @memcpy(buf[pos..][0..cl_str.len], cl_str);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..cl_str.len], cl_str);
             pos += cl_str.len;
             buf[pos] = '\r';
             buf[pos + 1] = '\n';
@@ -524,7 +527,7 @@ test "fuzz — parse_request with structured mutations" {
         // Maybe add a Cookie header (~30% of requests).
         if (splitmix64(&prng) % 10 < 3) {
             const cookie_prefix = "Cookie: " ++ auth.cookie_name ++ "=";
-            @memcpy(buf[pos..][0..cookie_prefix.len], cookie_prefix);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..cookie_prefix.len], cookie_prefix);
             pos += cookie_prefix.len;
             const cookie_val_len: usize = @intCast(splitmix64(&prng) % 128);
             for (0..cookie_val_len) |_| {

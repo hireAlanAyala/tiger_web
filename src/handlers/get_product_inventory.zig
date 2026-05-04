@@ -6,11 +6,21 @@ pub const Status = enum { ok, not_found };
 
 pub const Prefetch = struct { product: ?t.ProductRow };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.get_product_inventory), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.get_product_inventory),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
-    return t.Message.init(.get_product_inventory, fuzz.pick_or_random_id(prng, pools.product_ids), prng.int(u128) | 1, {});
+    return t.Message.init(
+        .get_product_inventory,
+        fuzz.pick_or_random_id(prng, pools.product_ids),
+        prng.int(u128) | 1,
+        {},
+    );
 }
 
 // [route] .get_product_inventory
@@ -23,9 +33,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 
 // [prefetch] .get_product_inventory
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
-    return .{ .product = storage.query(t.ProductRow,
+    return .{ .product = storage.query(
+        t.ProductRow,
         "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-        .{msg.id}) };
+        .{msg.id},
+    ) };
 }
 
 // [handle] .get_product_inventory
@@ -36,7 +48,6 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     if (!product.active) return .{ .status = .not_found };
     return .{};
 }
-
 
 // [render] .get_product_inventory
 pub fn render(ctx: Context) []const u8 {

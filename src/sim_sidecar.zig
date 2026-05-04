@@ -9,17 +9,16 @@
 //! This binary is compiled with sidecar_enabled = true (via build_options).
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const message = @import("message.zig");
 const protocol = @import("protocol.zig");
-const http = @import("framework/http.zig");
 const App = @import("app.zig");
 const Storage = App.Storage;
 const ServerType = @import("framework/server.zig").ServerType;
 const PRNG = @import("stdx").PRNG;
 const time_mod = @import("framework/time.zig");
-const TimeSim = time_mod.TimeSim;
 const init_time = time_mod.init_time;
 const auth = @import("framework/auth.zig");
 const SimIO = @import("sim_io.zig").SimIO;
@@ -29,8 +28,7 @@ pub const std_options: std.Options = .{
 };
 
 const Server = ServerType(App, SimIO, Storage);
-const Handlers = App.HandlersFor(Storage, SimIO);
-const StateMachine = App.StateMachineWith(Storage);
+const StateMachine = App.StateMachineWithType(Storage);
 const Trace = @import("trace.zig");
 
 const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
@@ -125,7 +123,12 @@ const SimSidecar = struct {
         }
     }
 
-    fn process_call(self: *SimSidecar, payload: []const u8, shm_slot: *ShmBus.SlotPair, slot_idx: u8) void {
+    fn process_call(
+        self: *SimSidecar,
+        payload: []const u8,
+        shm_slot: *ShmBus.SlotPair,
+        slot_idx: u8,
+    ) void {
         // CALL format: [tag=0x10][request_id: u32 BE][name_len: u16 BE][name][args...]
         assert(payload.len >= 7);
         assert(payload[0] == @intFromEnum(protocol.CallTag.call));
@@ -143,7 +146,7 @@ const SimSidecar = struct {
             // 1-RT combined: [status][session][writes][dispatches][html]
             data_pos += build_handle_result(data_buf[data_pos..]);
             const html_content = "<div>sim</div>";
-            @memcpy(data_buf[data_pos..][0..html_content.len], html_content);
+            stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html_content.len], html_content);
             data_pos += html_content.len;
         } else if (std.mem.eql(u8, name, "route_prefetch")) {
             data_pos += build_route_result(data_buf[data_pos..], args);
@@ -209,7 +212,7 @@ const SimSidecar = struct {
         std.mem.writeInt(u16, buf[pos..][0..2], @intCast(body.len), .big);
         pos += 2;
         if (body.len > 0) {
-            @memcpy(buf[pos..][0..body.len], body);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..body.len], body);
             pos += body.len;
         }
         // No SQL declarations — sim renders without prefetch.
@@ -223,7 +226,7 @@ const SimSidecar = struct {
         const status_name = "ok";
         std.mem.writeInt(u16, buf[pos..][0..2], status_name.len, .big);
         pos += 2;
-        @memcpy(buf[pos..][0..status_name.len], status_name);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_name.len], status_name);
         pos += status_name.len;
         buf[pos] = 0; // session_action = none
         pos += 1;
@@ -233,7 +236,6 @@ const SimSidecar = struct {
         pos += 1;
         return pos;
     }
-
 };
 
 // =====================================================================
@@ -246,7 +248,7 @@ fn build_wire_frame_into(buf: []u8, payload: []const u8) usize {
     assert(total <= buf.len);
 
     std.mem.writeInt(u32, buf[0..4], len, .big);
-    @memcpy(buf[8..][0..payload.len], payload);
+    stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
 
     var crc = Crc32.init();
     crc.update(buf[0..4]);
@@ -299,7 +301,16 @@ const TestHarness = struct {
         var time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
         h.tracer = try Trace.Tracer.init(h.allocator, time_sim.time(), .{});
-        h.server = try Server.init(h.allocator, &h.io, &h.sm, &h.tracer, http_listen_fd, time_sim.time(), null, .{});
+        h.server = try Server.init(
+            h.allocator,
+            &h.io,
+            &h.sm,
+            &h.tracer,
+            http_listen_fd,
+            time_sim.time(),
+            null,
+            .{},
+        );
         h.server.wire_connections();
         try h.server.wire_sidecar_test(h.allocator);
         h.server.sidecar_bus.listen_fd = sidecar_listen_fd;
@@ -370,14 +381,11 @@ const TestHarness = struct {
         return !h.server.sidecar_any_ready();
     }
 
-    fn slot_1_ready(h: *TestHarness) bool {
-        return h.server.sidecar_connections_ready[1];
-    }
-
     fn handler_pending(h: *TestHarness) bool {
         // Check if any SHM dispatch entry is waiting for a sidecar response.
         for (&h.server.shm_dispatch.entries) |*entry| {
-            if (entry.stage == .combined_pending or entry.stage == .route_prefetch_pending) return true;
+            if (entry.stage == .combined_pending or
+                entry.stage == .route_prefetch_pending) return true;
         }
         return false;
     }
@@ -434,7 +442,11 @@ const TestHarness = struct {
         id_buf[31] = hex[h.post_count % 16];
 
         var body_buf: [128]u8 = undefined;
-        const body = std.fmt.bufPrint(&body_buf, "{{\"id\":\"{s}\",\"name\":\"Widget\",\"price_cents\":100}}", .{id_buf}) catch unreachable;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"id\":\"{s}\",\"name\":\"Widget\",\"price_cents\":100}}",
+            .{id_buf},
+        ) catch unreachable;
         h.io.inject_post(http_slot, "/products", body);
     }
 
@@ -501,22 +513,18 @@ const TestHarness = struct {
         id_buf[31] = hex[h.post_count % 16];
 
         var body_buf: [128]u8 = undefined;
-        const body = std.fmt.bufPrint(&body_buf, "{{\"id\":\"{s}\",\"name\":\"Gadget\",\"price_cents\":200}}", .{id_buf}) catch unreachable;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"id\":\"{s}\",\"name\":\"Gadget\",\"price_cents\":200}}",
+            .{id_buf},
+        ) catch unreachable;
         h.io.inject_post(http_slot_b, "/products", body);
     }
 
-    /// Wait for response on second HTTP client.
-    fn wait_response_b(h: *TestHarness) ?SimIO.HttpResponse {
-        for (0..max_wait_ticks) |_| {
-            h.tick_all();
-            if (h.io.read_response(http_slot_b)) |resp| return resp;
-            if (h.io.read_close_response(http_slot_b)) |resp| return resp;
-        }
-        return null;
-    }
-
     /// Wait until BOTH HTTP clients have responses.
-    fn wait_both_responses(h: *TestHarness) ?struct { a: SimIO.HttpResponse, b: SimIO.HttpResponse } {
+    fn wait_both_responses(
+        h: *TestHarness,
+    ) ?struct { a: SimIO.HttpResponse, b: SimIO.HttpResponse } {
         var resp_a: ?SimIO.HttpResponse = null;
         var resp_b: ?SimIO.HttpResponse = null;
         for (0..max_wait_ticks) |_| {
@@ -525,25 +533,12 @@ const TestHarness = struct {
                 resp_a = h.io.read_response(http_slot) orelse h.io.read_close_response(http_slot);
             }
             if (resp_b == null) {
-                resp_b = h.io.read_response(http_slot_b) orelse h.io.read_close_response(http_slot_b);
+                resp_b = h.io.read_response(http_slot_b) orelse
+                    h.io.read_close_response(http_slot_b);
             }
             if (resp_a != null and resp_b != null) return .{ .a = resp_a.?, .b = resp_b.? };
         }
         return null;
-    }
-
-    /// Count active (non-idle) pipeline slots.
-    fn active_slot_count(h: *TestHarness) u32 {
-        var count: u32 = 0;
-        for (&h.server.pipeline_slots) |*slot| {
-            if (slot.stage != .idle) count += 1;
-        }
-        return count;
-    }
-
-    /// Both sidecar handlers have processed at least one CALL each.
-    fn both_sidecars_called(h: *TestHarness) bool {
-        return h.sidecar.calls_processed >= 1 and h.sidecar_b.calls_processed >= 1;
     }
 };
 
@@ -1314,7 +1309,8 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
     }
     if (h.io.read_close_response(TestHarness.http_slot)) |resp| {
         std.debug.panic(
-            "handshake-window race: expected no response, got status={d} (Connection: close) — fix reverted?",
+            "handshake-window race: expected no response, " ++
+                "got status={d} (Connection: close) — fix reverted?",
             .{resp.status_code},
         );
     }

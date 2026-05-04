@@ -20,9 +20,9 @@
 //! in app.zig → storage.zig → sqlite3.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const message = @import("message.zig");
-const state_machine = @import("state_machine.zig");
 const auth = @import("framework/auth.zig");
 const App = @import("app.zig");
 const TestStateMachine = App.SM;
@@ -36,7 +36,7 @@ fn make_test_product(id: u128, name: []const u8, price: u32) message.Product {
     p.name_len = @intCast(name.len);
     p.price_cents = price;
     p.flags = .{ .active = true };
-    @memcpy(p.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, p.name[0..name.len], name);
     return p;
 }
 
@@ -95,6 +95,7 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
 test "create and get" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xaabbccdd11223344aabbccdd11223344;
@@ -108,6 +109,7 @@ test "create and get" {
 test "get missing" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const resp = test_execute(&sm, message.Message.init(.get_product, 0x00000000000000000000000000000063, 1, {}));
@@ -117,6 +119,7 @@ test "get missing" {
 test "update" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x11111111111111111111111111111111;
@@ -129,6 +132,7 @@ test "update" {
 test "delete" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x22222222222222222222222222222222;
@@ -144,6 +148,7 @@ test "delete" {
 test "delete missing" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const resp = test_execute(&sm, message.Message.init(.delete_product, 0x00000000000000000000000000000063, 1, {}));
@@ -153,6 +158,7 @@ test "delete missing" {
 test "soft delete preserves product in storage" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x33333333333333333333333333333333;
@@ -176,6 +182,7 @@ test "soft delete preserves product in storage" {
 test "list" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0xaaaa0000000000000000000000000001, "A", 100)));
@@ -188,6 +195,7 @@ test "list" {
 test "list returns results sorted by ID regardless of insertion order" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     // Insert in descending ID order — the opposite of sorted.
@@ -207,6 +215,7 @@ test "list returns results sorted by ID regardless of insertion order" {
 test "list pagination returns the smallest IDs when more than list_max exist" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     // Create list_max + 10 products with IDs from 1..list_max+10,
@@ -229,6 +238,7 @@ test "list pagination returns the smallest IDs when more than list_max exist" {
 test "list with cursor skips earlier items" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id1: u128 = 0x00000000000000000000000000000001;
@@ -253,6 +263,7 @@ test "list with cursor skips earlier items" {
 test "list filters by active status" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     var active = make_test_product(0x01, "Active", 100);
@@ -276,6 +287,7 @@ test "list filters by active status" {
 test "list filters by price range" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x01, "Cheap", 500)));
@@ -295,6 +307,7 @@ test "list filters by price range" {
 test "list filters by name prefix" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x01, "Widget A", 100)));
@@ -303,7 +316,7 @@ test "list filters by name prefix" {
 
     var params = std.mem.zeroes(message.ListParams);
     const prefix = "Widget";
-    @memcpy(params.name_prefix[0..prefix.len], prefix);
+    stdx.copy_disjoint(.exact, u8, params.name_prefix[0..prefix.len], prefix);
     params.name_prefix_len = prefix.len;
 
     _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, params));
@@ -312,6 +325,7 @@ test "list filters by name prefix" {
 test "client-provided IDs" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id1: u128 = 0xaabbccddaabbccddaabbccddaabbccd1;
@@ -323,6 +337,7 @@ test "client-provided IDs" {
 test "transfer inventory — success" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xaaaa0000000000000000000000000001;
@@ -348,6 +363,7 @@ test "transfer inventory — success" {
 test "transfer inventory — insufficient stock" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xbbbb0000000000000000000000000001;
@@ -368,6 +384,7 @@ test "transfer inventory — insufficient stock" {
 test "transfer inventory — source not found" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_b: u128 = 0xcccc0000000000000000000000000002;
@@ -380,6 +397,7 @@ test "transfer inventory — source not found" {
 test "transfer inventory — target not found" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xdddd0000000000000000000000000001;
@@ -406,6 +424,7 @@ fn make_order_request(id: u128, items: []const struct { id: u128, qty: u32 }) me
 test "create order — success" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xaaaa0000000000000000000000000001;
@@ -421,9 +440,9 @@ test "create order — success" {
 
     const order_id: u128 = 0xeeee0000000000000000000000000001;
     const resp = test_execute(&sm, message.Message.init(.create_order, order_id, 1, make_order_request(order_id, &.{
-            .{ .id = id_a, .qty = 2 },
-            .{ .id = id_b, .qty = 3 },
-        })));
+        .{ .id = id_a, .qty = 2 },
+        .{ .id = id_b, .qty = 3 },
+    })));
 
     try std.testing.expectEqual(resp.status, .ok);
 
@@ -435,6 +454,7 @@ test "create order — success" {
 test "create order — insufficient inventory rolls back all" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xbbbb0000000000000000000000000001;
@@ -449,9 +469,9 @@ test "create order — insufficient inventory rolls back all" {
     _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_b));
 
     const resp = test_execute(&sm, message.Message.init(.create_order, 0xeeee0000000000000000000000000002, 1, make_order_request(0xeeee0000000000000000000000000002, &.{
-            .{ .id = id_a, .qty = 5 },
-            .{ .id = id_b, .qty = 10 }, // insufficient
-        })));
+        .{ .id = id_a, .qty = 5 },
+        .{ .id = id_b, .qty = 10 }, // insufficient
+    })));
 
     try std.testing.expectEqual(resp.status, .insufficient_inventory);
 
@@ -463,6 +483,7 @@ test "create order — insufficient inventory rolls back all" {
 test "create order — product not found" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xcccc0000000000000000000000000001;
@@ -471,9 +492,9 @@ test "create order — product not found" {
     _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
 
     const resp = test_execute(&sm, message.Message.init(.create_order, 0xeeee0000000000000000000000000003, 1, make_order_request(0xeeee0000000000000000000000000003, &.{
-            .{ .id = id_a, .qty = 1 },
-            .{ .id = 0xcccc0000000000000000000000000099, .qty = 1 }, // doesn't exist
-        })));
+        .{ .id = id_a, .qty = 1 },
+        .{ .id = 0xcccc0000000000000000000000000099, .qty = 1 }, // doesn't exist
+    })));
 
     try std.testing.expectEqual(resp.status, .not_found);
 }
@@ -481,6 +502,7 @@ test "create order — product not found" {
 test "create order — persisted and retrievable" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_a: u128 = 0xaaaa0000000000000000000000000001;
@@ -490,8 +512,8 @@ test "create order — persisted and retrievable" {
 
     const order_id: u128 = 0xeeee0000000000000000000000000010;
     const create_resp = test_execute(&sm, message.Message.init(.create_order, order_id, 1, make_order_request(order_id, &.{
-            .{ .id = id_a, .qty = 3 },
-        })));
+        .{ .id = id_a, .qty = 3 },
+    })));
     try std.testing.expectEqual(create_resp.status, .ok);
 
     // Retrieve by ID.
@@ -506,6 +528,7 @@ test "create order — persisted and retrievable" {
 test "get order — not found" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const resp = test_execute(&sm, message.Message.init(.get_order, 0x00000000000000000000000000000099, 1, {}));
@@ -515,6 +538,7 @@ test "get order — not found" {
 test "create sets version to 1" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000001;
@@ -525,6 +549,7 @@ test "create sets version to 1" {
 test "update increments version" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000002;
@@ -540,6 +565,7 @@ test "update increments version" {
 test "update with wrong version returns conflict" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000003;
@@ -558,6 +584,7 @@ test "update with wrong version returns conflict" {
 test "update with version 0 skips check" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000004;
@@ -573,6 +600,7 @@ test "update with version 0 skips check" {
 test "duplicate ID rejected" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x33333333333333333333333333333333;
@@ -588,6 +616,7 @@ test "capacity exhaustion — panics (writes are infallible after prefetch)" {
     // This test verifies the contract holds up to capacity.
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     // Fill storage with enough entries to test capacity behavior.
@@ -603,13 +632,14 @@ fn make_test_collection(id: u128, name: []const u8) message.ProductCollection {
     var c = std.mem.zeroes(message.ProductCollection);
     c.id = id;
     c.name_len = @intCast(name.len);
-    @memcpy(c.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, c.name[0..name.len], name);
     return c;
 }
 
 test "delete collection cascades memberships but not products" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const product_id: u128 = 0xaaaa0000000000000000000000000001;
@@ -650,6 +680,7 @@ test "delete collection cascades memberships but not products" {
 test "seeded: transfer inventory conserves total" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
     var prng = PRNG.from_seed_testing();
 
@@ -690,6 +721,7 @@ test "seeded: transfer inventory conserves total" {
 test "seeded: create order arithmetic" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
     var prng = PRNG.from_seed_testing();
 
@@ -736,6 +768,7 @@ test "seeded: create order arithmetic" {
 test "seeded: list filters match predicate" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
     var prng = PRNG.from_seed_testing();
 
@@ -789,7 +822,7 @@ test "seeded: list filters match predicate" {
         // Random name prefix (sometimes none).
         if (prng.int_inclusive(u8, 1) == 1) {
             const prefix = prefixes[prng.int_inclusive(u8, prefixes.len - 1)];
-            @memcpy(params.name_prefix[0..prefix.len], prefix);
+            stdx.copy_disjoint(.exact, u8, params.name_prefix[0..prefix.len], prefix);
             params.name_prefix_len = @intCast(prefix.len);
         }
 
@@ -815,13 +848,13 @@ test "seeded: list filters match predicate" {
             }
             expected_count += 1;
         }
-
     }
 }
 
 test "seeded: update versioning monotonicity" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
     var prng = PRNG.from_seed_testing();
 
@@ -866,4 +899,3 @@ test "seeded: update versioning monotonicity" {
 // Each helper is a direct call to test_execute with compile-time type
 // checking on all arguments. Optional assertion fields use Zig's
 // anonymous struct defaults — null/0 = don't check.
-

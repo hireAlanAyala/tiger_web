@@ -28,6 +28,7 @@
 //! Frame format: [u32 big-endian payload_length][u8 message_tag][payload]
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const message = @import("message.zig");
 
@@ -90,7 +91,8 @@ comptime {
     // writes_max(21) × (2 + sql_max(4096) + 1 + 16 × 9) ≈ 21 × 4243 ≈ 89KB.
     const max_param_size = 1 + 8; // type_tag + i64 (largest fixed-size param)
     const max_write_entry = 2 + sql_max + 1 + 16 * max_param_size;
-    const max_handle_response = 1 + 1 + 1 + writes_max * max_write_entry + 1 + queries_max * (1 + sql_max + 1 + 1);
+    const max_handle_response = 1 + 1 + 1 + writes_max * max_write_entry +
+        1 + queries_max * (1 + sql_max + 1 + 1);
     assert(frame_max >= max_handle_response);
 
     // WAL entry worst case: header(64) + writes(writes_max × max_write_entry).
@@ -141,7 +143,8 @@ pub const TypeTag = enum(u8) {
 // Frame layout (all within a length-prefixed frame envelope):
 //   CALL:         [tag][request_id: u32 BE][name_len: u16 BE][name][args...]
 //   RESULT:       [tag][request_id: u32 BE][flag: u8][result...]
-//   QUERY:        [tag][request_id: u32 BE][query_id: u16 BE][sql_len: u16 BE][sql][mode][param_count: u8][params...]
+//   QUERY:        [tag][request_id: u32 BE][query_id: u16 BE]
+//                 [sql_len: u16 BE][sql][mode][param_count: u8][params...]
 //   QUERY_RESULT: [tag][request_id: u32 BE][query_id: u16 BE][row_set...]
 // =====================================================================
 
@@ -247,7 +250,7 @@ pub fn write_row_set_header(buf: []u8, columns: []const Column) ?usize {
         pos += 1;
         std.mem.writeInt(u16, buf[pos..][0..2], @intCast(col.name.len), .big);
         pos += 2;
-        @memcpy(buf[pos..][0..col.name.len], col.name);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..col.name.len], col.name);
         pos += col.name.len;
     }
 
@@ -282,7 +285,7 @@ pub fn write_value(buf: []u8, pos_in: usize, value: Value) ?usize {
             if (pos + 2 + v.len > buf.len) return null;
             std.mem.writeInt(u16, buf[pos..][0..2], @intCast(v.len), .big);
             pos += 2;
-            @memcpy(buf[pos..][0..v.len], v);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..v.len], v);
             pos += v.len;
         },
         .blob => |v| {
@@ -290,7 +293,7 @@ pub fn write_value(buf: []u8, pos_in: usize, value: Value) ?usize {
             if (pos + 2 + v.len > buf.len) return null;
             std.mem.writeInt(u16, buf[pos..][0..2], @intCast(v.len), .big);
             pos += 2;
-            @memcpy(buf[pos..][0..v.len], v);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..v.len], v);
             pos += v.len;
         },
         .null => {},
@@ -300,7 +303,10 @@ pub fn write_value(buf: []u8, pos_in: usize, value: Value) ?usize {
 
 /// Read a row set header from buf at pos. Columns are slices into buf.
 /// Returns columns and new position, or null on malformed input.
-pub fn read_row_set_header(buf: []const u8, pos_in: usize) ?struct { columns: [columns_max]Column, count: u16, pos: usize } {
+pub fn read_row_set_header(
+    buf: []const u8,
+    pos_in: usize,
+) ?struct { columns: [columns_max]Column, count: u16, pos: usize } {
     var pos = pos_in;
     if (pos + 2 > buf.len) return null;
     const col_count = std.mem.readInt(u16, buf[pos..][0..2], .big);
@@ -333,7 +339,11 @@ pub fn read_row_count(buf: []const u8, pos: usize) ?struct { count: u32, pos: us
 
 /// Read a single typed value from buf at pos.
 /// The type_tag tells us how to interpret the bytes.
-pub fn read_value(buf: []const u8, pos_in: usize, type_tag: TypeTag) ?struct { value: Value, pos: usize } {
+pub fn read_value(
+    buf: []const u8,
+    pos_in: usize,
+    type_tag: TypeTag,
+) ?struct { value: Value, pos: usize } {
     var pos = pos_in;
     switch (type_tag) {
         .integer => {
@@ -395,7 +405,7 @@ pub fn write_call_header(buf: []u8, request_id: u32, function_name: []const u8) 
     pos += 4;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(function_name.len), .big);
     pos += 2;
-    @memcpy(buf[pos..][0..function_name.len], function_name);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..function_name.len], function_name);
     pos += function_name.len;
     return pos;
 }
@@ -415,10 +425,10 @@ pub fn build_call(buf: []u8, request_id: u32, function_name: []const u8, args: [
     pos += 4;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(function_name.len), .big);
     pos += 2;
-    @memcpy(buf[pos..][0..function_name.len], function_name);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..function_name.len], function_name);
     pos += function_name.len;
     if (args.len > 0) {
-        @memcpy(buf[pos..][0..args.len], args);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
         pos += args.len;
     }
     return pos;
@@ -440,7 +450,7 @@ pub fn build_result(buf: []u8, request_id: u32, flag: ResultFlag, data: []const 
     buf[pos] = @intFromEnum(flag);
     pos += 1;
     if (data.len > 0) {
-        @memcpy(buf[pos..][0..data.len], data);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..data.len], data);
         pos += data.len;
     }
     assert(pos == total);
@@ -462,7 +472,7 @@ pub fn build_query_result(buf: []u8, request_id: u32, query_id: u16, row_set: []
     std.mem.writeInt(u16, buf[pos..][0..2], query_id, .big);
     pos += 2;
     if (row_set.len > 0) {
-        @memcpy(buf[pos..][0..row_set.len], row_set);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..row_set.len], row_set);
         pos += row_set.len;
     }
     return pos;
@@ -728,6 +738,7 @@ test "cross-language test vector — write to /tmp for TS reader" {
     // Write to file.
     const file = std.fs.cwd().createFile("packages/vectors/row_sets.bin", .{}) catch unreachable;
     defer file.close();
+
     file.writeAll(buf[0..pos]) catch unreachable;
 }
 
@@ -757,13 +768,16 @@ test "cross-language enum vector — write operation/status mappings" {
         }
     }
     w.writeAll("},\"constants\":{") catch unreachable;
-    w.print("\"frame_max\":{d},\"writes_max\":{d},\"queries_max\":{d},\"columns_max\":{d},\"cell_value_max\":{d},\"column_name_max\":{d},\"sql_max\":{d}", .{
+    w.print("\"frame_max\":{d},\"writes_max\":{d},\"queries_max\":{d}," ++
+        "\"columns_max\":{d},\"cell_value_max\":{d}," ++
+        "\"column_name_max\":{d},\"sql_max\":{d}", .{
         frame_max, writes_max, queries_max, columns_max, cell_value_max, column_name_max, sql_max,
     }) catch unreachable;
     w.writeAll("}}") catch unreachable;
 
     const file = std.fs.cwd().createFile("packages/vectors/enums.json", .{}) catch unreachable;
     defer file.close();
+
     file.writeAll(fbs.getWritten()) catch unreachable;
 }
 
@@ -780,7 +794,10 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     w.writeAll("  \"crc\": {\n") catch unreachable;
     w.writeAll("    \"algorithm\": \"CRC32-ISO-HDLC\",\n") catch unreachable;
     w.writeAll("    \"polynomial\": \"0xEDB88320\",\n") catch unreachable;
-    w.writeAll("    \"note\": \"Standard IEEE 802.3 / zlib CRC32. Same as Zig std.hash.crc.Crc32 and Node.js zlib.crc32()\"\n") catch unreachable;
+    w.writeAll(
+        "    \"note\": \"Standard IEEE 802.3 / zlib CRC32. " ++
+            "Same as Zig std.hash.crc.Crc32 and Node.js zlib.crc32()\"\n",
+    ) catch unreachable;
     w.writeAll("  },\n") catch unreachable;
 
     // Endianness.
@@ -840,7 +857,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
 
     // Constants.
     w.writeAll("  \"constants\": {") catch unreachable;
-    w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d},\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}", .{
+    w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
+        "\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}", .{
         frame_max, columns_max, column_name_max, cell_value_max, sql_max, writes_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
@@ -849,6 +867,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
 
     const file = std.fs.cwd().createFile("packages/vectors/primitives.json", .{}) catch unreachable;
     defer file.close();
+
     file.writeAll(fbs.getWritten()) catch unreachable;
 }
 
@@ -886,7 +905,7 @@ test "sidecar frame parse — RESULT" {
     buf[0] = @intFromEnum(CallTag.result);
     std.mem.writeInt(u32, buf[1..5], 99, .big);
     buf[5] = @intFromEnum(ResultFlag.success);
-    @memcpy(buf[6..10], "data");
+    stdx.copy_disjoint(.exact, u8, buf[6..10], "data");
     const frame = parse_sidecar_frame(buf[0..10]) orelse unreachable;
     try std.testing.expectEqual(CallTag.result, frame.tag);
     try std.testing.expectEqual(@as(u32, 99), frame.request_id);
@@ -904,7 +923,7 @@ test "sidecar frame parse — QUERY" {
     // sql_len = 11, sql = "SELECT * .."
     const sql = "SELECT * ..";
     std.mem.writeInt(u16, buf[7..9], @intCast(sql.len), .big);
-    @memcpy(buf[9..20], sql);
+    stdx.copy_disjoint(.exact, u8, buf[9..20], sql);
     buf[20] = @intFromEnum(QueryMode.query); // mode
     buf[21] = 0; // param_count = 0
     const frame = parse_sidecar_frame(buf[0..22]) orelse unreachable;
@@ -968,7 +987,8 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     // Frame 1: RESULT — request_id=1, flag=success, data=[status_len=2, "ok", write_count=0]
     // Frame 2: QUERY — request_id=1, query_id=7, sql="SELECT id FROM products WHERE id = ?1",
     //          mode=query, param_count=1, param=[text, "test_value"]
-    // Frame 3: QUERY_RESULT — request_id=1, query_id=7, row_set=[1 col "id" integer, 1 row, value=42]
+    // Frame 3: QUERY_RESULT — request_id=1, query_id=7,
+    //          row_set=[1 col "id" integer, 1 row, value=42]
 
     var file_buf: [4096]u8 = undefined;
     var fpos: usize = 0;
@@ -989,7 +1009,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         const len = build_call(&buf, 1, "prefetch", &args) orelse unreachable;
         std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
         fpos += 4;
-        @memcpy(file_buf[fpos..][0..len], buf[0..len]);
+        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
         fpos += len;
     }
 
@@ -1007,7 +1027,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         const len: usize = 11;
         std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
         fpos += 4;
-        @memcpy(file_buf[fpos..][0..len], buf[0..len]);
+        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
         fpos += len;
     }
 
@@ -1019,7 +1039,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         std.mem.writeInt(u16, buf[5..7], 7, .big); // query_id
         const sql = "SELECT id FROM products WHERE id = ?1";
         std.mem.writeInt(u16, buf[7..9], @intCast(sql.len), .big);
-        @memcpy(buf[9..][0..sql.len], sql);
+        stdx.copy_disjoint(.exact, u8, buf[9..][0..sql.len], sql);
         var pos: usize = 9 + sql.len;
         buf[pos] = @intFromEnum(QueryMode.query); // mode
         pos += 1;
@@ -1031,12 +1051,12 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         const pval = "test_value";
         std.mem.writeInt(u16, buf[pos..][0..2], @intCast(pval.len), .big);
         pos += 2;
-        @memcpy(buf[pos..][0..pval.len], pval);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..pval.len], pval);
         pos += pval.len;
 
         std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(pos), .big);
         fpos += 4;
-        @memcpy(file_buf[fpos..][0..pos], buf[0..pos]);
+        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..pos], buf[0..pos]);
         fpos += pos;
     }
 
@@ -1061,17 +1081,18 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
 
         // Now build QUERY_RESULT frame.
         pos = 7;
-        @memcpy(buf[pos..][0..rs_pos], rs_buf[0..rs_pos]);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..rs_pos], rs_buf[0..rs_pos]);
         pos += rs_pos;
 
         std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(pos), .big);
         fpos += 4;
-        @memcpy(file_buf[fpos..][0..pos], buf[0..pos]);
+        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..pos], buf[0..pos]);
         fpos += pos;
     }
 
     const file = std.fs.cwd().createFile("packages/vectors/frames.bin", .{}) catch unreachable;
     defer file.close();
+
     file.writeAll(file_buf[0..fpos]) catch unreachable;
 }
 
@@ -1092,11 +1113,14 @@ test "cross-language CRC vector — verify CRC32 convention" {
         assert(crc.final() == 0x3610a686);
     }
     // Vector 3: SHM convention (u32 LE len ++ payload)
-    // len=11 as LE → [0x0B, 0x00, 0x00, 0x00], payload=[0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x70, 0x72, 0x65, 0x66]
+    // len=11 as LE → [0x0B, 0x00, 0x00, 0x00],
+    // payload=[0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x70, 0x72, 0x65, 0x66]
     {
         var crc = Crc32.init();
         crc.update(&[_]u8{ 0x0B, 0x00, 0x00, 0x00 }); // len
-        crc.update(&[_]u8{ 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x70, 0x72, 0x65, 0x66 }); // payload
+        crc.update(
+            &[_]u8{ 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x70, 0x72, 0x65, 0x66 },
+        ); // payload
         assert(crc.final() == 0xb1c7668a);
     }
 }
@@ -1119,7 +1143,8 @@ comptime {
     // RESULT header: tag(1) + request_id(4) + flag(1) = 6 bytes minimum
     const result_header_min = 1 + 4 + 1;
     assert(result_header_min == 6);
-    // QUERY header: tag(1) + request_id(4) + query_id(2) + sql_len(2) = 9 bytes + sql + mode(1) + param_count(1)
+    // QUERY header: tag(1) + request_id(4) + query_id(2) + sql_len(2) = 9 bytes
+    //               + sql + mode(1) + param_count(1).
     const query_header_min = 1 + 4 + 2 + 2;
     assert(query_header_min == 9);
     // QUERY_RESULT header: tag(1) + request_id(4) + query_id(2) = 7 bytes minimum
@@ -1135,7 +1160,9 @@ comptime {
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.
 pub const handle_result_status_offset = 0; // u16 BE status_len at byte 0
-pub const handle_result_min_size = 2 + 1 + 1 + 1; // status_len(2) + session_action(1) + write_count(1) + dispatch_count(1) minimum (empty status)
+// status_len(2) + session_action(1) + write_count(1) + dispatch_count(1)
+// minimum (empty status).
+pub const handle_result_min_size = 2 + 1 + 1 + 1;
 
 comptime {
     assert(handle_result_min_size == 5);
@@ -1169,7 +1196,7 @@ test "RESULT parse round-trip" {
     buf[0] = @intFromEnum(CallTag.result);
     std.mem.writeInt(u32, buf[1..5], 99, .big);
     buf[5] = @intFromEnum(ResultFlag.success);
-    @memcpy(buf[6..11], "hello");
+    stdx.copy_disjoint(.exact, u8, buf[6..11], "hello");
 
     const frame = parse_sidecar_frame(buf[0..11]) orelse unreachable;
     try std.testing.expectEqual(CallTag.result, frame.tag);
@@ -1235,7 +1262,7 @@ test "handle RESULT payload format" {
     const status = "ok";
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(status.len), .big);
     pos += 2;
-    @memcpy(buf[pos..][0..status.len], status);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..status.len], status);
     pos += status.len;
     buf[pos] = 0; // session_action = none
     pos += 1;
@@ -1349,11 +1376,4 @@ test "skip_params rejects truncated and invalid" {
     text_trunc[0] = @intFromEnum(TypeTag.text);
     std.mem.writeInt(u16, text_trunc[1..3], 100, .big); // claims 100 bytes
     try std.testing.expect(skip_params(&text_trunc, 0, 1) == null);
-}
-
-fn test_socketpair() [2]std.posix.fd_t {
-    var fds: [2]std.posix.fd_t = undefined;
-    const rc = std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
-    assert(rc == 0);
-    return fds;
 }

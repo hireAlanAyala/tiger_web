@@ -62,7 +62,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     }
 
     log.info("Render fuzz done: iterations={d} datastar={d} fullpage={d} cookie={d}", .{
-        counters.iterations, counters.datastar_count,
+        counters.iterations,     counters.datastar_count,
         counters.fullpage_count, counters.with_cookie,
     });
     assert(counters.iterations == events_max);

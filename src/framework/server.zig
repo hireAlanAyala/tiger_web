@@ -7,7 +7,6 @@ const Time = @import("time.zig").Time;
 const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.server));
-const WalType = @import("wal.zig").WalType;
 const Trace = @import("../trace.zig");
 
 /// The server orchestrator, parameterized on the App, IO, and Storage types.
@@ -25,8 +24,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     comptime {
         // Validate App declarations — good errors at the boundary, not inside the guts.
         assert(@hasDecl(App, "Message"));
-        assert(@hasDecl(App, "HandlersFor"));
-        assert(@hasDecl(App, "StateMachineWith"));
+        assert(@hasDecl(App, "HandlersForType"));
+        assert(@hasDecl(App, "StateMachineWithType"));
         assert(@hasDecl(App, "Wal"));
         assert(@hasDecl(App, "translate"));
         assert(@hasDecl(App, "encode_response"));
@@ -45,7 +44,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     const msg_types = @import("../message.zig");
     // Resolved Handlers — native or sidecar, selected at comptime.
     // Handlers are per-slot on the server. The SM doesn't see handlers.
-    const Handlers = App.HandlersFor(Storage, IO);
+    const Handlers = App.HandlersForType(Storage, IO);
     const Wal = App.Wal;
 
     // Socket bus — control plane for sidecar READY handshake and
@@ -53,7 +52,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     const SidecarBus = if (App.sidecar_enabled) blk: {
         const mbus = @import("../framework/message_bus.zig");
         const proto = @import("../protocol.zig");
-        const slots_per_conn: u16 = (@as(u16, constants.pipeline_slots_max) + App.sidecar_count - 1) / App.sidecar_count;
+        const slots_per_conn: u16 =
+            (@as(u16, constants.pipeline_slots_max) + App.sidecar_count - 1) /
+            App.sidecar_count;
         const raw_queue: u16 = slots_per_conn * (1 + proto.queries_max);
         break :blk mbus.MessageBusType(IO, .{
             .send_queue_max = if (raw_queue > 255) 255 else @intCast(raw_queue),
@@ -64,20 +65,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
     // SHM dispatch — 1-RT and 2-RT protocol over shared memory.
     const ShmBus = if (App.sidecar_enabled)
-        @import("shm_bus.zig").SharedMemoryBusType(.{ .slot_count = @import("constants.zig").pipeline_slots_max })
+        @import("shm_bus.zig").SharedMemoryBusType(.{
+            .slot_count = @import("constants.zig").pipeline_slots_max,
+        })
     else
         void;
-    const ShmDispatch = if (App.sidecar_enabled) @import("../sidecar_dispatch.zig").SidecarDispatchType(ShmBus) else void;
+    const ShmDispatch = if (App.sidecar_enabled)
+        @import("../sidecar_dispatch.zig").SidecarDispatchType(ShmBus)
+    else
+        void;
 
     // Worker dispatch — concurrent CALL/RESULT over a separate SHM region.
     const WorkerDispatch = if (App.sidecar_enabled)
-        @import("worker_dispatch.zig").WorkerDispatchType(@import("constants.zig").max_in_flight_workers)
+        @import("worker_dispatch.zig").WorkerDispatchType(
+            @import("constants.zig").max_in_flight_workers,
+        )
     else
         void;
 
     // Pipeline slot count — derived from bus connections.
     const slots_max: u8 = if (App.sidecar_enabled) SidecarBus.connections_max else 1;
-    const StateMachine = App.StateMachineWith(Storage);
+    const StateMachine = App.StateMachineWithType(Storage);
 
     comptime {
         // Validate StateMachine interface — framework services.
@@ -110,12 +118,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// For Zig handlers, all stages complete in one tick (immediate).
         /// For sidecar handlers, stages may span ticks (async via bus callbacks).
         const CommitStage = enum {
-            idle,              // No request in pipeline
-            route,             // Resolve raw HTTP to typed Message
-            prefetch,          // Auth + handler data loading
-            handle,            // Execute handler + writes in transaction
-            handle_wait,       // Waiting for handle_lock (another slot writing)
-            render,            // Render HTML + encode response
+            idle, // No request in pipeline
+            route, // Resolve raw HTTP to typed Message
+            prefetch, // Auth + handler data loading
+            handle, // Execute handler + writes in transaction
+            handle_wait, // Waiting for handle_lock (another slot writing)
+            render, // Render HTML + encode response
         };
 
         const PipelineResponse = msg_types.PipelineResponse;
@@ -190,7 +198,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pending_index: Wal.PendingIndex = .{},
 
         tick_count: u32,
-        pipeline_slots: [pipeline_slots_max]PipelineSlot = .{@as(PipelineSlot, .{})} ** pipeline_slots_max,
+        pipeline_slots: [pipeline_slots_max]PipelineSlot = .{@as(
+            PipelineSlot,
+            .{},
+        )} ** pipeline_slots_max,
         /// Which slot holds the exclusive write lock (null = free).
         /// SQLite WAL mode allows concurrent reads but one writer.
         /// Only one slot can be in .handle at a time; others wait
@@ -214,9 +225,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // Sidecar infrastructure — embedded in the Server (TB pattern:
         // Replica embeds MessageBus). Comptime-eliminated when
         // sidecar_enabled = false (void fields, zero bytes).
-        shm_dispatch: if (App.sidecar_enabled) ShmDispatch else void = if (App.sidecar_enabled) .{} else {},
+        shm_dispatch: if (App.sidecar_enabled) ShmDispatch else void =
+            if (App.sidecar_enabled) .{} else {},
         shm_bus: if (App.sidecar_enabled) ShmBus else void = if (App.sidecar_enabled) .{} else {},
-        worker_dispatch: if (App.sidecar_enabled) WorkerDispatch else void = if (App.sidecar_enabled) .{} else {},
+        worker_dispatch: if (App.sidecar_enabled) WorkerDispatch else void =
+            if (App.sidecar_enabled) .{} else {},
         sidecar_bus: SidecarBus = if (App.sidecar_enabled) undefined else {},
 
         /// Per-connection READY state. Each connection validates its
@@ -466,7 +479,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.try_dispatch_1rt(entry, conn, method, path, body)) return;
 
             // 2-RT fallback: send route_prefetch CALL to sidecar.
-            if (!server.shm_dispatch.start_request_2rt(entry, method, path, body, @ptrCast(@alignCast(conn)), server.tick_count)) {
+            const started = server.shm_dispatch.start_request_2rt(
+                entry,
+                method,
+                path,
+                body,
+                @ptrCast(@alignCast(conn)),
+                server.tick_count,
+            );
+            if (!started) {
                 entry.reset();
                 server.suspend_connection(conn);
                 return;
@@ -510,7 +531,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             msg.operation = route_result.operation;
             msg.id = route_result.id;
             if (body.len > 0 and body.len <= message.body_max) {
-                @memcpy(msg.body[0..body.len], body);
+                stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
             }
 
             // Look up prefetch spec. null = 2-RT fallback.
@@ -520,7 +541,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // Execute prefetch SQL → serialized row sets.
             var rows_buf: [@import("../protocol.zig").frame_max]u8 = undefined;
-            const prefetch_result = execute_prefetch_queries(server.state_machine.storage, spec, &msg, body, &rows_buf);
+            const prefetch_result = execute_prefetch_queries(
+                server.state_machine.storage,
+                spec,
+                &msg,
+                body,
+                &rows_buf,
+            );
 
             // Send combined CALL.
             return server.shm_dispatch.start_combined_request(
@@ -537,7 +564,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Match HTTP method + path → operation using the compiled route
         /// table. Pure pattern matching — no handler logic.
-        fn native_route(method: http.Method, path: []const u8) ?struct { operation: @import("../message.zig").Operation, id: u128 } {
+        fn native_route(
+            method: http.Method,
+            path: []const u8,
+        ) ?struct { operation: @import("../message.zig").Operation, id: u128 } {
             assert(path.len > 0);
             assert(path[0] == '/');
             const parse = @import("parse.zig");
@@ -556,7 +586,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (method == route.method) {
                     if (parse.match_route(clean_path, route.pattern)) |path_params| {
                         var matched_id: u128 = 0;
-                        for (path_params.keys[0..path_params.len], path_params.values[0..path_params.len]) |k, v| {
+                        for (
+                            path_params.keys[0..path_params.len],
+                            path_params.values[0..path_params.len],
+                        ) |k, v| {
                             if (std.mem.eql(u8, k, "id")) {
                                 matched_id = stdx.parse_uuid(v) orelse 0;
                             }
@@ -628,7 +661,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             .{msg.id},
                         ) catch break;
                         param_buf[pos] = @intFromEnum(proto.TypeTag.text);
-                        std.mem.writeInt(u16, param_buf[pos + 1 ..][0..2], @intCast(id_hex.len), .big);
+                        std.mem.writeInt(
+                            u16,
+                            param_buf[pos + 1 ..][0..2],
+                            @intCast(id_hex.len),
+                            .big,
+                        );
                         pos += 3 + id_hex.len;
                         count += 1;
                     },
@@ -637,7 +675,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         param_buf[pos] = @intFromEnum(proto.TypeTag.text);
                         std.mem.writeInt(u16, param_buf[pos + 1 ..][0..2], @intCast(val.len), .big);
                         pos += 3;
-                        @memcpy(param_buf[pos..][0..val.len], val);
+                        stdx.copy_disjoint(.exact, u8, param_buf[pos..][0..val.len], val);
                         pos += val.len;
                         count += 1;
                     },
@@ -650,8 +688,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .body_json_array => {
                         param_buf[pos] = @intFromEnum(proto.TypeTag.text);
                         pos += 3;
-                        const json_val = build_json_array_param(body, p.field, p.subfield, param_buf[pos..]) orelse break;
-                        std.mem.writeInt(u16, param_buf[pos - 2 ..][0..2], @intCast(json_val.len), .big);
+                        const json_val = build_json_array_param(
+                            body,
+                            p.field,
+                            p.subfield,
+                            param_buf[pos..],
+                        ) orelse break;
+                        std.mem.writeInt(
+                            u16,
+                            param_buf[pos - 2 ..][0..2],
+                            @intCast(json_val.len),
+                            .big,
+                        );
                         pos += json_val.len;
                         count += 1;
                     },
@@ -666,7 +714,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// E.g. body=`{"items":[{"pid":"a"},{"pid":"b"}]}`,
         /// field="items", subfield="pid" → `["a","b"]`.
         /// Returns null on malformed input.
-        fn build_json_array_param(body: []const u8, field: []const u8, subfield: []const u8, out_buf: []u8) ?[]const u8 {
+        fn build_json_array_param(
+            body: []const u8,
+            field: []const u8,
+            subfield: []const u8,
+            out_buf: []u8,
+        ) ?[]const u8 {
             assert(field.len > 0);
             assert(subfield.len > 0);
             assert(out_buf.len > 0);
@@ -676,7 +729,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var needle_buf: [512]u8 = undefined;
             const fn_len = std.fmt.bufPrint(&needle_buf, "\"{s}\":", .{field}) catch return null;
             const sf_start = fn_len.len;
-            const sf_needle = std.fmt.bufPrint(needle_buf[sf_start..], "\"{s}\":", .{subfield}) catch return null;
+            const sf_needle = std.fmt.bufPrint(
+                needle_buf[sf_start..],
+                "\"{s}\":",
+                .{subfield},
+            ) catch return null;
 
             // Find "field":[ in body.
             var scan = (std.mem.indexOf(u8, body, fn_len) orelse return null) + fn_len.len;
@@ -704,7 +761,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
                 if (pos + 2 + val.len > out_buf.len) return null;
                 out_buf[pos] = '"';
-                @memcpy(out_buf[pos + 1 ..][0..val.len], val);
+                stdx.copy_disjoint(.exact, u8, out_buf[pos + 1 ..][0..val.len], val);
                 out_buf[pos + 1 + val.len] = '"';
                 pos += 2 + val.len;
                 first = false;
@@ -827,7 +884,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (result) |rows| {
                 rows_pos.* += rows.len;
             } else {
-                log.warn("prefetch SQL failed: \"{s}\" (params={d}). Check param placeholders (?1, ?2) and table names.", .{ sql, param_count });
+                log.warn(
+                    "prefetch SQL failed: \"{s}\" (params={d}). " ++
+                        "Check param placeholders (?1, ?2) and table names.",
+                    .{ sql, param_count },
+                );
                 // Empty row set sentinel: u16 column_count=0, u32 row_count=0.
                 if (rows_pos.* + 6 <= rows_buf.len) {
                     std.mem.writeInt(u16, rows_buf[rows_pos.*..][0..2], 0, .big);
@@ -842,13 +903,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Does NOT use start_combined_request — mutation tracking is already
         /// set from parse_route_prefetch_result. Just sends the CALL and
         /// transitions to combined_pending.
-        fn send_handle_render_for_entry(server: *Server, entry: *ShmDispatch.Entry, rows_data: []const u8, row_set_count: u8) void {
+        fn send_handle_render_for_entry(
+            server: *Server,
+            entry: *ShmDispatch.Entry,
+            rows_data: []const u8,
+            row_set_count: u8,
+        ) void {
             assert(entry.stage == .route_prefetch_complete);
             assert(entry.operation != .root);
             const body = entry.msg.body[0..entry.body_len];
 
             // Build combined CALL args inline (same format as start_combined_request).
-            const args_max = 1 + 16 + 2 + @import("../framework/http.zig").body_max + 1 + @import("../protocol.zig").frame_max;
+            const args_max = 1 + 16 + 2 +
+                @import("../framework/http.zig").body_max +
+                1 + @import("../protocol.zig").frame_max;
             var args_buf: [args_max]u8 = undefined;
             var pos: usize = 0;
 
@@ -859,13 +927,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
             pos += 2;
             if (body.len > 0) {
-                @memcpy(args_buf[pos..][0..body.len], body);
+                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
                 pos += body.len;
             }
             args_buf[pos] = row_set_count;
             pos += 1;
             if (rows_data.len > 0) {
-                @memcpy(args_buf[pos..][0..rows_data.len], rows_data);
+                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..rows_data.len], rows_data);
                 pos += rows_data.len;
             }
 
@@ -938,13 +1006,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(entry.stage == .write_pending);
             if (server.handle_lock != null) return;
 
-            const entry_idx = (@intFromPtr(entry) - @intFromPtr(&server.shm_dispatch.entries)) / @sizeOf(ShmDispatch.Entry);
+            const entry_byte_offset = @intFromPtr(entry) -
+                @intFromPtr(&server.shm_dispatch.entries);
+            const entry_idx = entry_byte_offset / @sizeOf(ShmDispatch.Entry);
             assert(entry_idx < server.shm_dispatch.entries.len);
             server.handle_lock = @intCast(entry_idx);
 
             const sm = server.state_machine;
             log.debug("shm write: mutation={} write_count={d} writes_len={d} dispatches={d}", .{
-                entry.is_mutation, entry.handle_write_count, entry.handle_writes.len, entry.handle_dispatch_count,
+                entry.is_mutation,       entry.handle_write_count,
+                entry.handle_writes.len, entry.handle_dispatch_count,
             });
             if (entry.is_mutation) sm.begin_batch();
 
@@ -982,7 +1053,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 execute_parsed_writes(&write_view, entry.handle_writes, entry.handle_write_count);
 
                 if (use_recording) {
-                    const recorded = if (write_view.record_buf) |buf| buf[0..write_view.record_pos] else "";
+                    const recorded = if (write_view.record_buf) |buf|
+                        buf[0..write_view.record_pos]
+                    else
+                        "";
                     shm_append_wal(server, entry, recorded, write_view.record_count);
                 }
             } else if (entry.worker_completes_op != 0 and entry.is_mutation) {
@@ -1006,18 +1080,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sm = server.state_machine;
 
             if (entry.worker_completes_op != 0) {
-                assert(entry.worker_completes_op < wal.op); // completing a dispatch that precedes us
+                // Completing a dispatch that precedes us.
+                assert(entry.worker_completes_op < wal.op);
                 wal.append_completion(
-                    entry.operation, sm.now,
-                    recorded_writes, record_count,
+                    entry.operation,
+                    sm.now,
+                    recorded_writes,
+                    record_count,
                     entry.worker_completes_op,
                     &server.wal_scratch,
                 );
             } else {
                 wal.append_writes(
-                    entry.operation, sm.now,
-                    recorded_writes, record_count,
-                    entry.handle_dispatches, entry.handle_dispatch_count,
+                    entry.operation,
+                    sm.now,
+                    recorded_writes,
+                    record_count,
+                    entry.handle_dispatches,
+                    entry.handle_dispatch_count,
                     &server.wal_scratch,
                 );
             }
@@ -1025,7 +1105,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Execute parsed write statements from sidecar RESULT data.
         /// Standalone with primitive args for hot-loop extraction (TB pattern).
-        fn execute_parsed_writes(write_view: *Storage.WriteView, data: []const u8, write_count: u8) void {
+        fn execute_parsed_writes(
+            write_view: *Storage.WriteView,
+            data: []const u8,
+            write_count: u8,
+        ) void {
             if (write_count > 0) assert(data.len > 0);
             const proto = @import("../protocol.zig");
             var dpos: usize = 0;
@@ -1042,7 +1126,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const params_start = dpos;
                 dpos = proto.skip_params(data, dpos, param_count) orelse break;
                 if (!write_view.execute_raw(sql, data[params_start..dpos], param_count)) {
-                    log.warn("handle SQL failed: \"{s}\" (params={d}). Check table names and column types.", .{ sql, param_count });
+                    log.warn(
+                        "handle SQL failed: \"{s}\" (params={d}). " ++
+                            "Check table names and column types.",
+                        .{ sql, param_count },
+                    );
                 }
             }
         }
@@ -1182,7 +1270,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// sidecar_path: unix socket path for the sidecar listener.
         ///   Non-null: calls start_listener (production — creates socket).
         ///   Null: no listener (sim — test sets listen_fd directly after).
-        pub fn wire_sidecar(server: *Server, allocator: std.mem.Allocator, sidecar_path: ?[]const u8) !void {
+        pub fn wire_sidecar(
+            server: *Server,
+            allocator: std.mem.Allocator,
+            sidecar_path: ?[]const u8,
+        ) !void {
             if (!App.sidecar_enabled) return;
             // Pre: wire runs once, after init, before tick. Handlers haven't
             // been bound to connection indices yet.
@@ -1200,7 +1292,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             log.info("shm transport: {s}", .{shm_name});
             // Worker SHM — separate region for background dispatch.
             var worker_shm_buf: [64]u8 = undefined;
-            const worker_shm_name = std.fmt.bufPrint(&worker_shm_buf, "tiger-{d}-workers", .{pid}) catch "tiger-shm-workers";
+            const worker_shm_name = std.fmt.bufPrint(
+                &worker_shm_buf,
+                "tiger-{d}-workers",
+                .{pid},
+            ) catch "tiger-shm-workers";
             try server.worker_dispatch.create(worker_shm_name);
             log.info("worker shm transport: {s}", .{worker_shm_name});
             server.shm_dispatch.connection_index = 0;
@@ -1269,6 +1365,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.tick_count +%= 1;
             server.time.tick();
             defer server.invariants();
+
             if (App.sidecar_enabled) {
                 server.sidecar_bus.tick_connections();
                 server.sidecar_bus.tick_accept();
@@ -1466,7 +1563,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             var msg = handler.handler_route(parsed.method, parsed.path, parsed.body) orelse {
                 if (handler.is_handler_pending()) return false;
-                log.mark.warn("unmapped request: {s} {s} fd={d}", .{ @tagName(parsed.method), parsed.path, conn.fd });
+                log.mark.warn(
+                    "unmapped request: {s} {s} fd={d}",
+                    .{ @tagName(parsed.method), parsed.path, conn.fd },
+                );
                 const resp = unmapped_response(conn);
                 conn.keep_alive = false;
                 conn.set_response(resp.offset, resp.len);
@@ -1477,7 +1577,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             slot.msg = msg;
             slot.stage = .prefetch;
-            server.tracer.start(.{ .pipeline_stage = .{ .stage = .prefetch, .slot = idx, .op = @intFromEnum(msg.operation) } });
+            server.tracer.start(
+                .{ .pipeline_stage = .{
+                    .stage = .prefetch,
+                    .slot = idx,
+                    .op = @intFromEnum(msg.operation),
+                } },
+            );
             return true;
         }
 
@@ -1499,8 +1605,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             slot.cache = handler.handler_prefetch(sm.storage, &msg);
             if (slot.cache != null) {
-                server.tracer.stop(.{ .pipeline_stage = .{ .stage = .prefetch, .slot = idx, .op = @intFromEnum(msg.operation) } });
-                server.tracer.start(.{ .pipeline_stage = .{ .stage = .handle, .slot = idx, .op = @intFromEnum(msg.operation) } });
+                server.tracer.stop(
+                    .{ .pipeline_stage = .{
+                        .stage = .prefetch,
+                        .slot = idx,
+                        .op = @intFromEnum(msg.operation),
+                    } },
+                );
+                server.tracer.start(
+                    .{ .pipeline_stage = .{
+                        .stage = .handle,
+                        .slot = idx,
+                        .op = @intFromEnum(msg.operation),
+                    } },
+                );
                 slot.stage = .handle;
                 return true;
             }
@@ -1569,7 +1687,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .is_new_visitor = identity.is_new != 0,
             };
 
-            server.tracer.stop(.{ .pipeline_stage = .{ .stage = .handle, .slot = idx, .op = @intFromEnum(msg.operation) } });
+            server.tracer.stop(
+                .{ .pipeline_stage = .{
+                    .stage = .handle,
+                    .slot = idx,
+                    .op = @intFromEnum(msg.operation),
+                } },
+            );
             server.tracer.count(.{ .requests_by_operation = .{ .operation = msg.operation } }, 1);
             server.tracer.count(.{ .requests_by_status = .{ .status = handle_result.status } }, 1);
 
@@ -1579,7 +1703,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             slot.stage = .render;
-            server.tracer.start(.{ .pipeline_stage = .{ .stage = .render, .slot = idx, .op = @intFromEnum(msg.operation) } });
+            server.tracer.start(
+                .{ .pipeline_stage = .{
+                    .stage = .render,
+                    .slot = idx,
+                    .op = @intFromEnum(msg.operation),
+                } },
+            );
             return true;
         }
 
@@ -1670,7 +1800,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             );
 
             const trace_idx = server.slot_index(slot);
-            server.tracer.stop(.{ .pipeline_stage = .{ .stage = .render, .slot = trace_idx, .op = @intFromEnum(msg.operation) } });
+            server.tracer.stop(
+                .{ .pipeline_stage = .{
+                    .stage = .render,
+                    .slot = trace_idx,
+                    .op = @intFromEnum(msg.operation),
+                } },
+            );
 
             // Set keep_alive BEFORE set_response — set_response triggers
             // submit_send which may complete synchronously via send_now.
@@ -1746,7 +1882,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // validates independently.
                 const protocol = @import("../protocol.zig");
                 const ready = protocol.parse_ready_frame(frame) orelse {
-                    log.warn("sidecar: invalid READY frame on slot {d}, terminating", .{connection_index});
+                    log.warn(
+                        "sidecar: invalid READY frame on slot {d}, terminating",
+                        .{connection_index},
+                    );
                     server.sidecar_bus.terminate_connection(connection_index);
                     return;
                 };
@@ -1759,7 +1898,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return;
                 }
                 server.sidecar_connections_ready[connection_index] = true;
-                log.info("sidecar: slot {d} ready (version={d})", .{ connection_index, ready.version });
+                log.info(
+                    "sidecar: slot {d} ready (version={d})",
+                    .{ connection_index, ready.version },
+                );
                 return;
             }
 
@@ -1783,11 +1925,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// No re-entrancy: message_bus.terminate() defers the actual
         /// close callback via terminate_join(), so nested callbacks from
         /// poll_shm → on_frame can't trigger sidecar_on_close mid-tick.
-        pub fn sidecar_on_close(ctx: *anyopaque, connection_index: u8, reason: SidecarBus.Connection.CloseReason) void {
+        pub fn sidecar_on_close(
+            ctx: *anyopaque,
+            connection_index: u8,
+            reason: SidecarBus.Connection.CloseReason,
+        ) void {
             if (!App.sidecar_enabled) unreachable;
             assert(connection_index < App.sidecar_count);
             const server: *Server = @ptrCast(@alignCast(ctx));
-            log.info("sidecar: connection {d} disconnected (reason={s})", .{ connection_index, @tagName(reason) });
+            log.info(
+                "sidecar: connection {d} disconnected (reason={s})",
+                .{ connection_index, @tagName(reason) },
+            );
 
             server.sidecar_connections_ready[connection_index] = false;
 
@@ -1847,7 +1996,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             const sm = server.state_machine;
-            const fallback_html = "<html><body>Operation completed. Refresh for full page.</body></html>";
+            const fallback_html =
+                "<html><body>Operation completed. Refresh for full page.</body></html>";
             const commit_result = App.encode_response(
                 entry.handle_status,
                 fallback_html,
@@ -1892,7 +2042,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
                 const elapsed = server.tick_count -% entry.pending_since;
                 if (elapsed >= sidecar_response_timeout_ticks) {
-                    log.warn("sidecar: response timeout ({d} ticks, stage={s}, op={s}), terminating", .{
+                    const fmt = "sidecar: response timeout " ++
+                        "({d} ticks, stage={s}, op={s}), terminating";
+                    log.warn(fmt, .{
                         elapsed,
                         @tagName(entry.stage),
                         @tagName(entry.operation),
@@ -1911,7 +2063,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Parse dispatch entries from a SHM RESULT and add to pending index.
         /// `wal_op` is the op of the WAL entry that recorded these dispatches
         /// (captured at append time, not derived from wal.op).
-        fn add_dispatches_to_pending(server: *Server, entry: *const ShmDispatch.Entry, wal_op: u64) void {
+        fn add_dispatches_to_pending(
+            server: *Server,
+            entry: *const ShmDispatch.Entry,
+            wal_op: u64,
+        ) void {
             assert(wal_op > 0);
             assert(entry.handle_dispatch_count > 0);
             const pd = @import("pending_dispatch.zig");
@@ -1920,7 +2076,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const parsed = pd.parse_one_dispatch(entry.handle_dispatches, &dpos) orelse break;
                 // The worker name IS the operation name in the new model.
                 // Look up the operation enum value from the worker name.
-                const worker_op = @import("../message.zig").Operation.from_string(parsed.name) orelse {
+                const Operation = @import("../message.zig").Operation;
+                const worker_op = Operation.from_string(parsed.name) orelse {
                     log.warn("unknown worker operation '{s}', dropping dispatch", .{parsed.name});
                     continue;
                 };
@@ -1934,10 +2091,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .dispatched_at = server.state_machine.now,
                     .state = .pending,
                 };
-                @memcpy(dispatch.name[0..parsed.name.len], parsed.name);
-                @memcpy(dispatch.args[0..parsed.args.len], parsed.args);
+                stdx.copy_disjoint(.exact, u8, dispatch.name[0..parsed.name.len], parsed.name);
+                stdx.copy_disjoint(.exact, u8, dispatch.args[0..parsed.args.len], parsed.args);
                 if (!server.pending_index.add(dispatch)) {
-                    log.warn("pending index full or duplicate, dropping dispatch op={d}", .{wal_op});
+                    log.warn(
+                        "pending index full or duplicate, dropping dispatch op={d}",
+                        .{wal_op},
+                    );
                     break;
                 }
             }
@@ -2002,7 +2162,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
                 // Acquire a sidecar pipeline slot.
                 const shm_entry = server.shm_dispatch.acquire_entry() orelse {
-                    log.warn("worker completion: no free sidecar slot for .{s}, retry next tick", .{@tagName(completion_op)});
+                    log.warn(
+                        "worker completion: no free sidecar slot for .{s}, retry next tick",
+                        .{@tagName(completion_op)},
+                    );
                     return; // Leave in completed state, retry next tick.
                 };
 
@@ -2015,7 +2178,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 var msg = std.mem.zeroes(msg_mod.Message);
                 msg.operation = completion_op;
                 const result_len = @min(w_entry.result_len, msg_mod.body_max);
-                @memcpy(msg.body[0..result_len], w_entry.result_data[0..result_len]);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    msg.body[0..result_len],
+                    w_entry.result_data[0..result_len],
+                );
 
                 // Release the worker dispatch slot (data copied to shm_entry).
                 server.worker_dispatch.release(w_entry);
@@ -2082,7 +2250,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
             // Pair: the sum of by-state counters equals the total active count.
-            assert(connections_receiving + connections_ready + connections_sending <= connections_active);
+            const non_idle = connections_receiving + connections_ready + connections_sending;
+            assert(non_idle <= connections_active);
             server.tracer.gauge(.connections_active, connections_active);
             server.tracer.gauge(.connections_receiving, connections_receiving);
             server.tracer.gauge(.connections_ready, connections_ready);
@@ -2102,7 +2271,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 "\r\n" ++
                 body;
             assert(response.len <= conn.send_buf.len);
-            @memcpy(conn.send_buf[0..response.len], response);
+            stdx.copy_disjoint(.exact, u8, conn.send_buf[0..response.len], response);
             return .{ .offset = 0, .len = response.len };
         }
 
@@ -2117,7 +2286,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 "\r\n" ++
                 body;
             assert(response.len <= conn.send_buf.len);
-            @memcpy(conn.send_buf[0..response.len], response);
+            stdx.copy_disjoint(.exact, u8, conn.send_buf[0..response.len], response);
             return .{ .offset = 0, .len = response.len };
         }
 

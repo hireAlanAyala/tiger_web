@@ -1,4 +1,17 @@
 <!DOCTYPE html>
+<!--
+  Ported from TigerBeetle `src/devhub/index.html` via cp + surgical edits
+  (Phase G.1). Divergences from TB's source:
+    - <title> + brand: Tiger Web vs TigerBeetle.
+    - Repo URLs: hireAlanAyala/tiger_web + hireAlanAyala/tiger-web-devhubdb.
+    - <svg id="logo"> + <use href="#svg-logo"> replaced with <h1 class="brand">.
+      Principled — TB ships an inline SVG logo asset; tiger-web has no
+      analog logo. Future TB-port passes that import dashboard widgets
+      using `<use href="#svg-logo">` will need to thread that through.
+    - <section id="release">…</section> removed. Principled — TB has a
+      release-manager rotation across 9 team members; tiger-web is solo.
+      Mirrors the `main_release_rotation()` removal in devhub.js.
+-->
 <html lang="en">
 
 <head>

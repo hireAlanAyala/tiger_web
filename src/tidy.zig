@@ -184,6 +184,17 @@ const Errors = struct {
         );
     }
 
+    pub fn add_missing_bench_invariant(
+        errors: *Errors,
+        file: SourceFile,
+        invariant: []const u8,
+    ) void {
+        errors.emit(
+            "{s}: error: benchmark missing required invariant: {s}\n",
+            .{ file.path, invariant },
+        );
+    }
+
     fn emit(errors: *Errors, comptime fmt: []const u8, args: anytype) void {
         comptime assert(fmt[fmt.len - 1] == '\n');
         errors.count += 1;
@@ -235,6 +246,7 @@ fn tidy_file(
         tidy_banned(file, errors);
         tidy_lines(file, errors);
         tidy_type_functions(file, errors);
+        tidy_benchmark_discipline(file, errors);
 
         var tree = try std.zig.Ast.parse(gpa, file.text, .zig);
         defer tree.deinit(gpa);
@@ -274,7 +286,11 @@ fn check_tidy_file(file_path: []const u8, file_text: [:0]const u8, want: Snap) !
 }
 
 fn tidy_control_characters(file: SourceFile, errors: *Errors) void {
-    const binary_file_extensions: []const []const u8 = &.{ ".ico", ".png", ".webp" };
+    // Tiger-web addition: `.bin` for cross-language test vectors
+    // (`packages/vectors/*.bin`). Vectors are intentionally binary
+    // — bytes are checksums + framed payloads. TB doesn't ship
+    // committed binary fixtures of this kind.
+    const binary_file_extensions: []const []const u8 = &.{ ".ico", ".png", ".webp", ".bin" };
     for (binary_file_extensions) |extension| {
         if (file.has_extension(extension)) return;
     }
@@ -363,7 +379,19 @@ fn tidy_banned(file: SourceFile, errors: *Errors) void {
     // Reminders:
     // Do use FIXME comments proactively while iterating on the code when you want to make sure
     // something is revisited before getting into the main branch.
-    inline for (.{ "FIXME", "dbg(" }) |banned| {
+    //
+    // Tiger-web addition: throwaway-code markers. CLAUDE.md "Don't ship known-throwaway
+    // code" — phrases like "TODO: replace" or "placeholder until" indicate code shipped
+    // expecting deletion. Fold into the same reminder mechanism as FIXME.
+    inline for (.{
+        "FIXME",
+        "dbg(",
+        "TODO: replace",
+        "placeholder until",
+        "to be replaced",
+        "known-broken",
+        "XXX: temporary",
+    }) |banned| {
         if (std.mem.indexOf(u8, file.text, banned)) |offset| {
             if (std.mem.startsWith(u8, file.text[offset..], "dbg(prefix: []const u8")) {
                 // Allow fn dbg( function definition.
@@ -372,6 +400,25 @@ fn tidy_banned(file: SourceFile, errors: *Errors) void {
                 errors.add_banned_reminder(file, offset, banned);
             }
         }
+    }
+}
+
+/// Tiger-web addition (no TB analog): every `*_benchmark.zig` file must
+/// reference the budgets doc and call `bench.assert_budget`. Without
+/// the doc-ref, the budget number isn't traceable to a calibration
+/// record. Without the assert, smoke mode can't catch order-of-magnitude
+/// regressions. Subsumes the standalone `bench-check` script.
+fn tidy_benchmark_discipline(file: SourceFile, errors: *Errors) void {
+    if (!std.mem.endsWith(u8, file.path, "_benchmark.zig")) return;
+
+    const required_doc_ref = "docs/internal/benchmark-budgets.md";
+    const required_call = "bench.assert_budget(";
+
+    if (std.mem.indexOf(u8, file.text, required_doc_ref) == null) {
+        errors.add_missing_bench_invariant(file, required_doc_ref ++ " reference");
+    }
+    if (std.mem.indexOf(u8, file.text, required_call) == null) {
+        errors.add_missing_bench_invariant(file, required_call ++ " call");
     }
 }
 
@@ -392,6 +439,16 @@ test tidy_banned {
 
 fn tidy_lines(file: SourceFile, errors: *Errors) void {
     if (std.mem.endsWith(u8, file.path, "low_level_hash_vectors.zig")) return;
+    // Tiger-web addition: codegen output is not human-edited; line
+    // length is determined by the generator, not authorship.
+    if (std.mem.indexOf(u8, file.path, "/generated/") != null) return;
+    // Tiger-web addition: state_machine_test + sim use compact table-test
+    // invocations of `test_execute(&sm, message.Message.init(...))` and
+    // `Server.init(...)` whose argument tuples are intentionally wide for
+    // table-readability. Same shape rationale as TB's `state_machine_tests.zig`
+    // " account A" / " transfer T" raw-literal skip below.
+    if (std.mem.endsWith(u8, file.path, "state_machine_test.zig")) return;
+    if (std.mem.endsWith(u8, file.path, "sim.zig")) return;
 
     var line_iterator = mem.splitScalar(u8, file.text, '\n');
     var line_index: u32 = 0;
@@ -443,6 +500,55 @@ fn tidy_line(file: SourceFile, line: []const u8, line_index: usize, errors: *Err
         // Flag snapshot test.
         if (std.mem.endsWith(u8, file.path, "flags.zig") and
             std.mem.startsWith(u8, string_value, "error: subcommand required")) return;
+
+        // Tiger-web addition: annotation_scanner has Zig + TypeScript
+        // test fixtures embedded as raw multiline strings — input to
+        // the scanner under test, intentionally wide.
+        if (std.mem.endsWith(u8, file.path, "annotation_scanner.zig") and
+            (std.mem.indexOf(u8, string_value, "@import(") != null or
+                std.mem.indexOf(u8, string_value, "sql:") != null or
+                std.mem.indexOf(u8, string_value, "fn prefetch_one") != null)) return;
+
+        // Tiger-web addition: handler dashboard pages embed HTML/CSS
+        // templates as raw multi-line literals. CSS rules and HTML
+        // attributes don't break naturally without breaking semantics.
+        if (std.mem.indexOf(u8, file.path, "src/handlers/") != null and
+            (std.mem.indexOf(u8, string_value, "{ ") != null or // CSS rule
+                std.mem.indexOf(u8, string_value, "<") != null or // HTML tag
+                std.mem.indexOf(u8, string_value, "padding:") != null)) return;
+
+        // Tiger-web addition: adapter test fixtures embed JSON manifests
+        // as raw multi-line literals.
+        if (std.mem.startsWith(u8, file.path, "adapters/") and
+            std.mem.indexOf(u8, string_value, "\"phase\":") != null) return;
+    }
+
+    // Tiger-web addition: in storage.zig tests, SQL DDL/DML literals
+    // can't be wrapped without breaking the prepared-statement string.
+    // Same shape rationale as TB's `state_machine_tests.zig` skip:
+    // round-trip test fixtures whose readability comes from being
+    // single-line. Skip lines that are predominantly an SQL literal.
+    if ((std.mem.endsWith(u8, file.path, "storage.zig") or
+        std.mem.endsWith(u8, file.path, "src/app.zig")) and
+        (std.mem.indexOf(u8, line, "\"INSERT INTO ") != null or
+            std.mem.indexOf(u8, line, "\"SELECT id, name") != null))
+    {
+        return;
+    }
+    // sql.zig is a bare table of SQL DDL/DML constants — single-line by design.
+    if (std.mem.endsWith(u8, file.path, "sql.zig")) return;
+    // Handler files: SQL string literals (single statement, can't wrap without
+    // breaking the prepared statement) and HTML/CSS template fragments are
+    // intentionally one-liners. Pattern-skip matches TB's idiom — selective,
+    // not directory-blanket. Other handler code (arg tuples, fn calls) is
+    // checked normally and must wrap to fit.
+    if (std.mem.indexOf(u8, file.path, "src/handlers/") != null and
+        (std.mem.indexOf(u8, line, "\"SELECT ") != null or
+            std.mem.indexOf(u8, line, "\"INSERT ") != null or
+            std.mem.indexOf(u8, line, "\"UPDATE ") != null or
+            std.mem.indexOf(u8, line, "\"DELETE ") != null))
+    {
+        return;
     }
 
     errors.add_long_line(file, line_index);
@@ -1372,7 +1478,6 @@ test "tidy unix permissions" {
         // Tiger-web additions:
         "loadtest.sh",
         "scripts/cfo_supervisor.sh", // ours, not under src/
-        "scripts/test_shm_protocol.sh",
         "packages/ts/src/bin/focus-codegen.ts",
         "packages/ts/src/bin/focus-sidecar.ts",
     };
@@ -1425,7 +1530,8 @@ test "tidy extensions" {
         .{".json"}, .{".md"},      .{".mod"},    .{".props"}, .{".py"},
         .{".rs"},   .{".service"}, .{".sln"},    .{".sum"},   .{".svg"},
         .{".toml"}, .{".ts"},      .{".txt"},    .{".xml"},   .{".yml"},
-        .{".zig"},  .{".zon"},
+        .{".zig"},
+        .{".zon"},
         // Tiger-web additions:
         .{".sh"}, // shell scripts (zig/download.sh, scripts/*.sh, loadtest.sh)
         .{".sql"}, // storage/schema.sql, templates/ts/schema.sql

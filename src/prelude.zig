@@ -18,7 +18,7 @@ pub const parse = fw_parse;
 pub const stdx = @import("stdx");
 pub const RouteParams = fw_parse.RouteParams;
 pub const match_route = fw_parse.match_route;
-pub const HandlerContext = fw_handler.HandlerContext;
+pub const HandlerContextType = fw_handler.HandlerContextType;
 
 // --- Domain types ---
 pub const Message = message.Message;
@@ -51,7 +51,7 @@ pub const OrderStatus = message.OrderStatus;
 
 // --- Storage ---
 pub const Storage = @import("storage.zig").SqliteStorage;
-pub const BoundedList = stdx.BoundedList;
+pub const BoundedListType = stdx.BoundedListType;
 
 // --- Query row types ---
 //
@@ -143,7 +143,8 @@ fn assert_row_covers_extern(
         }
         if (skipped) continue;
         if (!has_field(Row, ef.name)) {
-            @compileError("extern field '" ++ ef.name ++ "' on " ++ @typeName(Extern) ++ " has no corresponding field on " ++ @typeName(Row));
+            @compileError("extern field '" ++ ef.name ++ "' on " ++ @typeName(Extern) ++
+                " has no corresponding field on " ++ @typeName(Row));
         }
     }
 }
@@ -153,7 +154,11 @@ comptime {
     // reserved is padding.
     assert_row_covers_extern(ProductRow, Product, &.{ "name_len", "description_len", "flags" });
     // ProductCollection: same pattern.
-    assert_row_covers_extern(CollectionRow, ProductCollection, &.{ "name_len", "flags", "reserved" });
+    assert_row_covers_extern(
+        CollectionRow,
+        ProductCollection,
+        &.{ "name_len", "flags", "reserved" },
+    );
 }
 
 // --- Row-to-extern conversions ---
@@ -173,10 +178,10 @@ pub fn productFromRow(row: ProductRow) Product {
     p.version = row.version;
     p.flags = .{ .active = row.active };
     const name = std.mem.sliceTo(&row.name, 0);
-    @memcpy(p.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, p.name[0..name.len], name);
     p.name_len = @intCast(name.len);
     const desc = std.mem.sliceTo(&row.description, 0);
-    @memcpy(p.description[0..desc.len], desc);
+    stdx.copy_disjoint(.exact, u8, p.description[0..desc.len], desc);
     p.description_len = @intCast(desc.len);
     return p;
 }
@@ -186,7 +191,7 @@ pub fn collectionFromRow(row: CollectionRow) ProductCollection {
     col.id = row.id;
     col.flags = .{ .active = row.active };
     const name = std.mem.sliceTo(&row.name, 0);
-    @memcpy(col.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, col.name[0..name.len], name);
     col.name_len = @intCast(name.len);
     return col;
 }

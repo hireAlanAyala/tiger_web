@@ -1,9 +1,12 @@
 const std = @import("std");
-const builtin = @import("builtin");
 
 /// Link SQLite from the vendored amalgamation. Zero system dependencies.
 fn link_sqlite(step: *std.Build.Step.Compile) void {
-    const sqlite_flags: []const []const u8 = &.{ "-DSQLITE_THREADSAFE=1", "-DSQLITE_DQS=0", "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1" };
+    const sqlite_flags: []const []const u8 = &.{
+        "-DSQLITE_THREADSAFE=1",
+        "-DSQLITE_DQS=0",
+        "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+    };
     step.addCSourceFile(.{
         .file = step.step.owner.path("src/vendor/sqlite3/sqlite3.c"),
         .flags = sqlite_flags,
@@ -81,7 +84,11 @@ fn build_native_addon(b: *std.Build) *std.Build.Step {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const print_exe = b.option(bool, "print-exe", "Build tasks print the path of the executable") orelse false;
+    const print_exe = b.option(
+        bool,
+        "print-exe",
+        "Build tasks print the path of the executable",
+    ) orelse false;
 
     // stdx module — all compilation units use @import("stdx"), matching TB's pattern.
     // Each compilation unit has its own std_options (root owns log config), but stdx
@@ -92,8 +99,16 @@ pub fn build(b: *std.Build) void {
 
     // --- Build options ---
     const sidecar_enabled = b.option(bool, "sidecar", "Enable sidecar handler mode") orelse false;
-    const sidecar_count: u8 = b.option(u8, "sidecar-count", "Number of sidecar connections (default 1)") orelse 1;
-    const pipeline_slots: u8 = b.option(u8, "pipeline-slots", "Number of concurrent pipeline slots (default = sidecar-count)") orelse sidecar_count;
+    const sidecar_count: u8 = b.option(
+        u8,
+        "sidecar-count",
+        "Number of sidecar connections (default 1)",
+    ) orelse 1;
+    const pipeline_slots: u8 = b.option(
+        u8,
+        "pipeline-slots",
+        "Number of concurrent pipeline slots (default = sidecar-count)",
+    ) orelse sidecar_count;
     const build_options = b.addOptions();
     build_options.addOption(bool, "sidecar_enabled", sidecar_enabled);
     build_options.addOption(bool, "skip_native_routes", false);
@@ -118,6 +133,23 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the server");
     run_step.dependOn(&run_cmd.step);
 
+    // --- check: compile-only, no link/install ---
+    //
+    // Mirrors `tigerbeetle/build.zig:build_check` (TB:597-618). Compiles
+    // the main executable without linking or installing — fast feedback
+    // for "does this still build?" without paying for a full build.
+    // Wired into `ci -- smoke` so a compile break fails the smoke job.
+    const check_exe = b.addExecutable(.{
+        .name = "tiger-web-check",
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check_exe.root_module.addImport("stdx", stdx_module);
+    check_exe.root_module.addOptions("build_options", build_options);
+    link_sqlite(check_exe);
+    const check_step = b.step("check", "Check if the main exe compiles");
+    check_step.dependOn(&check_exe.step);
 
     // --- Replay tool ---
     const replay_exe = b.addExecutable(.{
@@ -281,29 +313,6 @@ pub fn build(b: *std.Build) void {
     const scripts_step = b.step("scripts", "Run automation scripts");
     scripts_step.dependOn(&scripts_cmd.step);
 
-    // --- Bench discipline check ---
-    // Runs `tiger-scripts bench-check` — asserts every *_benchmark.zig
-    // file has a budget reference pointing at docs/internal/benchmark-budgets.md
-    // and calls bench.assert_budget. Wired into `unit-test` below so
-    // every commit's CI run enforces it. Automation, not discipline.
-    const bench_check_cmd = b.addRunArtifact(scripts_exe);
-    bench_check_cmd.step.dependOn(&b.addInstallArtifact(scripts_exe, .{}).step);
-    bench_check_cmd.addArg("bench-check");
-    const bench_check_step = b.step("bench-check", "Assert benchmark-tracking discipline");
-    bench_check_step.dependOn(&bench_check_cmd.step);
-
-    // --- Style check ---
-    // Runs `tiger-scripts style-check` — mechanical TIGER_STYLE
-    // enforcement on hot-path files (function-length, assertion
-    // density, known-throwaway markers). Same rationale as
-    // bench-check: converts prose rules into build gates so
-    // discipline that keeps slipping stops slipping.
-    const style_check_cmd = b.addRunArtifact(scripts_exe);
-    style_check_cmd.step.dependOn(&b.addInstallArtifact(scripts_exe, .{}).step);
-    style_check_cmd.addArg("style-check");
-    const style_check_step = b.step("style-check", "Assert TIGER_STYLE hot-path discipline");
-    style_check_step.dependOn(&style_check_cmd.step);
-
     // --- Annotation scanner ---
     const scanner_exe = b.addExecutable(.{
         .name = "annotation-scanner",
@@ -332,10 +341,6 @@ pub fn build(b: *std.Build) void {
         "src/supervisor.zig",
     };
     const unit_test_step = b.step("unit-test", "Run unit tests");
-    // Benchmark discipline check runs first — a calibration violation
-    // should fail fast, before expensive test suites.
-    unit_test_step.dependOn(&bench_check_cmd.step);
-    unit_test_step.dependOn(&style_check_cmd.step);
     for (modules) |mod| {
         const unit_test = b.addTest(.{
             .root_source_file = b.path(mod),
@@ -353,7 +358,14 @@ pub fn build(b: *std.Build) void {
     // Linux-only: io/linux.zig (io_uring), message_bus.zig (unix sockets),
     // worker_dispatch.zig (SHM), worker_integration_test.zig.
     if (target.result.os.tag == .linux) {
-        for ([_][]const u8{ "src/framework/message_bus.zig", "src/framework/io/linux.zig", "src/framework/worker_dispatch.zig", "src/worker_integration_test.zig" }) |mod| {
+        for (
+            [_][]const u8{
+                "src/framework/message_bus.zig",
+                "src/framework/io/linux.zig",
+                "src/framework/worker_dispatch.zig",
+                "src/worker_integration_test.zig",
+            },
+        ) |mod| {
             const unit_test = b.addTest(.{
                 .root_source_file = b.path(mod),
                 .target = target,
@@ -489,7 +501,10 @@ pub fn build(b: *std.Build) void {
     unit_test_binary.root_module.addOptions("test_options", test_options);
     link_sqlite(unit_test_binary);
     unit_test_binary.linkLibC();
-    const unit_test_build_step = b.step("unit-test-build", "Build unit tests as ./zig-out/bin/tiger-unit-test");
+    const unit_test_build_step = b.step(
+        "unit-test-build",
+        "Build unit tests as ./zig-out/bin/tiger-unit-test",
+    );
     unit_test_build_step.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
 
     // --- stdx tests as a separate target (TB pattern) ---
@@ -517,12 +532,15 @@ pub fn build(b: *std.Build) void {
 
     // --- tidy: discipline-as-tests (TB src/tidy.zig port) ---
     //
-    // Standalone test target rooted at tidy.zig. Not currently in
-    // unit_test_step because the codebase has accumulated TIGER_STYLE
-    // drift that tidy surfaces (long lines, defer newlines, banned
-    // patterns, dead code). Run via `zig build tidy` for incremental
-    // cleanup work; once `zig build tidy` returns green, add tidy.zig
-    // to tiger_unit_tests.zig's comptime imports to make it CI-gating.
+    // Sole mechanical-discipline checker. Subsumes the prior trio of
+    // ad-hoc scanners (style_check / bench_check / metrics / coverage),
+    // matching TB's "single source of truth" structure where every
+    // mechanical lint lives in tidy.zig and runs via `zig build tidy`.
+    //
+    // Wired into `ci -- smoke` so every push through CI runs full tidy.
+    // Failures here are CI-blocking by design — banned patterns, line
+    // length, dead code, defer newlines, and benchmark discipline are
+    // all enforced together.
     const tidy_tests = b.addTest(.{
         .name = "tiger-tidy-test",
         .root_source_file = b.path("src/tidy.zig"),
@@ -622,16 +640,17 @@ fn build_ci(
     const step_ci = b.step("ci", "Run the full CI pipeline");
 
     const CIMode = enum {
+        smoke, // Fast-fail: fmt + compile-check + scripts --help. Mirrors TB.
         @"test", // Main test suite: scan, unit tests, sim tests, fuzz smoke.
         fuzz, // Fuzz smoke + commit-SHA seeded fuzz run.
         clients, // Example project tests (adapter + integration).
-        default, // test + clients.
+        default, // smoke + test + clients.
         all,
     };
 
     const mode: CIMode = if (b.args) |args| mode: {
         if (args.len != 1) {
-            step_ci.dependOn(&b.addFail("ci: expected 1 argument (test|fuzz|clients)").step);
+            step_ci.dependOn(&b.addFail("ci: expected 1 argument (smoke|test|fuzz|clients)").step);
             return;
         }
         if (std.meta.stringToEnum(CIMode, args[0])) |m| {
@@ -645,9 +664,25 @@ fn build_ci(
     const all = mode == .all;
     const default = all or mode == .default;
 
+    if (default or mode == .smoke) {
+        // Fast-fail layer. Mirrors TigerBeetle's `ci -- smoke` (build.zig:471–478):
+        // formatter check + main-exe compile-check + scripts compile-check
+        // + full tidy mechanical-discipline gate. Catches the common-case
+        // breakage in seconds rather than waiting for the full test suite.
+        const fmt_check = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "." });
+        fmt_check.setName("zig fmt --check");
+        step_ci.dependOn(&fmt_check.step);
+        build_ci_step(b, step_ci, &.{"check"});
+        build_ci_step(b, step_ci, &.{"tidy"});
+        build_ci_script(b, step_ci, scripts, &.{"--help"}, options.zig_exe);
+    }
+
     if (default or mode == .@"test") {
         // Scan annotations — regenerate routes + manifest.
-        build_ci_step(b, step_ci, &.{ "scan", "--", "src/handlers/",
+        build_ci_step(b, step_ci, &.{
+            "scan",
+            "--",
+            "src/handlers/",
             "--routes-zig=src/generated/routes.generated.zig",
             "--manifest=src/generated/manifest.json",
         });
@@ -658,8 +693,11 @@ fn build_ci(
         // A manual scan that clobbers `generated/manifest.json` with a
         // non-canonical source dir will now fail CI loudly.
         const freshness = b.addSystemCommand(&.{
-            "git",                "diff",                            "--exit-code",
-            "src/generated/routes.generated.zig", "src/generated/manifest.json",
+            "git",
+            "diff",
+            "--exit-code",
+            "src/generated/routes.generated.zig",
+            "src/generated/manifest.json",
         });
         freshness.setName("freshness check: generated/");
         step_ci.dependOn(&freshness.step);
@@ -690,7 +728,11 @@ fn build_ci(
         // Same idea as TB's VOPR — every commit gets a unique fuzz pass.
         // Convert first 8 hex chars of SHA to decimal u32 via printf.
         const cmd = std.mem.join(b.allocator, " ", &.{
-            options.zig_exe, "build", "fuzz", "--", "state_machine",
+            options.zig_exe,
+            "build",
+            "fuzz",
+            "--",
+            "state_machine",
             "$(printf '%d' 0x$(git rev-parse HEAD | cut -c1-8))",
         }) catch @panic("OOM");
         const fuzz_seeded = b.addSystemCommand(&.{ "sh", "-c", cmd });

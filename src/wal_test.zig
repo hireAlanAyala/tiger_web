@@ -1,11 +1,9 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const testing = std.testing;
 const message = @import("message.zig");
 const wal_mod = @import("framework/wal.zig");
 const Wal = wal_mod.WalType(message.Operation);
-const EntryHeader = wal_mod.EntryHeader;
-const pd = @import("framework/pending_dispatch.zig");
-const constants = @import("framework/constants.zig");
 
 fn test_path() [:0]const u8 {
     return "/tmp/tiger_web_wal_test.wal";
@@ -23,7 +21,7 @@ fn sample_writes() struct { data: [128]u8, len: usize } {
     const sql = "INSERT INTO t VALUES (?1)";
     std.mem.writeInt(u16, buf[pos..][0..2], sql.len, .big);
     pos += 2;
-    @memcpy(buf[pos..][0..sql.len], sql);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
     pos += sql.len;
     buf[pos] = 1; // 1 param
     pos += 1;
@@ -120,7 +118,15 @@ test "WAL truncation recovery" {
         const writes = sample_writes();
         var scratch: [4096]u8 = undefined;
         for (0..5) |i| {
-            wal.append_writes(.create_product, @intCast(i), writes.data[0..writes.len], 1, "", 0, &scratch);
+            wal.append_writes(
+                .create_product,
+                @intCast(i),
+                writes.data[0..writes.len],
+                1,
+                "",
+                0,
+                &scratch,
+            );
         }
         expected_op = wal.op;
     }
@@ -133,6 +139,7 @@ test "WAL truncation recovery" {
             0,
         ) catch unreachable;
         defer std.posix.close(fd);
+
         const garbage = [_]u8{0xDE} ** 100;
         _ = std.posix.write(fd, &garbage) catch unreachable;
     }
@@ -182,7 +189,15 @@ test "WAL seeded corruption recovery" {
         {
             var wal = Wal.init(test_path(), null);
             for (0..num_entries) |i| {
-                wal.append_writes(.create_product, @intCast(i), writes.data[0..writes.len], 1, "", 0, &scratch);
+                wal.append_writes(
+                    .create_product,
+                    @intCast(i),
+                    writes.data[0..writes.len],
+                    1,
+                    "",
+                    0,
+                    &scratch,
+                );
             }
             last_op = wal.op;
             wal.deinit();
@@ -192,6 +207,7 @@ test "WAL seeded corruption recovery" {
         {
             const fd = std.posix.open(test_path(), .{ .ACCMODE = .WRONLY }, 0) catch continue;
             defer std.posix.close(fd);
+
             const stat = std.posix.fstat(fd) catch continue;
             const file_size: u64 = @intCast(stat.size);
             if (file_size < 2) continue;
@@ -209,6 +225,7 @@ test "WAL seeded corruption recovery" {
         {
             var wal = Wal.init(test_path(), null);
             defer wal.deinit();
+
             wal.invariants();
             // Recovery must produce a valid state. Op is at least 1 (root).
             // May differ from last_op — corruption can shorten or (rarely)
@@ -229,12 +246,12 @@ fn sample_dispatch(name: []const u8, args: []const u8) struct { data: [256]u8, l
     var pos: usize = 0;
     buf[pos] = @intCast(name.len);
     pos += 1;
-    @memcpy(buf[pos..][0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
     pos += name.len;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(args.len), .big);
     pos += 2;
     if (args.len > 0) {
-        @memcpy(buf[pos..][0..args.len], args);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
         pos += args.len;
     }
     return .{ .data = buf, .len = pos };
@@ -268,6 +285,7 @@ test "WAL dispatch entry: writes + dispatches" {
     {
         var wal = Wal.init(test_path(), null);
         defer wal.deinit();
+
         try testing.expectEqual(@as(u64, 2), wal.op);
     }
 }
@@ -415,10 +433,26 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         defer wal.deinit();
 
         // Op 1: first dispatch.
-        wal.append_writes(.create_order, 6000, writes.data[0..writes.len], 1, d1.data[0..d1.len], 1, &scratch);
+        wal.append_writes(
+            .create_order,
+            6000,
+            writes.data[0..writes.len],
+            1,
+            d1.data[0..d1.len],
+            1,
+            &scratch,
+        );
 
         // Op 2: second dispatch.
-        wal.append_writes(.create_order, 6001, writes.data[0..writes.len], 1, d2.data[0..d2.len], 1, &scratch);
+        wal.append_writes(
+            .create_order,
+            6001,
+            writes.data[0..writes.len],
+            1,
+            d2.data[0..d2.len],
+            1,
+            &scratch,
+        );
 
         // Op 3: complete first dispatch.
         wal.append_completion(.complete_order, 6002, writes.data[0..writes.len], 1, 1, &scratch);

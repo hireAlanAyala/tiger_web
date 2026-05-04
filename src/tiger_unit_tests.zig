@@ -113,7 +113,6 @@ comptime {
 // quine; we port the assertion half only (see port note above).
 
 const max_source_files: u32 = 8192;
-const max_path_len: u32 = 256;
 
 const skip_dirs = [_][]const u8{
     ".git",
@@ -223,6 +222,7 @@ fn file_has_test_block(allocator: std.mem.Allocator, dir: std.fs.Dir, path: []co
 test "unit_tests_aggregator_is_complete" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+
     const allocator = arena.allocator();
 
     var root = std.fs.cwd().openDir(".", .{ .iterate = true }) catch |err| {
@@ -232,7 +232,11 @@ test "unit_tests_aggregator_is_complete" {
     defer root.close();
 
     // Load this file's contents once so we can substring-check imports.
-    const self_contents = try root.readFileAlloc(allocator, "src/tiger_unit_tests.zig", 1 * 1024 * 1024);
+    const self_contents = try root.readFileAlloc(
+        allocator,
+        "src/tiger_unit_tests.zig",
+        1 * 1024 * 1024,
+    );
 
     var walker = try root.walk(allocator);
     defer walker.deinit();

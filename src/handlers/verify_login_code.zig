@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const message = @import("../message.zig");
 const fuzz_lib = @import("../fuzz_lib.zig");
@@ -8,11 +9,21 @@ pub const Status = enum { ok };
 
 pub const Prefetch = struct {};
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.verify_login_code), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.verify_login_code),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
-    return t.Message.init(.verify_login_code, 0, prng.int(u128) | 1, fuzz.gen_login_verification(prng));
+    return t.Message.init(
+        .verify_login_code,
+        0,
+        prng.int(u128) | 1,
+        fuzz.gen_login_verification(prng),
+    );
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -35,18 +46,21 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     const code = t.parse.json_string_field(body, "code") orelse return null;
     if (email.len == 0 or std.mem.indexOf(u8, email, "@") == null) return null;
     if (code.len != message.code_length) return null;
-    for (code) |c| { if (c < '0' or c > '9') return null; }
+    for (code) |c| {
+        if (c < '0' or c > '9') return null;
+    }
 
     var req = std.mem.zeroes(t.LoginVerification);
-    @memcpy(req.email[0..email.len], email);
+    stdx.copy_disjoint(.exact, u8, req.email[0..email.len], email);
     req.email_len = @intCast(email.len);
-    @memcpy(req.code[0..code.len], code);
+    stdx.copy_disjoint(.exact, u8, req.code[0..code.len], code);
     return t.Message.init(.verify_login_code, 0, 0, req);
 }
 
 // [prefetch] .verify_login_code
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
-    _ = storage; _ = msg;
+    _ = storage;
+    _ = msg;
     return .{};
 }
 

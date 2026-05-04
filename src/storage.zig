@@ -23,8 +23,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const message = @import("message.zig");
-const state_machine = @import("state_machine.zig");
-const StorageResult = state_machine.StorageResult;
 const stdx = @import("stdx");
 const proto = @import("protocol.zig");
 const marks = @import("framework/marks.zig");
@@ -91,19 +89,39 @@ pub const SqliteStorage = struct {
         }
 
         // Typed SQL reads
-        pub fn query(self: ReadView, comptime T: type, comptime sql_str: [*:0]const u8, args: anytype) ?T {
+        pub fn query(
+            self: ReadView,
+            comptime T: type,
+            comptime sql_str: [*:0]const u8,
+            args: anytype,
+        ) ?T {
             return self.storage.query(T, sql_str, args);
         }
 
-        pub fn query_all(self: ReadView, comptime T: type, comptime max: usize, comptime sql_str: [*:0]const u8, args: anytype) ?BoundedList(T, max) {
+        pub fn query_all(
+            self: ReadView,
+            comptime T: type,
+            comptime max: usize,
+            comptime sql_str: [*:0]const u8,
+            args: anytype,
+        ) ?BoundedListType(
+            T,
+            max,
+        ) {
             return self.storage.query_all(T, max, sql_str, args);
         }
 
         // Raw SQL read — sidecar path. Runtime SQL, binary row format.
-        pub fn query_raw(self: ReadView, sql: []const u8, params_buf: []const u8, params_count: u8, mode: proto.QueryMode, out_buf: []u8) ?[]const u8 {
+        pub fn query_raw(
+            self: ReadView,
+            sql: []const u8,
+            params_buf: []const u8,
+            params_count: u8,
+            mode: proto.QueryMode,
+            out_buf: []u8,
+        ) ?[]const u8 {
             return self.storage.query_raw(sql, params_buf, params_count, mode, out_buf);
         }
-
     };
 
     /// Write-only view of SqliteStorage for the handle phase.
@@ -144,7 +162,7 @@ pub const SqliteStorage = struct {
                 if (pos + 2 + sql_slice.len > buf.len) return; // overflow — skip recording
                 std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql_slice.len), .big);
                 pos += 2;
-                @memcpy(buf[pos..][0..sql_slice.len], sql_slice);
+                stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql_slice.len], sql_slice);
                 pos += sql_slice.len;
 
                 // params: [u8 param_count][params...]
@@ -168,7 +186,12 @@ pub const SqliteStorage = struct {
         /// Same as execute() but takes runtime SQL + binary params instead of
         /// comptime SQL + typed args. WAL recording is a memcpy — the wire
         /// format IS the recording format.
-        pub fn execute_raw(self: *WriteView, sql: []const u8, params_buf: []const u8, param_count: u8) bool {
+        pub fn execute_raw(
+            self: *WriteView,
+            sql: []const u8,
+            params_buf: []const u8,
+            param_count: u8,
+        ) bool {
             if (!self.storage.execute_raw(sql, params_buf, param_count)) {
                 return false;
             }
@@ -183,13 +206,13 @@ pub const SqliteStorage = struct {
                 if (pos + entry_len > buf.len) return true; // overflow — skip recording
                 std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql.len), .big);
                 pos += 2;
-                @memcpy(buf[pos..][0..sql.len], sql);
+                stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
                 pos += sql.len;
 
                 // params: [u8 param_count][params...]
                 buf[pos] = param_count;
                 pos += 1;
-                @memcpy(buf[pos..][0..params_buf.len], params_buf);
+                stdx.copy_disjoint(.exact, u8, buf[pos..][0..params_buf.len], params_buf);
                 pos += params_buf.len;
 
                 self.record_pos = pos;
@@ -228,7 +251,7 @@ pub const SqliteStorage = struct {
             if (pos + 2 + slice.len > buf.len) return pos;
             std.mem.writeInt(u16, buf[pos..][0..2], @intCast(slice.len), .big);
             pos += 2;
-            @memcpy(buf[pos..][0..slice.len], slice);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..slice.len], slice);
             pos += slice.len;
         } else if (comptime is_string_literal(T)) {
             buf[pos] = 0x03; // text
@@ -237,7 +260,7 @@ pub const SqliteStorage = struct {
             if (pos + 2 + slice.len > buf.len) return pos;
             std.mem.writeInt(u16, buf[pos..][0..2], @intCast(slice.len), .big);
             pos += 2;
-            @memcpy(buf[pos..][0..slice.len], slice);
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..slice.len], slice);
             pos += slice.len;
         } else if (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) {
             buf[pos] = 0x01; // integer
@@ -348,7 +371,12 @@ pub const SqliteStorage = struct {
     /// Query a single row, mapped to struct T. Returns null if not found
     /// or on step error (busy/locked). Prepare failure is an assert — the
     /// SQL is comptime, so if it doesn't prepare, the schema and code disagree.
-    pub fn query(self: *SqliteStorage, comptime T: type, comptime sql_str: [*:0]const u8, args: anytype) ?T {
+    pub fn query(
+        self: *SqliteStorage,
+        comptime T: type,
+        comptime sql_str: [*:0]const u8,
+        args: anytype,
+    ) ?T {
         const stmt = self.prepare_and_bind(sql_str, args);
         assert(c.sqlite3_stmt_readonly(stmt) != 0);
 
@@ -360,7 +388,16 @@ pub const SqliteStorage = struct {
     /// Query multiple rows into a bounded array. Returns null on step error.
     /// Column→field name mapping is built once on the first row, then reused
     /// for all subsequent rows — no per-row string comparisons.
-    pub fn query_all(self: *SqliteStorage, comptime T: type, comptime max: usize, comptime sql_str: [*:0]const u8, args: anytype) ?BoundedList(T, max) {
+    pub fn query_all(
+        self: *SqliteStorage,
+        comptime T: type,
+        comptime max: usize,
+        comptime sql_str: [*:0]const u8,
+        args: anytype,
+    ) ?BoundedListType(
+        T,
+        max,
+    ) {
         comptime {
             const sql: []const u8 = std.mem.span(sql_str);
             var upper: [sql.len]u8 = undefined;
@@ -368,15 +405,18 @@ pub const SqliteStorage = struct {
                 upper[i] = std.ascii.toUpper(ch);
             }
             if (std.mem.indexOf(u8, &upper, "LIMIT") == null) {
-                @compileError("query_all requires LIMIT in SQL — unbounded SELECT is not allowed: " ++ sql);
+                @compileError(
+                    "query_all requires LIMIT in SQL — " ++
+                        "unbounded SELECT is not allowed: " ++ sql,
+                );
             }
         }
         const stmt = self.prepare_and_bind(sql_str, args);
         assert(c.sqlite3_stmt_readonly(stmt) != 0);
 
-        var result = BoundedList(T, max){};
+        var result = BoundedListType(T, max){};
         var mapping_built = false;
-        var mapping: ColumnMapping(T) = undefined;
+        var mapping: ColumnMappingType(T) = undefined;
         while (step_result(stmt) == .row) {
             if (!mapping_built) {
                 mapping = build_column_mapping(T, stmt);
@@ -495,7 +535,11 @@ pub const SqliteStorage = struct {
             for (0..col_count) |i| {
                 const ci: c_int = @intCast(i);
                 const sqlite_type = c.sqlite3_column_type(real_stmt, ci);
-                pos = proto.write_value(out_buf, pos, read_sqlite_value(real_stmt, ci, sqlite_type)) orelse return null;
+                pos = proto.write_value(
+                    out_buf,
+                    pos,
+                    read_sqlite_value(real_stmt, ci, sqlite_type),
+                ) orelse return null;
             }
             row_count += 1;
         }
@@ -557,7 +601,9 @@ pub const SqliteStorage = struct {
     fn raw_cache_get(self: *SqliteStorage, sql: []const u8) ?*c.sqlite3_stmt {
         const slot = sql_hash(sql);
         if (self.raw_cache_keys[slot]) |cached_key| {
-            if (cached_key.len == sql.len and std.mem.eql(u8, cached_key, sql)) return self.raw_cache_stmts[slot];
+            if (cached_key.len == sql.len and std.mem.eql(u8, cached_key, sql)) {
+                return self.raw_cache_stmts[slot];
+            }
         }
         return null;
     }
@@ -577,7 +623,10 @@ pub const SqliteStorage = struct {
         // Pair: param count from wire must match SQL placeholder count.
         const sql_param_count: u8 = @intCast(c.sqlite3_bind_parameter_count(stmt));
         if (params_count != sql_param_count) {
-            log.mark.warn("bind_raw_params: count mismatch: wire={d} sql={d}", .{ params_count, sql_param_count });
+            log.mark.warn(
+                "bind_raw_params: count mismatch: wire={d} sql={d}",
+                .{ params_count, sql_param_count },
+            );
             return false;
         }
 
@@ -598,7 +647,8 @@ pub const SqliteStorage = struct {
                 },
                 .float => {
                     if (buf_pos + 8 > params_buf.len) return false;
-                    const val: f64 = @bitCast(std.mem.readInt(u64, params_buf[buf_pos..][0..8], .little));
+                    const bits = std.mem.readInt(u64, params_buf[buf_pos..][0..8], .little);
+                    const val: f64 = @bitCast(bits);
                     buf_pos += 8;
                     bind_ok(c.sqlite3_bind_double(stmt, col, val));
                 },
@@ -663,9 +713,9 @@ pub const SqliteStorage = struct {
         };
     }
 
-    /// Re-export framework's BoundedList so existing callers of
-    /// SqliteStorage.BoundedList continue to work during migration.
-    pub const BoundedList = stdx.BoundedList;
+    /// Re-export framework's BoundedListType so existing callers of
+    /// SqliteStorage.BoundedListType continue to work during migration.
+    pub const BoundedListType = stdx.BoundedListType;
 
     /// Prepare, cache, and bind a SQL statement. The SQL string is comptime —
     /// each unique string gets prepared once and cached for the lifetime of
@@ -674,7 +724,11 @@ pub const SqliteStorage = struct {
     /// Measured impact: 37,099 → 54,960 req/s (+48%) at 128 connections.
     /// sqlite3_prepare_v2 was 22% of CPU (parsing the same SQL on every
     /// request). Caching eliminates this — reset+bind is ~100x cheaper.
-    fn prepare_and_bind(self: *SqliteStorage, comptime sql_str: [*:0]const u8, args: anytype) *c.sqlite3_stmt {
+    fn prepare_and_bind(
+        self: *SqliteStorage,
+        comptime sql_str: [*:0]const u8,
+        args: anytype,
+    ) *c.sqlite3_stmt {
         const slot = comptime stmt_cache_slot(sql_str);
         const real_stmt = if (self.stmt_cache[slot]) |cached| blk: {
             // Cache hit — verify identity via sqlite3_sql(), then reset.
@@ -713,7 +767,7 @@ pub const SqliteStorage = struct {
     /// Column-to-field mapping array. Built once per query from column
     /// names, then reused for every row. Avoids O(rows × fields) string
     /// comparisons in query_all.
-    fn ColumnMapping(comptime T: type) type {
+    fn ColumnMappingType(comptime T: type) type {
         return [max_fields(T)]usize;
     }
 
@@ -738,12 +792,12 @@ pub const SqliteStorage = struct {
     ///   framework matches them. See docs/internal/decision-storage-ownership.md.
     /// - This is sidecar-language-agnostic: every language maps query
     ///   results to structs by column name. The Zig framework does the same.
-    fn build_column_mapping(comptime T: type, stmt: *c.sqlite3_stmt) ColumnMapping(T) {
+    fn build_column_mapping(comptime T: type, stmt: *c.sqlite3_stmt) ColumnMappingType(T) {
         const fields = @typeInfo(T).@"struct".fields;
         const col_count: usize = @intCast(c.sqlite3_column_count(stmt));
         assert(col_count == fields.len); // SELECT column count != struct field count
 
-        var mapping: ColumnMapping(T) = undefined;
+        var mapping: ColumnMappingType(T) = undefined;
         for (0..col_count) |col_idx| {
             const col: c_int = @intCast(col_idx);
             const sql_name_ptr: [*c]const u8 = c.sqlite3_column_name(stmt, col);
@@ -766,7 +820,7 @@ pub const SqliteStorage = struct {
     }
 
     /// Read a single row using a precomputed column→field mapping.
-    fn read_row_mapped(comptime T: type, stmt: *c.sqlite3_stmt, mapping: ColumnMapping(T)) T {
+    fn read_row_mapped(comptime T: type, stmt: *c.sqlite3_stmt, mapping: ColumnMappingType(T)) T {
         // Use undefined, not zeroes — enum fields may not have a zero value.
         // Every field is overwritten by the column mapping (guaranteed by
         // build_column_mapping's pigeonhole check).
@@ -803,7 +857,10 @@ pub const SqliteStorage = struct {
             const blob: [*]const u8 = @ptrCast(blob_ptr);
             return std.mem.readInt(u128, blob[0..16], .big);
         } else if (T == []const u8) {
-            @compileError("cannot read []const u8 — slice lifetime unclear. Use a fixed [N]u8 field.");
+            @compileError(
+                "cannot read []const u8 — slice lifetime unclear. " ++
+                    "Use a fixed [N]u8 field.",
+            );
         } else if (T == bool) {
             // Pair: bind_param writes bool as INTEGER (0 or 1).
             assert(c.sqlite3_column_type(stmt, col) == c.SQLITE_INTEGER);
@@ -816,7 +873,8 @@ pub const SqliteStorage = struct {
             // Pair: bind_param writes unsigned ints as INTEGER via int64.
             assert(c.sqlite3_column_type(stmt, col) == c.SQLITE_INTEGER);
             const val = c.sqlite3_column_int64(stmt, col);
-            assert(val >= 0); // bind_param sent unsigned; negative means corruption or schema mismatch
+            // bind_param sent unsigned; negative means corruption or schema mismatch.
+            assert(val >= 0);
             assert(val <= std.math.maxInt(T));
             return @intCast(val);
         } else if (@typeInfo(T) == .array and @typeInfo(T).array.child == u8) {
@@ -840,9 +898,9 @@ pub const SqliteStorage = struct {
                     log.warn("column {d}: text length {d} exceeds field max {d}, truncating", .{
                         col, raw_len, field_max,
                     });
-                    @memcpy(arr[0..field_max], p[0..field_max]);
+                    stdx.copy_disjoint(.exact, u8, arr[0..field_max], p[0..field_max]);
                 } else {
-                    @memcpy(arr[0..raw_len], p[0..raw_len]);
+                    stdx.copy_disjoint(.exact, u8, arr[0..raw_len], p[0..raw_len]);
                 }
             }
             return arr;
@@ -954,18 +1012,8 @@ pub const SqliteStorage = struct {
         };
     }
 
-
     fn bind_ok(rc: c_int) void {
         assert(rc == c.SQLITE_OK);
-    }
-
-    fn prepare(db: *c.sqlite3, stmt_sql: [*:0]const u8) *c.sqlite3_stmt {
-        var stmt: ?*c.sqlite3_stmt = null;
-        const rc = c.sqlite3_prepare_v2(db, stmt_sql, -1, &stmt, null);
-        if (rc != c.SQLITE_OK) {
-            @panic("sqlite3_prepare_v2 failed");
-        }
-        return stmt.?;
     }
 
     fn exec(db: *c.sqlite3, stmt_sql: [*:0]const u8) void {
@@ -1007,50 +1055,25 @@ pub const SqliteStorage = struct {
         const rc = c.sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, null);
         if (rc != c.SQLITE_OK) @panic("PRAGMA user_version failed");
         defer _ = c.sqlite3_finalize(stmt.?);
+
         if (c.sqlite3_step(stmt.?) != c.SQLITE_ROW) @panic("PRAGMA user_version returned no row");
         return @intCast(c.sqlite3_column_int(stmt.?, 0));
     }
 
     fn set_schema_version(db: *c.sqlite3, version: u32) void {
         var buf: [64]u8 = undefined;
-        const pragma = std.fmt.bufPrint(&buf, "PRAGMA user_version = {d};\x00", .{version}) catch unreachable;
+        const pragma = std.fmt.bufPrint(
+            &buf,
+            "PRAGMA user_version = {d};\x00",
+            .{version},
+        ) catch unreachable;
         exec(db, @ptrCast(pragma.ptr));
-    }
-
-    fn migrate_v2_login(db: *c.sqlite3) void {
-        if (get_schema_version(db) >= 2) return;
-        exec(db,
-            "CREATE TABLE IF NOT EXISTS login_codes (" ++
-            "  email TEXT NOT NULL PRIMARY KEY," ++
-            "  code TEXT NOT NULL," ++
-            "  expires_at INTEGER NOT NULL" ++
-            ");",
-        );
-        exec(db,
-            "CREATE TABLE IF NOT EXISTS users (" ++
-            "  user_id BLOB(16) PRIMARY KEY," ++
-            "  email TEXT NOT NULL UNIQUE" ++
-            ");",
-        );
-        set_schema_version(db, 2);
     }
 };
 
 // =====================================================================
 // Tests
 // =====================================================================
-
-fn make_test_product(id: u128, name: []const u8, price: u32) message.Product {
-    var p = std.mem.zeroes(message.Product);
-    p.id = id;
-    p.name_len = @intCast(name.len);
-    p.price_cents = price;
-    p.version = 1;
-    p.flags = .{ .active = true };
-    @memcpy(p.name[0..name.len], name);
-    return p;
-}
-
 
 const ProductRow = struct {
     id: u128,
@@ -1068,10 +1091,26 @@ test "query: round-trip insert and select" {
     const id: u128 = 0xaabbccdd11223344aabbccdd11223344;
     try std.testing.expect(s.execute(
         "INSERT INTO products (id, name, description, price_cents, inventory, version, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-        .{ id, @as([]const u8, "Test Widget"), @as([]const u8, ""), @as(u32, 999), @as(u32, 42), @as(u32, 1), true },
+        .{ id, @as(
+            []const u8,
+            "Test Widget",
+        ), @as(
+            []const u8,
+            "",
+        ), @as(
+            u32,
+            999,
+        ), @as(
+            u32,
+            42,
+        ), @as(
+            u32,
+            1,
+        ), true },
     ));
 
-    const row = s.query(ProductRow,
+    const row = s.query(
+        ProductRow,
         "SELECT id, name, price_cents, inventory, version, active FROM products WHERE id = ?1;",
         .{id},
     ) orelse unreachable;
@@ -1088,7 +1127,8 @@ test "query: not found returns null" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    const row = s.query(ProductRow,
+    const row = s.query(
+        ProductRow,
         "SELECT id, name, price_cents, inventory, version, active FROM products WHERE id = ?1;",
         .{@as(u128, 0xdead)},
     );
@@ -1104,7 +1144,9 @@ test "query_all: multiple rows" {
     try std.testing.expect(s.execute("INSERT INTO products (id, name, description, price_cents, inventory, version, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);", .{ @as(u128, 3), @as([]const u8, "C"), @as([]const u8, ""), @as(u32, 300), @as(u32, 0), @as(u32, 1), true }));
 
     const PriceRow = struct { price_cents: u32 };
-    const result = s.query_all(PriceRow, 10,
+    const result = s.query_all(
+        PriceRow,
+        10,
         "SELECT price_cents FROM products ORDER BY price_cents LIMIT 10;",
         .{},
     ) orelse unreachable;
@@ -1120,7 +1162,9 @@ test "query_all: empty result" {
     defer s.deinit();
 
     const PriceRow = struct { price_cents: u32 };
-    const result = s.query_all(PriceRow, 10,
+    const result = s.query_all(
+        PriceRow,
+        10,
         "SELECT price_cents FROM products LIMIT 10;",
         .{},
     ) orelse unreachable;
@@ -1145,7 +1189,13 @@ test "typed: u128 round-trip edge values" {
     try std.testing.expect(s.execute("CREATE TABLE t (id BLOB(16) NOT NULL);", .{}));
 
     const IdRow = struct { id: u128 };
-    const edges = [_]u128{ 0, 1, std.math.maxInt(u128), 0x80000000000000000000000000000000, 0xaabbccdd11223344aabbccdd11223344 };
+    const edges = [_]u128{
+        0,
+        1,
+        std.math.maxInt(u128),
+        0x80000000000000000000000000000000,
+        0xaabbccdd11223344aabbccdd11223344,
+    };
     for (edges) |id| {
         try std.testing.expect(s.execute("DELETE FROM t;", .{}));
         try std.testing.expect(s.execute("INSERT INTO t (id) VALUES (?1);", .{id}));
@@ -1164,7 +1214,12 @@ test "typed: bool round-trip" {
     try std.testing.expect(s.execute("INSERT INTO t (flag) VALUES (?1);", .{true}));
     try std.testing.expect(s.execute("INSERT INTO t (flag) VALUES (?1);", .{false}));
 
-    const rows = s.query_all(FlagRow, 10, "SELECT flag FROM t ORDER BY rowid LIMIT 10;", .{}) orelse unreachable;
+    const rows = s.query_all(
+        FlagRow,
+        10,
+        "SELECT flag FROM t ORDER BY rowid LIMIT 10;",
+        .{},
+    ) orelse unreachable;
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expect(rows.items[0].flag == true);
     try std.testing.expect(rows.items[1].flag == false);
@@ -1298,7 +1353,8 @@ test "seeded: typed interface round-trip" {
             .{ id, name_slice, price_cents, inventory, version, active, score },
         ));
 
-        const row = s.query(FuzzRow,
+        const row = s.query(
+            FuzzRow,
             "SELECT id, name, price_cents, inventory, version, active, score FROM fuzz_t WHERE id = ?1;",
             .{id},
         ) orelse {
@@ -1415,7 +1471,13 @@ test "query_raw: multiple rows (mode all)" {
     try std.testing.expect(s.execute("INSERT INTO raw_multi VALUES (?1, ?2);", .{ @as(i64, 3), "gamma" }));
 
     var out_buf: [4096]u8 = undefined;
-    const result = s.query_raw("SELECT id, val FROM raw_multi ORDER BY id;", &[_]u8{}, 0, .query_all, &out_buf);
+    const result = s.query_raw(
+        "SELECT id, val FROM raw_multi ORDER BY id;",
+        &[_]u8{},
+        0,
+        .query_all,
+        &out_buf,
+    );
     try std.testing.expect(result != null);
 
     const buf = result.?;
@@ -1523,7 +1585,7 @@ test "query_raw: cache distinguishes different SQL at same buffer address" {
     var buf: [128]u8 = undefined;
 
     // First query: SELECT id, name WHERE id = ?1
-    @memcpy(buf[0..sql_a.len], sql_a);
+    stdx.copy_disjoint(.exact, u8, buf[0..sql_a.len], sql_a);
     const sql_slice_a = buf[0..sql_a.len];
     const param_a = [_]u8{ 0x03, 0, 1, 'a' }; // text "a"
     var out_a: [4096]u8 = undefined;
@@ -1531,7 +1593,7 @@ test "query_raw: cache distinguishes different SQL at same buffer address" {
     try std.testing.expect(result_a != null);
 
     // Second query: DIFFERENT SQL at the SAME buffer address.
-    @memcpy(buf[0..sql_b.len], sql_b);
+    stdx.copy_disjoint(.exact, u8, buf[0..sql_b.len], sql_b);
     const sql_slice_b = buf[0..sql_b.len];
     const param_b = [_]u8{ 0x03, 0, 5, 'A', 'l', 'i', 'c', 'e' }; // text "Alice"
     var out_b: [4096]u8 = undefined;

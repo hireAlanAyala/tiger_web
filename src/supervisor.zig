@@ -71,7 +71,6 @@ pub const Process = struct {
     restart_at: u64,
     restart_count: u32,
 
-
     pub const State = enum {
         idle,
         running,
@@ -109,7 +108,12 @@ pub const Process = struct {
     }
 
     /// One tick. Bridges IO with the pure state machine (step).
-    pub fn tick(self: *Process, tick_count: u64, argv: []const []const u8, allocator: std.mem.Allocator) void {
+    pub fn tick(
+        self: *Process,
+        tick_count: u64,
+        argv: []const []const u8,
+        allocator: std.mem.Allocator,
+    ) void {
         const child_exited = if (self.state == .running) self.wait_nonblocking() else false;
         const action = self.step(tick_count, child_exited);
         switch (action) {

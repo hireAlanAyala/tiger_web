@@ -16,6 +16,7 @@
 //! prior mutations' writes have committed. O(1) watermark check.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const log = std.log.scoped(.sidecar_dispatch);
 const message = @import("message.zig");
@@ -24,21 +25,30 @@ const http = @import("framework/http.zig");
 
 pub fn SidecarDispatchType(comptime Bus: type) type {
     return struct {
-        const Self = @This();
+        const SidecarDispatch = @This();
         const max_entries = @import("framework/constants.zig").pipeline_slots_max;
 
         // Max result sizes per stage — derived from domain constants, not literals.
         const route_result_max = 1 + 16 + message.body_max;
         const status_max = 64;
         const write_params_max = 16 * (1 + 8); // 16 params × (tag + i64)
-        // Wire format: [status_len:2][status][session:1][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+        // Wire format: [status_len:2][status][session:1][write_count:1][writes...]
+        //               [dispatch_count:1][dispatches...][html]
         const cs = @import("framework/constants.zig");
         const status_section = 2 + status_max; // [status_len:2 BE][status]
         const write_entry_max = 2 + protocol.sql_max + 1 + write_params_max;
-        const write_section = 1 + protocol.writes_max * write_entry_max; // [write_count:1][writes...]
-        const dispatch_entry_max: usize = 1 + @as(usize, cs.worker_name_max) + 2 + @as(usize, cs.worker_args_max);
-        const dispatch_section = 1 + @as(usize, cs.dispatches_per_handle_max) * dispatch_entry_max; // [dispatch_count:1][dispatches...]
-        const handle_result_max = status_section + 1 + write_section + dispatch_section; // +1 for session_action
+        // [write_count:1][writes...]
+        const write_section = 1 + protocol.writes_max * write_entry_max;
+        const dispatch_entry_max: usize = 1 + @as(usize, cs.worker_name_max) + 2 + @as(
+            usize,
+            cs.worker_args_max,
+        );
+        const dispatch_section = 1 + @as(
+            usize,
+            cs.dispatches_per_handle_max,
+        ) * dispatch_entry_max; // [dispatch_count:1][dispatches...]
+        // +1 for session_action.
+        const handle_result_max = status_section + 1 + write_section + dispatch_section;
 
         comptime {
             assert(max_entries > 0);
@@ -165,12 +175,11 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         // Render is the last stage before encoding into send_buf.
         render_buf: [http.send_buf_max]u8 = undefined,
 
-
         // =============================================================
         // Public interface
         // =============================================================
 
-        pub fn acquire_entry(self: *Self) ?*Entry {
+        pub fn acquire_entry(self: *SidecarDispatch) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.stage == .free) {
                     // Zero buffers to prevent stale data leaks between requests.
@@ -186,7 +195,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         /// Same args format as start_request (method + path + body).
         /// The sidecar runs route() + prefetch() and returns SQL declarations.
         pub fn start_request_2rt(
-            self: *Self,
+            self: *SidecarDispatch,
             entry: *Entry,
             method: http.Method,
             path: []const u8,
@@ -213,16 +222,23 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             pos += 1;
             std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(path.len), .big);
             pos += 2;
-            @memcpy(args_buf[pos..][0..path.len], path);
+            stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..path.len], path);
             pos += path.len;
             std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
             pos += 2;
             if (body.len > 0) {
-                @memcpy(args_buf[pos..][0..body.len], body);
+                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
                 pos += body.len;
             }
 
-            if (!self.send_call(b, "route_prefetch", args_buf[0..pos], request_id, self.entry_index(entry))) {
+            const sent = self.send_call(
+                b,
+                "route_prefetch",
+                args_buf[0..pos],
+                request_id,
+                self.entry_index(entry),
+            );
+            if (!sent) {
                 return false;
             }
 
@@ -237,7 +253,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         /// The server has already routed and executed prefetch SQL.
         /// rows_data contains serialized row sets from prefetch.
         pub fn start_combined_request(
-            self: *Self,
+            self: *SidecarDispatch,
             entry: *Entry,
             operation: message.Operation,
             msg: message.Message,
@@ -256,7 +272,15 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             const entry_idx = self.entry_index(entry);
 
             const slot_buf = b.get_slot_request_buf(entry_idx) orelse return false;
-            const frame_len = build_handle_render_frame(slot_buf, request_id, operation, msg.id, body, rows_data, row_set_count);
+            const frame_len = build_handle_render_frame(
+                slot_buf,
+                request_id,
+                operation,
+                msg.id,
+                body,
+                rows_data,
+                row_set_count,
+            );
             b.finalize_slot_send(entry_idx, @intCast(frame_len));
 
             entry.stage = .combined_pending;
@@ -278,10 +302,13 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         }
 
         /// Process a received frame — route to entry by request_id.
-        pub fn on_frame(self: *Self, frame: []const u8) void {
+        pub fn on_frame(self: *SidecarDispatch, frame: []const u8) void {
             defer self.invariants();
 
-            log.debug("on_frame: len={d} tag=0x{x:0>2}", .{ frame.len, if (frame.len > 0) frame[0] else 0 });
+            log.debug(
+                "on_frame: len={d} tag=0x{x:0>2}",
+                .{ frame.len, if (frame.len > 0) frame[0] else 0 },
+            );
 
             if (frame.len < 5) {
                 log.warn("dispatch: frame too short ({d} bytes)", .{frame.len});
@@ -312,9 +339,12 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
                 // Clean up mutation tracking before reset.
                 if (entry.is_mutation) {
                     switch (entry.stage) {
-                        .combined_pending, .combined_complete,
+                        .combined_pending,
+                        .combined_complete,
                         .write_pending,
-                        .route_prefetch_pending, .route_prefetch_complete => {
+                        .route_prefetch_pending,
+                        .route_prefetch_complete,
+                        => {
                             assert(self.pending_mutation_count > 0);
                             self.pending_mutation_count -= 1;
                             self.recompute_lowest_pending_mutation();
@@ -329,7 +359,9 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             // Copy result data into entry's stage-specific buffer.
             switch (entry.stage) {
                 .combined_pending => {
-                    // Combined RESULT: [status_len:2 BE][status][session_action:1][write_count:1][writes...][html...]
+                    // Combined RESULT:
+                    // [status_len:2 BE][status][session_action:1]
+                    // [write_count:1][writes...][html...]
                     self.parse_combined_result(entry, result.data);
                 },
                 .route_prefetch_pending => {
@@ -348,7 +380,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         /// Advance all entries that can progress. Called after on_frame
         /// and after write commits. Loops until no more progress (TB's
         /// bounded loop pattern — max iterations = entries × stages).
-        pub fn advance(self: *Self) void {
+        pub fn advance(self: *SidecarDispatch) void {
             // Re-entrancy guard.
             if (self.dispatch_entered) return;
             self.dispatch_entered = true;
@@ -364,46 +396,54 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             while (progress and iteration < max_iterations) : (iteration += 1) {
                 progress = false;
 
-            for (&self.entries) |*entry| {
-                const prev_stage = entry.stage;
-                switch (entry.stage) {
-                    .combined_complete => {
-                        entry.stage = .write_pending;
-                    },
-                    // route_prefetch_complete is handled by server's
-                    // process_shm_completions which executes the SQL,
-                    // then sends the handle_render CALL.
-                    .route_prefetch_complete => {},
-                    .write_complete => {
-                        // HTML stored in handle_buf — copy to render_buf
-                        // now that writes are done.
-                        if (entry.html_len > 0) {
-                            const hl = entry.html_len;
-                            const ho = entry.html_offset;
-                            // Pair assertion: parse_combined_result wrote
-                            // these offsets, verify they're in bounds.
-                            assert(ho + hl <= entry.handle_buf.len);
-                            assert(hl <= self.render_buf.len);
-                            @memcpy(self.render_buf[0..hl], entry.handle_buf[ho..][0..hl]);
-                            entry.html = self.render_buf[0..hl];
-                        } else {
-                            entry.html = "";
-                        }
-                        entry.stage = .render_complete;
-                    },
-                    else => {},
+                for (&self.entries) |*entry| {
+                    const prev_stage = entry.stage;
+                    switch (entry.stage) {
+                        .combined_complete => {
+                            entry.stage = .write_pending;
+                        },
+                        // route_prefetch_complete is handled by server's
+                        // process_shm_completions which executes the SQL,
+                        // then sends the handle_render CALL.
+                        .route_prefetch_complete => {},
+                        .write_complete => {
+                            // HTML stored in handle_buf — copy to render_buf
+                            // now that writes are done.
+                            if (entry.html_len > 0) {
+                                const hl = entry.html_len;
+                                const ho = entry.html_offset;
+                                // Pair assertion: parse_combined_result wrote
+                                // these offsets, verify they're in bounds.
+                                assert(ho + hl <= entry.handle_buf.len);
+                                assert(hl <= self.render_buf.len);
+                                stdx.copy_disjoint(
+                                    .exact,
+                                    u8,
+                                    self.render_buf[0..hl],
+                                    entry.handle_buf[ho..][0..hl],
+                                );
+                                entry.html = self.render_buf[0..hl];
+                            } else {
+                                entry.html = "";
+                            }
+                            entry.stage = .render_complete;
+                        },
+                        else => {},
+                    }
+                    if (entry.stage != prev_stage) progress = true;
                 }
-                if (entry.stage != prev_stage) progress = true;
-            }
             } // while
         }
 
         /// Notify that a write has committed for the given entry.
-        pub fn write_committed(self: *Self, entry: *Entry) void {
+        pub fn write_committed(self: *SidecarDispatch, entry: *Entry) void {
             assert(entry.stage == .write_pending);
             entry.stage = .write_complete;
             if (entry.is_mutation) {
-                self.last_committed_mutation_seq = @max(self.last_committed_mutation_seq, entry.sequence);
+                self.last_committed_mutation_seq = @max(
+                    self.last_committed_mutation_seq,
+                    entry.sequence,
+                );
                 assert(self.pending_mutation_count > 0);
                 self.pending_mutation_count -= 1;
                 // Recompute lowest pending mutation seq.
@@ -411,13 +451,13 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             }
         }
 
-        pub fn release_entry(self: *Self, entry: *Entry) void {
+        pub fn release_entry(self: *SidecarDispatch, entry: *Entry) void {
             _ = self;
             entry.reset();
         }
 
         /// Reset all entries (sidecar disconnect recovery).
-        pub fn reset_all(self: *Self) void {
+        pub fn reset_all(self: *SidecarDispatch) void {
             for (&self.entries) |*entry| {
                 entry.reset();
             }
@@ -426,13 +466,16 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         }
 
         /// Cancel a single pending entry, fixing mutation tracking.
-        pub fn cancel_entry(self: *Self, entry: *Entry) void {
+        pub fn cancel_entry(self: *SidecarDispatch, entry: *Entry) void {
             assert(entry.stage != .free);
             if (entry.is_mutation) {
                 switch (entry.stage) {
-                    .combined_pending, .combined_complete,
+                    .combined_pending,
+                    .combined_complete,
                     .write_pending,
-                    .route_prefetch_pending, .route_prefetch_complete => {
+                    .route_prefetch_pending,
+                    .route_prefetch_complete,
+                    => {
                         assert(self.pending_mutation_count > 0);
                         self.pending_mutation_count -= 1;
                         self.recompute_lowest_pending_mutation();
@@ -443,7 +486,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             entry.reset();
         }
 
-        pub fn count_active(self: *const Self) u32 {
+        pub fn count_active(self: *const SidecarDispatch) u32 {
             var n: u32 = 0;
             for (&self.entries) |*entry| {
                 if (entry.stage != .free) n += 1;
@@ -451,7 +494,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             return n;
         }
 
-        pub fn any_pending(self: *const Self) bool {
+        pub fn any_pending(self: *const SidecarDispatch) bool {
             for (&self.entries) |*entry| {
                 switch (entry.stage) {
                     .combined_pending, .route_prefetch_pending => return true,
@@ -465,7 +508,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         // Invariants (TB pattern)
         // =============================================================
 
-        fn invariants(self: *const Self) void {
+        fn invariants(self: *const SidecarDispatch) void {
             var active_count: u32 = 0;
             var seen_request_ids: [max_entries]u32 = .{0} ** max_entries;
             var seen_count: usize = 0;
@@ -494,9 +537,12 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
                 // Mutation tracking consistency.
                 if (entry.is_mutation) {
                     switch (entry.stage) {
-                        .combined_pending, .combined_complete,
+                        .combined_pending,
+                        .combined_complete,
                         .write_pending,
-                        .route_prefetch_pending, .route_prefetch_complete => {
+                        .route_prefetch_pending,
+                        .route_prefetch_complete,
+                        => {
                             mutations_pending += 1;
                         },
                         else => {},
@@ -520,11 +566,21 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         // Frame sending — direct to bus, no SidecarClient
         // =============================================================
 
-        pub fn send_call(self: *Self, b: *Bus, function_name: []const u8, args: []const u8, request_id: u32, entry_idx: u8) bool {
+        pub fn send_call(
+            self: *SidecarDispatch,
+            b: *Bus,
+            function_name: []const u8,
+            args: []const u8,
+            request_id: u32,
+            entry_idx: u8,
+        ) bool {
             assert(function_name.len > 0);
             assert(entry_idx < max_entries);
             if (!b.is_connection_ready(self.connection_index)) {
-                log.warn("send_call: connection {d} not ready for {s}", .{ self.connection_index, function_name });
+                log.warn(
+                    "send_call: connection {d} not ready for {s}",
+                    .{ self.connection_index, function_name },
+                );
                 return false;
             }
             if (!b.can_send_to(self.connection_index)) {
@@ -572,7 +628,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             pos += 4;
             std.mem.writeInt(u16, buffer[pos..][0..2], func_name.len, .big);
             pos += 2;
-            @memcpy(buffer[pos..][0..func_name.len], func_name);
+            stdx.copy_disjoint(.exact, u8, buffer[pos..][0..func_name.len], func_name);
             pos += func_name.len;
 
             // Args: [operation:1][id:16 LE][body_len:2 BE][body][row_set_count:1][rows...]
@@ -583,13 +639,13 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(body.len), .big);
             pos += 2;
             if (body.len > 0) {
-                @memcpy(buffer[pos..][0..body.len], body);
+                stdx.copy_disjoint(.exact, u8, buffer[pos..][0..body.len], body);
                 pos += body.len;
             }
             buffer[pos] = row_set_count;
             pos += 1;
             if (rows_data.len > 0) {
-                @memcpy(buffer[pos..][0..rows_data.len], rows_data);
+                stdx.copy_disjoint(.exact, u8, buffer[pos..][0..rows_data.len], rows_data);
                 pos += rows_data.len;
             }
 
@@ -602,8 +658,10 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         // =============================================================
 
         /// Parse combined handle+render RESULT.
-        /// Format: [status_len:2 BE][status][session_action:1][write_count:1][writes...][dispatch_count:1][dispatches...][html to end]
-        fn parse_combined_result(_: *Self, entry: *Entry, data: []const u8) void {
+        /// Format: [status_len:2 BE][status][session_action:1]
+        ///         [write_count:1][writes...]
+        ///         [dispatch_count:1][dispatches...][html to end]
+        fn parse_combined_result(_: *SidecarDispatch, entry: *Entry, data: []const u8) void {
             assert(entry.stage == .combined_pending);
 
             const header_end = parse_combined_header(entry, data) orelse {
@@ -631,11 +689,16 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             var pos: usize = 0;
             const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;
-            if (pos + status_len + 3 > data.len) return null; // +3 for session_action, write_count, dispatch_count
+            // +3 for session_action, write_count, dispatch_count.
+            if (pos + status_len + 3 > data.len) return null;
             assert(pos + status_len <= data.len);
 
-            entry.handle_status = message.Status.from_string(data[pos..][0..status_len]) orelse blk: {
-                log.warn("sidecar: unknown status '{s}' — treating as storage_error", .{data[pos..][0..status_len]});
+            const status_slice = data[pos..][0..status_len];
+            entry.handle_status = message.Status.from_string(status_slice) orelse blk: {
+                log.warn(
+                    "sidecar: unknown status '{s}' — treating as storage_error",
+                    .{data[pos..][0..status_len]},
+                );
                 break :blk .storage_error;
             };
             pos += status_len;
@@ -677,13 +740,17 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
                 if (wpos >= write_data.len) break;
                 const param_count = write_data[wpos];
                 wpos += 1;
-                wpos = @import("protocol.zig").skip_params(write_data, wpos, param_count) orelse break;
+                wpos = @import("protocol.zig").skip_params(
+                    write_data,
+                    wpos,
+                    param_count,
+                ) orelse break;
             }
 
             const writes_len = wpos;
             assert(writes_len <= write_data.len);
             const copy_len = @min(writes_len, entry.handle_buf.len);
-            @memcpy(entry.handle_buf[0..copy_len], write_data[0..copy_len]);
+            stdx.copy_disjoint(.exact, u8, entry.handle_buf[0..copy_len], write_data[0..copy_len]);
             entry.handle_writes = entry.handle_buf[0..copy_len];
             buf_pos.* = copy_len;
             return writes_len;
@@ -695,7 +762,11 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         /// advanced by the number of bytes appended to `handle_buf`.
         ///
         /// Wire format: [dispatch_count:1][dispatches...].
-        fn copy_dispatches_section(entry: *Entry, dispatch_data: []const u8, buf_pos: *usize) usize {
+        fn copy_dispatches_section(
+            entry: *Entry,
+            dispatch_data: []const u8,
+            buf_pos: *usize,
+        ) usize {
             if (dispatch_data.len == 0) {
                 entry.handle_dispatch_count = 0;
                 entry.handle_dispatches = "";
@@ -718,7 +789,12 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             assert(buf_pos.* <= entry.handle_buf.len);
             const dispatches_len = dpos;
             const dcopy_len = @min(dispatches_len, entry.handle_buf.len - buf_pos.*);
-            @memcpy(entry.handle_buf[buf_pos.*..][0..dcopy_len], body[0..dcopy_len]);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                entry.handle_buf[buf_pos.*..][0..dcopy_len],
+                body[0..dcopy_len],
+            );
             entry.handle_dispatches = entry.handle_buf[buf_pos.*..][0..dcopy_len];
             buf_pos.* += dcopy_len;
             return 1 + dispatches_len;
@@ -732,7 +808,12 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             assert(buf_pos <= entry.handle_buf.len);
             const html_len = @min(html_data.len, entry.handle_buf.len - buf_pos);
             if (buf_pos + html_len <= entry.handle_buf.len) {
-                @memcpy(entry.handle_buf[buf_pos..][0..html_len], html_data[0..html_len]);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    entry.handle_buf[buf_pos..][0..html_len],
+                    html_data[0..html_len],
+                );
             }
             entry.html_offset = buf_pos;
             entry.html_len = html_len;
@@ -744,7 +825,11 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
         ///   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
         ///   [key_count:1][keys: [key_len:1][key_bytes][mode:1]]
         /// Stores the raw result data for the server to parse and execute SQL.
-        fn parse_route_prefetch_result(self: *Self, entry: *Entry, data: []const u8) void {
+        fn parse_route_prefetch_result(
+            self: *SidecarDispatch,
+            entry: *Entry,
+            data: []const u8,
+        ) void {
             // Stage precondition.
             assert(entry.stage == .route_prefetch_pending);
 
@@ -780,7 +865,12 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             assert(pos + body_len <= data.len);
 
             if (body_len > 0 and body_len <= message.body_max) {
-                @memcpy(entry.msg.body[0..body_len], data[pos..][0..body_len]);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    entry.msg.body[0..body_len],
+                    data[pos..][0..body_len],
+                );
                 entry.body_len = @intCast(body_len);
             }
             pos += body_len;
@@ -789,9 +879,12 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             const remaining = data[pos..];
             const copy_len = @min(remaining.len, entry.route_buf.len);
             if (remaining.len > entry.route_buf.len) {
-                log.warn("route_prefetch: SQL declarations truncated: {d} > route_buf {d}", .{ remaining.len, entry.route_buf.len });
+                log.warn(
+                    "route_prefetch: SQL declarations truncated: {d} > route_buf {d}",
+                    .{ remaining.len, entry.route_buf.len },
+                );
             }
-            @memcpy(entry.route_buf[0..copy_len], remaining[0..copy_len]);
+            stdx.copy_disjoint(.exact, u8, entry.route_buf[0..copy_len], remaining[0..copy_len]);
             entry.route_len = copy_len;
             assert(entry.route_len <= entry.route_buf.len);
 
@@ -814,7 +907,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
 
         /// Compute entry index from pointer — entry's position in the
         /// entries array. Used to pin SHM slots 1:1 to dispatch entries.
-        pub fn entry_index(self: *const Self, entry: *const Entry) u8 {
+        pub fn entry_index(self: *const SidecarDispatch, entry: *const Entry) u8 {
             const base = @intFromPtr(&self.entries);
             const ptr = @intFromPtr(entry);
             assert(ptr >= base);
@@ -823,7 +916,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             return @intCast(idx);
         }
 
-        fn find_entry_by_request_id(self: *Self, request_id: u32) ?*Entry {
+        fn find_entry_by_request_id(self: *SidecarDispatch, request_id: u32) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.stage != .free and entry.request_id == request_id) {
                     return entry;
@@ -832,15 +925,18 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
             return null;
         }
 
-        fn recompute_lowest_pending_mutation(self: *Self) void {
+        fn recompute_lowest_pending_mutation(self: *SidecarDispatch) void {
             var lowest: u32 = std.math.maxInt(u32);
             for (&self.entries) |*entry| {
                 if (entry.stage == .free) continue;
                 if (!entry.is_mutation) continue;
                 switch (entry.stage) {
-                    .combined_pending, .combined_complete,
+                    .combined_pending,
+                    .combined_complete,
                     .write_pending,
-                    .route_prefetch_pending, .route_prefetch_complete => {
+                    .route_prefetch_pending,
+                    .route_prefetch_complete,
+                    => {
                         if (entry.sequence < lowest) lowest = entry.sequence;
                     },
                     else => {},

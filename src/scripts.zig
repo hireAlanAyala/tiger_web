@@ -15,14 +15,10 @@ const stdx = @import("stdx");
 const Shell = @import("shell.zig");
 
 const bench_calibrate = @import("./scripts/bench_calibrate.zig");
-const bench_check = @import("./scripts/bench_check.zig");
 const cfo = @import("./scripts/cfo.zig");
 const ci = @import("./scripts/ci.zig");
-const coverage = @import("./scripts/coverage.zig");
 const devhub = @import("./scripts/devhub.zig");
-const metrics = @import("./scripts/metrics.zig");
 const perf_script = @import("./scripts/perf.zig");
-const style_check = @import("./scripts/style_check.zig");
 
 pub fn log_fn(
     comptime message_level: std.log.Level,
@@ -38,14 +34,10 @@ pub const std_options: std.Options = .{ .logFn = log_fn };
 
 const CLIArgs = union(enum) {
     @"bench-calibrate": bench_calibrate.CLIArgs,
-    @"bench-check": bench_check.CLIArgs,
     cfo: cfo.CLIArgs,
     ci: ci.CLIArgs,
-    coverage: coverage.CLIArgs,
     devhub: devhub.CLIArgs,
-    metrics: metrics.CLIArgs,
     perf: perf_script.CLIArgs,
-    @"style-check": style_check.CLIArgs,
 
     pub const help =
         \\Usage:
@@ -54,21 +46,13 @@ const CLIArgs = union(enum) {
         \\
         \\  zig build scripts -- bench-calibrate
         \\
-        \\  zig build scripts -- bench-check
-        \\
         \\  zig build scripts -- cfo [--budget=<duration>] [--refresh=<duration>] [--concurrency=<n>]
         \\
-        \\  zig build scripts -- ci [--validate-release]
-        \\
-        \\  zig build scripts -- coverage
+        \\  zig build scripts -- ci
         \\
         \\  zig build scripts -- devhub --sha=<sha> [--dry-run]
         \\
-        \\  zig build scripts -- metrics [--no-fetch]
-        \\
         \\  zig build scripts -- perf [--connections=<n>] [--requests=<n>]
-        \\
-        \\  zig build scripts -- style-check
         \\
         \\Options:
         \\
@@ -97,13 +81,9 @@ pub fn main() !void {
 
     switch (cli_args) {
         .@"bench-calibrate" => |args_bcal| try bench_calibrate.main(shell, gpa, args_bcal),
-        .@"bench-check" => |args_bc| try bench_check.main(shell, gpa, args_bc),
         .cfo => |args_cfo| try cfo.main(shell, gpa, args_cfo),
         .ci => |args_ci| try ci.main(shell, gpa, args_ci),
-        .coverage => |args_cov| try coverage.main(shell, gpa, args_cov),
         .devhub => |args_devhub| try devhub.main(shell, gpa, args_devhub),
-        .metrics => |args_metrics| try metrics.main(shell, gpa, args_metrics),
         .perf => |args_perf| try perf_script.main(shell, gpa, args_perf),
-        .@"style-check" => |args_sc| try style_check.main(shell, gpa, args_sc),
     }
 }

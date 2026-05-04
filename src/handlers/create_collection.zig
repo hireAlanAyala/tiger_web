@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
@@ -7,7 +8,12 @@ pub const Status = enum { ok, version_conflict };
 
 pub const Prefetch = struct { existing: ?t.CollectionRow };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.create_collection), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.create_collection),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
@@ -15,7 +21,6 @@ pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
 }
 
 pub fn input_valid(msg: t.Message) bool {
-    const stdx = @import("stdx");
     const col = msg.body_as(t.ProductCollection);
     if (col.id == 0) return false;
     if (msg.id != 0 and msg.id != col.id) return false;
@@ -39,9 +44,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 // [prefetch] .create_collection
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     const collection_id = msg.body_as(t.ProductCollection).id;
-    return .{ .existing = storage.query(t.CollectionRow,
+    return .{ .existing = storage.query(
+        t.CollectionRow,
         "SELECT id, name, active FROM collections WHERE id = ?1;",
-        .{collection_id}) };
+        .{collection_id},
+    ) };
 }
 
 // [handle] .create_collection
@@ -51,7 +58,7 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     const event = ctx.body_val();
     var entity = std.mem.zeroes(t.ProductCollection);
     entity.id = event.id;
-    @memcpy(entity.name[0..event.name_len], event.name[0..event.name_len]);
+    stdx.copy_disjoint(.exact, u8, entity.name[0..event.name_len], event.name[0..event.name_len]);
     entity.name_len = event.name_len;
     entity.flags = .{ .active = true };
     db.execute(
@@ -75,7 +82,7 @@ pub fn parse_collection_json(body: []const u8) ?t.ProductCollection {
     col.id = t.stdx.parse_uuid(id_str) orelse return null;
     const name = t.parse.json_string_field(body, "name") orelse return null;
     if (name.len == 0 or name.len > t.collection_name_max) return null;
-    @memcpy(col.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, col.name[0..name.len], name);
     col.name_len = @intCast(name.len);
     return col;
 }

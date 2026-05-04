@@ -417,7 +417,6 @@ pub fn timing(tracer: *Tracer, event_timing: EventTiming, duration: Duration) vo
 }
 
 const time_mod = @import("framework/time.zig");
-const TimeSim = time_mod.TimeSim;
 const init_time = time_mod.init_time;
 
 test "start/stop produces valid timing" {
@@ -561,19 +560,32 @@ test "gauge sets last value, count accumulates" {
     tracer.gauge(.connections_active, 5);
     tracer.gauge(.connections_active, 10);
     const gauge_slot = (EventMetric{ .connections_active = {} }).slot();
-    try std.testing.expectEqual(@as(EventMetricAggregate.ValueType, 10), tracer.events_metric[gauge_slot].?.value);
+    try std.testing.expectEqual(
+        @as(EventMetricAggregate.ValueType, 10),
+        tracer.events_metric[gauge_slot].?.value,
+    );
 
     // Count: cumulative. Per-operation counter uses domain type directly.
     tracer.count(.{ .requests_by_operation = .{ .operation = .create_product } }, 3);
     tracer.count(.{ .requests_by_operation = .{ .operation = .create_product } }, 7);
-    const count_slot = (EventMetric{ .requests_by_operation = .{ .operation = .create_product } }).slot();
-    try std.testing.expectEqual(@as(EventMetricAggregate.ValueType, 10), tracer.events_metric[count_slot].?.value);
+    const count_slot = (EventMetric{
+        .requests_by_operation = .{ .operation = .create_product },
+    }).slot();
+    try std.testing.expectEqual(
+        @as(EventMetricAggregate.ValueType, 10),
+        tracer.events_metric[count_slot].?.value,
+    );
 
     // Different operation → different slot.
     tracer.count(.{ .requests_by_operation = .{ .operation = .list_products } }, 1);
-    const other_slot = (EventMetric{ .requests_by_operation = .{ .operation = .list_products } }).slot();
+    const other_slot = (EventMetric{
+        .requests_by_operation = .{ .operation = .list_products },
+    }).slot();
     try std.testing.expect(count_slot != other_slot);
-    try std.testing.expectEqual(@as(EventMetricAggregate.ValueType, 1), tracer.events_metric[other_slot].?.value);
+    try std.testing.expectEqual(
+        @as(EventMetricAggregate.ValueType, 1),
+        tracer.events_metric[other_slot].?.value,
+    );
 }
 
 test "emit_metrics resets gauges and counters" {
@@ -588,7 +600,9 @@ test "emit_metrics resets gauges and counters" {
     tracer.emit_metrics();
 
     const gauge_slot = (EventMetric{ .connections_active = {} }).slot();
-    const count_slot = (EventMetric{ .requests_by_operation = .{ .operation = .create_product } }).slot();
+    const count_slot = (EventMetric{
+        .requests_by_operation = .{ .operation = .create_product },
+    }).slot();
     try std.testing.expect(tracer.events_metric[gauge_slot] == null);
     try std.testing.expect(tracer.events_metric[count_slot] == null);
 }

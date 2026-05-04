@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const message = @import("../message.zig");
 const fuzz_lib = @import("../fuzz_lib.zig");
@@ -8,15 +9,21 @@ pub const Status = enum { ok, not_found, order_not_pending, order_expired };
 
 pub const Prefetch = struct {
     order: ?t.OrderRow,
-    items: ?t.BoundedList(t.OrderItemRow, t.order_items_max),
+    items: ?t.BoundedListType(t.OrderItemRow, t.order_items_max),
 };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.complete_order), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.complete_order),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     if (pools.order_ids.len == 0) return null;
     const fuzz = @import("../fuzz.zig");
-    const result: message.OrderCompletion.OrderCompletionResult = if (prng.boolean()) .confirmed else .failed;
+    const result: message.OrderCompletion.OrderCompletionResult =
+        if (prng.boolean()) .confirmed else .failed;
     var completion = @import("std").mem.zeroes(message.OrderCompletion);
     completion.result = result;
     if (result == .confirmed and prng.boolean()) {
@@ -25,13 +32,21 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
             byte.* = 'a' + @as(u8, @intCast(prng.int_inclusive(u8, 25)));
         }
     }
-    return t.Message.init(.complete_order, fuzz.pick_or_random_id(prng, pools.order_ids), prng.int(u128) | 1, completion);
+    return t.Message.init(
+        .complete_order,
+        fuzz.pick_or_random_id(prng, pools.order_ids),
+        prng.int(u128) | 1,
+        completion,
+    );
 }
 
 pub fn input_valid(msg: t.Message) bool {
     const comp = msg.body_as(message.OrderCompletion);
     if (msg.id == 0) return false;
-    _ = @import("std").meta.intToEnum(message.OrderCompletion.OrderCompletionResult, @intFromEnum(comp.result)) catch return false;
+    _ = @import("std").meta.intToEnum(
+        message.OrderCompletion.OrderCompletionResult,
+        @intFromEnum(comp.result),
+    ) catch return false;
     if (comp.payment_ref_len > t.payment_ref_max) return false;
     return true;
 }
@@ -48,12 +63,17 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 // [prefetch] .complete_order
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     return .{
-        .order = storage.query(t.OrderRow,
+        .order = storage.query(
+            t.OrderRow,
             "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1;",
-            .{msg.id}),
-        .items = storage.query_all(t.OrderItemRow, t.order_items_max,
+            .{msg.id},
+        ),
+        .items = storage.query_all(
+            t.OrderItemRow,
+            t.order_items_max,
             "SELECT product_id, name, quantity, price_cents, line_total_cents FROM order_items WHERE order_id = ?1 LIMIT ?2;",
-            .{ msg.id, @as(u32, t.order_items_max) }),
+            .{ msg.id, @as(u32, t.order_items_max) },
+        ),
     };
 }
 
@@ -63,7 +83,10 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     if (order.status != .pending) return .{ .status = .order_not_pending };
     if (ctx.fw.now > 0 and order.timeout_at > 0 and ctx.fw.now >= order.timeout_at) {
         // Order expired — restore inventory and mark failed.
-        db.execute(t.sql.orders.update_status, .{ order.id, @intFromEnum(message.OrderStatus.failed) });
+        db.execute(
+            t.sql.orders.update_status,
+            .{ order.id, @intFromEnum(message.OrderStatus.failed) },
+        );
         const items = ctx.prefetched.items orelse return .{ .status = .order_expired };
         for (items.slice()) |item| {
             db.execute(
@@ -110,7 +133,8 @@ pub fn render(ctx: Context, db: anytype) []const u8 {
     }
 
     // Query post-mutation order state — the order is now confirmed/failed.
-    const order = db.query(t.OrderRow,
+    const order = db.query(
+        t.OrderRow,
         "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1;",
         .{ctx.prefetched.order.?.id},
     ) orelse return "<div class=\"error\">Order not found after completion</div>";
@@ -134,16 +158,19 @@ pub fn render(ctx: Context, db: anytype) []const u8 {
 fn parse_completion_json(body: []const u8) ?t.OrderCompletion {
     const result_str = t.parse.json_string_field(body, "result") orelse return null;
     const result: t.OrderCompletion.OrderCompletionResult =
-        if (std.mem.eql(u8, result_str, "confirmed")) .confirmed
-        else if (std.mem.eql(u8, result_str, "failed")) .failed
-        else return null;
+        if (std.mem.eql(u8, result_str, "confirmed"))
+            .confirmed
+        else if (std.mem.eql(u8, result_str, "failed"))
+            .failed
+        else
+            return null;
 
     var completion = std.mem.zeroes(t.OrderCompletion);
     completion.result = result;
 
     if (t.parse.json_string_field(body, "payment_ref")) |ref| {
         if (ref.len > 0 and ref.len <= message.payment_ref_max) {
-            @memcpy(completion.payment_ref[0..ref.len], ref);
+            stdx.copy_disjoint(.exact, u8, completion.payment_ref[0..ref.len], ref);
             completion.payment_ref_len = @intCast(ref.len);
         }
     }

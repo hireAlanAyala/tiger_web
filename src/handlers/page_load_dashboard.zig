@@ -7,12 +7,17 @@ const PRNG = @import("stdx").PRNG;
 pub const Status = enum { ok };
 
 pub const Prefetch = struct {
-    products: ?t.BoundedList(t.ProductRow, t.list_max),
-    collections: ?t.BoundedList(t.CollectionRow, t.list_max),
-    orders: ?t.BoundedList(t.OrderRow, t.list_max),
+    products: ?t.BoundedListType(t.ProductRow, t.list_max),
+    collections: ?t.BoundedListType(t.CollectionRow, t.list_max),
+    orders: ?t.BoundedListType(t.OrderRow, t.list_max),
 };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.page_load_dashboard), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.page_load_dashboard),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
     return t.Message.init(.page_load_dashboard, 0, prng.int(u128) | 1, {});
@@ -21,7 +26,8 @@ pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
 // [route] .page_load_dashboard
 // match GET /
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
-    _ = params; _ = body;
+    _ = params;
+    _ = body;
     return t.Message.init(.page_load_dashboard, 0, 0, {});
 }
 
@@ -29,15 +35,24 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     _ = msg;
     return .{
-        .products = storage.query_all(t.ProductRow, t.list_max,
+        .products = storage.query_all(
+            t.ProductRow,
+            t.list_max,
             "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 ORDER BY id LIMIT ?1;",
-            .{@as(u32, t.list_max)}),
-        .collections = storage.query_all(t.CollectionRow, t.list_max,
+            .{@as(u32, t.list_max)},
+        ),
+        .collections = storage.query_all(
+            t.CollectionRow,
+            t.list_max,
             "SELECT id, name, active FROM collections WHERE active = 1 ORDER BY id LIMIT ?1;",
-            .{@as(u32, t.list_max)}),
-        .orders = storage.query_all(t.OrderRow, t.list_max,
+            .{@as(u32, t.list_max)},
+        ),
+        .orders = storage.query_all(
+            t.OrderRow,
+            t.list_max,
             "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders ORDER BY id LIMIT ?1;",
-            .{@as(u32, t.list_max)}),
+            .{@as(u32, t.list_max)},
+        ),
     };
 }
 
@@ -47,7 +62,6 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     _ = db;
     return .{};
 }
-
 
 // [render] .page_load_dashboard
 pub fn render(ctx: Context) []const u8 {

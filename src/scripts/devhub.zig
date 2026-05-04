@@ -273,7 +273,11 @@ fn devhub_metrics(shell: *Shell, cli_args: CLIArgs) !void {
 
     if (cli_args.dry_run) {
         log.info("dry-run: MetricBatch follows (not uploaded)", .{});
-        const payload = try std.json.stringifyAlloc(shell.arena.allocator(), batch, .{ .whitespace = .indent_2 });
+        const payload = try std.json.stringifyAlloc(
+            shell.arena.allocator(),
+            batch,
+            .{ .whitespace = .indent_2 },
+        );
         shell.echo("{s}", .{payload});
     } else {
         // TB lines 366–372 — two *independent* upload destinations.
@@ -348,15 +352,14 @@ const sla_db_path = "tiger_web_devhub_sla.db";
 
 fn run_sla_benchmark(shell: *Shell) !SlaMetrics {
     log.info("SLA benchmark: starting ephemeral server...", .{});
-    var server = try shell.spawn(
-        .{
-            .stdin_behavior = .Pipe,
-            .stdout_behavior = .Pipe,
-            .stderr_behavior = .Inherit,
-        },
+    var port_buf: [6]u8 = undefined;
+    const spawn_result = try shell.spawn_server_read_port(
+        &port_buf,
         "zig-out/bin/tiger-web start --port=0 --db={db}",
         .{ .db = sla_db_path },
     );
+    var server = spawn_result.child;
+    const port = spawn_result.port;
     defer {
         if (server.stdin) |stdin| {
             stdin.close();
@@ -365,23 +368,17 @@ fn run_sla_benchmark(shell: *Shell) !SlaMetrics {
         _ = posix.kill(server.id, posix.SIG.TERM) catch {};
         _ = server.wait() catch {};
         // Clean up the database files regardless of success.
-        for ([_][]const u8{ sla_db_path, sla_db_path ++ "-wal", sla_db_path ++ "-shm", "tiger_web.wal" }) |path| {
+        for (
+            [_][]const u8{
+                sla_db_path,
+                sla_db_path ++ "-wal",
+                sla_db_path ++ "-shm",
+                "tiger_web.wal",
+            },
+        ) |path| {
             shell.cwd.deleteFile(path) catch {};
         }
     }
-
-    // Read port from server's readiness signal (stdout line).
-    var port_buf: [6]u8 = undefined;
-    const port_n = server.stdout.?.read(&port_buf) catch |err| {
-        log.err("SLA benchmark: failed to read port from server: {s}", .{@errorName(err)});
-        return error.SlaBenchmarkFailed;
-    };
-    if (port_n == 0) {
-        log.err("SLA benchmark: server exited before writing port", .{});
-        return error.SlaBenchmarkFailed;
-    }
-    const port_end = if (port_n > 0 and port_buf[port_n - 1] == '\n') port_n - 1 else port_n;
-    const port = port_buf[0..port_end];
 
     log.info("SLA benchmark: server on port {s}, running load...", .{port});
 
@@ -590,10 +587,6 @@ fn devhub_coverage(shell: *Shell) !void {
     try shell.project_root.makePath("./coverage");
 
     const kcov: []const []const u8 = &.{ "kcov", "--include-path=./", "./coverage" };
-    // KEEP IN SYNC with `fuzz_tests.zig:Fuzzers`. Adding a 6th
-    // real fuzzer there requires a matching entry here; otherwise
-    // its coverage contribution is silently absent from the report.
-    // The mirror comment at `Fuzzers` points back here.
     // tiger-stdx-test's flags-test fixture reads ZIG_EXE (matches
     // TB's stdx test, which TB wires via `setEnvironmentVariable`
     // on the test run-artifact). Subprocesses inherit our env, so
@@ -611,15 +604,18 @@ fn devhub_coverage(shell: *Shell) !void {
     inline for (.{
         "{kcov} ./zig-out/bin/tiger-unit-test",
         "{kcov} ./zig-out/bin/tiger-stdx-test",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 state_machine 92",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 replay 92",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 message_bus 92",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 row_format 92",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 worker_dispatch 92",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 codec 92",
-        "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 render 92",
     }) |command| {
         try shell.exec(command, .{ .kcov = kcov });
+    }
+    // Fuzzer set comes from `src/fuzzers.zig` (single source of truth
+    // shared with fuzz_tests.zig + cfo.zig). Adding a fuzzer there
+    // automatically lands here — no manual sync.
+    const fuzzer_registry = @import("../fuzzers.zig");
+    inline for (fuzzer_registry.names) |name| {
+        try shell.exec(
+            "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 " ++ name ++ " 92",
+            .{ .kcov = kcov },
+        );
     }
 
     var coverage_dir = try shell.cwd.openDir("./coverage", .{ .iterate = true });

@@ -29,13 +29,27 @@ pub fn AppType(comptime config: anytype) type {
     }
     if (!@hasField(@TypeOf(config), "handlers")) @compileError("AppType config missing .handlers");
     if (!@hasField(@TypeOf(config), "Message")) @compileError("AppType config missing .Message");
-    if (!@hasField(@TypeOf(config), "MessageResponse")) @compileError("AppType config missing .MessageResponse");
-    if (!@hasField(@TypeOf(config), "Operation")) @compileError("AppType config missing .Operation");
-    if (!@hasField(@TypeOf(config), "Status")) @compileError("AppType config missing .Status");
-    if (!@hasField(@TypeOf(config), "Identity")) @compileError("AppType config missing .Identity");
-    if (!@hasField(@TypeOf(config), "StateMachineType")) @compileError("AppType config missing .StateMachineType");
-    if (!@hasField(@TypeOf(config), "Wal")) @compileError("AppType config missing .Wal");
-    if (!@hasField(@TypeOf(config), "HandleResult")) @compileError("AppType config missing .HandleResult");
+    if (!@hasField(@TypeOf(config), "MessageResponse")) {
+        @compileError("AppType config missing .MessageResponse");
+    }
+    if (!@hasField(@TypeOf(config), "Operation")) {
+        @compileError("AppType config missing .Operation");
+    }
+    if (!@hasField(@TypeOf(config), "Status")) {
+        @compileError("AppType config missing .Status");
+    }
+    if (!@hasField(@TypeOf(config), "Identity")) {
+        @compileError("AppType config missing .Identity");
+    }
+    if (!@hasField(@TypeOf(config), "StateMachineType")) {
+        @compileError("AppType config missing .StateMachineType");
+    }
+    if (!@hasField(@TypeOf(config), "Wal")) {
+        @compileError("AppType config missing .Wal");
+    }
+    if (!@hasField(@TypeOf(config), "HandleResult")) {
+        @compileError("AppType config missing .HandleResult");
+    }
 
     const handlers = config.handlers;
     const Message = config.Message;
@@ -102,7 +116,9 @@ pub fn AppType(comptime config: anytype) type {
     for (handlers) |h| {
         const op_int = @intFromEnum(h.operation);
         if (h.operation == .root) {
-            @compileError("handler registered for .root — root is a framework sentinel, not an operation");
+            @compileError(
+                "handler registered for .root — root is a framework sentinel, not an operation",
+            );
         }
         if (seen_ops[op_int]) {
             @compileError("duplicate handler for ." ++ @tagName(h.operation));
@@ -110,7 +126,7 @@ pub fn AppType(comptime config: anytype) type {
         seen_ops[op_int] = true;
 
         // Validate handler interface — full signature checking.
-        _ = handler_mod.ValidateHandler(
+        _ = handler_mod.ValidateHandlerType(
             h.handler,
             h.operation,
             Identity,
@@ -160,7 +176,6 @@ pub fn AppType(comptime config: anytype) type {
             }
             return result;
         }
-
     };
 }
 
@@ -198,13 +213,12 @@ const TestMessage = struct {
 };
 const TestResponse = struct { status: TestStatus };
 const TestStatus = enum(u8) { ok = 1, err = 2 };
-const TestFollowup = struct {};
 const TestHandleResult = struct {
     status: TestStatus = .ok,
 };
 const GetThingHandler = struct {
     pub const Prefetch = struct { found: bool };
-    const Ctx = handler_mod.HandlerContext(Prefetch, void, TestIdentity, TestStatus);
+    const Ctx = handler_mod.HandlerContextType(Prefetch, void, TestIdentity, TestStatus);
     pub fn route(method: http.Method, _: []const u8, _: []const u8) ?TestMessage {
         if (method == .get) return TestMessage{ .operation = .get_thing };
         return null;
@@ -223,7 +237,7 @@ const GetThingHandler = struct {
 
 const CreateThingHandler = struct {
     pub const Prefetch = struct { existing: bool };
-    const Ctx = handler_mod.HandlerContext(Prefetch, TestBody, TestIdentity, TestStatus);
+    const Ctx = handler_mod.HandlerContextType(Prefetch, TestBody, TestIdentity, TestStatus);
     pub fn route(method: http.Method, _: []const u8, _: []const u8) ?TestMessage {
         if (method == .post) return TestMessage{ .operation = .create_thing };
         return null;

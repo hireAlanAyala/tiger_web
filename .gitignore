@@ -3,6 +3,9 @@ dev.env
 .zig-cache/
 zig-out/
 zig/
+# Build artifact: scripts/ci.zig symlinks zig-out/bin/focus to repo root so
+# examples/*/ci.zig can call ../../focus. Convenience symlink, not content.
+focus
 *.db
 *.db-wal
 *.db-shm

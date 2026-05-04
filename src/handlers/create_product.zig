@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 
 pub const Status = enum { ok, version_conflict };
@@ -7,7 +8,12 @@ pub const Prefetch = struct {
     existing: ?t.ProductRow,
 };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.create_product), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.create_product),
+    t.Identity,
+    Status,
+);
 
 const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
@@ -43,9 +49,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     // Product ID is always in the body — msg.id may be 0 for creates.
     const product_id = msg.body_as(t.Product).id;
-    return .{ .existing = storage.query(t.ProductRow,
+    return .{ .existing = storage.query(
+        t.ProductRow,
         "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-        .{product_id}) };
+        .{product_id},
+    ) };
 }
 
 // [handle] .create_product
@@ -58,10 +66,15 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 
     var entity = std.mem.zeroes(t.Product);
     entity.id = event.id;
-    @memcpy(entity.name[0..event.name_len], event.name[0..event.name_len]);
+    stdx.copy_disjoint(.exact, u8, entity.name[0..event.name_len], event.name[0..event.name_len]);
     entity.name_len = event.name_len;
     if (event.description_len > 0) {
-        @memcpy(entity.description[0..event.description_len], event.description[0..event.description_len]);
+        stdx.copy_disjoint(
+            .exact,
+            u8,
+            entity.description[0..event.description_len],
+            event.description[0..event.description_len],
+        );
     }
     entity.description_len = event.description_len;
     entity.price_cents = event.price_cents;
@@ -71,7 +84,15 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 
     db.execute(
         t.sql.products.insert,
-        .{ entity.id, entity.name[0..entity.name_len], entity.description[0..entity.description_len], entity.price_cents, entity.inventory, entity.version, entity.flags.active },
+        .{
+            entity.id,
+            entity.name[0..entity.name_len],
+            entity.description[0..entity.description_len],
+            entity.price_cents,
+            entity.inventory,
+            entity.version,
+            entity.flags.active,
+        },
     );
     return .{};
 }
@@ -92,12 +113,12 @@ pub fn parse_product_json(body: []const u8) ?t.Product {
 
     const name = t.parse.json_string_field(body, "name") orelse return null;
     if (name.len == 0 or name.len > t.product_name_max) return null;
-    @memcpy(p.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, p.name[0..name.len], name);
     p.name_len = @intCast(name.len);
 
     if (t.parse.json_string_field(body, "description")) |desc| {
         if (desc.len > t.product_description_max) return null;
-        @memcpy(p.description[0..desc.len], desc);
+        stdx.copy_disjoint(.exact, u8, p.description[0..desc.len], desc);
         p.description_len = @intCast(desc.len);
     }
 

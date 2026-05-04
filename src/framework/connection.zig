@@ -65,7 +65,6 @@ pub fn ConnectionType(comptime IO: type) type {
         // Used to shift leftover bytes for keep-alive pipelining.
         request_consumed: u32,
 
-
         // Whether the client wants keep-alive (HTTP/1.1 default) or close (HTTP/1.0 default).
         keep_alive: bool,
 
@@ -105,6 +104,7 @@ pub fn ConnectionType(comptime IO: type) type {
             assert(conn.state == .free);
             assert(fd > 0);
             defer conn.invariants();
+
             log.debug("connection assigned fd={d}", .{fd});
             conn.fd = fd;
             conn.state = .receiving;
@@ -160,7 +160,10 @@ pub fn ConnectionType(comptime IO: type) type {
 
             stdx.maybe(result <= 0);
             if (result <= 0) {
-                log.mark.debug("recv: peer closed or error fd={d} result={d}", .{ conn.fd, result });
+                log.mark.debug(
+                    "recv: peer closed or error fd={d} result={d}",
+                    .{ conn.fd, result },
+                );
                 conn.do_close();
                 return;
             }
@@ -204,7 +207,6 @@ pub fn ConnectionType(comptime IO: type) type {
                 },
             }
         }
-
 
         /// Place an encoded HTTP response and send immediately.
         /// TB pattern: don't wait for tick to flush — send now.
@@ -263,7 +265,8 @@ pub fn ConnectionType(comptime IO: type) type {
             const remaining = conn.recv_pos - conn.request_consumed;
             stdx.maybe(remaining > 0);
             if (remaining > 0) {
-                std.mem.copyForwards(
+                stdx.copy_left(
+                    .exact,
                     u8,
                     conn.recv_buf[0..remaining],
                     conn.recv_buf[conn.request_consumed..conn.recv_pos],

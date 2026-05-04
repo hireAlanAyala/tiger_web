@@ -20,7 +20,6 @@ const protocol = @import("protocol.zig");
 const Storage = @import("storage.zig").SqliteStorage;
 
 const EntryHeader = wal_mod.EntryHeader;
-const EntryFlags = wal_mod.EntryFlags;
 const Wal = wal_mod.WalType(message.Operation);
 
 const log = std.log.scoped(.replay);
@@ -114,6 +113,7 @@ pub fn main() !void {
 fn verify(path: []const u8) void {
     const fd = open_wal(path);
     defer std.posix.close(fd);
+
     const file_size = get_file_size(fd);
     if (file_size == 0) fatal("empty file");
 
@@ -139,7 +139,10 @@ fn verify(path: []const u8) void {
     while (offset < file_size) {
         const hdr = read_header(fd, offset) orelse break;
         if (hdr.entry_len < @sizeOf(EntryHeader) or hdr.entry_len > wal_mod.entry_max) {
-            stdout.print("error: invalid entry_len {d} at offset {d}\n", .{ hdr.entry_len, offset }) catch {};
+            stdout.print(
+                "error: invalid entry_len {d} at offset {d}\n",
+                .{ hdr.entry_len, offset },
+            ) catch {};
             errors += 1;
             break;
         }
@@ -153,7 +156,10 @@ fn verify(path: []const u8) void {
         const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
         const computed = cs.checksum(buf[checksum_offset..hdr.entry_len]);
         if (computed != hdr.checksum) {
-            stdout.print("error: checksum failed at op {d} offset {d}\n", .{ hdr.op, offset }) catch {};
+            stdout.print(
+                "error: checksum failed at op {d} offset {d}\n",
+                .{ hdr.op, offset },
+            ) catch {};
             errors += 1;
             offset += hdr.entry_len;
             entries += 1;
@@ -162,13 +168,19 @@ fn verify(path: []const u8) void {
 
         // Parent chain.
         if (hdr.parent != prev_checksum) {
-            stdout.print("error: hash chain broken at op {d}: parent={x}, expected={x}\n", .{ hdr.op, hdr.parent, prev_checksum }) catch {};
+            stdout.print(
+                "error: hash chain broken at op {d}: parent={x}, expected={x}\n",
+                .{ hdr.op, hdr.parent, prev_checksum },
+            ) catch {};
             errors += 1;
         }
 
         // Sequential op.
         if (hdr.op != prev_op + 1) {
-            stdout.print("error: op not sequential at offset {d}: got {d}, expected {d}\n", .{ offset, hdr.op, prev_op + 1 }) catch {};
+            stdout.print(
+                "error: op not sequential at offset {d}: got {d}, expected {d}\n",
+                .{ offset, hdr.op, prev_op + 1 },
+            ) catch {};
             errors += 1;
         }
 
@@ -184,7 +196,10 @@ fn verify(path: []const u8) void {
     if (errors == 0) {
         stdout.print("OK: {d} entries, ops 0..{d}\n", .{ entries, prev_op }) catch {};
         if (first_timestamp != 0) {
-            stdout.print("    timestamps: {d} .. {d}\n", .{ first_timestamp, last_timestamp }) catch {};
+            stdout.print(
+                "    timestamps: {d} .. {d}\n",
+                .{ first_timestamp, last_timestamp },
+            ) catch {};
         }
     } else {
         stdout.print("{d} errors in {d} entries\n", .{ errors, entries }) catch {};
@@ -199,6 +214,7 @@ fn verify(path: []const u8) void {
 fn inspect(args: InspectArgs) void {
     const fd = open_wal(args.path);
     defer std.posix.close(fd);
+
     const file_size = get_file_size(fd);
     const stdout = std.io.getStdOut().writer();
     var buf = alloc_entry_buf();
@@ -259,7 +275,7 @@ fn inspect(args: InspectArgs) void {
                 print_writes(stdout, body, hdr.write_count);
                 if (hdr.dispatch_count > 0) {
                     // Skip writes to reach dispatch section.
-                    if (wal_mod.WalType(message.Operation).skip_writes_section(body, hdr.write_count)) |dstart| {
+                    if (Wal.skip_writes_section(body, hdr.write_count)) |dstart| {
                         print_dispatches(stdout, body[dstart..], hdr.dispatch_count);
                     }
                 }
@@ -298,6 +314,7 @@ fn inspect(args: InspectArgs) void {
 fn replay(args: ReplayArgs) void {
     const fd = open_wal(args.path);
     defer std.posix.close(fd);
+
     const file_size = get_file_size(fd);
     const stdout = std.io.getStdOut().writer();
     var buf = alloc_entry_buf();
@@ -334,7 +351,11 @@ fn replay(args: ReplayArgs) void {
 
             // Execute writes inside a transaction.
             storage.begin();
-            const ok = execute_entry_writes(&storage, buf[@sizeOf(EntryHeader)..hdr.entry_len], hdr.write_count);
+            const ok = execute_entry_writes(
+                &storage,
+                buf[@sizeOf(EntryHeader)..hdr.entry_len],
+                hdr.write_count,
+            );
             if (ok) {
                 storage.commit();
                 entries_replayed += 1;
@@ -402,6 +423,7 @@ fn query(args: QueryArgs) void {
     // First replay all entries, then run the query.
     const fd = open_wal(args.path);
     defer std.posix.close(fd);
+
     const file_size = get_file_size(fd);
     var buf = alloc_entry_buf();
     defer free_entry_buf(buf);
@@ -429,7 +451,8 @@ fn query(args: QueryArgs) void {
             const n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (n != hdr.entry_len) break;
             storage.begin();
-            if (execute_entry_writes(&storage, buf[@sizeOf(EntryHeader)..hdr.entry_len], hdr.write_count)) {
+            const writes_slice = buf[@sizeOf(EntryHeader)..hdr.entry_len];
+            if (execute_entry_writes(&storage, writes_slice, hdr.write_count)) {
                 storage.commit();
             } else {
                 storage.rollback();
@@ -462,7 +485,11 @@ fn query(args: QueryArgs) void {
         for (0..rc.count) |_| {
             for (0..hdr.count) |i| {
                 if (i > 0) stdout.print("\t", .{}) catch {};
-                const val = protocol.read_value(row_data, rpos, hdr.columns[i].type_tag) orelse break;
+                const val = protocol.read_value(
+                    row_data,
+                    rpos,
+                    hdr.columns[i].type_tag,
+                ) orelse break;
                 rpos = val.pos;
                 switch (val.value) {
                     .integer => |v| stdout.print("{d}", .{v}) catch {},
@@ -595,7 +622,7 @@ test "execute_entry_writes round trip" {
     const sql = "INSERT INTO t VALUES (?1, ?2)";
     std.mem.writeInt(u16, data[pos..][0..2], sql.len, .big);
     pos += 2;
-    @memcpy(data[pos..][0..sql.len], sql);
+    stdx.copy_disjoint(.exact, u8, data[pos..][0..sql.len], sql);
     pos += sql.len;
     data[pos] = 2; // 2 params
     pos += 1;
@@ -607,7 +634,7 @@ test "execute_entry_writes round trip" {
     pos += 1;
     std.mem.writeInt(u16, data[pos..][0..2], 5, .big);
     pos += 2;
-    @memcpy(data[pos..][0..5], "Hello");
+    stdx.copy_disjoint(.exact, u8, data[pos..][0..5], "Hello");
     pos += 5;
 
     storage.begin();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const get_product = @import("get_product.zig");
 const fuzz_lib = @import("../fuzz_lib.zig");
@@ -6,9 +7,14 @@ const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok };
 
-pub const Prefetch = struct { products: ?t.BoundedList(t.ProductRow, t.list_max) };
+pub const Prefetch = struct { products: ?t.BoundedListType(t.ProductRow, t.list_max) };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.search_products), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.search_products),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
@@ -34,7 +40,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     const q = params.get("q") orelse return null;
     if (q.len == 0 or q.len > @import("../message.zig").search_query_max) return null;
     var sq = std.mem.zeroes(t.SearchQuery);
-    @memcpy(sq.query[0..q.len], q);
+    stdx.copy_disjoint(.exact, u8, sq.query[0..q.len], q);
     sq.query_len = @intCast(q.len);
     return t.Message.init(.search_products, 0, 0, sq);
 }
@@ -42,9 +48,12 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 // [prefetch] .search_products
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     _ = msg;
-    return .{ .products = storage.query_all(t.ProductRow, t.list_max,
+    return .{ .products = storage.query_all(
+        t.ProductRow,
+        t.list_max,
         "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 ORDER BY id LIMIT ?1;",
-        .{@as(u32, t.list_max)}) };
+        .{@as(u32, t.list_max)},
+    ) };
 }
 
 // [handle] .search_products
@@ -53,7 +62,6 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     _ = db;
     return .{};
 }
-
 
 // [render] .search_products
 pub fn render(ctx: Context) []const u8 {

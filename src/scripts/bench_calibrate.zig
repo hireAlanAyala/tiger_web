@@ -87,7 +87,10 @@ const configs = [_]Config{
 
 pub fn main(shell: *Shell, _: std.mem.Allocator, _: CLIArgs) !void {
     shell.echo("# Benchmark calibration run — {s}", .{@tagName(@import("builtin").os.tag)});
-    shell.echo("# Splice the per-line observations into `docs/internal/benchmark-budgets.md`.", .{});
+    shell.echo(
+        "# Splice the per-line observations into `docs/internal/benchmark-budgets.md`.",
+        .{},
+    );
     shell.echo("# Budget constants in each *_benchmark.zig file = 10 x max(runs) rounded up.", .{});
     shell.echo("", .{});
 
@@ -131,6 +134,10 @@ fn run_bench(shell: *Shell, config: Config) !struct { []const u8, []const u8 } {
 
 fn find_line(haystack: []const u8, needle: []const u8) ?[]const u8 {
     const start = std.mem.indexOf(u8, haystack, needle) orelse return null;
-    const end_offset = std.mem.indexOfScalar(u8, haystack[start..], '\n') orelse haystack.len - start;
+    const end_offset = std.mem.indexOfScalar(
+        u8,
+        haystack[start..],
+        '\n',
+    ) orelse haystack.len - start;
     return haystack[start .. start + end_offset];
 }

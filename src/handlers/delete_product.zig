@@ -6,11 +6,21 @@ pub const Status = enum { ok, not_found };
 
 pub const Prefetch = struct { existing: ?t.ProductRow };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.delete_product), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.delete_product),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
-    return t.Message.init(.delete_product, fuzz.pick_or_random_id(prng, pools.product_ids), prng.int(u128) | 1, {});
+    return t.Message.init(
+        .delete_product,
+        fuzz.pick_or_random_id(prng, pools.product_ids),
+        prng.int(u128) | 1,
+        {},
+    );
 }
 
 // [route] .delete_product
@@ -23,9 +33,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 
 // [prefetch] .delete_product
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
-    return .{ .existing = storage.query(t.ProductRow,
+    return .{ .existing = storage.query(
+        t.ProductRow,
         "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-        .{msg.id}) };
+        .{msg.id},
+    ) };
 }
 
 // [handle] .delete_product
@@ -41,7 +53,15 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 
     db.execute(
         t.sql.products.update,
-        .{ entity.id, entity.name[0..entity.name_len], entity.description[0..entity.description_len], entity.price_cents, entity.inventory, entity.version, entity.flags.active },
+        .{
+            entity.id,
+            entity.name[0..entity.name_len],
+            entity.description[0..entity.description_len],
+            entity.price_cents,
+            entity.inventory,
+            entity.version,
+            entity.flags.active,
+        },
     );
     return .{};
 }

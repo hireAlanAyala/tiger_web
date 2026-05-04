@@ -7,11 +7,21 @@ pub const Status = enum { ok, not_found };
 
 pub const Prefetch = struct { collection: ?t.CollectionRow };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.get_collection), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.get_collection),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");
-    return t.Message.init(.get_collection, fuzz.pick_or_random_id(prng, pools.collection_ids), prng.int(u128) | 1, {});
+    return t.Message.init(
+        .get_collection,
+        fuzz.pick_or_random_id(prng, pools.collection_ids),
+        prng.int(u128) | 1,
+        {},
+    );
 }
 
 // [route] .get_collection
@@ -24,9 +34,11 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
 
 // [prefetch] .get_collection
 pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
-    return .{ .collection = storage.query(t.CollectionRow,
+    return .{ .collection = storage.query(
+        t.CollectionRow,
         "SELECT id, name, active FROM collections WHERE id = ?1;",
-        .{msg.id}) };
+        .{msg.id},
+    ) };
 }
 
 // [handle] .get_collection
@@ -37,7 +49,6 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     if (!col.active) return .{ .status = .not_found };
     return .{};
 }
-
 
 // [render] .get_collection
 pub fn render(ctx: Context) []const u8 {
@@ -57,4 +68,3 @@ fn render_ok(ctx: Context) []const u8 {
     pos += t.html.raw(ctx.render_buf[pos..], "</div></div>");
     return ctx.render_buf[0..pos];
 }
-

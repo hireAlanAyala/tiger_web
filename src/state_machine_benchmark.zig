@@ -46,7 +46,11 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) message.Status {
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse unreachable;
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);
-    const fw = App.HandlersType(App.Storage).FwCtx{ .identity = identity, .now = sm.now, .is_sse = false };
+    const fw = App.HandlersType(App.Storage).FwCtx{
+        .identity = identity,
+        .now = sm.now,
+        .is_sse = false,
+    };
     const result = handler.handler_execute(cache, msg, fw, &write_view);
     sm.commit_batch();
     return result.status;
@@ -65,6 +69,7 @@ test "benchmark: state machine" {
 
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, bench_test_key);
 
     // --- Seed phase (untimed) ---
@@ -98,7 +103,12 @@ test "benchmark: state machine" {
         for (&durations) |*dur| {
             bench.start();
             for (0..ops) |i| {
-                const msg = message.Message.init(.get_product, product_ids[i % product_count], 1, {});
+                const msg = message.Message.init(
+                    .get_product,
+                    product_ids[i % product_count],
+                    1,
+                    {},
+                );
                 const status = pipeline_execute(&sm, msg);
                 checksum +%= @intFromEnum(status);
             }
@@ -141,7 +151,12 @@ test "benchmark: state machine" {
             bench.start();
             for (0..ops) |i| {
                 update_payload.id = product_ids[i % product_count];
-                const msg = message.Message.init(.update_product, update_payload.id, 1, update_payload);
+                const msg = message.Message.init(
+                    .update_product,
+                    update_payload.id,
+                    1,
+                    update_payload,
+                );
                 const status = pipeline_execute(&sm, msg);
                 checksum +%= @intFromEnum(status);
             }

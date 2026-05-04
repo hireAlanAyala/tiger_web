@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 
 /// Shared HTML rendering utilities for Zig handlers.
@@ -7,10 +8,9 @@ const assert = std.debug.assert;
 /// TypeScript handlers use template literals. Zig handlers use this.
 /// Each function writes into a caller-provided buffer and returns
 /// the number of bytes written.
-
 pub fn raw(buf: []u8, s: []const u8) usize {
     assert(s.len <= buf.len);
-    @memcpy(buf[0..s.len], s);
+    stdx.copy_disjoint(.exact, u8, buf[0..s.len], s);
     return s.len;
 }
 

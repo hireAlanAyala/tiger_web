@@ -58,7 +58,7 @@ const handler_imports = struct {
 };
 
 /// Resolve the handler module for an operation at comptime.
-pub fn HandlerModule(comptime op: Operation) type {
+pub fn HandlerModuleType(comptime op: Operation) type {
     if (comptime is_sidecar_operation(op)) return void;
     return @field(handler_imports, @tagName(op));
 }
@@ -69,7 +69,7 @@ pub const PrefetchCache = blk: {
     var union_fields: [fields.len]std.builtin.Type.UnionField = undefined;
     for (fields, 0..) |f, i| {
         const op: Operation = @enumFromInt(f.value);
-        const H = HandlerModule(op);
+        const H = HandlerModuleType(op);
         union_fields[i] = .{
             .name = f.name,
             .type = if (H == void) void else H.Prefetch,
@@ -90,7 +90,7 @@ pub const PrefetchCache = blk: {
 pub fn dispatch_prefetch(ro: anytype, msg: *const Message) ?PrefetchCache {
     return switch (msg.operation) {
         inline else => |comptime_op| {
-            const H = comptime HandlerModule(comptime_op);
+            const H = comptime HandlerModuleType(comptime_op);
             if (H == void) unreachable;
             const result = H.prefetch(ro, msg) orelse return null;
             return @unionInit(PrefetchCache, @tagName(comptime_op), result);
@@ -107,7 +107,7 @@ pub fn dispatch_execute(
 ) state_machine.HandleResult {
     return switch (msg.operation) {
         inline else => |comptime_op| {
-            const H = comptime HandlerModule(comptime_op);
+            const H = comptime HandlerModuleType(comptime_op);
             if (H == void) unreachable;
             const prefetched = @field(cache, @tagName(comptime_op));
             const ctx = H.Context{
@@ -132,7 +132,7 @@ pub fn dispatch_render(
 ) []const u8 {
     return switch (operation) {
         inline else => |comptime_op| {
-            const H = comptime HandlerModule(comptime_op);
+            const H = comptime HandlerModuleType(comptime_op);
             if (H == void) unreachable;
             const prefetched = @field(cache, @tagName(comptime_op));
             const HandlerStatus = H.Context.StatusType;
@@ -161,7 +161,7 @@ comptime {
     for (@typeInfo(Operation).@"enum".fields) |f| {
         const op: Operation = @enumFromInt(f.value);
         if (is_sidecar_operation(op)) continue;
-        const H = HandlerModule(op);
+        const H = HandlerModuleType(op);
         // Handlers with struct body types need input_valid for field validation.
         // Void and primitive bodies (u128) have nothing to validate.
         if (@hasDecl(H, "Context")) {

@@ -121,7 +121,8 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     // (no entities to reference) and coverage assertion fires.
     // create_order, complete_order, cancel_order, get_order, list_orders → need products
     // add/remove_collection_member → need products AND collections
-    // get_product, delete_product, update_product, get_product_inventory, transfer_inventory → need products
+    // get_product, delete_product, update_product, get_product_inventory,
+    // transfer_inventory → need products.
     // get_collection, delete_collection → need collections
     if (op_weights.create_order > 0 or
         op_weights.complete_order > 0 or
@@ -182,19 +183,34 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
         if (status == .ok) {
             switch (msg.operation) {
                 .create_product => {
-                    const probe = message.Message.init(.get_product, msg.body_as(message.Product).id, 1, {});
+                    const probe = message.Message.init(
+                        .get_product,
+                        msg.body_as(message.Product).id,
+                        1,
+                        {},
+                    );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
                         assert(probe_status == .ok or probe_status == .storage_error);
                     }
                 },
                 .create_collection => {
-                    const probe = message.Message.init(.get_collection, msg.body_as(message.ProductCollection).id, 1, {});
+                    const probe = message.Message.init(
+                        .get_collection,
+                        msg.body_as(message.ProductCollection).id,
+                        1,
+                        {},
+                    );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
                         assert(probe_status == .ok or probe_status == .storage_error);
                     }
                 },
                 .create_order => {
-                    const probe = message.Message.init(.get_order, msg.body_as(message.OrderRequest).id, 1, {});
+                    const probe = message.Message.init(
+                        .get_order,
+                        msg.body_as(message.OrderRequest).id,
+                        1,
+                        {},
+                    );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
                         assert(probe_status == .ok or probe_status == .storage_error);
                     }
@@ -291,7 +307,8 @@ pub const IdTracker = struct {
                 assert(resp.status == .ok or resp.status == .not_found);
             },
             .update_product => {
-                assert(resp.status == .ok or resp.status == .not_found or resp.status == .version_conflict);
+                assert(resp.status == .ok or resp.status == .not_found or
+                    resp.status == .version_conflict);
                 if (resp.status == .ok) {
                     // Update returns the entity — ID must match the request.
                     // ID verified via msg.id — response has no domain data.
@@ -305,7 +322,8 @@ pub const IdTracker = struct {
                     // ID from message body — response has no domain data.
                     self.collection_count += 1;
                     if (self.collection_id_count < id_pool_capacity) {
-                        self.collection_ids[self.collection_id_count] = msg.body_as(message.ProductCollection).id;
+                        const col_id = msg.body_as(message.ProductCollection).id;
+                        self.collection_ids[self.collection_id_count] = col_id;
                         self.collection_id_count += 1;
                     }
                 }
@@ -330,7 +348,8 @@ pub const IdTracker = struct {
                 if (resp.status == .ok) self.membership_count += 1;
             },
             .transfer_inventory => {
-                assert(resp.status == .ok or resp.status == .not_found or resp.status == .insufficient_inventory);
+                assert(resp.status == .ok or resp.status == .not_found or
+                    resp.status == .insufficient_inventory);
             },
             else => {},
         }
@@ -341,7 +360,13 @@ pub const IdTracker = struct {
 /// Asserts full coverage at the end — catches gen_message handlers that
 /// silently return null for new operations.
 pub const OperationCoverage = struct {
-    counts: std.enums.EnumArray(message.Operation, u32) = std.enums.EnumArray(message.Operation, u32).initFill(0),
+    counts: std.enums.EnumArray(
+        message.Operation,
+        u32,
+    ) = std.enums.EnumArray(
+        message.Operation,
+        u32,
+    ).initFill(0),
 
     pub fn record(self: *OperationCoverage, operation: message.Operation) void {
         self.counts.set(operation, self.counts.get(operation) + 1);
@@ -349,7 +374,10 @@ pub const OperationCoverage = struct {
 
     /// Assert every operation with non-zero weight was actually committed.
     /// Operations with zero weight are disabled by swarm testing and skipped.
-    pub fn assert_full_coverage(self: *const OperationCoverage, weights: PRNG.EnumWeightsType(message.Operation)) void {
+    pub fn assert_full_coverage(
+        self: *const OperationCoverage,
+        weights: PRNG.EnumWeightsType(message.Operation),
+    ) void {
         inline for (comptime std.enums.values(message.Operation)) |op| {
             if (@field(weights, @tagName(op)) > 0 and self.counts.get(op) == 0) {
                 std.debug.panic(
@@ -397,20 +425,31 @@ pub const FeatureCoverage = struct {
 
     /// Assert all features that could have been exercised were exercised.
     /// Features that depend on operations with zero swarm weight are skipped.
-    pub fn assert_full_coverage(self: *const FeatureCoverage, op_counts: *const OperationCoverage) void {
+    pub fn assert_full_coverage(
+        self: *const FeatureCoverage,
+        op_counts: *const OperationCoverage,
+    ) void {
         const has_lists = op_counts.counts.get(.list_products) > 0 or
             op_counts.counts.get(.list_collections) > 0 or
             op_counts.counts.get(.list_orders) > 0;
         const has_creates = op_counts.counts.get(.create_product) > 0;
 
         if (has_lists) {
-            if (!self.list_with_name_prefix) @panic("feature list_with_name_prefix was never exercised");
-            if (!self.list_with_price_filter) @panic("feature list_with_price_filter was never exercised");
-            if (!self.list_with_active_filter) @panic("feature list_with_active_filter was never exercised");
+            if (!self.list_with_name_prefix) {
+                @panic("feature list_with_name_prefix was never exercised");
+            }
+            if (!self.list_with_price_filter) {
+                @panic("feature list_with_price_filter was never exercised");
+            }
+            if (!self.list_with_active_filter) {
+                @panic("feature list_with_active_filter was never exercised");
+            }
             if (!self.list_with_cursor) @panic("feature list_with_cursor was never exercised");
         }
         if (has_creates) {
-            if (!self.utf8_multibyte_name) @panic("feature utf8_multibyte_name was never exercised");
+            if (!self.utf8_multibyte_name) {
+                @panic("feature utf8_multibyte_name was never exercised");
+            }
         }
     }
 };
@@ -433,7 +472,7 @@ pub fn gen_message(prng: *PRNG, operation: message.Operation, pools: IdPools) ?m
     return switch (operation) {
         .root => unreachable,
         inline else => |comptime_op| {
-            const H = comptime handlers.HandlerModule(comptime_op);
+            const H = comptime handlers.HandlerModuleType(comptime_op);
             if (H == void) {
                 // Sidecar-only — void body, random ID.
                 const user_id = prng.int(u128) | 1;

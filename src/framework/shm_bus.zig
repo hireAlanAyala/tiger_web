@@ -27,6 +27,7 @@
 //! framework/shm_layout.zig:crc_frame for the shared helper.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const posix = std.posix;
 const protocol = @import("../protocol.zig");
@@ -35,7 +36,7 @@ const log = std.log.scoped(.shm_bus);
 
 pub fn SharedMemoryBusType(comptime options: Options) type {
     return struct {
-        const Self = @This();
+        const SharedMemoryBus = @This();
         pub const slot_count = options.slot_count;
 
         pub const frame_header_size: u32 = 0;
@@ -147,7 +148,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         // =============================================================
 
         pub fn create(
-            self: *Self,
+            self: *SharedMemoryBus,
             name: []const u8,
             on_frame_fn: *const fn (*anyopaque, u8, []const u8) void,
             context: *anyopaque,
@@ -164,19 +165,26 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
             // Allocate message pool on the heap (16 × 256KB = 4MB).
             const pool_count = slot_count * 2;
-            const pool = std.heap.page_allocator.alloc(Message, pool_count) catch return error.PoolAllocFailed;
+            const pool = std.heap.page_allocator.alloc(
+                Message,
+                pool_count,
+            ) catch return error.PoolAllocFailed;
             for (pool) |*m| {
                 m.references = 0;
                 m.slot_index = 0;
             }
             self.message_pool = pool.ptr;
 
-            @memcpy(self.shm_name[0..name.len], name);
+            stdx.copy_disjoint(.exact, u8, self.shm_name[0..name.len], name);
             self.shm_name_len = @intCast(name.len);
 
             // Build null-terminated path: "/name"
             var path_buf: [128]u8 = undefined;
-            const path = std.fmt.bufPrintZ(&path_buf, "/{s}", .{name}) catch return error.NameTooLong;
+            const path = std.fmt.bufPrintZ(
+                &path_buf,
+                "/{s}",
+                .{name},
+            ) catch return error.NameTooLong;
 
             // Clean stale region.
             _ = std.c.shm_unlink(path.ptr);
@@ -216,13 +224,14 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             });
         }
 
-        pub fn deinit(self: *Self) void {
+        pub fn deinit(self: *SharedMemoryBus) void {
             if (self.message_pool) |pool| {
                 std.heap.page_allocator.free(pool[0 .. slot_count * 2]);
                 self.message_pool = null;
             }
             if (self.region) |r| {
-                posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(r)))[0..@sizeOf(Region)]);
+                const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(r));
+                posix.munmap(ptr[0..@sizeOf(Region)]);
                 self.region = null;
             }
             if (self.shm_fd >= 0) {
@@ -232,7 +241,8 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Unlink named SHM (no-op for anonymous test regions).
             if (self.shm_name_len > 0) {
                 var path_buf: [128]u8 = undefined;
-                if (std.fmt.bufPrintZ(&path_buf, "/{s}", .{self.shm_name[0..self.shm_name_len]})) |path| {
+                const name_slice = self.shm_name[0..self.shm_name_len];
+                if (std.fmt.bufPrintZ(&path_buf, "/{s}", .{name_slice})) |path| {
                     _ = std.c.shm_unlink(path.ptr);
                 } else |_| {}
             }
@@ -245,7 +255,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// Create a test-only instance backed by anonymous mmap (no /dev/shm).
         /// Same layout as create() but no filesystem involvement.
         pub fn create_test(
-            self: *Self,
+            self: *SharedMemoryBus,
             on_frame_fn: *const fn (*anyopaque, u8, []const u8) void,
             context: *anyopaque,
         ) void {
@@ -280,7 +290,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             region.header.frame_max = slot_data_size;
         }
 
-        pub fn set_ready(self: *Self) void {
+        pub fn set_ready(self: *SharedMemoryBus) void {
             // Only transition once per bus lifetime. A double-set would
             // indicate a reconnection path we have not yet designed for.
             assert(!self.ready);
@@ -292,15 +302,15 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         // Bus interface
         // =============================================================
 
-        pub fn is_connection_ready(self: *const Self, _: u8) bool {
+        pub fn is_connection_ready(self: *const SharedMemoryBus, _: u8) bool {
             return self.ready;
         }
 
-        pub fn can_send_to(self: *const Self, _: u8) bool {
+        pub fn can_send_to(self: *const SharedMemoryBus, _: u8) bool {
             return self.region != null and self.ready;
         }
 
-        pub fn get_message(self: *Self) *Message {
+        pub fn get_message(self: *SharedMemoryBus) *Message {
             const pool = self.message_pool orelse @panic("shm bus: message pool not initialized");
             const idx = self.next_message;
             // Ring index must always be in bounds of the pool.
@@ -310,12 +320,12 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             return &pool[idx];
         }
 
-        pub fn unref(_: *Self, _: *Message) void {}
+        pub fn unref(_: *SharedMemoryBus, _: *Message) void {}
 
         /// Get direct write access to a slot's request buffer.
         /// Caller writes the CALL frame directly, then calls finalize_slot_send.
         /// Eliminates intermediate buffer copies.
-        pub fn get_slot_request_buf(self: *Self, slot_index: u8) ?[]u8 {
+        pub fn get_slot_request_buf(self: *SharedMemoryBus, slot_index: u8) ?[]u8 {
             assert(slot_index < slot_count);
             const region = self.region orelse return null;
             // The slot must be free — dispatching a CALL to a slot that
@@ -327,7 +337,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
         /// Finalize a direct-write send: compute CRC, bump seq.
         /// Call after writing payload into the buffer returned by get_slot_request_buf.
-        pub fn finalize_slot_send(self: *Self, slot_index: u8, payload_len: u32) void {
+        pub fn finalize_slot_send(self: *SharedMemoryBus, slot_index: u8, payload_len: u32) void {
             const region = self.region orelse return;
             assert(slot_index < slot_count);
             const slot = &region.slots[slot_index];
@@ -354,7 +364,12 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// Write a CALL payload to shared memory for the given slot.
         /// The slot is determined by message.slot_index — pinned 1:1
         /// to dispatch entries. No round-robin, no collisions.
-        pub fn send_message_to(self: *Self, _: u8, message: *Message, payload_len: u32) void {
+        pub fn send_message_to(
+            self: *SharedMemoryBus,
+            _: u8,
+            message: *Message,
+            payload_len: u32,
+        ) void {
             const region = self.region orelse return;
             const slot_index = message.slot_index;
             assert(slot_index < slot_count);
@@ -368,7 +383,12 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             self.slot_delivered[slot_index] = false;
 
             // Write payload to request area.
-            @memcpy(slot.request[0..payload_len], message.buffer[0..payload_len]);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                slot.request[0..payload_len],
+                message.buffer[0..payload_len],
+            );
 
             // Extract request_id from CALL frame for response verification.
             assert(payload_len >= 5);
@@ -389,7 +409,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
         /// Check for responses. Called from poll_responses in the
         /// server tick loop — checks if sidecar wrote a new sidecar_seq.
-        pub fn check_response(self: *Self, slot_index: u8) void {
+        pub fn check_response(self: *SharedMemoryBus, slot_index: u8) void {
             assert(slot_index < slot_count);
             const region = self.region orelse return;
             const slot = &region.slots[slot_index];
@@ -426,7 +446,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         ///     disagreeing means memory corruption or a broken write
         ///     order — refuse to read either way.
         fn validate_pending_response(
-            self: *const Self,
+            self: *const SharedMemoryBus,
             slot: *const SlotPair,
             slot_index: u8,
         ) ?u32 {
@@ -441,7 +461,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
             const response_len = slot.header.response_len;
             if (response_len > slot_data_size) {
-                log.warn("shm: invalid response_len {d} on slot {d}", .{ response_len, slot_index });
+                log.warn(
+                    "shm: invalid response_len {d} on slot {d}",
+                    .{ response_len, slot_index },
+                );
                 return null;
             }
 
@@ -465,7 +488,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         ///
         /// RESULT frame layout: [tag:1][request_id:4 BE][flag:1][payload].
         fn verify_response_request_id(
-            self: *Self,
+            self: *SharedMemoryBus,
             slot: *SlotPair,
             slot_index: u8,
             response_len: u32,
@@ -488,7 +511,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
         /// Poll all slots for new responses. Called from the server
         /// tick loop. Cost: slot_count atomic loads per tick.
-        pub fn poll_responses(self: *Self) void {
+        pub fn poll_responses(self: *SharedMemoryBus) void {
             comptime assert(slot_count > 0);
             comptime assert(slot_count <= std.math.maxInt(u8));
             for (0..slot_count) |i| {

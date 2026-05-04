@@ -127,12 +127,27 @@ fn phase_1_write_entries(
             // entries the WAL retains and equivalence breaks.
             var dispatch_buf: [128]u8 = undefined;
             const dpos = build_dispatch_payload(prng, &dispatch_buf);
-            wal.append_writes(op, @intCast(i), write_buf[0..wpos], 1, dispatch_buf[0..dpos], 1, &scratch);
+            wal.append_writes(
+                op,
+                @intCast(i),
+                write_buf[0..wpos],
+                1,
+                dispatch_buf[0..dpos],
+                1,
+                &scratch,
+            );
             pending_ops[pending_count] = wal.op - 1;
             pending_count += 1;
         } else if (roll < 90 and pending_count > 0) {
             const idx = prng.range_inclusive(usize, 0, pending_count - 1);
-            wal.append_completion(op, @intCast(i), write_buf[0..wpos], 1, pending_ops[idx], &scratch);
+            wal.append_completion(
+                op,
+                @intCast(i),
+                write_buf[0..wpos],
+                1,
+                pending_ops[idx],
+                &scratch,
+            );
             swap_remove(&pending_ops, &pending_count, idx);
         } else if (pending_count > 0) {
             const idx = prng.range_inclusive(usize, 0, pending_count - 1);
@@ -212,18 +227,25 @@ fn swap_remove(ops: []u64, count: *usize, idx: usize) void {
 fn phase_2_replay_writes(wal_path: [:0]const u8) !Phase2Result {
     var storage = try Storage.init(":memory:");
     defer storage.deinit();
+
     assert(storage.execute("CREATE TABLE fuzz_t (val INTEGER);", .{}));
 
     const fd = std.posix.open(wal_path, .{ .ACCMODE = .RDONLY }, 0) catch unreachable;
     defer std.posix.close(fd);
+
     const file_size: u64 = @intCast((std.posix.fstat(fd) catch unreachable).size);
 
-    var buf = std.heap.page_allocator.alignedAlloc(u8, @alignOf(wal_mod.EntryHeader), wal_mod.entry_max) catch unreachable;
+    var buf = std.heap.page_allocator.alignedAlloc(
+        u8,
+        @alignOf(wal_mod.EntryHeader),
+        wal_mod.entry_max,
+    ) catch unreachable;
     defer std.heap.page_allocator.free(buf);
 
     // Skip root entry (header only, no writes).
     var offset: u64 = blk: {
-        var hdr_buf: [@sizeOf(wal_mod.EntryHeader)]u8 align(@alignOf(wal_mod.EntryHeader)) = undefined;
+        const HdrAlign = @alignOf(wal_mod.EntryHeader);
+        var hdr_buf: [@sizeOf(wal_mod.EntryHeader)]u8 align(HdrAlign) = undefined;
         const n = std.posix.pread(fd, &hdr_buf, 0) catch unreachable;
         assert(n == @sizeOf(wal_mod.EntryHeader));
         const hdr: *const wal_mod.EntryHeader = @ptrCast(@alignCast(&hdr_buf));
@@ -232,18 +254,21 @@ fn phase_2_replay_writes(wal_path: [:0]const u8) !Phase2Result {
     var entries_replayed: u64 = 0;
 
     while (offset < file_size) {
-        var hdr_buf: [@sizeOf(wal_mod.EntryHeader)]u8 align(@alignOf(wal_mod.EntryHeader)) = undefined;
+        const HdrAlign = @alignOf(wal_mod.EntryHeader);
+        var hdr_buf: [@sizeOf(wal_mod.EntryHeader)]u8 align(HdrAlign) = undefined;
         const n = std.posix.pread(fd, &hdr_buf, offset) catch break;
         if (n < @sizeOf(wal_mod.EntryHeader)) break;
         const hdr: *const wal_mod.EntryHeader = @ptrCast(@alignCast(&hdr_buf));
-        if (hdr.entry_len < @sizeOf(wal_mod.EntryHeader) or hdr.entry_len > wal_mod.entry_max) break;
+        if (hdr.entry_len < @sizeOf(wal_mod.EntryHeader) or
+            hdr.entry_len > wal_mod.entry_max) break;
         if (offset + hdr.entry_len > file_size) break;
 
         if (hdr.write_count > 0) {
             const full_n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (full_n != hdr.entry_len) break;
             storage.begin();
-            if (replay.execute_entry_writes(&storage, buf[@sizeOf(wal_mod.EntryHeader)..hdr.entry_len], hdr.write_count)) {
+            const writes_slice = buf[@sizeOf(wal_mod.EntryHeader)..hdr.entry_len];
+            if (replay.execute_entry_writes(&storage, writes_slice, hdr.write_count)) {
                 storage.commit();
                 entries_replayed += 1;
             } else {
@@ -261,6 +286,7 @@ fn phase_3_verify_pending_index(wal_path: [:0]const u8, expected_pending_count: 
     var pending = Wal.PendingIndex{};
     var wal2 = Wal.init(wal_path, &pending);
     defer wal2.deinit();
+
     assert(pending.pending_count() == @as(u8, @intCast(expected_pending_count)));
     pending.invariants();
 }

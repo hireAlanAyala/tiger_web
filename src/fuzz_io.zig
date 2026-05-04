@@ -112,7 +112,7 @@ pub const FuzzIO = struct {
         if (c.closed) return false;
         const space = send_buf_max - c.sending_len;
         if (data.len > space) return false;
-        @memcpy(c.sending[c.sending_len..][0..data.len], data);
+        stdx.copy_disjoint(.exact, u8, c.sending[c.sending_len..][0..data.len], data);
         c.sending_len += @intCast(data.len);
         return true;
     }
@@ -161,7 +161,7 @@ pub const FuzzIO = struct {
         else
             max_recv;
 
-        @memcpy(buffer[0..n], peer.sending[peer.sending_offset..][0..n]);
+        stdx.copy_disjoint(.exact, u8, buffer[0..n], peer.sending[peer.sending_offset..][0..n]);
         peer.sending_offset += n;
 
         if (peer.sending_offset == peer.sending_len) {
@@ -190,7 +190,7 @@ pub const FuzzIO = struct {
         else
             max_send;
 
-        @memcpy(local.sending[local.sending_len..][0..n], buffer[0..n]);
+        stdx.copy_disjoint(.exact, u8, local.sending[local.sending_len..][0..n], buffer[0..n]);
         local.sending_len += n;
 
         return @intCast(n);
@@ -200,14 +200,46 @@ pub const FuzzIO = struct {
     // IO interface — matches SimIO/TestIO/IO contract
     // =================================================================
 
-    pub fn accept(_: *FuzzIO, _: fd_t, _: *Completion, _: *anyopaque, _: *const fn (*anyopaque, i32) void) void {}
+    pub fn accept(
+        _: *FuzzIO,
+        _: fd_t,
+        _: *Completion,
+        _: *anyopaque,
+        _: *const fn (*anyopaque, i32) void,
+    ) void {}
 
-    pub fn recv(_: *FuzzIO, fd: fd_t, buffer: []u8, completion: *Completion, context: *anyopaque, callback: *const fn (*anyopaque, i32) void) void {
-        completion.* = .{ .fd = fd, .operation = .recv, .context = context, .callback = callback, .buffer = buffer };
+    pub fn recv(
+        _: *FuzzIO,
+        fd: fd_t,
+        buffer: []u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque, i32) void,
+    ) void {
+        completion.* = .{
+            .fd = fd,
+            .operation = .recv,
+            .context = context,
+            .callback = callback,
+            .buffer = buffer,
+        };
     }
 
-    pub fn send(_: *FuzzIO, fd: fd_t, buffer: []const u8, completion: *Completion, context: *anyopaque, callback: *const fn (*anyopaque, i32) void) void {
-        completion.* = .{ .fd = fd, .operation = .send, .context = context, .callback = callback, .buffer_const = buffer };
+    pub fn send(
+        _: *FuzzIO,
+        fd: fd_t,
+        buffer: []const u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque, i32) void,
+    ) void {
+        completion.* = .{
+            .fd = fd,
+            .operation = .send,
+            .context = context,
+            .callback = callback,
+            .buffer_const = buffer,
+        };
     }
 
     pub fn send_now(self: *FuzzIO, fd: fd_t, buffer: []const u8) ?usize {
@@ -224,7 +256,7 @@ pub const FuzzIO = struct {
         else
             max_send;
 
-        @memcpy(local.sending[local.sending_len..][0..n], buffer[0..n]);
+        stdx.copy_disjoint(.exact, u8, local.sending[local.sending_len..][0..n], buffer[0..n]);
         local.sending_len += n;
 
         return @intCast(n);

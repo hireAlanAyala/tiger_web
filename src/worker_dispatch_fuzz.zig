@@ -8,8 +8,8 @@
 //! Follows TigerBeetle's fuzz pattern: library called by fuzz_tests.zig.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
-const constants = @import("framework/constants.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const wire = @import("framework/wire.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
@@ -77,7 +77,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     }
 
     log.info("Worker dispatch fuzz: dispatches={d} valid={d} rejected={d} deadlines={d}", .{
-        counters.dispatches_total, counters.valid_completions,
+        counters.dispatches_total,     counters.valid_completions,
         counters.rejected_completions, counters.deadlines_detected,
     });
     assert(counters.dispatches_total > 0);
@@ -89,7 +89,13 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 // Action functions — each exercises one fuzz scenario.
 // =========================================================================
 
-fn fuzz_dispatch(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, prng: *PRNG, tick: u32) u8 {
+fn fuzz_dispatch(
+    wd: *WorkerDispatch,
+    slots: *[8]SlotInfo,
+    counters: *Counters,
+    prng: *PRNG,
+    tick: u32,
+) u8 {
     const slot = wd.acquire_slot() orelse return 0;
     assert(slot < 8);
     const op: u64 = prng.range_inclusive(u64, 1, 1_000_000);
@@ -99,7 +105,12 @@ fn fuzz_dispatch(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, 
     return 1;
 }
 
-fn fuzz_valid_result(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, prng: *PRNG) u8 {
+fn fuzz_valid_result(
+    wd: *WorkerDispatch,
+    slots: *[8]SlotInfo,
+    counters: *Counters,
+    prng: *PRNG,
+) u8 {
     const slot = pick_in_flight_slot(wd, prng) orelse return 0;
     const flag: u8 = if (prng.boolean()) 0x00 else 0x01;
     write_result(wd, slot, slots[slot].request_id, flag, "valid_data");
@@ -112,7 +123,12 @@ fn fuzz_valid_result(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counte
     return 0;
 }
 
-fn fuzz_wrong_request_id(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, prng: *PRNG) void {
+fn fuzz_wrong_request_id(
+    wd: *WorkerDispatch,
+    slots: *[8]SlotInfo,
+    counters: *Counters,
+    prng: *PRNG,
+) void {
     _ = slots;
     const slot = pick_in_flight_slot(wd, prng) orelse return;
     write_result(wd, slot, prng.range_inclusive(u32, 100_000, 200_000), 0x00, "wrong_id");
@@ -210,7 +226,14 @@ fn write_result(wd: *WorkerDispatch, slot: u8, request_id: u32, flag: u8, data: 
     write_result_with_tag(wd, slot, @intFromEnum(wire.CallTag.result), request_id, flag, data);
 }
 
-fn write_result_with_tag(wd: *WorkerDispatch, slot: u8, tag: u8, request_id: u32, flag: u8, data: []const u8) void {
+fn write_result_with_tag(
+    wd: *WorkerDispatch,
+    slot: u8,
+    tag: u8,
+    request_id: u32,
+    flag: u8,
+    data: []const u8,
+) void {
     assert(slot < 8);
     assert(wd.region != null);
     const region = wd.region.?;
@@ -224,7 +247,7 @@ fn write_result_with_tag(wd: *WorkerDispatch, slot: u8, tag: u8, request_id: u32
     response.response[pos] = flag;
     pos += 1;
     if (data.len > 0) {
-        @memcpy(response.response[pos..][0..data.len], data);
+        stdx.copy_disjoint(.exact, u8, response.response[pos..][0..data.len], data);
         pos += data.len;
     }
 
@@ -235,7 +258,7 @@ fn write_raw_frame(wd: *WorkerDispatch, slot: u8, frame: []const u8) void {
     assert(slot < 8);
     const region = wd.region.?;
     var response = &region.slots[slot];
-    @memcpy(response.response[0..frame.len], frame);
+    stdx.copy_disjoint(.exact, u8, response.response[0..frame.len], frame);
     finalize_response(response, @intCast(frame.len), wd.server_seqs[slot]);
 }
 

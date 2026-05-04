@@ -69,23 +69,25 @@ pub const CLIArgs = struct {
 
 // CFO fuzzer roster.
 //
-// Names MUST match enum tags in `fuzz_tests.zig` Fuzzers — CFO calls
-// `tiger-fuzz {tag_name}` via `args_exec`. A name listed here that
-// doesn't exist in `fuzz_tests.zig` will fail every CFO iteration
-// trying to run it (silent dispatcher gap).
+// The real-fuzzer set comes from `src/fuzzers.zig` (single source of
+// truth shared with fuzz_tests.zig + devhub.zig). The comptime block
+// below validates that this enum's tags match fuzzers.zig exactly —
+// any drift fails the build instead of silently producing zero coverage
+// for an unrostered fuzzer.
 //
 // History: a 2026-04-30 audit caught a stale `sidecar` entry that
 // hadn't existed in fuzz_tests.zig in some time, AND four fuzzers
 // (message_bus, worker_dispatch, codec, render) registered in
-// fuzz_tests.zig but absent here — meaning four boundary fuzzers
-// were getting zero continuous-fuzzing coverage. Smoke caught CRC-
-// bypass regressions only by seed luck because the layer that's
-// supposed to provide swarm coverage (CFO) wasn't running them.
+// fuzz_tests.zig but absent here — four boundary fuzzers were getting
+// zero continuous-fuzzing coverage. The comptime check below makes
+// that class of bug impossible.
 //
 // Weight rationale: state_machine gets the highest share (covers
 // the broadest behavior surface). Other fuzzers get equal weight
 // (each tests one boundary). canary gets weight 1 to keep
 // fault-detection infrastructure exercised.
+const fuzzer_registry = @import("../fuzzers.zig");
+
 const Fuzzer = enum {
     canary,
     state_machine,
@@ -95,6 +97,26 @@ const Fuzzer = enum {
     worker_dispatch,
     codec,
     render,
+
+    comptime {
+        // Cross-check against fuzzers.zig. Drift in either direction
+        // breaks the build instead of silently dropping coverage.
+        outer1: for (fuzzer_registry.names) |name| {
+            for (@typeInfo(Fuzzer).@"enum".fields) |f| {
+                if (std.mem.eql(u8, f.name, name)) continue :outer1;
+            }
+            @compileError("fuzzers.zig lists '" ++ name ++
+                "' but cfo.zig:Fuzzer is missing the matching tag");
+        }
+        outer2: for (@typeInfo(Fuzzer).@"enum".fields) |f| {
+            if (std.mem.eql(u8, f.name, "canary")) continue;
+            for (fuzzer_registry.names) |name| {
+                if (std.mem.eql(u8, f.name, name)) continue :outer2;
+            }
+            @compileError("cfo.zig:Fuzzer has '" ++ f.name ++
+                "' but fuzzers.zig is missing it");
+        }
+    }
 
     const weights = std.enums.EnumArray(Fuzzer, u32).init(.{
         .canary = 1,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -38,7 +39,12 @@ comptime {
 /// Sign a cookie value: "<32-hex-user_id><sep><64-hex-hmac>".
 /// Anonymous uses '.', authenticated uses '-'.
 /// Returns a slice into buf.
-pub fn sign_cookie(buf: *[cookie_value_max]u8, user_id: u128, kind: CookieKind, key: *const [key_length]u8) []const u8 {
+pub fn sign_cookie(
+    buf: *[cookie_value_max]u8,
+    user_id: u128,
+    kind: CookieKind,
+    key: *const [key_length]u8,
+) []const u8 {
     assert(user_id != 0);
 
     // Write user_id as 32 lowercase hex chars.
@@ -53,7 +59,7 @@ pub fn sign_cookie(buf: *[cookie_value_max]u8, user_id: u128, kind: CookieKind, 
     // HMAC-SHA256 over kind byte + raw user_id bytes.
     var input: [17]u8 = undefined;
     input[0] = @intFromEnum(kind);
-    @memcpy(input[1..17], &uid_bytes);
+    stdx.copy_disjoint(.exact, u8, input[1..17], &uid_bytes);
     var mac: [HmacSha256.mac_length]u8 = undefined;
     HmacSha256.create(&mac, &input, key);
     write_hex(buf[33..97], &mac);
@@ -87,7 +93,7 @@ pub fn verify_cookie(value: []const u8, key: *const [key_length]u8) ?VerifyResul
     // Recompute HMAC with kind byte + uid bytes.
     var input: [17]u8 = undefined;
     input[0] = @intFromEnum(kind);
-    @memcpy(input[1..17], &uid_bytes);
+    stdx.copy_disjoint(.exact, u8, input[1..17], &uid_bytes);
     var expected_mac: [HmacSha256.mac_length]u8 = undefined;
     HmacSha256.create(&expected_mac, &input, key);
 
@@ -100,19 +106,24 @@ pub fn verify_cookie(value: []const u8, key: *const [key_length]u8) ?VerifyResul
 
 /// Format the full "Set-Cookie: tiger_id=<value>; Path=/; HttpOnly; SameSite=Lax\r\n" header.
 /// Returns a slice into buf.
-pub fn format_set_cookie_header(buf: *[set_cookie_header_max]u8, user_id: u128, kind: CookieKind, key: *const [key_length]u8) []const u8 {
+pub fn format_set_cookie_header(
+    buf: *[set_cookie_header_max]u8,
+    user_id: u128,
+    kind: CookieKind,
+    key: *const [key_length]u8,
+) []const u8 {
     var pos: usize = 0;
 
     const prefix = "Set-Cookie: " ++ cookie_name ++ "=";
-    @memcpy(buf[pos..][0..prefix.len], prefix);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..prefix.len], prefix);
     pos += prefix.len;
 
     var cookie_buf: [cookie_value_max]u8 = undefined;
     const cookie_val = sign_cookie(&cookie_buf, user_id, kind, key);
-    @memcpy(buf[pos..][0..cookie_val.len], cookie_val);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..cookie_val.len], cookie_val);
     pos += cookie_val.len;
 
-    @memcpy(buf[pos..][0..cookie_suffix.len], cookie_suffix);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..cookie_suffix.len], cookie_suffix);
     pos += cookie_suffix.len;
 
     assert(pos == set_cookie_header_max);
@@ -120,19 +131,24 @@ pub fn format_set_cookie_header(buf: *[set_cookie_header_max]u8, user_id: u128, 
 }
 
 /// Format a clear-cookie header (Max-Age=0) for logout.
-pub fn format_clear_cookie_header(buf: *[clear_cookie_header_max]u8, user_id: u128, kind: CookieKind, key: *const [key_length]u8) []const u8 {
+pub fn format_clear_cookie_header(
+    buf: *[clear_cookie_header_max]u8,
+    user_id: u128,
+    kind: CookieKind,
+    key: *const [key_length]u8,
+) []const u8 {
     var pos: usize = 0;
 
     const prefix = "Set-Cookie: " ++ cookie_name ++ "=";
-    @memcpy(buf[pos..][0..prefix.len], prefix);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..prefix.len], prefix);
     pos += prefix.len;
 
     var cookie_buf: [cookie_value_max]u8 = undefined;
     const cookie_val = sign_cookie(&cookie_buf, user_id, kind, key);
-    @memcpy(buf[pos..][0..cookie_val.len], cookie_val);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..cookie_val.len], cookie_val);
     pos += cookie_val.len;
 
-    @memcpy(buf[pos..][0..clear_cookie_suffix.len], clear_cookie_suffix);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..clear_cookie_suffix.len], clear_cookie_suffix);
     pos += clear_cookie_suffix.len;
 
     assert(pos == clear_cookie_header_max);
@@ -257,7 +273,8 @@ test "format_set_cookie_header produces valid header" {
     var buf: [set_cookie_header_max]u8 = undefined;
     const hdr = format_set_cookie_header(&buf, 42, .anonymous, test_key);
     try std.testing.expect(std.mem.startsWith(u8, hdr, "Set-Cookie: tiger_id="));
-    try std.testing.expect(std.mem.endsWith(u8, hdr, "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"));
+    const max_age_suffix = "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
+    try std.testing.expect(std.mem.endsWith(u8, hdr, max_age_suffix));
     const prefix = "Set-Cookie: tiger_id=";
     const suffix = "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
     const cookie_val = hdr[prefix.len .. hdr.len - suffix.len];
@@ -267,7 +284,8 @@ test "format_set_cookie_header produces valid header" {
 test "format_clear_cookie_header has Max-Age=0" {
     var buf: [clear_cookie_header_max]u8 = undefined;
     const hdr = format_clear_cookie_header(&buf, 42, .authenticated, test_key);
-    try std.testing.expect(std.mem.endsWith(u8, hdr, "; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n"));
+    const clear_suffix = "; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n";
+    try std.testing.expect(std.mem.endsWith(u8, hdr, clear_suffix));
 }
 
 test "verify_cookie accepts uppercase hex" {

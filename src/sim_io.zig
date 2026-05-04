@@ -9,6 +9,7 @@
 //! pulling in each other's test code.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const http = @import("framework/http.zig");
 const auth = @import("framework/auth.zig");
@@ -169,7 +170,7 @@ pub const SimIO = struct {
         const client = &self.clients[client_index];
         assert(client.connected);
         assert(client.send_len + data.len <= client_buf_size);
-        @memcpy(client.send_buf[client.send_len..][0..data.len], data);
+        stdx.copy_disjoint(.exact, u8, client.send_buf[client.send_len..][0..data.len], data);
         client.send_len += @intCast(data.len);
     }
 
@@ -178,8 +179,19 @@ pub const SimIO = struct {
         self.inject_with_body(client_index, "POST ", path, body, "");
     }
 
-    pub fn inject_post_datastar(self: *SimIO, client_index: usize, path: []const u8, body: []const u8) void {
-        self.inject_with_body(client_index, "POST ", path, body, "Datastar-Request: true\r\nConnection: close\r\n");
+    pub fn inject_post_datastar(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        body: []const u8,
+    ) void {
+        self.inject_with_body(
+            client_index,
+            "POST ",
+            path,
+            body,
+            "Datastar-Request: true\r\nConnection: close\r\n",
+        );
     }
 
     /// Inject an HTTP PUT request to a path with a body.
@@ -187,37 +199,55 @@ pub const SimIO = struct {
         self.inject_with_body(client_index, "PUT ", path, body, "");
     }
 
-    pub fn inject_put_datastar(self: *SimIO, client_index: usize, path: []const u8, body: []const u8) void {
-        self.inject_with_body(client_index, "PUT ", path, body, "Datastar-Request: true\r\nConnection: close\r\n");
+    pub fn inject_put_datastar(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        body: []const u8,
+    ) void {
+        self.inject_with_body(
+            client_index,
+            "PUT ",
+            path,
+            body,
+            "Datastar-Request: true\r\nConnection: close\r\n",
+        );
     }
 
-    fn inject_with_body(self: *SimIO, client_index: usize, method: []const u8, path: []const u8, body: []const u8, extra_headers: []const u8) void {
+    fn inject_with_body(
+        self: *SimIO,
+        client_index: usize,
+        method: []const u8,
+        path: []const u8,
+        body: []const u8,
+        extra_headers: []const u8,
+    ) void {
         var buf: [http.recv_buf_max]u8 = undefined;
         var pos: usize = 0;
 
-        @memcpy(buf[pos..][0..method.len], method);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..method.len], method);
         pos += method.len;
-        @memcpy(buf[pos..][0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..path.len], path);
         pos += path.len;
         const line2 = " HTTP/1.1\r\n";
-        @memcpy(buf[pos..][0..line2.len], line2);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
         pos += write_cookie_header(buf[pos..]);
-        @memcpy(buf[pos..][0..extra_headers.len], extra_headers);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const cl_hdr = "Content-Length: ";
-        @memcpy(buf[pos..][0..cl_hdr.len], cl_hdr);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..cl_hdr.len], cl_hdr);
         pos += cl_hdr.len;
 
         var cl_buf: [10]u8 = undefined;
         const cl_str = format_u32(&cl_buf, @intCast(body.len));
-        @memcpy(buf[pos..][0..cl_str.len], cl_str);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..cl_str.len], cl_str);
         pos += cl_str.len;
 
         const end = "\r\n\r\n";
-        @memcpy(buf[pos..][0..end.len], end);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..end.len], end);
         pos += end.len;
-        @memcpy(buf[pos..][0..body.len], body);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..body.len], body);
         pos += body.len;
 
         self.inject_bytes(client_index, buf[0..pos]);
@@ -229,26 +259,35 @@ pub const SimIO = struct {
     }
 
     pub fn inject_get_datastar(self: *SimIO, client_index: usize, path: []const u8) void {
-        self.inject_get_with_headers(client_index, path, "Datastar-Request: true\r\nConnection: close\r\n");
+        self.inject_get_with_headers(
+            client_index,
+            path,
+            "Datastar-Request: true\r\nConnection: close\r\n",
+        );
     }
 
-    fn inject_get_with_headers(self: *SimIO, client_index: usize, path: []const u8, extra_headers: []const u8) void {
+    fn inject_get_with_headers(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        extra_headers: []const u8,
+    ) void {
         var buf: [http.recv_buf_max]u8 = undefined;
         var pos: usize = 0;
 
         const line1 = "GET ";
-        @memcpy(buf[pos..][0..line1.len], line1);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..line1.len], line1);
         pos += line1.len;
-        @memcpy(buf[pos..][0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..path.len], path);
         pos += path.len;
         const line2 = " HTTP/1.1\r\n";
-        @memcpy(buf[pos..][0..line2.len], line2);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
         pos += write_cookie_header(buf[pos..]);
-        @memcpy(buf[pos..][0..extra_headers.len], extra_headers);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const end = "\r\n";
-        @memcpy(buf[pos..][0..end.len], end);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..end.len], end);
         pos += end.len;
 
         self.inject_bytes(client_index, buf[0..pos]);
@@ -260,26 +299,35 @@ pub const SimIO = struct {
     }
 
     pub fn inject_delete_datastar(self: *SimIO, client_index: usize, path: []const u8) void {
-        self.inject_delete_with_headers(client_index, path, "Datastar-Request: true\r\nConnection: close\r\n");
+        self.inject_delete_with_headers(
+            client_index,
+            path,
+            "Datastar-Request: true\r\nConnection: close\r\n",
+        );
     }
 
-    fn inject_delete_with_headers(self: *SimIO, client_index: usize, path: []const u8, extra_headers: []const u8) void {
+    fn inject_delete_with_headers(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        extra_headers: []const u8,
+    ) void {
         var buf: [http.recv_buf_max]u8 = undefined;
         var pos: usize = 0;
 
         const line1 = "DELETE ";
-        @memcpy(buf[pos..][0..line1.len], line1);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..line1.len], line1);
         pos += line1.len;
-        @memcpy(buf[pos..][0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..path.len], path);
         pos += path.len;
         const line2 = " HTTP/1.1\r\n";
-        @memcpy(buf[pos..][0..line2.len], line2);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
         pos += write_cookie_header(buf[pos..]);
-        @memcpy(buf[pos..][0..extra_headers.len], extra_headers);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const end = "\r\n";
-        @memcpy(buf[pos..][0..end.len], end);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..end.len], end);
         pos += end.len;
 
         self.inject_bytes(client_index, buf[0..pos]);
@@ -327,7 +375,11 @@ pub const SimIO = struct {
         const cl_pos = std.mem.indexOf(u8, headers, cl_marker) orelse return null;
         const cl_start = cl_pos + cl_marker.len;
         const cl_end = std.mem.indexOf(u8, headers[cl_start..], "\r\n") orelse return null;
-        const content_length = std.fmt.parseInt(u32, headers[cl_start..][0..cl_end], 10) catch return null;
+        const content_length = std.fmt.parseInt(
+            u32,
+            headers[cl_start..][0..cl_end],
+            10,
+        ) catch return null;
 
         const body_start = header_end + 4;
         if (data.len < body_start + content_length) return null;
@@ -400,7 +452,12 @@ pub const SimIO = struct {
         }
         // Shift remaining bytes forward.
         const remaining: u32 = client.recv_len - response_end;
-        std.mem.copyForwards(u8, client.recv_buf[0..remaining], client.recv_buf[response_end..client.recv_len]);
+        stdx.copy_left(
+            .exact,
+            u8,
+            client.recv_buf[0..remaining],
+            client.recv_buf[response_end..client.recv_len],
+        );
         client.recv_len = remaining;
     }
 
@@ -424,7 +481,14 @@ pub const SimIO = struct {
         return null;
     }
 
-    pub fn recv(self: *SimIO, fd: fd_t, buffer: []u8, completion: *Completion, context: *anyopaque, callback: *const fn (*anyopaque, i32) void) void {
+    pub fn recv(
+        self: *SimIO,
+        fd: fd_t,
+        buffer: []u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque, i32) void,
+    ) void {
         assert(completion.operation == .none);
         assert(buffer.len > 0);
         completion.* = .{
@@ -437,7 +501,14 @@ pub const SimIO = struct {
         self.enqueue(completion);
     }
 
-    pub fn send(self: *SimIO, fd: fd_t, buffer: []const u8, completion: *Completion, context: *anyopaque, callback: *const fn (*anyopaque, i32) void) void {
+    pub fn send(
+        self: *SimIO,
+        fd: fd_t,
+        buffer: []const u8,
+        completion: *Completion,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque, i32) void,
+    ) void {
         assert(completion.operation == .none);
         assert(buffer.len > 0);
         completion.* = .{
@@ -465,7 +536,12 @@ pub const SimIO = struct {
             if (client.fd == fd and client.connected) {
                 const max = @min(buffer.len, client.recv_buf.len - client.recv_len);
                 if (max == 0) return null;
-                @memcpy(client.recv_buf[client.recv_len..][0..max], buffer[0..max]);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    client.recv_buf[client.recv_len..][0..max],
+                    buffer[0..max],
+                );
                 client.recv_len += @intCast(max);
                 return max;
             }
@@ -572,7 +648,12 @@ pub const SimIO = struct {
                         const buf = completion.buffer.?;
                         const max_n = @min(remaining, @as(u32, @intCast(buf.len)));
                         const n = self.prng.range_inclusive(u32, 1, max_n);
-                        @memcpy(buf[0..n], client.send_buf[client.send_pos..][0..n]);
+                        stdx.copy_disjoint(
+                            .exact,
+                            u8,
+                            buf[0..n],
+                            client.send_buf[client.send_pos..][0..n],
+                        );
                         client.send_pos += n;
                         completion.callback(completion.context, @intCast(n));
                         return;
@@ -591,7 +672,12 @@ pub const SimIO = struct {
                         const total: u32 = @intCast(buf.len);
                         const n = self.prng.range_inclusive(u32, 1, total);
                         assert(client.recv_len + n <= client_buf_size);
-                        @memcpy(client.recv_buf[client.recv_len..][0..n], buf[0..n]);
+                        stdx.copy_disjoint(
+                            .exact,
+                            u8,
+                            client.recv_buf[client.recv_len..][0..n],
+                            buf[0..n],
+                        );
                         client.recv_len += n;
                         completion.callback(completion.context, @intCast(n));
                         return;
@@ -620,12 +706,12 @@ const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
 /// Write "Cookie: <name>=<signed_value>\r\n" into buf. Returns bytes written.
 pub fn write_cookie_header(buf: []u8) usize {
     const prefix = "Cookie: " ++ auth.cookie_name ++ "=";
-    @memcpy(buf[0..prefix.len], prefix);
+    stdx.copy_disjoint(.exact, u8, buf[0..prefix.len], prefix);
     var cookie_buf: [auth.cookie_value_max]u8 = undefined;
     const cookie_val = auth.sign_cookie(&cookie_buf, 1, .authenticated, test_key);
-    @memcpy(buf[prefix.len..][0..cookie_val.len], cookie_val);
+    stdx.copy_disjoint(.exact, u8, buf[prefix.len..][0..cookie_val.len], cookie_val);
     const crlf = "\r\n";
-    @memcpy(buf[prefix.len + cookie_val.len ..][0..crlf.len], crlf);
+    stdx.copy_disjoint(.exact, u8, buf[prefix.len + cookie_val.len ..][0..crlf.len], crlf);
     return prefix.len + cookie_val.len + crlf.len;
 }
 

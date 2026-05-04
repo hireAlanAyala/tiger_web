@@ -53,7 +53,10 @@ fn tick_recv(io: *FuzzIO, conn: *Connection) void {
 
 fn tick_send(io: *FuzzIO, conn: *Connection) void {
     if (conn.send_completion.operation != .send) return;
-    const result = io.do_send(conn.send_completion.fd, conn.send_completion.buffer_const.?) orelse return;
+    const result = io.do_send(
+        conn.send_completion.fd,
+        conn.send_completion.buffer_const.?,
+    ) orelse return;
     conn.send_completion.operation = .none;
     conn.send_completion.callback(conn.send_completion.context, result);
 }
@@ -141,8 +144,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info("Fuzz config:", .{});
     log.info("  corruption_class={s}", .{@tagName(corruption_class)});
     log.info("  recv_partial={d}/{d} send_partial={d}/{d} send_now={d}/{d}", .{
-        io.recv_partial_probability.numerator,   io.recv_partial_probability.denominator,
-        io.send_partial_probability.numerator,   io.send_partial_probability.denominator,
+        io.recv_partial_probability.numerator,     io.recv_partial_probability.denominator,
+        io.send_partial_probability.numerator,     io.send_partial_probability.denominator,
         io.send_now_success_probability.numerator, io.send_now_success_probability.denominator,
     });
     log.info("  recv_error={d}/{d} send_error={d}/{d}", .{
@@ -455,7 +458,7 @@ fn build_wire_frame(buf: []u8, payload: []const u8) []const u8 {
     assert(total <= buf.len);
 
     std.mem.writeInt(u32, buf[0..4], len, .big);
-    @memcpy(buf[8..][0..payload.len], payload);
+    stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
 
     var crc = Crc32.init();
     crc.update(buf[0..4]);
@@ -464,4 +467,3 @@ fn build_wire_frame(buf: []u8, payload: []const u8) []const u8 {
 
     return buf[0..total];
 }
-

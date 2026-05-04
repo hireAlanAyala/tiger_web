@@ -27,20 +27,15 @@ const examples = [_][]const u8{
     "ecommerce-ts",
 };
 
-pub const CLIArgs = struct {
-    validate_release: bool = false,
-};
+pub const CLIArgs = struct {};
 
 pub fn main(shell: *Shell, gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
+    _ = cli_args;
+    // Allocations live inside Shell's arena; this script shells out to npm/zig
+    // and never holds heap state of its own. Uniform signature preserved for
+    // the dispatcher in `scripts.zig` (matches TB's per-language ci.zig shape).
     _ = gpa;
-    if (cli_args.validate_release) {
-        // TODO: Port validate_release from TB when we ship release artifacts.
-        // See docs/plans/post-cfo-port.md.
-        shell.echo("{ansi-red}error: validate-release not yet implemented{ansi-reset}", .{});
-        std.process.exit(1);
-    } else {
-        try run_tests(shell);
-    }
+    try run_tests(shell);
 }
 
 fn run_tests(shell: *Shell) !void {
@@ -49,6 +44,7 @@ fn run_tests(shell: *Shell) !void {
     {
         var section = try shell.open_section("build focus");
         defer section.close();
+
         try shell.exec("./zig/zig build", .{});
         shell.exec("ln -sf zig-out/bin/focus focus", .{}) catch {};
     }
@@ -123,6 +119,7 @@ fn run_tests(shell: *Shell) !void {
         {
             const focus_file = try shell.cwd.createFile(".focus", .{});
             defer focus_file.close();
+
             try focus_file.writeAll("build = true\nstart = sleep 10\n");
         }
         try shell.exec("{focus} dev --timeout=3 src/", .{ .focus = focus });

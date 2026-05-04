@@ -120,13 +120,18 @@ fn fuzz_valid_row_set(allocator: std.mem.Allocator, prng: *PRNG, stats: *Stats) 
         for (0..col_count) |c| {
             const idx = r * col_count + c;
             const offset = idx * protocol.cell_value_max;
-            values[idx] = random_value_bounded(prng, columns[c].type_tag, backing_block[offset..][0..protocol.cell_value_max]);
+            values[idx] = random_value_bounded(
+                prng,
+                columns[c].type_tag,
+                backing_block[offset..][0..protocol.cell_value_max],
+            );
         }
     }
 
     // Serialize into heap buffer (frame_max may be large).
     const buf = allocator.alloc(u8, protocol.frame_max) catch return;
     defer allocator.free(buf);
+
     var pos = protocol.write_row_set_header(buf, columns[0..col_count]) orelse {
         // Buffer too small for this combination — skip.
         return;
@@ -353,7 +358,15 @@ fn fuzz_skip_params(prng: *PRNG, stats: *Stats) void {
                     pos += 8;
                 },
                 2 => { // text — occasionally test large lengths to hit u16 boundary.
-                    const tlen = if (prng.boolean()) prng.range_inclusive(u16, 0, 32) else prng.range_inclusive(u16, 0, 512);
+                    const tlen = if (prng.boolean()) prng.range_inclusive(
+                        u16,
+                        0,
+                        32,
+                    ) else prng.range_inclusive(
+                        u16,
+                        0,
+                        512,
+                    );
                     buf[pos] = @intFromEnum(TypeTag.text);
                     pos += 1;
                     if (pos + 2 + tlen > buf.len) break;
@@ -365,7 +378,15 @@ fn fuzz_skip_params(prng: *PRNG, stats: *Stats) void {
                     pos += tlen;
                 },
                 3 => { // blob — occasionally test large lengths.
-                    const blen = if (prng.boolean()) prng.range_inclusive(u16, 0, 32) else prng.range_inclusive(u16, 0, 512);
+                    const blen = if (prng.boolean()) prng.range_inclusive(
+                        u16,
+                        0,
+                        32,
+                    ) else prng.range_inclusive(
+                        u16,
+                        0,
+                        512,
+                    );
                     buf[pos] = @intFromEnum(TypeTag.blob);
                     pos += 1;
                     if (pos + 2 + blen > buf.len) break;

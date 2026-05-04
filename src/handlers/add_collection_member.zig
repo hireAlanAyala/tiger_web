@@ -11,11 +11,21 @@ pub const Prefetch = struct {
     product: ?t.ProductRow,
 };
 
-pub const Context = t.HandlerContext(Prefetch, t.EventType(.add_collection_member), t.Identity, Status);
+pub const Context = t.HandlerContextType(
+    Prefetch,
+    t.EventType(.add_collection_member),
+    t.Identity,
+    Status,
+);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     if (pools.collection_ids.len == 0 or pools.product_ids.len == 0) return null;
-    return t.Message.init(.add_collection_member, pools.collection_ids[prng.int_inclusive(usize, pools.collection_ids.len - 1)], prng.int(u128) | 1, pools.product_ids[prng.int_inclusive(usize, pools.product_ids.len - 1)]);
+    return t.Message.init(
+        .add_collection_member,
+        pools.collection_ids[prng.int_inclusive(usize, pools.collection_ids.len - 1)],
+        prng.int(u128) | 1,
+        pools.product_ids[prng.int_inclusive(usize, pools.product_ids.len - 1)],
+    );
 }
 
 // [route] .add_collection_member
@@ -33,11 +43,16 @@ pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
     return .{
         .collection_id = msg.id,
         .product_id = product_id,
-        .collection = storage.query(t.CollectionRow,
-            "SELECT id, name, active FROM collections WHERE id = ?1;", .{msg.id}),
-        .product = storage.query(t.ProductRow,
+        .collection = storage.query(
+            t.CollectionRow,
+            "SELECT id, name, active FROM collections WHERE id = ?1;",
+            .{msg.id},
+        ),
+        .product = storage.query(
+            t.ProductRow,
             "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1;",
-            .{product_id}),
+            .{product_id},
+        ),
     };
 }
 

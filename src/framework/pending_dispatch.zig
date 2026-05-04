@@ -9,6 +9,7 @@
 //! the WAL populates it during recovery.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
 
@@ -44,14 +45,14 @@ pub const PendingDispatch = struct {
 
 pub fn PendingIndexType(comptime max_in_flight: u8) type {
     return struct {
-        const Self = @This();
+        const PendingIndex = @This();
 
         entries: [max_in_flight]PendingDispatch = undefined,
         len: u8 = 0,
 
         /// Add a new dispatch to the index. Returns false if full or duplicate
         /// (recovery tolerance — corrupt WAL may produce duplicates).
-        pub fn add(self: *Self, dispatch: PendingDispatch) bool {
+        pub fn add(self: *PendingIndex, dispatch: PendingDispatch) bool {
             assert(dispatch.op > 0);
             assert(dispatch.state == .pending);
             assert(dispatch.name_len > 0); // A dispatch without a name is invalid.
@@ -69,7 +70,7 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
 
         /// Resolve a dispatch by op — transition to completed, failed, or dead.
         /// Removes the entry from the active set by swapping with the last.
-        pub fn resolve(self: *Self, op: u64, state: PendingDispatch.State) void {
+        pub fn resolve(self: *PendingIndex, op: u64, state: PendingDispatch.State) void {
             assert(op > 0);
             assert(state == .completed or state == .failed or state == .dead);
             // Note: self.len may be 0 during WAL recovery (resolve for
@@ -92,7 +93,7 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         }
 
         /// Find a dispatch by WAL op. Returns null if not found.
-        pub fn find_by_op(self: *const Self, op: u64) ?*const PendingDispatch {
+        pub fn find_by_op(self: *const PendingIndex, op: u64) ?*const PendingDispatch {
             assert(op > 0);
             assert(self.len <= max_in_flight);
             for (self.entries[0..self.len]) |*e| {
@@ -102,7 +103,7 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         }
 
         /// Find a mutable dispatch by WAL op.
-        pub fn find_by_op_mut(self: *Self, op: u64) ?*PendingDispatch {
+        pub fn find_by_op_mut(self: *PendingIndex, op: u64) ?*PendingDispatch {
             assert(op > 0);
             assert(self.len <= max_in_flight);
             for (self.entries[0..self.len]) |*e| {
@@ -112,7 +113,7 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         }
 
         /// Number of dispatches in the given state.
-        pub fn count_by_state(self: *const Self, state: PendingDispatch.State) u8 {
+        pub fn count_by_state(self: *const PendingIndex, state: PendingDispatch.State) u8 {
             assert(self.len <= max_in_flight);
             var n: u8 = 0;
             for (self.entries[0..self.len]) |*e| {
@@ -122,18 +123,18 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         }
 
         /// Number of active (unresolved) dispatches.
-        pub fn pending_count(self: *const Self) u8 {
+        pub fn pending_count(self: *const PendingIndex) u8 {
             assert(self.len <= max_in_flight);
             return self.len;
         }
 
         /// Whether the index is at capacity.
-        pub fn is_full(self: *const Self) bool {
+        pub fn is_full(self: *const PendingIndex) bool {
             assert(self.len <= max_in_flight);
             return self.len >= max_in_flight;
         }
 
-        pub fn invariants(self: *const Self) void {
+        pub fn invariants(self: *const PendingIndex) void {
             assert(self.len <= max_in_flight);
 
             // All active entries have valid ops.
@@ -255,11 +256,11 @@ test "parse_one_dispatch: round trip" {
 
     buf[pos] = @intCast(name.len);
     pos += 1;
-    @memcpy(buf[pos..][0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
     pos += name.len;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(args.len), .big);
     pos += 2;
-    @memcpy(buf[pos..][0..args.len], args);
+    stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
     pos += args.len;
 
     // Parse it back.
@@ -282,6 +283,6 @@ fn make_test_dispatch(op: u64, name: []const u8) PendingDispatch {
         .dispatched_at = 0,
         .state = .pending,
     };
-    @memcpy(d.name[0..name.len], name);
+    stdx.copy_disjoint(.exact, u8, d.name[0..name.len], name);
     return d;
 }
