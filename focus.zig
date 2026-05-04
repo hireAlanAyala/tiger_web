@@ -537,6 +537,7 @@ const package_files = .{
     .{ "node_modules/focus/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
     .{ "node_modules/focus/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{ "node_modules/focus/src/shm_client.ts", @embedFile("packages/ts/src/shm_client.ts") },
+    .{ "node_modules/focus/src/shm_layout.ts", @embedFile("packages/ts/src/shm_layout.ts") },
     .{ "node_modules/focus/src/codegen.ts", @embedFile("packages/ts/src/codegen.ts") },
     .{
         "node_modules/focus/src/protocol_generated.ts",
