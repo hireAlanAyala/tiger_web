@@ -13,7 +13,7 @@ import { spawn, ChildProcess } from "child_process";
 import { unlinkSync, accessSync, mkdtempSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { TestRunner } from "../../generated/testing.ts";
+import { TestRunner } from "../../src/generated/testing.ts";
 
 // Dynamic port from PID to avoid conflicts when multiple test suites
 // run on the same machine (CI matrix, parallel local runs).
