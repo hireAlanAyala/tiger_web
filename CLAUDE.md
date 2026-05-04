@@ -203,36 +203,89 @@ The root-level ecommerce app is the **native Zig reference implementation**. `sr
 
 Both handler sets implement the same operations and render the same HTML shapes. Keep them in sync when adding operations.
 
-> **Note:** This table is path-current after the `ecf5423` src/ migration but content-stale beyond paths. `codec.zig` / `render.zig` were refactored away (codec → `src/framework/parse.zig`; render → per-handler + `src/html.zig`). Several files now exist under `src/` that aren't listed yet (`src/handlers/*.zig`, `src/html.zig`, `src/prelude.zig`, `src/supervisor.zig`, `src/tiger_web.zig`, `src/scripts.zig`, `src/shell.zig`, `src/tiger_unit_tests.zig`, plus several `_test`/`_fuzz` files). A content refresh is on the todo.
+**Entry & module roots**
 
 | File | Role |
 |---|---|
+| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema), RunState event loop, admin socket, runtime log level filtering |
+| `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
 | `src/app.zig` | App binding — wires domain modules to the framework's comptime interface |
-| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace), RunState event loop, admin socket, runtime log level filtering |
-| `src/trace.zig` | Trace engine — start/stop/cancel spans, gauge/count metrics, Chrome Tracing JSON output. Copied from TB's `src/trace.zig` with surgical edits |
-| `src/trace_event.zig` | Trace event definitions — 7 boundary events, EventTracing (concurrent stacks), EventTiming (aggregate), EventMetric (per-operation/per-status). Imports domain types (Operation, Status) directly, same as TB's `trace/event.zig` |
+| `src/prelude.zig` | Handler prelude — single import for everything a handler needs |
+
+**Domain types & data**
+
+| File | Role |
+|---|---|
 | `src/message.zig` | Types: Product, ProductCollection, flat Operation enum with EventType, Message (extern struct, WAL-writable), MessageResponse |
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
 | `src/storage.zig` | `SqliteStorage` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode |
 | `src/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
+| `src/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `src/generated/routes.generated.zig` |
+| `src/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
+
+**Sidecar & process lifecycle**
+
+| File | Role |
+|---|---|
+| `src/sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
+| `src/protocol.zig` | Sidecar wire protocol — self-describing binary rows over unix socket |
+| `src/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
+| `src/zig_sidecar.zig` | Zig sidecar benchmark — measures pure IPC overhead (separate build target) |
+| `src/annotation_scanner.zig` | Annotation scanner — emits `routes.generated.zig` + `manifest.json` from handler annotations |
+
+**Tracing & observability**
+
+| File | Role |
+|---|---|
+| `src/trace.zig` | Trace engine — start/stop/cancel spans, gauge/count metrics, Chrome Tracing JSON output. Copied from TB's `src/trace.zig` with surgical edits |
+| `src/trace_event.zig` | Trace event definitions — 7 boundary events, EventTracing/EventTiming/EventMetric. Imports domain types directly |
+| `src/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
+
+**Tests, sim, fuzz**
+
+| File | Role |
+|---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
+| `src/sim_io.zig` | Simulated IO — deterministic replacement for the real epoll-based IO, shared with sim_sidecar |
+| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests |
+| `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
+| `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
+| `src/worker_integration_test.zig` | Worker integration — exercises full dispatch → completion lifecycle |
+| `src/integration_tests.zig` | TB-shape binary smoke — spawns `./tiger-web`, asserts boots/listens/serves. Wired as `zig build test-integration` |
+| `src/tiger_unit_tests.zig` | Aggregated unit-test binary — single executable with every test block, kcov-attachable |
 | `src/fuzz_tests.zig` | Fuzz test dispatcher — single binary routing to all fuzzers, matches TB's fuzz_tests.zig |
 | `src/fuzz_lib.zig` | Shared fuzz utilities — `FuzzArgs` struct, `random_enum_weights`, matches TB's testing/fuzz.zig |
+| `src/fuzz_io.zig` | FuzzIO — synthetic IO for deterministic fuzzing |
+| `src/fuzzers.zig` | Single source of truth for the real fuzzer set, comptime-validated against `fuzz_tests.zig` and `cfo.zig` |
 | `src/fuzz.zig` | State machine fuzzer — bypasses HTTP, calls prefetch/commit directly |
 | `src/codec_fuzz.zig` | HTTP parser + route translator boundary fuzzer — random/mostly-valid/boundary input modes |
 | `src/render_fuzz.zig` | `encode_response` boundary fuzzer — wire-layout invariants, header injection check |
+| `src/row_format_fuzz.zig` | Row format fuzzer — random row sets through serialize/deserialize round-trip |
+| `src/message_bus_fuzz.zig` | Message bus transport fuzzer |
+| `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
 | `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
-| `src/state_machine_benchmark.zig` | Pipeline-tier benchmark — per-operation prefetch/commit throughput, regression detector |
-| `src/aegis_checksum_benchmark.zig` | Primitive-tier benchmark — Aegis-128L MAC (WAL hash chain) throughput |
-| `src/crc_frame_benchmark.zig` | Primitive-tier benchmark — SHM frame CRC32 across canonical payload sizes, cross-language pair-assertion |
-| `src/hmac_session_benchmark.zig` | Primitive-tier benchmark — session cookie HMAC-SHA256 verify throughput |
-| `src/wal_parse_benchmark.zig` | Primitive-tier benchmark — WAL body parse (skip_writes_section + parse_one_dispatch) throughput |
-| `src/route_match_benchmark.zig` | Primitive-tier benchmark — full route-table iteration + `parse.match_route` throughput |
-| `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
-| `src/sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
-| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests |
-| `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
+
+**Benchmarks**
+
+| File | Role |
+|---|---|
+| `src/state_machine_benchmark.zig` | Pipeline-tier — per-operation prefetch/commit throughput, regression detector |
+| `src/aegis_checksum_benchmark.zig` | Primitive-tier — Aegis-128L MAC (WAL hash chain) throughput |
+| `src/crc_frame_benchmark.zig` | Primitive-tier — SHM frame CRC32 across canonical payload sizes, cross-language pair-assertion |
+| `src/hmac_session_benchmark.zig` | Primitive-tier — session cookie HMAC-SHA256 verify throughput |
+| `src/wal_parse_benchmark.zig` | Primitive-tier — WAL body parse (skip_writes_section + parse_one_dispatch) throughput |
+| `src/route_match_benchmark.zig` | Primitive-tier — full route-table iteration + `parse.match_route` throughput |
+| `src/benchmark_driver.zig` | `tiger-web benchmark` CLI — closed-loop HTTP load generator (SLA-tier) |
+| `src/benchmark_load.zig` | SLA-tier HTTP load generator (closed-loop) — used by `benchmark_driver.zig` |
+
+**Tooling**
+
+| File | Role |
+|---|---|
+| `src/shell.zig` | In-process sh+coreutils combo — exec, exec_stdout, spawn_server_read_port |
+| `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
+| `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 
 ### Scripts (`src/scripts/`) — CI gates, devhub uploader, perf
 

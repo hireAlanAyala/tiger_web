@@ -582,3 +582,56 @@ Two paths to resolve:
 
 Either choice is a separate session — not this one. Flag the existing
 divergence at the top of `framework/io.zig` so it's visible.
+
+## TB-saturation pass on src/framework/server.zig (deferred)
+
+Two TB primitives are under-saturated relative to the reference repo;
+both are pure documentation/cross-check (no behavioral change), but both
+compound over time as the codebase grows.
+
+- **`maybe()` saturation.** TB has 265 `maybe()` calls; tiger-web has
+  20. `maybe()` is the dual of `assert` — it documents that a condition
+  is intentionally non-deterministic, distinguishing "this branch is
+  expected sometimes" from "this branch is a bug." Compiles to a
+  tautology, so the cost is purely the discipline of writing it. Hot
+  files for the gap (server.zig, connection.zig, wal.zig,
+  state_machine.zig) are where the dual-of-assert lens has the highest
+  payoff — branches that the reader currently has to guess about.
+
+- **`defer server.invariants()` saturation.** Server has 3 sites
+  (server.zig:398, 526, 1375) in a 2362-line / 63-fn file. TB's pattern
+  is `defer self.invariants()` after every state-mutating method, so
+  structural invariants are cross-checked after every tick. Connection,
+  message_bus, wal already follow this; server is the gap. ~10-15 new
+  sites once audited.
+
+Bundle as one session: read TB's `src/state_machine.zig` and `src/vsr/`
+to calibrate where `maybe()` lives in their hottest files, walk our
+server.zig + connection.zig with the dual-of-assert lens, add `defer
+invariants()` to every `Server` mutator. Verify with `zig build ci -- smoke`.
+
+## Codegen output should emit `zig fmt`-clean (deferred)
+
+`focus build` runs the annotation scanner which emits raw text via
+`writeAll` into `focus/operations.generated.zig` and
+`focus/routes.generated.zig`. Output doesn't match `zig fmt`'s
+preferences (e.g., comma-separated enum tags vs one-per-line), so a
+fresh `npm run build` run leaves the working tree dirty even when
+nothing else changed.
+
+Symptom seen this session: `git status` showed local modifications to
+`examples/ecommerce-ts/focus/*.generated.zig` after `npm run build`.
+Running `zig fmt` on the files brings them back to HEAD's committed
+shape; `zig build ci -- smoke` runs `zig fmt --check .` and would fail
+for anyone who has run codegen since the last manual fmt.
+
+Two clean fixes:
+1. Have `cmd_build` in `focus.zig` (line 205-211) run `zig fmt` on the
+   emitted paths after `scanner.scan` returns. One call to `run_cmd`.
+2. Better: have `emit_routes_zig` / `emit_operations_zig` build a
+   `std.zig.Ast` and call `tree.render` to produce fmt-clean output
+   in-process. No subprocess.
+
+Option 2 matches TB-style "right primitive" — codegen produces canonical
+output, no fix-up step. Option 1 is a one-liner. Either works.
+Apply also to native `zig build scan` codegen path.
