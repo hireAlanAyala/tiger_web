@@ -170,69 +170,69 @@ Native commit handles storage, auth, WAL. Sidecar provides HTML.
 | `src/generated/serde.ts` | Hand-written TS binary row reader + param writer |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 
-### Framework (`framework/`) — domain-free, parameterized on App
+### Framework (`src/framework/`) — domain-free, parameterized on App
 
 No framework file imports from the app root except via comptime generics (e.g. `ServerType(App, IO, Storage)`) or `../trace.zig` (trace references domain types — same as TB's `trace/event.zig` importing from `tigerbeetle.zig`).
 
 | File | Role |
 |---|---|
-| `framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
-| `framework/connection.zig` | `ConnectionType(IO, FollowupState)` — per-connection state machine (accepting → receiving → ready → sending) |
-| `framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
-| `framework/io.zig` | epoll IO layer (real syscalls), `try_accept` for synchronous non-blocking accept |
-| `framework/wal.zig` | `WalType(Operation)` — SQL-write WAL + worker dispatch queue, completion/dead entries, pending index recovery |
-| `framework/wire.zig` | CALL/RESULT binary frame primitives — shared between ShmBus and WorkerDispatch |
-| `framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
-| `framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
-| `framework/message_bus.zig` | `MessageBusType(IO, options)` — sidecar Unix socket transport, connection pool, direct `accept()` per tick |
-| `framework/auth.zig` | Cookie signing/verification (HMAC-SHA256), session management |
-| `framework/marks.zig` | Coverage marks — links log sites to test assertions |
-| `framework/stdx.zig` | Ported from TB's stdx — `no_padding`, `equal_bytes`, `maybe`, `format_u32`, `parse_uuid` |
-| `framework/checksum.zig` | Aegis128L checksum — zero-key MAC, matches TB's vsr/checksum.zig |
-| `framework/prng.zig` | Xoshiro256++ PRNG with Ratio, Combination, Reservoir — matches TigerBeetle's stdx.PRNG |
-| `framework/time.zig` | Wall-clock time (real + simulated) |
-| `framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts |
-| `framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
-| `framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
+| `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
+| `src/framework/connection.zig` | `ConnectionType(IO, FollowupState)` — per-connection state machine (accepting → receiving → ready → sending) |
+| `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
+| `src/framework/io.zig` | epoll IO layer (real syscalls), `try_accept` for synchronous non-blocking accept |
+| `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL + worker dispatch queue, completion/dead entries, pending index recovery |
+| `src/framework/wire.zig` | CALL/RESULT binary frame primitives — shared between ShmBus and WorkerDispatch |
+| `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
+| `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
+| `src/framework/message_bus.zig` | `MessageBusType(IO, options)` — sidecar Unix socket transport, connection pool, direct `accept()` per tick |
+| `src/framework/auth.zig` | Cookie signing/verification (HMAC-SHA256), session management |
+| `src/framework/marks.zig` | Coverage marks — links log sites to test assertions |
+| `src/framework/stdx.zig` | Ported from TB's stdx — `no_padding`, `equal_bytes`, `maybe`, `format_u32`, `parse_uuid` |
+| `src/framework/checksum.zig` | Aegis128L checksum — zero-key MAC, matches TB's vsr/checksum.zig |
+| `src/framework/prng.zig` | Xoshiro256++ PRNG with Ratio, Combination, Reservoir — matches TigerBeetle's stdx.PRNG |
+| `src/framework/time.zig` | Wall-clock time (real + simulated) |
+| `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts |
+| `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
+| `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
 
-### Application (root) — domain types, handlers, templates
+### Application (`src/`) — domain types, handlers, templates
 
-The root-level ecommerce app is the **native Zig reference implementation**. `handlers/*.zig` is its handler set, scanned into `generated/manifest.json` + `generated/routes.generated.zig` by the canonical CI scan. It doubles as the reference for benchmarks and simulation tests.
+The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/routes.generated.zig` by the canonical CI scan. It doubles as the reference for benchmarks and simulation tests.
 
-`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `generated/`.
+`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `src/generated/`.
 
 Both handler sets implement the same operations and render the same HTML shapes. Keep them in sync when adding operations.
 
+> **Note:** This table is path-current after the `ecf5423` src/ migration but content-stale beyond paths. `codec.zig` / `render.zig` were refactored away (codec → `src/framework/parse.zig`; render → per-handler + `src/html.zig`). Several files now exist under `src/` that aren't listed yet (`src/handlers/*.zig`, `src/html.zig`, `src/prelude.zig`, `src/supervisor.zig`, `src/tiger_web.zig`, `src/scripts.zig`, `src/shell.zig`, `src/tiger_unit_tests.zig`, plus several `_test`/`_fuzz` files). A content refresh is on the todo.
+
 | File | Role |
 |---|---|
-| `app.zig` | App binding — wires domain modules to the framework's comptime interface |
-| `main.zig` | Entry point, GPA for init, CLI subcommands (start/trace), RunState event loop, admin socket, runtime log level filtering |
-| `trace.zig` | Trace engine — start/stop/cancel spans, gauge/count metrics, Chrome Tracing JSON output. Copied from TB's `src/trace.zig` with surgical edits |
-| `trace_event.zig` | Trace event definitions — 7 boundary events, EventTracing (concurrent stacks), EventTiming (aggregate), EventMetric (per-operation/per-status). Imports domain types (Operation, Status) directly, same as TB's `trace/event.zig` |
-| `message.zig` | Types: Product, ProductCollection, flat Operation enum with EventType, Message (extern struct, WAL-writable), MessageResponse |
-| `codec.zig` | Route parsing, JSON request → typed struct translation, UUID parsing |
-| `render.zig` | HTML + SSE response renderer — always 200, body-first with Content-Length backfill (keep-alive), SSE from offset 0 (Connection: close), Set-Cookie for new visitors |
-| `state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
-| `storage.zig` | `SqliteStorage` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode |
-| `sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
-| `sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
-| `fuzz_tests.zig` | Fuzz test dispatcher — single binary routing to all fuzzers, matches TB's fuzz_tests.zig |
-| `fuzz_lib.zig` | Shared fuzz utilities — `FuzzArgs` struct, `random_enum_weights`, matches TB's testing/fuzz.zig |
-| `fuzz.zig` | State machine fuzzer — bypasses HTTP, calls prefetch/commit directly |
-| `codec_fuzz.zig` | HTTP parser + route translator boundary fuzzer — random/mostly-valid/boundary input modes |
-| `render_fuzz.zig` | `encode_response` boundary fuzzer — wire-layout invariants, header injection check |
-| `replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
-| `replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
-| `state_machine_benchmark.zig` | Pipeline-tier benchmark — per-operation prefetch/commit throughput, regression detector |
-| `aegis_checksum_benchmark.zig` | Primitive-tier benchmark — Aegis-128L MAC (WAL hash chain) throughput |
-| `crc_frame_benchmark.zig` | Primitive-tier benchmark — SHM frame CRC32 across canonical payload sizes, cross-language pair-assertion |
-| `hmac_session_benchmark.zig` | Primitive-tier benchmark — session cookie HMAC-SHA256 verify throughput |
-| `wal_parse_benchmark.zig` | Primitive-tier benchmark — WAL body parse (skip_writes_section + parse_one_dispatch) throughput |
-| `route_match_benchmark.zig` | Primitive-tier benchmark — full route-table iteration + `parse.match_route` throughput |
-| `worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
-| `sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
-| `sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests |
-| `wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
+| `src/app.zig` | App binding — wires domain modules to the framework's comptime interface |
+| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace), RunState event loop, admin socket, runtime log level filtering |
+| `src/trace.zig` | Trace engine — start/stop/cancel spans, gauge/count metrics, Chrome Tracing JSON output. Copied from TB's `src/trace.zig` with surgical edits |
+| `src/trace_event.zig` | Trace event definitions — 7 boundary events, EventTracing (concurrent stacks), EventTiming (aggregate), EventMetric (per-operation/per-status). Imports domain types (Operation, Status) directly, same as TB's `trace/event.zig` |
+| `src/message.zig` | Types: Product, ProductCollection, flat Operation enum with EventType, Message (extern struct, WAL-writable), MessageResponse |
+| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
+| `src/storage.zig` | `SqliteStorage` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode |
+| `src/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
+| `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
+| `src/fuzz_tests.zig` | Fuzz test dispatcher — single binary routing to all fuzzers, matches TB's fuzz_tests.zig |
+| `src/fuzz_lib.zig` | Shared fuzz utilities — `FuzzArgs` struct, `random_enum_weights`, matches TB's testing/fuzz.zig |
+| `src/fuzz.zig` | State machine fuzzer — bypasses HTTP, calls prefetch/commit directly |
+| `src/codec_fuzz.zig` | HTTP parser + route translator boundary fuzzer — random/mostly-valid/boundary input modes |
+| `src/render_fuzz.zig` | `encode_response` boundary fuzzer — wire-layout invariants, header injection check |
+| `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
+| `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
+| `src/state_machine_benchmark.zig` | Pipeline-tier benchmark — per-operation prefetch/commit throughput, regression detector |
+| `src/aegis_checksum_benchmark.zig` | Primitive-tier benchmark — Aegis-128L MAC (WAL hash chain) throughput |
+| `src/crc_frame_benchmark.zig` | Primitive-tier benchmark — SHM frame CRC32 across canonical payload sizes, cross-language pair-assertion |
+| `src/hmac_session_benchmark.zig` | Primitive-tier benchmark — session cookie HMAC-SHA256 verify throughput |
+| `src/wal_parse_benchmark.zig` | Primitive-tier benchmark — WAL body parse (skip_writes_section + parse_one_dispatch) throughput |
+| `src/route_match_benchmark.zig` | Primitive-tier benchmark — full route-table iteration + `parse.match_route` throughput |
+| `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
+| `src/sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
+| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests |
+| `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 
 ### Scripts (`src/scripts/`) — CI gates, devhub uploader, perf
 
