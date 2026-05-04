@@ -160,13 +160,14 @@ Native commit handles storage, auth, WAL. Sidecar provides HTML.
 
 | File | Role |
 |---|---|
-| `annotation_scanner.zig` | Scans annotations, validates status exhaustiveness + SQL read/write |
-| `sidecar.zig` | Unix socket client — 3-RT binary protocol exchange |
-| `protocol.zig` | Self-describing binary row format, frame IO, type tags |
-| `adapters/typescript.ts` | Reads manifest, generates handler dispatch + workerFunctions |
-| `adapters/call_runtime_shm.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
-| `generated/types.generated.ts` | Hand-written TS SDK (handler types + enum mappings) |
-| `generated/serde.ts` | Hand-written TS binary row reader + param writer |
+| `src/annotation_scanner.zig` | Scans annotations, validates status exhaustiveness + SQL read/write |
+| `src/sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
+| `src/protocol.zig` | Self-describing binary row format, frame IO, type tags |
+| `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
+| `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
+| `packages/ts/src/bin/focus-sidecar.ts` | Sidecar entry point — invoked by `.focus` start hook |
+| `src/generated/types.generated.ts` | Hand-written TS SDK (handler types + enum mappings) |
+| `src/generated/serde.ts` | Hand-written TS binary row reader + param writer |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 
 ### Framework (`framework/`) — domain-free, parameterized on App
