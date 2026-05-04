@@ -149,7 +149,7 @@ pub fn WalType(comptime Operation: type) type {
             return hdr;
         }
 
-        pub const PendingIndex = pd.PendingIndexType(constants.max_in_flight_workers);
+        pub const PendingIndex = pd.PendingIndexType(constants.in_flight_workers_max);
 
         /// Static recovery buffer — avoids heap allocation during init.
         /// Sized to entry_max (256KB). Used only during recovery scan.
@@ -294,6 +294,15 @@ pub fn WalType(comptime Operation: type) type {
                 const computed = cs.checksum(entry_buf[checksum_offset..hdr.entry_len]);
                 if (computed != hdr.checksum) break;
 
+                // Pair-assertion (read side): every accepted entry has a
+                // non-zero checksum, anchoring the chain. Matches the
+                // write-side assertion in `append_entry`. The root
+                // entry (entries_read == 0) intentionally has parent=0;
+                // every subsequent entry's parent is a prior checksum
+                // and thus non-zero.
+                assert(hdr.checksum != 0);
+                if (entries_read > 0) assert(hdr.parent != 0);
+
                 if (pending) |idx| {
                     recover_dispatches(idx, hdr, entry_buf[0..hdr.entry_len]);
                 }
@@ -332,6 +341,11 @@ pub fn WalType(comptime Operation: type) type {
             // Exhaustive enum switch would be UB on corrupt values outside 0/1/2.
             switch (@intFromEnum(hdr.entry_flags)) {
                 @intFromEnum(EntryFlags.normal) => {
+                    // Mutation entries with zero dispatches are common
+                    // (most entries are pure SQL writes). Document the
+                    // non-determinism instead of leaving the early-return
+                    // implicit.
+                    stdx.maybe(hdr.dispatch_count == 0);
                     if (hdr.dispatch_count == 0) return;
                     // Skip past the writes section to reach dispatches.
                     const body = entry_data[@sizeOf(EntryHeader)..hdr.entry_len];
@@ -407,6 +421,10 @@ pub fn WalType(comptime Operation: type) type {
         pub fn skip_writes_section(body: []const u8, write_count: u8) ?usize {
             // A non-zero write_count requires at least one byte to parse;
             // zero writes return 0 without reading. Either way pos stays ≤ body.len.
+            // Both branches occur in normal operation: completion entries
+            // legitimately carry zero writes (the original mutation already
+            // wrote them); regular mutation entries always carry writes.
+            stdx.maybe(write_count == 0);
             if (write_count > 0) assert(body.len > 0);
             var pos: usize = 0;
             for (0..write_count) |_| {
@@ -566,6 +584,15 @@ pub fn WalType(comptime Operation: type) type {
             // Compute checksum over everything after the checksum field.
             const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
             hdr.checksum = cs.checksum(buf[checksum_offset..entry_len]);
+
+            // Pair-assertion (write side): every non-zero entry produces
+            // a non-zero checksum, anchoring the parent chain. The
+            // matching read-side assertion lives in `scan_entries`.
+            // A zero checksum here means our checksum function is broken
+            // OR the body is empty AND zero-prefix-collides with
+            // Aegis-128L's all-zero output — neither should happen.
+            assert(hdr.checksum != 0);
+            assert(hdr.parent != 0); // chained from root_entry's non-zero checksum.
 
             // Write checksum back into buf.
             stdx.copy_disjoint(

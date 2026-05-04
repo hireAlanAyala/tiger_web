@@ -5,7 +5,17 @@
 //! `mark.expect_hit()` / `mark.expect_not_hit()` assert coverage.
 //!
 //! Zero overhead in non-test builds — `mark` aliases the base logger directly.
-//! Follows TigerBeetle's `src/testing/marks.zig` exactly.
+//! Follows TigerBeetle's `src/testing/marks.zig` exactly, with one principled
+//! addition documented inline.
+//!
+//! **Tiger-web divergence vs TB:**
+//!   - `enabled` predicate adds an `enable_marks` opt-in for executables
+//!     (line 16-20 below). TB's marks are gated only on `builtin.is_test`
+//!     because TB's only mark consumers are unit tests. Tiger-web also runs
+//!     marks-coverage in `sim.zig` (a test executable, not an in-process
+//!     test binary), so the executable's root file declares
+//!     `pub const enable_marks = true;` to opt in. Removing this addition
+//!     would silently drop sim-test coverage assertions to no-ops.
 
 const std = @import("std");
 const assert = std.debug.assert;

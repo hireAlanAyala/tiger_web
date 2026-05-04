@@ -30,7 +30,7 @@ const log = std.log.scoped(.fuzz);
 /// running, so we record per-write and replay the model in phase 4.
 const EntryRecord = struct {
     end_offset: u64,
-    pending: [constants.max_in_flight_workers]u64,
+    pending: [constants.in_flight_workers_max]u64,
     pending_len: u8,
 };
 
@@ -95,7 +95,7 @@ const Phase2Result = struct { file_size: u64, entries_replayed: u64 };
 /// from the actual append calls.
 ///
 /// Capacity-matched to recovery: `Wal.PendingIndex` is bounded by
-/// `constants.max_in_flight_workers`, and `pending.add()` returns
+/// `constants.in_flight_workers_max`, and `pending.add()` returns
 /// false once at cap. Sizing model = recovery makes the ceilings
 /// identical by construction.
 fn phase_1_write_entries(
@@ -107,7 +107,7 @@ fn phase_1_write_entries(
     var wal = Wal.init(wal_path, null);
     var scratch: [8192]u8 = undefined;
     var entries_written: u64 = 0;
-    var pending_ops: [constants.max_in_flight_workers]u64 = @splat(0);
+    var pending_ops: [constants.in_flight_workers_max]u64 = @splat(0);
     var pending_count: usize = 0;
 
     for (0..events_max) |i| {
@@ -389,7 +389,7 @@ fn crash_restart_equivalence(
 }
 
 const ExpectedPending = struct {
-    ops: [constants.max_in_flight_workers]u64,
+    ops: [constants.in_flight_workers_max]u64,
     len: u8,
 };
 

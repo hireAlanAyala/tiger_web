@@ -1,7 +1,7 @@
 //! In-memory pending dispatch index — tracks unresolved worker dispatches.
 //!
 //! Rebuilt from WAL on startup. Updated on dispatch commit, completion
-//! commit, and dead-dispatch resolution. Bounded by max_in_flight_workers
+//! commit, and dead-dispatch resolution. Bounded by in_flight_workers_max
 //! (comptime constant, static allocation).
 //!
 //! The WAL is the source of truth. This index is derived state — it can

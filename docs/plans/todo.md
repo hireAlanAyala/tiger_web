@@ -561,3 +561,24 @@ TB-shape — match TB's `state_machine_tests.zig` / `vsr.zig` /
 
 These are bucket-tagged in tidy.zig's `tidy_lines`. Future TB-port
 passes can review them alongside TB's existing skips.
+
+## framework/io.zig wrapper — invisible TB drift (tracked, deferred)
+
+`framework/io.zig` (292 lines) wraps `framework/io/linux.zig` (cp'd from
+TB) to bridge raw-i32 callbacks → typed callbacks + add operation
+tracking. The split required editing TB's `io/linux.zig:15` to import
+from `../io_defs.zig` instead of `../io.zig`. **This is an inverted
+cp-discipline:** TB's file now contains a tiger-web-specific edit, so a
+future TB refresh of `io/linux.zig` will silently overwrite it.
+
+Two paths to resolve:
+1. Drop the wrapper. Have callers consume TB's typed callbacks directly.
+   Larger surface change — every caller of `io.recv` / `io.send` / etc.
+   would need to adapt. Defer until we have a session focused on this.
+2. Move the wrapper logic INTO `framework/io.zig` as the only file (no
+   `io_defs.zig`), and accept TB's `io/linux.zig` as the cp'd
+   foundation. Less invasive but means our `io.zig` actively diverges
+   from TB's `io.zig`.
+
+Either choice is a separate session — not this one. Flag the existing
+divergence at the top of `framework/io.zig` so it's visible.

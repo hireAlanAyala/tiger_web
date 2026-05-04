@@ -1,4 +1,26 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Pinned zig version. Verbatim from TB `build.zig:44-61` — a system zig that
+/// drifts from `zig/download.sh`'s vendored 0.14.1 produces non-deterministic
+/// builds. Hard-fail at compile so the divergence is loud.
+const zig_version = std.SemanticVersion{
+    .major = 0,
+    .minor = 14,
+    .patch = 1,
+};
+
+comptime {
+    const zig_version_eq = zig_version.major == builtin.zig_version.major and
+        zig_version.minor == builtin.zig_version.minor and
+        (zig_version.patch == builtin.zig_version.patch);
+    if (!zig_version_eq) {
+        @compileError(std.fmt.comptimePrint(
+            "unsupported zig version: expected {}, found {}",
+            .{ zig_version, builtin.zig_version },
+        ));
+    }
+}
 
 /// Link SQLite from the vendored amalgamation. Zero system dependencies.
 fn link_sqlite(step: *std.Build.Step.Compile) void {

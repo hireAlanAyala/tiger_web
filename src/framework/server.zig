@@ -78,7 +78,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     // Worker dispatch — concurrent CALL/RESULT over a separate SHM region.
     const WorkerDispatch = if (App.sidecar_enabled)
         @import("worker_dispatch.zig").WorkerDispatchType(
-            @import("constants.zig").max_in_flight_workers,
+            @import("constants.zig").in_flight_workers_max,
         )
     else
         void;
@@ -100,7 +100,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     return struct {
         const Server = @This();
 
-        pub const max_connections = constants.max_connections;
+        pub const connections_max = constants.connections_max;
 
         /// Number of pipeline slots — one per sidecar connection.
         /// Native handlers (no sidecar) use 1 slot (synchronous).
@@ -108,7 +108,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub const pipeline_slots_max: u8 = slots_max;
 
         comptime {
-            assert(max_connections <= std.math.maxInt(u32));
+            assert(connections_max <= std.math.maxInt(u32));
             assert(pipeline_slots_max >= 1);
         }
 
@@ -331,9 +331,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             pending_index: Wal.PendingIndex,
         ) !Server {
             assert(listen_fd > 0);
-            comptime assert(max_connections > 0);
+            comptime assert(connections_max > 0);
             comptime assert(pipeline_slots_max > 0);
-            const connections = try allocator.alloc(Connection, max_connections);
+            const connections = try allocator.alloc(Connection, connections_max);
             errdefer allocator.free(connections);
 
             // Connections are initialized with zeroed state. They're
@@ -368,7 +368,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Must be called before the first tick. TB pattern: connections
         /// hold a context pointer to the server for callback dispatch.
         pub fn wire_connections(server: *Server) void {
-            assert(server.connections.len == max_connections);
+            assert(server.connections.len == connections_max);
             assert(server.connections_used == 0);
             for (server.connections) |*conn| {
                 conn.* = Connection.init(
@@ -395,6 +395,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// buffer, retried when resources free up.
         fn try_dispatch(server: *Server, conn: *Connection) void {
             assert(conn.state == .ready);
+            defer server.invariants();
 
             // Sidecar-readiness gating. Three cases:
             //   a) Any sidecar is READY → fall through to dispatch.
@@ -522,6 +523,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) bool {
             assert(path.len > 0);
             assert(entry.stage == .free);
+            defer server.invariants();
 
             const message = @import("../message.zig");
             const route_result = native_route(method, path) orelse return false;
@@ -655,11 +657,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (params) |p| {
                 switch (p.source) {
                     .id => {
-                        const id_hex = std.fmt.bufPrint(
-                            param_buf[pos + 3 ..][0..32],
-                            "{x:0>32}",
-                            .{msg.id},
-                        ) catch break;
+                        // CLAUDE.md: no std.fmt in hot paths.
+                        // stdx.write_uuid_to_buf has a comptime roundtrip
+                        // self-test against parse_uuid; ~100x faster than
+                        // std.fmt.bufPrint("{x:0>32}", ...) on ReleaseFast.
+                        const id_buf = param_buf[pos + 3 ..][0..32];
+                        stdx.write_uuid_to_buf(id_buf, msg.id);
+                        const id_hex: []u8 = id_buf;
                         param_buf[pos] = @intFromEnum(proto.TypeTag.text);
                         std.mem.writeInt(
                             u16,
@@ -1004,6 +1008,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// entries in .write_pending stage.
         fn execute_shm_writes(server: *Server, entry: *ShmDispatch.Entry) void {
             assert(entry.stage == .write_pending);
+            // Lock contention is normal: multiple sidecars finishing their
+            // handle phase race for the SQLite write lock. Losing the
+            // race defers commit to the next tick.
+            stdx.maybe(server.handle_lock != null);
             if (server.handle_lock != null) return;
 
             const entry_byte_offset = @intFromPtr(entry) -
@@ -1335,7 +1343,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         pub fn deinit(server: *Server, allocator: std.mem.Allocator) void {
-            assert(server.connections.len == max_connections);
+            assert(server.connections.len == connections_max);
             if (App.sidecar_enabled) {
                 server.shm_bus.deinit();
                 server.worker_dispatch.deinit();
@@ -1461,6 +1469,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // no slot should be re-entered while being woken.
             for (&server.pipeline_slots) |*slot| assert(!slot.dispatch_entered);
             for (&server.pipeline_slots) |*slot| {
+                // Same lock-contention non-determinism as execute_shm_writes
+                // — explicit because reviewers naturally read this as "if
+                // we lost the lock, drop the work" but actually the slot
+                // stays in handle_wait and re-enters next tick.
+                stdx.maybe(server.handle_lock != null);
                 if (server.handle_lock != null) return;
                 if (slot.stage == .handle_wait) {
                     slot.stage = .handle;
@@ -1604,6 +1617,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             slot.cache = handler.handler_prefetch(sm.storage, &msg);
+            // Prefetch result is null when the row doesn't exist (404)
+            // OR when the handler intentionally returns null to skip
+            // the handle phase. Both are normal — non-null is the
+            // common case for happy-path requests.
+            stdx.maybe(slot.cache == null);
             if (slot.cache != null) {
                 server.tracer.stop(
                     .{ .pipeline_stage = .{

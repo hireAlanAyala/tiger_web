@@ -17,7 +17,7 @@ const wd_mod = @import("framework/worker_dispatch.zig");
 const constants = @import("framework/constants.zig");
 
 const Wal = wal_mod.WalType(message.Operation);
-const WorkerDispatch = wd_mod.WorkerDispatchType(constants.max_in_flight_workers);
+const WorkerDispatch = wd_mod.WorkerDispatchType(constants.in_flight_workers_max);
 const PendingIndex = Wal.PendingIndex;
 
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;

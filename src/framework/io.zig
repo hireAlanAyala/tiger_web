@@ -54,7 +54,7 @@ pub const IO = struct {
 
     pub fn init() !IO {
         return .{
-            // 256 entries — enough for max_connections recv/send + timeouts.
+            // 256 entries — enough for connections_max recv/send + timeouts.
             .inner = try InnerIO.init(256, 0),
         };
     }

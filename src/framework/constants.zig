@@ -53,14 +53,14 @@ comptime {
 // ---------------------------------------------------------------------------
 
 /// Maximum HTTP connections the server can handle simultaneously.
-pub const max_connections: u32 = 128;
+pub const connections_max: u32 = 128;
 
 comptime {
-    assert(max_connections >= 1);
-    assert(max_connections <= std.math.maxInt(u32));
+    assert(connections_max >= 1);
+    assert(connections_max <= std.math.maxInt(u32));
     // Must have more connections than pipeline slots — each slot serves
     // one connection, but many connections can be receiving/sending.
-    assert(max_connections >= pipeline_slots_max);
+    assert(connections_max >= pipeline_slots_max);
 }
 
 // ---------------------------------------------------------------------------
@@ -95,8 +95,9 @@ pub const auth_key_length: u32 = 32;
 // Timing — tick intervals.
 // ---------------------------------------------------------------------------
 
-/// Server tick interval in milliseconds (for documentation — the actual
-/// interval is controlled by IO.run_for_ns at the call site).
+/// Server tick interval in milliseconds. Authoritative value — `*_ticks`
+/// constants below derive from this via `*_ms / tick_ms`. Match the
+/// IO.run_for_ns call-site in main.zig (10 * std.time.ns_per_ms).
 pub const tick_ms: u32 = 10;
 
 /// Disk sector size for Direct I/O alignment (TB pattern).
@@ -124,18 +125,25 @@ comptime {
     assert(cache_line_size >= @alignOf(std.atomic.Value(u64)));
 }
 
-/// Sidecar response deadline in ticks. If the pipeline has been pending
-/// for this many ticks, terminate the sidecar connection.
-pub const sidecar_response_timeout_ticks: u32 = 500; // 5 seconds at 10ms/tick
+/// Sidecar response deadline in milliseconds. After this long, the
+/// sidecar connection is torn down. TB pattern: humans reason in ms,
+/// the runtime checks ticks; the conversion is the comptime derivation.
+pub const sidecar_response_timeout_ms: u32 = 5_000;
+pub const sidecar_response_timeout_ticks: u32 = sidecar_response_timeout_ms / tick_ms;
 
 // HTTP connection idle timeout: handled by kernel TCP_USER_TIMEOUT
 // (set in io.zig set_tcp_options: 90s). No application-level scanning.
 // TB pattern: kernel handles idle detection, not the tick loop.
 
-/// Log metrics emission interval in ticks.
-pub const metrics_interval_ticks: u32 = 10_000; // ~100 seconds at 10ms/tick
+/// Log metrics emission interval. Documented in ms; ticks derived.
+pub const metrics_interval_ms: u32 = 100_000;
+pub const metrics_interval_ticks: u32 = metrics_interval_ms / tick_ms;
 
 comptime {
+    // Pair-assertion: derived ticks values round-trip back to the
+    // declared milliseconds (within tick granularity).
+    assert(sidecar_response_timeout_ticks * tick_ms == sidecar_response_timeout_ms);
+    assert(metrics_interval_ticks * tick_ms == metrics_interval_ms);
     assert(sidecar_response_timeout_ticks >= 1);
     assert(metrics_interval_ticks >= 100);
 }
@@ -145,7 +153,7 @@ comptime {
 // ---------------------------------------------------------------------------
 
 /// Maximum concurrent in-flight worker dispatches.
-pub const max_in_flight_workers: u8 = 16;
+pub const in_flight_workers_max: u8 = 16;
 
 /// Maximum worker name length (ASCII, validated by scanner).
 pub const worker_name_max: u8 = 64;
@@ -159,16 +167,28 @@ pub const worker_result_max: u16 = 4096;
 /// Maximum worker dispatches per handler invocation.
 pub const dispatches_per_handle_max: u8 = 4;
 
-/// Worker deadline in ticks. If a dispatch has been pending for this
-/// many ticks, it is resolved dead.
-pub const worker_deadline_ticks: u32 = 3000; // 30 seconds at 10ms/tick
+/// Worker deadline in milliseconds. Documented in ms; ticks derived.
+pub const worker_deadline_ms: u32 = 30_000;
+pub const worker_deadline_ticks: u32 = worker_deadline_ms / tick_ms;
 
 comptime {
-    assert(max_in_flight_workers >= 1);
-    assert(max_in_flight_workers <= 64); // bounded — static allocation
+    assert(in_flight_workers_max >= 1);
+    assert(in_flight_workers_max <= 64); // bounded — static allocation
     assert(worker_name_max >= 1);
     assert(worker_name_max <= 128);
     assert(worker_args_max >= 1);
     assert(worker_args_max <= 8192);
+    assert(worker_deadline_ticks * tick_ms == worker_deadline_ms);
     assert(worker_deadline_ticks >= 100); // at least 1 second
+
+    // Cross-relation pair-assertion: a worker dispatch must never
+    // outlive a connection's idle timeout — otherwise we could see a
+    // dispatch resolve against a connection that's been kernel-killed.
+    // Worker deadline (30s) < kernel TCP idle timeout (90s) by design.
+    assert(worker_deadline_ms < 90_000);
+
+    // Cross-relation pair-assertion: connections_max must accommodate
+    // every active sidecar plus per-pipeline-slot reserve. Catches
+    // runaway sidecar_count growth without a connection-pool bump.
+    assert(connections_max >= sidecar_count + pipeline_slots_max);
 }

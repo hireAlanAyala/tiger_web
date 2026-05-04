@@ -436,7 +436,7 @@ fn wire_sidecar(server: *Server, cli: StartArgs, allocator: std.mem.Allocator) !
 fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     log.info("storage=sqlite wal=tiger_web.wal tick_interval={d}ms connections={d}", .{
         tick_ns / std.time.ns_per_ms,
-        Server.max_connections,
+        Server.connections_max,
     });
     if (opts.log_debug) log.info("log_level=debug log_trace={}", .{opts.log_trace});
     if (App.sidecar_enabled) log.info("sidecar mode enabled", .{});
