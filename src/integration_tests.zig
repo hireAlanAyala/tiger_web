@@ -16,11 +16,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const log = std.log;
 const assert = std.debug.assert;
 
 const Shell = @import("shell.zig");
-const stdx = @import("stdx");
 
 const tiger_web: []const u8 = @import("test_options").tiger_web_exe;
 
@@ -42,6 +40,7 @@ test "start smoke" {
             std.fs.cwd().deleteFile(path) catch {};
         }
     }
+
     try std.fs.cwd().makePath("./.zig-cache/tmp");
 
     var port_buffer: [6]u8 = undefined;

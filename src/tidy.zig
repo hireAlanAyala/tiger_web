@@ -51,6 +51,9 @@ test "tidy" {
         if (source_file.has_extension(".zig")) {
             try dead_files_detector.visit(source_file);
         }
+        if (source_file.has_extension(".ts")) {
+            try check_ts_imports(source_file, &errors);
+        }
     }
 
     dead_files_detector.finish(&errors);
@@ -174,6 +177,19 @@ const Errors = struct {
         errors.emit(
             "{s}: error: file never imported\n",
             .{file},
+        );
+    }
+
+    pub fn add_missing_ts_import(
+        errors: *Errors,
+        file: SourceFile,
+        line_index: usize,
+        import_path: []const u8,
+        resolved: []const u8,
+    ) void {
+        errors.emit(
+            "{s}:{d}: error: TS import {s} resolves to missing file: {s}\n",
+            .{ file.path, line_index + 1, import_path, resolved },
         );
     }
 
@@ -1360,6 +1376,7 @@ const DeadFilesDetector = struct {
             "sim.zig",
             "sim_sidecar.zig",
             "fuzz_tests.zig",
+            "integration_tests.zig",
             "scripts.zig",
             "zig_sidecar.zig",
             "zig_adapter.zig",
@@ -1597,6 +1614,111 @@ test "tidy extensions" {
 }
 
 /// Lists all files in the repository.
+/// Tiger-web addition (no TB analog — TB has no TypeScript). Walk every
+/// `import … from "<relative>"`, `import("<relative>")`, and
+/// `require("<relative>")` site in a `.ts` file, resolve the path
+/// against the file's directory, and assert the target exists on disk.
+///
+/// Catches the regression class that took down `examples/ecommerce-ts/test.ts`:
+/// a file gets moved or renamed (here: `adapters/call_runtime.ts` deleted in
+/// 25e8c3e, `generated/` migrated to `src/generated/` in ecf5423), but
+/// existing TS imports referencing the old path silently rot until the test
+/// is actually invoked. `tsc --noEmit` only follows imports from configured
+/// entry points; orphaned files like the dead test sit unreferenced and
+/// don't fail typechecking. This walks every tracked `.ts` file.
+///
+/// Scope is *relative* imports only — `node:`, `npm:` package, and
+/// bare-specifier imports route through Node/tsx resolution and fall
+/// outside this checker's mandate.
+fn check_ts_imports(file: SourceFile, errors: *Errors) !void {
+    assert(file.has_extension(".ts"));
+    var path_buf: [512]u8 = undefined;
+
+    var rest: []const u8 = file.text;
+    for (0..1024) |_| {
+        // Find the next opening of a relative-path string. Two forms:
+        //   from "./..."  /  from "../..."
+        //   import("./...")  /  import("../...")  /  require("./...")  / require("../...")
+        // All boil down to a `"` or `'` followed by `./` or `../`.
+        const open_dq = std.mem.indexOf(u8, rest, "\"./") orelse std.math.maxInt(usize);
+        const open_dq_dotdot = std.mem.indexOf(u8, rest, "\"../") orelse std.math.maxInt(usize);
+        const open_sq = std.mem.indexOf(u8, rest, "'./") orelse std.math.maxInt(usize);
+        const open_sq_dotdot = std.mem.indexOf(u8, rest, "'../") orelse std.math.maxInt(usize);
+        const open = @min(@min(open_dq, open_dq_dotdot), @min(open_sq, open_sq_dotdot));
+        if (open == std.math.maxInt(usize)) break;
+
+        const quote = rest[open];
+        const after_quote = rest[open + 1 ..];
+        const close = std.mem.indexOfScalar(u8, after_quote, quote) orelse break;
+        const import_path = after_quote[0..close];
+
+        // Resolve relative to the file's directory.
+        const file_dir = std.fs.path.dirname(file.path) orelse ".";
+        const resolved = std.fs.path.resolvePosix(
+            std.heap.page_allocator,
+            &.{ file_dir, import_path },
+        ) catch {
+            rest = after_quote[close + 1 ..];
+            continue;
+        };
+        defer std.heap.page_allocator.free(resolved);
+
+        // Skip native-addon and asset imports — these are build outputs,
+        // not tracked source. Source-import discipline lives in a
+        // different layer.
+        if (std.mem.endsWith(u8, resolved, ".node") or
+            std.mem.endsWith(u8, resolved, ".json") or
+            std.mem.endsWith(u8, resolved, ".wasm"))
+        {
+            rest = after_quote[close + 1 ..];
+            continue;
+        }
+
+        // Check existence. Source-file resolution rules:
+        //   - bare path: try as-is, then with `.ts` appended
+        //   - `.ts`: try as-is
+        //   - `.js`: TS-emits-`.js` convention — also try the `.ts`
+        //     sibling, since strict ESM requires the runtime extension
+        //     (`./foo.js`) even when source is `./foo.ts`.
+        const exists = blk: {
+            std.fs.cwd().access(resolved, .{}) catch {
+                if (std.mem.endsWith(u8, resolved, ".ts")) break :blk false;
+                if (std.mem.endsWith(u8, resolved, ".js")) {
+                    const ts_sibling = std.fmt.bufPrint(
+                        &path_buf,
+                        "{s}.ts",
+                        .{resolved[0 .. resolved.len - 3]},
+                    ) catch break :blk false;
+                    std.fs.cwd().access(ts_sibling, .{}) catch break :blk false;
+                    break :blk true;
+                }
+                const with_ts = std.fmt.bufPrint(
+                    &path_buf,
+                    "{s}.ts",
+                    .{resolved},
+                ) catch break :blk false;
+                std.fs.cwd().access(with_ts, .{}) catch break :blk false;
+                break :blk true;
+            };
+            break :blk true;
+        };
+
+        if (!exists) {
+            const offset = (@intFromPtr(rest.ptr) + open) - @intFromPtr(file.text.ptr);
+            errors.add_missing_ts_import(
+                file,
+                file.line_number(offset) - 1,
+                import_path,
+                resolved,
+            );
+        }
+
+        rest = after_quote[close + 1 ..];
+    } else {
+        std.debug.panic("file with more than 1024 imports: {s}", .{file.path});
+    }
+}
+
 fn list_file_paths(shell: *Shell) ![]const []const u8 {
     var result = std.ArrayList([]const u8).init(shell.arena.allocator());
 

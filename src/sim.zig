@@ -2135,7 +2135,6 @@ fn run_fuzz(seed: u64) !void {
 // =====================================================================
 
 const test_uuid_p1 = "11111111111111111111111111111111";
-const test_uuid_p2 = "22222222222222222222222222222222";
 const test_uuid_c1 = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 const test_uuid_c_missing = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 
@@ -2144,10 +2143,12 @@ test "search_products — empty database returns no matches" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2168,10 +2169,12 @@ test "search_products — finds matching product by name" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2198,10 +2201,12 @@ test "list_collections — empty database returns 200" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2222,10 +2227,12 @@ test "list_collections — created collection appears in list" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2252,10 +2259,12 @@ test "get_collection — missing renders not-found body (always-200)" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2279,10 +2288,12 @@ test "get_collection — happy path returns 200 with collection name" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2309,10 +2320,12 @@ test "list_orders — empty database returns 200" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2333,10 +2346,12 @@ test "page_load_login — GET /login returns 200 with form" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );
@@ -2358,10 +2373,12 @@ test "add_collection_member — product added appears in collection" {
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();
+
     var sm = StateMachine.init(&storage, 0, test_key);
     var time_sim = init_time(.{});
     var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
     defer tracer.deinit(std.testing.allocator);
+
     var server = try Server.init(
         std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
     );

@@ -1,7 +1,7 @@
 // Charge payment for an order.
 // Dispatched from create_order handler via worker.charge_payment(order_id, { amount }).
 
-import type { HandleContext } from '../../../generated/types.generated.ts';
+import type { HandleContext } from '../../../src/generated/types.generated.ts';
 
 // [worker] .charge_payment
 // id order_id
