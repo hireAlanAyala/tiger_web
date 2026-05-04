@@ -460,8 +460,11 @@ fn build_wire_frame(buf: []u8, payload: []const u8) []const u8 {
     std.mem.writeInt(u32, buf[0..4], len, .big);
     stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
 
+    // CRC pre-image is LE length + payload. See message_bus.zig send path.
+    var len_le_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le_bytes, len, .little);
     var crc = Crc32.init();
-    crc.update(buf[0..4]);
+    crc.update(&len_le_bytes);
     crc.update(buf[8..][0..payload.len]);
     std.mem.writeInt(u32, buf[4..8], crc.final(), .little);
 

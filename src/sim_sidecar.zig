@@ -250,8 +250,13 @@ fn build_wire_frame_into(buf: []u8, payload: []const u8) usize {
     std.mem.writeInt(u32, buf[0..4], len, .big);
     stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
 
+    // CRC pre-image is the LE-encoded length followed by payload, matching
+    // `shm_layout.crc_frame` and the TS sidecar's `shm_layout.crcFrame`.
+    // The wire format keeps the length BE; only the CRC pre-image is LE.
+    var len_le_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le_bytes, len, .little);
     var crc = Crc32.init();
-    crc.update(buf[0..4]);
+    crc.update(&len_le_bytes);
     crc.update(buf[8..][0..payload.len]);
     std.mem.writeInt(u32, buf[4..8], crc.final(), .little);
 
@@ -553,7 +558,9 @@ test {
 test "CRC wire frame: SimSidecar build agrees with Connection validate" {
     // Pair assertion: build_wire_frame_into (SimSidecar's encoder) must
     // produce frames that Connection.advance (the real decoder) accepts.
-    // Both hash [len BE] ++ [payload], store CRC as [LE] at offset 4.
+    // Both hash [len LE] ++ [payload] (shm_layout convention), store CRC
+    // as LE at offset 4. Wire length stays BE for compat with prior
+    // framing — only the CRC pre-image is LE.
     const payload = "test payload data";
     var buf: [128]u8 = undefined;
     const total = build_wire_frame_into(&buf, payload);
@@ -565,10 +572,14 @@ test "CRC wire frame: SimSidecar build agrees with Connection validate" {
     try std.testing.expect(std.mem.eql(u8, buf[8..][0..payload.len], payload));
 
     // Recompute CRC the same way Connection.advance does and verify match.
+    // Pre-image is LE length + payload, matching shm_layout.crc_frame and
+    // the TS sidecar's shm_layout.crcFrame.
     const stored_crc = std.mem.readInt(u32, buf[4..8], .little);
+    var len_le_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le_bytes, len, .little);
     var crc = Crc32.init();
-    crc.update(buf[0..4]); // len bytes
-    crc.update(buf[8..][0..len]); // payload bytes
+    crc.update(&len_le_bytes);
+    crc.update(buf[8..][0..len]);
     try std.testing.expectEqual(crc.final(), stored_crc);
 }
 

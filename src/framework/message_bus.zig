@@ -274,9 +274,20 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             assert(!self.send_queue.full());
 
             // Write frame header: [len: u32 BE][crc32: u32 LE]
+            //
+            // CRC pre-image is the **LE-encoded length followed by payload**,
+            // matching the codified `shm_layout.crc_frame` convention used by
+            // every other CRC site (SHM data plane, worker dispatch, TS
+            // sidecar's `shm_layout.crcFrame`). The wire format keeps the
+            // length BE for compat with prior framing, but the bytes fed to
+            // CRC are LE — this is the convention all other transports agreed
+            // on in commit c06ccf1. Earlier code here CRC'd the wire bytes
+            // (BE), which silently broke the sidecar's READY handshake.
             std.mem.writeInt(u32, message.buffer[0..4], payload_len, .big);
+            var len_le_bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_le_bytes, payload_len, .little);
             var crc = Crc32.init();
-            crc.update(message.buffer[0..4]);
+            crc.update(&len_le_bytes);
             crc.update(message.buffer[frame_header_size..][0..payload_len]);
             std.mem.writeInt(u32, message.buffer[4..8], crc.final(), .little);
 
@@ -417,11 +428,16 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
                 const total = frame_header_size + len;
                 if (self.recv_pos - frame_start < total) return;
 
-                // Validate CRC-32 (covers len + payload, stored as little-endian).
+                // Validate CRC-32. CRC pre-image is **LE-encoded length +
+                // payload** to match `shm_layout.crc_frame` and the TS
+                // sidecar's `shm_layout.crcFrame`. See the matching comment
+                // in the send path above for the convention rationale.
                 assert(frame_start + total <= buf_max);
                 const stored_crc = std.mem.readInt(u32, buf[frame_start + 4 ..][0..4], .little);
+                var len_le_bytes: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_le_bytes, len, .little);
                 var crc = Crc32.init();
-                crc.update(buf[frame_start..][0..4]);
+                crc.update(&len_le_bytes);
                 crc.update(buf[frame_start + 8 ..][0 .. total - 8]);
                 if (crc.final() != stored_crc) {
                     self.terminate(.shutdown, .crc_error);
@@ -1019,8 +1035,11 @@ fn test_build_frame(buf: []u8, payload: []const u8) []const u8 {
     std.mem.writeInt(u32, buf[0..4], len, .big);
     stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
 
+    // CRC pre-image is LE-encoded length + payload (shm_layout convention).
+    var len_le_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le_bytes, len, .little);
     var crc = Crc32.init();
-    crc.update(buf[0..4]);
+    crc.update(&len_le_bytes);
     crc.update(buf[8..][0..payload.len]);
     std.mem.writeInt(u32, buf[4..8], crc.final(), .little);
 
@@ -1389,10 +1408,12 @@ test "Connection: send_message zero-copy path" {
     try testing.expectEqual(@as(u32, payload.len), recv_len);
     try testing.expectEqualSlices(u8, payload, read_buf[8..][0..payload.len]);
 
-    // Verify CRC.
+    // Verify CRC. Pre-image is LE length + payload (shm_layout convention).
     const stored_crc = std.mem.readInt(u32, read_buf[4..8], .little);
+    var len_le_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le_bytes, @as(u32, payload.len), .little);
     var crc = Crc32.init();
-    crc.update(read_buf[0..4]);
+    crc.update(&len_le_bytes);
     crc.update(read_buf[8..][0..payload.len]);
     try testing.expectEqual(crc.final(), stored_crc);
 
