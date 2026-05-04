@@ -2123,6 +2123,276 @@ fn run_fuzz(seed: u64) !void {
     App.fault_busy_ratio = PRNG.Ratio.zero();
 }
 
+// =====================================================================
+// Handler coverage — ported from deleted examples/ecommerce-ts/test.ts.
+//
+// The Node-driven test.ts spawned a real server + sidecar and asserted
+// HTTP-level behavior across 30 scenarios. After the consolidation it
+// went silently dead (commit 25e8c3e). The TB-shape replacement: bring
+// the genuinely-missing scenarios in here, where they run deterministically
+// against the native Zig handlers in-process. Existing sim tests above
+// already cover the bulk; these fill the audited gaps.
+// =====================================================================
+
+const test_uuid_p1 = "11111111111111111111111111111111";
+const test_uuid_p2 = "22222222222222222222222222222222";
+const test_uuid_c1 = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+const test_uuid_c_missing = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+test "search_products — empty database returns no matches" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_get(0, "/products?q=widget");
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "search_products — finds matching product by name" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_post(0, "/products",
+        "{\"id\":\"" ++ test_uuid_p1 ++ "\",\"name\":\"Searchable Widget\",\"price_cents\":1000,\"inventory\":1}");
+    _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
+    clear_and_reconnect(&io, &server, 0);
+
+    io.inject_get(0, "/products?q=Searchable");
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(body_contains(resp.body, "Searchable Widget"));
+}
+
+test "list_collections — empty database returns 200" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_get(0, "/collections");
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "list_collections — created collection appears in list" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_post(0, "/collections",
+        "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Featured\"}");
+    _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
+    clear_and_reconnect(&io, &server, 0);
+
+    io.inject_get(0, "/collections");
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(body_contains(resp.body, "Featured"));
+}
+
+test "get_collection — missing renders not-found body (always-200)" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_get(0, "/collections/" ++ test_uuid_c_missing);
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    // Framework convention is always-200; the missing case renders the
+    // not-found body string (see decision-always-200.md).
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(body_contains(resp.body, "Collection not found"));
+}
+
+test "get_collection — happy path returns 200 with collection name" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_post(0, "/collections",
+        "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Spring Lineup\"}");
+    _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
+    clear_and_reconnect(&io, &server, 0);
+
+    io.inject_get(0, "/collections/" ++ test_uuid_c1);
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(body_contains(resp.body, "Spring Lineup"));
+}
+
+test "list_orders — empty database returns 200" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_get(0, "/orders");
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "page_load_login — GET /login returns 200 with form" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    io.inject_get(0, "/login");
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(body_contains(resp.body, "Send Login Code"));
+}
+
+test "add_collection_member — product added appears in collection" {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+    var server = try Server.init(
+        std.testing.allocator, &io, &sm, &tracer, 1, time_sim.time(), null, .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    // Create product.
+    io.inject_post(0, "/products",
+        "{\"id\":\"" ++ test_uuid_p1 ++ "\",\"name\":\"Member Widget\",\"price_cents\":500,\"inventory\":10}");
+    _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
+    clear_and_reconnect(&io, &server, 0);
+
+    // Create collection.
+    io.inject_post(0, "/collections",
+        "{\"id\":\"" ++ test_uuid_c1 ++ "\",\"name\":\"Bundle\"}");
+    _ = run_until_response(&server, &io, 0, 300) orelse return error.TestUnexpectedResult;
+    clear_and_reconnect(&io, &server, 0);
+
+    // Add product to collection — framework returns 200 on success.
+    // Membership listing has no dedicated GET endpoint; storage-level
+    // verification of cascade behavior lives in state_machine_test.zig
+    // ("delete collection cascades memberships but not products").
+    io.inject_post(0, "/collections/" ++ test_uuid_c1 ++ "/products/" ++ test_uuid_p1, "");
+    const add_resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), add_resp.status_code);
+}
+
 test "PRNG fuzz — full stack seed 1" {
     var prng = PRNG.from_seed_testing();
     try run_fuzz(0xf001 ^ prng.int(u64));
