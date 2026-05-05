@@ -423,7 +423,10 @@ pub const SqliteStorage = struct {
                 mapping_built = true;
             }
             assert(result.len < max);
-            result.items[result.len] = read_row_mapped(T, stmt, mapping);
+            // Write directly into the bounded list's slot — no stack
+            // temporary, no value-copy. TB analog: scan_lookup.zig:189
+            // (`object_buffer[i] = object.*`).
+            read_row_mapped_into(T, stmt, mapping, &result.items[result.len]);
             result.len += 1;
         }
         return result;
@@ -820,24 +823,44 @@ pub const SqliteStorage = struct {
     }
 
     /// Read a single row using a precomputed column→field mapping.
+    /// Returns by value — `query`'s callers (e.g.,
+    /// `prefetched.product = storage.query(...)`) let the compiler apply
+    /// NRVO, constructing T directly in the caller's slot. Switching this
+    /// path to write-through-pointer measured 20% slower at native
+    /// ReleaseFast point-read on 2026-05-05 — the explicit stack temp
+    /// defeated NRVO. For struct-field destinations (the `query_all`
+    /// hot path), use `read_row_mapped_into` instead.
     fn read_row_mapped(comptime T: type, stmt: *c.sqlite3_stmt, mapping: ColumnMappingType(T)) T {
-        // Use undefined, not zeroes — enum fields may not have a zero value.
-        // Every field is overwritten by the column mapping (guaranteed by
-        // build_column_mapping's pigeonhole check).
+        // undefined, not zeroes — enum fields may not have a zero value.
+        // build_column_mapping's pigeonhole check guarantees every field
+        // is overwritten exactly once.
         var result: T = undefined;
-        const fields = @typeInfo(T).@"struct".fields;
+        read_row_mapped_into(T, stmt, mapping, &result);
+        return result;
+    }
 
+    /// Write a single row directly into a caller-owned slot — mirrors TB's
+    /// `lsm/scan_lookup.zig:189` (`object_buffer[i] = object.*`). Used by
+    /// `query_all` so each row goes straight into `result.items[i]` with
+    /// no stack temporary; NRVO doesn't reach struct-field destinations,
+    /// so the explicit destination pointer is the only way to avoid the
+    /// per-row copy at the SQLite→bounded-list boundary.
+    inline fn read_row_mapped_into(
+        comptime T: type,
+        stmt: *c.sqlite3_stmt,
+        mapping: ColumnMappingType(T),
+        dest: *T,
+    ) void {
+        const fields = @typeInfo(T).@"struct".fields;
         for (0..fields.len) |col_idx| {
             const col: c_int = @intCast(col_idx);
             const field_idx = mapping[col_idx];
             inline for (fields, 0..) |_, fi| {
                 if (fi == field_idx) {
-                    @field(result, fields[fi].name) = read_column(fields[fi].type, stmt, col);
+                    @field(dest, fields[fi].name) = read_column(fields[fi].type, stmt, col);
                 }
             }
         }
-
-        return result;
     }
 
     /// Read a single column value, dispatching on Zig type.
