@@ -366,8 +366,37 @@ const HANDLER_WARN_MS = 100;
 // production stays fast; debug builds keep the warning.
 const _handlerTimingEnabled = process.env.TIGER_HANDLER_TIMING === "1";
 
+// Per-stage budget profiling — env-gated. Aggregates per-stage timing
+// across requests and dumps a breakdown periodically. Off by default
+// because each stage marker is a `performance.now()` syscall.
+const _budgetProfileEnabled = process.env.TIGER_BUDGET_PROFILE === "1";
+const _budgetSampleEvery = 10000; // dump every N requests
+const _budget = {
+  count: 0,
+  parseCallNs: 0,
+  handleNs: 0,
+  renderNs: 0,
+  buildResultNs: 0,
+  totalNs: 0,
+};
+
+function _budgetReport() {
+  const n = _budget.count;
+  if (n === 0) return;
+  const us = (ns: number) => (ns / n / 1000).toFixed(2);
+  process.stderr.write(
+    `[budget] ${n} reqs avg µs:` +
+      ` parseCall=${us(_budget.parseCallNs)}` +
+      ` handle=${us(_budget.handleNs)}` +
+      ` render=${us(_budget.renderNs)}` +
+      ` buildResult=${us(_budget.buildResultNs)}` +
+      ` total=${us(_budget.totalNs)}\n`,
+  );
+}
+
 function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
+  const t0 = _budgetProfileEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
@@ -422,6 +451,7 @@ function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
   }
 
   const mod = modules[opName];
+  const t1 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Handle phase — reuse write array and dispatch list.
   _writes.length = 0;
@@ -442,6 +472,7 @@ function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
       else if (sa === "clear") sessionAction = 2;
     }
   }
+  const t2 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Render phase — reuse pre-allocated ctx.
   let html = "";
@@ -451,6 +482,7 @@ function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
     rc.body = body; rc.prefetched = prefetched;
     html = mod.render(rc) || "";
   }
+  const t3 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Build RESULT directly into pre-allocated buffer.
   // Layout: [tag:1][request_id:4 BE][flag:1][status_len:2 BE][status][session:1][write_count:1][writes...][dispatch_count:1][dispatches...][html]
@@ -516,6 +548,18 @@ function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
     if (elapsed > HANDLER_WARN_MS) {
       console.warn(`[shm] slow handler: ${opName} took ${elapsed.toFixed(1)}ms (warn threshold: ${HANDLER_WARN_MS}ms)`);
     }
+  }
+
+  if (_budgetProfileEnabled) {
+    const t4 = performance.now();
+    // Convert ms (performance.now) to ns for accumulation precision.
+    _budget.parseCallNs += (t1 - t0) * 1e6;
+    _budget.handleNs += (t2 - t1) * 1e6;
+    _budget.renderNs += (t3 - t2) * 1e6;
+    _budget.buildResultNs += (t4 - t3) * 1e6;
+    _budget.totalNs += (t4 - t0) * 1e6;
+    _budget.count++;
+    if (_budget.count % _budgetSampleEvery === 0) _budgetReport();
   }
 
   return _resultBuf.subarray(0, rpos);
