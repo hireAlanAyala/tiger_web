@@ -184,6 +184,21 @@ console.log("[shm] polling started");
 const _resultBuf = new Uint8Array(FRAME_MAX);
 const _resultDv = new DataView(_resultBuf.buffer);
 
+// Pre-allocated 2-RT route_prefetch payload buffer — reused across calls.
+// `dispatchRoutePrefetch` writes the route+queries+keys payload into this
+// buffer, then calls `buildResult` which copies it into `_resultBuf` at
+// offset 6 and returns a slice. Earlier shape allocated `new Uint8Array(
+// FRAME_MAX)` on EVERY 2-RT request — a 256KB heap allocation per call,
+// the largest single per-request cost in the TS sidecar. Reusing matches
+// the 1-RT path's discipline (`_resultBuf` line above).
+const _routePayloadBuf = new Uint8Array(FRAME_MAX - 6);
+const _routePayloadDv = new DataView(_routePayloadBuf.buffer);
+
+// Module-level constants hoisted out of dispatchRoutePrefetch hot path.
+// Earlier shape allocated `["get", "put", "post", "delete"]` on every
+// 2-RT request.
+const _methodNames = ["get", "put", "post", "delete"] as const;
+
 function buildResult(requestId: number, flag: number, data: Uint8Array): Uint8Array {
   _resultBuf[0] = 0x11; // RESULT tag
   _resultDv.setUint32(1, requestId, false);
@@ -208,10 +223,10 @@ function dispatchRoutePrefetch(requestId: number, args: Uint8Array): Uint8Array 
   const body = _decoder.decode(args.subarray(pos, pos + bodyLen));
 
   // --- Route phase ---
-  const methods = ["get", "put", "post", "delete"];
-  const methodStr = methods[method] || "get";
+  const methodStr = _methodNames[method] || "get";
   const queryIdx = path.indexOf("?");
   const queryString = queryIdx >= 0 ? path.slice(queryIdx + 1) : "";
+  // Skip URLSearchParams allocation when no query string — most requests.
   const queryParams = queryString ? new URLSearchParams(queryString) : null;
 
   let routeResult: any = null;
@@ -291,8 +306,12 @@ function dispatchRoutePrefetch(requestId: number, args: Uint8Array): Uint8Array 
   const idHex = (routeResult.id || "0".repeat(32)).replace(/-/g, "").padStart(32, "0");
   const bodyJson = _encoder.encode(JSON.stringify(routeResult.body || parsedBody));
 
-  const buf = new Uint8Array(FRAME_MAX);
-  const bufDv = new DataView(buf.buffer);
+  // Reuse the module-level payload buffer instead of allocating
+  // `new Uint8Array(FRAME_MAX)` per request. See `_routePayloadBuf`
+  // declaration for rationale (the largest single per-request cost
+  // in the TS sidecar before this change).
+  const buf = _routePayloadBuf;
+  const bufDv = _routePayloadDv;
   let rpos = 0;
 
   // Operation + id
@@ -341,8 +360,14 @@ function dispatchRoutePrefetch(requestId: number, args: Uint8Array): Uint8Array 
 // Not a hard kill (can't abort synchronous JS), but alerts the developer.
 const HANDLER_WARN_MS = 100;
 
+// Gate `performance.now()` calls behind a debug flag — two clock reads
+// per request is a syscall-class cost that always fires for a warning
+// that almost never triggers. Match the cheap-by-default discipline:
+// production stays fast; debug builds keep the warning.
+const _handlerTimingEnabled = process.env.TIGER_HANDLER_TIMING === "1";
+
 function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
-  const startTime = performance.now();
+  const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
@@ -484,10 +509,13 @@ function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
   if (rpos > FRAME_MAX) throw new Error(`RESULT frame overflow: ${rpos} > ${FRAME_MAX}`);
 
   // Handler timing warning — alerts developer to slow handlers that
-  // could cause server-side timeouts and abandoned slots.
-  const elapsed = performance.now() - startTime;
-  if (elapsed > HANDLER_WARN_MS) {
-    console.warn(`[shm] slow handler: ${opName} took ${elapsed.toFixed(1)}ms (warn threshold: ${HANDLER_WARN_MS}ms)`);
+  // could cause server-side timeouts and abandoned slots. Only when
+  // TIGER_HANDLER_TIMING=1; production sidecar skips both clock reads.
+  if (_handlerTimingEnabled) {
+    const elapsed = performance.now() - startTime;
+    if (elapsed > HANDLER_WARN_MS) {
+      console.warn(`[shm] slow handler: ${opName} took ${elapsed.toFixed(1)}ms (warn threshold: ${HANDLER_WARN_MS}ms)`);
+    }
   }
 
   return _resultBuf.subarray(0, rpos);
