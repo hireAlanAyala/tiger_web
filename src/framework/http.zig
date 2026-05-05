@@ -85,9 +85,58 @@ pub fn parse_request(buf: []const u8) ParseResult {
     const version_str = after_method[path_end + 1 ..];
     const is_http10 = std.mem.eql(u8, version_str, "HTTP/1.0");
 
+    // Single-pass header walk. Earlier shape ran four full
+    // `find_header_value` scans (Connection, Content-Length, Cookie,
+    // Datastar-Request), each restarting from the top of the headers
+    // and per-line indexOf("\r\n") + indexOf(":") + ascii compare.
+    // Profile attributed ~26% of native tick time to parse_request,
+    // ~17% specifically to find_header_value. Walk once, dispatch per
+    // line by length-then-name, capture all four interesting values
+    // in the same pass.
+    var conn_value: ?[]const u8 = null;
+    var content_length_value: ?[]const u8 = null;
+    var cookie_value: ?[]const u8 = null;
+    var datastar_value: ?[]const u8 = null;
+    {
+        var pos: usize = request_line_end + 2;
+        while (pos < headers.len) {
+            const rest = headers[pos..];
+            const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse break;
+            if (line_end == 0) break; // empty line — defensive; trailing \r\n
+            const line = rest[0..line_end];
+            pos += line_end + 2;
+
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const hdr_name = line[0..colon];
+            var val = line[colon + 1 ..];
+            while (val.len > 0 and val[0] == ' ') val = val[1..];
+
+            // Length-first dispatch: ascii compare runs only when the
+            // length matches a header we care about. Skips the vast
+            // majority of header lines (Host, User-Agent, Accept, etc.)
+            // after a single integer comparison.
+            switch (hdr_name.len) {
+                10 => {
+                    if (ascii_eql_ignore_case(hdr_name, "Connection")) conn_value = val;
+                },
+                6 => {
+                    if (ascii_eql_ignore_case(hdr_name, "Cookie")) cookie_value = val;
+                },
+                14 => {
+                    if (ascii_eql_ignore_case(hdr_name, "Content-Length"))
+                        content_length_value = val;
+                },
+                16 => {
+                    if (ascii_eql_ignore_case(hdr_name, "Datastar-Request"))
+                        datastar_value = val;
+                },
+                else => {},
+            }
+        }
+    }
+
     // Determine keep_alive based on HTTP version and Connection header.
     const keep_alive = blk: {
-        const conn_value = find_header_value(headers, "Connection");
         if (conn_value) |val| {
             if (ascii_eql_ignore_case(val, "close")) break :blk false;
             if (ascii_eql_ignore_case(val, "keep-alive")) break :blk true;
@@ -96,8 +145,11 @@ pub fn parse_request(buf: []const u8) ParseResult {
         break :blk !is_http10;
     };
 
-    // Parse Content-Length from headers.
-    const content_length = find_content_length(headers) orelse 0;
+    // Parse Content-Length from headers (already extracted above).
+    const content_length: u32 = if (content_length_value) |v|
+        std.fmt.parseInt(u32, v, 10) catch 0
+    else
+        0;
 
     // Validate method/body constraints.
     switch (method) {
@@ -123,11 +175,11 @@ pub fn parse_request(buf: []const u8) ParseResult {
 
     // Extract identity cookie value (if present).
     const identity_cookie = blk: {
-        const cookie_value = find_header_value(headers, "Cookie") orelse break :blk null;
+        const cv = cookie_value orelse break :blk null;
         const needle = auth.cookie_name ++ "=";
-        const needle_pos = std.mem.indexOf(u8, cookie_value, needle) orelse break :blk null;
+        const needle_pos = std.mem.indexOf(u8, cv, needle) orelse break :blk null;
         const val_start = needle_pos + needle.len;
-        const remaining = cookie_value[val_start..];
+        const remaining = cv[val_start..];
         // Value extends to ';' or end of string.
         const val_end = std.mem.indexOf(u8, remaining, ";") orelse remaining.len;
         // Trim trailing whitespace.
@@ -138,10 +190,10 @@ pub fn parse_request(buf: []const u8) ParseResult {
     };
 
     // Detect Datastar-Request: true header.
-    const is_datastar_request = blk: {
-        const val = find_header_value(headers, "Datastar-Request") orelse break :blk false;
-        break :blk ascii_eql_ignore_case(val, "true");
-    };
+    const is_datastar_request = if (datastar_value) |val|
+        ascii_eql_ignore_case(val, "true")
+    else
+        false;
 
     return .{ .complete = .{
         .method = method,
@@ -172,34 +224,6 @@ fn parse_method(s: []const u8) ?Method {
     if (std.mem.eql(u8, s, "POST")) return .post;
     if (std.mem.eql(u8, s, "DELETE")) return .delete;
     return null;
-}
-
-/// Find a header's value by name (case-insensitive).
-/// Returns the trimmed value or null if the header is not present.
-fn find_header_value(headers: []const u8, name: []const u8) ?[]const u8 {
-    var pos: usize = 0;
-    while (pos < headers.len) {
-        const line_end = std.mem.indexOf(u8, headers[pos..], "\r\n") orelse break;
-        const line = headers[pos..][0..line_end];
-        pos += line_end + 2;
-
-        const colon = std.mem.indexOf(u8, line, ":") orelse continue;
-        const hdr_name = line[0..colon];
-
-        if (hdr_name.len != name.len) continue;
-        if (!ascii_eql_ignore_case(hdr_name, name)) continue;
-
-        // Trim leading whitespace from value.
-        var val = line[colon + 1 ..];
-        while (val.len > 0 and val[0] == ' ') val = val[1..];
-        return val;
-    }
-    return null;
-}
-
-fn find_content_length(headers: []const u8) ?u32 {
-    const val = find_header_value(headers, "Content-Length") orelse return null;
-    return std.fmt.parseInt(u32, val, 10) catch return null;
 }
 
 fn ascii_eql_ignore_case(a: []const u8, b: []const u8) bool {
