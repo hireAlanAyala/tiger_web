@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
+const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.connection));
 
@@ -103,7 +104,7 @@ pub fn ConnectionType(comptime IO: type) type {
         pub fn on_accept(conn: *Connection, fd: IO.fd_t) void {
             assert(conn.state == .free);
             assert(fd > 0);
-            defer conn.invariants();
+            defer if (constants.verify) conn.invariants();
 
             log.debug("connection assigned fd={d}", .{fd});
             conn.fd = fd;
@@ -156,7 +157,7 @@ pub fn ConnectionType(comptime IO: type) type {
         fn recv_callback(ctx: *anyopaque, result: i32) void {
             const conn: *Connection = @ptrCast(@alignCast(ctx));
             assert(conn.state == .receiving);
-            defer conn.invariants();
+            defer if (constants.verify) conn.invariants();
 
             stdx.maybe(result <= 0);
             if (result <= 0) {
@@ -295,7 +296,7 @@ pub fn ConnectionType(comptime IO: type) type {
         fn send_callback(ctx: *anyopaque, result: i32) void {
             const conn: *Connection = @ptrCast(@alignCast(ctx));
             assert(conn.state == .sending);
-            defer conn.invariants();
+            defer if (constants.verify) conn.invariants();
 
             stdx.maybe(result <= 0);
             if (result <= 0) {

@@ -21,8 +21,20 @@ const assert = std.debug.assert;
 
 const build_options = @import("build_options");
 
-/// Extra runtime checks (TB pattern). Enabled in Debug/ReleaseSafe.
-pub const verify = std.debug.runtime_safety;
+/// Extra paranoia assertions — `if (constants.verify) { ... }` guards.
+/// Matches TB's `constants.zig:780` semantics exactly:
+///   - Default: ON in Debug, OFF in ReleaseSafe/ReleaseFast
+///   - Override: -Dconfig_verify=true (used by fuzz/sim/integration builds)
+///
+/// This is the discipline that lets a safety-first framework ship
+/// ReleaseSafe at production throughput. Cheap scalar asserts always run;
+/// expensive O(N) walks (`defer self.invariants()`, `pipeline.verify()`,
+/// `list.contains(...)`) are gated by this flag. Earlier tiger-web defined
+/// `verify = std.debug.runtime_safety`, which left ReleaseSafe running all
+/// paranoia checks unconditionally — a 73% throughput cost vs ReleaseFast.
+/// TB's pattern recovers most of that without sacrificing fuzz-mode
+/// correctness coverage.
+pub const verify = build_options.config_verify;
 
 pub const sidecar_enabled: bool = build_options.sidecar_enabled;
 pub const sidecar_count: u8 = build_options.sidecar_count;

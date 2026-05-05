@@ -350,6 +350,39 @@ Three layers, each with a different trust model:
 - **`defer self.invariants()`** in tick loops to cross-check structural invariants after every tick
 - **IO callbacks assert expected state** before updating it
 
+### Cost discipline (TB pattern, formalized 2026-05-05)
+
+Assertions divide into two cost classes. Production performance hangs on respecting the split.
+
+**Cheap, unconditional asserts** — scalar comparisons, struct-field reads, enum equality. These run in every build mode. TB's `vsr/replica.zig` (12K lines, 1586 asserts, 1M+ tx/s) is entirely this shape:
+
+```zig
+assert(header.command == .prepare);
+assert(header.op <= self.op_prepare_max());
+assert(self.view > self.log_view);
+```
+
+Tiger-web's hot-path asserts must follow the same pattern. **No `std.mem.eql`, `std.mem.indexOf`, `list.contains`, or function calls inside an unconditional `assert()`.** If the check needs O(N) work, it's not cheap-by-construction.
+
+**Expensive paranoia, gated by `constants.verify`** — invariants that walk state, copy bytes, or call non-trivial functions. These run only when explicitly enabled:
+
+```zig
+if (constants.verify) assert(!list.contains(node));
+if (constants.verify) pipeline.verify();
+defer if (constants.verify) self.invariants();
+```
+
+`constants.verify` is build-time:
+- Default OFF in ReleaseSafe, ReleaseFast.
+- Default ON in Debug.
+- `-Dconfig_verify=true` opts in for fuzz, sim, integration tests.
+
+This is the discipline that lets TB ship ReleaseSafe in production at 1M+ tx/s. Cheap asserts catch programming bugs; expensive paranoia catches structural corruption only when CI is paying for it. Earlier tiger-web tied `verify` to `std.debug.runtime_safety`, which made ReleaseSafe pay 73% throughput cost vs ReleaseFast — that was a port-discipline gap, not a TB pattern.
+
+**`defer self.invariants()` belongs gated.** Even if the body looks cheap, the defer call site doesn't free in optimized builds without effort. TB's `replica.zig` has *one* such site in the entire 12K-line file. If your file has more than a few, audit each — either the body is invariant-shaped (then gate it, since walks must be conditional) or it's defensive-code-shaped (then the asserts inside should move to the actual mutation point, not a centralized walker).
+
+**Per-request budget.** A handler that fires 50 asserts per request at 20K rps evaluates 1M conditions per second. At 5ns per assert, that's 5% of CPU just on asserts. Audit hot paths: if the same invariant is checked at the boundary, by the type system, and again later in the call chain, drop the redundant ones.
+
 ## Logging (TigerBeetle Style)
 
 Use `std.log.scoped(.module_name)` per file. Log at **boundaries** (init, shutdown, state transitions, errors), never in hot paths. If a hot path needs visibility, batch and aggregate — log the count after the loop.

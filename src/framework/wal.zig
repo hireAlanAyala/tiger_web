@@ -555,7 +555,7 @@ pub fn WalType(comptime Operation: type) type {
         ) void {
             assert(wal.op > 0);
             assert(!wal.disabled);
-            defer wal.invariants();
+            defer if (constants.verify) wal.invariants();
 
             const body_len = section_a.len + section_b.len;
             const entry_len: u32 = @intCast(@sizeOf(EntryHeader) + body_len);

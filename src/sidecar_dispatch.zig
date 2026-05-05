@@ -303,7 +303,7 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
 
         /// Process a received frame — route to entry by request_id.
         pub fn on_frame(self: *SidecarDispatch, frame: []const u8) void {
-            defer self.invariants();
+            defer if (cs.verify) self.invariants();
 
             log.debug(
                 "on_frame: len={d} tag=0x{x:0>2}",

@@ -395,7 +395,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// buffer, retried when resources free up.
         fn try_dispatch(server: *Server, conn: *Connection) void {
             assert(conn.state == .ready);
-            defer server.invariants();
+            defer if (constants.verify) server.invariants();
 
             // Sidecar-readiness gating. Three cases:
             //   a) Any sidecar is READY → fall through to dispatch.
@@ -523,7 +523,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) bool {
             assert(path.len > 0);
             assert(entry.stage == .free);
-            defer server.invariants();
+            defer if (constants.verify) server.invariants();
 
             const message = @import("../message.zig");
             const route_result = native_route(method, path) orelse return false;
@@ -1379,7 +1379,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.listen_fd > 0);
             server.tick_count +%= 1;
             server.time.tick();
-            defer server.invariants();
+            defer if (constants.verify) server.invariants();
 
             if (App.sidecar_enabled) {
                 server.sidecar_bus.tick_connections();

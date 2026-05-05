@@ -36,6 +36,7 @@ const stdx = @import("stdx");
 const maybe = stdx.maybe;
 const RingBufferType = stdx.RingBufferType;
 const MessagePoolType = @import("message_pool.zig").MessagePoolType;
+const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.message_bus));
 
@@ -215,7 +216,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         ) void {
             assert(self.state == .closed);
             assert(self.recv_message == null);
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.io = io;
             self.pool = pool;
@@ -268,7 +269,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
                 self.pool.unref(message);
                 return;
             }
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             assert(payload_len <= frame_max);
             assert(!self.send_queue.full());
@@ -302,7 +303,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         pub fn suspend_recv(self: *Connection) void {
             assert(self.state == .connected);
             assert(!self.recv_suspended);
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.recv_suspended = true;
         }
@@ -312,7 +313,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         pub fn resume_recv(self: *Connection) void {
             assert(self.state == .connected);
             assert(self.recv_suspended);
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.recv_suspended = false;
             self.try_drain_recv();
@@ -334,7 +335,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         ) void {
             if (self.state == .terminating) return;
             assert(self.state != .closed);
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.close_reason = reason;
             if (how == .shutdown) {
@@ -378,7 +379,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
 
         fn recv_callback(ctx: *anyopaque, result: i32) void {
             const self: *Connection = @ptrCast(@alignCast(ctx));
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.recv_submitted = false;
 
@@ -545,7 +546,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
 
         fn send_callback(ctx: *anyopaque, result: i32) void {
             const self: *Connection = @ptrCast(@alignCast(ctx));
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.send_submitted = false;
 
@@ -588,7 +589,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             assert(self.state == .terminating);
             assert(!self.recv_submitted);
             assert(!self.send_submitted);
-            defer self.invariants();
+            defer if (constants.verify) self.invariants();
 
             self.recv_submitted = true;
             self.send_submitted = true;

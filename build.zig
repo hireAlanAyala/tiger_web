@@ -159,11 +159,24 @@ pub fn build(b: *std.Build) void {
         "pipeline-slots",
         "Number of concurrent pipeline slots (default = sidecar-count)",
     ) orelse sidecar_count;
+    // Match TigerBeetle's `build.zig` config_verify pattern. Default OFF in
+    // ReleaseSafe and ReleaseFast, ON in Debug; opt in via -Dconfig_verify=true
+    // for fuzz/sim runs that want the paranoia checks active. This is the
+    // discipline that lets TB ship ReleaseSafe in production at high
+    // throughput — cheap scalar asserts always run; expensive O(N) paranoia
+    // (defer self.invariants(), full-pipeline verify) is gated.
+    const config_verify = b.option(
+        bool,
+        "config_verify",
+        "Enable extra paranoia assertions (gated via constants.verify)",
+    ) orelse (optimize == .Debug);
+
     const build_options = b.addOptions();
     build_options.addOption(bool, "sidecar_enabled", sidecar_enabled);
     build_options.addOption(bool, "skip_native_routes", false);
     build_options.addOption(u8, "sidecar_count", sidecar_count);
     build_options.addOption(u8, "pipeline_slots", pipeline_slots);
+    build_options.addOption(bool, "config_verify", config_verify);
 
     // --- Main executable ---
     const exe = b.addExecutable(.{
@@ -243,6 +256,8 @@ pub fn build(b: *std.Build) void {
     sidecar_sim_options.addOption(bool, "skip_native_routes", false);
     sidecar_sim_options.addOption(u8, "sidecar_count", 2);
     sidecar_sim_options.addOption(u8, "pipeline_slots", 2);
+    // sim tests always opt in to paranoia checks regardless of -Dconfig_verify.
+    sidecar_sim_options.addOption(bool, "config_verify", true);
 
     const sidecar_sim = b.addTest(.{
         .root_source_file = b.path("src/sim_sidecar.zig"),
@@ -290,6 +305,7 @@ pub fn build(b: *std.Build) void {
     focus_build_options.addOption(bool, "skip_native_routes", true);
     focus_build_options.addOption(u8, "sidecar_count", 1);
     focus_build_options.addOption(u8, "pipeline_slots", 4);
+    focus_build_options.addOption(bool, "config_verify", config_verify);
 
     // Cross-compile native addon for all platforms before building focus,
     // so @embedFile can find the platform-specific shm.node binary.
