@@ -125,7 +125,15 @@ fn build_native_addon(b: *std.Build) *std.Build.Step {
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // Match TigerBeetle's `build.zig:100`: prefer ReleaseSafe when no
+    // -Doptimize is given. Empty `.{}` here defaults to Debug, which
+    // produces benchmark measurements 60-270% slower than production —
+    // a footgun that surfaced as a phantom 5x sidecar regression on
+    // 2026-05-04. Production runs ReleaseSafe (asserts engaged); benches
+    // should measure that posture by default. Pass -Doptimize=Debug for
+    // development with stack traces; -Doptimize=ReleaseFast for
+    // max-throughput "theoretical ceiling" measurements.
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
     const print_exe = b.option(
         bool,
         "print-exe",

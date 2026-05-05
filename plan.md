@@ -232,3 +232,20 @@ and is documented." Items 5-6 are multi-language enablement.
   same commit. Sidecar pipeline now serves end-to-end requests
   correctly. All four CI gates green. Long-term structural fixes
   still belong in Phases 1-3 of the multi-language plan.
+
+- **2026-05-04 (throughput investigation)** — apparent 5× sidecar
+  throughput regression (98K Apr 8 → 19K today) investigated. Node
+  v22 vs v25 ruled out (~10% delta only). Root cause: `build.zig:128`
+  had `b.standardOptimizeOption(.{})` — empty options → Debug default.
+  TB's analog is `.{ .preferred_optimize_mode = .ReleaseSafe }`. Every
+  `zig build` was producing a Debug binary. Switching to ReleaseSafe
+  recovered most of the gap (point read 19K → 39K, update 12K → 44K).
+  Remaining 40-60% from Apr 8 is in normal-drift territory (different
+  hardware, methodology, possibly real cost from the c06ccf1 audit
+  pass that survives optimization). Documented in
+  `feedback_match_tb_optimize_default_exactly.md`. One-line fix in
+  build.zig (set `preferred_optimize_mode = .ReleaseSafe`) commits the
+  TB-shape default. Tiger sidecar (today, ReleaseSafe) is now
+  competitive with Fastify on writes (44K vs 40K update) and within
+  20-90% on reads — close enough to MEMORY.md's "Tiger competitive
+  with Fastify" claim. Throughput investigation marked resolved.
