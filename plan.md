@@ -49,44 +49,52 @@ Status: ✅ fixed | 🔧 in progress | 🔴 open | 🟡 deferred
 
 ### Open
 
-- 🔴 **`GET /products` returns `charge_payment` handler's output**
-  (`<div>Payment confirmed for order ...</div>`). Discovered while
-  testing post-CRC-fix sidecar throughput. The dispatch table is
-  routing `list_products` to the wrong handler under at least some
-  conditions. Not yet root-caused. **P0 for sidecar pipeline correctness.**
+(none — both former open bugs are fixed in commit c8610e6.)
 
-  *Reproduction:* start sidecar mode (`focus dev` or manual tiger-web +
-  sidecar), seed a product via `POST /products`, then `curl
-  http://localhost:3001/products`. Returns charge_payment HTML body.
+### Fixed (continuation of the same session)
 
-  *Hypothesis to test:* operation enum value or dispatch index lookup
-  is off by one or aliased. Compare `src/generated/operations.generated.zig`
-  against `examples/ecommerce-ts/focus/operations.generated.zig` —
-  enum ordinals may have drifted between the two manifests.
+- ✅ **`GET /products` returned `charge_payment` handler's output.**
+  Root cause: `src/generated/operations.json` and
+  `examples/ecommerce-ts/focus/operations.json` had different ordinal
+  assignments for the same operation names (StringHashMap iteration
+  order is non-deterministic, and each manifest was first scanned at
+  different times). tiger-web sent native ordinals on the wire; TS
+  sidecar dispatched using ecommerce-ts ordinals. Same byte meant
+  different ops.
 
-- 🔴 **`create_order.ts` 2-RT capture broken — `Cannot read properties
-  of undefined (reading 'length')` on `items.length` under load.**
-  Root cause: TS sidecar's prefetch capture mechanism uses regex
-  on `mod.prefetch.toString()` to extract return-key names. The
-  regex matches `return { ... }` (object literal) but NOT `return queries;`
-  (variable form). create_order's prefetch returns a variable
-  populated in a loop with template-string keys (`product_${i}`),
-  triggering the regex miss. Result: `capturedKeys` empty, `prefetched`
-  empty, handler reads `undefined.length`.
+  Pragmatic fix in **commit c8610e6**: copied native operations.json
+  into ecommerce-ts/focus/. Both registries now agree on shared ops.
+  Long-term fix is Phase 1 of the multi-language plan (stable
+  cross-manifest enum or name-on-wire).
 
-  *Compounding:* the prefetch is `async` and uses `await` — even if
-  the regex matched, the synchronous capture path wouldn't observe
-  the `db.query` calls that happen inside the awaited Promise.
+- ✅ **`assert(html.len > 0 or status != .ok)` in `encode_shm_response`
+  was wrong.** Once dispatch was fixed, the next request hit this
+  panic. The assertion conflated "render didn't run" (caught by stage
+  check above it) with "render intentionally returned empty" (valid
+  pattern — both native and TS `create_product` handlers return `""`
+  on success, the always-200 + HTMX-style "no swap needed" idiom).
+  Fixed in **commit c8610e6** by removing the assertion with an
+  explanatory comment.
 
-  *Fix:* Phase 3 of the multi-language plan (drop source-text regex,
-  enforce sync prefetch with literal-object return). Until Phase 3
-  lands, the handler can be rewritten to a single `IN (?, ?, ...)`
-  query with sync prefetch — but this is a band-aid; the framework
-  needs the structural fix.
+- ✅ **`create_order.ts` 2-RT capture broken.** Root cause: TS sidecar's
+  source-text regex extracts return-key names matching
+  `return { ... }` literal, but the handler used
+  `return queries;` (variable form populated with dynamic
+  `product_${i}` keys). Regex missed → capturedKeys empty →
+  prefetched.products empty in handle → `undefined.length` crash.
 
-  *Status:* attempted rewrite in this session; reverted because of
-  unrelated row-id encoding leak (raw `Uint8Array` LE bytes for UUIDs)
-  and the dispatch routing bug above.
+  Fix in **commit c8610e6**: rewrote prefetch as synchronous, single
+  `IN (?, ?, …)` query returning a literal object `{ products: ... }`.
+  Sync-with-literal goes through the synchronous capture path which
+  works correctly; single query is also more efficient than N
+  queries. Verified end-to-end: POST /orders creates order; GET
+  /orders/<id> returns it; GET /products/<id> shows inventory
+  deducted and version bumped.
+
+  Phase 3 of the multi-language plan still lands the structural fix
+  (drop source-text regex; enforce sync+literal contract at scan
+  time). The current rewrite happens to comply with that contract
+  by construction.
 
 ### Deferred
 
@@ -214,3 +222,13 @@ and is documented." Items 5-6 are multi-language enablement.
   28d4979, c1fc231, 961c965, b492cb2). Two open bugs (dispatch routing,
   create_order capture) blocking sidecar correctness; 6 plan phases
   ahead.
+
+- **2026-05-04 (later)** — both open bugs fixed in commit c8610e6.
+  Dispatch routing closed by syncing operations.json registries
+  between native and ecommerce-ts manifests. create_order capture
+  closed by rewriting prefetch to sync-with-literal form (also makes
+  it Phase 3-compliant by construction). Wrong-assertion bug
+  (rendering empty body on .ok) discovered en route and fixed in the
+  same commit. Sidecar pipeline now serves end-to-end requests
+  correctly. All four CI gates green. Long-term structural fixes
+  still belong in Phases 1-3 of the multi-language plan.
