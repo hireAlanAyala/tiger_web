@@ -20,6 +20,18 @@ const Trace = @import("../trace.zig");
 ///
 /// This is the equivalent of TigerBeetle's Replica — it owns all connections,
 /// drives the tick loop, and mediates between network IO and the state machine.
+// Batching investigation 2026-05-05: counters that fire only when the
+// TIGER_BATCH_PROFILE env var is set. Used to characterize pipeline
+// saturation under load (X1 experiment) before specing the auto-batcher
+// geometry. These can be removed once the batching plan lands.
+var _batch_profile_enabled: bool = false;
+var _batch_profile_total: u64 = 0;
+var _batch_profile_suspended: u64 = 0;
+
+pub fn batch_profile_init() void {
+    _batch_profile_enabled = std.posix.getenv("TIGER_BATCH_PROFILE") != null;
+}
+
 pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type) type {
     comptime {
         // Validate App declarations — good errors at the boundary, not inside the guts.
@@ -397,6 +409,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(conn.state == .ready);
             defer if (constants.verify) server.invariants();
 
+            // Experiment: pipeline-saturation counters. Gated by env var
+            // TIGER_BATCH_PROFILE=1. Logs every 10K requests to stderr.
+            // Used 2026-05-05 to inform batching auto-batcher geometry.
+            if (_batch_profile_enabled) {
+                _batch_profile_total +%= 1;
+                if (_batch_profile_total % 10000 == 0) {
+                    std.debug.print(
+                        "[batch-profile] reqs={d} suspended_no_slot={d} ratio={d:.3}\n",
+                        .{
+                            _batch_profile_total,
+                            _batch_profile_suspended,
+                            @as(f64, @floatFromInt(_batch_profile_suspended)) /
+                                @as(f64, @floatFromInt(_batch_profile_total)),
+                        },
+                    );
+                }
+            }
+
             // Sidecar-readiness gating. Three cases:
             //   a) Any sidecar is READY → fall through to dispatch.
             //   b) No sidecar is READY but a Unix socket is accepted
@@ -430,6 +460,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // Native path — sequential slot-based dispatch.
             const slot = server.find_free_slot() orelse {
+                if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
                 server.suspend_connection(conn);
                 return;
             };
@@ -461,6 +492,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     conn.set_response(resp.offset, resp.len);
                     return;
                 }
+                if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
                 server.suspend_connection(conn);
                 return;
             };

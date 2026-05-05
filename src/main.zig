@@ -108,6 +108,8 @@ pub const ServerOptions = struct {
 pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const secret_key = try validate_config_opts(opts);
 
+    @import("framework/server.zig").batch_profile_init();
+
     var io = try IO.init();
     defer io.deinit();
 
