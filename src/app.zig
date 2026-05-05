@@ -12,6 +12,7 @@ const protocol = @import("protocol.zig");
 const state_machine = @import("state_machine.zig");
 const http = @import("framework/http.zig");
 const auth = @import("framework/auth.zig");
+const constants = @import("framework/constants.zig");
 const marks = @import("framework/marks.zig");
 const PRNG = @import("stdx").PRNG;
 
@@ -141,6 +142,21 @@ pub fn HandlersType(comptime StorageParam: type) type {
             const path = if (query_sep) |q| raw_path[0..q] else raw_path;
             const query_string = if (query_sep) |q| raw_path[q + 1 ..] else "";
 
+            // Two dispatch shapes share one comptime table:
+            //   - Production (`!constants.verify`): return on the first
+            //     accepting handler. Routes are sorted by specificity at
+            //     codegen time, so the first match is always the correct
+            //     winner. This skips the trailing scan entirely — for a
+            //     mid-table route (e.g., `GET /products/:id` at index 13
+            //     of 24) we elide 11 wasted `match_route` calls per
+            //     request.
+            //   - Verify (`constants.verify`): walk the entire table and
+            //     assert exactly one handler accepts. Catches the
+            //     ambiguous-routes class (two patterns + handler-routes
+            //     both claiming the same request) at fuzz/sim time.
+            //
+            // Same comptime-unrolled `inline for` either way; only the
+            // post-match control flow differs.
             var result: ?Message = null;
             inline for (gen.routes) |route| {
                 if (method == route.method) {
@@ -155,6 +171,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
                         }
 
                         if (route.handler.route(params, body)) |msg| {
+                            if (!constants.verify) return msg;
                             assert(result == null);
                             result = msg;
                         }
