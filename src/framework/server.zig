@@ -1147,8 +1147,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// entries in .render_complete stage.
         fn encode_shm_response(server: *Server, entry: *ShmDispatch.Entry) void {
             assert(entry.stage == .render_complete);
-            // Render has populated the HTML payload.
-            assert(entry.html.len > 0 or entry.handle_status != .ok);
+            // Render has run (stage check above). Empty HTML on `.ok`
+            // status is a valid handler choice — the always-200 +
+            // HTMX-style "no swap needed" pattern. Both native and TS
+            // create_product handlers do this on success: render
+            // returns "" and the response body is empty by design.
+            // The earlier `assert(entry.html.len > 0 or != .ok)` here
+            // conflated "render didn't run" (already caught by the
+            // stage check above) with "render intentionally empty"
+            // (valid). Removed.
 
             const conn: *Connection = @ptrCast(@alignCast(entry.connection orelse {
                 server.shm_dispatch.release_entry(entry);
