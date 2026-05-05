@@ -1787,12 +1787,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
 
             const ro = Storage.ReadView.init(sm.storage);
+            // Full-page path renders directly into `send_buf[header_reserve..]`
+            // so encode_response can skip the body copy. SSE path uses
+            // the scratch buffer because SSE framing wraps the body.
+            // See `App.render_buf_for_response` for the rationale.
+            const render_buf = App.render_buf_for_response(
+                &conn.send_buf,
+                conn.is_datastar_request,
+            );
             const html = handler.handler_render(
                 slot.cache.?,
                 msg.operation,
                 pipeline_resp.status,
                 fw,
-                &App.render_scratch_buf,
+                render_buf,
                 ro,
             ) orelse return false; // sidecar render in-flight
 

@@ -366,8 +366,28 @@ pub fn translate(method: http.Method, raw_path: []const u8, body: []const u8) ?M
 // The SM owns the cross-cutting concerns (auth, tracer).
 
 // Render scratch buffer — module-level, single-threaded. Used by the
-// full-page path to avoid aliasing between render output and send_buf.
+// SSE path because SSE wraps the body in framing, so render's output
+// must be encoded into a separate buffer before being copied through
+// `sse.encode_render_result` into send_buf. The full-page path renders
+// directly into a slice of send_buf via `render_buf_for_response` —
+// no scratch needed, no copy in encode_response.
 pub var render_scratch_buf: [http.send_buf_max]u8 = undefined;
+
+/// Returns the buffer slice that handler `render` should write into.
+/// For full-page responses: a slice of `send_buf` starting at the
+/// header reserve. The headers are backfilled into `send_buf[0..header_reserve]`
+/// after rendering, so writing the body to `send_buf[header_reserve..]`
+/// puts it at its final wire position with no copy. Mirrors TB's
+/// `state_machine.zig:3045` shape: handler writes through a slice of
+/// the outgoing buffer; encode_response just sets the header offsets.
+///
+/// For SSE: a separate scratch buffer, because the SSE framing wraps
+/// the rendered body and needs to read it after rendering. The wrapping
+/// step copies through `sse.encode_render_result` into send_buf.
+pub fn render_buf_for_response(send_buf: []u8, is_datastar_request: bool) []u8 {
+    if (is_datastar_request) return &render_scratch_buf;
+    return send_buf[http_response.header_reserve..];
+}
 
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
@@ -440,11 +460,20 @@ pub fn encode_response(
                 std.fmt.comptimePrint("{}KB", .{http.send_buf_max / 1024}) ++
                 ") — reduce items per page or shrink templates");
         }
-        if (html.len > 0) {
+        // If `html` was already rendered directly into `send_buf` at
+        // the header reserve offset (full-page native path via
+        // `render_buf_for_response`), skip the copy. The pointer
+        // comparison is exact: render writes `html.ptr =
+        // &send_buf[http_response.header_reserve]` and returns the
+        // slice. encode_response only copies for SHM/sidecar paths
+        // where `html` lives in `entry.html` (a separate SHM buffer).
+        const dest = send_buf[http_response.header_reserve..];
+        const html_in_send_buf = html.len > 0 and html.ptr == dest.ptr;
+        if (html.len > 0 and !html_in_send_buf) {
             stdx.copy_disjoint(
                 .exact,
                 u8,
-                send_buf[http_response.header_reserve..][0..html.len],
+                dest[0..html.len],
                 html,
             );
         }
