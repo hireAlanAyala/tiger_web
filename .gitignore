@@ -34,6 +34,10 @@ kcov-out/
 # any other consumer must run `zig build native-addon` first.
 packages/ts/native/dist/**/shm.node
 
+# Node V8 profiler output (--prof flag emits these per process).
+isolate-*-v8.log
+**/isolate-*-v8.log
+
 # Local secrets — never commit.
 *.env
 pat.env

@@ -260,7 +260,8 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
     std.mem.writeInt(u32, wire_buf[0..4], 3, .big); // payload len
     var crc = Crc32.init();
     var len_le: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_le, 3, .little); // CRC pre-image: LE matches shm_layout.crc_frame convention
+    // CRC pre-image: LE matches shm_layout.crc_frame convention
+    std.mem.writeInt(u32, &len_le, 3, .little);
     crc.update(&len_le);
     crc.update(&ready_payload);
     std.mem.writeInt(u32, wire_buf[4..8], crc.final(), .little);

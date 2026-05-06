@@ -171,12 +171,36 @@ pub fn build(b: *std.Build) void {
         "Enable extra paranoia assertions (gated via constants.verify)",
     ) orelse (optimize == .Debug);
 
+    // cp-discipline: from tigerbeetle@5d934474:build.zig:118-122,170-171
+    // Release triple stamped into the binary. Default "65535.0.0" is TB's
+    // development-major reservation (multiversion.zig:190) — distinguishes
+    // dev/main-HEAD builds from released builds. Released builds get the
+    // real triple via -Dconfig-release={triple} from src/scripts/release.zig
+    // (cp from TB's release.zig:285-286, lands in Phase 5a).
+    const config_release = b.option(
+        []const u8,
+        "config-release",
+        "Release triple (e.g. 0.1.0). Defaults to development-major reservation.",
+    ) orelse "65535.0.0";
+    // cp-discipline: declaration verbatim from TB; default value calibrated.
+    // TB's default is "0.16.4" (their oldest-supported-client). For TigerWeb
+    // at v0.1.0 we have no released adapter packages yet, so client-min
+    // starts at "0.0.0" and advances as adapters stabilize their wire
+    // protocol versioning.
+    const config_release_client_min = b.option(
+        []const u8,
+        "config-release-client-min",
+        "Minimum compatible adapter version.",
+    ) orelse "0.0.0";
+
     const build_options = b.addOptions();
     build_options.addOption(bool, "sidecar_enabled", sidecar_enabled);
     build_options.addOption(bool, "skip_native_routes", false);
     build_options.addOption(u8, "sidecar_count", sidecar_count);
     build_options.addOption(u8, "pipeline_slots", pipeline_slots);
     build_options.addOption(bool, "config_verify", config_verify);
+    build_options.addOption([]const u8, "config_release", config_release);
+    build_options.addOption([]const u8, "config_release_client_min", config_release_client_min);
 
     // --- Main executable ---
     const exe = b.addExecutable(.{
