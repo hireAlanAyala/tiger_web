@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const builtin = @import("builtin");
 
 /// Pinned zig version. Verbatim from TB `build.zig:44-61` — a system zig that
@@ -171,27 +172,26 @@ pub fn build(b: *std.Build) void {
         "Enable extra paranoia assertions (gated via constants.verify)",
     ) orelse (optimize == .Debug);
 
-    // cp-discipline: from tigerbeetle@5d934474:build.zig:118-122,170-171
-    // Release triple stamped into the binary. Default "65535.0.0" is TB's
-    // development-major reservation (multiversion.zig:190) — distinguishes
-    // dev/main-HEAD builds from released builds. Released builds get the
-    // real triple via -Dconfig-release={triple} from src/scripts/release.zig
-    // (cp from TB's release.zig:285-286, lands in Phase 5a).
-    const config_release = b.option(
-        []const u8,
-        "config-release",
-        "Release triple (e.g. 0.1.0). Defaults to development-major reservation.",
-    ) orelse "65535.0.0";
-    // cp-discipline: declaration verbatim from TB; default value calibrated.
-    // TB's default is "0.16.4" (their oldest-supported-client). For TigerWeb
-    // at v0.1.0 we have no released adapter packages yet, so client-min
-    // starts at "0.0.0" and advances as adapters stabilize their wire
-    // protocol versioning.
+    // cp-discipline: from tigerbeetle@5d934474:build.zig:118-123,153-160,170-171.
+    // Both options nullable at b.option time; pair-asserted via the
+    // must-set-both panic below (matches TB's design — distinguishes "user
+    // did not set release" from "user explicitly set 65535.0.0"). The
+    // defaults ("65535.0.0" and "0.0.0") apply at the addOption consumer
+    // point. TB's default for client-min is "0.16.4" (their oldest-
+    // supported-client); ours is "0.0.0" until adapter packages stabilize.
+    const config_release = b.option([]const u8, "config-release", "Release triple.");
     const config_release_client_min = b.option(
         []const u8,
         "config-release-client-min",
         "Minimum compatible adapter version.",
-    ) orelse "0.0.0";
+    );
+    if (config_release == null and config_release_client_min != null) {
+        @panic("must set config-release if setting config-release-client-min");
+    }
+    if (config_release_client_min == null and config_release != null) {
+        @panic("must set config-release-client-min if setting config-release");
+    }
+    assert((config_release == null) == (config_release_client_min == null));
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "sidecar_enabled", sidecar_enabled);
@@ -199,8 +199,12 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(u8, "sidecar_count", sidecar_count);
     build_options.addOption(u8, "pipeline_slots", pipeline_slots);
     build_options.addOption(bool, "config_verify", config_verify);
-    build_options.addOption([]const u8, "config_release", config_release);
-    build_options.addOption([]const u8, "config_release_client_min", config_release_client_min);
+    build_options.addOption([]const u8, "config_release", config_release orelse "65535.0.0");
+    build_options.addOption(
+        []const u8,
+        "config_release_client_min",
+        config_release_client_min orelse "0.0.0",
+    );
 
     // --- Main executable ---
     const exe = b.addExecutable(.{

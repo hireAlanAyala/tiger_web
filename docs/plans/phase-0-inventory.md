@@ -10,7 +10,7 @@ Recorded 2026-05-06. TB SHA at investigation time: see `upstream-tb-sha.txt`.
 
 | Target | Status | Integration notes |
 |---|---|---|
-| `src/framework/multiversion_full.zig` | New (Phase 1 cp target) | No conflicts; clean cp from `tigerbeetle/src/multiversion.zig`. |
+| `src/framework/multiversion_full.zig` | New (Phase 1 cp target; renamed to `multiversion.zig` in Phase 2 per TB-review reframe) | No conflicts; clean cp from `tigerbeetle/src/multiversion.zig`. |
 | `src/framework/release.zig` | New (Phase 2 split) | No existing `release.zig` in framework dir. |
 | `src/framework/multiversion.zig` | New (Phase 2 split) | No existing file. |
 | `src/tiger_web.zig` | **Exists** (14 lines) | Currently re-exports `main` + `scanner`. Phase 1 must add `Release`, `ReleaseTriple`, `Multiversion`, `ReleaseList` to this hub. The `vsr.X` mapping table (Task #3) will key off this. |

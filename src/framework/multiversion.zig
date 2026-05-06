@@ -5,7 +5,7 @@
 // Phase 1 (commit 4a6464c): verbatim cp as multiversion_full.zig with:
 //   - line 651 multiversion_uuid: TigerWeb-identity UUID per
 //     docs/internal/decision-multiversion-format-uuid.md
-//   - 4 comment substitutions: TigerBeetle/tigerbeetle → TigerWeb/tigerweb
+//   - 3 comment-substitution blocks (4 lines): TigerBeetle/tigerbeetle → TigerWeb/tigerweb
 //   - path adjustment: vsr/checksum.zig → checksum.zig (same-dir in framework/)
 //
 // Phase 2: renamed multiversion_full.zig → multiversion.zig. Matches TB's

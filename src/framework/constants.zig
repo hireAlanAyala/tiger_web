@@ -137,6 +137,12 @@ pub const backoff_max_ticks: u64 = 10000 / tick_ms; // = 1000
 // (vsr_releases_max * @sizeOf(Release) <= message_body_size_max) is
 // TB-VSR-specific; not ported here because we don't gossip releases
 // over a message bus.
+//
+// Name kept verbatim with `vsr_` prefix: cp'd `multiversion.zig` references
+// `constants.vsr_releases_max` in 6 sites; renaming would require editing
+// the cp'd file (a deletion under cp-discipline) for purely cosmetic
+// alignment. Tracked follow-up: rename only as part of a broader
+// cleanup that also touches the multiversion.zig consumer sites.
 pub const vsr_releases_max: u32 = 64;
 
 /// Disk sector size for Direct I/O alignment (TB pattern).

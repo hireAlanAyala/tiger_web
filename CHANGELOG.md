@@ -18,7 +18,7 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
   Phase 0 foundation for the release-engineering plan: pre-flight inventory
   + namespace mapping + ops checklist + `-Dconfig-release` build options +
   decision docs (changelog format, package naming) + `upstream-tb-sha.txt`
-  pinning the TigerBeetle SHA we cp from. Establishes the substrate for
+  pinning the TB SHA we cp from. Establishes the substrate for
   every subsequent TB cp.
 
 - [7fe91a2](https://github.com/hireAlanAyala/tiger_web/commit/7fe91a2)

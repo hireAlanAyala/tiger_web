@@ -7,8 +7,14 @@ Locked 2026-05-06 as part of Roadmap v1 Phase 1 (`docs/plans/release.md`). Mirro
 | Form | Where used | Example |
 |---|---|---|
 | `TigerWeb` (CamelCase) | Display, prose, CHANGELOG headings, log scopes, module names | `## TigerWeb 0.1.0` |
-| `tigerweb` (lowercase, no separator) | Tag prefix, npm/crates package names, build-options module | `tigerweb-{sha}`, `tigerweb_options` |
+| `tigerweb` (lowercase, no separator) | Tag prefix, npm/crates package names | `tigerweb-{sha}`, `tigerweb-sidecar` |
 | `tiger-web` (kebab-case) | Binary CLI name only | `./tiger-web start` |
+
+## Build-options module name
+
+**Locked: `build_options`** (Zig stdlib convention).
+
+TB uses `vsr_options` because their public hub IS named `vsr`. TigerWeb's hub is named `tiger_web` (with underscore, snake_case Zig file naming) and the build-options module follows the generic Zig convention `build_options` to match the 47+ existing import sites in TigerWeb's source. Renaming would touch every site for purely cosmetic alignment. The doc decision is to keep the existing convention and acknowledge it explicitly.
 
 ## npm package — TypeScript adapter
 

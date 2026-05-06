@@ -167,6 +167,8 @@ pub const Timeout = struct {
         if (self.ticking) self.ticks += 1;
     }
 };
+
+/// Calculates exponential backoff with jitter to prevent cascading failure due to thundering herds.
 pub fn exponential_backoff_with_jitter(
     prng: *stdx.PRNG,
     min: u64,

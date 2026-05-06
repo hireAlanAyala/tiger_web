@@ -8,7 +8,7 @@ Locked 2026-05-06 as part of Roadmap v1 Phase 1 (`docs/plans/release.md`).
 const multiversion_uuid = "tigerweb-multiversion-5c0e4073-4565-43c0-9d17-67e9c7ae8946";
 ```
 
-Lives in `src/framework/multiversion_full.zig` (cp from `tigerbeetle@5d934474:src/multiversion.zig`).
+Lives in `src/framework/multiversion.zig` (cp from `tigerbeetle@5d934474:src/multiversion.zig`).
 
 ## Why we don't reuse TigerBeetle's UUID
 
@@ -55,7 +55,7 @@ If either event happens, generate a new UUID, update this doc with the rotation 
 
 ## See also
 
-- `src/framework/multiversion_full.zig:651` (the constant definition with cp-discipline comment)
+- `src/framework/multiversion.zig:651` (the constant definition with cp-discipline comment)
 - `tigerbeetle/src/multiversion.zig:651` (the TB original we replaced)
 - `docs/internal/decision-changelog-format.md` — release engineering substrate
 - `docs/internal/decision-package-naming.md` — related identity decisions (npm/crates names)
