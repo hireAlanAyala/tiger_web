@@ -1719,7 +1719,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const fw = Handlers.FwCtx{
                 .identity = identity,
                 .now = sm.now,
-                .is_sse = false, // resolved at render
             };
 
             if (is_mutation) sm.begin_batch();
@@ -1815,7 +1814,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const fw = Handlers.FwCtx{
                 .identity = slot.identity.?,
                 .now = sm.now,
-                .is_sse = conn.is_datastar_request,
             };
 
             const ro = Storage.ReadView.init(sm.storage);

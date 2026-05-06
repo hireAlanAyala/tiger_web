@@ -34,7 +34,7 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse return null;
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);
-    const fw = Handlers.FwCtx{ .identity = identity, .now = sm.now, .is_sse = false };
+    const fw = Handlers.FwCtx{ .identity = identity, .now = sm.now };
     const result = handler.handler_execute(cache, msg, fw, &write_view);
     sm.commit_batch();
     return result.status;

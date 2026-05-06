@@ -49,7 +49,6 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) message.Status {
     const fw = App.HandlersType(App.Storage).FwCtx{
         .identity = identity,
         .now = sm.now,
-        .is_sse = false,
     };
     const result = handler.handler_execute(cache, msg, fw, &write_view);
     sm.commit_batch();

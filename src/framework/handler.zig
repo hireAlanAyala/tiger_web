@@ -10,19 +10,21 @@ const stdx = @import("stdx");
 /// through the entire request lifecycle. Available in all handler phases
 /// (prefetch, handle, render).
 ///
-/// Three fields, deliberately small:
+/// Two fields, deliberately small:
 /// - identity: who is making the request (resolved from cookie credential)
 /// - now: wall-clock timestamp (seconds since epoch)
-/// - is_sse: true if this is a Datastar SSE request (affects render format)
 ///
 /// Everything else the handler needs is either in the message body (user
 /// input) or in the prefetch data (storage results). The framework context
 /// is "things about the request environment that aren't the request itself."
+///
+/// Response wrapping (full-page HTML vs SSE-framed datastar fragment) is
+/// chosen by the framework at encode time from the connection's request
+/// headers — handlers do not see or branch on the wrapping mode.
 pub fn FrameworkCtxType(comptime Identity: type) type {
     return struct {
         identity: Identity,
         now: i64,
-        is_sse: bool,
     };
 }
 
@@ -215,7 +217,7 @@ test "HandlerContextType void body" {
     const ctx = Ctx{
         .prefetched = .{ .product = 42 },
         .body = {},
-        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0, .is_sse = false },
+        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0 },
         .render_buf = &render_buf,
     };
 
@@ -237,7 +239,7 @@ test "HandlerContextType typed body" {
     const ctx = Ctx{
         .prefetched = .{ .existing = null },
         .body = &body,
-        .fw = .{ .identity = .{ .user_id = 2 }, .now = 0, .is_sse = false },
+        .fw = .{ .identity = .{ .user_id = 2 }, .now = 0 },
         .render_buf = &render_buf,
     };
 
@@ -254,7 +256,7 @@ test "HandlerContextType status field" {
     const ctx = Ctx{
         .prefetched = .{ .product = null },
         .body = {},
-        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0, .is_sse = false },
+        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0 },
         .render_buf = &render_buf,
         .status = .not_found,
     };

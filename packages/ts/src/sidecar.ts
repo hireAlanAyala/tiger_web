@@ -104,7 +104,7 @@ const worker: Record<string, (id: string, body?: any) => void> = new Proxy({} as
 
 const _renderCtx: any = {
   operation: "", id: "", status: "", body: {}, params: _emptyParams,
-  rows: _emptyRows, prefetched: {}, is_sse: false,
+  rows: _emptyRows, prefetched: {},
 };
 
 // Reverse map: operation int value → operation name.

@@ -75,7 +75,6 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     const fw = App.HandlersType(App.Storage).FwCtx{
         .identity = identity,
         .now = sm.now,
-        .is_sse = false,
     };
     const handle_result = handler.handler_execute(cache, msg, fw, &write_view);
     sm.commit_batch();

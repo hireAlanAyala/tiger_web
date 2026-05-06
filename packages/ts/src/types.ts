@@ -68,7 +68,6 @@ export interface RenderContext<P = any> {
   status: string;
   prefetched: P;
   body: Record<string, any>;
-  is_sse: boolean;
 }
 
 // --- Utilities ---
