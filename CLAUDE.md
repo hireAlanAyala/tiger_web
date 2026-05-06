@@ -375,7 +375,7 @@ defer if (constants.verify) self.invariants();
 `constants.verify` is build-time:
 - Default OFF in ReleaseSafe, ReleaseFast.
 - Default ON in Debug.
-- `-Dconfig_verify=true` opts in for fuzz, sim, integration tests.
+- `-Dconfig-verify=true` opts in for fuzz, sim, integration tests.
 
 This is the discipline that lets TB ship ReleaseSafe in production at 1M+ tx/s. Cheap asserts catch programming bugs; expensive paranoia catches structural corruption only when CI is paying for it. Earlier tiger-web tied `verify` to `std.debug.runtime_safety`, which made ReleaseSafe pay 73% throughput cost vs ReleaseFast — that was a port-discipline gap, not a TB pattern.
 

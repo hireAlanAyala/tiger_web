@@ -24,7 +24,7 @@ const build_options = @import("build_options");
 /// Extra paranoia assertions — `if (constants.verify) { ... }` guards.
 /// Matches TB's `constants.zig:780` semantics exactly:
 ///   - Default: ON in Debug, OFF in ReleaseSafe/ReleaseFast
-///   - Override: -Dconfig_verify=true (used by fuzz/sim/integration builds)
+///   - Override: -Dconfig-verify=true (used by fuzz/sim/integration builds)
 ///
 /// This is the discipline that lets a safety-first framework ship
 /// ReleaseSafe at production throughput. Cheap scalar asserts always run;
