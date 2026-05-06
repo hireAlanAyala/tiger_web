@@ -25,7 +25,7 @@ Sidecar batching
 
 Four phases, in order. Each phase's substrate is the prior phase's deliverable. Skipping ahead breaks something downstream.
 
-## Phase 1 — Release engineering
+## Phase 1 — Release engineering 🟡 in progress
 
 **Plan:** `docs/plans/release.md`
 
@@ -143,4 +143,5 @@ The user-visible throughput ceiling stays at ~32K sidecar rps for 6-9 weeks unde
 
 ## Update log
 
-- **2026-05-06** — Roadmap v1 created. Foundation-first sequence (Release → Logs → Replay → Batching) supersedes feature track for the next 6-9 weeks. v0 preserved as `roadmap_v0.md` and resumes after Phase 4 lands. Phase 1 plan started at `docs/plans/release.md`.
+- **2026-05-06** — Roadmap v1 created. Foundation-first sequence (Release → Logs → Replay → Batching) supersedes feature track for the next 7-9.5 weeks. v0 preserved as `roadmap_v0.md` and resumes after Phase 4 lands. Phase 1 plan started at `docs/plans/release.md`.
+- **2026-05-06 (later)** — Phase 1 sub-phases 0+1 complete: pre-flight, build options, baseline, decision docs (incl. `decision-multiversion-format-uuid.md`), and verbatim cp of `tigerbeetle/src/multiversion.zig`. Commits `5c600e4`, `6013ea2`, `7fe91a2`, `4a6464c`. Phase 1 sub-phases 2-7 remain (split + trim + workflows + scripts + first cut).

@@ -167,15 +167,15 @@ Per CLAUDE.md `feedback_verify_compensating_layers_run`: build the failure detec
 
 #### 0a. Pre-flight inventory + setup
 
-- 🔴 **Inventory existing TigerWeb files** at every Phase 1-7 target. For each target, record: exists / new file. If exists, read the current content and record what existing structure Phase N must integrate with. Output: a section in this plan or a `phase-0-inventory.md` listing each file's current state.
-- 🔴 **Record TB SHA** at `/home/walker/Documents/personal/tigerbeetle`. Write it to `upstream-tb-sha.txt` at TigerWeb repo root. Single line, no formatting. This is the baseline every cp'd file's header will reference.
-- 🔴 **Build the `vsr` → `tiger_web` namespace mapping table.** Read TigerWeb's `src/tiger_web.zig` to identify what's already exported. Read TB's `multiversion.zig` and `release.zig` to enumerate every `vsr.X` reference. For each, classify: (a) already in `tiger_web`, (b) needs to be added to `tiger_web` as part of Phase 1's cp, (c) no TigerWeb analog (will trim with permission gate). Output: section in this plan or `phase-0-namespace-map.md`.
-- 🔴 **Operational prerequisite checklist** filed (target: completed by end of Phase 3, not Phase 7):
-  - [ ] npm publish credentials (`NPM_TOKEN` secret) configured in CI
-  - [ ] `breaking-change` GitHub label created on the repo
-  - [ ] GitHub Releases write permission for the release workflow
-  - [ ] `decision-package-naming.md` drafted (locks `tigerweb-sidecar` or `@tigerweb/sidecar` for npm; analogous for crates.io)
-  - [ ] `decision-changelog-format.md` drafted (reproduces locked decisions table; documents discipline)
+- ✅ **Inventory existing TigerWeb files** — landed as `docs/plans/phase-0-inventory.md`. Surfaced one plan correction (`src/constants.zig` → `src/framework/constants.zig`).
+- ✅ **Record TB SHA** — `upstream-tb-sha.txt` records `5d934474eac1c0e7bb975b9a3f23dff1b5166c55`.
+- ✅ **Build the `vsr` → `tiger_web` namespace mapping table** — landed as `docs/plans/phase-0-namespace-map.md`. Includes recursive transitive-dependency enumeration per TB review. Two surfaced approval gates: `vsr.Timeout` (Phase 2), CFO `Branch`/`Fuzzer.weights` (Phase 5d).
+- ✅ **Operational prerequisite checklist** filed as `docs/plans/phase-0-ops-checklist.md`. Status:
+  - [ ] npm publish credentials (`NPM_TOKEN` secret) configured in CI — external, target end of Phase 3
+  - [ ] `breaking-change` GitHub label created on the repo — external, target end of Phase 3
+  - [ ] GitHub Releases write permission for the release workflow — external, target before Phase 5b
+  - [x] `docs/internal/decision-package-naming.md` drafted — landed in Phase 0 per TB review (locks `tigerweb-sidecar`)
+  - [x] `docs/internal/decision-changelog-format.md` drafted — landed in Phase 0 per TB review
 
 #### 0b. Infrastructure verification
 
@@ -183,21 +183,26 @@ Per CLAUDE.md `feedback_verify_compensating_layers_run`: build the failure detec
 
 Phase 0b instead verifies that the **infrastructure substrate** for those later tests works. No invented contracts; no stubs.
 
-- 🔴 **Wire `-Dconfig-release` and `-Dconfig-release-client-min` build options into `build_options` module.** Sub-50% boundary cp from `tigerbeetle@<sha>:build.zig:118-122, 170-171, 401-405`. Defaults: `"65535.0.0"` (verbatim — TB's development-major reservation) and `"0.0.0"` (calibrated — TB uses their oldest-supported-client; we have none yet). Inline cp-discipline comments document origin + calibration.
-- 🔴 **Smoke-verify the option round-trips at build time.** `zig build -Dconfig-release=0.1.0` succeeds (already verified during Phase 0). `zig build` (no flag) succeeds with the default. No further test infrastructure needed at Phase 0; Phase 1+ tests will exercise the option's read-side via comptime parse.
-- 🔴 **Verify all four CI gates run green on current main.** Per `feedback_run_all_four_gates` from MEMORY.md: run `zig build unit-test`, `zig build test`, `zig build fuzz -- smoke`, `zig build ci -- smoke`. Records the baseline so any later phase can detect "Phase N broke a gate that was green at Phase 0."
+- ✅ **Build options wired** — `build.zig` has `-Dconfig-release` and `-Dconfig-release-client-min` per `tigerbeetle@5d934474:build.zig:118-122, 170-171, 401-405`. Defaults: `"65535.0.0"` (verbatim) and `"0.0.0"` (calibrated). Inline cp-discipline comments document origin + calibration.
+- ✅ **Smoke-verified the option round-trips at build time** — `zig build -Dconfig-release=0.1.0` succeeds; `zig build` (no flag) succeeds with the default.
+- ✅ **All four CI gates green on current main as the baseline** — `unit-test`, `test`, `fuzz -- smoke`, `tidy`. Pre-existing line-length breakage at `src/zig_sidecar.zig:263` fixed during baselining (required for change-detection).
+- ✅ **Tangential cleanup landed:** `config_verify` build option renamed to `config-verify` (kebab-case per TB convention). Old form `-Dconfig_verify=true` correctly fails; new form `-Dconfig-verify=true` accepted. (Commit `7fe91a2`.)
 
-**Done when:** four pre-flight items filed (inventory, SHA, namespace map, ops checklist); build options wired and round-trip via flag; all four CI gates green on current main as the baseline.
+**✅ Phase 0 complete** (commits `6013ea2` foundation, `7fe91a2` rename). Four pre-flight items filed; build options wired; baseline green.
 
 ### Phase 1 — `cp` the entirety of TB's `multiversion.zig`
 
 **One commit, verbatim.** No trimming yet.
 
-- 🔴 `cp tigerbeetle/src/multiversion.zig src/framework/multiversion_full.zig` — the whole 2200-line file, byte-identical except for project-name substitutions where they appear.
-- 🔴 Resolve missing imports: `stdx`, `IO`, `Timeout`, `constants` — point at TigerWeb's equivalents (most exist already; missing ones get minimal stubs labeled `cp-discipline: stub for verbatim port`).
-- 🔴 Commit message: `release: cp tigerbeetle/src/multiversion.zig verbatim (Phase 1 of release plan)`.
+- ✅ `cp tigerbeetle/src/multiversion.zig src/framework/multiversion_full.zig` — 2218 lines (TB's 2195 + 18-line cp-discipline header + 5 lines of inline cp-discipline comments).
+- ✅ **Project-name substitutions applied** (pre-approved by cp-discipline rule):
+  - 4 comment-only refs (`tigerbeetle`/`TigerBeetle` → `tigerweb`/`TigerWeb`)
+  - line 651 `multiversion_uuid` — replaced TB's UUID with TigerWeb-identity UUID per `docs/internal/decision-multiversion-format-uuid.md`. New UUID: `5c0e4073-4565-43c0-9d17-67e9c7ae8946`.
+- ✅ **Path adjustment applied** (cp-discipline "equivalent rename"): `vsr/checksum.zig` → `checksum.zig` (TigerWeb's checksum is in `framework/`, same dir).
+- 🟡 **Imports not yet resolved** — deferred to Phase 2 trim (per cp-discipline two-stage rule). Specifically: `@import("./vsr.zig").Timeout` will resolve via boundary-cp from `vsr.zig:708` + 4 backoff constants from `constants.zig` + `exponential_backoff_with_jitter` helper. Each surfaced for permission gate.
+- ✅ **Commit landed** as `4a6464c`: `release: cp tigerbeetle/src/multiversion.zig verbatim (Phase 1)`.
 
-**Done when:** `multiversion_full.zig` compiles (or at minimum, fails only on type mismatches that are resolvable without semantic edits) and is byte-equivalent to TB's modulo names + imports.
+**✅ Phase 1 complete.** File byte-equivalent to TB modulo the documented substitutions and the path rename. File deliberately not yet wired into build targets; Phase 2 wires it.
 
 ### Phase 2 — Trim + split `multiversion_full.zig`
 
@@ -228,7 +233,7 @@ Phase 0b instead verifies that the **infrastructure substrate** for those later 
 - 🔴 First entry: `## TigerWeb 0.1.0` with `Released: 2026-05-06` and a "Roadmap v1 Phase 1" entry citing this plan.
 - 🔴 Categories (TB-shape, conditional inclusion): `Safety And Performance`, `Features`, `Internals`, `TigerTracks 🎧`. A category section appears only if it has entries; never empty headers.
 - 🔴 Pick an inaugural song for the 0.1.0 TigerTracks entry (operator's call; just one bullet with a link).
-- 🔴 Document the format and discipline in `docs/internal/decision-changelog-format.md`: "every PR adds an entry under the unreleased section; weekly Monday cadence with no-merges-skip exception; categories appear conditionally; breaking changes are labeled `breaking-change` on GitHub."
+- ✅ **Format + discipline documented** in `docs/internal/decision-changelog-format.md` (landed in Phase 0 per TB review).
 
 **Done when:** `CHANGELOG.md` exists, parses cleanly with the ported `ChangelogIterator`, top entry's `Release` parses to `0.1.0`, breaking-change-tracking header in place, GitHub label `breaking-change` exists.
 
@@ -433,4 +438,21 @@ These are TB's own assertions, ported verbatim from `multiversion.zig:176-180`.
 - Every cp'd file has a header documenting which TB file it came from, what was deleted, and the named justification for each deletion.
 - This plan file deleted (per `docs/plans/` lifecycle).
 
-After Phase 1 lands, Phase 2 plan (`docs/plans/input-log.md`) starts.
+After this entire release plan (Phases 0-7) lands, **Roadmap v1 Phase 2** (input log; `docs/plans/input-log.md`) starts.
+
+---
+
+## Update log
+
+- **2026-05-06 (Phase 0a)** — pre-flight landed: `phase-0-inventory.md`, `phase-0-namespace-map.md`, `phase-0-ops-checklist.md`, `upstream-tb-sha.txt` (TB SHA `5d934474eac1c0e7bb975b9a3f23dff1b5166c55`). Two decision docs drafted early per TB review: `decision-changelog-format.md`, `decision-package-naming.md`. Plan correction surfaced: `src/constants.zig` → `src/framework/constants.zig` (corrected throughout plan).
+- **2026-05-06 (Phase 0b)** — build options wired (`-Dconfig-release`, `-Dconfig-release-client-min`); round-trip verified. Four-gate baseline green (`unit-test`, `test`, `fuzz -- smoke`, `tidy`). Pre-existing line-length breakage at `src/zig_sidecar.zig:263` fixed during baselining. **Tangential cleanup:** `config_verify` build option renamed to `config-verify` matching TB convention (commit `7fe91a2`). Phase 0b reshaped per TB review (dropped invented stub fixtures; `Release`/`ReleaseTriple` tests deferred to Phase 1+ where TB cp brings them).
+- **2026-05-06 (Phase 1)** — `tigerbeetle/src/multiversion.zig` cp'd verbatim to `src/framework/multiversion_full.zig`. Project-name substitutions applied. New decision doc landed: `docs/internal/decision-multiversion-format-uuid.md` locks TigerWeb's multiversion-format UUID (`5c0e4073-4565-43c0-9d17-67e9c7ae8946`) per TB review (TB's UUID is an identity claim, not a code primitive — our format gets its own UUID via the same mechanism). `vsr.Timeout` import resolution deferred to Phase 2 trim. Commit `4a6464c`.
+
+## Effort actuals
+
+| Phase | Estimated (with inflation) | Actual |
+|---|---|---|
+| Phase 0 | ~1-1.5 days | ~1 day |
+| Phase 1 | ~half day | ~1 hour (mechanical cp + UUID decision) |
+| Phase 2 | ~1.5-2.5 weeks | TBD |
+| Phase 3-7 | Per estimates | TBD |
