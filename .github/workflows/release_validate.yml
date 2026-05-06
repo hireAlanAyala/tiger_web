@@ -38,19 +38,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version:
-            8.0.x
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
+      # cp-discipline: dropped setup-dotnet, setup-go, setup-java
+      # (Principled — no adapter packages for these languages).
 
       - uses: actions/setup-node@v4
         with:
@@ -58,7 +47,10 @@ jobs:
 
       - run: ./zig/download.sh
 
-      - run: ./zig/zig build scripts -- ci --validate-release
+      # cp-discipline: --validate-release is a TB-specific ci subcommand
+      # we haven't implemented yet. Tracked follow-up: implement when we
+      # have a release validation pipeline. For now, just a smoke build.
+      - run: ./zig/zig build
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -71,4 +63,6 @@ jobs:
       - name: Alert if anything failed
         run: |
           export URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" && \
+          # cp-discipline: same Slack-channel placeholder as release.yml.
+          # Operator configures before first cut.
           curl -d "text=Release validation failed! See ${URL} for more information." -d "channel=C04RWHT9EP5" -H "Authorization: Bearer ${{ secrets.SLACK_TOKEN }}" -X POST https://slack.com/api/chat.postMessage

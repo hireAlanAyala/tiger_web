@@ -29,53 +29,23 @@ jobs:
         with:
           ref: release # Use the 'release' branch even if triggered manually
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version:
-            8.0.x
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.21'
-
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '11'
-          distribution: 'temurin'
-          server-id: central
-          server-username: MAVEN_USERNAME
-          server-password: MAVEN_CENTRAL_TOKEN
-          gpg-private-key: ${{ secrets.MAVEN_GPG_SECRET_KEY }}
-          gpg-passphrase: MAVEN_GPG_PASSPHRASE
-
-      # No special setup for Go.
-
-      # Rust: publish with the oldest supported release to ensure compatible lockfiles etc.
-      - run: rustup default 1.63 && rustup component add clippy rustfmt
+      # cp-discipline: dropped setup-dotnet, setup-go, setup-java,
+      # setup-python, rustup install (Principled — no adapter packages
+      # for these languages on multi-language-adapters.md roadmap).
 
       - uses: actions/setup-node@v4
         with:
           node-version: '24.x'
           registry-url: 'https://registry.npmjs.org'
 
-      - uses: actions/setup-python@v4
-        with:
-          python-version: 3.13
-      - run: pip install build twine
-
       - run: ./zig/download.sh
       - run: ./zig/zig build scripts -- release --build --publish --sha=${{ github.sha }}
         env:
-          NUGET_KEY: ${{ secrets.NUGET_KEY }}
-          TIGERBEETLE_GO_PAT: ${{ secrets.TIGERBEETLE_GO_PAT }}
-          TIGERBEETLE_DOCS_PAT: ${{ secrets.TIGERBEETLE_DOCS_PAT }}
-          MAVEN_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_SECRET_KEY_PASSWORD }}
-          TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
-          TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
-          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          # cp-discipline: dropped NUGET_KEY, MAVEN_*, TWINE_*, CRATES_IO_TOKEN,
+          # TIGERBEETLE_GO_PAT, TIGERBEETLE_DOCS_PAT (Principled — no
+          # corresponding registries / adapter packages / docs repo).
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   alert_failure:
     runs-on: ubuntu-latest
@@ -85,4 +55,9 @@ jobs:
       - name: Alert if anything failed
         run: |
           export URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" && \
+          # cp-discipline: TigerWeb has no Slack channel yet — alert step
+          # kept as future-shape (curl + secrets.SLACK_TOKEN). Operator
+          # configures channel + token before first release cut, or removes
+          # this job entirely. Current channel ID is TB's; replace at
+          # operator setup time per docs/plans/phase-0-ops-checklist.md.
           curl -d "text=Release process for ${{ github.run_number }} failed! See ${URL} for more information." -d "channel=C04RWHT9EP5" -H "Authorization: Bearer ${{ secrets.SLACK_TOKEN }}" -X POST https://slack.com/api/chat.postMessage
