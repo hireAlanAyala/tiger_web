@@ -1,0 +1,88 @@
+# cp-discipline: cp from tigerbeetle@5d934474eac1c0e7bb975b9a3f23dff1b5166c55:
+# .github/workflows/release.yml. Phase 5b of docs/plans/release.md.
+# Stage 1 (this commit): verbatim cp.
+# Stage 2 (separate commit): drop dotnet/java/python/go/rust language
+# setup steps (Principled — no adapter packages); drop secrets we don't
+# have (NUGET_KEY, MAVEN_*, TWINE_*, CRATES_IO_TOKEN, TIGERBEETLE_*_PAT);
+# adjust slack channel ID; project-name substitutions where they appear.
+# Keep ref: release verbatim (two-branch model adopted at v0.1.0).
+
+name: Release
+permissions: {}
+
+on:
+  workflow_dispatch:
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      packages: write
+      contents: write
+      # Required for OIDC.
+      # See: https://docs.npmjs.com/trusted-publishers
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: release # Use the 'release' branch even if triggered manually
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version:
+            8.0.x
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: 'temurin'
+          server-id: central
+          server-username: MAVEN_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.MAVEN_GPG_SECRET_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      # No special setup for Go.
+
+      # Rust: publish with the oldest supported release to ensure compatible lockfiles etc.
+      - run: rustup default 1.63 && rustup component add clippy rustfmt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          registry-url: 'https://registry.npmjs.org'
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: 3.13
+      - run: pip install build twine
+
+      - run: ./zig/download.sh
+      - run: ./zig/zig build scripts -- release --build --publish --sha=${{ github.sha }}
+        env:
+          NUGET_KEY: ${{ secrets.NUGET_KEY }}
+          TIGERBEETLE_GO_PAT: ${{ secrets.TIGERBEETLE_GO_PAT }}
+          TIGERBEETLE_DOCS_PAT: ${{ secrets.TIGERBEETLE_DOCS_PAT }}
+          MAVEN_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_SECRET_KEY_PASSWORD }}
+          TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
+          TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  alert_failure:
+    runs-on: ubuntu-latest
+    needs: [release]
+    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    steps:
+      - name: Alert if anything failed
+        run: |
+          export URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" && \
+          curl -d "text=Release process for ${{ github.run_number }} failed! See ${URL} for more information." -d "channel=C04RWHT9EP5" -H "Authorization: Bearer ${{ secrets.SLACK_TOKEN }}" -X POST https://slack.com/api/chat.postMessage
