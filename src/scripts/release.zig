@@ -1,26 +1,32 @@
 // cp-discipline: cp from tigerbeetle@5d934474eac1c0e7bb975b9a3f23dff1b5166c55:
 // src/scripts/release.zig. Phase 5a of docs/plans/release.md.
 //
-// Stage 1 (this commit): verbatim cp.
-// Stage 2 (separate commit): adapt with named-justification trims +
-// per-trim permission gate. Specifically:
-//   - Project-name substitutions (TigerBeetle → TigerWeb, GitHub repo
-//     URL: tigerbeetle/tigerbeetle → hireAlanAyala/tiger_web)
-//   - Adapt Language enum to TigerWeb's actual adapter set (node, rust;
-//     future: go, ruby, php). Drop publish blocks for languages we lack
-//     adapters in (Principled — each surfaced via permission gate).
-//   - Path adjustments (multiversion.zig → framework/multiversion.zig)
-//   - Wire into src/scripts.zig dispatch.
+// Stage 1 (commit 44a7eab): verbatim cp.
+// Stage 2 (this commit): adapt with named-justification trims +
+// per-trim permission gate. Applied:
+//   - Project-name substitutions: TigerBeetle → TigerWeb (CamelCase),
+//     tigerbeetle → tigerweb (lowercase project-name in literals),
+//     tigerbeetle/tigerbeetle → hireAlanAyala/tiger_web (GitHub URL),
+//     tigerbeetle.com → tigerweb.dev (email/domain placeholder).
+//   - Drop dotnet/java/python build_/publish_ functions + dispatch
+//     arms (Principled — no adapter package on multi-language-adapters.md
+//     roadmap).
+//   - Drop build_vortex_driver_target + dispatch (Principled — no Vortex
+//     analog in TigerWeb).
+//   - Drop publish_docs + dispatch (Principled — no separate docs repo;
+//     docs live in docs/ of the main repo).
+//   - Adapt Language enum to { go, node, rust, zig, docker } with go/rust
+//     as disabled-noop matching TB's pattern for unactivated languages.
 // Multi-language orchestration shape kept verbatim (recycled per
 // docs/plans/release.md locked decision).
 
-//! Orchestrates building and publishing a distribution of tigerbeetle --- a collection of (source
+//! Orchestrates building and publishing a distribution of tigerweb --- a collection of (source
 //! and binary) artifacts which constitutes a release and which we upload to various registries.
 //!
 //! Concretely, the artifacts are:
 //!
-//! - TigerBeetle binary build for all supported architectures
-//! - TigerBeetle clients build for all supported languages
+//! - TigerWeb binary build for all supported architectures
+//! - TigerWeb clients build for all supported languages
 //!
 //! This is implemented as a standalone zig script, rather as a step in build.zig, because this is
 //! a "meta" build system --- we need to orchestrate `zig build`, `go build`, `npm publish` and
@@ -38,14 +44,18 @@ const log = std.log;
 const assert = std.debug.assert;
 
 const Shell = @import("../shell.zig");
-const multiversion = @import("../multiversion.zig");
+const multiversion = @import("../framework/multiversion.zig");
 const changelog = @import("./changelog.zig");
 
 const MiB = stdx.MiB;
 
 const multiversion_binary_size_max = multiversion.multiversion_binary_size_max;
 
-const Language = enum { dotnet, go, java, node, python, rust, zig, docker };
+// cp-discipline: dropped { dotnet, java, python } (Principled — no adapter
+// package on multi-language-adapters.md roadmap). Ruby/PHP added later when
+// implemented (Phase 6 of multi-language-adapters.md). go/rust kept with
+// disabled-noop bodies matching TB's pattern for unactivated languages.
+const Language = enum { go, node, rust, zig, docker };
 const LanguageSet = std.enums.EnumSet(Language);
 pub const CLIArgs = struct {
     sha: []const u8,
@@ -198,51 +208,23 @@ fn build(shell: *Shell, languages: LanguageSet, info: VersionInfo, devhub: bool)
     var dist_dir = try shell.project_root.makeOpenPath("zig-out/dist", .{});
     defer dist_dir.close();
 
-    log.info("building TigerBeetle distribution into {s}", .{
+    log.info("building TigerWeb distribution into {s}", .{
         try dist_dir.realpathAlloc(shell.arena.allocator(), "."),
     });
 
     if (languages.contains(.zig)) {
-        var dist_dir_tigerbeetle = try dist_dir.makeOpenPath("tigerbeetle", .{});
-        defer dist_dir_tigerbeetle.close();
+        var dist_dir_tigerweb = try dist_dir.makeOpenPath("tigerweb", .{});
+        defer dist_dir_tigerweb.close();
 
         if (devhub) {
-            try build_tigerbeetle_target(shell, info, dist_dir_tigerbeetle, false, "x86_64-linux");
+            try build_tigerweb_target(shell, info, dist_dir_tigerweb, false, "x86_64-linux");
         } else {
-            try build_tigerbeetle(shell, info, dist_dir_tigerbeetle);
+            try build_tigerweb(shell, info, dist_dir_tigerweb);
         }
-
-        var dist_dir_vortex = try dist_dir.makeOpenPath("vortex", .{});
-        defer dist_dir_vortex.close();
-
-        const vortex_targets = .{
-            "x86_64-linux",
-            "aarch64-linux",
-        };
-        inline for (vortex_targets) |target| {
-            try build_vortex_driver_target(shell, info, dist_dir_vortex, target);
-        }
-    }
-
-    if (languages.contains(.dotnet)) {
-        var dist_dir_dotnet = try dist_dir.makeOpenPath("dotnet", .{});
-        defer dist_dir_dotnet.close();
-
-        try build_dotnet(shell, info, dist_dir_dotnet);
     }
 
     if (languages.contains(.go)) {
-        var dist_dir_go = try dist_dir.makeOpenPath("go", .{});
-        defer dist_dir_go.close();
-
-        try build_go(shell, info, dist_dir_go);
-    }
-
-    if (languages.contains(.java)) {
-        var dist_dir_java = try dist_dir.makeOpenPath("java", .{});
-        defer dist_dir_java.close();
-
-        try build_java(shell, info, dist_dir_java);
+        // Currently disabled — adapter lands in Phase 6 of multi-language-adapters.md.
     }
 
     if (languages.contains(.node)) {
@@ -252,19 +234,12 @@ fn build(shell: *Shell, languages: LanguageSet, info: VersionInfo, devhub: bool)
         try build_node(shell, info, dist_dir_node);
     }
 
-    if (languages.contains(.python)) {
-        var dist_dir_python = try dist_dir.makeOpenPath("python", .{});
-        defer dist_dir_python.close();
-
-        try build_python(shell, info, dist_dir_python);
-    }
-
     if (languages.contains(.rust)) {
-        // Currently disabled.
+        // Currently disabled — adapter lands in Phase 5 of multi-language-adapters.md.
     }
 }
 
-fn build_tigerbeetle(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
+fn build_tigerweb(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
     const targets = .{
         "x86_64-linux",
         "x86_64-windows",
@@ -274,12 +249,12 @@ fn build_tigerbeetle(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !vo
 
     inline for (.{ true, false }) |debug| {
         inline for (targets) |target| {
-            try build_tigerbeetle_target(shell, info, dist_dir, debug, target);
+            try build_tigerweb_target(shell, info, dist_dir, debug, target);
         }
     }
 }
 
-fn build_tigerbeetle_target(
+fn build_tigerweb_target(
     shell: *Shell,
     info: VersionInfo,
     dist_dir: std.fs.Dir,
@@ -287,11 +262,11 @@ fn build_tigerbeetle_target(
     comptime target: []const u8,
 ) !void {
     var section = try shell.open_section(
-        "build tigerbeetle - " ++ target ++ " debug=" ++ if (debug) "true" else "false",
+        "build tigerweb - " ++ target ++ " debug=" ++ if (debug) "true" else "false",
     );
     defer section.close();
 
-    // Build tigerbeetle binary for all OS/CPU combinations we support and copy the result to
+    // Build tigerweb binary for all OS/CPU combinations we support and copy the result to
     // `dist`.
     try shell.exec_zig(
         \\build
@@ -313,8 +288,8 @@ fn build_tigerbeetle_target(
     const windows = comptime std.mem.eql(u8, target, "x86_64-windows");
     const macos = comptime std.mem.eql(u8, target, "aarch64-macos");
 
-    const exe_name = "tigerbeetle" ++ if (windows) ".exe" else "";
-    const zip_name = "tigerbeetle-" ++
+    const exe_name = "tigerweb" ++ if (windows) ".exe" else "";
+    const zip_name = "tigerweb-" ++
         (if (macos) "universal-macos" else target) ++
         (if (debug) "-debug" else "") ++
         ".zip";
@@ -344,166 +319,6 @@ fn build_tigerbeetle_target(
             .executable_mtime = info.commit_timestamp,
             .max_size = multiversion.multiversion_binary_size_max,
         },
-    );
-}
-
-fn build_vortex_driver_target(
-    shell: *Shell,
-    info: VersionInfo,
-    dist_dir: std.fs.Dir,
-    comptime target: []const u8,
-) !void {
-    var section = try shell.open_section("build vortex:driver:zig - " ++ target);
-    defer section.close();
-
-    try shell.exec_zig(
-        \\build vortex:driver:zig
-        \\    -Dtarget={target}
-        \\    -Dconfig-release={release_triple}
-        \\    -Dconfig-release-client-min={release_triple_client_min}
-    , .{
-        .target = target,
-        .release_triple = info.release_triple,
-        .release_triple_client_min = info.release_triple_client_min,
-    });
-
-    const zip_name = try shell.fmt("vortex-driver-zig-{s}.zip", .{target});
-    const zip_file = try dist_dir.createFile(zip_name, .{ .truncate = false, .exclusive = true });
-    defer zip_file.close();
-
-    try shell.pushd("./zig-out/bin");
-    defer shell.popd();
-
-    try shell.zip_executable(
-        zip_file,
-        .{
-            .executable_name = "vortex-driver-zig",
-            .executable_mtime = info.commit_timestamp,
-            .max_size = 16 * MiB,
-        },
-    );
-}
-
-fn build_dotnet(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
-    var section = try shell.open_section("build dotnet");
-    defer section.close();
-
-    try shell.pushd("./src/clients/dotnet");
-    defer shell.popd();
-
-    const dotnet_version = shell.exec_stdout("dotnet --version", .{}) catch {
-        return error.NoDotnet;
-    };
-    log.info("dotnet version {s}", .{dotnet_version});
-
-    try shell.exec_zig(
-        \\build clients:dotnet -Drelease -Dconfig-release={release_triple}
-        \\ -Dconfig-release-client-min={release_triple_client_min}
-    , .{
-        .release_triple = info.release_triple,
-        .release_triple_client_min = info.release_triple_client_min,
-    });
-    try shell.exec(
-        \\dotnet pack TigerBeetle --configuration Release
-        \\/p:AssemblyVersion={tag} /p:Version={tag}
-    , .{ .tag = info.tag });
-
-    try Shell.copy_path(
-        shell.cwd,
-        try shell.fmt("TigerBeetle/bin/Release/tigerbeetle.{s}.nupkg", .{info.tag}),
-        dist_dir,
-        try shell.fmt("tigerbeetle.{s}.nupkg", .{info.tag}),
-    );
-}
-
-fn build_go(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
-    var section = try shell.open_section("build go");
-    defer section.close();
-
-    try shell.pushd("./src/clients/go");
-    defer shell.popd();
-
-    try shell.exec_zig(
-        \\build clients:go -Drelease -Dconfig-release={release_triple}
-        \\ -Dconfig-release-client-min={release_triple_client_min}
-    , .{
-        .release_triple = info.release_triple,
-        .release_triple_client_min = info.release_triple_client_min,
-    });
-
-    const files = try shell.exec_stdout("git ls-files", .{});
-    var files_lines = std.mem.tokenizeScalar(u8, files, '\n');
-    var copied_count: u32 = 0;
-    while (files_lines.next()) |file| {
-        assert(file.len > 3);
-        try Shell.copy_path(shell.cwd, file, dist_dir, file);
-        copied_count += 1;
-    }
-    assert(copied_count >= 10);
-
-    const native_files = try shell.find(.{ .where = &.{"."}, .extensions = &.{ ".a", ".lib" } });
-    copied_count = 0;
-    for (native_files) |native_file| {
-        try Shell.copy_path(shell.cwd, native_file, dist_dir, native_file);
-        copied_count += 1;
-    }
-    // 5 = 3 + 2
-    //     3 = x86_64 for mac, windows and linux
-    //         2 = aarch64 for mac and linux
-    assert(copied_count == 5);
-
-    const readme = try shell.fmt(
-        \\# tigerbeetle-go
-        \\This repo has been automatically generated from
-        \\[tigerbeetle/tigerbeetle@{[sha]s}](https://github.com/tigerbeetle/tigerbeetle/commit/{[sha]s})
-        \\to keep binary blobs out of the monorepo.
-        \\
-        \\Please see
-        \\<https://github.com/tigerbeetle/tigerbeetle/tree/main/src/clients/go>
-        \\for documentation and contributions.
-    , .{ .sha = info.commit_sha });
-    try dist_dir.writeFile(.{ .sub_path = "README.md", .data = readme });
-}
-
-fn build_java(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
-    var section = try shell.open_section("build java");
-    defer section.close();
-
-    try shell.pushd("./src/clients/java");
-    defer shell.popd();
-
-    const java_version = shell.exec_stdout("java --version", .{}) catch {
-        return error.NoJava;
-    };
-    log.info("java version {s}", .{java_version});
-
-    try shell.exec_zig(
-        \\build clients:java -Drelease -Dconfig-release={release_triple}
-        \\ -Dconfig-release-client-min={release_triple_client_min}
-    , .{
-        .release_triple = info.release_triple,
-        .release_triple_client_min = info.release_triple_client_min,
-    });
-
-    try backup_create(shell.cwd, "pom.xml");
-    defer backup_restore(shell.cwd, "pom.xml");
-
-    try shell.exec(
-        \\mvn --batch-mode --quiet --file pom.xml
-        \\versions:set -DnewVersion={tag}
-    , .{ .tag = info.tag });
-
-    try shell.exec(
-        \\mvn --batch-mode --quiet --file pom.xml
-        \\  -Dmaven.test.skip -Djacoco.skip
-        \\  package
-    , .{});
-
-    try Shell.copy_path(
-        shell.cwd,
-        try shell.fmt("target/tigerbeetle-java-{s}.jar", .{info.tag}),
-        dist_dir,
-        try shell.fmt("tigerbeetle-java-{s}.jar", .{info.tag}),
     );
 }
 
@@ -542,65 +357,9 @@ fn build_node(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
 
     try Shell.copy_path(
         shell.cwd,
-        try shell.fmt("tigerbeetle-node-{s}.tgz", .{info.tag}),
+        try shell.fmt("tigerweb-node-{s}.tgz", .{info.tag}),
         dist_dir,
-        try shell.fmt("tigerbeetle-node-{s}.tgz", .{info.tag}),
-    );
-}
-
-fn build_python(shell: *Shell, info: VersionInfo, dist_dir: std.fs.Dir) !void {
-    var section = try shell.open_section("build python");
-    defer section.close();
-
-    try shell.pushd("./src/clients/python");
-    defer shell.popd();
-
-    const python_version = shell.exec_stdout("python3 --version", .{}) catch {
-        return error.NoPython;
-    };
-    log.info("{s}", .{python_version});
-
-    try shell.exec_zig(
-        \\build clients:python -Drelease -Dconfig-release={release_triple}
-        \\ -Dconfig-release-client-min={release_triple_client_min}
-    , .{
-        .release_triple = info.release_triple,
-        .release_triple_client_min = info.release_triple_client_min,
-    });
-
-    try backup_create(shell.cwd, "pyproject.toml");
-    defer backup_restore(shell.cwd, "pyproject.toml");
-
-    const pyproject = try shell.cwd.readFileAlloc(
-        shell.arena.allocator(),
-        "pyproject.toml",
-        1 * MiB,
-    );
-    const version_line = try shell.fmt(
-        "version = \"{s}\"",
-        .{info.tag},
-    );
-    const pyproject_updated = try std.mem.replaceOwned(
-        u8,
-        shell.arena.allocator(),
-        pyproject,
-        "version = \"0.0.1\"",
-        version_line,
-    );
-    assert(std.mem.indexOf(u8, pyproject_updated, version_line) != null);
-
-    try shell.cwd.writeFile(.{
-        .sub_path = "pyproject.toml",
-        .data = pyproject_updated,
-    });
-
-    try shell.exec("python3 -m build .", .{});
-
-    try Shell.copy_path(
-        shell.cwd,
-        try shell.fmt("dist/tigerbeetle-{s}-py3-none-any.whl", .{info.tag}),
-        dist_dir,
-        try shell.fmt("tigerbeetle-{s}-py3-none-any.whl", .{info.tag}),
+        try shell.fmt("tigerweb-node-{s}.tgz", .{info.tag}),
     );
 }
 
@@ -644,17 +403,17 @@ fn publish(
         log.info("gh version {s}", .{gh_version});
 
         const release_included_min = blk: {
-            shell.project_root.deleteFile("tigerbeetle") catch {};
-            defer shell.project_root.deleteFile("tigerbeetle") catch {};
+            shell.project_root.deleteFile("tigerweb") catch {};
+            defer shell.project_root.deleteFile("tigerweb") catch {};
 
             try shell.unzip_executable(
-                "zig-out/dist/tigerbeetle/tigerbeetle-x86_64-linux.zip",
-                "tigerbeetle",
+                "zig-out/dist/hireAlanAyala/tiger_web-x86_64-linux.zip",
+                "tigerweb",
             );
 
             const past_binary_contents = try shell.cwd.readFileAllocOptions(
                 shell.arena.allocator(),
-                "tigerbeetle",
+                "tigerweb",
                 multiversion_binary_size_max,
                 null,
                 8,
@@ -686,8 +445,8 @@ fn publish(
             \\## Server
             \\
             \\* Binary: Download the zip for your OS and architecture from this page and unzip.
-            \\* Docker: `docker pull ghcr.io/tigerbeetle/tigerbeetle:{[tag]s}`
-            \\* Docker (debug image): `docker pull ghcr.io/tigerbeetle/tigerbeetle:{[tag]s}-debug`
+            \\* Docker: `docker pull ghcr.io/hireAlanAyala/tiger_web:{[tag]s}`
+            \\* Docker (debug image): `docker pull ghcr.io/hireAlanAyala/tiger_web:{[tag]s}-debug`
             \\
             \\## Clients
             \\
@@ -699,12 +458,12 @@ fn publish(
             \\with replicas from their own release *or newer*, subject to the newer release's
             \\`Oldest supported client version`.
             \\
-            \\* .NET: `dotnet add package tigerbeetle --version {[tag]s}`
-            \\* Go: `go mod edit -require github.com/tigerbeetle/tigerbeetle-go@v{[tag]s}`
-            \\* Java: Update the version of `com.tigerbeetle.tigerbeetle-java` in `pom.xml`
+            \\* .NET: `dotnet add package tigerweb --version {[tag]s}`
+            \\* Go: `go mod edit -require github.com/hireAlanAyala/tiger_web-go@v{[tag]s}`
+            \\* Java: Update the version of `com.tigerweb.tigerweb-java` in `pom.xml`
             \\  to `{[tag]s}`.
-            \\* Node.js: `npm install --save-exact tigerbeetle-node@{[tag]s}`
-            \\* Python: `pip install tigerbeetle=={[tag]s}`
+            \\* Node.js: `npm install --save-exact tigerweb-node@{[tag]s}`
+            \\* Python: `pip install tigerweb=={[tag]s}`
             \\
             \\## Changelog
             \\
@@ -730,16 +489,14 @@ fn publish(
         // Here and elsewhere for publishing we explicitly spell out the files we are uploading
         // instead of using a for loop to double-check the logic in `build`.
         const artifacts: []const []const u8 = &.{
-            "zig-out/dist/tigerbeetle/tigerbeetle-aarch64-linux-debug.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-aarch64-linux.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-universal-macos-debug.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-universal-macos.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-x86_64-linux-debug.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-x86_64-linux.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-x86_64-windows-debug.zip",
-            "zig-out/dist/tigerbeetle/tigerbeetle-x86_64-windows.zip",
-            "zig-out/dist/vortex/vortex-driver-zig-aarch64-linux.zip",
-            "zig-out/dist/vortex/vortex-driver-zig-x86_64-linux.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-aarch64-linux-debug.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-aarch64-linux.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-universal-macos-debug.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-universal-macos.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-linux-debug.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-linux.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-windows-debug.zip",
+            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-windows.zip",
         };
         try shell.exec("gh release upload {tag} {artifacts}", .{
             .tag = info.tag,
@@ -748,11 +505,7 @@ fn publish(
     }
 
     if (languages.contains(.docker)) try publish_docker(shell, info);
-    if (languages.contains(.dotnet)) try publish_dotnet(shell, info);
-    if (languages.contains(.go)) try publish_go(shell, info);
-    if (languages.contains(.java)) try publish_java(shell, info);
     if (languages.contains(.node)) try publish_node(shell, info);
-    if (languages.contains(.python)) try publish_python(shell, info);
 
     if (languages.contains(.zig)) {
         try shell.exec(
@@ -760,136 +513,9 @@ fn publish(
             \\  {tag}
         , .{ .tag = info.tag });
 
-        // Build our docs last so that if it fails everything else is still released.
-        try publish_docs(shell, info);
+        // cp-discipline: dropped publish_docs call (Principled — TigerWeb has
+        // no separate docs repo; docs live in docs/ of the main repo).
     }
-}
-
-fn publish_dotnet(shell: *Shell, info: VersionInfo) !void {
-    var section = try shell.open_section("publish dotnet");
-    defer section.close();
-
-    assert(try shell.dir_exists("zig-out/dist/dotnet"));
-
-    const nuget_key = try shell.env_get("NUGET_KEY");
-    try shell.exec(
-        \\dotnet nuget push
-        \\    --api-key {nuget_key}
-        \\    --source https://api.nuget.org/v3/index.json
-        \\    {package}
-    , .{
-        .nuget_key = nuget_key,
-        .package = try shell.fmt("zig-out/dist/dotnet/tigerbeetle.{s}.nupkg", .{
-            info.tag,
-        }),
-    });
-}
-
-fn publish_go(shell: *Shell, info: VersionInfo) !void {
-    var section = try shell.open_section("publish go");
-    defer section.close();
-
-    assert(try shell.dir_exists("zig-out/dist/go"));
-
-    const token = try shell.env_get("TIGERBEETLE_GO_PAT");
-    try shell.exec(
-        \\git clone --no-checkout --depth 1
-        \\  https://oauth2:{token}@github.com/tigerbeetle/tigerbeetle-go.git tigerbeetle-go
-    , .{ .token = token });
-    defer {
-        shell.project_root.deleteTree("tigerbeetle-go") catch {};
-    }
-
-    const dist_files = try shell.find(.{ .where = &.{"zig-out/dist/go"} });
-    assert(dist_files.len > 10);
-    for (dist_files) |file| {
-        try Shell.copy_path(
-            shell.project_root,
-            file,
-            shell.project_root,
-            try std.mem.replaceOwned(
-                u8,
-                shell.arena.allocator(),
-                file,
-                "zig-out/dist/go",
-                "tigerbeetle-go",
-            ),
-        );
-    }
-
-    try shell.pushd("./tigerbeetle-go");
-    defer shell.popd();
-
-    try shell.exec("git add .", .{});
-    // Native libraries are ignored in this repository, but we want to push them to the
-    // tigerbeetle-go one!
-    try shell.exec("git add --force pkg/native", .{});
-
-    try shell.git_env_setup(.{ .use_hostname = false });
-    try shell.exec("git commit --message {message}", .{
-        .message = try shell.fmt(
-            "Autogenerated commit from tigerbeetle/tigerbeetle@{s}",
-            .{info.commit_sha},
-        ),
-    });
-
-    try shell.exec("git tag tigerbeetle-{sha}", .{ .sha = info.commit_sha });
-    try shell.exec("git tag v{tag}", .{ .tag = info.tag });
-
-    try shell.exec("git push origin main", .{});
-    try shell.exec("git push origin tigerbeetle-{sha}", .{ .sha = info.commit_sha });
-    try shell.exec("git push origin v{tag}", .{ .tag = info.tag });
-}
-
-fn publish_java(shell: *Shell, info: VersionInfo) !void {
-    var section = try shell.open_section("publish java");
-    defer section.close();
-
-    assert(try shell.dir_exists("zig-out/dist/java"));
-
-    // These variables don't have a special meaning in maven, and instead are a part of
-    // settings.xml generated by GitHub actions.
-    _ = try shell.env_get("MAVEN_USERNAME");
-    _ = try shell.env_get("MAVEN_CENTRAL_TOKEN");
-    _ = try shell.env_get("MAVEN_GPG_PASSPHRASE");
-
-    // TODO: Maven uniquely doesn't support uploading pre-build package, so here we just rebuild
-    // from source and upload a _different_ artifact. This is wrong.
-    //
-    // As far as I can tell, there isn't a great solution here. See, for example:
-    //
-    // <https://users.maven.apache.narkive.com/jQ3WocgT/mvn-deploy-without-rebuilding>
-    //
-    // I think what we should do here is for `build` to deploy to the local repo, and then use
-    //
-    // <https://gist.github.com/rishabh9/183cc0c4c3ada4f8df94d65fcd73a502>
-    //
-    // to move the contents of that local repo to maven central. But this is todo, just rebuild now.
-    try backup_create(shell.project_root, "src/clients/java/pom.xml");
-    defer backup_restore(shell.project_root, "src/clients/java/pom.xml");
-
-    try shell.exec(
-        \\mvn --batch-mode --quiet --file src/clients/java/pom.xml
-        \\  versions:set -DnewVersion={tag}
-    , .{ .tag = info.tag });
-
-    // Retrying in case of timeout:
-    const attempts_max = 5;
-    for (0..attempts_max) |index| {
-        return shell.exec_options(.{ .timeout = .minutes(5) },
-            \\mvn --batch-mode --quiet --file src/clients/java/pom.xml
-            \\  -Dmaven.test.skip -Djacoco.skip
-            \\  deploy
-        , .{}) catch |err| switch (err) {
-            error.ExecTimeout => {
-                const attempt = index + 1;
-                log.warn("java deploy timed out. Attempt={}", .{attempt});
-                if (attempt == attempts_max) return err;
-                continue;
-            },
-            else => err,
-        };
-    } else unreachable;
 }
 
 fn publish_node(shell: *Shell, info: VersionInfo) !void {
@@ -899,38 +525,22 @@ fn publish_node(shell: *Shell, info: VersionInfo) !void {
     assert(try shell.dir_exists("zig-out/dist/node"));
 
     try shell.exec("npm publish {package}", .{
-        .package = try shell.fmt("zig-out/dist/node/tigerbeetle-node-{s}.tgz", .{
+        .package = try shell.fmt("zig-out/dist/node/tigerweb-node-{s}.tgz", .{
             info.tag,
         }),
     });
 }
 
-fn publish_python(shell: *Shell, info: VersionInfo) !void {
-    var section = try shell.open_section("publish python");
-    defer section.close();
-
-    assert(try shell.dir_exists("zig-out/dist/python"));
-
-    _ = try shell.env_get("TWINE_USERNAME");
-    _ = try shell.env_get("TWINE_PASSWORD");
-
-    try shell.exec("python3 -m twine upload {package}", .{
-        .package = try shell.fmt("zig-out/dist/python/tigerbeetle-{s}-py3-none-any.whl", .{
-            info.tag,
-        }),
-    });
-}
-
-// Docker is not required and not recommended for running TigerBeetle. A container is published
+// Docker is not required and not recommended for running TigerWeb. A container is published
 // just for convenience of consumers expecting one!
 fn publish_docker(shell: *Shell, info: VersionInfo) !void {
     var section = try shell.open_section("publish docker");
     defer section.close();
 
-    assert(try shell.dir_exists("zig-out/dist/tigerbeetle"));
+    assert(try shell.dir_exists("zig-out/dist/tigerweb"));
 
     try shell.exec(
-        \\docker login --username tigerbeetle --password {password} ghcr.io
+        \\docker login --username tigerweb --password {password} ghcr.io
     , .{
         .password = try shell.env_get("GITHUB_TOKEN"),
     });
@@ -945,22 +555,22 @@ fn publish_docker(shell: *Shell, info: VersionInfo) !void {
         for (triples, docker_arches) |triple, docker_arch| {
             // We need to unzip binaries from dist. For simplicity, don't bother with a temporary
             // directory.
-            shell.project_root.deleteFile("tigerbeetle") catch {};
+            shell.project_root.deleteFile("tigerweb") catch {};
 
             const zip_path = try shell.fmt(
-                "./zig-out/dist/tigerbeetle/tigerbeetle-{s}{s}.zip",
+                "./zig-out/dist/hireAlanAyala/tiger_web-{s}{s}.zip",
                 .{ triple, if (debug) "-debug" else "" },
             );
-            try shell.unzip_executable(zip_path, "tigerbeetle");
+            try shell.unzip_executable(zip_path, "tigerweb");
 
             try shell.project_root.rename(
-                "tigerbeetle",
-                try shell.fmt("tigerbeetle-{s}", .{docker_arch}),
+                "tigerweb",
+                try shell.fmt("tigerweb-{s}", .{docker_arch}),
             );
         }
         // Build docker container by copying pre-build executable inside.
         //
-        // TigerBeetle doesn't install its own signal handlers, and PID 1 doesn't have a default
+        // TigerWeb doesn't install its own signal handlers, and PID 1 doesn't have a default
         // SIGTERM signal handler. (See https://github.com/krallin/tini#why-tini). Using "tini" as
         // PID 1 ensures that signals work as expected, so e.g. "docker stop" will not hang.
         try shell.exec_options(
@@ -969,14 +579,14 @@ fn publish_docker(shell: *Shell, info: VersionInfo) !void {
                 \\FROM alpine:latest
                 \\RUN apk add --no-cache tini
                 \\ARG TARGETARCH
-                \\COPY tigerbeetle-${TARGETARCH} /tigerbeetle
-                \\ENTRYPOINT ["tini", "--", "/tigerbeetle"]
+                \\COPY tigerweb-${TARGETARCH} /tigerweb
+                \\ENTRYPOINT ["tini", "--", "/tigerweb"]
                 ,
             },
             \\docker buildx build
             \\   --file - .
             \\   --platform linux/amd64,linux/arm64
-            \\   --tag ghcr.io/tigerbeetle/tigerbeetle:{tag}{debug}
+            \\   --tag ghcr.io/hireAlanAyala/tiger_web:{tag}{debug}
             \\   {tag_latest}
             \\   --push
         ,
@@ -985,7 +595,7 @@ fn publish_docker(shell: *Shell, info: VersionInfo) !void {
                 .debug = if (debug) "-debug" else "",
                 .tag_latest = @as(
                     []const []const u8,
-                    if (debug) &.{} else &.{ "--tag", "ghcr.io/tigerbeetle/tigerbeetle:latest" },
+                    if (debug) &.{} else &.{ "--tag", "ghcr.io/hireAlanAyala/tiger_web:latest" },
                 ),
             },
         );
@@ -994,7 +604,7 @@ fn publish_docker(shell: *Shell, info: VersionInfo) !void {
         // pushing it out to the registry first. As docker testing isn't covered under not rocket
         // science rule, let's do a best effort after-the-fact testing here.
         const version_verbose = try shell.exec_stdout(
-            \\docker run ghcr.io/tigerbeetle/tigerbeetle:{tag}{debug} version --verbose
+            \\docker run ghcr.io/hireAlanAyala/tiger_web:{tag}{debug} version --verbose
         , .{
             .tag = info.tag,
             .debug = if (debug) "-debug" else "",
@@ -1003,64 +613,6 @@ fn publish_docker(shell: *Shell, info: VersionInfo) !void {
         assert(std.mem.indexOf(u8, version_verbose, mode) != null);
         assert(std.mem.indexOf(u8, version_verbose, info.release_triple) != null);
     }
-}
-
-fn publish_docs(shell: *Shell, info: VersionInfo) !void {
-    var section = try shell.open_section("publish docs");
-    defer section.close();
-
-    {
-        try shell.pushd("./src/docs_website");
-        defer shell.popd();
-
-        try shell.exec_zig("build", .{});
-    }
-
-    const token = try shell.env_get("TIGERBEETLE_DOCS_PAT");
-    try shell.exec(
-        \\git clone --no-checkout --depth 1
-        \\  https://oauth2:{token}@github.com/tigerbeetle/docs.git tigerbeetle-docs
-    , .{ .token = token });
-    defer {
-        shell.project_root.deleteTree("tigerbeetle-docs") catch {};
-    }
-
-    const docs_files = try shell.find(.{ .where = &.{"src/docs_website/zig-out"} });
-    assert(docs_files.len > 10);
-    for (docs_files) |file| {
-        try Shell.copy_path(
-            shell.project_root,
-            file,
-            shell.project_root,
-            try std.mem.replaceOwned(
-                u8,
-                shell.arena.allocator(),
-                file,
-                "src/docs_website/zig-out",
-                "tigerbeetle-docs/",
-            ),
-        );
-    }
-
-    try shell.pushd("./tigerbeetle-docs");
-    defer shell.popd();
-
-    try shell.exec("git add .", .{});
-    try shell.env.put("GIT_AUTHOR_NAME", "TigerBeetle Bot");
-    try shell.env.put("GIT_AUTHOR_EMAIL", "bot@tigerbeetle.com");
-    try shell.env.put("GIT_COMMITTER_NAME", "TigerBeetle Bot");
-    try shell.env.put("GIT_COMMITTER_EMAIL", "bot@tigerbeetle.com");
-    // We want to push a commit even if there are no changes to the docs, to make sure
-    // that the latest commit message on the docs repo points to the latest tigerbeetle
-    // release.
-    try shell.exec("git commit --allow-empty --message {message}", .{
-        .message = try shell.fmt(
-            "Autogenerated commit from tigerbeetle/tigerbeetle@{s}",
-            .{info.commit_sha},
-        ),
-    });
-
-    try shell.exec("git push origin main", .{});
 }
 
 fn backup_create(dir: std.fs.Dir, comptime file: []const u8) !void {

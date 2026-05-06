@@ -398,6 +398,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     scripts_exe.root_module.addImport("stdx", stdx_module);
+    scripts_exe.root_module.addOptions("build_options", build_options);
     b.installArtifact(scripts_exe);
 
     const scripts_cmd = b.addRunArtifact(scripts_exe);

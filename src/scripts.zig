@@ -20,6 +20,7 @@ const changelog = @import("./scripts/changelog.zig");
 const ci = @import("./scripts/ci.zig");
 const devhub = @import("./scripts/devhub.zig");
 const perf_script = @import("./scripts/perf.zig");
+const release = @import("./scripts/release.zig");
 
 pub fn log_fn(
     comptime message_level: std.log.Level,
@@ -40,6 +41,7 @@ const CLIArgs = union(enum) {
     ci: ci.CLIArgs,
     devhub: devhub.CLIArgs,
     perf: perf_script.CLIArgs,
+    release: release.CLIArgs,
 
     pub const help =
         \\Usage:
@@ -57,6 +59,9 @@ const CLIArgs = union(enum) {
         \\  zig build scripts -- devhub --sha=<sha> [--dry-run]
         \\
         \\  zig build scripts -- perf [--connections=<n>] [--requests=<n>]
+        \\
+        \\  zig build scripts -- release --sha=<sha> [--language=<lang>]
+        \\        [--build] [--publish] [--no-changelog] [--devhub]
         \\
         \\Options:
         \\
@@ -90,5 +95,6 @@ pub fn main() !void {
         .ci => |args_ci| try ci.main(shell, gpa, args_ci),
         .devhub => |args_devhub| try devhub.main(shell, gpa, args_devhub),
         .perf => |args_perf| try perf_script.main(shell, gpa, args_perf),
+        .release => |args_release| try release.main(shell, gpa, args_release),
     }
 }

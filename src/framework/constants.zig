@@ -145,6 +145,48 @@ pub const backoff_max_ticks: u64 = 10000 / tick_ms; // = 1000
 // cleanup that also touches the multiversion.zig consumer sites.
 pub const vsr_releases_max: u32 = 64;
 
+// cp-discipline: from tigerbeetle@5d934474:src/constants.zig:90-113 +
+// src/config.zig:142-143. Multiversion bundling size + poll-interval
+// constants. Values verbatim TB.
+//
+// process.multiversion_binary_platform_size_max = 64 MiB (TB config:142)
+// multiversion_binary_size_max = 64 MiB * 2 * 2 = 256 MiB (constants:104-105)
+// multiversion_poll_interval_ms = 1000ms (TB config:143)
+//
+// The platform_size_max function takes (macos, debug) options because TB
+// has Mac universal binaries (2x size) + debug builds (2x size). For
+// MultiversionOS bundling these match TB's same Mac/debug semantics,
+// so the function ports verbatim.
+const MiB = 1024 * 1024;
+
+const ProcessConfig = struct {
+    multiversion_binary_platform_size_max: u64 = 64 * MiB,
+    multiversion_poll_interval_ms: u64 = 1000,
+};
+
+const ProcessConfigInstance = ProcessConfig{};
+
+pub fn multiversion_binary_platform_size_max(options: struct { macos: bool, debug: bool }) u64 {
+    // {Linux, Windows} get the base value. macOS gets 2x since it has universal binaries. All cases
+    // get a further 2x in debug.
+    var size_max = ProcessConfigInstance.multiversion_binary_platform_size_max;
+    if (options.macos) size_max *= 2;
+    if (options.debug) size_max *= 2;
+    return size_max;
+}
+
+pub const multiversion_binary_size_max =
+    ProcessConfigInstance.multiversion_binary_platform_size_max * 2 * 2;
+
+comptime {
+    assert(multiversion_binary_platform_size_max(.{
+        .macos = true,
+        .debug = true,
+    }) <= multiversion_binary_size_max);
+}
+
+pub const multiversion_poll_interval_ms: u64 = ProcessConfigInstance.multiversion_poll_interval_ms;
+
 /// Disk sector size for Direct I/O alignment (TB pattern).
 pub const sector_size: u32 = 4096;
 
