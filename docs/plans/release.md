@@ -257,14 +257,17 @@ For each compile error, the resolution is one of:
 
 ### Phase 3 — Initialize `CHANGELOG.md`
 
+**Reframed 2026-05-06 per TB review.** Earlier draft pre-populated `## TigerWeb 0.1.0` with `Released: 2026-05-06`. **Wrong-shape per TB.** TB's pattern (per `tigerbeetle/src/scripts/changelog.zig:71-80`): on first run with no prior release, the heading is `## TigerBeetle (unreleased)`. The `Released:` date is filled by `release.zig` at actual cut time, not at file-initialization time. Phase 7 promotes the unreleased heading to a versioned one with the cut date. **Phase 3 just initializes the file shape.**
+
 - 🔴 Create `CHANGELOG.md` at repo root with TB-shape format. Follow `tigerbeetle/CHANGELOG.md` exactly.
-- 🔴 **Top-of-file header (one line):** `Breaking-change tracking: see GitHub issues labeled \`breaking-change\`.` — establishes the contract that breaking changes will be communicated, without requiring a tracking-issue infrastructure first. Cheap honesty fix per audit; users adopting TigerWeb for determinism need to know the framework will communicate breaking changes.
-- 🔴 First entry: `## TigerWeb 0.1.0` with `Released: 2026-05-06` and a "Roadmap v1 Phase 1" entry citing this plan.
-- 🔴 Categories (TB-shape, conditional inclusion): `Safety And Performance`, `Features`, `Internals`, `TigerTracks 🎧`. A category section appears only if it has entries; never empty headers.
-- 🔴 Pick an inaugural song for the 0.1.0 TigerTracks entry (operator's call; just one bullet with a link).
+- 🔴 **Top-of-file header (one line):** `Breaking-change tracking: see GitHub issues labeled \`breaking-change\`.` — establishes the contract that breaking changes will be communicated, without requiring a tracking-issue infrastructure first.
+- 🔴 First entry: `## TigerWeb (unreleased)` heading. **No `Released:` date** — Phase 7's release-script fills that at actual cut time per TB's pattern.
+- 🔴 Body of the unreleased entry: an `### Internals` section listing the foundation work landed in Phases 0-2 (commits `5c600e4`, `6013ea2`, `7fe91a2`, `4a6464c`, `e1328a1`, `5ca0cb1`). Each as a bullet with the commit SHA + 1-2 sentence description, per TB's per-PR-bullet pattern.
+- 🔴 `### TigerTracks 🎧` section with placeholder bullet `- TODO: pick song before release cut` — operator fills before Phase 7 cuts.
+- 🔴 Categories (TB-shape, conditional inclusion): `Safety And Performance`, `Features`, `Internals`, `TigerTracks 🎧`. A category section appears only if it has entries; never empty headers. For v0.1.0 inaugural entry, only `Internals` and `TigerTracks 🎧` apply.
 - ✅ **Format + discipline documented** in `docs/internal/decision-changelog-format.md` (landed in Phase 0 per TB review).
 
-**Done when:** `CHANGELOG.md` exists, parses cleanly with the ported `ChangelogIterator`, top entry's `Release` parses to `0.1.0`, breaking-change-tracking header in place, GitHub label `breaking-change` exists.
+**Done when:** `CHANGELOG.md` exists, parses cleanly with the ported `ChangelogIterator` (Phase 4), top heading is `## TigerWeb (unreleased)` per TB's first-run pattern, breaking-change-tracking header in place, body lists foundation work in `### Internals`, `### TigerTracks 🎧` placeholder for operator. GitHub label `breaking-change` (operator-task; tracked in Phase 0 ops checklist).
 
 ### Phase 4 — Port `changelog.zig` (cp commit, then trim commit)
 
