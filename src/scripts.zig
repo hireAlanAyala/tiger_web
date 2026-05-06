@@ -16,6 +16,7 @@ const Shell = @import("shell.zig");
 
 const bench_calibrate = @import("./scripts/bench_calibrate.zig");
 const cfo = @import("./scripts/cfo.zig");
+const changelog = @import("./scripts/changelog.zig");
 const ci = @import("./scripts/ci.zig");
 const devhub = @import("./scripts/devhub.zig");
 const perf_script = @import("./scripts/perf.zig");
@@ -35,6 +36,7 @@ pub const std_options: std.Options = .{ .logFn = log_fn };
 const CLIArgs = union(enum) {
     @"bench-calibrate": bench_calibrate.CLIArgs,
     cfo: cfo.CLIArgs,
+    changelog: void,
     ci: ci.CLIArgs,
     devhub: devhub.CLIArgs,
     perf: perf_script.CLIArgs,
@@ -47,6 +49,8 @@ const CLIArgs = union(enum) {
         \\  zig build scripts -- bench-calibrate
         \\
         \\  zig build scripts -- cfo [--budget=<duration>] [--refresh=<duration>] [--concurrency=<n>]
+        \\
+        \\  zig build scripts -- changelog
         \\
         \\  zig build scripts -- ci
         \\
@@ -82,6 +86,7 @@ pub fn main() !void {
     switch (cli_args) {
         .@"bench-calibrate" => |args_bcal| try bench_calibrate.main(shell, gpa, args_bcal),
         .cfo => |args_cfo| try cfo.main(shell, gpa, args_cfo),
+        .changelog => try changelog.main(shell, gpa),
         .ci => |args_ci| try ci.main(shell, gpa, args_ci),
         .devhub => |args_devhub| try devhub.main(shell, gpa, args_devhub),
         .perf => |args_perf| try perf_script.main(shell, gpa, args_perf),
