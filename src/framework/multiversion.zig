@@ -1,18 +1,29 @@
 // cp-discipline: cp from tigerbeetle@5d934474eac1c0e7bb975b9a3f23dff1b5166c55:src/multiversion.zig
-// Phase 1 of docs/plans/release.md (Roadmap v1 Phase 1).
+// Phase 1 (cp baseline) + Phase 2 (rename + wire + fix imports) of
+// docs/plans/release.md (Roadmap v1 Phase 1).
 //
-// Stage 1 (this commit): verbatim cp, byte-equivalent except:
+// Phase 1 (commit 4a6464c): verbatim cp as multiversion_full.zig with:
 //   - line 651 multiversion_uuid: TigerWeb-identity UUID per
 //     docs/internal/decision-multiversion-format-uuid.md
-//   - comment substitutions: TigerBeetle/tigerbeetle → TigerWeb/tigerweb
+//   - 4 comment substitutions: TigerBeetle/tigerbeetle → TigerWeb/tigerweb
 //   - path adjustment: vsr/checksum.zig → checksum.zig (same-dir in framework/)
-//   - import @import("./vsr.zig").Timeout: TB-only; resolves in Phase 2 trim
-//     (boundary cp from vsr.zig:708 + transitive deps per phase-0-namespace-map.md)
 //
-// Stage 2 (Phase 2 of plan): split into release.zig + multiversion.zig,
-// trim with named justifications + per-trim permission gate.
+// Phase 2: renamed multiversion_full.zig → multiversion.zig. Matches TB's
+// file structure exactly — TB also has a single multiversion.zig containing
+// Release + ReleaseTriple + Multiversion + bundling. Earlier plan called for
+// a split; TB review correctly identified that as TigerWeb-original
+// rationalization (per feedback_imminent_triggers_are_rationalization). We
+// follow TB's structure.
 //
-// File deliberately not yet wired into build targets; Phase 2 wires it.
+// Subsequent commits add: build wiring, transitive cp dependencies (vsr.Timeout
+// + backoff helpers + missing constants), per-trim approved deletions. Each
+// dependency added or deletion applied is documented below.
+//
+// Approved deletions (none yet — Phase 2 trim has not started):
+//   (none)
+//
+// Approved cp dependencies (added beyond the verbatim Phase 1 baseline):
+//   (none yet)
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -23,7 +34,12 @@ const os = std.os;
 const posix = std.posix;
 const constants = @import("constants.zig");
 const IO = @import("io.zig").IO;
-const Timeout = @import("./vsr.zig").Timeout;
+// cp-discipline: TB imports Timeout from its vsr.zig (relative path).
+// TigerWeb's vsr.zig analog is tiger_web.zig (per
+// docs/plans/phase-0-namespace-map.md). Timeout struct cp'd verbatim
+// into tiger_web.zig in this same Phase 2 commit. Path rename only —
+// same primitive, different file.
+const Timeout = @import("../tiger_web.zig").Timeout;
 
 const elf = std.elf;
 

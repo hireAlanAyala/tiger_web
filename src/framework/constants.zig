@@ -112,6 +112,33 @@ pub const auth_key_length: u32 = 32;
 /// IO.run_for_ns call-site in main.zig (10 * std.time.ns_per_ms).
 pub const tick_ms: u32 = 10;
 
+// cp-discipline: from tigerbeetle@5d934474:src/constants.zig:722-732 +
+// src/config.zig:120-127. Backoff/RTT constants used by the Timeout
+// primitive (cp'd into tiger_web.zig per docs/plans/release.md Phase 2).
+// Values verbatim TB; semantics for TigerWeb are MultiversionOS poll
+// interval + backoff (TB's are VSR replica round-trip coordination, but
+// the math is the same — periodic timer with exponential backoff).
+//
+// Source values (from TB src/config.zig:120-127):
+//   rtt_ms = 300, rtt_max_ms = 60000, backoff_min_ms = 10, backoff_max_ms = 10000.
+//   Derived as: ticks = ms / tick_ms.
+pub const rtt_ticks: u64 = 300 / tick_ms; // = 30
+pub const rtt_max_ticks: u64 = 60000 / tick_ms; // = 6000
+pub const rtt_multiple: u8 = 2;
+pub const backoff_min_ticks: u64 = 10 / tick_ms; // = 1
+pub const backoff_max_ticks: u64 = 10000 / tick_ms; // = 1000
+
+// cp-discipline: from tigerbeetle@5d934474:src/config.zig:169 +
+// constants.zig:87-89. Bounded ring size for advertised release versions
+// (used by Multiversion bundling — caps how many releases can be bundled
+// into a single binary). TB pattern: replica advertises this many in
+// ping messages; for us, the same cap applies to bundled-binary slots.
+// Value 64 verbatim from TB. The TB assertion at constants.zig:117
+// (vsr_releases_max * @sizeOf(Release) <= message_body_size_max) is
+// TB-VSR-specific; not ported here because we don't gossip releases
+// over a message bus.
+pub const vsr_releases_max: u32 = 64;
+
 /// Disk sector size for Direct I/O alignment (TB pattern).
 pub const sector_size: u32 = 4096;
 

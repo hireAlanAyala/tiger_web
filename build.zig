@@ -426,6 +426,7 @@ pub fn build(b: *std.Build) void {
     const modules = [_][]const u8{
         "src/message.zig",
         "src/framework/message_pool.zig",
+        "src/framework/multiversion.zig",
         "src/wal_test.zig",
         "src/annotation_scanner.zig",
         "src/supervisor.zig",

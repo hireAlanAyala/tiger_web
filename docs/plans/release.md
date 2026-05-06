@@ -204,27 +204,56 @@ Phase 0b instead verifies that the **infrastructure substrate** for those later 
 
 **✅ Phase 1 complete.** File byte-equivalent to TB modulo the documented substitutions and the path rename. File deliberately not yet wired into build targets; Phase 2 wires it.
 
-### Phase 2 — Trim + split `multiversion_full.zig`
+### Phase 2 — Wire + fix imports via permission gates
 
-**Separate commit(s) from Phase 1.** Each deletion goes through the per-trim permission gate (see cp-discipline above).
+**Reframed 2026-05-06 per TB review.** Earlier plan called for splitting `multiversion_full.zig` into `release.zig` + `multiversion.zig`. **TB doesn't split** — their `src/multiversion.zig` is one file with Release + ReleaseTriple + Multiversion + bundling all together (their `changelog.zig` and `release.zig` import `Release` directly from `multiversion.zig`). The split was a TigerWeb-original structural divergence rationalized by "easier reasoning" — exactly the pattern `feedback_imminent_triggers_are_rationalization` warns about. **Match TB's file structure.**
 
-- 🔴 **Split** into two files (mechanical, not a deletion — preserves all content):
-  - `src/framework/release.zig` — the `Release`, `ReleaseTriple`, related tests (TB lines 173-267).
-  - `src/framework/multiversion.zig` — the `Multiversion` interface, `ReleaseList`, `single_release`, AND the binary-format machinery (`parse_elf`, `parse_macho`, `parse_pe`, `MultiversionOS`, embedded-binary handling).
-- 🔴 **Do NOT trim the binary-format machinery.** Per the adopted-now decision: keep the full multiversion-bundling code path even though N=1 today.
-- 🔴 **Candidate trims** (each surfaced individually for user approval before applying):
-  - VOPR-specific cases of the Multiversion vtable — bucket TBD per discovery (Principled if no VOPR analog; Tracked follow-up if our sim infra needs equivalent).
-  - TigerBeetle-cluster-specific code paths that reference cluster types (replicas, view changes, eviction reasons) without TigerWeb analogs — case-by-case discovery during cp; each surfaced for approval.
-  - Anything else that surfaces during the cp review.
-- 🔴 **Preserve verbatim** (no trim approval needed):
-  - `extern struct` layouts and comptime size/alignment assertions
-  - All public methods (`from`, `parse`, `triple`, `format`, `less_than`, `max`, `testing`)
-  - `development_major: u16 = std.math.maxInt(u16)`
-  - `Release.minimum`, `Release.zero`
-  - Binary-format parser machinery in full
-- 🔴 Header comment in each file documents which TB lines came from where + every approved deletion's justification.
+**Sub-phase 2a — Mechanical (no permission gates):**
+- 🔴 Rename `src/framework/multiversion_full.zig` → `src/framework/multiversion.zig`. Drop the temporary `_full` suffix; cp baseline is anchored in commit `4a6464c`.
+- 🔴 Wire into build targets — add to the unit-test modules array in `build.zig` (per existing pattern at line ~402), wire into sim infrastructure if applicable.
+- 🔴 Update `src/tiger_web.zig` to re-export `Release`, `ReleaseTriple`, `Multiversion`, `ReleaseList`, `MultiversionOS`, `checksum` (matches TB's `vsr.zig` re-export pattern).
 
-**Done when:** `zig build unit-test` runs the ported `Release` + `Multiversion` tests and they pass; both files have header comments documenting their TB origins + every approved-and-applied deletion's justification; binary-format parsers compile.
+**Sub-phase 2b — Compiler-driven discovery:**
+- 🔴 `zig build` to surface every missing import / type / constant / helper. The Phase 0 namespace map (`docs/plans/phase-0-namespace-map.md`) is the answer key; each compile error gets resolved per the map's classification.
+
+**Sub-phase 2c — Resolution per error type, with permission gates:**
+
+For each compile error, the resolution is one of:
+
+| Error type | Resolution | Gate? |
+|---|---|---|
+| Path-rename (e.g., import path differs but symbol exists in TigerWeb) | Apply directly | No (pre-approved as "equivalent rename") |
+| Symbol exists in `tiger_web` hub or `stdx` | Map import | No |
+| Missing TB-internal type (e.g., `vsr.Timeout`) | Boundary cp from TB source + transitive deps | **Yes** — surface each as candidate cp; each transitive dep is its own gate |
+| Missing TB-internal constant (e.g., `constants.multiversion_binary_size_max`) | Boundary cp + value calibration | **Yes** — cp the declaration; calibrate value per TigerWeb context |
+| Trim candidate (e.g., VOPR vtable case, cluster-specific code path) | Delete with named justification | **Yes** — per-trim permission |
+| Verbatim-preserve (extern structs, public methods, `development_major`, `Release.minimum/zero`, binary-format parsers) | No action | N/A |
+
+**Known surfaced gates** (per Phase 0 namespace map):
+
+1. **`vsr.Timeout` from `vsr.zig:708`** + transitive deps:
+   - `exponential_backoff_with_jitter` helper
+   - 4 backoff constants from `constants.zig`: `rtt_ticks`, `rtt_multiple`, `backoff_min_ticks`, `backoff_max_ticks` (each with calibration — TB values are VSR replica-coordination tuned; ours are HTTP-poll tuned)
+   - `rtt_max_ticks`
+   - `fatal` helper if `MultiversionOS` panic paths use it
+
+2. **Missing TB-internal constants** referenced by the cp'd file:
+   - `constants.multiversion_binary_size_max`
+   - `constants.multiversion_binary_platform_size_max`
+   - `constants.multiversion_poll_interval_ms`
+   - `constants.vsr_releases_max`
+   - `constants.config` struct (cluster + process subfields)
+
+3. **Candidate trims** (each surfaced individually for permission):
+   - VOPR-specific Multiversion vtable cases
+   - Cluster-replica-specific code paths
+
+**Sub-phase 2d — Verification:**
+- 🔴 `zig build unit-test` runs the ported `Release` + `Multiversion` tests; they pass.
+- 🔴 `multiversion.zig` header comment documents TB origin + every approved deletion's justification.
+- 🔴 All four CI gates green.
+
+**Done when:** `multiversion.zig` compiles + tests pass; cp-discipline header documents every approved-and-applied deletion + every cp transitive dep; binary-format parsers compile (even if `single_release` is the only path exercised today); tiger_web.zig re-exports the public API per TB's `vsr.zig` pattern.
 
 ### Phase 3 — Initialize `CHANGELOG.md`
 
