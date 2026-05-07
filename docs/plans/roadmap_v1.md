@@ -25,9 +25,9 @@ Sidecar batching
 
 Four phases, in order. Each phase's substrate is the prior phase's deliverable. Skipping ahead breaks something downstream.
 
-## Phase 1 — Release engineering 🟡 in progress
+## Phase 1 — Release engineering ✅ landed (Phase 7 cut deferred)
 
-**Plan:** `docs/plans/release.md`
+**Plan:** done — primitives landed across commits `6013ea2..58b7d02`. Phase 7 (first cut) deferred; tracked in `docs/plans/todo.md` item 17.
 
 **Goal:** every binary has a versioned, ordered, human-meaningful identity. The same identity is stamped on persisted state in later phases. Cannot be forgotten — build-time gate errors if code changed without a changelog entry.
 
@@ -135,7 +135,7 @@ The user-visible throughput ceiling stays at ~32K sidecar rps for 6-9 weeks unde
 
 | Plan | Status |
 |---|---|
-| `docs/plans/release.md` | active — Phase 1 of this roadmap |
+| `docs/plans/release.md` | deleted 2026-05-07 — Phase 1 primitives landed; Phase 7 cut deferred to `todo.md` item 17 |
 | `docs/plans/sidecar-batching.md` | parked — Phase 4 of this roadmap; will be revised against post-foundation substrate before implementation |
 | `docs/plans/multi-language-adapters.md` | independent — multi-language adapter work, parallel concern |
 | `docs/plans/roadmap_v0.md` | parked — feature roadmap, resumes after Phase 4 lands |

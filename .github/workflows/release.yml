@@ -43,8 +43,8 @@ jobs:
       # default (TB runs all languages). Defers tigerweb-node npm publish
       # until there's a real consumer for it. To re-enable: drop the
       # --language flag (LanguageSet.initFull() runs all languages,
-      # including node) and ensure secrets.NPM_TOKEN is configured (see
-      # docs/plans/phase-0-ops-checklist.md item 1, deferred section).
+      # including node) and ensure secrets.NPM_TOKEN is configured.
+      # Re-enable trigger documented in docs/plans/todo.md item 17.
       - run: ./zig/zig build scripts -- release --language=zig --build --publish --sha=${{ github.sha }}
         env:
           # cp-discipline: dropped NUGET_KEY, MAVEN_*, TWINE_*, CRATES_IO_TOKEN,
