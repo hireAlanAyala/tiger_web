@@ -1,8 +1,8 @@
-// Focus — public API for TypeScript handlers.
+// tigerweb-node — public API for TypeScript handlers.
 //
-// Handlers import types and utilities from "focus":
-//   import type { RouteRequest, HandleContext, WriteDb } from "focus";
-//   import { esc, price } from "focus";
+// Handlers import types and utilities from "tigerweb-node":
+//   import type { RouteRequest, HandleContext, WriteDb } from "tigerweb-node";
+//   import { esc, price } from "tigerweb-node";
 
 export type {
   RouteRequest,

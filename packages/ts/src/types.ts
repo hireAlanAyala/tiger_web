@@ -1,6 +1,6 @@
-// Focus SDK — types and utilities for TypeScript handlers.
+// tigerweb-node SDK — types and utilities for TypeScript handlers.
 //
-// Handlers import from "focus" which resolves here.
+// Handlers import from "tigerweb-node" which resolves here.
 // Four handler phases: route → prefetch → handle → render.
 // Prefetch is declarative SQL. Handle queues writes via db.execute().
 

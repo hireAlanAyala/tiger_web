@@ -1,5 +1,5 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "focus";
-import { esc, price } from "focus";
+import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import { esc, price } from "tigerweb-node";
 
 // [route] .search_products
 // match GET /products
