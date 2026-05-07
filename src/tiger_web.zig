@@ -12,16 +12,15 @@
 pub const main = @import("main.zig");
 pub const scanner = @import("annotation_scanner.zig");
 
-// Release engineering (Phase 1+ of docs/plans/release.md).
-// Re-exports from framework/multiversion.zig — matches TB's vsr.zig
-// re-export pattern for Release / ReleaseTriple / Multiversion.
+// Release engineering (Phase 1+ — landed across commits 6013ea2..d6e0e7e).
+// Only re-export what consumers outside the framework/ module actually use;
+// internal-to-multiversion symbols stay scoped to framework/multiversion.zig.
+// Add more re-exports here when a real consumer outside the framework
+// imports them. Auditors should be able to grep `tiger_web.X` for every
+// public symbol and find a real call site.
 const multiversion = @import("framework/multiversion.zig");
 pub const Release = multiversion.Release;
 pub const ReleaseTriple = multiversion.ReleaseTriple;
-pub const Multiversion = multiversion.Multiversion;
-pub const ReleaseList = multiversion.ReleaseList;
-pub const MultiversionOS = multiversion.MultiversionOS;
-pub const checksum = multiversion.checksum;
 
 // ---------------------------------------------------------------------------
 // Timeout primitive — cp from tigerbeetle@5d934474:src/vsr.zig:708-861.

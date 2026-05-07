@@ -57,11 +57,11 @@ const MiB = stdx.MiB;
 
 const multiversion_binary_size_max = multiversion.multiversion_binary_size_max;
 
-// cp-discipline: dropped { dotnet, java, python } (Principled — no adapter
-// package on multi-language-adapters.md roadmap). Ruby/PHP added later when
-// implemented (Phase 6 of multi-language-adapters.md). go/rust kept with
-// disabled-noop bodies matching TB's pattern for unactivated languages.
-const Language = enum { go, node, rust, zig, docker };
+// cp-discipline: dropped { dotnet, java, python, go, rust } (Principled — no
+// adapter package on multi-language-adapters.md roadmap). Each language slot
+// returns when its adapter actually lands per multi-language-adapters phases.
+// Resurrects easily from git history (TB's release.zig is the reference).
+const Language = enum { node, zig, docker };
 const LanguageSet = std.enums.EnumSet(Language);
 pub const CLIArgs = struct {
     sha: []const u8,
@@ -229,19 +229,11 @@ fn build(shell: *Shell, languages: LanguageSet, info: VersionInfo, devhub: bool)
         }
     }
 
-    if (languages.contains(.go)) {
-        // Currently disabled — adapter lands in Phase 6 of multi-language-adapters.md.
-    }
-
     if (languages.contains(.node)) {
         var dist_dir_node = try dist_dir.makeOpenPath("node", .{});
         defer dist_dir_node.close();
 
         try build_node(shell, info, dist_dir_node);
-    }
-
-    if (languages.contains(.rust)) {
-        // Currently disabled — adapter lands in Phase 5 of multi-language-adapters.md.
     }
 }
 

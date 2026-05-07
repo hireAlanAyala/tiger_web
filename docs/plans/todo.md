@@ -186,6 +186,48 @@
      `decision-changelog-format.md`, `decision-multiversion-format-uuid.md`.
    - `upstream-tb-sha.txt` records TB SHA `5d934474eac1c0e7bb975b9a3f23dff1b5166c55`.
 
+18. **Merge `focus` CLI into `tiger-web` binary** — TB-shape consolidation
+   TB has one user-facing binary (`tigerbeetle`) with subcommands; we
+   currently have two (`tiger-web` server + `focus` CLI). Brand
+   fragmentation across `tigerweb` (project/package), `tiger-web`
+   (server), `focus` (CLI), and `focus/` (generated dir name) is
+   confusing and structurally one-binary-too-many.
+
+   **Plan:** fold `focus.zig` (~945 lines) into `main.zig`'s subcommand
+   dispatch as `tiger-web new`, `tiger-web build`, `tiger-web dev`.
+   Rename `.focus` config file → `.tigerweb` (or similar). Rename
+   `focus/` generated dir → `tigerweb/` consistently. Delete `focus`
+   build target from build.zig. Update CLAUDE.md, templates,
+   ecommerce-ts example, and all docs.
+
+   **Trigger:** before first external user (Phase 7 cut window).
+   Don't merge during a stretch of substantive feature work — the
+   churn is wide (touches every TS-handler example + template). Pick
+   a quiet window or batch with the v0.1.0 cut prep.
+
+   **Estimated:** 2-4 hours mechanical + 30 min testing across the
+   ecommerce example.
+
+19. **Fuzz coverage for dormant multiversion code** — drift prevention
+   `multiversion.zig` is ~2200 lines cp'd from TB. `parse_elf` is
+   exercised by `release.zig`'s `publish()`. The other ~80% (Mach-O
+   parser, PE parser, `MultiversionOS` poll loop) has no test path in
+   tiger-web; it's executable-but-unfuzzed and will silently rot
+   against future TB cps.
+
+   **Plan:** register `parse_macho` + `parse_pe` as fuzzers in
+   `src/fuzz_tests.zig` against TB's fixture binaries (TB has these
+   in their test suite — find and cp). Add to `src/fuzzers.zig` and
+   `src/scripts/cfo.zig` `Fuzzer` enum + weights table per
+   `feedback_verify_compensating_layers_run`.
+
+   **Trigger:** before Phase 2 (input log) lands — input log will
+   stamp `Release` and read multiversion fields, so the parsers
+   become load-bearing. Without fuzz coverage they'll fail under
+   real upgrade traffic.
+
+   **Estimated:** 1-2 days (locate TB fixtures + wire the fuzzers).
+
 14. **Delete dead protocol code** — DONE
    Protocol frame functions already deleted in prior session.
    `io.readable()`, async `accept()`, and SimIO/TestIO equivalents

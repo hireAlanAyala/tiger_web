@@ -39,12 +39,12 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
 
       - run: ./zig/download.sh
-      # cp-discipline: --language=zig is a Tracked follow-up trim of TB's
-      # default (TB runs all languages). Defers tigerweb-node npm publish
-      # until there's a real consumer for it. To re-enable: drop the
-      # --language flag (LanguageSet.initFull() runs all languages,
-      # including node) and ensure secrets.NPM_TOKEN is configured.
-      # Re-enable trigger documented in docs/plans/todo.md item 17.
+      # cp-discipline: --language=zig is an ops/secrets gate, not a code
+      # gate. The build_node + publish_node paths in release.zig are
+      # complete and tested; we restrict CI to .zig because secrets.NPM_TOKEN
+      # is not yet configured (deferred until tigerweb-node has an external
+      # consumer). Drop the --language flag once the secret lands; the npm
+      # publish path is ready. Re-enable steps in docs/plans/todo.md item 17.
       - run: ./zig/zig build scripts -- release --language=zig --build --publish --sha=${{ github.sha }}
         env:
           # cp-discipline: dropped NUGET_KEY, MAVEN_*, TWINE_*, CRATES_IO_TOKEN,

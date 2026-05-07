@@ -156,7 +156,7 @@ fn execveat(
 
 /// A ReleaseList is ordered from lowest-to-highest.
 pub const ReleaseList = struct {
-    buffer: [constants.vsr_releases_max]Release,
+    buffer: [constants.releases_max]Release,
     count: u16,
 
     pub const empty: ReleaseList = .{
@@ -165,7 +165,7 @@ pub const ReleaseList = struct {
     };
 
     pub fn push(release_list: *ReleaseList, release: Release) void {
-        assert(release_list.count < constants.vsr_releases_max);
+        assert(release_list.count < constants.releases_max);
         assert(release.value > 0);
         if (release_list.count > 0) {
             assert(release_list.last().value < release.value);
@@ -356,7 +356,7 @@ pub const MultiversionHeader = extern struct {
     pub const PastReleases = extern struct {
         /// The maximum number of past releases is one less, because the current release is
         /// stored outside PastReleases.
-        const past_releases_max = constants.vsr_releases_max - 1;
+        const past_releases_max = constants.releases_max - 1;
 
         count: u32 = 0,
 
@@ -506,7 +506,7 @@ pub const MultiversionHeader = extern struct {
     /// Then, it's possible to have 2 multiversion releases, one with {0.15.4, 0.15.5} and one with
     /// {0.15.5, 0.15.6}, that allow an upgrade path with 2 steps.
     schema_version: u32 = 1,
-    vsr_releases_max: u32 = constants.vsr_releases_max,
+    vsr_releases_max: u32 = constants.releases_max,
 
     /// The current release is executed differently to past releases embedded in the body, so store
     /// it separately. See exec_current vs exec_release.
@@ -540,7 +540,7 @@ pub const MultiversionHeader = extern struct {
 
         if (checksum_calculated != self.checksum_header) return error.ChecksumMismatch;
         if (self.schema_version != 1) return error.InvalidSchemaVersion;
-        if (self.vsr_releases_max != constants.vsr_releases_max) return error.InvalidVSRReleaseMax;
+        if (self.vsr_releases_max != constants.releases_max) return error.InvalidVSRReleaseMax;
         if (self.current_flags.padding != 0) return error.InvalidCurrentFlags;
         if (!stdx.zeroed(&self.current_flags_padding)) return error.InvalidCurrentFlags;
         if (!self.current_flags.visit) return error.InvalidCurrentFlags;
@@ -604,7 +604,7 @@ pub const MultiversionHeader = extern struct {
     comptime {
         // Changing these will affect the structure stored on disk, which has implications for past
         // clients trying to read!
-        assert(constants.vsr_releases_max == 64);
+        assert(constants.releases_max == 64);
         assert(PastReleases.past_releases_max == 63);
         assert(@sizeOf(MultiversionHeader) == 8192);
         assert(@offsetOf(MultiversionHeader, "checksum_header") == 0);

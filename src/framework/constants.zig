@@ -134,16 +134,16 @@ pub const backoff_max_ticks: u64 = 10000 / tick_ms; // = 1000
 // into a single binary). TB pattern: replica advertises this many in
 // ping messages; for us, the same cap applies to bundled-binary slots.
 // Value 64 verbatim from TB. The TB assertion at constants.zig:117
-// (vsr_releases_max * @sizeOf(Release) <= message_body_size_max) is
+// (releases_max * @sizeOf(Release) <= message_body_size_max) is
 // TB-VSR-specific; not ported here because we don't gossip releases
 // over a message bus.
 //
-// Name kept verbatim with `vsr_` prefix: cp'd `multiversion.zig` references
-// `constants.vsr_releases_max` in 6 sites; renaming would require editing
-// the cp'd file (a deletion under cp-discipline) for purely cosmetic
-// alignment. Tracked follow-up: rename only as part of a broader
-// cleanup that also touches the multiversion.zig consumer sites.
-pub const vsr_releases_max: u32 = 64;
+// Renamed from TB's `vsr_releases_max` — the `vsr_` prefix is TB's
+// internal namespace and doesn't fit our domain. The MultiversionHeader
+// struct field below (multiversion.zig:509) keeps the `vsr_releases_max`
+// name because that's the on-disk format inherited from TB; renaming
+// the field would diverge from TB's wire format.
+pub const releases_max: u32 = 64;
 
 // cp-discipline: from tigerbeetle@5d934474:src/constants.zig:90-113 +
 // src/config.zig:142-143. Multiversion bundling size + poll-interval
@@ -159,11 +159,11 @@ pub const vsr_releases_max: u32 = 64;
 // so the function ports verbatim.
 //
 // Calibration (tiger-web): current `tiger-web` binary measures 11 MiB
-// (ReleaseSafe x86_64-linux, 2026-05-07, commit 09bea80). TB's 64 MiB
+// (ReleaseSafe x86_64-linux, measured 2026-05-07). TB's 64 MiB
 // per-platform cap fits ~5 versions worth of multiversion-bundled
 // past releases at our current size — sufficient runway for the
 // upgrade window TB targets (a handful of recent releases, not all
-// `vsr_releases_max=64`). **Revisit when the binary exceeds ~12 MiB
+// `releases_max=64`). **Revisit when the binary exceeds ~12 MiB
 // (signals room for fewer than 5 bundled versions)** — either bump
 // `multiversion_binary_platform_size_max` to 128 * MiB or trim the
 // bundling window. TB's value is kept verbatim until that signal

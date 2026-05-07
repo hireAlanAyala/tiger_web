@@ -22,7 +22,8 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
   every subsequent TB cp.
 
 - [7fe91a2](https://github.com/hireAlanAyala/tiger_web/commit/7fe91a2),
-  reverted post-Phase-7-audit.
+  reverted in commit
+  [d6e0e7e](https://github.com/hireAlanAyala/tiger_web/commit/d6e0e7e).
 
   Brief detour: `config_verify` was renamed to `config-verify` (kebab)
   for internal-consistency with `-Dconfig-release` / `-Dgit-commit`.
@@ -49,7 +50,8 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
   Phase 2: rename `multiversion_full.zig` → `multiversion.zig`, wire
   into the unit-test build target, and cp `vsr.Timeout` + the backoff
   helper from `tigerbeetle/src/vsr.zig` into `src/tiger_web.zig`. Five
-  backoff/RTT constants + `vsr_releases_max` cp'd verbatim from TB.
+  backoff/RTT constants + `releases_max` (TB's `vsr_releases_max`,
+  renamed to drop the TB-internal namespace) cp'd verbatim from TB.
   Earlier plan's split into separate `release.zig` + `multiversion.zig`
   was reverted: TB doesn't split; matching their structure was simpler
   and structurally cleaner.
