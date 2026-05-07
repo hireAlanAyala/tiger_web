@@ -670,6 +670,17 @@ fn run_fuzzers_prepare_tasks(tasks: *Tasks, shell: *Shell, gh_token: ?[]const u8
     tasks.soft_remove_all();
     defer tasks.verify();
 
+    // cp-discipline: branch-split feature from tigerbeetle@5d934474:src/scripts/
+    // cfo.zig:690 (the for-loop iterator). Phase 5d of docs/plans/release.md.
+    // Approved Principled trims:
+    //   - Graceful skip when the release branch doesn't exist yet (TigerWeb's
+    //     release branch is created at v0.1.0 cut; before then, cloning fails).
+    //     TB has the release branch always present so doesn't need this.
+    //   - Drop TB's `vopr*` special-case in the fuzzer-presence check below
+    //     (TigerWeb has no VOPR fuzzers).
+    // URL substitution: github.com/tigerbeetle/tigerbeetle → github.com/
+    // hireAlanAyala/tiger_web (URL context, per cp-discipline two-substitution
+    // rule documented in src/scripts/release.zig:7-14).
     for ([2]SeedRecord.Template.Branch{ .main, .release }) |branch| {
         // Fuzz in-place when no token is specified, for testing coordinated fuzzer changes.
         // But also fuzz on the release branch, to make sure CFO doesn't break on older branches.
@@ -796,6 +807,11 @@ fn run_fuzzers_prepare_tasks(tasks: *Tasks, shell: *Shell, gh_token: ?[]const u8
     }
 
     {
+        // cp-discipline: budget-split block verbatim from
+        // tigerbeetle@5d934474:src/scripts/cfo.zig:815-847. Phase 5d of
+        // docs/plans/release.md. Weights are dimensionless ratios — no
+        // calibration needed; matches TB exactly. The 3× release-branch
+        // weekend boost activates Friday evening through Monday morning.
         // Assign task weights:
         // - Start by splitting the budget 40:40:20 between main, pull requests, and release.
         // - Then, bump relative priority of more important fuzzers like VOPR.
