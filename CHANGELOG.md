@@ -21,12 +21,15 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
   pinning the TB SHA we cp from. Establishes the substrate for
   every subsequent TB cp.
 
-- [7fe91a2](https://github.com/hireAlanAyala/tiger_web/commit/7fe91a2)
+- [7fe91a2](https://github.com/hireAlanAyala/tiger_web/commit/7fe91a2),
+  reverted post-Phase-7-audit.
 
-  Rename the `config_verify` build option to `config-verify` (kebab-case
-  matching TB's convention). Old `-Dconfig_verify=true` invocations now
-  fail at build time; new form is `-Dconfig-verify=true`. Caught while
-  pre-1.0 to avoid propagating the snake-case divergence into new options.
+  Brief detour: `config_verify` was renamed to `config-verify` (kebab)
+  for internal-consistency with `-Dconfig-release` / `-Dgit-commit`.
+  Reverted to match TB exactly per default-toward-TB-shape — TB itself
+  is internally inconsistent (snake for `config_verify`, kebab for the
+  others) and we now mirror that asymmetry rather than diverge for
+  cosmetic uniformity.
 
 - [4a6464c](https://github.com/hireAlanAyala/tiger_web/commit/4a6464c)
 

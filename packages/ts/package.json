@@ -6,8 +6,8 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "bin": {
-    "focus-sidecar": "src/bin/focus-sidecar.ts",
-    "focus-codegen": "src/bin/focus-codegen.ts"
+    "tigerweb-sidecar": "src/bin/tigerweb-sidecar.ts",
+    "tigerweb-codegen": "src/bin/tigerweb-codegen.ts"
   },
   "exports": {
     ".": "./src/index.ts"

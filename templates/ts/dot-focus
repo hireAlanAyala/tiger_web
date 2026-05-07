@@ -1,5 +1,5 @@
 # Focus project hooks.
 # build — runs after scanner generates manifest + operations.
 # start — launches the sidecar. $SHM = shared memory region name, $SOCK = unix socket path.
-build = npx focus-codegen focus/manifest.json focus/handlers.generated.ts focus/operations.json focus/operations.ts
-start = npx focus-sidecar $SHM $SOCK
+build = npx tigerweb-codegen focus/manifest.json focus/handlers.generated.ts focus/operations.json focus/operations.ts
+start = npx tigerweb-sidecar $SHM $SOCK

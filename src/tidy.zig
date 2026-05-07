@@ -1495,8 +1495,8 @@ test "tidy unix permissions" {
         // Tiger-web additions:
         "loadtest.sh",
         "scripts/cfo_supervisor.sh", // ours, not under src/
-        "packages/ts/src/bin/focus-codegen.ts",
-        "packages/ts/src/bin/focus-sidecar.ts",
+        "packages/ts/src/bin/tigerweb-codegen.ts",
+        "packages/ts/src/bin/tigerweb-sidecar.ts",
     };
     // Tiger-web addition — symlinks aren't in TB.
     const symlink_files = [_][]const u8{

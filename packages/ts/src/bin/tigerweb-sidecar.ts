@@ -1,8 +1,8 @@
 #!/usr/bin/env -S npx tsx
-// focus-sidecar — loads generated handler registry and starts the SHM sidecar.
+// tigerweb-sidecar — loads generated handler registry and starts the SHM sidecar.
 //
-// Usage: focus-sidecar <shm-name> <socket-path>
-// Called by the .focus start hook: start = npx focus-sidecar $SHM $SOCK
+// Usage: tigerweb-sidecar <shm-name> <socket-path>
+// Called by the .focus start hook: start = npx tigerweb-sidecar $SHM $SOCK
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
@@ -11,7 +11,7 @@ const shmName = process.argv[2];
 const sockPath = process.argv[3];
 
 if (!shmName) {
-  console.error("Usage: focus-sidecar <shm-name> <socket-path>");
+  console.error("Usage: tigerweb-sidecar <shm-name> <socket-path>");
   process.exit(1);
 }
 

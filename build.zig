@@ -160,15 +160,19 @@ pub fn build(b: *std.Build) void {
         "pipeline-slots",
         "Number of concurrent pipeline slots (default = sidecar-count)",
     ) orelse sidecar_count;
-    // Match TigerBeetle's `build.zig` config-verify pattern. Default OFF in
-    // ReleaseSafe and ReleaseFast, ON in Debug; opt in via -Dconfig-verify=true
+    // Match TigerBeetle's `build.zig` config_verify pattern. Default OFF in
+    // ReleaseSafe and ReleaseFast, ON in Debug; opt in via -Dconfig_verify=true
     // for fuzz/sim runs that want the paranoia checks active. This is the
     // discipline that lets TB ship ReleaseSafe in production at high
     // throughput — cheap scalar asserts always run; expensive O(N) paranoia
     // (defer self.invariants(), full-pipeline verify) is gated.
+    //
+    // Spelling note: TB's `-Dconfig_verify` flag is snake_case while
+    // `-Dconfig-release` / `-Dconfig-release-client-min` / `-Dgit-commit`
+    // are kebab. We match TB exactly per default-toward-TB-shape.
     const config_verify = b.option(
         bool,
-        "config-verify",
+        "config_verify",
         "Enable extra paranoia assertions (gated via constants.verify)",
     ) orelse (optimize == .Debug);
 
@@ -300,7 +304,7 @@ pub fn build(b: *std.Build) void {
     sidecar_sim_options.addOption(bool, "skip_native_routes", false);
     sidecar_sim_options.addOption(u8, "sidecar_count", 2);
     sidecar_sim_options.addOption(u8, "pipeline_slots", 2);
-    // sim tests always opt in to paranoia checks regardless of -Dconfig-verify.
+    // sim tests always opt in to paranoia checks regardless of -Dconfig_verify.
     sidecar_sim_options.addOption(bool, "config_verify", true);
     sidecar_sim_options.addOption(?[40]u8, "git_commit", git_commit[0..40].*);
     sidecar_sim_options.addOption([]const u8, "release", "65535.0.0");

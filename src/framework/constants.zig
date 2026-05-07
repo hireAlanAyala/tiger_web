@@ -24,7 +24,7 @@ const build_options = @import("build_options");
 /// Extra paranoia assertions — `if (constants.verify) { ... }` guards.
 /// Matches TB's `constants.zig:780` semantics exactly:
 ///   - Default: ON in Debug, OFF in ReleaseSafe/ReleaseFast
-///   - Override: -Dconfig-verify=true (used by fuzz/sim/integration builds)
+///   - Override: -Dconfig_verify=true (used by fuzz/sim/integration builds)
 ///
 /// This is the discipline that lets a safety-first framework ship
 /// ReleaseSafe at production throughput. Cheap scalar asserts always run;
@@ -157,6 +157,17 @@ pub const vsr_releases_max: u32 = 64;
 // has Mac universal binaries (2x size) + debug builds (2x size). For
 // MultiversionOS bundling these match TB's same Mac/debug semantics,
 // so the function ports verbatim.
+//
+// Calibration (tiger-web): current `tiger-web` binary measures 11 MiB
+// (ReleaseSafe x86_64-linux, 2026-05-07, commit 09bea80). TB's 64 MiB
+// per-platform cap fits ~5 versions worth of multiversion-bundled
+// past releases at our current size — sufficient runway for the
+// upgrade window TB targets (a handful of recent releases, not all
+// `vsr_releases_max=64`). **Revisit when the binary exceeds ~12 MiB
+// (signals room for fewer than 5 bundled versions)** — either bump
+// `multiversion_binary_platform_size_max` to 128 * MiB or trim the
+// bundling window. TB's value is kept verbatim until that signal
+// fires; lowering it now would constrain growth without benefit.
 const MiB = 1024 * 1024;
 
 const ProcessConfig = struct {

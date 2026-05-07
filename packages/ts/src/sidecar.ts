@@ -8,7 +8,7 @@
 // Uses mmap + setImmediate polling. C addon (pollDispatch) handles
 // SHM I/O, CRC, frame header parsing. JS only runs handler logic.
 //
-// Library function — called by bin/focus-sidecar.ts with injected registry.
+// Library function — called by bin/tigerweb-sidecar.ts with injected registry.
 //
 // DETERMINISM LIMITATION: This sidecar runs on V8 with setImmediate
 // polling. V8's event loop timing, GC pauses, and native addon blocking

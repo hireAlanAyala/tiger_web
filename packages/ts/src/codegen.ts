@@ -1,7 +1,7 @@
 // Focus codegen — reads the annotation manifest from the scanner,
 // extracts handler module info, and generates handlers.generated.ts.
 //
-// Library function — called by bin/focus-codegen.ts.
+// Library function — called by bin/tigerweb-codegen.ts.
 // Generates: handler imports, modules registry, route table,
 // prefetch key map, OperationValues, worker functions.
 

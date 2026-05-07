@@ -165,7 +165,7 @@ Native commit handles storage, auth, WAL. Sidecar provides HTML.
 | `src/protocol.zig` | Self-describing binary row format, frame IO, type tags |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
-| `packages/ts/src/bin/focus-sidecar.ts` | Sidecar entry point — invoked by `.focus` start hook |
+| `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.focus` start hook |
 | `src/generated/types.generated.ts` | Hand-written TS SDK (handler types + enum mappings) |
 | `src/generated/serde.ts` | Hand-written TS binary row reader + param writer |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
@@ -375,7 +375,7 @@ defer if (constants.verify) self.invariants();
 `constants.verify` is build-time:
 - Default OFF in ReleaseSafe, ReleaseFast.
 - Default ON in Debug.
-- `-Dconfig-verify=true` opts in for fuzz, sim, integration tests.
+- `-Dconfig_verify=true` opts in for fuzz, sim, integration tests.
 
 This is the discipline that lets TB ship ReleaseSafe in production at 1M+ tx/s. Cheap asserts catch programming bugs; expensive paranoia catches structural corruption only when CI is paying for it. Earlier tiger-web tied `verify` to `std.debug.runtime_safety`, which made ReleaseSafe pay 73% throughput cost vs ReleaseFast — that was a port-discipline gap, not a TB pattern.
 

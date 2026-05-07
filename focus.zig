@@ -131,7 +131,7 @@ fn cmd_new(args: NewArgs) !void {
         else => return err,
     };
 
-    // Write template files. No framework code — that lives in the "focus" npm package.
+    // Write template files. No framework code — that lives in the "tigerweb-node" npm package.
     const templates = .{
         .{ "schema.sql", @embedFile("templates/ts/schema.sql") },
         .{ ".focus", @embedFile("templates/ts/dot-focus") },
@@ -178,7 +178,7 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     const path = args.path;
     const stdout = std.io.getStdOut().writer();
 
-    // Ensure the focus package is extracted to node_modules/focus/.
+    // Ensure the tigerweb-node package is extracted to node_modules/tigerweb-node/.
     // The binary bundles the package — no npm install needed.
     ensure_package();
 
@@ -526,52 +526,52 @@ fn native_platform() []const u8 {
     };
 }
 
-/// Embedded package files — extracted to node_modules/focus/ on first run.
+/// Embedded package files — extracted to node_modules/tigerweb-node/ on first run.
 /// The binary IS the distribution: no npm install, no registry, no version skew.
 /// The native addon is selected at comptime based on the build target.
 const package_files = .{
-    .{ "node_modules/focus/package.json", @embedFile("packages/ts/package.json") },
-    .{ "node_modules/focus/src/index.ts", @embedFile("packages/ts/src/index.ts") },
-    .{ "node_modules/focus/src/types.ts", @embedFile("packages/ts/src/types.ts") },
-    .{ "node_modules/focus/src/serde.ts", @embedFile("packages/ts/src/serde.ts") },
-    .{ "node_modules/focus/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
-    .{ "node_modules/focus/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
-    .{ "node_modules/focus/src/shm_client.ts", @embedFile("packages/ts/src/shm_client.ts") },
-    .{ "node_modules/focus/src/shm_layout.ts", @embedFile("packages/ts/src/shm_layout.ts") },
-    .{ "node_modules/focus/src/codegen.ts", @embedFile("packages/ts/src/codegen.ts") },
+    .{ "node_modules/tigerweb-node/package.json", @embedFile("packages/ts/package.json") },
+    .{ "node_modules/tigerweb-node/src/index.ts", @embedFile("packages/ts/src/index.ts") },
+    .{ "node_modules/tigerweb-node/src/types.ts", @embedFile("packages/ts/src/types.ts") },
+    .{ "node_modules/tigerweb-node/src/serde.ts", @embedFile("packages/ts/src/serde.ts") },
+    .{ "node_modules/tigerweb-node/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
+    .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
+    .{ "node_modules/tigerweb-node/src/shm_client.ts", @embedFile("packages/ts/src/shm_client.ts") },
+    .{ "node_modules/tigerweb-node/src/shm_layout.ts", @embedFile("packages/ts/src/shm_layout.ts") },
+    .{ "node_modules/tigerweb-node/src/codegen.ts", @embedFile("packages/ts/src/codegen.ts") },
     .{
-        "node_modules/focus/src/protocol_generated.ts",
+        "node_modules/tigerweb-node/src/protocol_generated.ts",
         @embedFile("packages/ts/src/protocol_generated.ts"),
     },
     .{
-        "node_modules/focus/src/bin/focus-sidecar.ts",
-        @embedFile("packages/ts/src/bin/focus-sidecar.ts"),
+        "node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts",
+        @embedFile("packages/ts/src/bin/tigerweb-sidecar.ts"),
     },
     .{
-        "node_modules/focus/src/bin/focus-codegen.ts",
-        @embedFile("packages/ts/src/bin/focus-codegen.ts"),
+        "node_modules/tigerweb-node/src/bin/tigerweb-codegen.ts",
+        @embedFile("packages/ts/src/bin/tigerweb-codegen.ts"),
     },
     .{
-        "node_modules/focus/native/shm.node",
+        "node_modules/tigerweb-node/native/shm.node",
         @embedFile("packages/ts/native/dist/" ++ native_platform() ++ "/shm.node"),
     },
 };
 
-/// Extract the embedded focus package to node_modules/focus/ if missing or stale.
+/// Extract the embedded focus package to node_modules/tigerweb-node/ if missing or stale.
 /// Called at the start of cmd_build — before codegen needs the package.
 fn ensure_package() void {
     const cwd = std.fs.cwd();
 
     // Check if package already exists and is current version.
-    if (cwd.access("node_modules/focus/package.json", .{})) |_| {
+    if (cwd.access("node_modules/tigerweb-node/package.json", .{})) |_| {
         // Package exists. Check if it matches the embedded version.
         // For now: always overwrite. The extraction is fast (<1ms for ~100KB)
         // and guarantees the package matches the binary. No stale risk.
     } else |_| {}
 
     // Create directory structure.
-    cwd.makePath("node_modules/focus/src/bin") catch {};
-    cwd.makePath("node_modules/focus/native") catch {};
+    cwd.makePath("node_modules/tigerweb-node/src/bin") catch {};
+    cwd.makePath("node_modules/tigerweb-node/native") catch {};
 
     // Write all embedded files.
     inline for (package_files) |entry| {
@@ -588,8 +588,8 @@ fn ensure_package() void {
 
     // Make bin entry points executable (npm does this on install, we extract manually).
     const bins = [_][]const u8{
-        "node_modules/focus/src/bin/focus-codegen.ts",
-        "node_modules/focus/src/bin/focus-sidecar.ts",
+        "node_modules/tigerweb-node/src/bin/tigerweb-codegen.ts",
+        "node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts",
     };
     for (bins) |bin_path| {
         const f = cwd.openFile(bin_path, .{}) catch continue;
@@ -600,16 +600,20 @@ fn ensure_package() void {
 
     // Create bin symlinks (npm creates these on install, we extract manually).
     cwd.makePath("node_modules/.bin") catch {};
+    cwd.deleteFile("node_modules/.bin/tigerweb-codegen") catch {};
+    cwd.deleteFile("node_modules/.bin/tigerweb-sidecar") catch {};
+    // Also clean up old focus-* symlinks left from before the rename to
+    // tigerweb-* (drop after a few releases when no users have stale dirs).
     cwd.deleteFile("node_modules/.bin/focus-codegen") catch {};
     cwd.deleteFile("node_modules/.bin/focus-sidecar") catch {};
     cwd.symLink(
-        "../focus/src/bin/focus-codegen.ts",
-        "node_modules/.bin/focus-codegen",
+        "../tigerweb-node/src/bin/tigerweb-codegen.ts",
+        "node_modules/.bin/tigerweb-codegen",
         .{},
     ) catch {};
     cwd.symLink(
-        "../focus/src/bin/focus-sidecar.ts",
-        "node_modules/.bin/focus-sidecar",
+        "../tigerweb-node/src/bin/tigerweb-sidecar.ts",
+        "node_modules/.bin/tigerweb-sidecar",
         .{},
     ) catch {};
 }
