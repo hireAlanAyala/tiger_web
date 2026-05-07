@@ -286,6 +286,8 @@ pub fn build(b: *std.Build) void {
     sidecar_sim_options.addOption(u8, "pipeline_slots", 2);
     // sim tests always opt in to paranoia checks regardless of -Dconfig-verify.
     sidecar_sim_options.addOption(bool, "config_verify", true);
+    sidecar_sim_options.addOption([]const u8, "config_release", "65535.0.0");
+    sidecar_sim_options.addOption([]const u8, "config_release_client_min", "0.0.0");
 
     const sidecar_sim = b.addTest(.{
         .root_source_file = b.path("src/sim_sidecar.zig"),
@@ -334,6 +336,12 @@ pub fn build(b: *std.Build) void {
     focus_build_options.addOption(u8, "sidecar_count", 1);
     focus_build_options.addOption(u8, "pipeline_slots", 4);
     focus_build_options.addOption(bool, "config_verify", config_verify);
+    focus_build_options.addOption([]const u8, "config_release", config_release orelse "65535.0.0");
+    focus_build_options.addOption(
+        []const u8,
+        "config_release_client_min",
+        config_release_client_min orelse "0.0.0",
+    );
 
     // Cross-compile native addon for all platforms before building focus,
     // so @embedFile can find the platform-specific shm.node binary.

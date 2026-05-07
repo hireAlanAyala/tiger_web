@@ -279,3 +279,44 @@ comptime {
     // runaway sidecar_count growth without a connection-pool bump.
     assert(connections_max >= sidecar_count + pipeline_slots_max);
 }
+
+// ---------------------------------------------------------------------------
+// Release identity — comptime parse from -Dconfig-release / -Dconfig-release-
+// client-min. Stamped into the binary at build time.
+// ---------------------------------------------------------------------------
+//
+// cp-discipline: from tigerbeetle@5d934474:src/config.zig:271-295. TB's parse
+// block lives inside Config.current; we expose the equivalent shape as
+// `config.process.{release, release_client_min}` to match the access pattern
+// used by framework/multiversion.zig (constants.config.process.release).
+//
+// The dependency cycle (constants.zig → multiversion.zig → constants.zig) is
+// the same shape as TB's (config.zig → vsr.zig → constants.zig → config.zig);
+// Zig resolves it via lazy type evaluation.
+
+const multiversion_types = @import("multiversion.zig");
+
+pub const config = struct {
+    pub const process = struct {
+        pub const release = release: {
+            const triple = multiversion_types.ReleaseTriple.parse(
+                build_options.config_release,
+            ) catch {
+                @compileError("invalid config-release version");
+            };
+            break :release multiversion_types.Release.from(triple);
+        };
+        pub const release_client_min = release_client_min: {
+            const triple = multiversion_types.ReleaseTriple.parse(
+                build_options.config_release_client_min,
+            ) catch {
+                @compileError("invalid config-release-client-min version");
+            };
+            break :release_client_min multiversion_types.Release.from(triple);
+        };
+    };
+};
+
+comptime {
+    assert(config.process.release.value >= config.process.release_client_min.value);
+}

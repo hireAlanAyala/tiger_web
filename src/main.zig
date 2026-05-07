@@ -11,6 +11,7 @@ const TimeOS = @import("framework/time.zig").TimeOS;
 const Trace = @import("trace.zig");
 const TraceWriter = @import("trace_writer.zig").TraceWriter;
 const auth = @import("framework/auth.zig");
+const constants = @import("framework/constants.zig");
 
 const Server = ServerType(App, IO, App.Storage);
 const Supervisor = @import("supervisor.zig").Supervisor;
@@ -436,6 +437,12 @@ fn wire_sidecar(server: *Server, cli: StartArgs, allocator: std.mem.Allocator) !
 }
 
 fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
+    // cp-discipline: from tigerbeetle@5d934474:src/tigerbeetle/main.zig:331-332.
+    // Stamps the binary's identity at startup. release_client_min is the
+    // minimum compatible adapter package version (TigerWeb's analog to TB's
+    // minimum compatible client SDK).
+    log.info("release={}", .{constants.config.process.release});
+    log.info("release_client_min={}", .{constants.config.process.release_client_min});
     log.info("storage=sqlite wal=tiger_web.wal tick_interval={d}ms connections={d}", .{
         tick_ns / std.time.ns_per_ms,
         Server.connections_max,
