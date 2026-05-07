@@ -60,4 +60,5 @@ jobs:
           # configures channel + token before first release cut, or removes
           # this job entirely. Current channel ID is TB's; replace at
           # operator setup time per docs/plans/phase-0-ops-checklist.md.
+          # TODO(release-ops): replace TigerBeetle Slack channel ID below.
           curl -d "text=Release process for ${{ github.run_number }} failed! See ${URL} for more information." -d "channel=C04RWHT9EP5" -H "Authorization: Bearer ${{ secrets.SLACK_TOKEN }}" -X POST https://slack.com/api/chat.postMessage

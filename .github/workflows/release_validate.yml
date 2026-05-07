@@ -65,4 +65,5 @@ jobs:
           export URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" && \
           # cp-discipline: same Slack-channel placeholder as release.yml.
           # Operator configures before first cut.
+          # TODO(release-ops): replace TigerBeetle Slack channel ID below.
           curl -d "text=Release validation failed! See ${URL} for more information." -d "channel=C04RWHT9EP5" -H "Authorization: Bearer ${{ secrets.SLACK_TOKEN }}" -X POST https://slack.com/api/chat.postMessage

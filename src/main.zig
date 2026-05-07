@@ -437,12 +437,17 @@ fn wire_sidecar(server: *Server, cli: StartArgs, allocator: std.mem.Allocator) !
 }
 
 fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
-    // cp-discipline: from tigerbeetle@5d934474:src/tigerbeetle/main.zig:331-332.
+    // cp-discipline: from tigerbeetle@5d934474:src/tigerbeetle/main.zig:331-334.
     // Stamps the binary's identity at startup. release_client_min is the
     // minimum compatible adapter package version (TigerWeb's analog to TB's
-    // minimum compatible client SDK).
+    // minimum compatible client SDK). releases_bundled is a Tracked
+    // follow-up — wired once the server loads its own multiversion binary
+    // on startup (currently multiversion code is present but not invoked
+    // by main; logging it requires a `Multiversion.releases_bundled()`
+    // call site, which lands with the multiversion-loader phase).
     log.info("release={}", .{constants.config.process.release});
     log.info("release_client_min={}", .{constants.config.process.release_client_min});
+    log.info("git_commit={?s}", .{constants.config.process.git_commit});
     log.info("storage=sqlite wal=tiger_web.wal tick_interval={d}ms connections={d}", .{
         tick_ns / std.time.ns_per_ms,
         Server.connections_max,

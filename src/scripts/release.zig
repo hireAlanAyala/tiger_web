@@ -3,14 +3,20 @@
 //
 // Stage 1 (commit 44a7eab): verbatim cp.
 // Stage 2 (this commit): adapt with named-justification trims +
-// per-trim permission gate. Applied:
-//   - Project-name substitutions: TigerBeetle → TigerWeb (CamelCase),
-//     tigerbeetle → tigerweb (lowercase project-name in literals),
-//     tigerbeetle/tigerbeetle → hireAlanAyala/tiger_web (GitHub URL),
-//     tigerbeetle.com → tigerweb.dev (email/domain placeholder).
+// per-trim permission gate. Applied (two distinct substitutions —
+// must stay distinct, do NOT merge into a single sed):
+//   - Project name (paths, binary names, package names, dist subdirs):
+//     TigerBeetle → TigerWeb (CamelCase),
+//     tigerbeetle → tigerweb (lowercase, e.g. "zig-out/dist/tigerweb",
+//     "tigerweb-x86_64-linux.zip", "tigerweb-node").
+//   - GitHub org/repo (URL contexts ONLY: github.com/..., ghcr.io/...,
+//     git@github.com:...): tigerbeetle/tigerbeetle → hireAlanAyala/tiger_web.
+//     Never applied to filesystem paths or binary identifiers.
+//   - Email/domain placeholder: tigerbeetle.com → tigerweb.dev.
 //   - Drop dotnet/java/python build_/publish_ functions + dispatch
 //     arms (Principled — no adapter package on multi-language-adapters.md
-//     roadmap).
+//     roadmap). Same Principled rationale drops their lines from the
+//     GitHub release-notes block in publish() (only Node.js remains).
 //   - Drop build_vortex_driver_target + dispatch (Principled — no Vortex
 //     analog in TigerWeb).
 //   - Drop publish_docs + dispatch (Principled — no separate docs repo;
@@ -407,7 +413,7 @@ fn publish(
             defer shell.project_root.deleteFile("tigerweb") catch {};
 
             try shell.unzip_executable(
-                "zig-out/dist/hireAlanAyala/tiger_web-x86_64-linux.zip",
+                "zig-out/dist/tigerweb/tigerweb-x86_64-linux.zip",
                 "tigerweb",
             );
 
@@ -458,12 +464,7 @@ fn publish(
             \\with replicas from their own release *or newer*, subject to the newer release's
             \\`Oldest supported client version`.
             \\
-            \\* .NET: `dotnet add package tigerweb --version {[tag]s}`
-            \\* Go: `go mod edit -require github.com/hireAlanAyala/tiger_web-go@v{[tag]s}`
-            \\* Java: Update the version of `com.tigerweb.tigerweb-java` in `pom.xml`
-            \\  to `{[tag]s}`.
             \\* Node.js: `npm install --save-exact tigerweb-node@{[tag]s}`
-            \\* Python: `pip install tigerweb=={[tag]s}`
             \\
             \\## Changelog
             \\
@@ -489,14 +490,14 @@ fn publish(
         // Here and elsewhere for publishing we explicitly spell out the files we are uploading
         // instead of using a for loop to double-check the logic in `build`.
         const artifacts: []const []const u8 = &.{
-            "zig-out/dist/hireAlanAyala/tiger_web-aarch64-linux-debug.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-aarch64-linux.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-universal-macos-debug.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-universal-macos.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-linux-debug.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-linux.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-windows-debug.zip",
-            "zig-out/dist/hireAlanAyala/tiger_web-x86_64-windows.zip",
+            "zig-out/dist/tigerweb/tigerweb-aarch64-linux-debug.zip",
+            "zig-out/dist/tigerweb/tigerweb-aarch64-linux.zip",
+            "zig-out/dist/tigerweb/tigerweb-universal-macos-debug.zip",
+            "zig-out/dist/tigerweb/tigerweb-universal-macos.zip",
+            "zig-out/dist/tigerweb/tigerweb-x86_64-linux-debug.zip",
+            "zig-out/dist/tigerweb/tigerweb-x86_64-linux.zip",
+            "zig-out/dist/tigerweb/tigerweb-x86_64-windows-debug.zip",
+            "zig-out/dist/tigerweb/tigerweb-x86_64-windows.zip",
         };
         try shell.exec("gh release upload {tag} {artifacts}", .{
             .tag = info.tag,
@@ -558,7 +559,7 @@ fn publish_docker(shell: *Shell, info: VersionInfo) !void {
             shell.project_root.deleteFile("tigerweb") catch {};
 
             const zip_path = try shell.fmt(
-                "./zig-out/dist/hireAlanAyala/tiger_web-{s}{s}.zip",
+                "./zig-out/dist/tigerweb/tigerweb-{s}{s}.zip",
                 .{ triple, if (debug) "-debug" else "" },
             );
             try shell.unzip_executable(zip_path, "tigerweb");

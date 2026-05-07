@@ -172,13 +172,17 @@ pub fn build(b: *std.Build) void {
         "Enable extra paranoia assertions (gated via constants.verify)",
     ) orelse (optimize == .Debug);
 
-    // cp-discipline: from tigerbeetle@5d934474:build.zig:118-123,153-160,170-171.
-    // Both options nullable at b.option time; pair-asserted via the
-    // must-set-both panic below (matches TB's design — distinguishes "user
-    // did not set release" from "user explicitly set 65535.0.0"). The
-    // defaults ("65535.0.0" and "0.0.0") apply at the addOption consumer
-    // point. TB's default for client-min is "0.16.4" (their oldest-
-    // supported-client); ours is "0.0.0" until adapter packages stabilize.
+    // cp-discipline: from tigerbeetle@5d934474:build.zig:118-123,126-130,
+    // 153-160,165-168,402-405. Both options nullable at b.option time;
+    // pair-asserted via the must-set-both panic below (matches TB's design —
+    // distinguishes "user did not set release" from "user explicitly set
+    // 65535.0.0"). The defaults ("65535.0.0" and "0.0.0") apply at the
+    // addOption consumer point. TB's default for client-min is "0.16.4"
+    // (their oldest-supported-client); ours is "0.0.0" until adapter
+    // packages stabilize. Consumer-side names are TB's short form
+    // (`build_options.release`, not `config_release`) per TB's
+    // build_vsr_module:402-405 — CLI flag stays kebab end-to-end for
+    // grep-ability, internal var stays snake, addOption name is short.
     const config_release = b.option([]const u8, "config-release", "Release triple.");
     const config_release_client_min = b.option(
         []const u8,
@@ -193,16 +197,28 @@ pub fn build(b: *std.Build) void {
     }
     assert((config_release == null) == (config_release_client_min == null));
 
+    // cp-discipline: from tigerbeetle@5d934474:build.zig:126-130. Build-time
+    // commit SHA stamped into binary for `tiger-web version --verbose` +
+    // startup log. Falls back to `git rev-parse HEAD` for local dev (matches
+    // TB exactly). The release script overrides via -Dgit-commit=<sha>.
+    const git_commit = b.option(
+        []const u8,
+        "git-commit",
+        "The git commit revision of the source code.",
+    ) orelse std.mem.trimRight(u8, b.run(&.{ "git", "rev-parse", "--verify", "HEAD" }), "\n");
+    assert(git_commit.len == 40);
+
     const build_options = b.addOptions();
     build_options.addOption(bool, "sidecar_enabled", sidecar_enabled);
     build_options.addOption(bool, "skip_native_routes", false);
     build_options.addOption(u8, "sidecar_count", sidecar_count);
     build_options.addOption(u8, "pipeline_slots", pipeline_slots);
     build_options.addOption(bool, "config_verify", config_verify);
-    build_options.addOption([]const u8, "config_release", config_release orelse "65535.0.0");
+    build_options.addOption(?[40]u8, "git_commit", git_commit[0..40].*);
+    build_options.addOption([]const u8, "release", config_release orelse "65535.0.0");
     build_options.addOption(
         []const u8,
-        "config_release_client_min",
+        "release_client_min",
         config_release_client_min orelse "0.0.0",
     );
 
@@ -286,8 +302,9 @@ pub fn build(b: *std.Build) void {
     sidecar_sim_options.addOption(u8, "pipeline_slots", 2);
     // sim tests always opt in to paranoia checks regardless of -Dconfig-verify.
     sidecar_sim_options.addOption(bool, "config_verify", true);
-    sidecar_sim_options.addOption([]const u8, "config_release", "65535.0.0");
-    sidecar_sim_options.addOption([]const u8, "config_release_client_min", "0.0.0");
+    sidecar_sim_options.addOption(?[40]u8, "git_commit", git_commit[0..40].*);
+    sidecar_sim_options.addOption([]const u8, "release", "65535.0.0");
+    sidecar_sim_options.addOption([]const u8, "release_client_min", "0.0.0");
 
     const sidecar_sim = b.addTest(.{
         .root_source_file = b.path("src/sim_sidecar.zig"),
@@ -336,10 +353,11 @@ pub fn build(b: *std.Build) void {
     focus_build_options.addOption(u8, "sidecar_count", 1);
     focus_build_options.addOption(u8, "pipeline_slots", 4);
     focus_build_options.addOption(bool, "config_verify", config_verify);
-    focus_build_options.addOption([]const u8, "config_release", config_release orelse "65535.0.0");
+    focus_build_options.addOption(?[40]u8, "git_commit", git_commit[0..40].*);
+    focus_build_options.addOption([]const u8, "release", config_release orelse "65535.0.0");
     focus_build_options.addOption(
         []const u8,
-        "config_release_client_min",
+        "release_client_min",
         config_release_client_min orelse "0.0.0",
     );
 

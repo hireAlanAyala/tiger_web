@@ -19,11 +19,13 @@
 // + backoff helpers + missing constants), per-trim approved deletions. Each
 // dependency added or deletion applied is documented below.
 //
-// Approved deletions (none yet — Phase 2 trim has not started):
-//   (none)
+// Approved deletions: none. Body is verbatim TB modulo the four
+// adjustments above (UUID, two import paths, comment substitutions).
+// If any future trim is needed, document it inline as a named
+// justification (Principled / Flaw fix / Tracked follow-up).
 //
 // Approved cp dependencies (added beyond the verbatim Phase 1 baseline):
-//   (none yet)
+//   - vsr.Timeout + exponential_backoff_with_jitter (in tiger_web.zig).
 
 const builtin = @import("builtin");
 const std = @import("std");

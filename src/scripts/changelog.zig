@@ -7,6 +7,10 @@
 //   origin/release..origin/main git command verbatim (two-branch model
 //   adopted at v0.1.0), wire into zig build scripts -- changelog. Adjust
 //   import paths for TigerWeb's framework/multiversion.zig location.
+//   Content swap: TB's "Subscribe to tracking issue #2231" sentence in
+//   the auto-inserted boilerplate body becomes "see GitHub issues labeled
+//   `breaking-change`" (Principled — TigerWeb tracks breaking changes via
+//   a label, not a single tracking issue; see decision-changelog-format).
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -298,9 +298,13 @@ const multiversion_types = @import("multiversion.zig");
 
 pub const config = struct {
     pub const process = struct {
+        // cp-discipline: from tigerbeetle@5d934474:src/config.zig:289 —
+        // base.process.git_commit = build_options.git_commit. ?[40]u8
+        // matches the addOption shape in build.zig.
+        pub const git_commit: ?[40]u8 = build_options.git_commit;
         pub const release = release: {
             const triple = multiversion_types.ReleaseTriple.parse(
-                build_options.config_release,
+                build_options.release,
             ) catch {
                 @compileError("invalid config-release version");
             };
@@ -308,7 +312,7 @@ pub const config = struct {
         };
         pub const release_client_min = release_client_min: {
             const triple = multiversion_types.ReleaseTriple.parse(
-                build_options.config_release_client_min,
+                build_options.release_client_min,
             ) catch {
                 @compileError("invalid config-release-client-min version");
             };
