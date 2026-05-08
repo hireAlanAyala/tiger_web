@@ -18,11 +18,33 @@ const Operation = message.Operation;
 const Message = message.Message;
 const Status = message.Status;
 
+/// Runtime where each operation's handler executes. Mirrors the
+/// `Runtime` enum in `src/annotation_scanner.zig:500` (the manifest's
+/// `runtime` field is emitted via `@tagName` of the scanner's enum;
+/// the dispatch code consumes the same tag names via this enum). Phase 2
+/// of `runtime-topology.md` will extend the dispatch arms to comptime-
+/// branch on this per operation.
+pub const Runtime = enum {
+    native,
+    sidecar,
+    // Polyglot future: `python`, `ruby`, etc. — added when adapters land.
+};
+
 /// Returns true if the operation is handled by a sidecar runtime (not native Zig).
 /// Derived at comptime: if the operation has no entry in handler_imports, it's sidecar-only.
 pub fn is_sidecar_operation(comptime op: Operation) bool {
     if (op == .root) return true;
     return !@hasDecl(handler_imports, @tagName(op));
+}
+
+/// Returns the runtime that hosts each operation's handler. Comptime
+/// function — value is known at compile time, allowing dispatch sites
+/// to comptime-branch and dead-strip the unused arm per operation.
+/// Matches TB's pattern at `tigerbeetle/src/state_machine.zig:709`
+/// (`fn from_operation(comptime operation: Operation)`).
+pub fn runtime_for_op(comptime op: Operation) Runtime {
+    if (comptime is_sidecar_operation(op)) return .sidecar;
+    return .native;
 }
 
 /// Per-operation handler imports. Zig requires string literals for @import,
