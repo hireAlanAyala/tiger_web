@@ -497,6 +497,17 @@ const StatusPattern = struct {
 /// Render patterns must match EXPLICIT status references only — not
 /// negation, not default/else, not catch-all. If the scanner can't see
 /// which status a branch handles, it can't verify the branch exists.
+/// Runtime where handlers in a given language execute. Closed enum —
+/// matches TB's `Language` enum at `tigerbeetle/src/scripts/release.zig:32`
+/// and `ci.zig:16`. New adapters add a tag here; Phase 2's dispatcher
+/// switches on this enum exhaustively, catching mis-routed handlers at
+/// compile time. Manifest emission stringifies via `@tagName`.
+pub const Runtime = enum {
+    native,
+    sidecar,
+    // Polyglot future: `python`, `ruby`, `go`, etc. — added when adapters land.
+};
+
 const LanguageAdapter = struct {
     extensions: []const []const u8,
     handle_patterns: []const StatusPattern,
@@ -505,9 +516,7 @@ const LanguageAdapter = struct {
     /// Runtime where handlers in this language execute. Recorded in the
     /// manifest per operation; consumed by `runtime-topology.md` Phase 2's
     /// dispatcher table to route each request to the right runtime.
-    /// Two values today (`"native"`, `"sidecar"`); polyglot future adds
-    /// new values (e.g. `"python"`, `"ruby"`) when those adapters land.
-    runtime: []const u8,
+    runtime: Runtime,
 };
 
 /// Zig adapter.
@@ -526,7 +535,7 @@ const zig_adapter = LanguageAdapter{
     .render_patterns = &.{
         .{ .prefix = ".", .terminators = " \t\n=>,)", .suffix = "=>" },
     },
-    .runtime = "native",
+    .runtime = .native,
 };
 
 /// TypeScript adapter.
@@ -547,7 +556,7 @@ const ts_adapter = LanguageAdapter{
         .{ .prefix = "case \"", .terminators = "\"" },
         .{ .prefix = "=== \"", .terminators = "\"" },
     },
-    .runtime = "sidecar",
+    .runtime = .sidecar,
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -557,7 +566,8 @@ comptime {
         assert(a.extensions.len > 0);
         assert(a.handle_patterns.len > 0);
         assert(a.render_patterns.len > 0);
-        assert(a.runtime.len > 0);
+        // Runtime is enum-typed (`Runtime`); the type system enforces
+        // that it's a valid variant. No length check needed.
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
         for (a.render_patterns) |p| assert(p.prefix.len > 0);
     }
@@ -1039,6 +1049,34 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     "  --> {s}:{d}\n  --> {s}:{d}\n", .{
                     user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
                 });
+                errors += 1;
+            }
+        }
+    }
+
+    // Cross-handler runtime consistency: all phases of one operation must
+    // share a runtime. Today this holds by construction (route/prefetch/
+    // handle/render must live in one source file, so they share an
+    // adapter), but the assumption is implicit and could silently break
+    // if the scanner ever permits cross-file phase splitting. Validate
+    // explicitly so Phase 2's dispatcher table can rely on the invariant.
+    for (annotations.items, 0..) |a, i| {
+        const a_adapter = find_adapter(a.file) orelse unreachable;
+        for (annotations.items[i + 1 ..]) |b| {
+            if (!std.mem.eql(u8, a.operation, b.operation)) continue;
+            const b_adapter = find_adapter(b.file) orelse unreachable;
+            if (a_adapter.runtime != b_adapter.runtime) {
+                try stderr.print(
+                    "error: .{s} phases span runtimes ({s} + {s})\n" ++
+                        "  --> {s}:{d} ({s})\n  --> {s}:{d} ({s})\n",
+                    .{
+                        a.operation,                  @tagName(a_adapter.runtime),
+                        @tagName(b_adapter.runtime),  a.file,
+                        a.line,                       @tagName(a_adapter.runtime),
+                        b.file,                       b.line,
+                        @tagName(b_adapter.runtime),
+                    },
+                );
                 errors += 1;
             }
         }
@@ -2034,17 +2072,19 @@ fn emit_manifest(
         // `runtime` is the language-runtime tag from the LanguageAdapter
         // that owns this file's extension. Recorded per-annotation so
         // downstream consumers (Phase 2's dispatcher table) can route
-        // each operation to the right runtime. All annotations of one
-        // operation must share a runtime (route/prefetch/handle/render
-        // can't span runtimes for the same op); validated implicitly
-        // because they all live in one source file.
-        const runtime = if (find_adapter(ann.file)) |a| a.runtime else "unknown";
+        // each operation to the right runtime.
+        //
+        // `find_adapter` is unreachable-null here: every collected
+        // annotation came through `scan_file_content`, which only
+        // proceeds if `find_adapter(path)` returned a value. By
+        // construction `ann.file` matches an adapter's extension.
+        const adapter = find_adapter(ann.file) orelse unreachable;
         try w.print("    {{ \"phase\": \"{s}\", \"operation\": \"{s}\", " ++
             "\"file\": \"{s}\", \"runtime\": \"{s}\", \"has_body\": {s}", .{
             @tagName(ann.phase),
             ann.operation,
             ann.file,
-            runtime,
+            @tagName(adapter.runtime),
             if (ann.has_body) "true" else "false",
         });
 
