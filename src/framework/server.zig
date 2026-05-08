@@ -1802,6 +1802,31 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             unreachable; // loop bound exceeded — pipeline bug
         }
 
+        /// Resume `commit_dispatch` from an async callback (e.g.
+        /// `on_frame` after a sidecar RESULT). Mirrors TB's
+        /// `commit_dispatch_resume` at `vsr/replica.zig:4544-4545`:
+        /// asserts the guard is held (we're inside the dispatch chain
+        /// from the IO completion), clears it, then re-enters the
+        /// loop. Per Decision A.
+        ///
+        /// Substep 2.3a lands this primitive; substep 2.3b's
+        /// migration commit wires `on_frame` to call it after parsing
+        /// a sidecar RESULT into `slot.sidecar.*`. The comptime
+        /// self-ref below satisfies tidy's dead-code detector during
+        /// the migration window — removed when the caller lands.
+        fn commit_dispatch_resume(server: *Server, slot: *PipelineSlot) void {
+            assert(server.commit_dispatch_entered);
+            assert(slot.stage != .idle);
+            server.commit_dispatch_entered = false;
+            server.commit_dispatch(slot);
+        }
+        comptime {
+            // TODO(2.3b): remove once on_frame's slot-based rewrite
+            // calls commit_dispatch_resume directly. See memory entry
+            // `feedback_tidy_dead_code_blocks_primitive_first_discipline`.
+            _ = &commit_dispatch_resume;
+        }
+
         /// Drain one suspended connection onto a freed slot, if any.
         /// Called from `commit_dispatch`'s defer block (where the
         /// re-entrancy guard is already cleared) to preserve the
