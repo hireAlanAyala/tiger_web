@@ -134,19 +134,108 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Pipeline stage for each slot. Stages progress forward:
         /// idle → route → prefetch → handle → render → idle.
-        /// handle_wait is a stall state (waiting for handle_lock).
-        /// For Zig handlers, all stages complete in one tick (immediate).
-        /// For sidecar handlers, stages may span ticks (async via bus callbacks).
+        /// `handle_wait` is a stall state (waiting for handle_lock).
+        /// Sidecar additions per substep 2.3 (`runtime-topology.md`):
+        /// - `route_prefetch_pending`: 2-RT slot awaiting sidecar's
+        ///   route+prefetch RESULT
+        /// - `handle_pending`: slot awaiting sidecar's handle RESULT
+        /// - `execute_writes`: server applies parsed handle writes
+        ///   (sidecar-only stage between handle_pending and render)
+        /// For native ops, all stages complete in one tick. For sidecar
+        /// ops, `route_prefetch_pending`/`handle_pending` span ticks
+        /// until `on_frame` fires `commit_dispatch_resume`.
         const CommitStage = enum {
             idle, // No request in pipeline
             route, // Resolve raw HTTP to typed Message
-            prefetch, // Auth + handler data loading
-            handle, // Execute handler + writes in transaction
+            prefetch, // Auth + handler data loading (native: SQL; 2-RT: send route_prefetch CALL)
+            handle, // Execute handler (native: in-process; sidecar: send handle_render CALL)
             handle_wait, // Waiting for handle_lock (another slot writing)
+            handle_pending, // Sidecar: awaiting handle_render RESULT
+            route_prefetch_pending, // 2-RT sidecar: awaiting route+prefetch RESULT
+            execute_writes, // Sidecar: framework applies parsed writes
             render, // Render HTML + encode response
         };
 
         const PipelineResponse = msg_types.PipelineResponse;
+
+        /// Per-slot sidecar state — comptime-empty in pure-native deployments.
+        /// Validity is encoded in `slot.stage` (per Decision Q1 revised:
+        /// stage-encoded validity, not tagged-union variant). Sidecar
+        /// stages (`handle_pending`, `route_prefetch_pending`,
+        /// `execute_writes`, also `handle` and `render` for sidecar ops)
+        /// imply the sidecar fields are populated; pair assertions at use
+        /// sites verify.
+        ///
+        /// Buffers (`route_buf`, `handle_buf`) live at stable addresses
+        /// inside the slot, which lives in the fixed `pipeline_slots`
+        /// array. Slices are NOT stored — offset+length integer pairs
+        /// + accessor methods compute slices on demand against the
+        /// stable buffer (avoids slice invalidation that would break a
+        /// tagged-union storage model).
+        const SidecarSlot = if (App.sidecar_enabled) struct {
+            const sidecar_consts = struct {
+                const msg_mod = @import("../message.zig");
+                const proto = @import("../protocol.zig");
+                pub const route_result_max = 1 + 16 + msg_mod.body_max;
+                pub const status_max = 64;
+                pub const write_params_max = 16 * (1 + 8);
+                pub const status_section = 2 + status_max;
+                pub const write_entry_max = 2 + proto.sql_max + 1 + write_params_max;
+                pub const write_section = 1 + proto.writes_max * write_entry_max;
+                pub const dispatch_entry_max: usize = 1 +
+                    @as(usize, constants.worker_name_max) + 2 +
+                    @as(usize, constants.worker_args_max);
+                pub const dispatch_section = 1 +
+                    @as(usize, constants.dispatches_per_handle_max) * dispatch_entry_max;
+                pub const handle_result_max = status_section + 1 + write_section + dispatch_section;
+            };
+
+            request_id: u64 = 0,
+            sequence: u32 = 0,
+            operation: msg_types.Operation = .root,
+            is_mutation: bool = false,
+
+            /// Worker completion: WAL op of the dispatch this slot
+            /// completes. 0 = normal HTTP request. Non-zero = worker
+            /// completion: `commit_execute_writes` records a WAL
+            /// completion entry and resolves the pending index.
+            worker_completes_op: u64 = 0,
+
+            /// Per-slot CALL+RESULT buffers — stable address, sized to
+            /// stage maximums.
+            route_buf: [sidecar_consts.route_result_max]u8 = undefined,
+            route_len: u16 = 0,
+            handle_buf: [sidecar_consts.handle_result_max]u8 = undefined,
+            handle_len: u16 = 0,
+
+            /// Parsed handle-result scalars.
+            handle_status: msg_types.Status = .ok,
+            handle_session_action: msg_types.SessionAction = .none,
+            handle_write_count: u8 = 0,
+            handle_dispatch_count: u8 = 0,
+            body_len: u16 = 0,
+
+            /// Slice-via-offset fields. Compute slice on demand against
+            /// the stable buffer — never store slice values in the
+            /// struct (would invalidate on any struct copy).
+            handle_writes_offset: u16 = 0,
+            handle_writes_len: u16 = 0,
+            handle_dispatches_offset: u16 = 0,
+            handle_dispatches_len: u16 = 0,
+            html_offset: u16 = 0,
+            html_len: u16 = 0,
+
+            pub fn handle_writes(self: *const SidecarSlot) []const u8 {
+                return self.handle_buf[self.handle_writes_offset..][0..self.handle_writes_len];
+            }
+            pub fn handle_dispatches(self: *const SidecarSlot) []const u8 {
+                const off = self.handle_dispatches_offset;
+                return self.handle_buf[off..][0..self.handle_dispatches_len];
+            }
+            pub fn html(self: *const SidecarSlot) []const u8 {
+                return self.handle_buf[self.html_offset..][0..self.html_len];
+            }
+        } else struct {};
 
         /// Pipeline slot — owns all per-request state for one in-flight pipeline.
         /// One slot per sidecar connection (pipeline_slots_max = sidecar_count).
@@ -159,13 +248,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             msg: ?App.Message = null,
             /// Pipeline response from handle stage — persists to render stage.
             pipeline_resp: ?PipelineResponse = null,
-            /// Prefetch cache — persists from prefetch to render.
+            /// Prefetch cache — persists from prefetch to render. Set by
+            /// native ops; sidecar ops use `slot.sidecar` instead.
             cache: ?Handlers.Cache = null,
             /// Auth identity — persists from prefetch to render.
             identity: ?msg_types.PrefetchIdentity = null,
             /// Tick when the pipeline started waiting for sidecar response.
             /// Used for response timeout — SIGKILL if exceeded.
             pending_since: u32 = 0,
+            /// Sidecar per-slot state — comptime-empty in pure-native.
+            /// Populated when stage is in the sidecar set (route_prefetch_pending,
+            /// handle_pending, execute_writes, plus sidecar-side handle/render).
+            sidecar: SidecarSlot = .{},
 
             /// Reset pipeline state to idle. Uses struct default init —
             /// total by construction, can't miss a field when new ones are added.
@@ -1605,14 +1699,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// iterations for safety:
         ///
         ///   bound = advancing_stages_max × 2
-        ///         = 4 × 2
-        ///         = 8
+        ///         = 6 × 2
+        ///         = 12
         ///
-        /// `.idle` and `.handle_wait` exit immediately and never
-        /// consume an iteration. If the loop ever exceeds the bound
-        /// it means a helper made a backward jump or an infinite
-        /// cycle — crash (`unreachable`). Substep 2.3 will bump this
-        /// atomically when it adds `handle_pending` + `execute_writes`.
+        /// Forward-advancing stages: route, prefetch, handle,
+        /// execute_writes, render, plus the `prefetch` re-entry point
+        /// that 2-RT uses after route_prefetch RESULT (counted once
+        /// since the loop bounds *iterations*, not unique stages).
+        /// The `.idle`, `.handle_wait`, `.handle_pending`, and
+        /// `.route_prefetch_pending` stages exit immediately and never
+        /// consume an iteration — they're cross-tick stalls awaiting
+        /// `commit_dispatch_resume`. If the loop exceeds the bound it
+        /// means a helper made a backward jump or infinite cycle —
+        /// crash (`unreachable`).
         ///
         /// **Server-level re-entrancy guard** per Decision A
         /// (`docs/plans/runtime-topology.md`):
@@ -1649,12 +1748,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
 
-            for (0..8) |_| {
+            for (0..12) |_| {
                 const advance = switch (slot.stage) {
-                    .idle, .handle_wait => return,
+                    // Cross-tick stall states — exit, await resume.
+                    .idle,
+                    .handle_wait,
+                    .handle_pending,
+                    .route_prefetch_pending,
+                    => return,
                     .route => server.commit_route(slot),
                     .prefetch => server.commit_prefetch(slot),
                     .handle => server.commit_handle(slot),
+                    // Substep 2.3 stages — wired in the migration commit.
+                    // For now these are unreachable because no caller
+                    // transitions slot.stage into them yet.
+                    .execute_writes => unreachable,
                     .render => server.commit_render(slot),
                 };
                 if (!advance) return;
