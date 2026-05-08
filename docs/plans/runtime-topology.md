@@ -907,9 +907,10 @@ native was capped at:
   the same call sites. Per Decision A, this lets `on_frame` call
   `commit_dispatch_resume(slot)` synchronously across slots
   without cascading re-entry.
-- **Add `commit_dispatch_resume(server, slot)`** matching TB's
-  `replica.zig:4544-4545` shape. Asserts
-  `server.dispatch_entered`, clears, re-enters `commit_dispatch`.
+- **`commit_dispatch_resume(server, slot)` deferred to substep 2.3.**
+  Originally planned to land in 2.2 ahead of its caller, but tidy's
+  dead-code detector blocks unused functions. Lands in 2.3 alongside
+  the `on_frame` rewiring that calls it.
 - **Raise `pipeline_slots_max` from 1 to 4 in native mode.**
   Today hardcoded at `server.zig:99` (`if (App.sidecar_enabled)
   SidecarBus.connections_max else 1`); becomes the
