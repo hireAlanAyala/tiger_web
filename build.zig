@@ -1243,7 +1243,6 @@ fn build_bench(
         "src/hmac_session_benchmark.zig",
         "src/wal_parse_benchmark.zig",
         "src/route_match_benchmark.zig",
-        "src/dispatch_indirection_benchmark.zig",
     };
 
     const bench_smoke_options = b.addOptions();

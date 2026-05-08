@@ -536,8 +536,14 @@ const package_files = .{
     .{ "node_modules/tigerweb-node/src/serde.ts", @embedFile("packages/ts/src/serde.ts") },
     .{ "node_modules/tigerweb-node/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
-    .{ "node_modules/tigerweb-node/src/shm_client.ts", @embedFile("packages/ts/src/shm_client.ts") },
-    .{ "node_modules/tigerweb-node/src/shm_layout.ts", @embedFile("packages/ts/src/shm_layout.ts") },
+    .{
+        "node_modules/tigerweb-node/src/shm_client.ts",
+        @embedFile("packages/ts/src/shm_client.ts"),
+    },
+    .{
+        "node_modules/tigerweb-node/src/shm_layout.ts",
+        @embedFile("packages/ts/src/shm_layout.ts"),
+    },
     .{ "node_modules/tigerweb-node/src/codegen.ts", @embedFile("packages/ts/src/codegen.ts") },
     .{
         "node_modules/tigerweb-node/src/protocol_generated.ts",

@@ -1068,10 +1068,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     "error: .{s} phases span runtimes ({s} + {s})\n" ++
                         "  --> {s}:{d} ({s})\n  --> {s}:{d} ({s})\n",
                     .{
-                        a.operation,                  @tagName(a_adapter.runtime),
-                        @tagName(b_adapter.runtime),  a.file,
-                        a.line,                       @tagName(a_adapter.runtime),
-                        b.file,                       b.line,
+                        a.operation,                 @tagName(a_adapter.runtime),
+                        @tagName(b_adapter.runtime), a.file,
+                        a.line,                      @tagName(a_adapter.runtime),
+                        b.file,                      b.line,
                         @tagName(b_adapter.runtime),
                     },
                 );
