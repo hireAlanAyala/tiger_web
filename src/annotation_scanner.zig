@@ -502,6 +502,12 @@ const LanguageAdapter = struct {
     handle_patterns: []const StatusPattern,
     render_patterns: []const StatusPattern,
     sql_quote: u8 = '"', // quote character for SQL string literals
+    /// Runtime where handlers in this language execute. Recorded in the
+    /// manifest per operation; consumed by `runtime-topology.md` Phase 2's
+    /// dispatcher table to route each request to the right runtime.
+    /// Two values today (`"native"`, `"sidecar"`); polyglot future adds
+    /// new values (e.g. `"python"`, `"ruby"`) when those adapters land.
+    runtime: []const u8,
 };
 
 /// Zig adapter.
@@ -520,6 +526,7 @@ const zig_adapter = LanguageAdapter{
     .render_patterns = &.{
         .{ .prefix = ".", .terminators = " \t\n=>,)", .suffix = "=>" },
     },
+    .runtime = "native",
 };
 
 /// TypeScript adapter.
@@ -540,6 +547,7 @@ const ts_adapter = LanguageAdapter{
         .{ .prefix = "case \"", .terminators = "\"" },
         .{ .prefix = "=== \"", .terminators = "\"" },
     },
+    .runtime = "sidecar",
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -549,6 +557,7 @@ comptime {
         assert(a.extensions.len > 0);
         assert(a.handle_patterns.len > 0);
         assert(a.render_patterns.len > 0);
+        assert(a.runtime.len > 0);
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
         for (a.render_patterns) |p| assert(p.prefix.len > 0);
     }
@@ -2022,9 +2031,21 @@ fn emit_manifest(
         // `git diff --exit-code` drift check. Codegen locates function
         // bodies by searching for the `// [phase] .operation` annotation
         // marker, which is stable under line-number drift.
+        // `runtime` is the language-runtime tag from the LanguageAdapter
+        // that owns this file's extension. Recorded per-annotation so
+        // downstream consumers (Phase 2's dispatcher table) can route
+        // each operation to the right runtime. All annotations of one
+        // operation must share a runtime (route/prefetch/handle/render
+        // can't span runtimes for the same op); validated implicitly
+        // because they all live in one source file.
+        const runtime = if (find_adapter(ann.file)) |a| a.runtime else "unknown";
         try w.print("    {{ \"phase\": \"{s}\", \"operation\": \"{s}\", " ++
-            "\"file\": \"{s}\", \"has_body\": {s}", .{
-            @tagName(ann.phase), ann.operation, ann.file, if (ann.has_body) "true" else "false",
+            "\"file\": \"{s}\", \"runtime\": \"{s}\", \"has_body\": {s}", .{
+            @tagName(ann.phase),
+            ann.operation,
+            ann.file,
+            runtime,
+            if (ann.has_body) "true" else "false",
         });
 
         // Include route match for translate (route) phase annotations.
