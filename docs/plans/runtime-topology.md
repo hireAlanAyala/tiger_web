@@ -32,7 +32,7 @@ divergences; this table makes them explicit.
 | 0b — per-artifact builder functions | **TB-1:1** | Mirrors `build_tigerbeetle_executable`, `build_vopr`, `build_vortex` — struct-of-deps pattern, modules created once, thin orchestrator. |
 | 1a — `pipeline_slots_max` measurement | **TB-different problem** | Deferred (not tractable pre-Phase-2). TB sizes constants like `replicas_max` from consensus protocol analysis, not workload measurement, because they don't have variable-cost-per-slot in the same shape. |
 | 1b — codegen records runtime per operation | **TB-different problem** | TB doesn't host polyglot user code. Per-operation runtime metadata is tiger-web-specific. The mechanism (codegen output as comptime data) IS TB-shape (matches TB's state-machine variant selection at `vopr.zig:25-29`). |
-| 2 — drop `-Dsidecar`, comptime per-op dispatch | **TB-1:1 mechanism, arch divergence** | Mechanism (comptime switch with `inline else`) matches TB exactly per `state_machine.zig:2473-2519`. Architectural choice (one binary hosting both runtimes vs TB's separate binaries) diverges; justified by polyglot value prop and framework category. See divergence section below. |
+| 2 — unify request pipeline, drop `-Dsidecar` | **TB-1:1 mechanism, arch divergence** | Mechanism (one stage machine; comptime switch with `inline else` at EXECUTION stage) matches TB exactly per `state_machine.zig:2473-2519`. Architectural choice (one binary hosting both transports vs TB's separate binaries) diverges; justified by polyglot value prop and framework category. See divergence section below. |
 | 3 — brand merge, one binary with subcommands | **TB-1:1** | Mirrors `tigerbeetle format/start/version/recover` pattern. Eliminates the second user-facing binary. |
 | 4 — gates green + migration | **TB-shape (process)** | All four CI gates is our adoption of TB's `ci -- smoke` discipline. Migration cleanup has no TB-specific shape. |
 
@@ -41,90 +41,132 @@ divergences; this table makes them explicit.
 Listed in detail because TB-discipline says burden of proof is on the
 divergence, and these need explicit justification when audited later.
 
-### Phase 2: one binary, both runtimes always linked (architectural)
+### Phase 2: unified request pipeline (native + sidecar via staged dispatch)
 
-**What we're doing:** drop the `-Dsidecar=true|false` comptime split.
-Both native handler code and sidecar IPC code always compile into one
-`tiger-web` binary. Per-operation routing comes from the codegen
-manifest (Phase 1b) and is consulted via comptime switch.
+**What we're doing:** unify native and sidecar request handling into
+ONE stage machine. Native handlers become staged (like sidecar is
+today) — same slot lifecycle, same stage transitions, same dispatch
+contract. The transport differs per op at the EXECUTION stage:
+- Native ops: in-process function call to the Zig handler
+- Sidecar ops: SHM CALL frame written, awaiting RESULT
 
-**What TB would do:** compile separate binaries per configuration. TB's
-state-machine variant uses `-Dvopr-state-machine=accounting|testing`
-at build time; the variant is a comptime parameter that monomorphizes
-the whole codebase. Multiple binaries (`tigerbeetle`, `vopr`,
-`vortex`, `fuzz`) ship from the same source.
+The stage machine doesn't care about transport. Per-op routing happens
+inside the EXECUTION stage filler via `runtime_for_op(comptime_op)`.
 
-**Why we diverge:**
+**What TB would do:** TB has one stage machine for all replica
+requests. They don't have parallel pipelines for different transports.
+Their `inline else` over operation tags dispatches to per-op
+execution functions inside the same stage machine. We're adopting
+the same primitive — one pipeline, comptime per-op dispatch within it.
 
-1. **TB doesn't have polyglot user code.** Their state-machine variant
-   is a dev/test distinction (accounting for prod, testing for fuzz).
-   Both modes never coexist in one deployment. *Our* polyglot mix —
-   native Zig hot routes + TS sidecar everywhere else, in the same
-   `tiger-web` process — *is the framework's value prop*. That can't
-   be solved by separate binaries; both runtimes must coexist in the
-   same process.
-2. **Framework category, not database category.** Frameworks (Next.js,
-   Rails, Phoenix, Cloudflare Workers, Deno Deploy) ship one CLI per
-   project. Web devs are not primed to install one of N variant
-   binaries based on deployment topology. The user-facing convention
-   for our category is one binary; ours follows.
+**The architectural divergence isn't dispatch shape — it's transport
+choice.** TB has no polyglot, so their EXECUTION stage filler is
+always "call the appropriate Zig function." Our EXECUTION stage filler
+is "call native function OR send SHM CALL frame," chosen comptime per
+op. Same stage machine; different filler.
 
-**Burden of proof:** met. Two independent justifications (polyglot
-value prop, framework category convention).
+**Why this is more TB-shape than the prior sketch:**
 
-### Mechanism: comptime switch with `inline else` (TB-1:1)
+The earlier Phase 2 plan proposed two parallel pipelines with a
+comptime branch at the entry point. Audit caught the deeper issue:
+sidecar dispatch is async/staged today (`server.zig:457` early-returns
+to `try_shm_dispatch`), native dispatch is sync (function-call chain
+within a tick). Branching at entry preserves the parallel-pipeline
+architecture forever.
 
-The dispatch *implementation* matches TB exactly. Per
-`feedback_tb_uses_comptime_switch_not_vtable_for_dispatch`, TB's
-hot-path operation dispatch is `switch (op) { inline else => |
-comptime_op| ... }` — comptime-monomorphized per arm, no vtables, no
-function pointers. Verified at
-`tigerbeetle/src/state_machine.zig:2473-2519`.
+Unification removes the parallel pipelines. Native joins the staged
+shape sidecar already uses. After the unification, only one pipeline
+exists; the `try_shm_dispatch` early-return goes away; the stage
+machine handles both transports per op.
 
-We adopt the same pattern. Our `src/generated/handlers.generated.zig`
-already uses `switch (msg.operation) { inline else => |comptime_op|
-... }` at line 91, 108, 133. Phase 2 extends each `inline else` arm
-with a comptime branch on the operation's runtime:
+**Free wins from unification:**
+
+1. **Native gets pipelining.** Today native is locked at 1 in-flight
+   request (synchronous dispatch). With staged dispatch, N concurrent
+   in-flight requests (one per slot). Up to ~4× throughput at peak
+   for native deployments. Closes the deferred Phase 1a question:
+   `pipeline_slots_max` becomes meaningful for native too.
+2. **Mixed deployments share one machine.** A polyglot deployment
+   with both native and sidecar handlers gets uniform pipelining;
+   slot scheduling is one decision, not two.
+3. **`try_shm_dispatch` and `commit_dispatch` collapse.** ~200-350
+   LOC of parallel-pipeline state tracking removed (Decision C
+   keeps native render zero-copy and introduces an
+   `execute_shm_writes` stage helper, so the collapse is smaller
+   than the initial sketch's ~600 estimate).
+4. **Polyglot expansion is trivial.** Future Python/Ruby sidecars
+   are just additional EXECUTION stage fillers — same stage machine.
+
+**Cost analysis (per-request stage overhead):**
+
+- Native today: sync dispatch within one tick (no stage state
+  transitions on the fast path).
+- Native after: 4 stage transitions per request (route → prefetch →
+  handle → render). Each is a state update + slot accounting.
+- Estimated overhead: ~1-5 µs per request.
+
+**Pipelining benefit:** up to N× throughput where N = pipeline_slots
+(today defaulted to 4). Crossover (overhead repaid) at any
+concurrency > ~1.05× single-thread, i.e., essentially always for any
+realistic workload.
+
+**Net:** for native deployments at meaningful concurrency, the
+overhead is ~5-10% per-request CPU at typical workload shapes; the
+pipelining benefit dwarfs it (up to 4× throughput). For
+single-request-at-a-time native deployments, overhead is microseconds
+in absolute terms (invisible at any human latency budget).
+
+**Burden of proof:** met. The framework's category (one binary, both
+runtimes coexist) plus the architectural choice (unified stage
+machine) plus the throughput win (native pipelining) all point the
+same direction. TB's stage-machine pattern verified at scale (1M+
+tx/s). We adopt their primitive.
+
+### Mechanism: comptime per-op transport at EXECUTION stage (TB-1:1)
+
+`runtime_for_op(comptime op: Operation) Runtime` — comptime function
+sourced from the manifest, lives in
+`src/generated/handlers.generated.zig` (already landed in commit
+`d6f1597`).
+
+Stage machine's EXECUTION stage filler:
 
 ```zig
-return switch (msg.operation) {
-    inline else => |comptime_op| {
-        if (comptime runtime_for_op(comptime_op) == .native) {
-            const H = HandlerModuleType(comptime_op);
-            return H.handle(ctx, db);
-        } else {
-            return sidecar_dispatch(ctx, comptime_op);
-        }
-    },
-};
+inline else => |comptime_op| {
+    if (comptime runtime_for_op(comptime_op) == .native) {
+        // In-process call to native Zig handler. Returns immediately
+        // (or ticks-later if the handler has its own async needs).
+        const H = HandlerModuleType(comptime_op);
+        const result = H.handle(slot.ctx, slot.db);
+        slot.transition_to(.render);
+        slot.handle_result = result;
+    } else {
+        comptime assert(runtime_for_op(comptime_op) == .sidecar);
+        // SHM CALL frame written; stage machine waits for RESULT
+        // tick before transitioning to .render.
+        slot.send_call_frame(comptime_op);
+        slot.transition_to(.handle_pending);
+    }
+}
 ```
 
-The `if (comptime ...)` makes the runtime branch a compile-time
-decision. The compiler eliminates the unused arm per operation —
-operations with `runtime = .native` emit only the native call;
-operations with `runtime = .sidecar` emit only the sidecar dispatch.
-**Zero runtime indirection, zero dispatch overhead.**
+Same stage machine; different EXECUTION mechanism per op. Comptime
+branch is dead-stripped per op — ops with `runtime = .native` emit
+only the native call, ops with `runtime = .sidecar` emit only the
+SHM CALL.
 
-**Initial Phase 2 sketch reverted:** an earlier draft proposed a
-`Dispatcher` struct with vtable (function pointers, modeled on
-`time.zig`). Explorer audit caught that TB reserves vtables for
-infrastructure abstractions (time, multiversion); operation dispatch
-is comptime switch. Updated to pure comptime switch — simpler, faster
-(zero indirection), and TB-1:1 on the mechanism.
-
-The `src/dispatch_indirection_benchmark.zig` microbench remains
-useful as a cost ceiling (we know runtime indirection costs ~0.5 ns)
-but the actual implementation has zero such cost.
+This pattern is verified at TB `state_machine.zig:967` (comptime
+branch inside `inline else`) — the `if (comptime ...)` shape is TB-1:1.
 
 ### No other divergences
 
 Phases 0a, 0b, 3 implement TB patterns verbatim. Phases 1a, 1b
 address problems TB doesn't have (different problem, no analog to
 converge or diverge from). Phase 4 is process discipline that's
-already TB-shape (four CI gates). Phase 2's mechanism (comptime
-switch) is TB-1:1; only the architectural commitment (one binary
-hosting both runtimes) is the divergence, and it's justified by
-framework category.
+already TB-shape (four CI gates). Phase 2's mechanism (unified stage
+machine + comptime per-op transport) is TB-1:1; only the architectural
+commitment (one binary hosting both transports) is the divergence,
+justified by framework category.
 
 If during implementation we discover an unplanned divergence, it gets
 added to this section with the same three components: what we're
@@ -238,10 +280,14 @@ These are the decisions; each phase implements one piece.
    file → sidecar, etc.). The framework's dispatch table maps
    operation → (runtime, handler).
 
-4. **Single table dispatcher.** All deployments use the same mechanism:
-   `dispatchers[op].handle(slot)`. Function-pointer struct in TB-shape
-   (mirrors `tigerbeetle/src/time.zig`'s vtable pattern). 0.5 ns per
-   dispatch, accepted by measurement.
+4. **One staged pipeline; comptime per-op transport.** All deployments
+   use the same stage machine. EXECUTION stage filler is a
+   `switch (op) { inline else => |comptime_op| ... }` with a comptime
+   branch on `runtime_for_op(comptime_op)` — native ops emit an
+   in-process call; sidecar ops emit a SHM CALL frame. Compiler
+   dead-strips the unused branch per op. Zero runtime indirection.
+   Matches TB's hot-path dispatch verbatim
+   (`state_machine.zig:2473-2519`).
 
 5. **`.tigerweb` config file.** Replaces `.focus`. Schema is minimal
    (mostly auto-detection from handler files); used for *overrides* only
@@ -395,69 +441,91 @@ nothing yet uses the annotation. Decoupled, independently committable.
 **Done when:** all four CI gates green; `manifest.json` shows runtime
 per operation; existing dispatch behavior unchanged.
 
-### Phase 2 — drop `-Dsidecar` split, comptime per-op dispatch [arch divergence; mechanism TB-1:1] (~1.5 days)
+### Phase 2 — unify request pipeline (native + sidecar via staged dispatch) [arch divergence; mechanism TB-1:1] (~2-4 days)
 
-**Goal:** consolidate compile-time variants into one binary; per-
-request dispatch is comptime-resolved per (operation, runtime) pair
-via `inline else` in the existing `dispatch_*` switches.
+**Goal:** unify native and sidecar request handling into ONE stage
+machine. Native handlers join the staged dispatch shape that sidecar
+already uses; the transport differs per op at the EXECUTION stage,
+chosen comptime via `runtime_for_op(comptime_op)`. After this phase,
+exactly one pipeline exists; `try_shm_dispatch` and `commit_dispatch`
+collapse; the `-Dsidecar` build flag is removed; native deployments
+inherit the pipelining behavior they don't have today.
 
-**Mechanism (TB-1:1):**
+**Why one pipeline (not two with a comptime branch at entry):**
+
+The earlier sketch proposed a comptime branch at the request entry
+point with native and sidecar each running their own pipeline.
+Sidecar dispatch is async/staged today; native dispatch is sync.
+Branching at entry preserves the parallel-pipeline architecture
+forever. Unification — native joining the staged shape — removes
+the parallel pipelines entirely. See "Documented divergences" §
+Phase 2 above for the full burden-of-proof reasoning.
+
+**Mechanism (TB-1:1) at the EXECUTION stage:**
 
 The dispatch implementation matches TB's
-`state_machine.zig:2473-2519` pattern verbatim. Our existing
-`src/generated/handlers.generated.zig` already uses
-`switch (op) { inline else => |comptime_op| ... }` (lines 91, 108,
-133). Phase 2 extends each `inline else` arm with a comptime
-runtime branch:
+`state_machine.zig:2473-2519` pattern verbatim. The stage machine's
+EXECUTION stage filler is one `switch (op) { inline else => ... }`
+with a comptime runtime branch per arm:
 
 ```zig
 inline else => |comptime_op| {
     if (comptime runtime_for_op(comptime_op) == .native) {
         const H = HandlerModuleType(comptime_op);
-        return H.handle(ctx, db);
+        const result = H.handle(slot.ctx, slot.db);
+        slot.handle_result = result;
+        slot.transition_to(.render);
     } else {
-        return sidecar_dispatch(ctx, comptime_op);
+        comptime assert(runtime_for_op(comptime_op) == .sidecar);
+        slot.send_call_frame(comptime_op);
+        slot.transition_to(.handle_pending);
     }
 }
 ```
 
-Codegen emits `runtime_for_op(comptime_op) Runtime` as a comptime
-function (or inlines the runtime tag directly into the switch arms).
-The compiler eliminates the unused branch per operation —
-operations with `runtime = .native` emit only the native call,
-operations with `runtime = .sidecar` emit only the sidecar dispatch.
-Zero runtime indirection.
+The compiler dead-strips the unused branch per op. Operations with
+`runtime = .native` emit only the in-process call; ops with
+`runtime = .sidecar` emit only the SHM CALL. Zero runtime
+indirection. No vtable, no function-pointer table.
 
-No `Dispatcher` vtable, no function-pointer table, no per-init table
-construction. Pure comptime, matching TB's hot-path discipline.
+**Free wins from unifying:**
 
-**Concrete work:**
+1. Native gets pipelining (up to ~4× peak throughput at concurrency).
+2. Mixed deployments share one slot scheduler.
+3. ~200-350 LOC removed (Decision C keeps native render zero-copy and adds `execute_shm_writes` stage helper, so collapse is smaller than initially estimated).
+4. Polyglot expansion is trivial — future Python/Ruby is just
+   another EXECUTION stage filler arm.
 
-- Remove `-Dsidecar=true|false` user-facing build option from
-  `build.zig` (and from `build_options_for` parameter list)
-- `App.HandlersForType()` simplifies — no longer comptime-selected;
-  always returns the native-handlers type. The dispatch functions
-  handle the runtime branch comptime per arm.
-- `App.sidecar_enabled` removed; replaced with a comptime-derived
-  `App.has_sidecar_handlers` (true if any operation has
-  `runtime = .sidecar` per the manifest)
-- Codegen: extend `handlers.generated.zig` to emit
-  `runtime_for_op(comptime_op) Runtime` as a comptime function
-  (sourced from the manifest)
-- `dispatch_prefetch` / `dispatch_execute` / `dispatch_render` extend
-  with the comptime runtime branch shown above
-- `sidecar_dispatch(ctx, comptime_op)` is the existing SHM dispatch
-  path, called directly from the comptime-branch arm
-- Server's `wire_sidecar` becomes conditional on
-  `App.has_sidecar_handlers` — pure-native deployments don't spawn
-- `pipeline_slots_max` stays comptime constant = 4 (per Phase 1a
-  decision; re-measure post-Phase-2)
-- `sim_sidecar.zig` comptime assertion changes from
-  `App.sidecar_enabled` to `App.has_sidecar_handlers`
+**Concrete work** (substepped below — each substep = one commit,
+all four CI gates green):
 
-**Done when:** all four CI gates green; `tiger-web` binary supports
-native-only, sidecar-only, and mixed deployments without rebuild;
-zero dispatch indirection (compiler inlines per-op).
+- Substep 2.1 (landed in `d6f1597`): codegen emits
+  `runtime_for_op(comptime_op) Runtime` in
+  `src/generated/handlers.generated.zig`. No consumers yet.
+- Substep 2.2: native dispatch becomes staged. Today's sync
+  `commit_dispatch` chain (`server.zig`'s tick path that calls
+  handler `prefetch` → `handle` → `render` in one tick) is rewritten
+  to advance through the same stage machine sidecar uses. After this
+  substep, native ops go through the staged path; sidecar still
+  early-returns to `try_shm_dispatch`. Both pipelines coexist
+  briefly so each substep compiles + tests green.
+- Substep 2.3: sidecar joins the unified stage machine.
+  `try_shm_dispatch` early-return removed. The EXECUTION stage
+  filler becomes the comptime-branch shown above. After this
+  substep, `commit_dispatch` and `try_shm_dispatch` collapse into
+  one stage advance function.
+- Substep 2.4: drop `-Dsidecar=true|false` build flag and clean
+  up. `App.HandlersForType` simplifies (always native-handlers
+  type). `App.sidecar_enabled` → comptime-derived
+  `App.has_sidecar_handlers`. Server's `wire_sidecar` conditional
+  on `App.has_sidecar_handlers`. Remove `sidecar`,
+  `sidecar-count`, `pipeline-slots`, `skip_native_routes` user
+  flags from `build.zig`.
+
+**Done when:** all four CI gates green; one pipeline handles native
++ sidecar + mixed deployments; native runs at `pipeline_slots_max`
+in-flight requests (was 1); zero runtime dispatch indirection
+(compiler inlines per-op); `try_shm_dispatch` deleted.
 
 ### Phase 3 — brand merge: focus → tiger-web subcommands + renames [TB-1:1] (~half day)
 
@@ -550,6 +618,243 @@ Pick the function form for clarity; the call site reads as
 
 **No `Dispatcher` struct.** No vtable. No function-pointer table.
 
+### Open design questions — resolved against TB precedent (2026-05-08)
+
+Four design questions surfaced once the unified-pipeline shape was
+locked in. Researched against TigerBeetle's source; each resolves to
+a TB-1:1 primitive. Recorded here so substep 2.2/2.3 implementation
+doesn't re-litigate them.
+
+**Q1 — Heterogeneous slot state for sidecar ops: extend `PrefetchCache` union, don't drop to `void`.**
+
+TB precedent: `state_machine.zig:562-590` `PrefetchContext` is a
+tagged union over operation-specific contexts
+(`AccountsGroove.PrefetchContext`,
+`TransfersGroove.PrefetchContext`, etc.) with `@unionInit` on
+transition and `@fieldParentPtr` to recover parent in callbacks.
+This is exactly our `PrefetchCache` shape
+(`handlers.generated.zig:89`).
+
+**Decision:** sidecar ops get a union variant carrying parsed row
+bytes (`[]u8` slice into slot-owned buffer), not the current
+`void`. Codegen emits the variant per sidecar op. One typed union
+covers both runtimes; no untyped buffer escape hatch.
+
+**Q2 — Render output buffer ownership: per-connection `conn.send_buf`, not per-slot.**
+
+TB precedent: `replica.zig:5372` `execute_op` does
+`const reply = self.message_bus.get_message(.reply); defer
+self.message_bus.unref(reply);` — one reply per execute,
+allocated from a pool sized to pipeline depth. Replies are not
+shared across concurrent stages; pool guarantees N buffers for N
+concurrent ops.
+
+**Decision (refined by Decision C below):** the per-connection
+`conn.send_buf` already plays TB's "per-execute reply buffer"
+role — N connections, N buffers, pool-sized to concurrent
+in-flight requests. **No new `slot.render_buf` field is added.**
+
+- Native arm of `commit_render` continues writing directly into
+  `conn.send_buf` (zero-copy, today's behavior).
+- Sidecar arm of `commit_render` copies bytes from `entry.html`
+  (the SHM-frame payload) into `conn.send_buf` once.
+
+Both arms target the same buffer; the slot/connection mapping is
+1:1 while a request is in flight, so concurrency is bounded by
+connection count and matches TB's pattern of N-pool replies.
+
+Today's shared `render_buf` in `SidecarDispatch` (one renderer
+at a time) collapses into per-connection `send_buf` — the
+serialization point disappears because each connection has its
+own buffer.
+
+**Q3 — 1-RT vs 2-RT: per-op comptime arm selection in EXECUTION stage.**
+
+TB precedent: `state_machine.zig:2473-2519` routes ops to
+*different execute functions* via `inline` switch with comptime
+operation capture:
+
+```zig
+inline .create_accounts, .create_transfers, ...
+=> |op_comptime| self.execute_multi_batch(op_comptime, ...),
+inline .get_account_transfers, ...
+=> |op_comptime| self.execute_query_multi_batch(op_comptime, ...),
+```
+
+Different shapes, comptime-monomorphized per arm, dead-stripped per
+op.
+
+**Decision:** the EXECUTION stage filler has three comptime arms
+keyed off `(runtime, dynamic_sql)` per op:
+
+| `runtime_for_op(op)` | `dynamic_sql_for_op(op)` | EXECUTION arm |
+|---|---|---|
+| `.native` | (n/a) | in-process call to `H.handle` |
+| `.sidecar` | `false` | combined CALL frame (1-RT) |
+| `.sidecar` | `true` | route+prefetch CALL, then handle CALL (2-RT) |
+
+Manifest extends with `dynamic_sql: bool` per op (already known to
+the scanner — ops with runtime-declared SQL like `create_order`,
+`search_products`). Codegen emits
+`dynamic_sql_for_op(comptime op) bool` alongside `runtime_for_op`.
+The 2-RT path doesn't return as a separate fallback pipeline — it
+becomes one of three comptime arms in the same switch.
+
+**Q4 — `handle_lock` ownership: stage-encoded, no boolean field.**
+
+TB precedent: `grid.zig:398-424` checkpoint flow has no
+`lock_held: bool` field. Stage state itself encodes lock
+ownership; callbacks assert `grid.callback == .checkpoint` to
+verify the lock is still held. Stage transition releases the lock.
+
+**Decision:** lock ownership is implicit in stage. Stages
+`handle` and `handle_pending` mean "this slot owns
+`handle_lock`"; transition to `.render` releases it. Callbacks
+(`on_frame`, `wake_handle_waiters`) assert the slot is in a lock-
+holding stage before resuming. No `slot.holds_lock: bool` —
+grep-able lock semantics via stage transitions only.
+
+**None of these introduce new divergences from TB.** All four
+resolutions adopt TB's primitive directly. The slot type extends
+(`PrefetchCache` gains a sidecar variant, `PipelineSlot` gains
+`render_buf`), the EXECUTION stage gains a third arm, lock state
+stays implicit. Substep boundaries unchanged.
+
+### Pre-implementation decisions (2026-05-08, TB-audited)
+
+Three decisions surfaced from the audit + TB-perspective review.
+Recorded here so substep 2.2/2.3 implementation has a single source
+of truth.
+
+**Decision A — Re-entrancy: server-level `dispatch_entered` guard, synchronous resume.** [TB-1:1]
+
+TB precedent at `vsr/replica.zig:448, 4371-4372, 4544-4545`:
+
+```zig
+commit_dispatch_entered: bool = false,  // on replica, NOT per-stage
+
+fn commit_dispatch(self: *Replica) void {
+    assert(!self.commit_dispatch_entered);  // server-level
+    self.commit_dispatch_entered = true;
+    // loop runs stages until one returns .pending, then exits
+}
+
+fn commit_dispatch_resume(self: *Replica) void {
+    assert(self.commit_dispatch_entered);
+    self.commit_dispatch_entered = false;
+    self.commit_dispatch();  // re-enter
+}
+```
+
+TB's IO callbacks fire synchronously from `io.run_for_ns()` →
+`flush_completions()` → `completion.complete()`. No deferred
+wake-list. Re-entry prevented by the boolean.
+
+**Decision:** move tiger-web's per-slot `dispatch_entered` to a
+single server-level `dispatch_entered: bool`. `on_frame` calls
+`commit_dispatch_resume(slot)` synchronously. The outer loop scans
+all slots that need advancing; per-slot dispatch is preserved, but
+the guard prevents re-entry across slots.
+
+**Boundedness invariant:** main pipeline stays bounded by
+construction. Future SSE/broadcast lives in a *separate* mechanism
+(future work, not in scope here). If unbounded fan-out ever lands
+inside `commit_dispatch`, this decision must be revisited.
+Recorded as a structural dependency.
+
+**Decision B — Frame routing identity: widen `request_id` to `u64`.** [TB-shape: fix the limit, don't add a workaround]
+
+The audit raised the slot-reuse race — a stale frame from a
+canceled request finding a recycled slot at the same `request_id`.
+First instinct (generation counter) is reasonable engineering but
+violates TB's boundedness primitive: "put a limit on everything"
+means *make the limit big enough that wraparound stops mattering*,
+not *add a second discriminator with its own (smaller) wraparound*.
+
+```zig
+// TB instinct:
+request_id: u64,  // 584 years at 1B req/s — effectively non-wrapping
+// Not:
+request_id: u32,
+generation: u32,  // two fields, two wraparound concerns
+```
+
+**Decision:** widen the SHM frame `request_id` field from `u32` to
+`u64`. Cost: 4 extra bytes per frame header. Benefit: one source of
+truth for request identity; no second field to keep coherent across
+reset; no "is generation in the wire format" decision. The
+existing `find_entry_by_request_id` lookup + free-entry skip + per-
+tick "no duplicate request_ids among active entries" invariant all
+stay; they just operate on a non-wrapping space.
+
+**Decision C — `commit_*` comptime branch scope: 2 of 4 helpers, plus one new sidecar-only stage helper.** [TB-1:1 mechanism]
+
+Code-reading (not the audit's "at least 3") established the actual
+scope:
+
+| Helper | Native does | Sidecar does | Branch needed? |
+|---|---|---|---|
+| `commit_route` | parse HTTP, pick handler | bypassed (sidecar enters via different path) | **No** |
+| `commit_prefetch` | run SQL via `handler.handler_prefetch` | 1-RT: inline before entry; 2-RT: server-side after route_prefetch RESULT | **No** — sidecar prefetch isn't in a commit_* helper |
+| `commit_handle` | acquire lock, `handler_execute`, WAL, release | sidecar: no-op here (writes deferred) | **Yes** |
+| `commit_render` | render into `conn.send_buf` (zero-copy) | HTML already in `entry.html`; copy + send | **Yes** |
+
+**Plus a new stage helper, `execute_shm_writes`**, runs between
+`handle_pending` and `render` for sidecar ops only. Acquires
+`handle_lock`, applies parsed writes from `entry.handle_writes`,
+calls `write_committed`. Native runs writes inline in
+`commit_handle`; sidecar uses this dedicated helper. Same lock,
+two write-execution sites, comptime-selected per op.
+
+**Native render zero-copy preserved.** `commit_render`'s native
+arm continues writing directly into `conn.send_buf` (no
+`slot.render_buf` round-trip). Sidecar arm copies from
+`entry.html` into `conn.send_buf` once. Two paths to one buffer,
+comptime-selected, no shared mutation.
+
+### Discipline overlay (TB-required)
+
+The decisions above describe shape. TB's audit insisted on the
+following overlay to make the shape provably correct:
+
+**Assertions at every new stage transition.** Every entry into
+`handle_pending`, every wake from `on_frame`, every
+`dispatch_entered` flip — assert positive AND negative space. 2+
+asserts per function, split lines (`assert(a); assert(b);` not
+`assert(a and b);`). The audit's findings about FIFO ordering and
+slot-reuse race become invariants the assertions check.
+
+**Pair assertions across the new boundary.** `on_frame` asserts
+`slot.stage == .handle_pending` (the side that *receives* the
+RESULT); `commit_dispatch_resume` asserts the slot was in a
+wake-eligible stage (the side that *owns* the wake). Two code
+paths checking the same property — TB pattern. Catches corruption
+that a single-side check misses.
+
+**Marks on every comptime branch.** `commit_handle`'s native vs
+sidecar arms each get a coverage mark; sim tests assert the mark
+fires on the corresponding path. Without this, PRNG-driven sim
+might consistently pick the same arm and we'd never know.
+
+**Mixed-runtime sim test.** New sim scenario: PRNG-shuffled frame
+arrivals across native ops in slots {0,2} and sidecar ops in
+slots {1,3}, same tick batch. Determinism per-seed AND
+mixed-runtime correctness. This is the test the unification opens
+up; `sim.zig` and `sim_sidecar.zig` today don't exercise it.
+
+**Mutation testing for the re-entrancy guard.** Per memory rule
+`feedback_mutation_testing_for_assertion_confidence`: deliberately
+break `dispatch_entered` (flip the assertion direction, swap the
+bool, comment out the set/clear); verify each break crashes a sim
+test. If a mutation passes silently, the guard isn't load-bearing
+— fix the test, not the code.
+
+**Render-buffer availability invariant.** `commit_render`'s
+preamble asserts `conn.send_buf` is owned by the slot (connection
+state machine guarantees it today; verify post-unification under
+cross-tick stages). One-line invariant; pair-asserted at the
+connection's send-completion callback.
+
 ### File inventory — touch sites
 
 Files that read `App.sidecar_enabled` or `build_options.sidecar_enabled`
@@ -568,86 +873,184 @@ today (~15 sites; `grep` confirmed):
 
 ### Substepped migration (each substep = one commit; gates green)
 
-Audit-corrected substep order (2026-05-08): the previous 5-substep
-plan separated "extend dispatch arms" (substep 2) from "drop
--Dsidecar" (substep 3). That ordering creates an unbuildable
-intermediate state for any manifest with `runtime=.sidecar` entries:
-substep 2's new sidecar arms reference `sidecar_dispatch`, which
-calls into `ShmDispatch`/`SidecarBus` — types that are `void` when
-`-Dsidecar=false`. Compile fails. The substeps are now coupled
-honestly into 4 commits.
+Reshaped 2026-05-08 to reflect the unified-pipeline architecture.
+Native dispatch joins the staged shape sidecar already uses; the two
+pipelines collapse into one. The earlier "extend dispatch arms then
+drop -Dsidecar" plan was discarded because parameter-threading sidecar
+into native's sync HandleResult shape doesn't bridge the
+sync-vs-staged impedance — only architectural unification does.
 
-**Substep 1 — codegen emits `runtime_for_op`** (~1 hr)
-- Extend the scanner's manifest-to-Zig codegen to write
-  `runtime_for_op(comptime op: Operation) Runtime` with one
-  `.X => .native|.sidecar` arm per operation. Free function in
-  `handlers.generated.zig` (matches TB's
-  `state_machine.zig:709 from_operation` shape; no `EnumArray` since
-  TB uses plain comptime functions for enum-keyed comptime data
-  derivation, not `EnumArray` for static lookup).
-- Sourced from `LanguageAdapter.runtime` per annotation, validated by
-  the cross-handler-runtime check from Phase 1b.
-- No consumers yet — function exists, unused. Zig drops unused pub
-  fns silently; tidy.zig has no dead-code lint that fires.
-- Gates: all four green (no behavior change).
+**Substep 2.1 — codegen emits `runtime_for_op`** ✅ landed `d6f1597`
+- Extends `handlers.generated.zig` with
+  `runtime_for_op(comptime op: Operation) Runtime` — one
+  `.X => .native|.sidecar` arm per operation. Free function (matches
+  TB's `from_operation` precedent at `state_machine.zig:709`).
+- Sourced from `LanguageAdapter.runtime` per annotation, validated
+  by the cross-handler-runtime check from Phase 1b.
+- No consumers yet. Available for substeps 2.2-2.4 to consult at
+  comptime.
 
-**Substep 2 — drop `-Dsidecar`, extend dispatch arms (coupled)** (~3-4 hrs)
-- Single atomic commit because the changes are coupled: extending
-  dispatch arms with sidecar code requires `ShmDispatch`/`SidecarBus`
-  to be non-void, which only happens when `-Dsidecar` is dropped.
+**Substep 2.2 — promote dispatch_entered to server-level + raise native concurrency** (~half day)
+
+The framing "rewrite native to be staged" is stale. Native is
+*already* staged: `CommitStage` exists at `server.zig:132`,
+`commit_dispatch` exists at `server.zig:1580`, `pipeline_reset` at
+`server.zig:1887`, `wake_handle_waiters` at `server.zig:1506`.
+What 2.2 actually delivers is the structural change Decision A
+requires (server-level guard) plus unlocking the concurrency
+native was capped at:
+
+- **Promote `dispatch_entered` from per-slot to server-level.**
+  Today at `server.zig:160` it's a `bool` field on `PipelineSlot`;
+  asserted at `server.zig:1581-1583`. Move to a single
+  `server.dispatch_entered` and replace the per-slot assertion at
+  the same call sites. Per Decision A, this lets `on_frame` call
+  `commit_dispatch_resume(slot)` synchronously across slots
+  without cascading re-entry.
+- **Add `commit_dispatch_resume(server, slot)`** matching TB's
+  `replica.zig:4544-4545` shape. Asserts
+  `server.dispatch_entered`, clears, re-enters `commit_dispatch`.
+- **Raise `pipeline_slots_max` from 1 to 4 in native mode.**
+  Today hardcoded at `server.zig:99` (`if (App.sidecar_enabled)
+  SidecarBus.connections_max else 1`); becomes the
+  `framework/constants.zig` value uniformly.
+- **Recompute the bounded loop count.** Today loop budget at
+  `server.zig:~1575` is "4 stages × 2 = 8." Adding `handle_pending`
+  (5 stages) and the sidecar-only `execute_shm_writes` stage (6)
+  → new bound: 12. Document the formula in the loop comment.
+- **Sim coverage at native concurrency.** Existing native sim runs
+  at slots_max=1; a new sim scenario with slots_max=4 + PRNG-
+  shuffled prefetch completion order verifies cross-slot dispatch
+  remains deterministic.
+- Gates: all four green; sidecar still uses `try_shm_dispatch`
+  early-return unchanged.
+
+**Substep 2.3 — sidecar joins the unified stage machine** (~1.5 days)
+
+The substantial work. Folds sidecar's parallel pipeline into the
+unified `commit_dispatch` and deletes the duplicate scaffolding.
+Per Decision C: 2 of 4 `commit_*` helpers branch + new
+`execute_shm_writes` stage helper.
+
+**State migration — Entry → PipelineSlot.** Each
+`SidecarDispatch.Entry` field at `sidecar_dispatch.zig:81-148` lands
+in one of three places:
+
+| Entry field | Lands in |
+|---|---|
+| `stage` | absorbed into extended `CommitStage` |
+| `operation`, `msg`, `request_id`, `connection`, `pending_since`, `is_mutation` | already on `PipelineSlot` (or trivially added) |
+| `route_buf`, `handle_buf`, `html` | new sidecar variant of `PrefetchCache` (per Q1) |
+| `last_committed_mutation_seq`, `pending_mutation_count`, `lowest_pending_mutation_seq` | move to `Server` struct (one global watermark; FIFO ordering for `handle_wait` is a server-wide property, not per-slot) |
+| parsed handle-result fields (status, write_count, dispatch_count) | new sidecar variant of `PrefetchCache` (per Q1) |
+
+**`CommitStage` extension.** Extend the enum with:
+- `handle_pending` — sidecar slot awaiting RESULT after CALL sent
+  (Decision Q4: stage-encoded `handle_lock` ownership)
+- `route_prefetch_pending` — 2-RT slot awaiting route+prefetch
+  RESULT
+- `execute_writes` — sidecar slot has parsed RESULT and needs
+  framework to apply writes (Decision C's new stage helper)
+
+Stage graph per shape:
+- Native: `idle → route → prefetch → handle → render → done`
+- 1-RT: `idle → route → prefetch → handle_pending → execute_writes → render → done`
+- 2-RT: `idle → route_prefetch_pending → execute_writes → handle_pending → execute_writes → render → done`
+
+**Comptime branches per Decision C:**
+- `commit_handle`: native arm runs in-process; sidecar arm sends
+  CALL frame and transitions to `handle_pending`.
+- `commit_render`: native arm calls `handler_render` into
+  `conn.send_buf`; sidecar arm copies `entry.html` bytes into
+  `conn.send_buf`.
+
+**New stage helper:** `commit_execute_writes(server, slot)` —
+acquires `handle_lock`, applies parsed writes from the sidecar
+variant of `PrefetchCache`, calls `write_committed`, releases lock.
+Runs only for sidecar ops; native runs writes inline in
+`commit_handle`.
+
+**Wire-protocol change (Decision B):** widen the SHM frame
+`request_id` field from `u32` to `u64`. Update wire-format encoders
+in both `src/protocol.zig` and `packages/ts/src/serde.ts` (or
+equivalent). Native pipeline doesn't care — only the sidecar wire
+format carries this field.
+
+**Deletion checklist (after migration):**
+- [ ] Delete `SidecarDispatch.Entry` struct (`sidecar_dispatch.zig:81-148`)
+- [ ] Delete `SidecarDispatch.Stage` enum (`sidecar_dispatch.zig:66-79`)
+- [ ] Delete `advance()` (`sidecar_dispatch.zig:383`) — replaced by `commit_dispatch`
+- [ ] Delete `find_entry_by_request_id` (`sidecar_dispatch.zig:919`) — slots looked up by `request_id` against `server.pipeline_slots` directly
+- [ ] Delete `try_shm_dispatch` early-return (`server.zig:455-471`) — `commit_dispatch` handles both paths
+- [ ] Rewire `on_frame` to parse RESULT into the slot's `PrefetchCache` sidecar variant, then call `commit_dispatch_resume(server, slot)`
+- [ ] Delete `process_shm_completions` (`server.zig:1022`) — work moves into `commit_execute_writes` driven by stage advance
+- [ ] Delete shared `render_buf` field on `SidecarDispatch` (now `conn.send_buf` per Q2 refinement)
+
+**`pipeline_reset` semantics.** Replace `slot.* = .{}` with an
+explicit `reset(slot)` method that:
+1. Asserts `!slot.dispatch_entered`-equivalent (now server-level)
+2. Asserts the slot does not own `handle_lock` (stage-encoded; per
+   Decision Q4, stage must not be `handle`/`handle_pending`/`execute_writes`)
+3. Clears scalars; the `PrefetchCache` union sets to `.null`
+   variant (no buffer memset — buffers are owned by the union variant
+   and reused on next acquire, mirroring sidecar's existing
+   `Entry.reset` at `sidecar_dispatch.zig:126`)
+
+**Pair assertions across the new boundary** (per discipline overlay):
+- `on_frame` asserts `slot.stage == .handle_pending` (or
+  `.route_prefetch_pending` for 2-RT) before parsing the RESULT
+- `commit_dispatch_resume` asserts the slot was in a wake-eligible
+  stage (`.handle_pending`, `.route_prefetch_pending`,
+  `.execute_writes` waiting on lock)
+
+**Coverage marks** on each comptime branch in `commit_handle` and
+`commit_render` so PRNG-driven sim verifies both arms fire.
+
+- Gates: all four green.
+
+**Substep 2.4 — drop `-Dsidecar` build flag + cleanup** (~half day)
 - Drop `sidecar`, `sidecar-count`, `pipeline-slots`,
   `skip_native_routes` user-facing options from `build.zig`.
-- `pipeline_slots_max = 4` becomes constant in
-  `framework/constants.zig`. **Comment style: terse `///` per TB
-  precedent at `tigerbeetle/src/constants.zig:23-28`** — single
-  line declarative; rationale + re-measurement trigger lives in
-  `todo.md`, not the constant comment.
 - `App.HandlersForType` simplifies — always returns native handlers
-  type. `SidecarBus`, `ShmBus`, `ShmDispatch` always non-void.
+  type (`SidecarHandlersStub` deleted). `SidecarBus`, `ShmBus`,
+  `ShmDispatch` always linked.
 - `App.sidecar_enabled` removed; replaced with comptime-derived
   `App.has_sidecar_handlers` (true if any operation has
   `runtime = .sidecar` per the manifest).
-- Codegen extension lands: `dispatch_prefetch` / `dispatch_execute`
-  / `dispatch_render` in `handlers.generated.zig` extend each
-  `inline else` arm with a comptime runtime branch following
-  TB's pattern verified at `state_machine.zig:967`:
-  ```zig
-  inline else => |comptime_op| {
-      if (comptime runtime_for_op(comptime_op) == .native) {
-          const H = HandlerModuleType(comptime_op);
-          return H.handle(ctx, db);
-      } else {
-          comptime assert(runtime_for_op(comptime_op) == .sidecar);
-          return sidecar_dispatch(ctx, comptime_op);
-      }
-  }
-  ```
-  The negative-arm comptime assert matches TB's style at
-  `state_machine.zig:973`.
-- Gates: all four green. The committed `src/generated/manifest.json`
-  is all-native; sidecar arms compile but are dead-stripped per-op.
-
-**Substep 3 — conditional sidecar spawn** (~1 hr)
-- `src/framework/server.zig`'s `wire_sidecar`: only spawn if
-  `App.has_sidecar_handlers` (comptime check). Pure-native
-  deployments don't spawn.
-- `src/main.zig`'s startup logic same.
-- Gates: all four green.
-
-**Substep 4 — sim adaptations + cleanup** (~half day)
+- `pipeline_slots_max = 4` becomes constant in
+  `framework/constants.zig`. Comment style: terse `///` per TB
+  precedent at `tigerbeetle/src/constants.zig:23-28`.
+- Server's `wire_sidecar` conditional on
+  `App.has_sidecar_handlers` — pure-native deployments don't spawn.
 - `sim_sidecar.zig`: replace `comptime assert(App.sidecar_enabled)`
-  with the runtime check
-  `assert_runtime(op, .sidecar)` per resolved-Q4 — expresses test
-  intent (the op this test exercises must be sidecar-routed) rather
-  than build-flag fact. `assert_runtime` is a small helper that
-  consults `runtime_for_op` and asserts equality.
-- `sim.zig` builds against `src/generated/manifest.json` which has
-  `runtime = .native` for all ops; comptime branch eliminates to
-  current behavior. No test changes needed there.
-- Remove dead `if (App.sidecar_enabled)` branches across the
-  codebase.
+  with `assert_runtime(op, .sidecar)` per resolved-Q4.
+- Remove dead `if (App.sidecar_enabled)` branches across codebase.
 - Update CLAUDE.md: native vs sidecar dichotomy removed; replaced
-  with per-operation runtime routing.
+  with "one staged pipeline; per-op transport at EXECUTION stage."
+- **Land mixed-runtime sim test.** New scenario in `sim.zig` (or a
+  new `sim_mixed.zig`): native ops in slots {0,2}, sidecar ops in
+  slots {1,3}, PRNG-shuffled frame arrivals across both, same
+  tick batch. Asserts per-seed determinism AND mixed-runtime
+  correctness. Per-branch coverage marks (Decision C arms) verified
+  to fire under fuzz.
+- **Register the mixed-runtime fuzzer in CFO** per memory rule
+  "When adding a new fuzzer, register it in CFO too." Touch sites:
+  - `src/fuzzers.zig` — add the new fuzzer name to the canonical list
+  - `src/fuzz_tests.zig` — wire the new entry into the dispatcher
+  - `src/scripts/cfo.zig` — add to the `Fuzzer` enum + weights table
+  Without all three, CFO silently skips the new fuzzer; smoke alone
+  is probabilistic coverage.
+- **Mutation-test the re-entrancy guard** per memory rule
+  `feedback_mutation_testing_for_assertion_confidence`: deliberately
+  break server-level `dispatch_entered` (flip assertion direction,
+  swap bool, comment out set/clear); verify each break crashes a
+  sim test. Document the mutation-fixture set so it's repeatable.
+- **Boundedness assert for `commit_dispatch` loop.** Add
+  `comptime assert(pipeline_slots_max <= some_bound)` plus runtime
+  assert that the active-slot scan terminates within
+  `pipeline_slots_max` iterations. Per Decision A, main pipeline
+  bounded-by-construction depends on SSE/broadcast living in a
+  separate mechanism — encode this as the assert, not as prose.
 - Gates: all four green.
 
 ### Open questions — resolved
@@ -844,3 +1247,96 @@ requires; don't restate build-time facts.
     `from_operation` precedent at `state_machine.zig:709`); explicitly
     rejected `EnumArray` form since TB doesn't use that for comptime-
     derived enum-keyed data.
+- **2026-05-08 (round-4 audit + fixes)** — TB-perspective re-audit
+  surfaced 8 findings; 4 fixed in plan, 4 absorbed into substep
+  bodies:
+  - **Q2 vs Decision C contradiction resolved.** Q2's "per-slot
+    `render_buf`" rewritten to "per-connection `conn.send_buf`" —
+    no new buffer added; both arms of `commit_render` target the
+    existing per-connection buffer.
+  - **Substep 2.2 honestly rewritten.** Native is already staged
+    (CommitStage + commit_dispatch + pipeline_reset all exist).
+    Substep is now: promote per-slot `dispatch_entered` to server-
+    level (`server.zig:160` move), raise `pipeline_slots_max` from
+    1 to 4, recompute bounded loop count to 12, add native-
+    concurrency sim. Halved from ~1 day to ~half day.
+  - **Substep 2.3 deletion checklist added.** Eight concrete
+    deletion items (Entry struct, Stage enum, advance,
+    find_entry_by_request_id, try_shm_dispatch, etc.). Stage graph
+    per shape (native, 1-RT, 2-RT) enumerated explicitly.
+    `commit_execute_writes` stage helper placement documented.
+    `last_committed_mutation_seq` ownership specified (moves to
+    Server, FIFO ordering is server-wide). `pipeline_reset`
+    semantics rewritten as explicit `reset()` with named
+    pre-conditions.
+  - **Mixed-runtime sim test assigned to Substep 2.4.** Plus
+    mutation-testing of the re-entrancy guard, plus
+    `comptime assert(pipeline_slots_max <= bound)` per Decision A.
+  - **`~600 LOC removed` revised to `~200-350 LOC`** at all three
+    sites in the plan, given Decision C preserves native zero-copy
+    and adds `execute_shm_writes`.
+  Round-4 verdict: ready to implement. Per audit-convergence rule
+  (`feedback_audit_convergence_stop_when_findings_are_polish`),
+  further review past these fixes would be polish, not diligence.
+- **2026-05-08 (Decisions A-C + discipline overlay)** — TB-perspective
+  audit of the unified-pipeline plan surfaced three pre-implementation
+  decisions and a discipline overlay. Recorded in "Pre-implementation
+  decisions" section under Phase 2 expanded plan:
+  - **A** (re-entrancy): server-level `dispatch_entered` boolean +
+    synchronous `commit_dispatch_resume` from `on_frame`. TB-1:1 per
+    `replica.zig:448, 4371-4372, 4544-4545`. Boundedness depends on
+    SSE/broadcast staying in a separate mechanism (future work).
+  - **B** (frame identity): widen `request_id` to `u64` rather than
+    add a generation counter. TB's boundedness primitive — fix the
+    limit, don't add a workaround that has its own (smaller)
+    wraparound.
+  - **C** (commit_* scope): code-reading found 2 of 4 helpers branch
+    (`commit_handle`, `commit_render`), plus one new sidecar-only
+    stage helper `execute_shm_writes`. Audit's "at least 3" was
+    overstated. Native render zero-copy into `conn.send_buf`
+    preserved.
+  - **Discipline overlay**: assertions at every stage transition,
+    pair assertions across the on_frame ↔ commit_dispatch_resume
+    boundary, coverage marks on every comptime branch,
+    mixed-runtime sim test (new), mutation testing of the
+    re-entrancy guard, render-buffer availability invariant.
+  Decisions A and C are TB-1:1; Decision B revises an earlier idea
+  (generation counter) to TB-shape (widen the limit). Substep
+  boundaries unchanged.
+- **2026-05-08 (Q1-Q4 resolved)** — Four open design questions
+  surfaced from the unified-pipeline shape (slot state for sidecar
+  ops, render_buf ownership, 1-RT vs 2-RT execution shape, handle_lock
+  semantics). Researched against TB source; all four resolve to TB-1:1
+  primitives:
+  - Q1: extend `PrefetchCache` union with sidecar variant (TB:
+    `state_machine.zig:562-590` `PrefetchContext`).
+  - Q2: per-slot `render_buf`, not shared (TB: `replica.zig:5372`
+    one reply per execute, pool-sized to pipeline depth).
+  - Q3: three comptime arms keyed off `(runtime, dynamic_sql)` in
+    EXECUTION stage (TB: `state_machine.zig:2473-2519` inline switch
+    with op-comptime capture routing to different execute fns).
+  - Q4: lock ownership stage-encoded, no boolean field (TB:
+    `grid.zig:398-424` callback asserts on stage equality).
+  No new divergences introduced; substep breakdown unchanged.
+  Decisions recorded in "Phase 2 expanded plan / Open design
+  questions resolved" section so substep 2.2/2.3 implementation
+  doesn't re-litigate.
+- **2026-05-08 (architectural pivot)** — Phase 2 reshaped from
+  "comptime branch at request entry, two parallel pipelines" to
+  "unify into one staged pipeline; transport differs per op at
+  EXECUTION stage." Trigger: parameter-threading audit found
+  sync-native ↔ async-staged-sidecar impedance can't be bridged
+  by passing sidecar into `dispatch_execute`; the only honest fix
+  is architectural unification. Native joins the staged shape
+  sidecar already uses. Substeps reshaped from 4 (codegen → drop
+  flag + extend arms → conditional spawn → cleanup) to 4
+  (codegen → native staged → sidecar joins → drop flag + cleanup).
+  Free win: native deployments inherit pipelining (~4× peak
+  throughput), closing the deferred Phase 1a question. ~200-350
+  LOC parallel-pipeline state tracking removed (revised down from
+  initial ~600 estimate after Decision C; see audit log
+  2026-05-08 verdict). Burden of proof
+  reasoning + cost analysis added to "Documented divergences"
+  section. User framing: "we should probably stop and make a new
+  phase of the plan, we need to move the native calls to be
+  triggered by the dispatcher, it just doesn't call over ipc."
