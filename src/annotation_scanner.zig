@@ -149,24 +149,16 @@ const ParamHint = struct {
 };
 
 /// Comment prefix by file extension.
-/// Comment-line prefix per source file extension. Constrained to
-/// adapter-known extensions so the `find_adapter`/`comment_prefix`
-/// extension sets stay in sync — every file the scanner reads has both
-/// a comment prefix (for parsing annotations) and an adapter (for
-/// runtime + status patterns). Adding a polyglot language requires
-/// adding to BOTH this function AND `adapters`; the comptime assertion
-/// below pairs them.
+/// Comment-line prefix per source file extension. Derives directly
+/// from the matched adapter — single source of truth eliminates the
+/// risk of comment_prefix and adapter extension lists drifting apart.
 ///
-/// Future polyglot extensions get added per-adapter as they land
-/// (e.g. `.py` → `#` when `python_adapter` is added).
+/// Returns null iff no adapter claims this file's extension. Same
+/// semantics as before; the implementation now reads adapter fields
+/// instead of duplicating the extension list.
 fn comment_prefix(path: []const u8) ?[]const u8 {
-    if (std.mem.endsWith(u8, path, ".ts") or
-        std.mem.endsWith(u8, path, ".js") or
-        std.mem.endsWith(u8, path, ".zig"))
-    {
-        return "//";
-    }
-    return null;
+    const adapter = find_adapter(path) orelse return null;
+    return adapter.comment_prefix;
 }
 
 /// Parse an annotation from a line. Returns the phase and operation name,
@@ -505,6 +497,14 @@ pub const Runtime = enum {
 
 const LanguageAdapter = struct {
     extensions: []const []const u8,
+    /// Comment-line prefix for this language ("//" for C-family,
+    /// "#" for Python/Ruby/shell, "--" for Lua/Haskell, etc.). Used
+    /// by `parse_annotation` to identify annotation comment lines.
+    /// Lives on the adapter (not a separate function) so adapter
+    /// extensions and comment-prefix mappings can't drift apart —
+    /// adding a polyglot language extends both atomically by adding
+    /// one stanza here.
+    comment_prefix: []const u8,
     handle_patterns: []const StatusPattern,
     render_patterns: []const StatusPattern,
     sql_quote: u8 = '"', // quote character for SQL string literals
@@ -522,6 +522,7 @@ const LanguageAdapter = struct {
 /// render: `.not_found =>` (switch arm) → extracts status name
 const zig_adapter = LanguageAdapter{
     .extensions = &.{".zig"},
+    .comment_prefix = "//",
     .handle_patterns = &.{
         .{ .prefix = "{ .status = .", .terminators = " ,)};:\t\n" },
         .{ .prefix = "read_only(.", .terminators = ",)};: \t\n" },
@@ -544,6 +545,7 @@ const zig_adapter = LanguageAdapter{
 /// verify each one exists.
 const ts_adapter = LanguageAdapter{
     .extensions = &.{ ".ts", ".js" },
+    .comment_prefix = "//",
     .handle_patterns = &.{
         .{ .prefix = "status: \"", .terminators = "\"" },
     },
@@ -559,25 +561,13 @@ const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
 comptime {
     for (adapters) |a| {
         assert(a.extensions.len > 0);
+        assert(a.comment_prefix.len > 0);
         assert(a.handle_patterns.len > 0);
         assert(a.render_patterns.len > 0);
         // Runtime is enum-typed (`Runtime`); the type system enforces
         // that it's a valid variant. No length check needed.
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
         for (a.render_patterns) |p| assert(p.prefix.len > 0);
-        // Pair adapter extensions with `comment_prefix` so every adapter-
-        // recognized extension has a parseable comment marker. Without
-        // this, an adapter could declare `.py` but the parser couldn't
-        // identify comments in `.py` files.
-        for (a.extensions) |ext| {
-            // Synthesize a probe path; `comment_prefix` only inspects
-            // the trailing extension.
-            const probe = "x" ++ ext;
-            if (comment_prefix(probe) == null) {
-                @compileError("LanguageAdapter declares extension " ++
-                    ext ++ " but comment_prefix doesn't recognize it");
-            }
-        }
     }
 }
 
