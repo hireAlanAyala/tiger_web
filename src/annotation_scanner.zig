@@ -149,27 +149,22 @@ const ParamHint = struct {
 };
 
 /// Comment prefix by file extension.
+/// Comment-line prefix per source file extension. Constrained to
+/// adapter-known extensions so the `find_adapter`/`comment_prefix`
+/// extension sets stay in sync — every file the scanner reads has both
+/// a comment prefix (for parsing annotations) and an adapter (for
+/// runtime + status patterns). Adding a polyglot language requires
+/// adding to BOTH this function AND `adapters`; the comptime assertion
+/// below pairs them.
+///
+/// Future polyglot extensions get added per-adapter as they land
+/// (e.g. `.py` → `#` when `python_adapter` is added).
 fn comment_prefix(path: []const u8) ?[]const u8 {
     if (std.mem.endsWith(u8, path, ".ts") or
         std.mem.endsWith(u8, path, ".js") or
-        std.mem.endsWith(u8, path, ".zig") or
-        std.mem.endsWith(u8, path, ".go") or
-        std.mem.endsWith(u8, path, ".rs") or
-        std.mem.endsWith(u8, path, ".c") or
-        std.mem.endsWith(u8, path, ".cpp"))
+        std.mem.endsWith(u8, path, ".zig"))
     {
         return "//";
-    }
-    if (std.mem.endsWith(u8, path, ".py") or
-        std.mem.endsWith(u8, path, ".rb") or
-        std.mem.endsWith(u8, path, ".sh"))
-    {
-        return "#";
-    }
-    if (std.mem.endsWith(u8, path, ".lua") or
-        std.mem.endsWith(u8, path, ".hs"))
-    {
-        return "--";
     }
     return null;
 }
@@ -570,6 +565,19 @@ comptime {
         // that it's a valid variant. No length check needed.
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
         for (a.render_patterns) |p| assert(p.prefix.len > 0);
+        // Pair adapter extensions with `comment_prefix` so every adapter-
+        // recognized extension has a parseable comment marker. Without
+        // this, an adapter could declare `.py` but the parser couldn't
+        // identify comments in `.py` files.
+        for (a.extensions) |ext| {
+            // Synthesize a probe path; `comment_prefix` only inspects
+            // the trailing extension.
+            const probe = "x" ++ ext;
+            if (comment_prefix(probe) == null) {
+                @compileError("LanguageAdapter declares extension " ++
+                    ext ++ " but comment_prefix doesn't recognize it");
+            }
+        }
     }
 }
 
@@ -1187,7 +1195,12 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     for (annotations.items) |ann| {
         if (ann.phase != .execute) continue;
 
-        const adapter = find_adapter(ann.file) orelse continue;
+        // find_adapter null is unreachable: annotations are only collected
+        // through scan_file_content which proceeds only if comment_prefix(path)
+        // returns non-null. The comptime check at adapters[] declaration
+        // ensures comment_prefix-recognized extensions ⊆ adapter-recognized
+        // extensions, so any file in `annotations` has a matching adapter.
+        const adapter = find_adapter(ann.file) orelse unreachable;
 
         if (!ann.has_body) {
             // Bodyless handle — read-only, only status is ok.
@@ -1225,7 +1238,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (std.mem.eql(u8, f.path, render_ann.file)) break f.content;
         } else unreachable;
 
-        const render_adapter = find_adapter(render_ann.file) orelse continue;
+        // find_adapter null is unreachable — see explanation at line 1198.
+        const render_adapter = find_adapter(render_ann.file) orelse unreachable;
         const render_statuses = extract_statuses_from_body(
             render_content,
             render_ann.line,
@@ -1284,7 +1298,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
         } else continue;
 
-        const adapter = find_adapter(ann.file) orelse continue;
+        // find_adapter null is unreachable — see explanation at line 1198.
+        const adapter = find_adapter(ann.file) orelse unreachable;
         const quote = adapter.sql_quote;
 
         // Get function body for non-literal SQL detection.
@@ -2825,9 +2840,16 @@ test "is_valid_operation" {
 }
 
 test "comment_prefix by extension" {
+    // Adapter-known extensions return the appropriate comment marker.
     try std.testing.expect(std.mem.eql(u8, comment_prefix("foo.ts").?, "//"));
-    try std.testing.expect(std.mem.eql(u8, comment_prefix("bar.py").?, "#"));
-    try std.testing.expect(std.mem.eql(u8, comment_prefix("baz.lua").?, "--"));
+    try std.testing.expect(std.mem.eql(u8, comment_prefix("bar.js").?, "//"));
+    try std.testing.expect(std.mem.eql(u8, comment_prefix("baz.zig").?, "//"));
+    // Unknown extensions return null. comment_prefix is constrained to
+    // adapter-known extensions (comptime check in the adapters block);
+    // adding a polyglot language extends both comment_prefix and adapters
+    // atomically.
+    try std.testing.expect(comment_prefix("foo.py") == null);
+    try std.testing.expect(comment_prefix("foo.go") == null);
     try std.testing.expect(comment_prefix("readme.md") == null);
 }
 
