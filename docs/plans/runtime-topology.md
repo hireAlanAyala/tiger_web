@@ -996,12 +996,45 @@ native was capped at:
 - Gates: all four green; sidecar still uses `try_shm_dispatch`
   early-return unchanged.
 
-**Substep 2.3 — sidecar joins the unified stage machine** (~1.5 days)
+**Substep 2.3 — sidecar joins the unified stage machine** (~1.5-2 days)
 
 The substantial work. Folds sidecar's parallel pipeline into the
 unified `commit_dispatch` and deletes the duplicate scaffolding.
 Per Decision C: 2 of 4 `commit_*` helpers branch + new
 `execute_shm_writes` stage helper.
+
+**Sub-commit ordering** (lessons from in-flight implementation):
+
+1. **2.3a — Scaffolding** ✅ landed (`2a837a6` + `dc204e7`).
+   - `SidecarSlot` comptime-conditional struct on `PipelineSlot`
+   - `CommitStage` extended with `handle_pending`,
+     `route_prefetch_pending`, `execute_writes`
+   - Loop bound bumped 8 → 12; `execute_writes` arm `unreachable`
+   - TODO(2.4) for `sidecar_enabled` → `has_sidecar_handlers`
+2. **2.3b — Migration** (next, atomic Zig-only).
+   - Fold sidecar_dispatch Entry state → `PipelineSlot.sidecar`
+   - Add `commit_dispatch_resume` + `commit_execute_writes` (with
+     callers — closes round-5 audit F1/F2)
+   - Comptime branches in `commit_handle`, `commit_render`
+   - Pair assertions on `slot.sidecar.*` reads gated by allowed
+     stages (closes audit F2)
+   - Reground loop bound formula to operational invariant
+     (closes audit F3)
+   - Rewire `on_frame` → `commit_dispatch_resume(slot)`
+   - Delete: `try_shm_dispatch`, `process_shm_completions`,
+     sidecar_dispatch.zig's `Entry`/`Stage`/`advance`/
+     `find_entry_by_request_id`/`render_buf`
+3. **2.3c — Wire widening** (separate commit, Zig + TS + C).
+   - `request_id` u32 → u64 per Decision B. Touches
+     `protocol.zig` (signatures + ~10 test fixtures with offsets
+     that all shift +4), `sidecar_dispatch.zig`, `server.zig`,
+     `packages/ts/src/{sidecar.ts,serde.ts}`,
+     `packages/ts/native/shm.c` (rebuilt by zig).
+   - Originally planned to bundle into 2.3b. Reverted on first
+     attempt — the test-fixture offset shifts make it bigger than
+     the scaffolding+migration combined. Splitting honestly: the
+     migration is Zig-only and atomic; widening is cross-language
+     and atomic on its own axis.
 
 **State migration — Entry → PipelineSlot.** Each
 `SidecarDispatch.Entry` field at `sidecar_dispatch.zig:81-148` lands
