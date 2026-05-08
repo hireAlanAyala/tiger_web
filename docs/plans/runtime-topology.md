@@ -20,6 +20,83 @@ Deferred subsystems (multi-runtime supervisor, cross-runtime dispatch,
 per-runtime resource limits) are filed as separate plans triggered by
 real demand.
 
+## TB alignment per phase (audit trail)
+
+Each phase has one of three labels documenting its relationship to
+TigerBeetle's patterns. Used loosely the term "TB-shape" obscures real
+divergences; this table makes them explicit.
+
+| Phase | Label | Reasoning |
+|---|---|---|
+| 0a — SQLite bundling discipline | **TB-1:1** | Per-artifact `link_sqlite()` matches TB's per-artifact `linkLibC()`. No abstraction layer over C linking. |
+| 0b — per-artifact builder functions | **TB-1:1** | Mirrors `build_tigerbeetle_executable`, `build_vopr`, `build_vortex` — struct-of-deps pattern, modules created once, thin orchestrator. |
+| 1a — `pipeline_slots_max` measurement | **TB-different problem** | Deferred (not tractable pre-Phase-2). TB sizes constants like `replicas_max` from consensus protocol analysis, not workload measurement, because they don't have variable-cost-per-slot in the same shape. |
+| 1b — codegen records runtime per operation | **TB-different problem** | TB doesn't host polyglot user code. Per-operation runtime metadata is tiger-web-specific. The mechanism (codegen output as comptime data) IS TB-shape (matches TB's state-machine variant selection at `vopr.zig:25-29`). |
+| 2 — drop `-Dsidecar`, single table dispatcher | **TB-divergence (justified)** | TB compiles separate binaries for comptime variants. We choose one binary with runtime function-pointer dispatch. See divergence section below. |
+| 3 — brand merge, one binary with subcommands | **TB-1:1** | Mirrors `tigerbeetle format/start/version/recover` pattern. Eliminates the second user-facing binary. |
+| 4 — gates green + migration | **TB-shape (process)** | All four CI gates is our adoption of TB's `ci -- smoke` discipline. Migration cleanup has no TB-specific shape. |
+
+## Documented divergences from TB
+
+Listed in detail because TB-discipline says burden of proof is on the
+divergence, and these need explicit justification when audited later.
+
+### Phase 2: runtime function-pointer dispatch instead of comptime monomorphization
+
+**What we're doing:** at server init, populate a per-operation
+dispatcher table from the codegen output. Each request looks up the
+operation in the table and dispatches via vtable (function-pointer
+struct, modeled on `tigerbeetle/src/time.zig:15-23`).
+
+**What TB would do:** compile separate binaries per configuration. TB's
+state-machine variant uses `-Dvopr-state-machine=accounting|testing` at
+build time; the variant is a comptime parameter that monomorphizes the
+whole codebase. Multiple binaries (`tigerbeetle`, `vopr`, `vortex`,
+`fuzz`) ship from the same source.
+
+**Why we diverge:**
+
+1. **TB doesn't have polyglot user code.** Their state-machine variant
+   is a dev/test distinction (accounting for prod, testing for fuzz).
+   Both modes never coexist in one deployment. *Our* polyglot mix —
+   native Zig hot routes + TS sidecar everywhere else, in the same
+   `tiger-web` process — *is the framework's value prop*. That can't be
+   solved by separate binaries; both runtimes must coexist in the same
+   process.
+2. **Framework category, not database category.** Frameworks (Next.js,
+   Rails, Phoenix, Cloudflare Workers, Deno Deploy) ship one CLI per
+   project. Web devs are not primed to install one of N variant
+   binaries based on deployment topology. The user-facing convention
+   for our category is one binary; ours follows.
+3. **Microbench bounded the cost.** Direct vs indirect call delta is
+   ~510 ps (~0.51 ns) per dispatch (commit `2dc3987`,
+   `src/dispatch_indirection_benchmark.zig`). Per-request impact: 4
+   dispatches × 0.5 ns = 2 ns. Tiger-web request budget 10-50 µs.
+   Impact <0.04% at our scale. Cost is invisible at any realistic
+   throughput; measurable only at TB-scale (1M+ rps), which we're not
+   targeting.
+
+**TB-shape mechanism within the divergence:** the function-pointer
+struct itself is TB-shape — `tigerbeetle/src/time.zig`'s vtable pattern
+applied to handler dispatch. The architectural choice (one binary,
+runtime select) diverges; the implementation pattern (struct of
+function pointers as the dispatch primitive) is TB-aligned.
+
+**Burden of proof:** met. Three independent justifications (polyglot
+value prop, framework category convention, measured cost). Documented
+here for audit; revisit if any justification weakens.
+
+### No other divergences
+
+Phases 0a, 0b, 3 implement TB patterns verbatim. Phases 1a, 1b address
+problems TB doesn't have (different problem, no analog to converge or
+diverge from). Phase 4 is process discipline that's already TB-shape
+(four CI gates).
+
+If during implementation we discover an unplanned divergence, it gets
+added to this section with the same three components: what we're doing,
+what TB would do, why we diverge.
+
 ## Why now
 
 Three concerns converged:
@@ -169,7 +246,7 @@ explicit triggers — implement when concrete demand surfaces:
 
 ## Phase breakdown
 
-### Phase 0a — SQLite bundling discipline ✅ landed
+### Phase 0a — SQLite bundling discipline [TB-1:1] ✅ landed
 
 **Goal:** establish "framework's bundled storage primitive" — SQLite is
 always linked into every artifact, no opt-in flags, no "lite" build
@@ -196,7 +273,7 @@ items, not in scope here):
 - Build-from-source escape hatch (`-Dsqlite-source=path`) for users
   needing a specific SQLite. Trigger: real demand.
 
-### Phase 0b — extract per-artifact builder functions (TB-shape) (~1-2 hrs)
+### Phase 0b — extract per-artifact builder functions [TB-1:1] (~1-2 hrs)
 
 **Goal:** match TB's `build()` orchestration pattern. Today our `build()`
 is monolithic (~10+ artifacts created inline in one function). TB's
@@ -238,7 +315,7 @@ new artifact / module wiring can land in clean per-builder functions.
 has its own builder function; all four CI gates green; no behavior
 change.
 
-### Phase 1a — `pipeline_slots_max` measurement: **deferred post-Phase-2**
+### Phase 1a — `pipeline_slots_max` measurement [TB-different problem]: **deferred post-Phase-2**
 
 **Attempted 2026-05-07; not tractable in current architecture.** Two blockers:
 
@@ -269,7 +346,7 @@ architecture exposes the variable uniformly.
 // the knee. Filed in todo.md.
 ```
 
-### Phase 1b — codegen records runtime per operation (~half day)
+### Phase 1b — codegen records runtime per operation [TB-different problem] (~half day)
 
 **Goal:** scanner output annotates each operation with its runtime, but
 nothing yet uses the annotation. Decoupled, independently committable.
@@ -285,7 +362,7 @@ nothing yet uses the annotation. Decoupled, independently committable.
 **Done when:** all four CI gates green; `manifest.json` shows runtime
 per operation; existing dispatch behavior unchanged.
 
-### Phase 2 — drop `-Dsidecar` split, table dispatcher (~1.5 days)
+### Phase 2 — drop `-Dsidecar` split, table dispatcher [**TB-divergence (justified)**] (~1.5 days)
 
 **Goal:** consolidate compile-time variants into one binary; per-request
 dispatch consults the runtime table.
@@ -318,7 +395,7 @@ dispatch consults the runtime table.
 native-only, sidecar-only, and mixed deployments without rebuild;
 microbench-measured cost (~0.5 ns/dispatch) is the only overhead.
 
-### Phase 3 — brand merge: focus → tiger-web subcommands + renames (~half day)
+### Phase 3 — brand merge: focus → tiger-web subcommands + renames [TB-1:1] (~half day)
 
 **Goal:** one binary, one config file name, one generated dir name.
 
@@ -339,7 +416,7 @@ microbench-measured cost (~0.5 ns/dispatch) is the only overhead.
 `.focus`, or `focus/` (except in commit messages/CHANGELOG history);
 example projects build + run end-to-end with the new file names.
 
-### Phase 4 — gates, migration, docs (~half day)
+### Phase 4 — gates, migration, docs [TB-shape (process)] (~half day)
 
 **Goal:** clean landing; sim and integration tests aligned with new
 architecture; docs reflect reality.
@@ -501,3 +578,11 @@ requires; don't restate build-time facts.
   Phase 0b (build.zig per-artifact builder functions) brought forward
   from todo.md item 21 — Phase 2's wiring needs a clean orchestrator
   to land in. Both prerequisites must complete before Phase 1b begins.
+- **2026-05-07 (final)** — TB-alignment audit trail added. Each phase
+  labeled [TB-1:1] / [TB-different problem] / [TB-divergence]. Phase 2
+  (single table dispatcher, drop comptime split) explicitly marked as
+  the only TB-divergence; justification documented inline (polyglot
+  value prop, framework category convention, microbench-bounded cost).
+  Earlier loose "TB-shape" labels tightened. Honest framing: most
+  phases align verbatim; one diverges with explicit burden-of-proof
+  reasoning.
