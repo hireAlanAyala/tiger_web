@@ -32,7 +32,7 @@ divergences; this table makes them explicit.
 | 0b — per-artifact builder functions | **TB-1:1** | Mirrors `build_tigerbeetle_executable`, `build_vopr`, `build_vortex` — struct-of-deps pattern, modules created once, thin orchestrator. |
 | 1a — `pipeline_slots_max` measurement | **TB-different problem** | Deferred (not tractable pre-Phase-2). TB sizes constants like `replicas_max` from consensus protocol analysis, not workload measurement, because they don't have variable-cost-per-slot in the same shape. |
 | 1b — codegen records runtime per operation | **TB-different problem** | TB doesn't host polyglot user code. Per-operation runtime metadata is tiger-web-specific. The mechanism (codegen output as comptime data) IS TB-shape (matches TB's state-machine variant selection at `vopr.zig:25-29`). |
-| 2 — drop `-Dsidecar`, single table dispatcher | **TB-divergence (justified)** | TB compiles separate binaries for comptime variants. We choose one binary with runtime function-pointer dispatch. See divergence section below. |
+| 2 — drop `-Dsidecar`, comptime per-op dispatch | **TB-1:1 mechanism, arch divergence** | Mechanism (comptime switch with `inline else`) matches TB exactly per `state_machine.zig:2473-2519`. Architectural choice (one binary hosting both runtimes vs TB's separate binaries) diverges; justified by polyglot value prop and framework category. See divergence section below. |
 | 3 — brand merge, one binary with subcommands | **TB-1:1** | Mirrors `tigerbeetle format/start/version/recover` pattern. Eliminates the second user-facing binary. |
 | 4 — gates green + migration | **TB-shape (process)** | All four CI gates is our adoption of TB's `ci -- smoke` discipline. Migration cleanup has no TB-specific shape. |
 
@@ -41,18 +41,18 @@ divergences; this table makes them explicit.
 Listed in detail because TB-discipline says burden of proof is on the
 divergence, and these need explicit justification when audited later.
 
-### Phase 2: runtime function-pointer dispatch instead of comptime monomorphization
+### Phase 2: one binary, both runtimes always linked (architectural)
 
-**What we're doing:** at server init, populate a per-operation
-dispatcher table from the codegen output. Each request looks up the
-operation in the table and dispatches via vtable (function-pointer
-struct, modeled on `tigerbeetle/src/time.zig:15-23`).
+**What we're doing:** drop the `-Dsidecar=true|false` comptime split.
+Both native handler code and sidecar IPC code always compile into one
+`tiger-web` binary. Per-operation routing comes from the codegen
+manifest (Phase 1b) and is consulted via comptime switch.
 
 **What TB would do:** compile separate binaries per configuration. TB's
-state-machine variant uses `-Dvopr-state-machine=accounting|testing` at
-build time; the variant is a comptime parameter that monomorphizes the
-whole codebase. Multiple binaries (`tigerbeetle`, `vopr`, `vortex`,
-`fuzz`) ship from the same source.
+state-machine variant uses `-Dvopr-state-machine=accounting|testing`
+at build time; the variant is a comptime parameter that monomorphizes
+the whole codebase. Multiple binaries (`tigerbeetle`, `vopr`,
+`vortex`, `fuzz`) ship from the same source.
 
 **Why we diverge:**
 
@@ -60,42 +60,75 @@ whole codebase. Multiple binaries (`tigerbeetle`, `vopr`, `vortex`,
    is a dev/test distinction (accounting for prod, testing for fuzz).
    Both modes never coexist in one deployment. *Our* polyglot mix —
    native Zig hot routes + TS sidecar everywhere else, in the same
-   `tiger-web` process — *is the framework's value prop*. That can't be
-   solved by separate binaries; both runtimes must coexist in the same
-   process.
+   `tiger-web` process — *is the framework's value prop*. That can't
+   be solved by separate binaries; both runtimes must coexist in the
+   same process.
 2. **Framework category, not database category.** Frameworks (Next.js,
    Rails, Phoenix, Cloudflare Workers, Deno Deploy) ship one CLI per
    project. Web devs are not primed to install one of N variant
    binaries based on deployment topology. The user-facing convention
    for our category is one binary; ours follows.
-3. **Microbench bounded the cost.** Direct vs indirect call delta is
-   ~510 ps (~0.51 ns) per dispatch (commit `2dc3987`,
-   `src/dispatch_indirection_benchmark.zig`). Per-request impact: 4
-   dispatches × 0.5 ns = 2 ns. Tiger-web request budget 10-50 µs.
-   Impact <0.04% at our scale. Cost is invisible at any realistic
-   throughput; measurable only at TB-scale (1M+ rps), which we're not
-   targeting.
 
-**TB-shape mechanism within the divergence:** the function-pointer
-struct itself is TB-shape — `tigerbeetle/src/time.zig`'s vtable pattern
-applied to handler dispatch. The architectural choice (one binary,
-runtime select) diverges; the implementation pattern (struct of
-function pointers as the dispatch primitive) is TB-aligned.
+**Burden of proof:** met. Two independent justifications (polyglot
+value prop, framework category convention).
 
-**Burden of proof:** met. Three independent justifications (polyglot
-value prop, framework category convention, measured cost). Documented
-here for audit; revisit if any justification weakens.
+### Mechanism: comptime switch with `inline else` (TB-1:1)
+
+The dispatch *implementation* matches TB exactly. Per
+`feedback_tb_uses_comptime_switch_not_vtable_for_dispatch`, TB's
+hot-path operation dispatch is `switch (op) { inline else => |
+comptime_op| ... }` — comptime-monomorphized per arm, no vtables, no
+function pointers. Verified at
+`tigerbeetle/src/state_machine.zig:2473-2519`.
+
+We adopt the same pattern. Our `src/generated/handlers.generated.zig`
+already uses `switch (msg.operation) { inline else => |comptime_op|
+... }` at line 91, 108, 133. Phase 2 extends each `inline else` arm
+with a comptime branch on the operation's runtime:
+
+```zig
+return switch (msg.operation) {
+    inline else => |comptime_op| {
+        if (comptime runtime_for_op(comptime_op) == .native) {
+            const H = HandlerModuleType(comptime_op);
+            return H.handle(ctx, db);
+        } else {
+            return sidecar_dispatch(ctx, comptime_op);
+        }
+    },
+};
+```
+
+The `if (comptime ...)` makes the runtime branch a compile-time
+decision. The compiler eliminates the unused arm per operation —
+operations with `runtime = .native` emit only the native call;
+operations with `runtime = .sidecar` emit only the sidecar dispatch.
+**Zero runtime indirection, zero dispatch overhead.**
+
+**Initial Phase 2 sketch reverted:** an earlier draft proposed a
+`Dispatcher` struct with vtable (function pointers, modeled on
+`time.zig`). Explorer audit caught that TB reserves vtables for
+infrastructure abstractions (time, multiversion); operation dispatch
+is comptime switch. Updated to pure comptime switch — simpler, faster
+(zero indirection), and TB-1:1 on the mechanism.
+
+The `src/dispatch_indirection_benchmark.zig` microbench remains
+useful as a cost ceiling (we know runtime indirection costs ~0.5 ns)
+but the actual implementation has zero such cost.
 
 ### No other divergences
 
-Phases 0a, 0b, 3 implement TB patterns verbatim. Phases 1a, 1b address
-problems TB doesn't have (different problem, no analog to converge or
-diverge from). Phase 4 is process discipline that's already TB-shape
-(four CI gates).
+Phases 0a, 0b, 3 implement TB patterns verbatim. Phases 1a, 1b
+address problems TB doesn't have (different problem, no analog to
+converge or diverge from). Phase 4 is process discipline that's
+already TB-shape (four CI gates). Phase 2's mechanism (comptime
+switch) is TB-1:1; only the architectural commitment (one binary
+hosting both runtimes) is the divergence, and it's justified by
+framework category.
 
 If during implementation we discover an unplanned divergence, it gets
-added to this section with the same three components: what we're doing,
-what TB would do, why we diverge.
+added to this section with the same three components: what we're
+doing, what TB would do, why we diverge.
 
 ## Why now
 
@@ -362,38 +395,69 @@ nothing yet uses the annotation. Decoupled, independently committable.
 **Done when:** all four CI gates green; `manifest.json` shows runtime
 per operation; existing dispatch behavior unchanged.
 
-### Phase 2 — drop `-Dsidecar` split, table dispatcher [**TB-divergence (justified)**] (~1.5 days)
+### Phase 2 — drop `-Dsidecar` split, comptime per-op dispatch [arch divergence; mechanism TB-1:1] (~1.5 days)
 
-**Goal:** consolidate compile-time variants into one binary; per-request
-dispatch consults the runtime table.
+**Goal:** consolidate compile-time variants into one binary; per-
+request dispatch is comptime-resolved per (operation, runtime) pair
+via `inline else` in the existing `dispatch_*` switches.
 
-- Remove `-Dsidecar=true|false` user-facing build option from `build.zig`
-- `App.HandlersForType()` no longer returns a comptime-selected type;
-  instead returns a struct with native handler functions always present
-- Add `Dispatcher` vtable struct (modeled on `tigerbeetle/src/time.zig`):
-  ```zig
-  pub const Dispatcher = struct {
-      context: *anyopaque,
-      vtable: *const VTable,
-      pub const VTable = struct {
-          prefetch: *const fn(*anyopaque, *Slot) void,
-          handle: *const fn(*anyopaque, *Slot) void,
-          render: *const fn(*anyopaque, *Slot) void,
-      };
-  };
-  ```
-- `NativeDispatcher` and `SidecarDispatcher` implement the vtable
-- Server holds `dispatchers: [Operation.count]Dispatcher`, populated at
-  startup from the codegen output + config
-- Per-request dispatch: `server.dispatchers[op].vtable.handle(...)`
-- `pipeline_slots_max` stays comptime — fixed ceiling (8?) sized for
-  worst-case sidecar count
-- Sidecar process spawn is conditional on at least one operation routing
-  to a sidecar runtime (otherwise no spawn — pure native deployment)
+**Mechanism (TB-1:1):**
+
+The dispatch implementation matches TB's
+`state_machine.zig:2473-2519` pattern verbatim. Our existing
+`src/generated/handlers.generated.zig` already uses
+`switch (op) { inline else => |comptime_op| ... }` (lines 91, 108,
+133). Phase 2 extends each `inline else` arm with a comptime
+runtime branch:
+
+```zig
+inline else => |comptime_op| {
+    if (comptime runtime_for_op(comptime_op) == .native) {
+        const H = HandlerModuleType(comptime_op);
+        return H.handle(ctx, db);
+    } else {
+        return sidecar_dispatch(ctx, comptime_op);
+    }
+}
+```
+
+Codegen emits `runtime_for_op(comptime_op) Runtime` as a comptime
+function (or inlines the runtime tag directly into the switch arms).
+The compiler eliminates the unused branch per operation —
+operations with `runtime = .native` emit only the native call,
+operations with `runtime = .sidecar` emit only the sidecar dispatch.
+Zero runtime indirection.
+
+No `Dispatcher` vtable, no function-pointer table, no per-init table
+construction. Pure comptime, matching TB's hot-path discipline.
+
+**Concrete work:**
+
+- Remove `-Dsidecar=true|false` user-facing build option from
+  `build.zig` (and from `build_options_for` parameter list)
+- `App.HandlersForType()` simplifies — no longer comptime-selected;
+  always returns the native-handlers type. The dispatch functions
+  handle the runtime branch comptime per arm.
+- `App.sidecar_enabled` removed; replaced with a comptime-derived
+  `App.has_sidecar_handlers` (true if any operation has
+  `runtime = .sidecar` per the manifest)
+- Codegen: extend `handlers.generated.zig` to emit
+  `runtime_for_op(comptime_op) Runtime` as a comptime function
+  (sourced from the manifest)
+- `dispatch_prefetch` / `dispatch_execute` / `dispatch_render` extend
+  with the comptime runtime branch shown above
+- `sidecar_dispatch(ctx, comptime_op)` is the existing SHM dispatch
+  path, called directly from the comptime-branch arm
+- Server's `wire_sidecar` becomes conditional on
+  `App.has_sidecar_handlers` — pure-native deployments don't spawn
+- `pipeline_slots_max` stays comptime constant = 4 (per Phase 1a
+  decision; re-measure post-Phase-2)
+- `sim_sidecar.zig` comptime assertion changes from
+  `App.sidecar_enabled` to `App.has_sidecar_handlers`
 
 **Done when:** all four CI gates green; `tiger-web` binary supports
 native-only, sidecar-only, and mixed deployments without rebuild;
-microbench-measured cost (~0.5 ns/dispatch) is the only overhead.
+zero dispatch indirection (compiler inlines per-op).
 
 ### Phase 3 — brand merge: focus → tiger-web subcommands + renames [TB-1:1] (~half day)
 
@@ -439,30 +503,155 @@ architecture; docs reflect reality.
 **Done when:** all four CI gates green; CLAUDE.md, todo.md, and
 internal docs reflect the new architecture; memory entry saved.
 
-## File inventory (Phase 2 — the heavy phase)
+## Phase 2 expanded plan (concrete file/line touches)
+
+Phase 2 is the heavy phase. Detailed plan below grounded in current
+code shape. Substeps land as separate commits; each compiles + passes
+all four CI gates so the system is functional after every commit.
+
+### Type design
+
+**Reused as-is** (no changes):
+- `Operation` enum at `src/generated/operations.generated.zig` —
+  comptime-known operation tag
+- `Runtime` enum at `src/annotation_scanner.zig:500-510` — already
+  declared, already exported
+
+**Codegen extension** in
+`src/generated/handlers.generated.zig`:
+
+```zig
+/// Comptime function: which runtime hosts each operation? Sourced
+/// from the scanner's manifest at codegen time. Used by the
+/// dispatch_* functions to comptime-branch on runtime per arm.
+fn runtime_for_op(comptime op: Operation) Runtime {
+    return switch (op) {
+        .auth_check => .native,        // src/handlers/auth_check.zig
+        .get_product => .sidecar,      // examples/.../get_product.ts
+        // ... one arm per operation, populated from manifest
+    };
+}
+```
+
+Or — equivalently — emit a comptime constant:
+
+```zig
+const operation_runtime: [Operation.count]Runtime = .{
+    .auth_check = .native,
+    .get_product = .sidecar,
+    // ...
+};
+```
+
+Both shapes are TB-shape (TB does both — switch arms in
+`state_machine.zig:1115`, comptime constants in `constants.zig`).
+Pick the function form for clarity; the call site reads as
+`runtime_for_op(comptime_op)`.
+
+**No `Dispatcher` struct.** No vtable. No function-pointer table.
+
+### File inventory — touch sites
 
 Files that read `App.sidecar_enabled` or `build_options.sidecar_enabled`
-today (will need adaptation):
+today (~15 sites; `grep` confirmed):
 
-- `src/app.zig` — `HandlersForType`, `sidecar_enabled` re-export
-- `src/main.zig` — startup branching on `App.sidecar_enabled`
-- `src/framework/server.zig` — `SidecarBus`, `ShmBus`, `ShmDispatch`
-  comptime selection (lines 64-99)
-- `src/framework/constants.zig` — `sidecar_enabled` reads
-- `src/sim_sidecar.zig` — comptime sidecar mode assertion
-- `build.zig` — option declaration, `sidecar_count` derivation, build
-  options addOption sites
+| File | Touch type | Notes |
+|---|---|---|
+| `build.zig` | drop option | Remove `sidecar`, `sidecar-count`, `pipeline-slots` user flags. `pipeline_slots = 4` constant. |
+| `src/app.zig` | simplify `HandlersForType` | No comptime select; always returns native handlers type. Add `has_sidecar_handlers` comptime bool from manifest. |
+| `src/main.zig` | startup branching | `if (App.sidecar_enabled)` → `if (App.has_sidecar_handlers)` for sidecar wiring. |
+| `src/framework/server.zig` | comptime types always live | `SidecarBus`, `ShmBus`, `ShmDispatch` always non-void. Conditional spawning becomes runtime check. |
+| `src/framework/constants.zig` | rename | `sidecar_enabled` → `has_sidecar_handlers` (comptime). |
+| `src/generated/handlers.generated.zig` | extend dispatch arms | Add `runtime_for_op` comptime function. Each `inline else` branch on `comptime runtime_for_op(comptime_op)`. |
+| `src/sim_sidecar.zig` | assertion | `assert(App.sidecar_enabled)` → `assert(App.has_sidecar_handlers)`. |
+| `src/annotation_scanner.zig` | codegen emit | Emit `runtime_for_op` to `handlers.generated.zig`. |
 
-Estimated touch sites: ~15-20.
+### Substepped migration (each substep = one commit; gates green)
 
-Files that change shape (not just adaptation):
+**Substep 1 — codegen emits `runtime_for_op`** (~1 hr)
+- Extend `emit_routes_zig` (or wherever handlers.generated.zig is
+  emitted) to write `runtime_for_op(comptime op: Operation) Runtime`
+  with one `.X => .native|.sidecar` arm per operation.
+- Sourced from `LanguageAdapter.runtime` per annotation, validated by
+  the cross-handler-runtime check from Phase 1b.
+- No consumers yet — function exists, unused.
+- Gates: all four green (no behavior change).
 
-- `src/app.zig` — `Handlers` becomes a runtime struct with both
-  implementations linked, dispatcher constructed at server init
-- `src/framework/server.zig` — dispatcher table field, per-request
-  dispatch through vtable
-- New: `src/runtime_dispatcher.zig` — vtable definition, native and
-  sidecar implementations
+**Substep 2 — extend `dispatch_*` arms with comptime runtime branch**
+(~2-3 hrs)
+- Update `dispatch_prefetch` / `dispatch_execute` / `dispatch_render`
+  in `handlers.generated.zig` to branch on
+  `comptime runtime_for_op(comptime_op)`.
+- Native arm: existing code path (`H.prefetch(...)`, etc.).
+- Sidecar arm: route to existing `sidecar_dispatch` (already exists
+  in `src/sidecar_dispatch.zig`) — just call it from the new
+  comptime-branch site.
+- Compiles in both modes today (`-Dsidecar=true` and `false`)
+  because both code paths exist; the comptime branch is eliminated
+  by the compiler per operation.
+- Gates: all four green. No behavior change in
+  `-Dsidecar=true` path. In `-Dsidecar=false`, sidecar arms are
+  comptime-eliminated (no operations have `runtime = .sidecar` for
+  native-handler builds).
+
+**Substep 3 — drop `-Dsidecar` build flag** (~1 hr)
+- Remove `sidecar`, `sidecar-count`, `pipeline-slots` options from
+  `build.zig`.
+- Replace `sidecar_enabled` build option with comptime-derived
+  `has_sidecar_handlers` from the manifest.
+- `pipeline_slots_max = 4` becomes constant in
+  `framework/constants.zig` with documented reasoning.
+- Update `App.HandlersForType` to no-op the comptime select; always
+  return native handlers type.
+- `App.sidecar_enabled` removed; replace with
+  `App.has_sidecar_handlers`.
+- Gates: all four green.
+
+**Substep 4 — conditional sidecar spawn** (~1 hr)
+- `src/framework/server.zig`'s `wire_sidecar`: only spawn if
+  `App.has_sidecar_handlers` (comptime check). Pure-native
+  deployments don't spawn.
+- `src/main.zig`'s startup logic same.
+- Gates: all four green.
+
+**Substep 5 — sim adaptations + cleanup** (~half day)
+- `sim_sidecar.zig` comptime assertion changes from
+  `App.sidecar_enabled` to `App.has_sidecar_handlers`.
+- `sim.zig` unchanged (operates on native handlers as before).
+- Remove dead `if (App.sidecar_enabled)` branches across the
+  codebase.
+- Update CLAUDE.md: native vs sidecar dichotomy removed; replaced
+  with per-operation runtime routing.
+- Gates: all four green.
+
+### Open questions — resolved
+
+(See resolved questions below — pipeline_slots_max, spawn condition,
+codegen layout, sim assertions all answered.)
+
+### Test impact
+
+- `sim.zig` — unchanged (existing tests use native handlers; Phase 2
+  preserves native dispatch path)
+- `sim_sidecar.zig` — assertion shape change only; test bodies
+  unchanged
+- `state_machine_test.zig` — unchanged
+- Per-handler unit tests — unchanged
+- Integration tests — unchanged
+- New: a sim test asserting that per-operation runtime routing
+  works (test fixture has both .native and .sidecar operations,
+  exercise both, assert correct dispatch path)
+
+### Rollback strategy
+
+Each substep is an independently committable unit. If substep N
+breaks something, revert to substep N-1's commit; the system was
+green there.
+
+If a deeper architectural problem surfaces mid-Phase 2 (e.g. comptime
+branching has Zig-specific issues we hadn't anticipated), fall back
+to the older sketch (`Dispatcher` vtable) only as last resort and
+re-justify the divergence in writing.
 
 ## Open questions — resolved
 
@@ -586,3 +775,17 @@ requires; don't restate build-time facts.
   Earlier loose "TB-shape" labels tightened. Honest framing: most
   phases align verbatim; one diverges with explicit burden-of-proof
   reasoning.
+- **2026-05-08** — Phase 2 design corrected after Explorer audit. The
+  initial sketch proposed a `Dispatcher` vtable struct (modeled on
+  `time.zig`). Audit found TB reserves vtables for infrastructure
+  abstractions (time, multiversion); operation dispatch is comptime
+  switch with `inline else` (verified at
+  `state_machine.zig:2473-2519`). Rewritten Phase 2 to use comptime
+  switch matching TB's hot-path pattern verbatim. Mechanism is now
+  TB-1:1 (not just close-to-TB); architectural divergence reduces to
+  "one binary hosting both runtimes" only. Microbench cost (~0.5 ns
+  indirect) is no longer paid — comptime switch has zero indirection.
+  Saved memory entry
+  `feedback_tb_uses_comptime_switch_not_vtable_for_dispatch.md`.
+  Expanded Phase 2 plan added with substepped migration (5 commits,
+  each gates-green).
