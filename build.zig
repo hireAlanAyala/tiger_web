@@ -124,6 +124,19 @@ fn build_native_addon(b: *std.Build) *std.Build.Step {
     return step;
 }
 
+/// Shared dependencies threaded through artifact builder functions.
+///
+/// Matches TB's pattern at `tigerbeetle/build.zig:690-711, 1094-1135` —
+/// shared modules + options created once in `build()`, passed to each
+/// artifact builder as struct fields. No global state; no scattered
+/// reconstruction.
+const SharedDeps = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    stdx_module: *std.Build.Module,
+    build_options: *std.Build.Step.Options,
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // Match TigerBeetle's `build.zig:100`: prefer ReleaseSafe when no
@@ -226,79 +239,14 @@ pub fn build(b: *std.Build) void {
         config_release_client_min orelse "0.0.0",
     );
 
-    // --- Main executable ---
-    const exe = b.addExecutable(.{
-        .name = "tiger-web",
-        .root_source_file = b.path("src/main.zig"),
+    const deps: SharedDeps = .{
         .target = target,
         .optimize = optimize,
-    });
-    exe.root_module.addImport("stdx", stdx_module);
-    exe.root_module.addOptions("build_options", build_options);
-    link_sqlite(exe);
-    b.installArtifact(exe);
+        .stdx_module = stdx_module,
+        .build_options = build_options,
+    };
 
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
-    const run_step = b.step("run", "Run the server");
-    run_step.dependOn(&run_cmd.step);
-
-    // --- check: compile-only, no link/install ---
-    //
-    // Mirrors `tigerbeetle/build.zig:build_check` (TB:597-618). Compiles
-    // the main executable without linking or installing — fast feedback
-    // for "does this still build?" without paying for a full build.
-    // Wired into `ci -- smoke` so a compile break fails the smoke job.
-    const check_exe = b.addExecutable(.{
-        .name = "tiger-web-check",
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    check_exe.root_module.addImport("stdx", stdx_module);
-    check_exe.root_module.addOptions("build_options", build_options);
-    link_sqlite(check_exe);
-    const check_step = b.step("check", "Check if the main exe compiles");
-    check_step.dependOn(&check_exe.step);
-
-    // --- Replay tool ---
-    const replay_exe = b.addExecutable(.{
-        .name = "tiger-replay",
-        .root_source_file = b.path("src/replay.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    replay_exe.root_module.addImport("stdx", stdx_module);
-    replay_exe.root_module.addOptions("build_options", build_options);
-    link_sqlite(replay_exe);
-    b.installArtifact(replay_exe);
-
-    const replay_cmd = b.addRunArtifact(replay_exe);
-    replay_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| replay_cmd.addArgs(args);
-    const replay_step = b.step("replay", "Run the replay tool");
-    replay_step.dependOn(&replay_cmd.step);
-
-    // --- Simulation tests ---
-    const sim_tests = b.addTest(.{
-        .root_source_file = b.path("src/sim.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    sim_tests.root_module.addImport("stdx", stdx_module);
-    sim_tests.root_module.addOptions("build_options", build_options);
-    link_sqlite(sim_tests);
-    const run_sim_tests = b.addRunArtifact(sim_tests);
-    run_sim_tests.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    const test_step = b.step("test", "Run simulation tests");
-    test_step.dependOn(&run_sim_tests.step);
-
-    // --- Sidecar simulation tests ---
-    // Separate binary with sidecar_enabled = true. Exercises the full
-    // sidecar pipeline (route → prefetch → handle → render) through
-    // the real Server + SM + MessageBus stack with SimSidecar driving
-    // the CALL/RESULT protocol deterministically.
+    // --- Sidecar simulation options (always sidecar_enabled, always config_verify) ---
     const sidecar_sim_options = b.addOptions();
     sidecar_sim_options.addOption(bool, "sidecar_enabled", true);
     sidecar_sim_options.addOption(bool, "skip_native_routes", false);
@@ -310,47 +258,10 @@ pub fn build(b: *std.Build) void {
     sidecar_sim_options.addOption([]const u8, "release", "65535.0.0");
     sidecar_sim_options.addOption([]const u8, "release_client_min", "0.0.0");
 
-    const sidecar_sim = b.addTest(.{
-        .root_source_file = b.path("src/sim_sidecar.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    sidecar_sim.root_module.addImport("stdx", stdx_module);
-    sidecar_sim.root_module.addOptions("build_options", sidecar_sim_options);
-    link_sqlite(sidecar_sim);
-    const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
-    run_sidecar_sim.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    const sidecar_test_step = b.step("test-sidecar", "Run sidecar simulation tests");
-    sidecar_test_step.dependOn(&run_sidecar_sim.step);
-
-    // --- Fuzz test dispatcher ---
-    const fuzz_exe = b.addExecutable(.{
-        .name = "tiger-fuzz",
-        .root_source_file = b.path("src/fuzz_tests.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    fuzz_exe.root_module.addImport("stdx", stdx_module);
-    fuzz_exe.root_module.addOptions("build_options", build_options);
-    link_sqlite(fuzz_exe);
-    b.installArtifact(fuzz_exe);
-
-    const fuzz_cmd = b.addRunArtifact(fuzz_exe);
-    fuzz_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| fuzz_cmd.addArgs(args);
-    const fuzz_step = b.step("fuzz", "Run fuzz tests");
-    fuzz_step.dependOn(&fuzz_cmd.step);
-
-    // --- Fuzz build-only step (used by CFO to build without running) ---
-    // With -Dprint-exe, prints the executable path to stdout (CFO captures this
-    // to spawn the binary directly, excluding build time from seed duration).
-    const fuzz_build_step = b.step("fuzz:build", "Build fuzz test binary");
-    fuzz_build_step.dependOn(print_or_install(b, fuzz_exe, print_exe));
-
-    // --- Focus CLI (project scaffolding, build, dev) ---
+    // --- Focus CLI options (sidecar always on, native routes skipped, 4 slots) ---
     // Focus CLI always runs with sidecar (it embeds the server + spawns sidecar).
-    // Focus CLI: 4 pipeline slots for concurrent request handling.
-    // One sidecar connection, 4 concurrent in-flight requests.
+    // 4 pipeline slots for concurrent request handling — one sidecar connection,
+    // 4 concurrent in-flight requests.
     const focus_build_options = b.addOptions();
     focus_build_options.addOption(bool, "sidecar_enabled", true);
     focus_build_options.addOption(bool, "skip_native_routes", true);
@@ -369,14 +280,194 @@ pub fn build(b: *std.Build) void {
     // so @embedFile can find the platform-specific shm.node binary.
     const native_addon_step = build_native_addon(b);
 
+    // --- Artifacts ---
+    const exe = build_tiger_web(b, deps);
+    build_check(b, deps);
+    build_replay(b, deps);
+    build_sim(b, deps);
+    build_sidecar_sim(b, deps, sidecar_sim_options);
+    const fuzz_exe = build_fuzz(b, deps, print_exe);
+    _ = fuzz_exe;
+    build_focus(b, deps, focus_build_options, native_addon_step);
+    build_zig_sidecar(b, deps);
+    const scripts_exe = build_scripts(b, deps);
+    build_scanner(b, deps);
+
+    // --- Test pipeline ---
+    const unit_test_step = b.step("unit-test", "Run unit tests");
+    build_unit_tests(b, deps, unit_test_step);
+    build_unit_test_binary(b, deps, unit_test_step);
+    build_tidy(b, deps);
+    build_integration_tests(b, deps, exe);
+    build_adapter_tests(b);
+
+    // --- CI orchestration (must run after scripts_exe is built) ---
+    build_ci(b, scripts_exe, .{
+        .zig_exe = b.graph.zig_exe,
+    });
+
+    // --- Benchmarks ---
+    build_bench(b, deps, unit_test_step);
+}
+
+// =====================================================================
+// Per-artifact builder functions
+//
+// TB-shape: each artifact has its own builder. Main build() is a thin
+// orchestrator that creates shared modules + options, then delegates to
+// these builders. Mirrors `tigerbeetle/build.zig`'s pattern of
+// `build_tigerbeetle_executable()`, `build_vopr()`, `build_vortex()`,
+// etc., each taking a struct of shared dependencies.
+//
+// Inline `link_sqlite()` and `linkLibC()` per builder — TB doesn't
+// centralize C linking either; per-artifact opt-in is the correct
+// primitive.
+// =====================================================================
+
+/// Main tiger-web binary + `run` step.
+fn build_tiger_web(b: *std.Build, deps: SharedDeps) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = "tiger-web",
+        .root_source_file = b.path("src/main.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    exe.root_module.addImport("stdx", deps.stdx_module);
+    exe.root_module.addOptions("build_options", deps.build_options);
+    link_sqlite(exe);
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_cmd.addArgs(args);
+    const run_step = b.step("run", "Run the server");
+    run_step.dependOn(&run_cmd.step);
+
+    return exe;
+}
+
+/// `check` — compile-only, no link/install. Mirrors TB's build_check
+/// (`tigerbeetle/build.zig:597-618`). Wired into `ci -- smoke` for
+/// fast-fail compile-break detection.
+fn build_check(b: *std.Build, deps: SharedDeps) void {
+    const check_exe = b.addExecutable(.{
+        .name = "tiger-web-check",
+        .root_source_file = b.path("src/main.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    check_exe.root_module.addImport("stdx", deps.stdx_module);
+    check_exe.root_module.addOptions("build_options", deps.build_options);
+    link_sqlite(check_exe);
+    const check_step = b.step("check", "Check if the main exe compiles");
+    check_step.dependOn(&check_exe.step);
+}
+
+/// `tiger-replay` binary + `replay` step.
+fn build_replay(b: *std.Build, deps: SharedDeps) void {
+    const replay_exe = b.addExecutable(.{
+        .name = "tiger-replay",
+        .root_source_file = b.path("src/replay.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    replay_exe.root_module.addImport("stdx", deps.stdx_module);
+    replay_exe.root_module.addOptions("build_options", deps.build_options);
+    link_sqlite(replay_exe);
+    b.installArtifact(replay_exe);
+
+    const replay_cmd = b.addRunArtifact(replay_exe);
+    replay_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| replay_cmd.addArgs(args);
+    const replay_step = b.step("replay", "Run the replay tool");
+    replay_step.dependOn(&replay_cmd.step);
+}
+
+/// Simulation tests + `test` step.
+fn build_sim(b: *std.Build, deps: SharedDeps) void {
+    const sim_tests = b.addTest(.{
+        .root_source_file = b.path("src/sim.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    sim_tests.root_module.addImport("stdx", deps.stdx_module);
+    sim_tests.root_module.addOptions("build_options", deps.build_options);
+    link_sqlite(sim_tests);
+    const run_sim_tests = b.addRunArtifact(sim_tests);
+    run_sim_tests.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    const test_step = b.step("test", "Run simulation tests");
+    test_step.dependOn(&run_sim_tests.step);
+}
+
+/// Sidecar simulation tests + `test-sidecar` step. Separate binary with
+/// sidecar_enabled=true and config_verify always on (sim runs always
+/// opt-in to paranoia checks).
+fn build_sidecar_sim(
+    b: *std.Build,
+    deps: SharedDeps,
+    sidecar_sim_options: *std.Build.Step.Options,
+) void {
+    const sidecar_sim = b.addTest(.{
+        .root_source_file = b.path("src/sim_sidecar.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    sidecar_sim.root_module.addImport("stdx", deps.stdx_module);
+    sidecar_sim.root_module.addOptions("build_options", sidecar_sim_options);
+    link_sqlite(sidecar_sim);
+    const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
+    run_sidecar_sim.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    const sidecar_test_step = b.step("test-sidecar", "Run sidecar simulation tests");
+    sidecar_test_step.dependOn(&run_sidecar_sim.step);
+}
+
+/// `tiger-fuzz` binary + `fuzz` step + `fuzz:build` step. The latter
+/// (used by CFO) prints the executable path so CFO can spawn the
+/// binary directly, separating build time from fuzzer runtime.
+fn build_fuzz(b: *std.Build, deps: SharedDeps, print_exe: bool) *std.Build.Step.Compile {
+    const fuzz_exe = b.addExecutable(.{
+        .name = "tiger-fuzz",
+        .root_source_file = b.path("src/fuzz_tests.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    fuzz_exe.root_module.addImport("stdx", deps.stdx_module);
+    fuzz_exe.root_module.addOptions("build_options", deps.build_options);
+    link_sqlite(fuzz_exe);
+    b.installArtifact(fuzz_exe);
+
+    const fuzz_cmd = b.addRunArtifact(fuzz_exe);
+    fuzz_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| fuzz_cmd.addArgs(args);
+    const fuzz_step = b.step("fuzz", "Run fuzz tests");
+    fuzz_step.dependOn(&fuzz_cmd.step);
+
+    const fuzz_build_step = b.step("fuzz:build", "Build fuzz test binary");
+    fuzz_build_step.dependOn(print_or_install(b, fuzz_exe, print_exe));
+
+    return fuzz_exe;
+}
+
+/// `focus` CLI binary + `focus` step. Always sidecar-mode, native
+/// routes skipped, 4 pipeline slots. Embeds the `tiger_web` module
+/// (re-export hub) because it lives at repo root for @embedFile of
+/// packages/* + templates/*. Phase 3 of runtime-topology.md will fold
+/// this into tiger-web's subcommands; for now we extract as-is.
+fn build_focus(
+    b: *std.Build,
+    deps: SharedDeps,
+    focus_options: *std.Build.Step.Options,
+    native_addon_step: *std.Build.Step,
+) void {
     const focus_exe = b.addExecutable(.{
         .name = "focus",
         .root_source_file = b.path("focus.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    focus_exe.root_module.addImport("stdx", stdx_module);
-    focus_exe.root_module.addOptions("build_options", focus_build_options);
+    focus_exe.root_module.addImport("stdx", deps.stdx_module);
+    focus_exe.root_module.addOptions("build_options", focus_options);
+
     // tiger_web module — public API root for binaries that live
     // outside src/ (focus.zig at repo root, because @embedFile of
     // packages/* + templates/* requires it inside Zig's package
@@ -386,11 +477,11 @@ pub fn build(b: *std.Build) void {
     // `@import("tiger_web").X` rather than relative paths.
     const tiger_web_module = b.createModule(.{
         .root_source_file = b.path("src/tiger_web.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    tiger_web_module.addImport("stdx", stdx_module);
-    tiger_web_module.addOptions("build_options", focus_build_options);
+    tiger_web_module.addImport("stdx", deps.stdx_module);
+    tiger_web_module.addOptions("build_options", focus_options);
     // tiger_web re-exports storage.zig which @cImports sqlite3_zig.h;
     // the module compiles separately from focus_exe so it needs its
     // own include path + libc link.
@@ -407,98 +498,109 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| focus_cmd.addArgs(args);
     const focus_step = b.step("focus", "Run the focus CLI");
     focus_step.dependOn(&focus_cmd.step);
+}
 
-    // --- Zig sidecar benchmark tool ---
-    const zig_sidecar_exe = b.addExecutable(.{
+/// `zig-sidecar` benchmark tool — pure-Zig sidecar speaking SHM
+/// CALL/RESULT protocol. Used to measure pure IPC overhead in
+/// isolation from JS runtime cost.
+fn build_zig_sidecar(b: *std.Build, deps: SharedDeps) void {
+    const exe = b.addExecutable(.{
         .name = "zig-sidecar",
         .root_source_file = b.path("src/zig_sidecar.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
     // Allow imports from the root (protocol.zig, message.zig).
-    zig_sidecar_exe.root_module.addImport("stdx", stdx_module);
-    link_sqlite(zig_sidecar_exe);
-    b.installArtifact(zig_sidecar_exe);
+    exe.root_module.addImport("stdx", deps.stdx_module);
+    link_sqlite(exe);
+    b.installArtifact(exe);
+}
 
-    // --- Scripts executable (CFO and other automation) ---
-    const scripts_exe = b.addExecutable(.{
+/// `tiger-scripts` binary + `scripts` step. Always Debug — CI
+/// orchestration; perf irrelevant. Returned for use by build_ci().
+fn build_scripts(b: *std.Build, deps: SharedDeps) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
         .name = "tiger-scripts",
         .root_source_file = b.path("src/scripts.zig"),
-        .target = target,
+        .target = deps.target,
         .optimize = .Debug,
     });
-    scripts_exe.root_module.addImport("stdx", stdx_module);
-    scripts_exe.root_module.addOptions("build_options", build_options);
-    b.installArtifact(scripts_exe);
+    exe.root_module.addImport("stdx", deps.stdx_module);
+    exe.root_module.addOptions("build_options", deps.build_options);
+    b.installArtifact(exe);
 
-    const scripts_cmd = b.addRunArtifact(scripts_exe);
-    scripts_cmd.step.dependOn(b.getInstallStep());
-    scripts_cmd.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    if (b.args) |args| scripts_cmd.addArgs(args);
-    const scripts_step = b.step("scripts", "Run automation scripts");
-    scripts_step.dependOn(&scripts_cmd.step);
+    const cmd = b.addRunArtifact(exe);
+    cmd.step.dependOn(b.getInstallStep());
+    cmd.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    if (b.args) |args| cmd.addArgs(args);
+    const step = b.step("scripts", "Run automation scripts");
+    step.dependOn(&cmd.step);
 
-    // --- Annotation scanner ---
-    const scanner_exe = b.addExecutable(.{
+    return exe;
+}
+
+/// `annotation-scanner` binary + `scan` step.
+fn build_scanner(b: *std.Build, deps: SharedDeps) void {
+    const exe = b.addExecutable(.{
         .name = "annotation-scanner",
         .root_source_file = b.path("src/annotation_scanner.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    scanner_exe.root_module.addImport("stdx", stdx_module);
-    b.installArtifact(scanner_exe);
+    exe.root_module.addImport("stdx", deps.stdx_module);
+    b.installArtifact(exe);
 
-    const scanner_cmd = b.addRunArtifact(scanner_exe);
+    const cmd = b.addRunArtifact(exe);
     if (b.args) |args| {
-        scanner_cmd.addArgs(args);
+        cmd.addArgs(args);
     } else {
-        scanner_cmd.addArg("src/handlers/");
+        cmd.addArg("src/handlers/");
     }
-    const scanner_step = b.step("scan", "Scan handlers for annotation and status exhaustiveness");
-    scanner_step.dependOn(&scanner_cmd.step);
+    const step = b.step("scan", "Scan handlers for annotation and status exhaustiveness");
+    step.dependOn(&cmd.step);
+}
 
-    // --- Unit tests for individual modules ---
-    const modules = [_][]const u8{
+/// Aggregate per-module unit tests, wired into the `unit-test` step.
+/// Three categories: pure (no system deps), libc-only (sockets etc.,
+/// Linux-only), libc+sqlite (storage/state-machine).
+fn build_unit_tests(b: *std.Build, deps: SharedDeps, unit_test_step: *std.Build.Step) void {
+    // Pure modules — no libc, no sqlite.
+    for ([_][]const u8{
         "src/message.zig",
         "src/framework/message_pool.zig",
         "src/framework/multiversion.zig",
         "src/wal_test.zig",
         "src/annotation_scanner.zig",
         "src/supervisor.zig",
-    };
-    const unit_test_step = b.step("unit-test", "Run unit tests");
-    for (modules) |mod| {
+    }) |mod| {
         const unit_test = b.addTest(.{
             .root_source_file = b.path(mod),
-            .target = target,
-            .optimize = optimize,
+            .target = deps.target,
+            .optimize = deps.optimize,
         });
-        unit_test.root_module.addImport("stdx", stdx_module);
-        unit_test.root_module.addOptions("build_options", build_options);
+        unit_test.root_module.addImport("stdx", deps.stdx_module);
+        unit_test.root_module.addOptions("build_options", deps.build_options);
         const run_unit_test = b.addRunArtifact(unit_test);
         run_unit_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
         unit_test_step.dependOn(&run_unit_test.step);
     }
 
-    // Modules that need libc (socketpair for tests) but not sqlite.
-    // Linux-only: io/linux.zig (io_uring), message_bus.zig (unix sockets),
-    // worker_dispatch.zig (SHM), worker_integration_test.zig.
-    if (target.result.os.tag == .linux) {
-        for (
-            [_][]const u8{
-                "src/framework/message_bus.zig",
-                "src/framework/io/linux.zig",
-                "src/framework/worker_dispatch.zig",
-                "src/worker_integration_test.zig",
-            },
-        ) |mod| {
+    // libc-only modules (Linux-only: io/linux.zig, message_bus.zig,
+    // worker_dispatch.zig, worker_integration_test.zig).
+    if (deps.target.result.os.tag == .linux) {
+        for ([_][]const u8{
+            "src/framework/message_bus.zig",
+            "src/framework/io/linux.zig",
+            "src/framework/worker_dispatch.zig",
+            "src/worker_integration_test.zig",
+        }) |mod| {
             const unit_test = b.addTest(.{
                 .root_source_file = b.path(mod),
-                .target = target,
-                .optimize = optimize,
+                .target = deps.target,
+                .optimize = deps.optimize,
             });
-            unit_test.root_module.addImport("stdx", stdx_module);
-            unit_test.root_module.addOptions("build_options", build_options);
+            unit_test.root_module.addImport("stdx", deps.stdx_module);
+            unit_test.root_module.addOptions("build_options", deps.build_options);
             unit_test.linkLibC();
             const run_ut = b.addRunArtifact(unit_test);
             run_ut.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
@@ -506,52 +608,55 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Modules that need sqlite3 + libc.
-    for ([_][]const u8{ "src/storage.zig", "src/replay.zig", "src/state_machine_test.zig" }) |mod| {
+    // libc + sqlite modules.
+    for ([_][]const u8{
+        "src/storage.zig",
+        "src/replay.zig",
+        "src/state_machine_test.zig",
+    }) |mod| {
         const unit_test = b.addTest(.{
             .root_source_file = b.path(mod),
-            .target = target,
-            .optimize = optimize,
+            .target = deps.target,
+            .optimize = deps.optimize,
         });
-        unit_test.root_module.addImport("stdx", stdx_module);
-        unit_test.root_module.addOptions("build_options", build_options);
+        unit_test.root_module.addImport("stdx", deps.stdx_module);
+        unit_test.root_module.addOptions("build_options", deps.build_options);
         link_sqlite(unit_test);
         const run_ut = b.addRunArtifact(unit_test);
         run_ut.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
         unit_test_step.dependOn(&run_ut.step);
     }
 
-    // Framework unit tests.
-    const fw_test_modules = [_][]const u8{
+    // Framework unit tests (no sqlite, no libc).
+    for ([_][]const u8{
         "src/framework/http.zig",
         "src/framework/marks.zig",
         "src/framework/time.zig",
         "src/framework/auth.zig",
         "src/framework/checksum.zig",
         "src/framework/parse.zig",
-    };
-    for (fw_test_modules) |mod| {
+    }) |mod| {
         const unit_test = b.addTest(.{
             .root_source_file = b.path(mod),
-            .target = target,
-            .optimize = optimize,
+            .target = deps.target,
+            .optimize = deps.optimize,
         });
-        unit_test.root_module.addImport("stdx", stdx_module);
-        unit_test.root_module.addOptions("build_options", build_options);
+        unit_test.root_module.addImport("stdx", deps.stdx_module);
+        unit_test.root_module.addOptions("build_options", deps.build_options);
         const run_fw_test = b.addRunArtifact(unit_test);
         run_fw_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
         unit_test_step.dependOn(&run_fw_test.step);
     }
 
-    // Trace engine + event tests.
+    // Trace engine + event tests (libc-only).
     for ([_][]const u8{ "src/trace_event.zig", "src/trace.zig" }) |trace_file| {
         const trace_test = b.addTest(.{
             .root_source_file = b.path(trace_file),
-            .target = target,
-            .optimize = optimize,
+            .target = deps.target,
+            .optimize = deps.optimize,
         });
-        trace_test.root_module.addImport("stdx", stdx_module);
-        trace_test.root_module.addOptions("build_options", build_options);
+        trace_test.root_module.addImport("stdx", deps.stdx_module);
+        trace_test.root_module.addOptions("build_options", deps.build_options);
         trace_test.linkLibC();
         const run_trace_test = b.addRunArtifact(trace_test);
         unit_test_step.dependOn(&run_trace_test.step);
@@ -560,48 +665,42 @@ pub fn build(b: *std.Build) void {
     // Shell + scripts tests.
     const shell_test = b.addTest(.{
         .root_source_file = b.path("src/shell.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    shell_test.root_module.addImport("stdx", stdx_module);
-    shell_test.root_module.addOptions("build_options", build_options);
+    shell_test.root_module.addImport("stdx", deps.stdx_module);
+    shell_test.root_module.addOptions("build_options", deps.build_options);
     const run_shell_test = b.addRunArtifact(shell_test);
     run_shell_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     unit_test_step.dependOn(&run_shell_test.step);
 
     const scripts_test = b.addTest(.{
         .root_source_file = b.path("src/scripts.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    scripts_test.root_module.addImport("stdx", stdx_module);
-    scripts_test.root_module.addOptions("build_options", build_options);
+    scripts_test.root_module.addImport("stdx", deps.stdx_module);
+    scripts_test.root_module.addOptions("build_options", deps.build_options);
     const run_scripts_test = b.addRunArtifact(scripts_test);
     run_scripts_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     unit_test_step.dependOn(&run_scripts_test.step);
+}
 
-    // --- unit-test-build: kcov-attachable aggregated test binary ---
-    //
-    // Plan Phase G.0.a. Produces `./zig-out/bin/tiger-unit-test` —
-    // a single binary with every test block imported via
-    // `tiger_unit_tests.zig`. Needed because `zig build unit-test`
-    // runs tests in-process and leaves no on-disk artifact for kcov
-    // to attach to. Mirrors TigerBeetle's `test:unit:build`:
-    //   - `tigerbeetle/build.zig:895-918` creates `test-unit`,
-    //     installs the artifact; our version does the same with
-    //     link_sqlite + linkLibC applied (our aggregator imports
-    //     modules that need both).
-    //
-    // Usage: `zig build unit-test-build` → binary appears in
-    // `zig-out/bin/`. Running it executes all tests sequentially.
+/// `unit-test-build` step — produces `zig-out/bin/tiger-unit-test`,
+/// the kcov-attachable aggregated test binary. Mirrors TigerBeetle's
+/// `test:unit:build` pattern at `tigerbeetle/build.zig:895-918`.
+/// Also produces `tiger-stdx-test` as a separate artifact (TB
+/// pattern: stdx tests can't run from main aggregator due to module
+/// path collision; separate binary keeps them runnable).
+fn build_unit_test_binary(b: *std.Build, deps: SharedDeps, unit_test_step: *std.Build.Step) void {
     const unit_test_binary = b.addTest(.{
         .name = "tiger-unit-test",
         .root_source_file = b.path("src/tiger_unit_tests.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    unit_test_binary.root_module.addImport("stdx", stdx_module);
-    unit_test_binary.root_module.addOptions("build_options", build_options);
+    unit_test_binary.root_module.addImport("stdx", deps.stdx_module);
+    unit_test_binary.root_module.addOptions("build_options", deps.build_options);
     // `test_options` matches TB's `tigerbeetle/build.zig:885-893,915`
     // pattern: a build-time module that exposes a `benchmark: bool`
     // toggle. `framework/bench.zig` reads it at line 77 to switch
@@ -633,120 +732,99 @@ pub fn build(b: *std.Build) void {
     );
     unit_test_build_step.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
 
-    // --- stdx tests as a separate target (TB pattern) ---
-    //
-    // stdx is wired as a module via `addImport("stdx", ...)`; tests
-    // inside framework/stdx/* can't be run from the main aggregator
-    // because Zig rejects importing the same file via both a module
-    // path and a direct filesystem path. Solution: a separate test
-    // target rooted at framework/stdx/stdx.zig with no stdx-as-module
-    // wiring.
-    //
-    // Mirrors TigerBeetle's `test-stdx` at `tigerbeetle/build.zig:895-903`:
-    // separate `b.addTest`, separate install artifact, separate run
-    // artifact, both wired into the unit-test pipeline.
+    // stdx tests as a separate target. Mirrors TigerBeetle's
+    // `test-stdx` at `tigerbeetle/build.zig:895-903`: separate
+    // `b.addTest`, separate install artifact, separate run artifact,
+    // both wired into the unit-test pipeline.
     const stdx_test_binary = b.addTest(.{
         .name = "tiger-stdx-test",
         .root_source_file = b.path("src/framework/stdx/stdx.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
     unit_test_build_step.dependOn(&b.addInstallArtifact(stdx_test_binary, .{}).step);
     const run_stdx_tests = b.addRunArtifact(stdx_test_binary);
     run_stdx_tests.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     unit_test_step.dependOn(&run_stdx_tests.step);
+}
 
-    // --- tidy: discipline-as-tests (TB src/tidy.zig port) ---
-    //
-    // Sole mechanical-discipline checker. Subsumes the prior trio of
-    // ad-hoc scanners (style_check / bench_check / metrics / coverage),
-    // matching TB's "single source of truth" structure where every
-    // mechanical lint lives in tidy.zig and runs via `zig build tidy`.
-    //
-    // Wired into `ci -- smoke` so every push through CI runs full tidy.
-    // Failures here are CI-blocking by design — banned patterns, line
-    // length, dead code, defer newlines, and benchmark discipline are
-    // all enforced together.
+/// `tidy` — discipline-as-tests. Sole mechanical-discipline checker
+/// (TB src/tidy.zig port). Subsumes the prior trio of ad-hoc
+/// scanners (style_check / bench_check / metrics / coverage). Wired
+/// into `ci -- smoke` so every push runs the full tidy gate.
+fn build_tidy(b: *std.Build, deps: SharedDeps) void {
     const tidy_tests = b.addTest(.{
         .name = "tiger-tidy-test",
         .root_source_file = b.path("src/tidy.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
-    tidy_tests.root_module.addImport("stdx", stdx_module);
+    tidy_tests.root_module.addImport("stdx", deps.stdx_module);
     const run_tidy_tests = b.addRunArtifact(tidy_tests);
     const tidy_step = b.step("tidy", "Run tidy.zig discipline checks");
     tidy_step.dependOn(&run_tidy_tests.step);
+}
 
-    // --- Integration tests (TB-shape: spawn binary, hit boundary) ---
-    //
-    // Mirrors `tigerbeetle/src/integration_tests.zig` + the build wiring at
-    // `tigerbeetle/build.zig:991-1018`. The test binary itself contains no
-    // tiger-web code; it spawns the pre-built `./tiger-web` and asserts
-    // CLI/binary-shape properties (boots, listens, serves, exits clean).
-    //
-    // Handler-pipeline coverage does NOT live here — that belongs in
-    // `src/sim.zig` and (forthcoming) `src/state_machine_tests.zig`,
-    // which run deterministically in-process against the native handlers.
-    {
-        const integration_tests_options = b.addOptions();
-        integration_tests_options.addOptionPath("tiger_web_exe", exe.getEmittedBin());
+/// `test-integration` step — TB-shape integration tests that spawn the
+/// pre-built tiger-web binary and assert CLI/binary-shape properties
+/// (boots, listens, serves, exits clean). Mirrors
+/// `tigerbeetle/src/integration_tests.zig` + `tigerbeetle/build.zig:991-1018`.
+///
+/// The test binary itself contains no tiger-web code; it spawns
+/// `./tiger-web`. Handler-pipeline coverage does NOT live here —
+/// that belongs in `src/sim.zig` and (forthcoming) `src/state_machine_tests.zig`.
+fn build_integration_tests(b: *std.Build, deps: SharedDeps, exe: *std.Build.Step.Compile) void {
+    const integration_tests_options = b.addOptions();
+    integration_tests_options.addOptionPath("tiger_web_exe", exe.getEmittedBin());
 
-        const integration_tests = b.addTest(.{
-            .name = "test-integration",
-            .root_source_file = b.path("src/integration_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-        });
-        integration_tests.root_module.addImport("stdx", stdx_module);
-        integration_tests.root_module.addOptions("test_options", integration_tests_options);
-
-        const run_integration_tests = b.addRunArtifact(integration_tests);
-        run_integration_tests.has_side_effects = true;
-        run_integration_tests.step.dependOn(b.getInstallStep());
-
-        const test_integration_step = b.step(
-            "test-integration",
-            "Run binary-spawn integration tests",
-        );
-        test_integration_step.dependOn(&run_integration_tests.step);
-    }
-
-    // --- Cross-language adapter tests (requires npx tsx) ---
-    // Protocol vectors + round-trip tests validate TS serde against committed vectors.
-    {
-        const adapter_test_step = b.step("test-adapter", "Run TypeScript cross-language tests");
-        for ([_][]const u8{
-            "src/generated/routing_test.ts",
-            "packages/ts/test/protocol_test.ts",
-            "packages/ts/test/round_trip_test.ts",
-            "packages/ts/test/fuzz_test.ts",
-        }) |test_file| {
-            const cmd = b.addSystemCommand(&.{ "npx", "-y", "tsx", test_file });
-            adapter_test_step.dependOn(&cmd.step);
-        }
-    }
-
-    // --- CI pipeline (zig build ci -- <mode>) ---
-    // Matches TB's pattern: build step that invokes other build steps as subprocesses.
-    // Modes: test (default), fuzz (commit-SHA seed), clients (example projects).
-    build_ci(b, scripts_exe, .{
-        .zig_exe = b.graph.zig_exe,
+    const integration_tests = b.addTest(.{
+        .name = "test-integration",
+        .root_source_file = b.path("src/integration_tests.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
     });
+    integration_tests.root_module.addImport("stdx", deps.stdx_module);
+    integration_tests.root_module.addOptions("test_options", integration_tests_options);
 
-    // --- Benchmark (smoke mode as part of unit-test, real via bench step) ---
-    //
-    // Each benchmark source file is compiled twice:
-    //   - smoke: small inputs, silent, assert_budget fires. Part of unit-test.
-    //   - real:  large inputs, prints. Part of `zig build bench`.
-    //
-    // SQLite is linked into every bench artifact uniformly, matching all
-    // other artifacts in this build. Primitive benches (aegis_checksum,
-    // crc_frame, etc.) don't import storage today, but the framework will
-    // use SQLite for persistent internal state (replay state, audit logs,
-    // rate limiting, idempotency keys) — bundling it everywhere keeps build
-    // configuration uniform and avoids "I forgot to flip the flag" gotchas.
-    // TB-shape: one binary, same dependencies everywhere; no "lite" variants.
+    const run_integration_tests = b.addRunArtifact(integration_tests);
+    run_integration_tests.has_side_effects = true;
+    run_integration_tests.step.dependOn(b.getInstallStep());
+
+    const test_integration_step = b.step(
+        "test-integration",
+        "Run binary-spawn integration tests",
+    );
+    test_integration_step.dependOn(&run_integration_tests.step);
+}
+
+/// `test-adapter` step — cross-language adapter tests (requires `npx tsx`).
+/// Protocol vectors + round-trip tests validate TS serde against
+/// committed binary vectors.
+fn build_adapter_tests(b: *std.Build) void {
+    const adapter_test_step = b.step("test-adapter", "Run TypeScript cross-language tests");
+    for ([_][]const u8{
+        "src/generated/routing_test.ts",
+        "packages/ts/test/protocol_test.ts",
+        "packages/ts/test/round_trip_test.ts",
+        "packages/ts/test/fuzz_test.ts",
+    }) |test_file| {
+        const cmd = b.addSystemCommand(&.{ "npx", "-y", "tsx", test_file });
+        adapter_test_step.dependOn(&cmd.step);
+    }
+}
+
+/// Microbenchmark sources, compiled twice each:
+///   - smoke: small inputs, silent, assert_budget fires. Part of unit-test.
+///   - real:  large inputs, prints. Part of `zig build bench`.
+///
+/// SQLite is linked into every bench artifact uniformly, matching all
+/// other artifacts in this build. Primitive benches (aegis_checksum,
+/// crc_frame, etc.) don't import storage today, but the framework will
+/// use SQLite for persistent internal state (replay state, audit logs,
+/// rate limiting, idempotency keys) — bundling it everywhere keeps build
+/// configuration uniform and avoids "I forgot to flip the flag" gotchas.
+/// TB-shape: one binary, same dependencies everywhere; no "lite" variants.
+fn build_bench(b: *std.Build, deps: SharedDeps, unit_test_step: *std.Build.Step) void {
     const bench_sources = [_][]const u8{
         "src/state_machine_benchmark.zig",
         "src/aegis_checksum_benchmark.zig",
@@ -768,11 +846,11 @@ pub fn build(b: *std.Build) void {
     for (bench_sources) |src| {
         const bench_smoke = b.addTest(.{
             .root_source_file = b.path(src),
-            .target = target,
-            .optimize = optimize,
+            .target = deps.target,
+            .optimize = deps.optimize,
         });
-        bench_smoke.root_module.addImport("stdx", stdx_module);
-        bench_smoke.root_module.addOptions("build_options", build_options);
+        bench_smoke.root_module.addImport("stdx", deps.stdx_module);
+        bench_smoke.root_module.addOptions("build_options", deps.build_options);
         bench_smoke.root_module.addOptions("test_options", bench_smoke_options);
         link_sqlite(bench_smoke);
         const run_bench_smoke = b.addRunArtifact(bench_smoke);
@@ -781,11 +859,11 @@ pub fn build(b: *std.Build) void {
 
         const bench_real = b.addTest(.{
             .root_source_file = b.path(src),
-            .target = target,
-            .optimize = optimize,
+            .target = deps.target,
+            .optimize = deps.optimize,
         });
-        bench_real.root_module.addImport("stdx", stdx_module);
-        bench_real.root_module.addOptions("build_options", build_options);
+        bench_real.root_module.addImport("stdx", deps.stdx_module);
+        bench_real.root_module.addOptions("build_options", deps.build_options);
         bench_real.root_module.addOptions("test_options", bench_real_options);
         link_sqlite(bench_real);
         const bench_run = b.addRunArtifact(bench_real);
@@ -793,6 +871,10 @@ pub fn build(b: *std.Build) void {
         bench_step.dependOn(&bench_run.step);
     }
 }
+
+// =====================================================================
+// CI orchestration helpers (ported from TB's `build_ci`).
+// =====================================================================
 
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.
 /// Invokes build steps as subprocesses so each has its own exit code.
