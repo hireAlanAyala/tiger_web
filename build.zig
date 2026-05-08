@@ -379,6 +379,31 @@ pub fn build(b: *std.Build) void {
     // so @embedFile can find the platform-specific shm.node binary.
     const native_addon_step = build_native_addon(b);
 
+    // tiger_web module — public API root for binaries that live outside
+    // src/ (focus.zig at repo root, because @embedFile of packages/* +
+    // templates/* requires it inside Zig's package boundary). Same pattern
+    // as TigerBeetle's `vsr` module rooted at `src/vsr.zig` and hoisted to
+    // `build()` for sharing across artifacts.
+    //
+    // Today consumed only by `focus`. Phase 3 of `runtime-topology.md`
+    // folds focus into tiger-web's subcommands; the merged tiger-web
+    // binary will consume this module too. Hoisting now means Phase 3
+    // doesn't have to refactor module ownership. Built with focus_options
+    // because focus is its only consumer pre-merge; will rebuild with
+    // unified options post-merge if needed.
+    const tiger_web_module = b.createModule(.{
+        .root_source_file = b.path("src/tiger_web.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    tiger_web_module.addImport("stdx", stdx_module);
+    tiger_web_module.addOptions("build_options", focus_options);
+    // tiger_web re-exports storage.zig which @cImports sqlite3_zig.h;
+    // the module compiles separately from its consumers so it needs
+    // its own include path + libc link.
+    tiger_web_module.addIncludePath(b.path("src/vendor/sqlite3"));
+    tiger_web_module.link_libc = true;
+
     // --- Artifacts ---
     //
     // Each builder takes two anonymous structs: `steps` (subset of declared
@@ -431,6 +456,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
         .build_options = focus_options,
+        .tiger_web_module = tiger_web_module,
         .native_addon_step = native_addon_step,
     });
     build_zig_sidecar(b, .{
@@ -690,6 +716,7 @@ fn build_focus(
         optimize: std.builtin.OptimizeMode,
         stdx_module: *std.Build.Module,
         build_options: *std.Build.Step.Options,
+        tiger_web_module: *std.Build.Module,
         native_addon_step: *std.Build.Step,
     },
 ) void {
@@ -701,27 +728,7 @@ fn build_focus(
     });
     focus_exe.root_module.addImport("stdx", options.stdx_module);
     focus_exe.root_module.addOptions("build_options", options.build_options);
-
-    // tiger_web module — public API root for binaries that live
-    // outside src/ (focus.zig at repo root, because @embedFile of
-    // packages/* + templates/* requires it inside Zig's package
-    // boundary). Same pattern as TigerBeetle's `vsr` module rooted
-    // at `src/vsr.zig`: a single re-export hub that holds the
-    // public surface; cross-tree binaries reach in via
-    // `@import("tiger_web").X` rather than relative paths.
-    const tiger_web_module = b.createModule(.{
-        .root_source_file = b.path("src/tiger_web.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-    });
-    tiger_web_module.addImport("stdx", options.stdx_module);
-    tiger_web_module.addOptions("build_options", options.build_options);
-    // tiger_web re-exports storage.zig which @cImports sqlite3_zig.h;
-    // the module compiles separately from focus_exe so it needs its
-    // own include path + libc link.
-    tiger_web_module.addIncludePath(b.path("src/vendor/sqlite3"));
-    tiger_web_module.link_libc = true;
-    focus_exe.root_module.addImport("tiger_web", tiger_web_module);
+    focus_exe.root_module.addImport("tiger_web", options.tiger_web_module);
 
     focus_exe.step.dependOn(options.native_addon_step);
     link_sqlite(focus_exe);
@@ -837,125 +844,84 @@ fn build_unit_tests(
     },
 ) void {
     // Pure modules — no libc, no sqlite.
-    for ([_][]const u8{
+    add_module_tests(b, steps.unit_test, options, .pure, &.{
         "src/message.zig",
         "src/framework/message_pool.zig",
         "src/framework/multiversion.zig",
         "src/wal_test.zig",
         "src/annotation_scanner.zig",
         "src/supervisor.zig",
-    }) |mod| {
-        const unit_test = b.addTest(.{
-            .root_source_file = b.path(mod),
-            .target = options.target,
-            .optimize = options.optimize,
-        });
-        unit_test.root_module.addImport("stdx", options.stdx_module);
-        unit_test.root_module.addOptions("build_options", options.build_options);
-        const run_unit_test = b.addRunArtifact(unit_test);
-        run_unit_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-        steps.unit_test.dependOn(&run_unit_test.step);
-    }
+    });
 
-    // libc-only modules (Linux-only: io/linux.zig, message_bus.zig,
-    // worker_dispatch.zig, worker_integration_test.zig).
-    if (options.target.result.os.tag == .linux) {
-        for ([_][]const u8{
-            "src/framework/message_bus.zig",
-            "src/framework/io/linux.zig",
-            "src/framework/worker_dispatch.zig",
-            "src/worker_integration_test.zig",
-        }) |mod| {
-            const unit_test = b.addTest(.{
-                .root_source_file = b.path(mod),
-                .target = options.target,
-                .optimize = options.optimize,
-            });
-            unit_test.root_module.addImport("stdx", options.stdx_module);
-            unit_test.root_module.addOptions("build_options", options.build_options);
-            unit_test.linkLibC();
-            const run_ut = b.addRunArtifact(unit_test);
-            run_ut.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-            steps.unit_test.dependOn(&run_ut.step);
-        }
-    }
-
-    // libc + sqlite modules.
-    for ([_][]const u8{
-        "src/storage.zig",
-        "src/replay.zig",
-        "src/state_machine_test.zig",
-    }) |mod| {
-        const unit_test = b.addTest(.{
-            .root_source_file = b.path(mod),
-            .target = options.target,
-            .optimize = options.optimize,
-        });
-        unit_test.root_module.addImport("stdx", options.stdx_module);
-        unit_test.root_module.addOptions("build_options", options.build_options);
-        link_sqlite(unit_test);
-        const run_ut = b.addRunArtifact(unit_test);
-        run_ut.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-        steps.unit_test.dependOn(&run_ut.step);
-    }
-
-    // Framework unit tests (no sqlite, no libc).
-    for ([_][]const u8{
+    // Framework modules — no sqlite, no libc.
+    add_module_tests(b, steps.unit_test, options, .pure, &.{
         "src/framework/http.zig",
         "src/framework/marks.zig",
         "src/framework/time.zig",
         "src/framework/auth.zig",
         "src/framework/checksum.zig",
         "src/framework/parse.zig",
-    }) |mod| {
-        const unit_test = b.addTest(.{
+    });
+
+    // libc-only modules (Linux-only: io/linux.zig, message_bus.zig,
+    // worker_dispatch.zig, worker_integration_test.zig).
+    if (options.target.result.os.tag == .linux) {
+        add_module_tests(b, steps.unit_test, options, .libc, &.{
+            "src/framework/message_bus.zig",
+            "src/framework/io/linux.zig",
+            "src/framework/worker_dispatch.zig",
+            "src/worker_integration_test.zig",
+        });
+    }
+
+    // Trace engine + event tests (libc-only, all platforms).
+    add_module_tests(b, steps.unit_test, options, .libc, &.{
+        "src/trace_event.zig",
+        "src/trace.zig",
+    });
+
+    // libc + sqlite modules (storage / state-machine).
+    add_module_tests(b, steps.unit_test, options, .sqlite, &.{
+        "src/storage.zig",
+        "src/replay.zig",
+        "src/state_machine_test.zig",
+    });
+
+    // Shell + scripts tests (pure — no libc, no sqlite).
+    add_module_tests(b, steps.unit_test, options, .pure, &.{
+        "src/shell.zig",
+        "src/scripts.zig",
+    });
+}
+
+/// Helper: add a batch of unit tests sharing a single linkage profile.
+/// Used by `build_unit_tests` to deduplicate the per-module loop body.
+/// Each test is a separate `b.addTest()` artifact with its own
+/// `addRunArtifact` step, all attached to `unit_test_step`.
+fn add_module_tests(
+    b: *std.Build,
+    unit_test_step: *std.Build.Step,
+    options: anytype,
+    linkage: enum { pure, libc, sqlite },
+    modules: []const []const u8,
+) void {
+    for (modules) |mod| {
+        const t = b.addTest(.{
             .root_source_file = b.path(mod),
             .target = options.target,
             .optimize = options.optimize,
         });
-        unit_test.root_module.addImport("stdx", options.stdx_module);
-        unit_test.root_module.addOptions("build_options", options.build_options);
-        const run_fw_test = b.addRunArtifact(unit_test);
-        run_fw_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-        steps.unit_test.dependOn(&run_fw_test.step);
+        t.root_module.addImport("stdx", options.stdx_module);
+        t.root_module.addOptions("build_options", options.build_options);
+        switch (linkage) {
+            .pure => {},
+            .libc => t.linkLibC(),
+            .sqlite => link_sqlite(t),
+        }
+        const run = b.addRunArtifact(t);
+        run.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+        unit_test_step.dependOn(&run.step);
     }
-
-    // Trace engine + event tests (libc-only).
-    for ([_][]const u8{ "src/trace_event.zig", "src/trace.zig" }) |trace_file| {
-        const trace_test = b.addTest(.{
-            .root_source_file = b.path(trace_file),
-            .target = options.target,
-            .optimize = options.optimize,
-        });
-        trace_test.root_module.addImport("stdx", options.stdx_module);
-        trace_test.root_module.addOptions("build_options", options.build_options);
-        trace_test.linkLibC();
-        const run_trace_test = b.addRunArtifact(trace_test);
-        steps.unit_test.dependOn(&run_trace_test.step);
-    }
-
-    // Shell + scripts tests.
-    const shell_test = b.addTest(.{
-        .root_source_file = b.path("src/shell.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-    });
-    shell_test.root_module.addImport("stdx", options.stdx_module);
-    shell_test.root_module.addOptions("build_options", options.build_options);
-    const run_shell_test = b.addRunArtifact(shell_test);
-    run_shell_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    steps.unit_test.dependOn(&run_shell_test.step);
-
-    const scripts_test = b.addTest(.{
-        .root_source_file = b.path("src/scripts.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-    });
-    scripts_test.root_module.addImport("stdx", options.stdx_module);
-    scripts_test.root_module.addOptions("build_options", options.build_options);
-    const run_scripts_test = b.addRunArtifact(scripts_test);
-    run_scripts_test.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    steps.unit_test.dependOn(&run_scripts_test.step);
 }
 
 /// Produces `zig-out/bin/tiger-unit-test`, the kcov-attachable
