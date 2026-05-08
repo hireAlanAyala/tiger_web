@@ -349,6 +349,32 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// most one slot's completion is in flight at a time.
         commit_dispatch_completed: bool = false,
 
+        // --- Sidecar dispatch state (substep 2.3b migration) ---
+        // Server-owned identifiers + mutation-ordering watermark for
+        // the unified pipeline. Currently coexist with sidecar_dispatch's
+        // copies during the migration window; the deletion checklist
+        // removes the dispatcher's copies once on_frame is fully rewired.
+
+        /// Monotonic SHM CALL request_id counter. Was on
+        /// `sidecar_dispatch.next_request_id` — moves to server so
+        /// `on_frame` can look up by request_id directly against
+        /// `pipeline_slots`. Substep 2.3c widens to u64.
+        sidecar_next_request_id: u32 = 1,
+
+        /// Monotonic sequence counter for mutation-order tracking.
+        /// Was on `sidecar_dispatch.next_sequence`.
+        sidecar_next_sequence: u32 = 1,
+
+        /// Write-boundary watermark — highest sequence number whose
+        /// writes have committed. Prefetch for sequence S can proceed
+        /// once `last_committed_mutation_seq >= prior mutations` (i.e.,
+        /// `pending_mutation_count == 0` or `lowest_pending_mutation_seq > S`).
+        /// Was on `sidecar_dispatch`; moves to server because mutation
+        /// ordering is server-wide, not per-dispatcher.
+        sidecar_last_committed_mutation_seq: u32 = 0,
+        sidecar_pending_mutation_count: u32 = 0,
+        sidecar_lowest_pending_mutation_seq: u32 = std.math.maxInt(u32),
+
         /// Per-slot handlers — domain dispatch (native or sidecar).
         /// Each handler instance owns its per-request state and, for
         /// sidecar, its paired client pointer. Zero-size for native
