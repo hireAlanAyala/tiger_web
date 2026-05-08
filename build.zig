@@ -350,6 +350,11 @@ pub fn build(b: *std.Build) void {
     // Keeps the public step surface visible at-a-glance, instead of scattered
     // across builder functions.
     const steps = .{
+        // `install` is the default-install step (`b.getInstallStep()`).
+        // Threaded explicitly through builders that install artifacts so
+        // the dependency is visible at each call site, matching TB's
+        // pattern at `tigerbeetle/build.zig:209-212`.
+        .install = b.getInstallStep(),
         .run = b.step("run", "Run the server"),
         .check = b.step("check", "Check if the main exe compiles"),
         .replay = b.step("replay", "Run the replay tool"),
@@ -410,7 +415,7 @@ pub fn build(b: *std.Build) void {
     // steps it populates) and `options` (shared deps). Matches TB's pattern
     // at tigerbeetle/build.zig:690-711, 1094-1135. No named SharedDeps type;
     // each builder's signature documents what it needs.
-    const exe = build_tiger_web(b, .{ .run = steps.run }, .{
+    const exe = build_tiger_web(b, .{ .install = steps.install, .run = steps.run }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -422,7 +427,7 @@ pub fn build(b: *std.Build) void {
         .stdx_module = stdx_module,
         .build_options = main_options,
     });
-    build_replay(b, .{ .replay = steps.replay }, .{
+    build_replay(b, .{ .install = steps.install, .replay = steps.replay }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -442,7 +447,11 @@ pub fn build(b: *std.Build) void {
     });
     build_fuzz(
         b,
-        .{ .fuzz = steps.fuzz, .fuzz_build = steps.fuzz_build },
+        .{
+            .install = steps.install,
+            .fuzz = steps.fuzz,
+            .fuzz_build = steps.fuzz_build,
+        },
         .{
             .target = target,
             .optimize = optimize,
@@ -451,7 +460,7 @@ pub fn build(b: *std.Build) void {
             .print_exe = print_exe,
         },
     );
-    build_focus(b, .{ .focus = steps.focus }, .{
+    build_focus(b, .{ .install = steps.install, .focus = steps.focus }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -459,17 +468,20 @@ pub fn build(b: *std.Build) void {
         .tiger_web_module = tiger_web_module,
         .native_addon_step = native_addon_step,
     });
-    build_zig_sidecar(b, .{
+    build_zig_sidecar(b, .{ .install = steps.install }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
     });
-    const scripts_exe = build_scripts(b, .{ .scripts = steps.scripts }, .{
+    const scripts_exe = build_scripts(b, .{
+        .install = steps.install,
+        .scripts = steps.scripts,
+    }, .{
         .target = target,
         .stdx_module = stdx_module,
         .build_options = main_options,
     });
-    build_scanner(b, .{ .scan = steps.scan }, .{
+    build_scanner(b, .{ .install = steps.install, .scan = steps.scan }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -497,7 +509,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
     });
-    build_integration_tests(b, .{ .test_integration = steps.test_integration }, .{
+    build_integration_tests(b, .{
+        .install = steps.install,
+        .test_integration = steps.test_integration,
+    }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -535,10 +550,10 @@ pub fn build(b: *std.Build) void {
 // centralize C linking either.
 // =====================================================================
 
-/// Main tiger-web binary + populates `run` step.
+/// Main tiger-web binary + populates `install` and `run` steps.
 fn build_tiger_web(
     b: *std.Build,
-    steps: struct { run: *std.Build.Step },
+    steps: struct { install: *std.Build.Step, run: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -555,10 +570,10 @@ fn build_tiger_web(
     exe.root_module.addImport("stdx", options.stdx_module);
     exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(exe);
-    b.installArtifact(exe);
+    steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.step.dependOn(steps.install);
     if (b.args) |args| run_cmd.addArgs(args);
     steps.run.dependOn(&run_cmd.step);
 
@@ -590,10 +605,10 @@ fn build_check(
     steps.check.dependOn(&check_exe.step);
 }
 
-/// `tiger-replay` binary + populates `replay` step.
+/// `tiger-replay` binary + populates `install` and `replay` steps.
 fn build_replay(
     b: *std.Build,
-    steps: struct { replay: *std.Build.Step },
+    steps: struct { install: *std.Build.Step, replay: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -610,10 +625,10 @@ fn build_replay(
     replay_exe.root_module.addImport("stdx", options.stdx_module);
     replay_exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(replay_exe);
-    b.installArtifact(replay_exe);
+    steps.install.dependOn(&b.addInstallArtifact(replay_exe, .{}).step);
 
     const replay_cmd = b.addRunArtifact(replay_exe);
-    replay_cmd.step.dependOn(b.getInstallStep());
+    replay_cmd.step.dependOn(steps.install);
     if (b.args) |args| replay_cmd.addArgs(args);
     steps.replay.dependOn(&replay_cmd.step);
 }
@@ -674,7 +689,11 @@ fn build_sidecar_sim(
 /// runtime.
 fn build_fuzz(
     b: *std.Build,
-    steps: struct { fuzz: *std.Build.Step, fuzz_build: *std.Build.Step },
+    steps: struct {
+        install: *std.Build.Step,
+        fuzz: *std.Build.Step,
+        fuzz_build: *std.Build.Step,
+    },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -692,10 +711,10 @@ fn build_fuzz(
     fuzz_exe.root_module.addImport("stdx", options.stdx_module);
     fuzz_exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(fuzz_exe);
-    b.installArtifact(fuzz_exe);
+    steps.install.dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
 
     const fuzz_cmd = b.addRunArtifact(fuzz_exe);
-    fuzz_cmd.step.dependOn(b.getInstallStep());
+    fuzz_cmd.step.dependOn(steps.install);
     if (b.args) |args| fuzz_cmd.addArgs(args);
     steps.fuzz.dependOn(&fuzz_cmd.step);
 
@@ -710,7 +729,7 @@ fn build_fuzz(
 /// for now we extract as-is.
 fn build_focus(
     b: *std.Build,
-    steps: struct { focus: *std.Build.Step },
+    steps: struct { install: *std.Build.Step, focus: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -732,10 +751,10 @@ fn build_focus(
 
     focus_exe.step.dependOn(options.native_addon_step);
     link_sqlite(focus_exe);
-    b.installArtifact(focus_exe);
+    steps.install.dependOn(&b.addInstallArtifact(focus_exe, .{}).step);
 
     const focus_cmd = b.addRunArtifact(focus_exe);
-    focus_cmd.step.dependOn(b.getInstallStep());
+    focus_cmd.step.dependOn(steps.install);
     if (b.args) |args| focus_cmd.addArgs(args);
     steps.focus.dependOn(&focus_cmd.step);
 }
@@ -746,6 +765,7 @@ fn build_focus(
 /// only stdx + protocol primitives).
 fn build_zig_sidecar(
     b: *std.Build,
+    steps: struct { install: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -761,14 +781,14 @@ fn build_zig_sidecar(
     // Allow imports from the root (protocol.zig, message.zig).
     exe.root_module.addImport("stdx", options.stdx_module);
     link_sqlite(exe);
-    b.installArtifact(exe);
+    steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 }
 
 /// `tiger-scripts` binary + populates `scripts` step. Always Debug —
 /// CI orchestration; perf irrelevant. Returned for use by build_ci().
 fn build_scripts(
     b: *std.Build,
-    steps: struct { scripts: *std.Build.Step },
+    steps: struct { install: *std.Build.Step, scripts: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         stdx_module: *std.Build.Module,
@@ -783,10 +803,10 @@ fn build_scripts(
     });
     exe.root_module.addImport("stdx", options.stdx_module);
     exe.root_module.addOptions("build_options", options.build_options);
-    b.installArtifact(exe);
+    steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const cmd = b.addRunArtifact(exe);
-    cmd.step.dependOn(b.getInstallStep());
+    cmd.step.dependOn(steps.install);
     cmd.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     if (b.args) |args| cmd.addArgs(args);
     steps.scripts.dependOn(&cmd.step);
@@ -797,7 +817,7 @@ fn build_scripts(
 /// `annotation-scanner` binary + populates `scan` step.
 fn build_scanner(
     b: *std.Build,
-    steps: struct { scan: *std.Build.Step },
+    steps: struct { install: *std.Build.Step, scan: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -811,7 +831,7 @@ fn build_scanner(
         .optimize = options.optimize,
     });
     exe.root_module.addImport("stdx", options.stdx_module);
-    b.installArtifact(exe);
+    steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const cmd = b.addRunArtifact(exe);
     if (b.args) |args| {
@@ -1027,7 +1047,10 @@ fn build_tidy(
 /// that belongs in `src/sim.zig` and `src/state_machine_tests.zig`.
 fn build_integration_tests(
     b: *std.Build,
-    steps: struct { test_integration: *std.Build.Step },
+    steps: struct {
+        install: *std.Build.Step,
+        test_integration: *std.Build.Step,
+    },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -1049,7 +1072,7 @@ fn build_integration_tests(
 
     const run_integration_tests = b.addRunArtifact(integration_tests);
     run_integration_tests.has_side_effects = true;
-    run_integration_tests.step.dependOn(b.getInstallStep());
+    run_integration_tests.step.dependOn(steps.install);
 
     steps.test_integration.dependOn(&run_integration_tests.step);
 }
