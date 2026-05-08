@@ -557,7 +557,7 @@ today (~15 sites; `grep` confirmed):
 
 | File | Touch type | Notes |
 |---|---|---|
-| `build.zig` | drop option | Remove `sidecar`, `sidecar-count`, `pipeline-slots` user flags. `pipeline_slots = 4` constant. |
+| `build.zig` | drop options | Remove `sidecar`, `sidecar-count`, `pipeline-slots` user flags AND `skip_native_routes` (dual of the same dichotomy). `pipeline_slots = 4` constant. |
 | `src/app.zig` | simplify `HandlersForType` | No comptime select; always returns native handlers type. Add `has_sidecar_handlers` comptime bool from manifest. |
 | `src/main.zig` | startup branching | `if (App.sidecar_enabled)` → `if (App.has_sidecar_handlers)` for sidecar wiring. |
 | `src/framework/server.zig` | comptime types always live | `SidecarBus`, `ShmBus`, `ShmDispatch` always non-void. Conditional spawning becomes runtime check. |
@@ -568,56 +568,82 @@ today (~15 sites; `grep` confirmed):
 
 ### Substepped migration (each substep = one commit; gates green)
 
+Audit-corrected substep order (2026-05-08): the previous 5-substep
+plan separated "extend dispatch arms" (substep 2) from "drop
+-Dsidecar" (substep 3). That ordering creates an unbuildable
+intermediate state for any manifest with `runtime=.sidecar` entries:
+substep 2's new sidecar arms reference `sidecar_dispatch`, which
+calls into `ShmDispatch`/`SidecarBus` — types that are `void` when
+`-Dsidecar=false`. Compile fails. The substeps are now coupled
+honestly into 4 commits.
+
 **Substep 1 — codegen emits `runtime_for_op`** (~1 hr)
-- Extend `emit_routes_zig` (or wherever handlers.generated.zig is
-  emitted) to write `runtime_for_op(comptime op: Operation) Runtime`
-  with one `.X => .native|.sidecar` arm per operation.
+- Extend the scanner's manifest-to-Zig codegen to write
+  `runtime_for_op(comptime op: Operation) Runtime` with one
+  `.X => .native|.sidecar` arm per operation. Free function in
+  `handlers.generated.zig` (matches TB's
+  `state_machine.zig:709 from_operation` shape; no `EnumArray` since
+  TB uses plain comptime functions for enum-keyed comptime data
+  derivation, not `EnumArray` for static lookup).
 - Sourced from `LanguageAdapter.runtime` per annotation, validated by
   the cross-handler-runtime check from Phase 1b.
-- No consumers yet — function exists, unused.
+- No consumers yet — function exists, unused. Zig drops unused pub
+  fns silently; tidy.zig has no dead-code lint that fires.
 - Gates: all four green (no behavior change).
 
-**Substep 2 — extend `dispatch_*` arms with comptime runtime branch**
-(~2-3 hrs)
-- Update `dispatch_prefetch` / `dispatch_execute` / `dispatch_render`
-  in `handlers.generated.zig` to branch on
-  `comptime runtime_for_op(comptime_op)`.
-- Native arm: existing code path (`H.prefetch(...)`, etc.).
-- Sidecar arm: route to existing `sidecar_dispatch` (already exists
-  in `src/sidecar_dispatch.zig`) — just call it from the new
-  comptime-branch site.
-- Compiles in both modes today (`-Dsidecar=true` and `false`)
-  because both code paths exist; the comptime branch is eliminated
-  by the compiler per operation.
-- Gates: all four green. No behavior change in
-  `-Dsidecar=true` path. In `-Dsidecar=false`, sidecar arms are
-  comptime-eliminated (no operations have `runtime = .sidecar` for
-  native-handler builds).
-
-**Substep 3 — drop `-Dsidecar` build flag** (~1 hr)
-- Remove `sidecar`, `sidecar-count`, `pipeline-slots` options from
-  `build.zig`.
-- Replace `sidecar_enabled` build option with comptime-derived
-  `has_sidecar_handlers` from the manifest.
+**Substep 2 — drop `-Dsidecar`, extend dispatch arms (coupled)** (~3-4 hrs)
+- Single atomic commit because the changes are coupled: extending
+  dispatch arms with sidecar code requires `ShmDispatch`/`SidecarBus`
+  to be non-void, which only happens when `-Dsidecar` is dropped.
+- Drop `sidecar`, `sidecar-count`, `pipeline-slots`,
+  `skip_native_routes` user-facing options from `build.zig`.
 - `pipeline_slots_max = 4` becomes constant in
-  `framework/constants.zig` with documented reasoning.
-- Update `App.HandlersForType` to no-op the comptime select; always
-  return native handlers type.
-- `App.sidecar_enabled` removed; replace with
-  `App.has_sidecar_handlers`.
-- Gates: all four green.
+  `framework/constants.zig`. **Comment style: terse `///` per TB
+  precedent at `tigerbeetle/src/constants.zig:23-28`** — single
+  line declarative; rationale + re-measurement trigger lives in
+  `todo.md`, not the constant comment.
+- `App.HandlersForType` simplifies — always returns native handlers
+  type. `SidecarBus`, `ShmBus`, `ShmDispatch` always non-void.
+- `App.sidecar_enabled` removed; replaced with comptime-derived
+  `App.has_sidecar_handlers` (true if any operation has
+  `runtime = .sidecar` per the manifest).
+- Codegen extension lands: `dispatch_prefetch` / `dispatch_execute`
+  / `dispatch_render` in `handlers.generated.zig` extend each
+  `inline else` arm with a comptime runtime branch following
+  TB's pattern verified at `state_machine.zig:967`:
+  ```zig
+  inline else => |comptime_op| {
+      if (comptime runtime_for_op(comptime_op) == .native) {
+          const H = HandlerModuleType(comptime_op);
+          return H.handle(ctx, db);
+      } else {
+          comptime assert(runtime_for_op(comptime_op) == .sidecar);
+          return sidecar_dispatch(ctx, comptime_op);
+      }
+  }
+  ```
+  The negative-arm comptime assert matches TB's style at
+  `state_machine.zig:973`.
+- Gates: all four green. The committed `src/generated/manifest.json`
+  is all-native; sidecar arms compile but are dead-stripped per-op.
 
-**Substep 4 — conditional sidecar spawn** (~1 hr)
+**Substep 3 — conditional sidecar spawn** (~1 hr)
 - `src/framework/server.zig`'s `wire_sidecar`: only spawn if
   `App.has_sidecar_handlers` (comptime check). Pure-native
   deployments don't spawn.
 - `src/main.zig`'s startup logic same.
 - Gates: all four green.
 
-**Substep 5 — sim adaptations + cleanup** (~half day)
-- `sim_sidecar.zig` comptime assertion changes from
-  `App.sidecar_enabled` to `App.has_sidecar_handlers`.
-- `sim.zig` unchanged (operates on native handlers as before).
+**Substep 4 — sim adaptations + cleanup** (~half day)
+- `sim_sidecar.zig`: replace `comptime assert(App.sidecar_enabled)`
+  with the runtime check
+  `assert_runtime(op, .sidecar)` per resolved-Q4 — expresses test
+  intent (the op this test exercises must be sidecar-routed) rather
+  than build-flag fact. `assert_runtime` is a small helper that
+  consults `runtime_for_op` and asserts equality.
+- `sim.zig` builds against `src/generated/manifest.json` which has
+  `runtime = .native` for all ops; comptime branch eliminates to
+  current behavior. No test changes needed there.
 - Remove dead `if (App.sidecar_enabled)` branches across the
   codebase.
 - Update CLAUDE.md: native vs sidecar dichotomy removed; replaced
@@ -718,25 +744,36 @@ Smaller diffs when one concept changes, easier to grep, clearer mental
 model, less merge conflict surface. Piling concerns into one mega-file
 is the anti-pattern.
 
-### 4. `sim_sidecar.zig`'s assertion — **runtime, against the dispatcher table**
+### 4. `sim_sidecar.zig`'s assertion — **runtime check via `runtime_for_op`**
 
-**Decision:** the current `comptime assert(App.sidecar_enabled)` asserts
-an implementation detail (sidecar code is linked) that becomes
-universally true after consolidation. Replace with a runtime assertion
-expressing the test's actual requirement: the operations under test
-are routed to a sidecar runtime per the codegen output.
+**Decision:** the current `comptime assert(App.sidecar_enabled)`
+asserts an implementation detail (sidecar code is linked) that
+becomes universally true after consolidation. Replace with a runtime
+assertion expressing the test's actual requirement: the operations
+under test are routed to a sidecar runtime per the codegen manifest.
 
 **Shape:**
 
 ```zig
 fn assert_runtime(op: Operation, expected: Runtime) void {
-    const entry = generated.dispatchers[@intFromEnum(op)];
-    assert(entry.runtime == expected);
+    // No dispatcher table — runtime_for_op is the comptime function
+    // codegen emits in handlers.generated.zig (per the comptime-switch
+    // dispatch design, no Dispatcher struct exists).
+    switch (op) {
+        inline else => |comptime_op| assert(
+            runtime_for_op(comptime_op) == expected,
+        ),
+    }
 }
 
 // At sim setup:
 assert_runtime(.list_products, .sidecar);
 ```
+
+The `inline else` is needed because `runtime_for_op` takes a comptime
+operation; the helper turns a runtime `Operation` value into a
+comptime tag for the lookup. Same pattern as TB at
+`state_machine.zig:967`.
 
 Mirror in `sim.zig` for native-runtime tests:
 `assert_runtime(.list_products, .native);`. Express what the test
@@ -789,3 +826,21 @@ requires; don't restate build-time facts.
   `feedback_tb_uses_comptime_switch_not_vtable_for_dispatch.md`.
   Expanded Phase 2 plan added with substepped migration (5 commits,
   each gates-green).
+- **2026-05-08 (later)** — Plan re-audited; 5 issues found:
+  - Substep 2 (extend dispatch arms) and substep 3 (drop -Dsidecar)
+    were separable only with all-native manifest. With any mixed
+    manifest, substep 2's sidecar arms reference void types.
+    **Substeps 2+3 merged** into one atomic commit ("drop -Dsidecar,
+    extend dispatch arms"). Total substeps: 4.
+  - Plan body and resolved-Q4 contradicted on sim_sidecar assertion
+    shape (comptime vs runtime). **Both unified to runtime check via
+    `runtime_for_op`** — expresses test intent, more TB-shape.
+  - `pipeline_slots_max` constant comment was 6-line story; **trimmed
+    to terse `///` per TB precedent** at
+    `tigerbeetle/src/constants.zig:23-28`. Rationale lives in todo.md.
+  - `skip_native_routes` build flag missed in substep 3's removals.
+    **Added.**
+  - `runtime_for_op` shape: kept as free function (matches TB's
+    `from_operation` precedent at `state_machine.zig:709`); explicitly
+    rejected `EnumArray` form since TB doesn't use that for comptime-
+    derived enum-keyed data.
