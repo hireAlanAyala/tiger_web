@@ -15,7 +15,8 @@ pub const Route = struct {
     handler: type,
 };
 
-pub const routes = [_]Route{};
+pub const routes = [_]Route{
+};
 
 // Comptime assertions — validate routes that exist.
 // Exhaustiveness (every operation has a route) is NOT checked here —
