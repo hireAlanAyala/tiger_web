@@ -244,6 +244,13 @@ pub fn build(b: *std.Build) void {
         "sidecar-count",
         "Number of sidecar connections (default 1)",
     ) orelse 1;
+    // 4 concurrent in-flight requests is the default for both native
+    // and sidecar modes. Back-of-envelope: at 5k–50k req/s with
+    // 10–50 µs per request, ~4 requests are in-flight at peak under
+    // the framework's typical web workload (one slot busy on prefetch
+    // IO, one on handle, one on render, one accept-side). Sidecar
+    // deployments override via -Dpipeline-slots= when their handler
+    // latency profile differs.
     const pipeline_slots: u8 = b.option(
         u8,
         "pipeline-slots",

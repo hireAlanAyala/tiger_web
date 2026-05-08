@@ -232,14 +232,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// recursion when a callback fires
         /// `commit_dispatch_resume(slot_b)` mid-`commit_dispatch(slot_a)`.
         /// Per Decision A in `docs/plans/runtime-topology.md`.
-        dispatch_entered: bool = false,
+        commit_dispatch_entered: bool = false,
         /// True if this dispatch finished a request (rendered response
-        /// or unmapped error). Set by completion paths; consumed by
-        /// commit_dispatch's defer to decide whether to eager-drain a
-        /// suspended connection. Busy/error resets must NOT set this
-        /// (the just-suspended connection would be drained back in
-        /// and recurse under sustained-fault tests).
-        dispatch_completed: bool = false,
+        /// or unmapped error). Set by completion paths; cleared in
+        /// `commit_dispatch`'s defer after the eager-drain decision
+        /// is made. Busy/error resets must NOT set this — the just-
+        /// suspended connection would be drained back in and recurse
+        /// under sustained-fault tests.
+        ///
+        /// Symmetric with `commit_dispatch_entered`: set at the
+        /// completion site, cleared in defer. The defer asserts the
+        /// slot reached idle when it was set, providing the pair
+        /// invariant against the set sites.
+        commit_dispatch_completed: bool = false,
 
         /// Per-slot handlers — domain dispatch (native or sidecar).
         /// Each handler instance owns its per-request state and, for
@@ -1526,7 +1531,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Invariant: wake_handle_waiters runs between dispatches, so
             // we should not be mid-dispatch when waking. Server-level
             // guard per Decision A.
-            assert(!server.dispatch_entered);
+            assert(!server.commit_dispatch_entered);
             for (&server.pipeline_slots) |*slot| {
                 // Same lock-contention non-determinism as execute_shm_writes
                 // — explicit because reviewers naturally read this as "if
@@ -1593,42 +1598,54 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// lives; the helpers are leaf logic.
         ///
         /// TB pattern: bounded loop. Forward-advancing stages × 2
-        /// iterations for safety, with headroom for substep 2.3's
-        /// added stages (`handle_pending`, `execute_writes`):
+        /// iterations for safety:
         ///
-        ///   bound = (advancing_stages_max × 2) + small_safety
-        ///         = (6 × 2) + 0
-        ///         = 12
+        ///   bound = advancing_stages_max × 2
+        ///         = 4 × 2
+        ///         = 8
         ///
         /// `.idle` and `.handle_wait` exit immediately and never
         /// consume an iteration. If the loop ever exceeds the bound
         /// it means a helper made a backward jump or an infinite
-        /// cycle — crash (`unreachable`).
+        /// cycle — crash (`unreachable`). Substep 2.3 will bump this
+        /// atomically when it adds `handle_pending` + `execute_writes`.
         ///
         /// **Server-level re-entrancy guard** per Decision A
-        /// (`docs/plans/runtime-topology.md`): `server.dispatch_entered`
-        /// is asserted false at entry, set true for the body, cleared
-        /// on exit. Mirrors TB's `commit_dispatch_entered` at
-        /// `vsr/replica.zig:448, 4371-4372`.
+        /// (`docs/plans/runtime-topology.md`):
+        /// `server.commit_dispatch_entered` is asserted false at
+        /// entry, set true for the body, cleared on exit. Mirrors TB
+        /// at `vsr/replica.zig:448, 4371-4372`.
+        ///
+        /// `commit_dispatch_completed` is symmetric with `_entered`:
+        /// asserted false at entry (prior dispatch must have consumed
+        /// and cleared it), set true at completion sites, cleared in
+        /// defer after the eager-drain decision is made. The defer
+        /// pair-asserts `slot.stage == .idle` — pair invariant against
+        /// the set sites which call `pipeline_reset`.
         fn commit_dispatch(server: *Server, slot: *PipelineSlot) void {
-            assert(!server.dispatch_entered);
-            server.dispatch_entered = true;
-            server.dispatch_completed = false;
+            assert(!server.commit_dispatch_entered);
+            assert(!server.commit_dispatch_completed);
+            server.commit_dispatch_entered = true;
             defer {
-                server.dispatch_entered = false;
+                server.commit_dispatch_entered = false;
                 // Decision A: drain runs after the guard clears so
-                // try_dispatch's recursive commit_dispatch call is safe.
-                // Drain only on completion — busy/error paths suspend
-                // the connection mid-dispatch; draining would pull it
-                // straight back and recurse forever under sustained
-                // faults.
-                if (server.dispatch_completed) {
-                    server.dispatch_completed = false;
+                // try_dispatch's recursive commit_dispatch call is
+                // safe. Drain only on completion — busy/error paths
+                // suspend the connection mid-dispatch; draining
+                // would pull it straight back and recurse forever
+                // under sustained faults.
+                if (server.commit_dispatch_completed) {
+                    // Pair-assert against the set sites: completion
+                    // paths call pipeline_reset which leaves the
+                    // slot idle. If a set site forgot to reset,
+                    // this catches it.
+                    assert(slot.stage == .idle);
+                    server.commit_dispatch_completed = false;
                     server.drain_suspended_after_dispatch();
                 }
             }
 
-            for (0..12) |_| {
+            for (0..8) |_| {
                 const advance = switch (slot.stage) {
                     .idle, .handle_wait => return,
                     .route => server.commit_route(slot),
@@ -1649,7 +1666,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// outer dispatch — multiple suspended connections drain
         /// across successive top-level dispatches, not via recursion.
         fn drain_suspended_after_dispatch(server: *Server) void {
-            assert(!server.dispatch_entered);
+            assert(!server.commit_dispatch_entered);
             const conn = server.suspended_head orelse return;
             server.suspended_head = conn.active_next;
             if (server.suspended_head == null) server.suspended_tail = null;
@@ -1686,7 +1703,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const resp = unmapped_response(conn);
                 conn.keep_alive = false;
                 conn.set_response(resp.offset, resp.len);
-                server.dispatch_completed = true;
+                server.commit_dispatch_completed = true;
                 server.pipeline_reset(slot);
                 return false;
             };
@@ -1942,7 +1959,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             conn.keep_alive = commit_result.response.keep_alive;
             conn.set_response(commit_result.response.offset, commit_result.response.len);
 
-            server.dispatch_completed = true;
+            server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
         }
 
@@ -1969,13 +1986,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.reset();
             // Post: the slot is idle and available to find_free_slot.
             assert(slot.stage == .idle);
-
-            // Eager suspended-drain (low-latency: avoids one tick of
-            // ~10ms wait for the next request) was previously called
-            // here directly. Per Decision A's server-level
-            // `dispatch_entered` guard, it now lives in
-            // `commit_dispatch`'s defer (where the guard is cleared)
-            // to prevent cross-slot cascade re-entry.
+            // Eager suspended-drain runs from `commit_dispatch`'s
+            // defer (per Decision A — server-level guard cleared
+            // there).
         }
 
         // =============================================================
@@ -2437,7 +2450,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // dispatch_entered is server-level (Decision A); set/cleared
             // by commit_dispatch's defer. After tick returns, we must
             // not be mid-dispatch.
-            assert(!server.dispatch_entered);
+            assert(!server.commit_dispatch_entered);
             var active_slots: u32 = 0;
             for (&server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) {
