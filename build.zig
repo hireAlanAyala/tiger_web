@@ -740,18 +740,21 @@ pub fn build(b: *std.Build) void {
     //   - smoke: small inputs, silent, assert_budget fires. Part of unit-test.
     //   - real:  large inputs, prints. Part of `zig build bench`.
     //
-    // Pipeline-tier benches (state_machine) need sqlite; primitive-tier
-    // benches (aegis_checksum, ...) don't. Adding a new bench file:
-    // append to `bench_sources` below.
-    const BenchSrc = struct { path: []const u8, needs_sqlite: bool };
-    const bench_sources = [_]BenchSrc{
-        .{ .path = "src/state_machine_benchmark.zig", .needs_sqlite = true },
-        .{ .path = "src/aegis_checksum_benchmark.zig", .needs_sqlite = false },
-        .{ .path = "src/crc_frame_benchmark.zig", .needs_sqlite = false },
-        .{ .path = "src/hmac_session_benchmark.zig", .needs_sqlite = false },
-        .{ .path = "src/wal_parse_benchmark.zig", .needs_sqlite = false },
-        .{ .path = "src/route_match_benchmark.zig", .needs_sqlite = false },
-        .{ .path = "src/dispatch_indirection_benchmark.zig", .needs_sqlite = false },
+    // SQLite is linked into every bench artifact uniformly, matching all
+    // other artifacts in this build. Primitive benches (aegis_checksum,
+    // crc_frame, etc.) don't import storage today, but the framework will
+    // use SQLite for persistent internal state (replay state, audit logs,
+    // rate limiting, idempotency keys) — bundling it everywhere keeps build
+    // configuration uniform and avoids "I forgot to flip the flag" gotchas.
+    // TB-shape: one binary, same dependencies everywhere; no "lite" variants.
+    const bench_sources = [_][]const u8{
+        "src/state_machine_benchmark.zig",
+        "src/aegis_checksum_benchmark.zig",
+        "src/crc_frame_benchmark.zig",
+        "src/hmac_session_benchmark.zig",
+        "src/wal_parse_benchmark.zig",
+        "src/route_match_benchmark.zig",
+        "src/dispatch_indirection_benchmark.zig",
     };
 
     const bench_smoke_options = b.addOptions();
@@ -764,27 +767,27 @@ pub fn build(b: *std.Build) void {
 
     for (bench_sources) |src| {
         const bench_smoke = b.addTest(.{
-            .root_source_file = b.path(src.path),
+            .root_source_file = b.path(src),
             .target = target,
             .optimize = optimize,
         });
         bench_smoke.root_module.addImport("stdx", stdx_module);
         bench_smoke.root_module.addOptions("build_options", build_options);
         bench_smoke.root_module.addOptions("test_options", bench_smoke_options);
-        if (src.needs_sqlite) link_sqlite(bench_smoke);
+        link_sqlite(bench_smoke);
         const run_bench_smoke = b.addRunArtifact(bench_smoke);
         run_bench_smoke.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
         unit_test_step.dependOn(&run_bench_smoke.step);
 
         const bench_real = b.addTest(.{
-            .root_source_file = b.path(src.path),
+            .root_source_file = b.path(src),
             .target = target,
             .optimize = optimize,
         });
         bench_real.root_module.addImport("stdx", stdx_module);
         bench_real.root_module.addOptions("build_options", build_options);
         bench_real.root_module.addOptions("test_options", bench_real_options);
-        if (src.needs_sqlite) link_sqlite(bench_real);
+        link_sqlite(bench_real);
         const bench_run = b.addRunArtifact(bench_real);
         bench_run.has_side_effects = true;
         bench_step.dependOn(&bench_run.step);
