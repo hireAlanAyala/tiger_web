@@ -625,20 +625,90 @@ locked in. Researched against TigerBeetle's source; each resolves to
 a TB-1:1 primitive. Recorded here so substep 2.2/2.3 implementation
 doesn't re-litigate them.
 
-**Q1 — Heterogeneous slot state for sidecar ops: extend `PrefetchCache` union, don't drop to `void`.**
+**Q1 — Heterogeneous slot state for sidecar ops: stage-encoded validity on a comptime-conditional struct field, NOT an extended `PrefetchCache` union.** *(revised 2026-05-08 after primitive review)*
 
-TB precedent: `state_machine.zig:562-590` `PrefetchContext` is a
-tagged union over operation-specific contexts
-(`AccountsGroove.PrefetchContext`,
-`TransfersGroove.PrefetchContext`, etc.) with `@unionInit` on
-transition and `@fieldParentPtr` to recover parent in callbacks.
-This is exactly our `PrefetchCache` shape
-(`handlers.generated.zig:89`).
+The original Q1 answer cited TB's `PrefetchContext` as precedent for
+extending `PrefetchCache` codegen with a sidecar variant. Re-review
+found that's the wrong precedent:
 
-**Decision:** sidecar ops get a union variant carrying parsed row
-bytes (`[]u8` slice into slot-owned buffer), not the current
-`void`. Codegen emits the variant per sidecar op. One typed union
-covers both runtimes; no untyped buffer escape hatch.
+- **`PrefetchContext` is heterogeneous BY DESIGN** — each variant
+  is a *different type* (`AccountsGroove.PrefetchContext` vs
+  `TransfersGroove.PrefetchContext`) corresponding to genuinely
+  different IO shapes. Tiger-web's sidecar state is **homogeneous**:
+  every sidecar op has the *same* shape (route_buf, handle_buf,
+  parsed status, html range). Emitting N identical variants through
+  codegen is union abuse — the op tag in `msg.operation` already
+  enumerates them; we'd be wrapping it in a redundant tag.
+- **Putting 14KB of buffer in a tagged union variant has three
+  pathologies**: pure-native deployments pay union-max-size memory
+  for never-used buffers; slices stored inside a union variant
+  break on assignment because the storage moves; default-init costs
+  14KB of zero-fill per variant transition (1.4GB/s at 100k RPS).
+  Each pathology requires a workaround.
+- **The right precedent is Decision Q4** in this same plan:
+  *"handle_lock ownership is stage-encoded, no boolean field."*
+  Stage already discriminates ownership and validity. Sidecar-vs-
+  native data validity is the same kind of invariant — encoded in
+  `slot.stage`, not in a second tag.
+
+**Decision:** add a `sidecar: SidecarSlot` field to `PipelineSlot`
+where `SidecarSlot` is a **comptime-conditional struct** (zero size
+when `!App.has_sidecar_handlers`, real fields otherwise). Validity
+of `slot.cache` (native) vs `slot.sidecar` (sidecar) is encoded in
+`slot.stage`, asserted at use sites via pair assertions per the
+existing discipline overlay.
+
+```zig
+const PipelineSlot = struct {
+    stage: CommitStage = .idle,
+    // ... existing fields ...
+    cache: ?Handlers.Cache = null,        // native prefetch (existing)
+    sidecar: SidecarSlot = .{},            // comptime-conditional
+};
+
+const SidecarSlot = if (App.has_sidecar_handlers) struct {
+    request_id: u64 = 0,
+    operation: Operation = .root,
+    // ... scalar metadata ...
+    route_buf: [route_result_max]u8 = undefined,
+    handle_buf: [handle_result_max]u8 = undefined,
+    handle_writes_offset: u16 = 0, handle_writes_len: u16 = 0,
+    // ... offset pairs, no stored slices ...
+
+    pub fn handle_writes(self: *const SidecarSlot) []const u8 {
+        return self.handle_buf[self.handle_writes_offset..][0..self.handle_writes_len];
+    }
+    // accessors for handle_dispatches, html
+} else struct {};
+```
+
+Why this resolves the pathologies:
+- **Pure-native:** `SidecarSlot = struct {}` is zero-sized; per-slot
+  cost is unchanged from today.
+- **Slice safety:** `handle_buf` lives at a stable address inside
+  `PipelineSlot` (which lives in the fixed `pipeline_slots`
+  array). Offsets+lengths in struct fields, slices computed by
+  accessor methods on demand.
+- **No init cost:** buffers stay `undefined` between requests; only
+  scalar fields are reset; parse paths overwrite. No 14KB
+  zero-fill per transition.
+
+**No codegen change.** `PrefetchCache` keeps emitting `void` for
+sidecar ops. `SidecarSlot` is hand-written framework code.
+
+**Pair assertions encode mutual exclusion** at use sites (TB pattern):
+```zig
+fn commit_render_native(slot: *PipelineSlot) bool {
+    assert(slot.stage == .render);
+    assert(slot.cache != null);
+    // use slot.cache
+}
+fn commit_render_sidecar(slot: *PipelineSlot) bool {
+    assert(slot.stage == .render);
+    assert(slot.sidecar.handle_len > 0);
+    // use slot.sidecar.handle_writes() etc.
+}
+```
 
 **Q2 — Render output buffer ownership: per-connection `conn.send_buf`, not per-slot.**
 
@@ -940,10 +1010,12 @@ in one of three places:
 | Entry field | Lands in |
 |---|---|
 | `stage` | absorbed into extended `CommitStage` |
-| `operation`, `msg`, `request_id`, `connection`, `pending_since`, `is_mutation` | already on `PipelineSlot` (or trivially added) |
-| `route_buf`, `handle_buf`, `html` | new sidecar variant of `PrefetchCache` (per Q1) |
+| `connection`, `pending_since` | already on `PipelineSlot` |
+| `request_id`, `sequence`, `operation`, `msg`, `is_mutation`, `worker_completes_op`, `body_len` | `PipelineSlot.sidecar` (new comptime-conditional `SidecarSlot` field per revised Q1) |
+| `route_buf`, `handle_buf` | `PipelineSlot.sidecar` — buffers at stable addresses |
+| parsed handle-result fields (status, session_action, write_count, dispatch_count) | `PipelineSlot.sidecar` |
+| slice fields (`handle_writes`, `handle_dispatches`, `html`) | replaced by offset+length pairs in `PipelineSlot.sidecar` + accessor methods (slice safety per revised Q1) |
 | `last_committed_mutation_seq`, `pending_mutation_count`, `lowest_pending_mutation_seq` | move to `Server` struct (one global watermark; FIFO ordering for `handle_wait` is a server-wide property, not per-slot) |
-| parsed handle-result fields (status, write_count, dispatch_count) | new sidecar variant of `PrefetchCache` (per Q1) |
 
 **`CommitStage` extension.** Extend the enum with:
 - `handle_pending` — sidecar slot awaiting RESULT after CALL sent
@@ -1248,6 +1320,22 @@ requires; don't restate build-time facts.
     `from_operation` precedent at `state_machine.zig:709`); explicitly
     rejected `EnumArray` form since TB doesn't use that for comptime-
     derived enum-keyed data.
+- **2026-05-08 (Q1 revised — primitive review before substep 2.3)** —
+  Pre-implementation review of substep 2.3 found Q1's original
+  answer (extend `PrefetchCache` codegen with sidecar variant) was
+  the wrong primitive. PrefetchContext is heterogeneous-by-design
+  (per-groove different types); sidecar state is homogeneous (same
+  shape every op). Wrapping it in a tagged union variant introduces
+  three pathologies (pure-native memory regression, slice
+  invalidation in union storage, 14KB zero-fill per transition).
+  Each requires a workaround.
+  Right precedent is Q4 itself: stage-encoded validity. Sidecar
+  state lives in a comptime-conditional `SidecarSlot` field on
+  `PipelineSlot` (zero-size in pure-native deployments). Validity
+  encoded in `slot.stage`, mutual exclusion via pair assertions at
+  use sites. No codegen change. Buffers at stable addresses; slices
+  computed via accessor methods from offset+length integer fields.
+  Q1 rewritten; substep 2.3 state-migration table updated.
 - **2026-05-08 (round-4 audit + fixes)** — TB-perspective re-audit
   surfaced 8 findings; 4 fixed in plan, 4 absorbed into substep
   bodies:
