@@ -172,6 +172,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// + accessor methods compute slices on demand against the
         /// stable buffer (avoids slice invalidation that would break a
         /// tagged-union storage model).
+        // TODO(2.4): swap `App.sidecar_enabled` for `App.has_sidecar_handlers`
+        // once substep 2.4 introduces the manifest-derived predicate. The
+        // current build flag is the proxy during the migration window.
         const SidecarSlot = if (App.sidecar_enabled) struct {
             const sidecar_consts = struct {
                 const msg_mod = @import("../message.zig");
