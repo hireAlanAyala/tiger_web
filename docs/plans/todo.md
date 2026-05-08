@@ -228,6 +228,72 @@
 
    **Estimated:** 1-2 days (locate TB fixtures + wire the fuzzers).
 
+20. **Sim primitive for framework users — exercise their handler functions**
+   The framework's correctness promise is "TigerBeetle-style sim coverage
+   of user handlers." Today, that promise holds for native Zig handlers
+   (sim.zig drives full handler `route`/`prefetch`/`handle`/`render`
+   under PRNG-driven IO fault injection via `io.inject_post` /
+   `io.inject_get`). For TS-sidecar handlers, no equivalent exists —
+   `sim_sidecar.zig` is a Zig stub that fabricates RESULT frames
+   ("hardcoded responses — tests the framework pipeline, not handler
+   logic" per its own header). TS handler bodies never execute under sim.
+
+   **Architectural insight:** determinism doesn't depend on sidecar
+   runtime internals. It comes from the framework's tick dispatch
+   (deterministic, seeded) treating each sidecar invocation as a pure
+   function: `(input, db_view) → (output, write_queue)`. Writes are
+   serialized via WAL regardless of sidecar. So V8's GC pauses,
+   scheduler interleaving, and JIT timing only affect *speed*, not
+   *output determinism* for pure handlers. Real V8 in sim is correct;
+   the cost is wall-clock seed throughput, not correctness.
+
+   **Plan:** ship a sim primitive that framework users invoke from
+   their own test files to exercise their handler functions through the
+   real framework + sidecar (or native) stack.
+
+   Shape (rough — design when concrete):
+   ```zig
+   // For native Zig handler authors:
+   const sim = @import("tigerweb/sim");
+   var rig = try sim.Rig.init(.{ .seed = 12345 });
+   defer rig.deinit();
+   try rig.post("/products", "{...}");
+   const resp = try rig.run_until_response(.{ .max_ticks = 500 });
+   try expectEqual(resp.status, 200);
+   ```
+   ```ts
+   // For TS handler authors:
+   import { Rig } from "tigerweb-node/sim";
+   const rig = await Rig.init({ seed: 12345 });
+   await rig.post("/products", JSON.stringify({...}));
+   const resp = await rig.runUntilResponse({ maxTicks: 500 });
+   expect(resp.status).toBe(200);
+   ```
+
+   The TS rig spawns a real sidecar in-process (or as a subprocess) and
+   drives it via the same framework dispatch as production. PRNG-driven
+   fault injection is opt-in (`{ faults: { recv: 0.01 } }`).
+
+   Two test categories that result, both deterministic for pure
+   handlers:
+   - Fast/stub: existing sim_sidecar.zig stub for framework-pipeline
+     bugs, thousands of seeds per second.
+   - Real-runtime: real V8/native execution, slower per seed, catches
+     handler logic bugs and integration mismatches.
+
+   **Trigger:** before promoting framework usability beyond internal
+   reference apps. Once users outside the repo write handlers, the
+   correctness primitive needs to be available to them. Specifically:
+   - Phase 7 cut prep (the v0.1.0 cut should ship with the sim
+     primitive available to the first external user)
+   - Or: when documenting "TigerBeetle correctness for your handlers"
+     becomes a marketing claim, the primitive must exist to back it.
+
+   **Estimated:** 3-5 days. The Zig-side rig is an extraction of
+   sim.zig's existing harness; the TS-side rig is new work on top of
+   tigerweb-node's package. Real-sidecar spawning under sim
+   (instead of the stub) is the main new code path.
+
 14. **Delete dead protocol code** — DONE
    Protocol frame functions already deleted in prior session.
    `io.readable()`, async `accept()`, and SimIO/TestIO equivalents

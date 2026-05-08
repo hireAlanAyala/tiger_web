@@ -751,6 +751,7 @@ pub fn build(b: *std.Build) void {
         .{ .path = "src/hmac_session_benchmark.zig", .needs_sqlite = false },
         .{ .path = "src/wal_parse_benchmark.zig", .needs_sqlite = false },
         .{ .path = "src/route_match_benchmark.zig", .needs_sqlite = false },
+        .{ .path = "src/dispatch_indirection_benchmark.zig", .needs_sqlite = false },
     };
 
     const bench_smoke_options = b.addOptions();
