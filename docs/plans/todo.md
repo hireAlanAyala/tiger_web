@@ -132,34 +132,10 @@
    AdminSocket struct + trace toggle logic inline in main.zig.
    Fine for one command. Extract when a second admin command is added.
 
-21. **build.zig: extract per-artifact builder functions** — TB-shape refactor
-   Today: monolithic `build()` does everything inline. ~10+ artifacts
-   (tiger-web, focus, replay, fuzz, scripts, sim, sidecar_sim, bench
-   loop, unit_test, zig-sidecar) all created in one function.
-
-   TB pattern (verified in tigerbeetle/build.zig:209-222, 690-711,
-   1094-1135): main `build()` is a thin orchestrator that creates
-   shared modules + options ONCE, then delegates to per-artifact
-   builder functions like `build_tigerbeetle_executable()`,
-   `build_vopr()`, each taking a struct of shared dependencies.
-
-   **Plan:**
-   - `build_tiger_web(b, .{ stdx_module, build_options, target, mode })`
-   - `build_focus(b, .{ ... })` (or `build_cli` post-merge)
-   - `build_fuzz(b, .{ ... })`
-   - `build_replay(b, .{ ... })`
-   - `build_bench_loop(b, .{ ... })`
-   - etc.
-   - Inline linking stays per-builder (TB doesn't centralize linkLibC)
-
-   **Trigger:** when build.zig touches in flight slow down due to its
-   size, OR before adding new artifacts (the next polyglot adapter
-   builder, the eventual `build_python_sidecar` etc.). The Phase 2-3
-   runtime-topology work doesn't strictly require this refactor — but
-   if Phase 2 grows the build.zig further, file the refactor as a
-   prerequisite.
-
-   **Estimated:** 1-2 hours.
+21. **build.zig: extract per-artifact builder functions** — DONE / promoted
+   Promoted to Phase 0b of `docs/plans/runtime-topology.md` as a
+   prerequisite. Phase 2 wiring needs a clean orchestrator to land in
+   instead of a monolithic `build()`. See plan for full scope.
 
 17. **Cut v0.1.0 release** — DEFERRED (was Phase 7 of release.md)
    All release-engineering primitives landed (Phases 0-6 + 5d of release.md,

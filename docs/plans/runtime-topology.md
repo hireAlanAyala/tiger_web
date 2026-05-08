@@ -10,6 +10,12 @@ table at runtime. **Closes out the brand fragmentation** (`focus` binary
 disappears) and **the comptime split** (`-Dsidecar=true|false` flag is
 removed) in one architectural commit.
 
+**Prerequisites land first** (Phases 0a + 0b): SQLite bundling discipline
+(framework storage primitive, plugin substrate ready) and per-artifact
+builder functions in `build.zig` (match TB's orchestration pattern, so
+Phase 2's new wiring lands in clean per-builder functions instead of
+adding to a monolithic `build()`).
+
 Deferred subsystems (multi-runtime supervisor, cross-runtime dispatch,
 per-runtime resource limits) are filed as separate plans triggered by
 real demand.
@@ -162,6 +168,75 @@ explicit triggers — implement when concrete demand surfaces:
   a single-runtime non-issue).
 
 ## Phase breakdown
+
+### Phase 0a — SQLite bundling discipline ✅ landed
+
+**Goal:** establish "framework's bundled storage primitive" — SQLite is
+always linked into every artifact, no opt-in flags, no "lite" build
+variants. Lays groundwork for plugin storage substrate (plugins target
+ONE known SQLite version) and persistent framework internals (replay
+state per Phase 2 of roadmap_v1, audit logs, rate-limiting, idempotency).
+
+**Done in commit `b04ab1f`:**
+
+- Dropped `needs_sqlite` flag on bench sources (was the lone outlier
+  with conditional linking)
+- Bench loop now calls `link_sqlite()` uniformly like every other
+  artifact site
+- TB-shape pattern verified: per-artifact inline linking matches TB's
+  per-site `linkLibC()` pattern (no abstraction layer over C linking,
+  per `tigerbeetle/build.zig` survey)
+
+**Mitigations for the version-coupling concern** (filed as future-design
+items, not in scope here):
+
+- Plugin storage API will abstract SQLite types (plugins see typed
+  framework wrapper, not raw `sqlite3*`). Trigger: plugin system design.
+- CHANGELOG documents SQLite version per release. Trigger: first cut.
+- Build-from-source escape hatch (`-Dsqlite-source=path`) for users
+  needing a specific SQLite. Trigger: real demand.
+
+### Phase 0b — extract per-artifact builder functions (TB-shape) (~1-2 hrs)
+
+**Goal:** match TB's `build()` orchestration pattern. Today our `build()`
+is monolithic (~10+ artifacts created inline in one function). TB's
+`build()` is a thin orchestrator that creates shared modules + options
+ONCE, then delegates to per-artifact builder functions.
+
+**TB precedent** (verified in `tigerbeetle/build.zig`):
+
+- `build_tigerbeetle_executable(b, .{ vsr_module, vsr_options, target,
+  mode })` (lines 690-711)
+- `build_vopr(b, .{ stdx_module, vsr_options_test, target, mode, ... })`
+  (lines 1094-1135)
+- `build_vortex()`, `build_tb_client()`, etc. — same struct-of-deps
+  pattern
+- Modules created once in `build()`, passed everywhere
+- Inline `linkLibC()` per builder (not centralized)
+
+**Work:**
+
+- Extract `build_tiger_web(b, opts)` for the main `tiger-web` exe
+- `build_focus(b, opts)` for the `focus` exe (will become CLI subcommand
+  in Phase 3, but for now extract as-is)
+- `build_replay(b, opts)`, `build_fuzz(b, opts)`, `build_zig_sidecar(b, opts)`
+- `build_bench_loop(b, opts)` for the bench source loop
+- `build_unit_test_loop(b, opts)` for unit-test sources
+- Main `build()` becomes a thin orchestrator: create `stdx_module`,
+  `build_options`, etc., then call each builder
+- `link_sqlite()` calls stay inline within each builder (TB-shape)
+- Each builder takes a struct of shared deps; no global state
+
+**Why this is a prereq, not deferred:**
+
+Phase 2 will add config parsing, runtime dispatcher wiring, codegen
+pipeline integration. If `build()` is already 600+ lines, Phase 2's
+additions land in a bigger mess. Refactoring first means Phase 2's
+new artifact / module wiring can land in clean per-builder functions.
+
+**Done when:** `build()` reads as a thin orchestrator; each artifact
+has its own builder function; all four CI gates green; no behavior
+change.
 
 ### Phase 1a — `pipeline_slots_max` measurement: **deferred post-Phase-2**
 
@@ -416,3 +491,13 @@ requires; don't restate build-time facts.
   dispatcher-table consumption. Codegen → per-concept file
   (`dispatch.generated.zig`). Sim assertions → runtime checks against
   dispatcher table, not comptime build-flag.
+- **2026-05-07 (later still)** — Phase 1a measurement attempted; not
+  tractable in current architecture (native locked at 1 slot; sidecar
+  setup requires supervisor wiring). Deferred post-Phase-2 with trigger.
+  Set `pipeline_slots_max = 4` with documented reasoning.
+- **2026-05-07 (later still)** — Phase 0a/0b prerequisites added.
+  Phase 0a (SQLite bundling discipline) landed in commit `b04ab1f`
+  before this plan was finalized; reframed as foundational Phase 0a.
+  Phase 0b (build.zig per-artifact builder functions) brought forward
+  from todo.md item 21 — Phase 2's wiring needs a clean orchestrator
+  to land in. Both prerequisites must complete before Phase 1b begins.
