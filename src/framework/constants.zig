@@ -52,8 +52,11 @@ comptime {
 /// Number of concurrent pipeline slots. Decoupled from sidecar_count
 /// to allow N slots sharing M connections (N >= M). With async
 /// multiplexing, one TS process handles many concurrent requests.
-/// Native handlers (no sidecar) use 1 slot (synchronous).
-pub const pipeline_slots_max: u8 = if (sidecar_enabled) build_options.pipeline_slots else 1;
+/// Native handlers also benefit: substep 2.2 of
+/// `docs/plans/runtime-topology.md` unlocked native pipelining
+/// (was hardcoded at 1; the staged commit_dispatch loop already
+/// supports N).
+pub const pipeline_slots_max: u8 = build_options.pipeline_slots;
 
 comptime {
     assert(pipeline_slots_max >= 1);

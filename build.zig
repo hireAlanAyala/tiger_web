@@ -247,8 +247,8 @@ pub fn build(b: *std.Build) void {
     const pipeline_slots: u8 = b.option(
         u8,
         "pipeline-slots",
-        "Number of concurrent pipeline slots (default = sidecar-count)",
-    ) orelse sidecar_count;
+        "Number of concurrent pipeline slots (default 4)",
+    ) orelse 4;
     // Match TigerBeetle's `build.zig` config_verify pattern. Default OFF in
     // ReleaseSafe and ReleaseFast, ON in Debug; opt in via -Dconfig_verify=true
     // for fuzz/sim runs that want the paranoia checks active. This is the
