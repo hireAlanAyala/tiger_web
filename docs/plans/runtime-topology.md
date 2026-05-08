@@ -1055,6 +1055,9 @@ in one of three places:
   (Decision Q4: stage-encoded `handle_lock` ownership)
 - `route_prefetch_pending` — 2-RT slot awaiting route+prefetch
   RESULT
+- `execute_route_prefetch` — 2-RT slot has SQL declarations from
+  sidecar; framework runs them, builds rows, sends handle_render
+  CALL → transitions to `handle_pending`
 - `execute_writes` — sidecar slot has parsed RESULT and needs
   framework to apply writes (Decision C's new stage helper)
 

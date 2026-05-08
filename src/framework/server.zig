@@ -152,7 +152,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             handle_wait, // Waiting for handle_lock (another slot writing)
             handle_pending, // Sidecar: awaiting handle_render RESULT
             route_prefetch_pending, // 2-RT sidecar: awaiting route+prefetch RESULT
-            execute_writes, // Sidecar: framework applies parsed writes
+            // 2-RT sidecar: framework runs declared prefetch SQL + sends handle_render CALL.
+            execute_route_prefetch,
+            execute_writes, // Sidecar: framework applies parsed handle writes (post-handle_pending)
             render, // Render HTML + encode response
         };
 
@@ -1762,9 +1764,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .route => server.commit_route(slot),
                     .prefetch => server.commit_prefetch(slot),
                     .handle => server.commit_handle(slot),
-                    // Substep 2.3 stages — wired in the migration commit.
+                    // Substep 2.3b stages — wired in the migration commit.
                     // For now these are unreachable because no caller
                     // transitions slot.stage into them yet.
+                    .execute_route_prefetch => unreachable,
                     .execute_writes => unreachable,
                     .render => server.commit_render(slot),
                 };
