@@ -1005,25 +1005,62 @@ Per Decision C: 2 of 4 `commit_*` helpers branch + new
 
 **Sub-commit ordering** (lessons from in-flight implementation):
 
-1. **2.3a — Scaffolding** ✅ landed (`2a837a6` + `dc204e7`).
+1. **2.3a — Scaffolding** ✅ landed (`2a837a6` + `dc204e7` + `6958051`).
    - `SidecarSlot` comptime-conditional struct on `PipelineSlot`
+     (per revised Q1: stage-encoded validity, NOT PrefetchCache
+     extension)
    - `CommitStage` extended with `handle_pending`,
-     `route_prefetch_pending`, `execute_writes`
-   - Loop bound bumped 8 → 12; `execute_writes` arm `unreachable`
+     `route_prefetch_pending`, `execute_route_prefetch`,
+     `execute_writes`
+   - Loop bound bumped 8 → 12; `execute_route_prefetch` and
+     `execute_writes` arms `unreachable` (no producers yet)
    - TODO(2.4) for `sidecar_enabled` → `has_sidecar_handlers`
-2. **2.3b — Migration** (next, atomic Zig-only).
+2. **2.3b prep** ✅ landed (`bbe12bc` + `2bcbf53`).
+   - Server-level state fields: `sidecar_next_request_id` (u32 today,
+     u64 in 2.3c), `sidecar_next_sequence`,
+     `sidecar_last_committed_mutation_seq`,
+     `sidecar_pending_mutation_count`,
+     `sidecar_lowest_pending_mutation_seq`. Coexist with
+     `sidecar_dispatch.zig`'s copies; migration commit removes
+     dispatcher's copies.
+   - `commit_dispatch_resume(server, slot)` primitive with TB
+     assert-and-resume shape. Comptime self-ref satisfies tidy
+     until on_frame's slot-based rewrite calls it.
+3. **2.3b migration** (next, atomic Zig-only).
    - Fold sidecar_dispatch Entry state → `PipelineSlot.sidecar`
-   - Add `commit_dispatch_resume` + `commit_execute_writes` (with
-     callers — closes round-5 audit F1/F2)
-   - Comptime branches in `commit_handle`, `commit_render`
+     (uses field accessors `handle_writes()`, `handle_dispatches()`,
+     `html()` per revised Q1's offset+length pattern)
+   - Add `commit_execute_writes(server, slot)` and
+     `commit_execute_route_prefetch(server, slot)` — translate
+     existing `execute_shm_writes` and `process_route_prefetch_complete`
+     bodies from entry-based to slot-based
+   - Wire those + `commit_dispatch_resume` callers (replaces
+     `unreachable` arms; removes 2.3a's comptime self-ref + closes
+     round-5 audit F1)
+   - Comptime branches in `commit_handle`, `commit_render` — native
+     arm unchanged; sidecar arm sends CALL/copies html
    - Pair assertions on `slot.sidecar.*` reads gated by allowed
-     stages (closes audit F2)
-   - Reground loop bound formula to operational invariant
-     (closes audit F3)
-   - Rewire `on_frame` → `commit_dispatch_resume(slot)`
+     stages (`handle_pending`/`execute_writes`/`render` etc) — closes
+     audit F2
+   - Reground loop bound formula to operational invariant — closes
+     audit F3
+   - Rewire `shm_on_frame` → parse RESULT into slot.sidecar.* via
+     migrated `parse_combined_result`/`parse_route_prefetch_result`,
+     then `commit_dispatch_resume(server, slot)`
+   - Add `find_slot_by_request_id(server, request_id)` (replaces
+     dispatcher's `find_entry_by_request_id`)
+   - Replace `slot.* = .{}` reset with explicit `reset()` method
+     that doesn't memset 14KB of buffer
    - Delete: `try_shm_dispatch`, `process_shm_completions`,
-     sidecar_dispatch.zig's `Entry`/`Stage`/`advance`/
-     `find_entry_by_request_id`/`render_buf`
+     `encode_shm_response`, `process_route_prefetch_complete`,
+     `execute_shm_writes`, sidecar_dispatch.zig's `Entry`/`Stage`/
+     `advance`/`on_frame`/`acquire_entry`/`release_entry`/
+     `write_committed`/`cancel_entry`/`reset_all`/`count_active`/
+     `any_pending`/`find_entry_by_request_id`/
+     `recompute_lowest_pending_mutation`/`invariants`/`render_buf`
+   - Keep in sidecar_dispatch.zig: `send_call`,
+     `build_handle_render_frame`, the parse functions migrated to
+     take `*SidecarSlot`
 3. **2.3c — Wire widening** (separate commit, Zig + TS + C).
    - `request_id` u32 → u64 per Decision B. Touches
      `protocol.zig` (signatures + ~10 test fixtures with offsets
@@ -1063,8 +1100,8 @@ in one of three places:
 
 Stage graph per shape:
 - Native: `idle → route → prefetch → handle → render → done`
-- 1-RT: `idle → route → prefetch → handle_pending → execute_writes → render → done`
-- 2-RT: `idle → route_prefetch_pending → execute_writes → handle_pending → execute_writes → render → done`
+- 1-RT: `idle → route → prefetch → handle (sends CALL) → handle_pending → execute_writes → render → done`
+- 2-RT: `idle → route_prefetch_pending → execute_route_prefetch → handle_pending → execute_writes → render → done`
 
 **Comptime branches per Decision C:**
 - `commit_handle`: native arm runs in-process; sidecar arm sends
@@ -1073,36 +1110,52 @@ Stage graph per shape:
   `conn.send_buf`; sidecar arm copies `entry.html` bytes into
   `conn.send_buf`.
 
-**New stage helper:** `commit_execute_writes(server, slot)` —
-acquires `handle_lock`, applies parsed writes from the sidecar
-variant of `PrefetchCache`, calls `write_committed`, releases lock.
-Runs only for sidecar ops; native runs writes inline in
-`commit_handle`.
+**New stage helpers (per revised Q1, slot-based):**
+- `commit_execute_route_prefetch(server, slot)` — for 2-RT ops.
+  Reads SQL declarations from `slot.sidecar.route_buf`, executes
+  prefetch queries, builds rows, sends handle_render CALL via
+  `start_combined_request(server, slot, ...)`, transitions to
+  `.handle_pending`. Replaces today's `process_route_prefetch_complete`.
+- `commit_execute_writes(server, slot)` — for sidecar ops post-handle.
+  Acquires `handle_lock`, runs parsed writes from
+  `slot.sidecar.handle_writes()`, appends WAL, releases lock,
+  updates mutation watermark on Server, transitions to `.render`.
+  Replaces today's `execute_shm_writes`.
 
-**Wire-protocol change (Decision B):** widen the SHM frame
-`request_id` field from `u32` to `u64`. Update wire-format encoders
-in both `src/protocol.zig` and `packages/ts/src/serde.ts` (or
-equivalent). Native pipeline doesn't care — only the sidecar wire
-format carries this field.
+**Wire-protocol change (Decision B): see substep 2.3c.** Widening
+`request_id` u32 → u64 was originally bundled here; split out
+because protocol.zig's test-fixture offsets cascade and dwarf the
+migration commit. 2.3c is its own atomic commit across Zig + TS + C.
 
-**Deletion checklist (after migration):**
-- [ ] Delete `SidecarDispatch.Entry` struct (`sidecar_dispatch.zig:81-148`)
-- [ ] Delete `SidecarDispatch.Stage` enum (`sidecar_dispatch.zig:66-79`)
-- [ ] Delete `advance()` (`sidecar_dispatch.zig:383`) — replaced by `commit_dispatch`
-- [ ] Delete `find_entry_by_request_id` (`sidecar_dispatch.zig:919`) — slots looked up by `request_id` against `server.pipeline_slots` directly
-- [ ] Delete `try_shm_dispatch` early-return (`server.zig:455-471`) — `commit_dispatch` handles both paths
-- [ ] Rewire `on_frame` to parse RESULT into the slot's `PrefetchCache` sidecar variant, then call `commit_dispatch_resume(server, slot)`
-- [ ] Delete `process_shm_completions` (`server.zig:1022`) — work moves into `commit_execute_writes` driven by stage advance
-- [ ] Delete shared `render_buf` field on `SidecarDispatch` (now `conn.send_buf` per Q2 refinement)
+**Deletion checklist (executed in 2.3b migration commit):**
+- [ ] `SidecarDispatch.Entry` struct (`sidecar_dispatch.zig:81-148`)
+- [ ] `SidecarDispatch.Stage` enum (`sidecar_dispatch.zig:66-79`)
+- [ ] `advance()` (`sidecar_dispatch.zig:383`) — replaced by `commit_dispatch`'s loop
+- [ ] `on_frame()` top-level (`sidecar_dispatch.zig:305`) — server's `shm_on_frame` absorbs
+- [ ] `find_entry_by_request_id` (`sidecar_dispatch.zig:919`) — replaced by server's `find_slot_by_request_id` iterating `pipeline_slots`
+- [ ] `acquire_entry`, `release_entry`, `write_committed`, `cancel_entry`, `reset_all`, `count_active`, `any_pending`, `recompute_lowest_pending_mutation`, `invariants` (sidecar_dispatch.zig)
+- [ ] Mutation watermark fields + `next_request_id` + `next_sequence` on `SidecarDispatch` — replaced by server-level fields (already landed `bbe12bc`)
+- [ ] `dispatch_entered` field on `SidecarDispatch` — server has `commit_dispatch_entered`
+- [ ] `render_buf` field (`sidecar_dispatch.zig:176`) — Q2 refinement uses per-connection `conn.send_buf`
+- [ ] `try_shm_dispatch` (`server.zig:607`) — `commit_dispatch` handles both transports
+- [ ] `try_dispatch_1rt` (`server.zig:675`) — body inlines into `commit_handle`'s sidecar arm or absorbs as helper taking slot
+- [ ] `process_shm_completions` (`server.zig:1175`) — work moves into stage helpers driven by `commit_dispatch`
+- [ ] `process_route_prefetch_complete` — replaced by `commit_execute_route_prefetch`
+- [ ] `execute_shm_writes` — replaced by `commit_execute_writes`
+- [ ] `encode_shm_response` (`server.zig:1308`) — logic moves into `commit_render`'s sidecar arm
+- [ ] `commit_dispatch_resume`'s comptime self-ref (added in `2bcbf53`) — removed when caller lands
 
 **`pipeline_reset` semantics.** Replace `slot.* = .{}` with an
 explicit `reset(slot)` method that:
-1. Asserts `!slot.dispatch_entered`-equivalent (now server-level)
+1. Asserts `!server.commit_dispatch_entered`-equivalent only at
+   appropriate sites (this is called from inside dispatch by
+   completion paths, so the server-level guard IS held; assert
+   placement matches today)
 2. Asserts the slot does not own `handle_lock` (stage-encoded; per
    Decision Q4, stage must not be `handle`/`handle_pending`/`execute_writes`)
-3. Clears scalars; the `PrefetchCache` union sets to `.null`
-   variant (no buffer memset — buffers are owned by the union variant
-   and reused on next acquire, mirroring sidecar's existing
+3. Clears scalars; sets `slot.sidecar` to its default `.{}` value
+   (zero-cost: scalars reset, buffers stay `undefined` and are
+   overwritten on next acquire per
    `Entry.reset` at `sidecar_dispatch.zig:126`)
 
 **Pair assertions across the new boundary** (per discipline overlay):
