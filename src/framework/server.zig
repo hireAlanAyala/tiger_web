@@ -244,6 +244,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// completion site, cleared in defer. The defer asserts the
         /// slot reached idle when it was set, providing the pair
         /// invariant against the set sites.
+        ///
+        /// One server-level flag for N slots is safe because
+        /// `commit_dispatch_entered` guarantees non-re-entrancy — at
+        /// most one slot's completion is in flight at a time.
         commit_dispatch_completed: bool = false,
 
         /// Per-slot handlers — domain dispatch (native or sidecar).
@@ -1703,6 +1707,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const resp = unmapped_response(conn);
                 conn.keep_alive = false;
                 conn.set_response(resp.offset, resp.len);
+                // Pair assertion: completion sites must be inside a
+                // dispatch (the defer reads commit_dispatch_completed).
+                assert(server.commit_dispatch_entered);
                 server.commit_dispatch_completed = true;
                 server.pipeline_reset(slot);
                 return false;
@@ -1959,6 +1966,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             conn.keep_alive = commit_result.response.keep_alive;
             conn.set_response(commit_result.response.offset, commit_result.response.len);
 
+            // Pair assertion: completion sites must be inside a dispatch
+            // (the defer reads commit_dispatch_completed).
+            assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
         }
@@ -1972,12 +1982,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // .handle is synchronous, completes within the tick. If this
             // fires, the event loop model changed and the lock would leak.
             //
-            // This function IS called from within commit_dispatch (via
-            // encode_and_respond → pipeline_reset), so the server-level
-            // `dispatch_entered` guard (Decision A) is expected to be
-            // true during the call. The loop in commit_dispatch tolerates
-            // this because the caller returns immediately after (the
-            // `return false` from commit_render).
+            // Usually called from within commit_dispatch (via
+            // encode_and_respond → pipeline_reset) with the server-level
+            // `commit_dispatch_entered` guard (Decision A) held. Also
+            // called from `on_connection_close` for slots whose connection
+            // died mid-flight, where no dispatch is in progress.
             const idx = server.slot_index(slot);
             if (server.handle_lock) |lock_holder| {
                 assert(lock_holder != idx);
@@ -2447,9 +2456,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // fields must be consistent. Pair assertion with commit_dispatch
             // which sets them and PipelineSlot.reset() which clears them.
             //
-            // dispatch_entered is server-level (Decision A); set/cleared
-            // by commit_dispatch's defer. After tick returns, we must
-            // not be mid-dispatch.
+            // commit_dispatch_entered is server-level (Decision A);
+            // set/cleared by commit_dispatch's defer. After tick
+            // returns, we must not be mid-dispatch.
             assert(!server.commit_dispatch_entered);
             var active_slots: u32 = 0;
             for (&server.pipeline_slots) |*slot| {
