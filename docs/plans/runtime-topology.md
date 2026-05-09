@@ -1103,12 +1103,16 @@ Stage graph per shape:
 - 1-RT: `idle → route → prefetch → handle (sends CALL) → handle_pending → execute_writes → render → done`
 - 2-RT: `idle → route_prefetch_pending → execute_route_prefetch → handle_pending → execute_writes → render → done`
 
-**Comptime branches per Decision C:**
-- `commit_handle`: native arm runs in-process; sidecar arm sends
-  CALL frame and transitions to `handle_pending`.
+**Comptime branches per Decision C (revised per A/A/A audit
+2026-05-08):**
+- `commit_handle`: native arm runs in-process; sidecar arm collapses
+  to `unreachable` because sidecar slots enter at `.handle_pending`
+  or `.route_prefetch_pending` and skip `.route`/`.prefetch`/`.handle`
+  entirely. Same for `commit_route` and `commit_prefetch`.
 - `commit_render`: native arm calls `handler_render` into
-  `conn.send_buf`; sidecar arm copies `entry.html` bytes into
-  `conn.send_buf`.
+  `conn.send_buf`; sidecar arm copies `slot.sidecar.html()` bytes
+  into `conn.send_buf` (no PipelineResponse materialization). See
+  decision-log entry 2026-05-08 (A/A/A audit) for TB precedents.
 
 **New stage helpers (per revised Q1, slot-based):**
 - `commit_execute_route_prefetch(server, slot)` — for 2-RT ops.
@@ -1346,6 +1350,23 @@ requires; don't restate build-time facts.
 
 ## Update log
 
+- **2026-05-08 (A/A/A audit, substep 2.3b)** — Re-audit before
+  migration commit settled three structural questions. **Q1**: per
+  TB's `commit_start` (vsr/replica.zig:4561), source asymmetry
+  consolidates at the boundary — sidecar slots enter at
+  `.handle_pending`/`.route_prefetch_pending` and skip
+  `.route`/`.prefetch`/`.handle` entirely, so those three helpers
+  stay native-only with `if (App.sidecar_enabled) unreachable;`
+  guards rather than branching. **Q3**: per `execute_op`
+  (vsr/replica.zig:5325), reply bytes write directly into the
+  per-connection send buffer — sidecar's `commit_render` arm copies
+  `slot.sidecar.html()` straight into `conn.send_buf` without
+  materializing a `PipelineResponse`. **Q-A**: tightened
+  `commit_dispatch`'s defer to clear `_entered` only for
+  non-callback-driven exits (`.handle_pending` and
+  `.route_prefetch_pending` keep it set across the async interval,
+  matching TB's `_resume` shape). Plan lines 1106-1111 updated to
+  reflect the unreachable arms.
 - **2026-05-07** — plan written. Phase 1-4 sequence locked in.
   Microbench results integrated. TB-divergence question settled
   (framework concerns; TB doesn't have analog). Single-table-dispatcher

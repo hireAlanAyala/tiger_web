@@ -331,6 +331,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// recursion when a callback fires
         /// `commit_dispatch_resume(slot_b)` mid-`commit_dispatch(slot_a)`.
         /// Per Decision A in `docs/plans/runtime-topology.md`.
+        ///
+        /// True while a dispatch is in progress, INCLUDING across
+        /// the async pending interval until `commit_dispatch_resume`
+        /// clears it. The defer in `commit_dispatch` keeps it set
+        /// for callback-driven pending exits (`.handle_pending`,
+        /// `.route_prefetch_pending`) so the on_frame → resume path
+        /// asserts the invariant correctly. Per A/A/A audit Q-A.
         commit_dispatch_entered: bool = false,
         /// True if this dispatch finished a request (rendered response
         /// or unmapped error). Set by completion paths; cleared in
@@ -1662,15 +1669,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // guard per Decision A.
             assert(!server.commit_dispatch_entered);
             for (&server.pipeline_slots) |*slot| {
-                // Same lock-contention non-determinism as execute_shm_writes
+                // Same lock-contention non-determinism as commit_execute_writes
                 // — explicit because reviewers naturally read this as "if
                 // we lost the lock, drop the work" but actually the slot
-                // stays in handle_wait and re-enters next tick.
+                // stays in handle_wait/execute_writes and re-enters next
+                // tick.
                 stdx.maybe(server.handle_lock != null);
                 if (server.handle_lock != null) return;
-                if (slot.stage == .handle_wait) {
-                    slot.stage = .handle;
-                    server.commit_dispatch(slot);
+                // Per A/A/A audit Q-B: both .handle_wait (native) and
+                // .execute_writes (sidecar) stall on handle_lock. Wake
+                // either; commit_dispatch's loop will retry the
+                // appropriate commit_* helper, which acquires the lock
+                // on entry.
+                switch (slot.stage) {
+                    .handle_wait => {
+                        slot.stage = .handle;
+                        server.commit_dispatch(slot);
+                    },
+                    .execute_writes => {
+                        server.commit_dispatch(slot);
+                    },
+                    else => {},
                 }
             }
         }
@@ -1761,19 +1780,32 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!server.commit_dispatch_completed);
             server.commit_dispatch_entered = true;
             defer {
-                server.commit_dispatch_entered = false;
+                // Per A/A/A audit (Q-A): _entered stays SET across
+                // an async pending interval — `_resume` clears it
+                // before re-entering. Callback-driven pending stages
+                // are `.handle_pending` and `.route_prefetch_pending`.
+                // `.handle_wait` is woken from `wake_handle_waiters`
+                // which calls `commit_dispatch` afresh (not _resume),
+                // so it clears _entered like a normal exit.
+                const callback_pending = slot.stage == .handle_pending or
+                    slot.stage == .route_prefetch_pending;
+                if (!callback_pending) {
+                    server.commit_dispatch_entered = false;
+                }
                 // Decision A: drain runs after the guard clears so
                 // try_dispatch's recursive commit_dispatch call is
                 // safe. Drain only on completion — busy/error paths
                 // suspend the connection mid-dispatch; draining
                 // would pull it straight back and recurse forever
                 // under sustained faults.
-                if (server.commit_dispatch_completed) {
-                    // Pair-assert against the set sites: completion
-                    // paths call pipeline_reset which leaves the
-                    // slot idle. If a set site forgot to reset,
-                    // this catches it.
+                //
+                // When callback_pending is true, the dispatch isn't
+                // truly complete; the request will resume on RESULT
+                // arrival via commit_dispatch_resume. Skip the drain
+                // check.
+                if (!callback_pending and server.commit_dispatch_completed) {
                     assert(slot.stage == .idle);
+                    assert(!server.commit_dispatch_entered);
                     server.commit_dispatch_completed = false;
                     server.drain_suspended_after_dispatch();
                 }
@@ -2629,7 +2661,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (&server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) {
                     active_slots += 1;
-                    assert(slot.connection != null);
+                    // Per A/A/A audit Q-C: worker-completion slots are
+                    // framework-internal; no HTTP connection ever
+                    // existed. They are marked by a non-zero
+                    // worker_completes_op on the sidecar SlotState.
+                    if (App.sidecar_enabled and
+                        slot.sidecar.worker_completes_op != 0)
+                    {
+                        // No connection expected — synthesized by
+                        // process_worker_completions.
+                    } else {
+                        assert(slot.connection != null);
+                    }
                 } else {
                     assert(slot.connection == null);
                     assert(slot.msg == null);
