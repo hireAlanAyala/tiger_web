@@ -115,10 +115,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         })
     else
         void;
-    const ShmDispatch = if (App.sidecar_enabled)
-        @import("../sidecar_dispatch.zig").SidecarDispatchType(ShmBus)
-    else
-        void;
+    // SidecarDispatchType removed in 2.3b-followup-bc. Wire helpers
+    // moved to free functions in sidecar_dispatch.zig
+    // (build_handle_render_frame, send_call). Bus pointer goes
+    // directly to &server.shm_bus.
 
     // Worker dispatch — concurrent CALL/RESULT over a separate SHM region.
     const WorkerDispatch = if (App.sidecar_enabled)
@@ -407,8 +407,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // Sidecar infrastructure — embedded in the Server (TB pattern:
         // Replica embeds MessageBus). Comptime-eliminated when
         // sidecar_enabled = false (void fields, zero bytes).
-        shm_dispatch: if (App.sidecar_enabled) ShmDispatch else void =
-            if (App.sidecar_enabled) .{} else {},
         shm_bus: if (App.sidecar_enabled) ShmBus else void = if (App.sidecar_enabled) .{} else {},
         worker_dispatch: if (App.sidecar_enabled) WorkerDispatch else void =
             if (App.sidecar_enabled) .{} else {},
@@ -779,7 +777,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(msg.operation != .root);
 
             const sd = @import("../sidecar_dispatch.zig");
-            const bus = server.shm_dispatch.bus orelse return false;
+            if (!server.shm_bus.ready) return false;
+            const bus = &server.shm_bus;
             const slot_idx = server.slot_index(slot);
             const slot_buf = bus.get_slot_request_buf(slot_idx) orelse return false;
 
@@ -830,7 +829,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(path.len <= http.max_header_size);
             assert(body.len <= http.body_max);
 
-            const bus = server.shm_dispatch.bus orelse return false;
+            if (!server.shm_bus.ready) return false;
+            const bus = &server.shm_bus;
             const args_max = 1 + 2 + http.max_header_size + 2 + http.body_max;
             var args_buf: [args_max]u8 = undefined;
             var pos: usize = 0;
@@ -852,12 +852,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_next_request_id +%= 1;
             const slot_idx = server.slot_index(slot);
 
-            if (!server.shm_dispatch.send_call(
+            const sd = @import("../sidecar_dispatch.zig");
+            if (!sd.send_call(
+                @TypeOf(bus.*),
                 bus,
+                slot_idx,
                 "route_prefetch",
                 args_buf[0..pos],
                 request_id,
-                slot_idx,
             )) {
                 return false;
             }
@@ -1395,7 +1397,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var shm_name_buf: [64]u8 = undefined;
             const shm_name = std.fmt.bufPrint(&shm_name_buf, "tiger-{d}", .{pid}) catch "tiger-shm";
             try server.shm_bus.create(shm_name, shm_on_frame, @ptrCast(server));
-            server.shm_dispatch.bus = &server.shm_bus;
             server.shm_bus.set_ready();
             log.info("shm transport: {s}", .{shm_name});
             // Worker SHM — separate region for background dispatch.
@@ -1407,7 +1408,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             ) catch "tiger-shm-workers";
             try server.worker_dispatch.create(worker_shm_name);
             log.info("worker shm transport: {s}", .{worker_shm_name});
-            server.shm_dispatch.connection_index = 0;
             try server.sidecar_bus.init_pool(
                 allocator,
                 server.io,
@@ -1429,10 +1429,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 handler.connection_index = @intCast(i % App.sidecar_count);
             }
             server.shm_bus.create_test(shm_on_frame, @ptrCast(server));
-            server.shm_dispatch.bus = &server.shm_bus;
             server.shm_bus.set_ready();
             server.worker_dispatch = WorkerDispatch.init_test();
-            server.shm_dispatch.connection_index = 0;
             try server.sidecar_bus.init_pool(
                 allocator,
                 server.io,
@@ -2645,16 +2643,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_next_request_id +%= 1;
             const slot_idx = server.slot_index(slot);
 
-            const bus = server.shm_dispatch.bus orelse {
+            if (!server.shm_bus.ready) {
                 cancel_slot_with_503(server, slot);
                 return false;
-            };
-            if (!server.shm_dispatch.send_call(
+            }
+            const bus = &server.shm_bus;
+            const sd = @import("../sidecar_dispatch.zig");
+            if (!sd.send_call(
+                @TypeOf(bus.*),
                 bus,
+                slot_idx,
                 "handle_render",
                 args_buf[0..pos],
                 request_id,
-                slot_idx,
             )) {
                 cancel_slot_with_503(server, slot);
                 return false;
