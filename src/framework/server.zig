@@ -1812,11 +1812,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .route => server.commit_route(slot),
                     .prefetch => server.commit_prefetch(slot),
                     .handle => server.commit_handle(slot),
-                    // Substep 2.3b stages — wired in the migration commit.
-                    // For now these are unreachable because no caller
-                    // transitions slot.stage into them yet.
-                    .execute_route_prefetch => unreachable,
-                    .execute_writes => unreachable,
+                    // Sidecar-only stages: gated so the helpers don't
+                    // instantiate in non-sidecar builds (they reference
+                    // slot.sidecar fields that only exist when
+                    // App.sidecar_enabled). Non-sidecar slots cannot
+                    // reach these stages — only the sidecar dispatch
+                    // entry sets them.
+                    .execute_route_prefetch => if (App.sidecar_enabled)
+                        server.commit_execute_route_prefetch(slot)
+                    else
+                        unreachable,
+                    .execute_writes => if (App.sidecar_enabled)
+                        server.commit_execute_writes(slot)
+                    else
+                        unreachable,
                     .render => server.commit_render(slot),
                 };
                 if (!advance) return;
@@ -2079,6 +2088,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// may be in `.render` pending simultaneously.
         fn commit_render(server: *Server, slot: *PipelineSlot) bool {
             assert(slot.stage == .render);
+            if (App.sidecar_enabled) return server.commit_render_sidecar(slot);
             const conn = slot.connection orelse return false;
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
@@ -2845,18 +2855,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         comptime {
-            // TODO(2.3b-3): remove these self-refs once the dispatch
-            // flip wires the new path. See memory entry
-            // feedback_tidy_dead_code_blocks_primitive_first_discipline.
+            // 2.3b-3a: stage helpers (commit_execute_writes,
+            // commit_execute_route_prefetch, commit_render_sidecar)
+            // and downstream helpers are reachable through
+            // commit_dispatch's switch and commit_render's arm.
+            // The parsers + find_slot_by_request_id are still
+            // unreachable until 2.3b-3b wires shm_on_frame.
             if (App.sidecar_enabled) {
                 _ = &parse_combined_result_into_slot;
                 _ = &parse_route_prefetch_result_into_slot;
-                _ = &recompute_sidecar_lowest_pending_mutation;
                 _ = &find_slot_by_request_id;
-                _ = &commit_execute_writes;
-                _ = &commit_execute_route_prefetch;
-                _ = &commit_render_sidecar;
-                _ = &cancel_slot_with_503;
             }
         }
 
