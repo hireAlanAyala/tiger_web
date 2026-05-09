@@ -2466,14 +2466,405 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_lowest_pending_mutation_seq = lowest;
         }
 
+        // =============================================================
+        // Slot-based stage helpers (substep 2.3b-2)
+        //
+        // Translations of execute_shm_writes, process_route_prefetch_complete,
+        // and encode_shm_response onto *PipelineSlot. These are dead code
+        // until 2.3b-3 wires them into the commit_dispatch loop and
+        // shm_on_frame; self-refs at the bottom satisfy tidy.
+        // =============================================================
+
+        /// Find a pipeline slot whose sidecar request_id matches.
+        /// Used by shm_on_frame (post-flip) to route a RESULT to its
+        /// slot. Returns null if no slot is in a callback-pending stage
+        /// with the given request_id.
+        fn find_slot_by_request_id(server: *Server, request_id: u32) ?*PipelineSlot {
+            comptime assert(App.sidecar_enabled);
+            for (&server.pipeline_slots) |*slot| {
+                switch (slot.stage) {
+                    .handle_pending, .route_prefetch_pending => {},
+                    else => continue,
+                }
+                if (slot.sidecar.request_id == request_id) return slot;
+            }
+            return null;
+        }
+
+        /// Execute parsed sidecar writes under handle_lock, append WAL,
+        /// resolve worker dispatches, transition to .render. Mirrors
+        /// today's execute_shm_writes (server.zig). On lock contention,
+        /// stays in .execute_writes — woken by wake_handle_waiters once
+        /// the lock frees (per A/A/A audit Q-B).
+        fn commit_execute_writes(server: *Server, slot: *PipelineSlot) bool {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.stage == .execute_writes);
+            // Lock contention is normal: multiple sidecar slots finishing
+            // their handle phase race for the SQLite write lock. Losing
+            // the race defers commit; the slot stays in .execute_writes
+            // and wake_handle_waiters re-enters once the lock is free.
+            stdx.maybe(server.handle_lock != null);
+            if (server.handle_lock != null) return false;
+
+            const idx = server.slot_index(slot);
+            server.handle_lock = idx;
+
+            const sm = server.state_machine;
+            log.debug(
+                "shm write (slot): mutation={} write_count={d} writes_len={d} dispatches={d}",
+                .{
+                    slot.sidecar.is_mutation,
+                    slot.sidecar.handle_write_count,
+                    slot.sidecar.handle_writes_len,
+                    slot.sidecar.handle_dispatch_count,
+                },
+            );
+            if (slot.sidecar.is_mutation) sm.begin_batch();
+
+            const wal_op_before = if (server.wal) |wal| wal.op else 0;
+            slot_execute_sql_and_wal(server, slot);
+
+            if (slot.sidecar.is_mutation) sm.commit_batch();
+
+            // Update pending index AFTER commit — derived state must
+            // not advance before the transaction is durable.
+            if (slot.sidecar.handle_dispatch_count > 0 and wal_op_before > 0) {
+                server.add_slot_dispatches_to_pending(slot, wal_op_before);
+            }
+            if (slot.sidecar.worker_completes_op != 0) {
+                server.pending_index.resolve(slot.sidecar.worker_completes_op, .completed);
+            }
+            server.handle_lock = null;
+
+            // Mirror SidecarDispatch.write_committed: bump committed seq
+            // + decrement pending count + recompute watermark.
+            if (slot.sidecar.is_mutation) {
+                server.sidecar_last_committed_mutation_seq = @max(
+                    server.sidecar_last_committed_mutation_seq,
+                    slot.sidecar.sequence,
+                );
+                assert(server.sidecar_pending_mutation_count > 0);
+                server.sidecar_pending_mutation_count -= 1;
+                server.recompute_sidecar_lowest_pending_mutation();
+            }
+
+            slot.stage = .render;
+            return true;
+        }
+
+        /// Execute SQL writes + append WAL for a slot. Standalone helper
+        /// to keep commit_execute_writes under the 70-line limit.
+        fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) void {
+            comptime assert(App.sidecar_enabled);
+            assert(server.handle_lock != null);
+            const sm = server.state_machine;
+            const use_recording = slot.sidecar.is_mutation and server.wal != null;
+
+            if (slot.sidecar.handle_write_count > 0) {
+                var write_view = if (use_recording)
+                    Storage.WriteView.init_recording(sm.storage, &server.wal_record_scratch)
+                else
+                    Storage.WriteView.init(sm.storage);
+                execute_parsed_writes(
+                    &write_view,
+                    slot.sidecar.handle_writes(),
+                    slot.sidecar.handle_write_count,
+                );
+
+                if (use_recording) {
+                    const recorded = if (write_view.record_buf) |buf|
+                        buf[0..write_view.record_pos]
+                    else
+                        "";
+                    slot_append_wal(server, slot, recorded, write_view.record_count);
+                }
+            } else if (slot.sidecar.worker_completes_op != 0 and slot.sidecar.is_mutation) {
+                slot_append_wal(server, slot, "", 0);
+            } else if (slot.sidecar.handle_dispatch_count > 0 and slot.sidecar.is_mutation) {
+                slot_append_wal(server, slot, "", 0);
+            }
+        }
+
+        /// Append a WAL entry for a slot. Handles normal writes vs
+        /// worker completions. Mirrors shm_append_wal but reads
+        /// slot.sidecar.* instead of entry.*.
+        fn slot_append_wal(
+            server: *Server,
+            slot: *PipelineSlot,
+            recorded_writes: []const u8,
+            record_count: u8,
+        ) void {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.sidecar.is_mutation);
+            const wal = server.wal orelse return;
+            if (wal.disabled) return;
+            const sm = server.state_machine;
+
+            if (slot.sidecar.worker_completes_op != 0) {
+                assert(slot.sidecar.worker_completes_op < wal.op);
+                wal.append_completion(
+                    slot.sidecar.operation,
+                    sm.now,
+                    recorded_writes,
+                    record_count,
+                    slot.sidecar.worker_completes_op,
+                    &server.wal_scratch,
+                );
+            } else {
+                wal.append_writes(
+                    slot.sidecar.operation,
+                    sm.now,
+                    recorded_writes,
+                    record_count,
+                    slot.sidecar.handle_dispatches(),
+                    slot.sidecar.handle_dispatch_count,
+                    &server.wal_scratch,
+                );
+            }
+        }
+
+        /// Slot-based variant of add_dispatches_to_pending. Iterates
+        /// the dispatches encoded in slot.sidecar.handle_dispatches()
+        /// and inserts them into the pending index.
+        fn add_slot_dispatches_to_pending(
+            server: *Server,
+            slot: *const PipelineSlot,
+            wal_op: u64,
+        ) void {
+            comptime assert(App.sidecar_enabled);
+            assert(wal_op > 0);
+            assert(slot.sidecar.handle_dispatch_count > 0);
+            const pd = @import("pending_dispatch.zig");
+            const dispatches = slot.sidecar.handle_dispatches();
+            var dpos: usize = 0;
+            for (0..slot.sidecar.handle_dispatch_count) |_| {
+                const parsed = pd.parse_one_dispatch(dispatches, &dpos) orelse break;
+                const Operation = @import("../message.zig").Operation;
+                const worker_op = Operation.from_string(parsed.name) orelse {
+                    log.warn(
+                        "unknown worker operation '{s}', dropping dispatch",
+                        .{parsed.name},
+                    );
+                    continue;
+                };
+                var dispatch = pd.PendingDispatch{
+                    .op = wal_op,
+                    .operation = @intFromEnum(worker_op),
+                    .name = undefined,
+                    .name_len = @intCast(parsed.name.len),
+                    .args = undefined,
+                    .args_len = @intCast(parsed.args.len),
+                    .dispatched_at = server.state_machine.now,
+                    .state = .pending,
+                };
+                stdx.copy_disjoint(.exact, u8, dispatch.name[0..parsed.name.len], parsed.name);
+                stdx.copy_disjoint(.exact, u8, dispatch.args[0..parsed.args.len], parsed.args);
+                if (!server.pending_index.add(dispatch)) {
+                    log.warn(
+                        "pending index full or duplicate, dropping dispatch op={d}",
+                        .{wal_op},
+                    );
+                    break;
+                }
+            }
+        }
+
+        /// 2-RT: execute SQL declarations from route_prefetch result,
+        /// serialize row sets, send handle_render CALL. Replaces
+        /// process_route_prefetch_complete + send_handle_render_for_entry.
+        /// Returns false (waits for RESULT — exits dispatch loop).
+        fn commit_execute_route_prefetch(server: *Server, slot: *PipelineSlot) bool {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.stage == .execute_route_prefetch);
+            assert(slot.msg != null);
+            const proto = @import("../protocol.zig");
+            const data = slot.sidecar.route_buf[0..slot.sidecar.route_len];
+
+            var rows_buf: [proto.frame_max]u8 = undefined;
+            var rows_pos: usize = 0;
+            var query_count: u8 = 0;
+            if (data.len > 0) {
+                var pos: usize = 0;
+                query_count = data[pos];
+                pos += 1;
+                for (0..query_count) |_| {
+                    if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) break;
+                }
+            }
+            return server.send_handle_render_for_slot(
+                slot,
+                rows_buf[0..rows_pos],
+                query_count,
+            );
+        }
+
+        /// Send handle_render CALL for a slot whose route+prefetch
+        /// completed. Bumps request_id, sends, transitions to
+        /// .handle_pending. On send failure: synthesize a 503 and
+        /// reset the slot. Returns false in both cases — terminal
+        /// or awaiting callback, the dispatch loop exits either way.
+        fn send_handle_render_for_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            rows_data: []const u8,
+            row_set_count: u8,
+        ) bool {
+            comptime assert(App.sidecar_enabled);
+            const msg = slot.msg.?;
+            assert(msg.operation != .root);
+            const body = msg.body[0..slot.sidecar.body_len];
+
+            // Build combined CALL args inline. Format:
+            // [operation:1][id:16 LE][body_len:2 BE][body]
+            // [row_set_count:1][rows...]
+            const args_max = 1 + 16 + 2 +
+                @import("http.zig").body_max +
+                1 + @import("../protocol.zig").frame_max;
+            var args_buf: [args_max]u8 = undefined;
+            var pos: usize = 0;
+
+            args_buf[pos] = @intFromEnum(msg.operation);
+            pos += 1;
+            std.mem.writeInt(u128, args_buf[pos..][0..16], msg.id, .little);
+            pos += 16;
+            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
+            pos += 2;
+            if (body.len > 0) {
+                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
+                pos += body.len;
+            }
+            args_buf[pos] = row_set_count;
+            pos += 1;
+            if (rows_data.len > 0) {
+                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..rows_data.len], rows_data);
+                pos += rows_data.len;
+            }
+
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+            const slot_idx = server.slot_index(slot);
+
+            const bus = server.shm_dispatch.bus orelse {
+                cancel_slot_with_503(server, slot);
+                return false;
+            };
+            if (!server.shm_dispatch.send_call(
+                bus,
+                "handle_render",
+                args_buf[0..pos],
+                request_id,
+                slot_idx,
+            )) {
+                cancel_slot_with_503(server, slot);
+                return false;
+            }
+            slot.sidecar.request_id = request_id;
+            slot.stage = .handle_pending;
+            return false;
+        }
+
+        /// Cancel a slot with a 503 response. If the slot has no
+        /// connection (worker completion), just reset.
+        fn cancel_slot_with_503(server: *Server, slot: *PipelineSlot) void {
+            comptime assert(App.sidecar_enabled);
+            // Mutation watermark cleanup if slot was a mutation.
+            if (slot.sidecar.is_mutation) {
+                switch (slot.stage) {
+                    .handle_pending,
+                    .route_prefetch_pending,
+                    .execute_route_prefetch,
+                    .execute_writes,
+                    => {
+                        assert(server.sidecar_pending_mutation_count > 0);
+                        server.sidecar_pending_mutation_count -= 1;
+                        server.recompute_sidecar_lowest_pending_mutation();
+                    },
+                    else => {},
+                }
+            }
+            if (slot.connection) |conn| {
+                if (conn.state == .ready) {
+                    const resp = sidecar_unavailable_response(conn);
+                    conn.keep_alive = false;
+                    conn.set_response(resp.offset, resp.len);
+                }
+            }
+            assert(server.commit_dispatch_entered or
+                slot.stage == .handle_pending or
+                slot.stage == .route_prefetch_pending);
+            // commit_dispatch_completed is set by the caller when
+            // appropriate — this helper only handles the response and
+            // mutation watermark; reset is the caller's job to keep
+            // the dispatch defer's pair-assertion clean.
+            server.commit_dispatch_completed = true;
+            server.pipeline_reset(slot);
+        }
+
+        /// Sidecar render arm: write response from slot.sidecar.* into
+        /// conn.send_buf. Replaces encode_shm_response. Per A/A/A audit
+        /// Q3: html lives at slot.sidecar.html() (slice into stable
+        /// handle_buf); pass directly to App.encode_response with no
+        /// intermediate render_buf. Per Q2: read status/session_action/
+        /// user_id from slot.sidecar/slot.msg directly — no
+        /// PipelineResponse materialization.
+        fn commit_render_sidecar(server: *Server, slot: *PipelineSlot) bool {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.stage == .render);
+
+            const conn_opt = slot.connection;
+            if (conn_opt == null) {
+                // Worker completion — no HTTP response to deliver.
+                assert(server.commit_dispatch_entered);
+                server.commit_dispatch_completed = true;
+                server.pipeline_reset(slot);
+                return false;
+            }
+            const conn = conn_opt.?;
+            const sm = server.state_machine;
+            const msg = slot.msg.?;
+            const html = slot.sidecar.html();
+
+            const commit_result = App.encode_response(
+                slot.sidecar.handle_status,
+                html,
+                &conn.send_buf,
+                conn.is_datastar_request,
+                slot.sidecar.handle_session_action,
+                msg.user_id,
+                false, // sidecar doesn't materialize is_authenticated
+                false, // sidecar doesn't materialize is_new_visitor
+                sm.secret_key,
+            );
+
+            const trace_idx = server.slot_index(slot);
+            server.tracer.stop(.{ .pipeline_stage = .{
+                .stage = .render,
+                .slot = trace_idx,
+                .op = @intFromEnum(msg.operation),
+            } });
+
+            conn.keep_alive = commit_result.response.keep_alive;
+            conn.set_response(commit_result.response.offset, commit_result.response.len);
+
+            assert(server.commit_dispatch_entered);
+            server.commit_dispatch_completed = true;
+            server.pipeline_reset(slot);
+            return false;
+        }
+
         comptime {
             // TODO(2.3b-3): remove these self-refs once the dispatch
-            // flip wires shm_on_frame to call the slot-based parsers.
-            // See memory entry feedback_tidy_dead_code_blocks_primitive_first_discipline.
+            // flip wires the new path. See memory entry
+            // feedback_tidy_dead_code_blocks_primitive_first_discipline.
             if (App.sidecar_enabled) {
                 _ = &parse_combined_result_into_slot;
                 _ = &parse_route_prefetch_result_into_slot;
                 _ = &recompute_sidecar_lowest_pending_mutation;
+                _ = &find_slot_by_request_id;
+                _ = &commit_execute_writes;
+                _ = &commit_execute_route_prefetch;
+                _ = &commit_render_sidecar;
+                _ = &cancel_slot_with_503;
             }
         }
 
