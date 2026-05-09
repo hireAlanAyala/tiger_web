@@ -2170,6 +2170,313 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.pipeline_reset(slot);
         }
 
+        // =============================================================
+        // Slot-based sidecar parsers (substep 2.3b-1)
+        //
+        // These translate the Entry-based parsers in sidecar_dispatch.zig
+        // (parse_combined_result, parse_route_prefetch_result) onto
+        // *PipelineSlot, using the offset+length pattern in SidecarSlot
+        // (handle_writes_offset/_len, handle_dispatches_offset/_len,
+        // html_offset/_len) per A/A/A audit Q1's revised design.
+        //
+        // Stage transitions are NOT performed here — the caller
+        // (shm_on_frame, post-flip) decides. Parse-failure mode: set
+        // handle_status = .storage_error so the .execute_writes stage
+        // becomes a no-op write that still renders the error.
+        //
+        // Self-refs at the bottom of this section satisfy tidy's dead-
+        // code detector during the 2.3b-1 → 2.3b-3 migration window.
+        // Removed when the dispatch flip lands.
+        // =============================================================
+
+        fn parse_combined_result_into_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            data: []const u8,
+        ) void {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.stage == .handle_pending);
+            _ = server; // mutation watermark unaffected by parse alone
+
+            const header_end = parse_combined_header_into_slot(slot, data) orelse {
+                slot.sidecar.handle_status = .storage_error;
+                return;
+            };
+
+            var pos = header_end;
+            var buf_pos: u16 = 0;
+            pos += copy_writes_section_into_slot(slot, data[pos..], &buf_pos);
+            pos += copy_dispatches_section_into_slot(slot, data[pos..], &buf_pos);
+            copy_html_remainder_into_slot(slot, data[pos..], buf_pos);
+        }
+
+        /// Parse the fixed-prefix header of a combined RESULT into the
+        /// slot: status, session_action, write_count. Returns the byte
+        /// offset past the header, or null if the frame is malformed.
+        fn parse_combined_header_into_slot(slot: *PipelineSlot, data: []const u8) ?usize {
+            comptime assert(App.sidecar_enabled);
+            const protocol = @import("../protocol.zig");
+            if (data.len < protocol.handle_result_min_size) return null;
+
+            var pos: usize = 0;
+            const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+            pos += 2;
+            // +3 for session_action, write_count, dispatch_count.
+            if (pos + status_len + 3 > data.len) return null;
+            assert(pos + status_len <= data.len);
+
+            const status_slice = data[pos..][0..status_len];
+            slot.sidecar.handle_status = msg_types.Status.from_string(status_slice) orelse blk: {
+                log.warn(
+                    "sidecar: unknown status '{s}' — treating as storage_error",
+                    .{status_slice},
+                );
+                break :blk .storage_error;
+            };
+            pos += status_len;
+
+            slot.sidecar.handle_session_action = switch (data[pos]) {
+                0 => .none,
+                1 => .set_authenticated,
+                2 => .clear,
+                else => .none,
+            };
+            pos += 1;
+
+            slot.sidecar.handle_write_count = data[pos];
+            pos += 1;
+            assert(pos <= data.len);
+            return pos;
+        }
+
+        /// Copy SQL-writes section from RESULT into slot.sidecar.handle_buf.
+        /// Returns bytes consumed from input; advances *buf_pos by bytes
+        /// appended to handle_buf. Stores offset+len into slot.sidecar.
+        fn copy_writes_section_into_slot(
+            slot: *PipelineSlot,
+            write_data: []const u8,
+            buf_pos: *u16,
+        ) usize {
+            comptime assert(App.sidecar_enabled);
+            const protocol = @import("../protocol.zig");
+            if (slot.sidecar.handle_write_count == 0) {
+                slot.sidecar.handle_writes_offset = 0;
+                slot.sidecar.handle_writes_len = 0;
+                return 0;
+            }
+
+            var wpos: usize = 0;
+            for (0..slot.sidecar.handle_write_count) |_| {
+                if (wpos + 2 > write_data.len) break;
+                const sql_len = std.mem.readInt(u16, write_data[wpos..][0..2], .big);
+                wpos += 2;
+                if (wpos + sql_len > write_data.len) break;
+                wpos += sql_len;
+                if (wpos >= write_data.len) break;
+                const param_count = write_data[wpos];
+                wpos += 1;
+                wpos = protocol.skip_params(write_data, wpos, param_count) orelse break;
+            }
+
+            const writes_len = wpos;
+            assert(writes_len <= write_data.len);
+            const handle_buf = &slot.sidecar.handle_buf;
+            const buf_start: usize = buf_pos.*;
+            const copy_len = @min(writes_len, handle_buf.len - buf_start);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                handle_buf[buf_start..][0..copy_len],
+                write_data[0..copy_len],
+            );
+            slot.sidecar.handle_writes_offset = @intCast(buf_start);
+            slot.sidecar.handle_writes_len = @intCast(copy_len);
+            buf_pos.* = @intCast(buf_start + copy_len);
+            return writes_len;
+        }
+
+        /// Copy dispatch section. Returns bytes consumed; advances *buf_pos.
+        fn copy_dispatches_section_into_slot(
+            slot: *PipelineSlot,
+            dispatch_data: []const u8,
+            buf_pos: *u16,
+        ) usize {
+            comptime assert(App.sidecar_enabled);
+            if (dispatch_data.len == 0) {
+                slot.sidecar.handle_dispatch_count = 0;
+                slot.sidecar.handle_dispatches_offset = 0;
+                slot.sidecar.handle_dispatches_len = 0;
+                return 0;
+            }
+
+            slot.sidecar.handle_dispatch_count = dispatch_data[0];
+            if (slot.sidecar.handle_dispatch_count == 0) {
+                slot.sidecar.handle_dispatches_offset = 0;
+                slot.sidecar.handle_dispatches_len = 0;
+                return 1;
+            }
+
+            const pd = @import("pending_dispatch.zig");
+            const body = dispatch_data[1..];
+            var dpos: usize = 0;
+            for (0..slot.sidecar.handle_dispatch_count) |_| {
+                _ = pd.parse_one_dispatch(body, &dpos) orelse break;
+            }
+
+            const handle_buf = &slot.sidecar.handle_buf;
+            const buf_start: usize = buf_pos.*;
+            assert(buf_start <= handle_buf.len);
+            const dispatches_len = dpos;
+            const dcopy_len = @min(dispatches_len, handle_buf.len - buf_start);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                handle_buf[buf_start..][0..dcopy_len],
+                body[0..dcopy_len],
+            );
+            slot.sidecar.handle_dispatches_offset = @intCast(buf_start);
+            slot.sidecar.handle_dispatches_len = @intCast(dcopy_len);
+            buf_pos.* = @intCast(buf_start + dcopy_len);
+            return 1 + dispatches_len;
+        }
+
+        /// Copy trailing HTML payload into slot.sidecar.handle_buf after
+        /// writes + dispatches. Stores offset+len into slot.sidecar so
+        /// commit_render's sidecar arm reads via slot.sidecar.html().
+        fn copy_html_remainder_into_slot(
+            slot: *PipelineSlot,
+            html_data: []const u8,
+            buf_pos: u16,
+        ) void {
+            comptime assert(App.sidecar_enabled);
+            const handle_buf = &slot.sidecar.handle_buf;
+            const buf_start: usize = buf_pos;
+            assert(buf_start <= handle_buf.len);
+            const html_len = @min(html_data.len, handle_buf.len - buf_start);
+            if (html_len > 0) {
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    handle_buf[buf_start..][0..html_len],
+                    html_data[0..html_len],
+                );
+            }
+            slot.sidecar.html_offset = @intCast(buf_start);
+            slot.sidecar.html_len = @intCast(html_len);
+            assert(buf_start + html_len <= handle_buf.len);
+        }
+
+        /// Parse 2-RT route+prefetch RESULT into slot. Format:
+        ///   [operation:1][id:16 LE][body_len:2 BE][body]
+        ///   [query_count:1][queries...][key_count:1][keys...]
+        /// On success populates slot.msg, slot.sidecar.{operation,
+        /// body_len, sequence, is_mutation, route_buf, route_len},
+        /// and updates server mutation watermarks for mutations.
+        /// On failure, leaves slot in a state the caller treats as
+        /// cancellation.
+        fn parse_route_prefetch_result_into_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            data: []const u8,
+        ) bool {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.stage == .route_prefetch_pending);
+
+            if (data.len < 20) return false;
+
+            var pos: usize = 0;
+            const op = std.meta.intToEnum(msg_types.Operation, data[pos]) catch {
+                return false;
+            };
+            pos += 1;
+            if (op == .root) return false;
+
+            slot.sidecar.operation = op;
+            var msg = std.mem.zeroes(App.Message);
+            msg.operation = op;
+            msg.id = std.mem.readInt(u128, data[pos..][0..16], .little);
+            pos += 16;
+            assert(pos == 17);
+
+            const body_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+            pos += 2;
+            if (pos + body_len > data.len) return false;
+            assert(pos + body_len <= data.len);
+
+            const body_max = @import("../message.zig").body_max;
+            if (body_len > 0 and body_len <= body_max) {
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    msg.body[0..body_len],
+                    data[pos..][0..body_len],
+                );
+                slot.sidecar.body_len = @intCast(body_len);
+            }
+            pos += body_len;
+            slot.msg = msg;
+
+            // Store remaining (SQL declarations + keys) in route_buf.
+            const remaining = data[pos..];
+            const route_buf = &slot.sidecar.route_buf;
+            const copy_len = @min(remaining.len, route_buf.len);
+            if (remaining.len > route_buf.len) {
+                log.warn(
+                    "route_prefetch: SQL declarations truncated: {d} > route_buf {d}",
+                    .{ remaining.len, route_buf.len },
+                );
+            }
+            stdx.copy_disjoint(.exact, u8, route_buf[0..copy_len], remaining[0..copy_len]);
+            slot.sidecar.route_len = @intCast(copy_len);
+            assert(slot.sidecar.route_len <= route_buf.len);
+
+            slot.sidecar.sequence = server.sidecar_next_sequence;
+            server.sidecar_next_sequence +%= 1;
+            slot.sidecar.is_mutation = op.is_mutation();
+            if (slot.sidecar.is_mutation) {
+                server.sidecar_pending_mutation_count += 1;
+                if (slot.sidecar.sequence < server.sidecar_lowest_pending_mutation_seq) {
+                    server.sidecar_lowest_pending_mutation_seq = slot.sidecar.sequence;
+                }
+            }
+            return true;
+        }
+
+        /// Recompute server.sidecar_lowest_pending_mutation_seq across
+        /// all pipeline slots in mutation-pending stages. Called after
+        /// a mutation slot's stage transitions out of pending or
+        /// after slot reset on error/disconnect. Mirrors today's
+        /// SidecarDispatch.recompute_lowest_pending_mutation but
+        /// iterates pipeline_slots.
+        fn recompute_sidecar_lowest_pending_mutation(server: *Server) void {
+            comptime assert(App.sidecar_enabled);
+            var lowest: u32 = std.math.maxInt(u32);
+            for (&server.pipeline_slots) |*s| {
+                switch (s.stage) {
+                    .handle_pending,
+                    .route_prefetch_pending,
+                    .execute_route_prefetch,
+                    .execute_writes,
+                    => {},
+                    else => continue,
+                }
+                if (!s.sidecar.is_mutation) continue;
+                if (s.sidecar.sequence < lowest) lowest = s.sidecar.sequence;
+            }
+            server.sidecar_lowest_pending_mutation_seq = lowest;
+        }
+
+        comptime {
+            // TODO(2.3b-3): remove these self-refs once the dispatch
+            // flip wires shm_on_frame to call the slot-based parsers.
+            // See memory entry feedback_tidy_dead_code_blocks_primitive_first_discipline.
+            if (App.sidecar_enabled) {
+                _ = &parse_combined_result_into_slot;
+                _ = &parse_route_prefetch_result_into_slot;
+                _ = &recompute_sidecar_lowest_pending_mutation;
+            }
+        }
+
         /// Reset the pipeline to idle. Called on completion, busy, or failure.
         /// NOTE: callers are responsible for stopping/cancelling their own
         /// tracer spans before calling pipeline_reset. The .busy branch
