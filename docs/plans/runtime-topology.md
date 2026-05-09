@@ -1360,15 +1360,19 @@ requires; don't restate build-time facts.
     `framework/server.zig`. TB imports `CommitStage.Tag` directly
     (`trace/event.zig:9`). Lift CommitStage to file scope, collapse
     the duplicate, wire tracer start/stop in the new sidecar stages.
-  - **2.3b-followup-b**: `SidecarDispatchType.send_call` hardcodes
-    `connection_index = 0`. TB's `MessageBus.send_message_to_replica`
-    looks up by destination identity. Parameterize per-call; derive
-    from `slot_idx % sidecar_count` (or `handlers[slot_idx].connection_index`,
-    already wired in `wire_sidecar`). Unblocks multi-sidecar.
-  - **2.3b-followup-c**: After (b), `SidecarDispatchType` holds only
-    `bus: ?*Bus`. Inline into Server; convert send_call to a free
-    function. TB precedent: thin wrappers either fully integrate or
-    fully delete.
+  - **2.3b-followup-b** (folded into c, was a misread): the
+    `connection_index` thread through `SidecarDispatchType.send_call`
+    looked like multi-sidecar routing but `SharedMemoryBus.send_message_to`
+    ignores it (`_: u8`). The SHM data plane is single-region and
+    slot-routed; multi-connection only exists at the Unix-socket
+    control plane (`sidecar_bus`, used for READY handshake +
+    `terminate_connection`). The vestigial connection_index just gets
+    deleted in (c).
+  - **2.3b-followup-c**: `SidecarDispatchType` holds only `bus: ?*Bus`
+    after (a) and the connection_index drop. Inline `bus` directly
+    onto Server (or use `server.shm_bus` it already wraps); convert
+    `send_call` to a free function in `sidecar_dispatch.zig`. TB
+    precedent: thin wrappers either fully integrate or fully delete.
 - **2026-05-08 (A/A/A audit, substep 2.3b)** — Re-audit before
   migration commit settled three structural questions. **Q1**: per
   TB's `commit_start` (vsr/replica.zig:4561), source asymmetry
