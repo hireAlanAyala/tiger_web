@@ -1350,6 +1350,25 @@ requires; don't restate build-time facts.
 
 ## Update log
 
+- **2026-05-09 (substep 2.3b complete + post-flip TB-shape audit)** —
+  Substep 2.3b landed in 7 commits (prep follow-up + 2.3b-1/2/3a/3b/4
+  + Q-A revert mid-stream). Net −275 LOC; `sidecar_dispatch.zig`
+  shrank 950 → 120. Post-flip audit against TB's code surfaced three
+  TB-shape gaps tracked as substep 2.3b-followup-{a,b,c}:
+  - **2.3b-followup-a**: tracer's `Stage` enum at
+    `trace_event.zig:46` duplicates `CommitStage` from
+    `framework/server.zig`. TB imports `CommitStage.Tag` directly
+    (`trace/event.zig:9`). Lift CommitStage to file scope, collapse
+    the duplicate, wire tracer start/stop in the new sidecar stages.
+  - **2.3b-followup-b**: `SidecarDispatchType.send_call` hardcodes
+    `connection_index = 0`. TB's `MessageBus.send_message_to_replica`
+    looks up by destination identity. Parameterize per-call; derive
+    from `slot_idx % sidecar_count` (or `handlers[slot_idx].connection_index`,
+    already wired in `wire_sidecar`). Unblocks multi-sidecar.
+  - **2.3b-followup-c**: After (b), `SidecarDispatchType` holds only
+    `bus: ?*Bus`. Inline into Server; convert send_call to a free
+    function. TB precedent: thin wrappers either fully integrate or
+    fully delete.
 - **2026-05-08 (A/A/A audit, substep 2.3b)** — Re-audit before
   migration commit settled three structural questions. **Q1**: per
   TB's `commit_start` (vsr/replica.zig:4561), source asymmetry
