@@ -481,8 +481,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(base_ns > 0);
 
             if (!App.sidecar_enabled) return base_ns;
-            for (&server.shm_dispatch.entries) |*entry| {
-                if (entry.stage != .free) return 0;
+            for (&server.pipeline_slots) |*slot| {
+                if (slot.stage != .idle) return 0;
             }
             return base_ns;
         }
@@ -612,9 +612,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Already dispatched to a slot — don't double-dispatch.
             if (server.connection_dispatched(conn)) return;
 
-            // SHM dispatch — 1-RT/2-RT pipelined protocol.
+            // SHM dispatch — slot-based 1-RT/2-RT pipelined protocol.
             if (App.sidecar_enabled) {
-                server.try_shm_dispatch(conn);
+                server.try_dispatch_sidecar(conn);
                 return;
             }
 
@@ -632,21 +632,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         // =============================================================
-        // SHM dispatch — 1-RT/2-RT pipelined protocol
+        // SHM dispatch — 1-RT/2-RT pipelined protocol (slot-based)
         // =============================================================
 
         const prefetch_specs = @import("../generated/prefetch.generated.zig");
 
-        fn try_shm_dispatch(server: *Server, conn: *Connection) void {
-            if (!App.sidecar_enabled) unreachable;
+        /// Acquire a free pipeline slot, parse HTTP, attempt 1-RT
+        /// dispatch (native route + prefetch SQL + combined CALL).
+        /// On 1-RT success: slot.stage = .handle_pending, awaiting RESULT.
+        /// On 1-RT miss: send route_prefetch CALL, slot.stage =
+        /// .route_prefetch_pending. On overload: 503 immediately.
+        /// Replaces try_shm_dispatch + try_dispatch_1rt + all_slots_stuck.
+        fn try_dispatch_sidecar(server: *Server, conn: *Connection) void {
+            comptime assert(App.sidecar_enabled);
             assert(conn.state == .ready);
 
-            const entry = server.shm_dispatch.acquire_entry() orelse {
-                // All slots occupied. Check if sidecar is stuck — if all
-                // slots have been pending longer than the response timeout,
-                // the sidecar is overloaded or dead. Fast-fail with 503
-                // instead of queueing (prevents latency pileup).
-                if (server.all_slots_stuck()) {
+            const slot = server.find_free_slot() orelse {
+                if (server.all_sidecar_slots_stuck()) {
                     const resp = sidecar_unavailable_response(conn);
                     conn.keep_alive = false;
                     conn.set_response(resp.offset, resp.len);
@@ -657,83 +659,82 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             };
 
-            // Parse HTTP to extract method/path/body for dispatch.
             assert(conn.recv_pos > 0);
             const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
             conn.is_datastar_request = parsed.is_datastar_request;
-            const method = parsed.method;
-            const path = parsed.path;
-            const body = parsed.body;
+
+            slot.connection = conn;
+            slot.pending_since = server.tick_count;
 
             // 1-RT path: native route + prefetch SQL + combined CALL.
-            if (server.try_dispatch_1rt(entry, conn, method, path, body)) return;
+            if (server.try_dispatch_1rt_slot(slot, parsed.method, parsed.path, parsed.body)) {
+                return;
+            }
 
             // 2-RT fallback: send route_prefetch CALL to sidecar.
-            const started = server.shm_dispatch.start_request_2rt(
-                entry,
-                method,
-                path,
-                body,
-                @ptrCast(@alignCast(conn)),
-                server.tick_count,
-            );
-            if (!started) {
-                entry.reset();
+            if (!server.send_route_prefetch_for_slot(
+                slot,
+                parsed.method,
+                parsed.path,
+                parsed.body,
+            )) {
+                slot.connection = null;
+                slot.pending_since = 0;
                 server.suspend_connection(conn);
                 return;
             }
+            slot.stage = .route_prefetch_pending;
         }
 
-        /// Returns true if ALL dispatch slots have been pending longer than
-        /// half the timeout. Indicates sidecar is stuck/overloaded — new
-        /// requests should fast-fail with 503 instead of queueing.
-        fn all_slots_stuck(server: *Server) bool {
-            if (!App.sidecar_enabled) return false;
+        /// True iff every pipeline slot has been pending longer than
+        /// half the response timeout. Signals overload — new requests
+        /// 503 immediately rather than queueing.
+        fn all_sidecar_slots_stuck(server: *Server) bool {
+            comptime assert(App.sidecar_enabled);
             comptime assert(sidecar_response_timeout_ticks > 1);
             const half_timeout = sidecar_response_timeout_ticks / 2;
             assert(half_timeout > 0);
-            for (&server.shm_dispatch.entries) |*entry| {
-                if (entry.stage == .free) return false; // at least one free slot
-                const elapsed = server.tick_count -% entry.pending_since;
-                if (elapsed < half_timeout) return false; // at least one recent
+            for (&server.pipeline_slots) |*slot| {
+                if (slot.stage == .idle) return false;
+                const elapsed = server.tick_count -% slot.pending_since;
+                if (elapsed < half_timeout) return false;
             }
-            return true; // all slots occupied AND all pending > half timeout
+            return true;
         }
 
-        /// 1-RT dispatch: route natively, execute prefetch SQL, send
-        /// combined handle_render CALL. Returns true if dispatched.
-        fn try_dispatch_1rt(
+        /// 1-RT slot dispatch: native route, execute prefetch SQL,
+        /// send combined handle_render CALL. Returns true if the CALL
+        /// went out and slot.stage was set to .handle_pending. Returns
+        /// false if no native route (caller falls back to 2-RT).
+        fn try_dispatch_1rt_slot(
             server: *Server,
-            entry: *ShmDispatch.Entry,
-            conn: *Connection,
+            slot: *PipelineSlot,
             method: http.Method,
             path: []const u8,
             body: []const u8,
         ) bool {
+            comptime assert(App.sidecar_enabled);
             assert(path.len > 0);
-            assert(entry.stage == .free);
-            defer if (constants.verify) server.invariants();
+            assert(slot.stage == .idle);
 
             const message = @import("../message.zig");
             const route_result = native_route(method, path) orelse return false;
 
-            // Build Message with operation + id + body.
             var msg = std.mem.zeroes(message.Message);
             msg.operation = route_result.operation;
             msg.id = route_result.id;
             if (body.len > 0 and body.len <= message.body_max) {
                 stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
+                slot.sidecar.body_len = @intCast(body.len);
             }
 
-            // Look up prefetch spec. null = 2-RT fallback.
             const op_idx = @intFromEnum(msg.operation);
             if (op_idx >= prefetch_specs.specs.len) return false;
             const spec = &(prefetch_specs.specs[op_idx] orelse return false);
 
-            // Execute prefetch SQL → serialized row sets.
             var rows_buf: [@import("../protocol.zig").frame_max]u8 = undefined;
             const prefetch_result = execute_prefetch_queries(
                 server.state_machine.storage,
@@ -743,17 +744,115 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 &rows_buf,
             );
 
-            // Send combined CALL.
-            return server.shm_dispatch.start_combined_request(
-                entry,
-                msg.operation,
+            return server.send_combined_for_slot(
+                slot,
                 msg,
-                body,
                 rows_buf[0..prefetch_result.rows_len],
                 prefetch_result.row_set_count,
-                @ptrCast(@alignCast(conn)),
-                server.tick_count,
             );
+        }
+
+        /// Build a combined handle_render CALL directly into the SHM
+        /// slot buffer (zero-copy fast path) and finalize. Sets
+        /// slot.sidecar.{request_id, sequence, operation, is_mutation}
+        /// and slot.msg, transitions to .handle_pending. Updates
+        /// server-level mutation watermark when appropriate.
+        fn send_combined_for_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            msg: App.Message,
+            rows_data: []const u8,
+            row_set_count: u8,
+        ) bool {
+            comptime assert(App.sidecar_enabled);
+            assert(slot.stage == .idle);
+            assert(msg.operation != .root);
+
+            const sd = @import("../sidecar_dispatch.zig");
+            const bus = server.shm_dispatch.bus orelse return false;
+            const slot_idx = server.slot_index(slot);
+            const slot_buf = bus.get_slot_request_buf(slot_idx) orelse return false;
+
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+
+            const body = msg.body[0..slot.sidecar.body_len];
+            const frame_len = sd.build_handle_render_frame(
+                slot_buf,
+                request_id,
+                msg.operation,
+                msg.id,
+                body,
+                rows_data,
+                row_set_count,
+            );
+            bus.finalize_slot_send(slot_idx, @intCast(frame_len));
+
+            slot.msg = msg;
+            slot.sidecar.request_id = request_id;
+            slot.sidecar.operation = msg.operation;
+            slot.sidecar.sequence = server.sidecar_next_sequence;
+            server.sidecar_next_sequence +%= 1;
+            slot.sidecar.is_mutation = msg.operation.is_mutation();
+            if (slot.sidecar.is_mutation) {
+                server.sidecar_pending_mutation_count += 1;
+                if (slot.sidecar.sequence < server.sidecar_lowest_pending_mutation_seq) {
+                    server.sidecar_lowest_pending_mutation_seq = slot.sidecar.sequence;
+                }
+            }
+            slot.stage = .handle_pending;
+            return true;
+        }
+
+        /// Build a 2-RT route_prefetch CALL and send via send_call.
+        /// On success, the caller transitions slot.stage to
+        /// .route_prefetch_pending. Sets slot.sidecar.request_id;
+        /// other slot.sidecar fields populate when the RESULT arrives.
+        fn send_route_prefetch_for_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            method: http.Method,
+            path: []const u8,
+            body: []const u8,
+        ) bool {
+            comptime assert(App.sidecar_enabled);
+            assert(path.len > 0);
+            assert(path.len <= http.max_header_size);
+            assert(body.len <= http.body_max);
+
+            const bus = server.shm_dispatch.bus orelse return false;
+            const args_max = 1 + 2 + http.max_header_size + 2 + http.body_max;
+            var args_buf: [args_max]u8 = undefined;
+            var pos: usize = 0;
+
+            args_buf[pos] = @intFromEnum(method);
+            pos += 1;
+            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(path.len), .big);
+            pos += 2;
+            stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..path.len], path);
+            pos += path.len;
+            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
+            pos += 2;
+            if (body.len > 0) {
+                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
+                pos += body.len;
+            }
+
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+            const slot_idx = server.slot_index(slot);
+
+            if (!server.shm_dispatch.send_call(
+                bus,
+                "route_prefetch",
+                args_buf[0..pos],
+                request_id,
+                slot_idx,
+            )) {
+                return false;
+            }
+            slot.sidecar.request_id = request_id;
+            return true;
         }
 
         /// Match HTTP method + path → operation using the compiled route
@@ -990,35 +1089,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return body[val_start..vpos];
         }
 
-        /// 2-RT: execute SQL declarations from route_prefetch result,
-        /// serialize row sets, send handle_render CALL.
-        fn process_route_prefetch_complete(server: *Server, entry: *ShmDispatch.Entry) void {
-            const proto = @import("../protocol.zig");
-            const data = entry.route_buf[0..entry.route_len];
-            if (data.len == 0) {
-                // No SQL declarations — send handle_render with no rows.
-                server.send_handle_render_for_entry(entry, &.{}, 0);
-                return;
-            }
-
-            // Parse: [query_count:1][queries...][key_count:1][keys...]
-            var pos: usize = 0;
-            const query_count = data[pos];
-            pos += 1;
-
-            var rows_buf: [proto.frame_max]u8 = undefined;
-            var rows_pos: usize = 0;
-
-            for (0..query_count) |_| {
-                if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) break;
-            }
-
-            // Key declarations follow the queries; we skip them here — they
-            // are consumed by the TS sidecar's requests map, not by native
-            // prefetch execution.
-            server.send_handle_render_for_entry(entry, rows_buf[0..rows_pos], query_count);
-        }
-
         /// Parse one query declaration from the stream, execute it against
         /// storage, and append the row set to `rows_buf`. Advances `pos`
         /// past the consumed bytes and `rows_pos` past the appended rows.
@@ -1095,61 +1165,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
-        /// Send handle_render CALL for an entry that completed route+prefetch.
-        /// Does NOT use start_combined_request — mutation tracking is already
-        /// set from parse_route_prefetch_result. Just sends the CALL and
-        /// transitions to combined_pending.
-        fn send_handle_render_for_entry(
-            server: *Server,
-            entry: *ShmDispatch.Entry,
-            rows_data: []const u8,
-            row_set_count: u8,
-        ) void {
-            assert(entry.stage == .route_prefetch_complete);
-            assert(entry.operation != .root);
-            const body = entry.msg.body[0..entry.body_len];
-
-            // Build combined CALL args inline (same format as start_combined_request).
-            const args_max = 1 + 16 + 2 +
-                @import("../framework/http.zig").body_max +
-                1 + @import("../protocol.zig").frame_max;
-            var args_buf: [args_max]u8 = undefined;
-            var pos: usize = 0;
-
-            args_buf[pos] = @intFromEnum(entry.operation);
-            pos += 1;
-            std.mem.writeInt(u128, args_buf[pos..][0..16], entry.msg.id, .little);
-            pos += 16;
-            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
-            pos += 2;
-            if (body.len > 0) {
-                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
-                pos += body.len;
-            }
-            args_buf[pos] = row_set_count;
-            pos += 1;
-            if (rows_data.len > 0) {
-                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..rows_data.len], rows_data);
-                pos += rows_data.len;
-            }
-
-            const entry_idx = server.shm_dispatch.entry_index(entry);
-            if (!server.shm_dispatch.send_call(
-                server.shm_dispatch.bus orelse {
-                    entry.reset();
-                    return;
-                },
-                "handle_render",
-                args_buf[0..pos],
-                entry.request_id,
-                entry_idx,
-            )) {
-                entry.reset();
-                return;
-            }
-            entry.stage = .combined_pending;
-        }
-
         /// Minimal JSON string field extractor. Finds "field":"value" in body.
         /// No full parser — bounded scan, no allocations.
         fn json_extract_string(body: []const u8, field: []const u8) ?[]const u8 {
@@ -1176,131 +1191,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
             return null;
-        }
-
-        /// SHM: process completed entries — encode response and send.
-        fn process_shm_completions(server: *Server) void {
-            if (!App.sidecar_enabled) return;
-            // Post: no stage transition should leave the handle_lock held
-            // across completions — each stage either runs to completion
-            // synchronously or leaves the lock untouched.
-            assert(server.handle_lock == null or server.shm_dispatch.entries.len > 0);
-
-            for (&server.shm_dispatch.entries) |*entry| {
-                switch (entry.stage) {
-                    .write_pending => server.execute_shm_writes(entry),
-                    .route_prefetch_complete => server.process_route_prefetch_complete(entry),
-                    .render_complete => server.encode_shm_response(entry),
-                    else => {},
-                }
-            }
-        }
-
-        /// Execute sidecar writes under handle_lock. Called for
-        /// entries in .write_pending stage.
-        fn execute_shm_writes(server: *Server, entry: *ShmDispatch.Entry) void {
-            assert(entry.stage == .write_pending);
-            // Lock contention is normal: multiple sidecars finishing their
-            // handle phase race for the SQLite write lock. Losing the
-            // race defers commit to the next tick.
-            stdx.maybe(server.handle_lock != null);
-            if (server.handle_lock != null) return;
-
-            const entry_byte_offset = @intFromPtr(entry) -
-                @intFromPtr(&server.shm_dispatch.entries);
-            const entry_idx = entry_byte_offset / @sizeOf(ShmDispatch.Entry);
-            assert(entry_idx < server.shm_dispatch.entries.len);
-            server.handle_lock = @intCast(entry_idx);
-
-            const sm = server.state_machine;
-            log.debug("shm write: mutation={} write_count={d} writes_len={d} dispatches={d}", .{
-                entry.is_mutation,       entry.handle_write_count,
-                entry.handle_writes.len, entry.handle_dispatch_count,
-            });
-            if (entry.is_mutation) sm.begin_batch();
-
-            const wal_op_before = if (server.wal) |wal| wal.op else 0;
-            shm_execute_sql_and_wal(server, entry);
-
-            if (entry.is_mutation) sm.commit_batch();
-
-            // Update pending index AFTER commit — derived state must not
-            // advance before the transaction is durable.
-            if (entry.handle_dispatch_count > 0 and wal_op_before > 0) {
-                server.add_dispatches_to_pending(entry, wal_op_before);
-            }
-            if (entry.worker_completes_op != 0) {
-                server.pending_index.resolve(entry.worker_completes_op, .completed);
-            }
-            server.handle_lock = null;
-            server.shm_dispatch.write_committed(entry);
-            server.shm_dispatch.advance();
-        }
-
-        /// Execute SQL writes and append WAL entry. Standalone helper
-        /// to keep execute_shm_writes under the 70-line limit.
-        fn shm_execute_sql_and_wal(server: *Server, entry: *const ShmDispatch.Entry) void {
-            // Lock must be held — caller took it before calling us.
-            assert(server.handle_lock != null);
-            const sm = server.state_machine;
-            const use_recording = entry.is_mutation and server.wal != null;
-
-            if (entry.handle_write_count > 0) {
-                var write_view = if (use_recording)
-                    Storage.WriteView.init_recording(sm.storage, &server.wal_record_scratch)
-                else
-                    Storage.WriteView.init(sm.storage);
-                execute_parsed_writes(&write_view, entry.handle_writes, entry.handle_write_count);
-
-                if (use_recording) {
-                    const recorded = if (write_view.record_buf) |buf|
-                        buf[0..write_view.record_pos]
-                    else
-                        "";
-                    shm_append_wal(server, entry, recorded, write_view.record_count);
-                }
-            } else if (entry.worker_completes_op != 0 and entry.is_mutation) {
-                shm_append_wal(server, entry, "", 0);
-            } else if (entry.handle_dispatch_count > 0 and entry.is_mutation) {
-                shm_append_wal(server, entry, "", 0);
-            }
-        }
-
-        /// Append a WAL entry for the given SHM dispatch entry.
-        /// Handles both normal writes and worker completions.
-        fn shm_append_wal(
-            server: *Server,
-            entry: *const ShmDispatch.Entry,
-            recorded_writes: []const u8,
-            record_count: u8,
-        ) void {
-            assert(entry.is_mutation);
-            const wal = server.wal orelse return;
-            if (wal.disabled) return;
-            const sm = server.state_machine;
-
-            if (entry.worker_completes_op != 0) {
-                // Completing a dispatch that precedes us.
-                assert(entry.worker_completes_op < wal.op);
-                wal.append_completion(
-                    entry.operation,
-                    sm.now,
-                    recorded_writes,
-                    record_count,
-                    entry.worker_completes_op,
-                    &server.wal_scratch,
-                );
-            } else {
-                wal.append_writes(
-                    entry.operation,
-                    sm.now,
-                    recorded_writes,
-                    record_count,
-                    entry.handle_dispatches,
-                    entry.handle_dispatch_count,
-                    &server.wal_scratch,
-                );
-            }
         }
 
         /// Execute parsed write statements from sidecar RESULT data.
@@ -1335,53 +1225,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Encode SHM response and send to connection. Called for
-        /// entries in .render_complete stage.
-        fn encode_shm_response(server: *Server, entry: *ShmDispatch.Entry) void {
-            assert(entry.stage == .render_complete);
-            // Render has run (stage check above). Empty HTML on `.ok`
-            // status is a valid handler choice — the always-200 +
-            // HTMX-style "no swap needed" pattern. Both native and TS
-            // create_product handlers do this on success: render
-            // returns "" and the response body is empty by design.
-            // The earlier `assert(entry.html.len > 0 or != .ok)` here
-            // conflated "render didn't run" (already caught by the
-            // stage check above) with "render intentionally empty"
-            // (valid). Removed.
-
-            const conn: *Connection = @ptrCast(@alignCast(entry.connection orelse {
-                server.shm_dispatch.release_entry(entry);
-                return;
-            }));
-
-            const sm = server.state_machine;
-            const commit_result = App.encode_response(
-                entry.handle_status,
-                entry.html,
-                &conn.send_buf,
-                conn.is_datastar_request,
-                entry.handle_session_action,
-                entry.msg.user_id,
-                false,
-                false,
-                sm.secret_key,
-            );
-
-            conn.keep_alive = commit_result.response.keep_alive;
-            conn.set_response(commit_result.response.offset, commit_result.response.len);
-            server.shm_dispatch.release_entry(entry);
-
-            // Resume a suspended connection into the freed entry.
-            if (server.suspended_head) |susp| {
-                server.suspended_head = susp.active_next;
-                if (server.suspended_head == null) server.suspended_tail = null;
-                susp.active_next = null;
-                if (susp.state == .ready) {
-                    server.try_dispatch(susp);
-                }
-            }
-        }
-
         /// Poll SHM for new sidecar responses and worker completions.
         /// Called every tick — cost is slot_count atomic loads + worker
         /// slot_count atomic loads. Bounded, no syscalls.
@@ -1391,16 +1234,64 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.worker_dispatch.poll_completions(server.state_machine.storage);
         }
 
-        /// Shared memory frame callback — routes frames to SHM dispatch.
+        /// Shared memory frame callback — slot-based RESULT routing.
         /// Called by ShmBus.check_response when a new sidecar_seq is
         /// detected, and by sidecar_on_frame (Unix socket control channel).
+        ///
+        /// Parses the RESULT, finds the slot by request_id, populates
+        /// slot.sidecar.* via the migrated parsers, transitions the
+        /// stage, and re-enters commit_dispatch to drive the next
+        /// stage helper.
         fn shm_on_frame(ctx: *anyopaque, _: u8, frame: []const u8) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             if (!App.sidecar_enabled) return;
-            // Frames arrive only after the bus is wired and a CALL was sent.
             assert(frame.len > 0);
-            server.shm_dispatch.on_frame(frame);
-            server.process_shm_completions();
+            if (frame.len < 5) {
+                log.warn("dispatch: frame too short ({d} bytes)", .{frame.len});
+                return;
+            }
+
+            const proto = @import("../protocol.zig");
+            const parsed = proto.parse_sidecar_frame(frame) orelse {
+                log.warn("dispatch: invalid frame", .{});
+                return;
+            };
+            if (parsed.tag != .result) {
+                log.warn("dispatch: unexpected tag {s}", .{@tagName(parsed.tag)});
+                return;
+            }
+            const result = proto.parse_result_payload(parsed.payload) orelse {
+                log.warn("dispatch: invalid RESULT payload", .{});
+                return;
+            };
+            const slot = server.find_slot_by_request_id(parsed.request_id) orelse {
+                log.warn(
+                    "dispatch: no slot for request_id {d}",
+                    .{parsed.request_id},
+                );
+                return;
+            };
+
+            if (result.flag != .success) {
+                server.cancel_slot_with_503(slot);
+                return;
+            }
+
+            switch (slot.stage) {
+                .handle_pending => {
+                    server.parse_combined_result_into_slot(slot, result.data);
+                    slot.stage = .execute_writes;
+                },
+                .route_prefetch_pending => {
+                    if (!server.parse_route_prefetch_result_into_slot(slot, result.data)) {
+                        server.cancel_slot_with_503(slot);
+                        return;
+                    }
+                    slot.stage = .execute_route_prefetch;
+                },
+                else => unreachable, // find_slot_by_request_id only returns those two
+            }
+            server.commit_dispatch_resume(slot);
         }
 
         fn suspend_connection(server: *Server, conn: *Connection) void {
@@ -1587,7 +1478,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.wake_handle_waiters();
             if (App.sidecar_enabled) server.timeout_sidecar_response();
             server.poll_shm();
-            server.process_shm_completions();
             if (App.sidecar_enabled) {
                 server.dispatch_pending_workers();
                 server.process_worker_completions();
@@ -1852,12 +1742,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn commit_dispatch_resume(server: *Server, slot: *PipelineSlot) void {
             assert(slot.stage != .idle);
             server.commit_dispatch(slot);
-        }
-        comptime {
-            // TODO(2.3b-3): remove once on_frame's slot-based rewrite
-            // calls commit_dispatch_resume directly. See memory entry
-            // `feedback_tidy_dead_code_blocks_primitive_first_discipline`.
-            _ = &commit_dispatch_resume;
         }
 
         /// Drain one suspended connection onto a freed slot, if any.
@@ -2551,6 +2435,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             slot.stage = .render;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .render,
+                .slot = idx,
+                .op = @intFromEnum(slot.sidecar.operation),
+            } });
             return true;
         }
 
@@ -2765,8 +2654,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
-        /// Cancel a slot with a 503 response. If the slot has no
-        /// connection (worker completion), just reset.
+        /// Cancel a slot with a 503 response. Safe to call from either
+        /// inside commit_dispatch (e.g. send_handle_render_for_slot on
+        /// send failure) or from a callback (shm_on_frame on RESULT
+        /// failure / parse failure). In-dispatch path defers the drain
+        /// to commit_dispatch's defer; out-of-dispatch path drains
+        /// inline.
         fn cancel_slot_with_503(server: *Server, slot: *PipelineSlot) void {
             comptime assert(App.sidecar_enabled);
             // Mutation watermark cleanup if slot was a mutation.
@@ -2791,15 +2684,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     conn.set_response(resp.offset, resp.len);
                 }
             }
-            assert(server.commit_dispatch_entered or
-                slot.stage == .handle_pending or
-                slot.stage == .route_prefetch_pending);
-            // commit_dispatch_completed is set by the caller when
-            // appropriate — this helper only handles the response and
-            // mutation watermark; reset is the caller's job to keep
-            // the dispatch defer's pair-assertion clean.
-            server.commit_dispatch_completed = true;
+            const in_dispatch = server.commit_dispatch_entered;
             server.pipeline_reset(slot);
+            if (in_dispatch) {
+                server.commit_dispatch_completed = true;
+            } else {
+                server.drain_suspended_after_dispatch();
+            }
         }
 
         /// Sidecar render arm: write response from slot.sidecar.* into
@@ -2854,19 +2745,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
-        comptime {
-            // 2.3b-3a: stage helpers (commit_execute_writes,
-            // commit_execute_route_prefetch, commit_render_sidecar)
-            // and downstream helpers are reachable through
-            // commit_dispatch's switch and commit_render's arm.
-            // The parsers + find_slot_by_request_id are still
-            // unreachable until 2.3b-3b wires shm_on_frame.
-            if (App.sidecar_enabled) {
-                _ = &parse_combined_result_into_slot;
-                _ = &parse_route_prefetch_result_into_slot;
-                _ = &find_slot_by_request_id;
-            }
-        }
+        // All slot-based sidecar helpers are now reachable through
+        // commit_dispatch's switch, commit_render's arm, shm_on_frame's
+        // RESULT routing, and try_dispatch_sidecar — no self-refs needed.
 
         /// Reset the pipeline to idle. Called on completion, busy, or failure.
         /// NOTE: callers are responsible for stopping/cancelling their own
@@ -2946,9 +2827,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             }
 
-            // SHM dispatch — route frame to dispatch module.
-            server.shm_dispatch.on_frame(frame);
-            server.process_shm_completions();
+            // SHM dispatch — route frame via slot-based on_frame.
+            shm_on_frame(@ptrCast(server), connection_index, frame);
         }
 
         /// Called when the sidecar bus connection closes.
@@ -2981,33 +2861,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             server.sidecar_connections_ready[connection_index] = false;
 
-            if (App.sidecar_enabled) {
-                for (&server.shm_dispatch.entries) |*entry| {
-                    switch (entry.stage) {
-                        .free => continue,
-
-                        // Writes committed, HTML available — deliver normally.
-                        .render_complete => server.encode_shm_response(entry),
-
-                        // Writes committed, no HTML — fallback 200.
-                        .write_complete => server.shm_fallback_response(entry),
-
-                        // Not committed — 503 and cancel.
-                        .combined_pending,
-                        .combined_complete,
-                        .route_prefetch_pending,
-                        .route_prefetch_complete,
-                        .write_pending,
-                        => {
-                            if (entry.connection) |conn_ptr| {
-                                const conn: *Connection = @ptrCast(@alignCast(conn_ptr));
-                                const resp = sidecar_unavailable_response(conn);
-                                conn.keep_alive = false;
-                                conn.set_response(resp.offset, resp.len);
-                            }
-                            server.shm_dispatch.cancel_entry(entry);
-                        },
-                    }
+            // Slot-based recovery. Only cross-tick stall stages can
+            // be observed here (the in-line stages .route, .prefetch,
+            // .handle, .render, .execute_route_prefetch all complete
+            // within their dispatch call).
+            //
+            // .execute_writes IS cross-tick when lock-contended, but
+            // its writes have NOT yet committed at that point — so
+            // 503 is the right answer (no duplicate-mutation risk).
+            for (&server.pipeline_slots) |*slot| {
+                switch (slot.stage) {
+                    .idle, .handle_wait => continue,
+                    .handle_pending,
+                    .route_prefetch_pending,
+                    .execute_writes,
+                    => server.cancel_slot_with_503(slot),
+                    .route,
+                    .prefetch,
+                    .handle,
+                    .execute_route_prefetch,
+                    .render,
+                    => unreachable, // inline stages — never persisted across the close callback
                 }
             }
 
@@ -3017,43 +2891,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 handler.on_sidecar_close();
                 handler.reset_handler_state();
             }
-        }
-
-        /// Writes committed but sidecar died before render. Send fallback
-        /// HTML with the committed status. Never retry — retrying would
-        /// re-execute writes (duplicate mutations).
-        fn shm_fallback_response(server: *Server, entry: *ShmDispatch.Entry) void {
-            // Only entries that finished writing but lost their render
-            // should land here — fallback for an earlier stage would
-            // indicate a missed cleanup elsewhere.
-            assert(entry.stage == .write_complete);
-            const conn: *Connection = @ptrCast(@alignCast(entry.connection orelse {
-                server.shm_dispatch.release_entry(entry);
-                return;
-            }));
-            if (conn.state != .ready) {
-                server.shm_dispatch.release_entry(entry);
-                return;
-            }
-
-            const sm = server.state_machine;
-            const fallback_html =
-                "<html><body>Operation completed. Refresh for full page.</body></html>";
-            const commit_result = App.encode_response(
-                entry.handle_status,
-                fallback_html,
-                &conn.send_buf,
-                conn.is_datastar_request,
-                entry.handle_session_action,
-                entry.msg.user_id,
-                false,
-                false,
-                sm.secret_key,
-            );
-
-            conn.keep_alive = commit_result.response.keep_alive;
-            conn.set_response(commit_result.response.offset, commit_result.response.len);
-            server.shm_dispatch.release_entry(entry);
         }
 
         /// Terminate a specific sidecar bus connection. on_close will
@@ -3075,22 +2912,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (!server.sidecar_any_ready()) return;
             comptime assert(sidecar_response_timeout_ticks > 0);
 
-            for (&server.shm_dispatch.entries) |*entry| {
-                // Only timeout entries waiting for sidecar response.
-                const pending = (entry.stage == .combined_pending or
-                    entry.stage == .route_prefetch_pending);
+            for (&server.pipeline_slots) |*slot| {
+                const pending = slot.stage == .handle_pending or
+                    slot.stage == .route_prefetch_pending;
                 if (!pending) continue;
 
-                const elapsed = server.tick_count -% entry.pending_since;
+                const elapsed = server.tick_count -% slot.pending_since;
                 if (elapsed >= sidecar_response_timeout_ticks) {
                     const fmt = "sidecar: response timeout " ++
                         "({d} ticks, stage={s}, op={s}), terminating";
                     log.warn(fmt, .{
                         elapsed,
-                        @tagName(entry.stage),
-                        @tagName(entry.operation),
+                        @tagName(slot.stage),
+                        @tagName(slot.sidecar.operation),
                     });
-                    // Terminate the sidecar bus connection (triggers sidecar_on_close → 503).
                     server.terminate_sidecar_connection(0);
                     return;
                 }
@@ -3100,49 +2935,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // =============================================================
         // Worker dispatch — tick-loop operations
         // =============================================================
-
-        /// Parse dispatch entries from a SHM RESULT and add to pending index.
-        /// `wal_op` is the op of the WAL entry that recorded these dispatches
-        /// (captured at append time, not derived from wal.op).
-        fn add_dispatches_to_pending(
-            server: *Server,
-            entry: *const ShmDispatch.Entry,
-            wal_op: u64,
-        ) void {
-            assert(wal_op > 0);
-            assert(entry.handle_dispatch_count > 0);
-            const pd = @import("pending_dispatch.zig");
-            var dpos: usize = 0;
-            for (0..entry.handle_dispatch_count) |_| {
-                const parsed = pd.parse_one_dispatch(entry.handle_dispatches, &dpos) orelse break;
-                // The worker name IS the operation name in the new model.
-                // Look up the operation enum value from the worker name.
-                const Operation = @import("../message.zig").Operation;
-                const worker_op = Operation.from_string(parsed.name) orelse {
-                    log.warn("unknown worker operation '{s}', dropping dispatch", .{parsed.name});
-                    continue;
-                };
-                var dispatch = pd.PendingDispatch{
-                    .op = wal_op,
-                    .operation = @intFromEnum(worker_op),
-                    .name = undefined,
-                    .name_len = @intCast(parsed.name.len),
-                    .args = undefined,
-                    .args_len = @intCast(parsed.args.len),
-                    .dispatched_at = server.state_machine.now,
-                    .state = .pending,
-                };
-                stdx.copy_disjoint(.exact, u8, dispatch.name[0..parsed.name.len], parsed.name);
-                stdx.copy_disjoint(.exact, u8, dispatch.args[0..parsed.args.len], parsed.args);
-                if (!server.pending_index.add(dispatch)) {
-                    log.warn(
-                        "pending index full or duplicate, dropping dispatch op={d}",
-                        .{wal_op},
-                    );
-                    break;
-                }
-            }
-        }
 
         /// Scan pending index for unresolved dispatches and send CALLs.
         /// Stops when no more pending entries or all SHM slots are full (backpressure).
@@ -3202,7 +2994,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 });
 
                 // Acquire a sidecar pipeline slot.
-                const shm_entry = server.shm_dispatch.acquire_entry() orelse {
+                const slot = server.find_free_slot() orelse {
                     log.warn(
                         "worker completion: no free sidecar slot for .{s}, retry next tick",
                         .{@tagName(completion_op)},
@@ -3210,12 +3002,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return; // Leave in completed state, retry next tick.
                 };
 
-                // Tag the ShmDispatch entry so execute_shm_writes records a
-                // WAL completion entry (not a normal mutation) and resolves
-                // the pending index.
-                shm_entry.worker_completes_op = dispatch_op;
-
-                // Build a synthetic message with the worker result as body.
+                // Build synthetic message with worker result as body.
                 var msg = std.mem.zeroes(msg_mod.Message);
                 msg.operation = completion_op;
                 const result_len = @min(w_entry.result_len, msg_mod.body_max);
@@ -3225,20 +3012,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     msg.body[0..result_len],
                     w_entry.result_data[0..result_len],
                 );
-
-                // Release the worker dispatch slot (data copied to shm_entry).
                 server.worker_dispatch.release(w_entry);
 
-                _ = server.shm_dispatch.start_combined_request(
-                    shm_entry,
-                    completion_op,
-                    msg,
-                    msg.body[0..result_len],
-                    "",
-                    0,
-                    null, // no HTTP connection — response discarded
-                    server.tick_count,
-                );
+                // Worker completion: no HTTP connection. Tag the slot
+                // so commit_execute_writes records a WAL completion
+                // entry (not a normal mutation) and resolves the
+                // pending index.
+                slot.connection = null;
+                slot.pending_since = server.tick_count;
+                slot.sidecar.body_len = @intCast(result_len);
+                slot.sidecar.worker_completes_op = dispatch_op;
+
+                if (!server.send_combined_for_slot(slot, msg, "", 0)) {
+                    log.warn(
+                        "worker completion: send failed for op={d}, slot reset",
+                        .{dispatch_op},
+                    );
+                    server.pipeline_reset(slot);
+                }
             }
         }
 

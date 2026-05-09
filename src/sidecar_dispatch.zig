@@ -23,6 +23,54 @@ const message = @import("message.zig");
 const protocol = @import("protocol.zig");
 const http = @import("framework/http.zig");
 
+/// Build a handle_render CALL frame directly into the SHM slot buffer.
+/// Returns the total frame length. Free function so the slot-based
+/// dispatch entry in server.zig can call it without going through
+/// SidecarDispatchType (which 2.3b-4 trims further).
+pub fn build_handle_render_frame(
+    buffer: []u8,
+    request_id: u32,
+    operation: message.Operation,
+    id: u128,
+    body: []const u8,
+    rows_data: []const u8,
+    row_set_count: u8,
+) usize {
+    const func_name = "handle_render";
+    var pos: usize = 0;
+
+    // CALL header: [tag:1][request_id:4 BE][name_len:2 BE][name]
+    buffer[pos] = 0x10;
+    pos += 1;
+    std.mem.writeInt(u32, buffer[pos..][0..4], request_id, .big);
+    pos += 4;
+    std.mem.writeInt(u16, buffer[pos..][0..2], func_name.len, .big);
+    pos += 2;
+    stdx.copy_disjoint(.exact, u8, buffer[pos..][0..func_name.len], func_name);
+    pos += func_name.len;
+
+    // Args: [operation:1][id:16 LE][body_len:2 BE][body][row_set_count:1][rows...]
+    buffer[pos] = @intFromEnum(operation);
+    pos += 1;
+    std.mem.writeInt(u128, buffer[pos..][0..16], id, .little);
+    pos += 16;
+    std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(body.len), .big);
+    pos += 2;
+    if (body.len > 0) {
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..body.len], body);
+        pos += body.len;
+    }
+    buffer[pos] = row_set_count;
+    pos += 1;
+    if (rows_data.len > 0) {
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..rows_data.len], rows_data);
+        pos += rows_data.len;
+    }
+
+    assert(pos <= buffer.len);
+    return pos;
+}
+
 pub fn SidecarDispatchType(comptime Bus: type) type {
     return struct {
         const SidecarDispatch = @This();
@@ -605,52 +653,6 @@ pub fn SidecarDispatchType(comptime Bus: type) type {
 
             b.send_message_to(self.connection_index, msg, @intCast(call_len));
             return true;
-        }
-
-        /// Build a handle_render CALL frame directly into the SHM slot buffer.
-        /// Returns the total frame length.
-        fn build_handle_render_frame(
-            buffer: []u8,
-            request_id: u32,
-            operation: message.Operation,
-            id: u128,
-            body: []const u8,
-            rows_data: []const u8,
-            row_set_count: u8,
-        ) usize {
-            const func_name = "handle_render";
-            var pos: usize = 0;
-
-            // CALL header: [tag:1][request_id:4 BE][name_len:2 BE][name]
-            buffer[pos] = 0x10;
-            pos += 1;
-            std.mem.writeInt(u32, buffer[pos..][0..4], request_id, .big);
-            pos += 4;
-            std.mem.writeInt(u16, buffer[pos..][0..2], func_name.len, .big);
-            pos += 2;
-            stdx.copy_disjoint(.exact, u8, buffer[pos..][0..func_name.len], func_name);
-            pos += func_name.len;
-
-            // Args: [operation:1][id:16 LE][body_len:2 BE][body][row_set_count:1][rows...]
-            buffer[pos] = @intFromEnum(operation);
-            pos += 1;
-            std.mem.writeInt(u128, buffer[pos..][0..16], id, .little);
-            pos += 16;
-            std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(body.len), .big);
-            pos += 2;
-            if (body.len > 0) {
-                stdx.copy_disjoint(.exact, u8, buffer[pos..][0..body.len], body);
-                pos += body.len;
-            }
-            buffer[pos] = row_set_count;
-            pos += 1;
-            if (rows_data.len > 0) {
-                stdx.copy_disjoint(.exact, u8, buffer[pos..][0..rows_data.len], rows_data);
-                pos += rows_data.len;
-            }
-
-            assert(pos <= buffer.len);
-            return pos;
         }
 
         // =============================================================

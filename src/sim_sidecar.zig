@@ -387,10 +387,10 @@ const TestHarness = struct {
     }
 
     fn handler_pending(h: *TestHarness) bool {
-        // Check if any SHM dispatch entry is waiting for a sidecar response.
-        for (&h.server.shm_dispatch.entries) |*entry| {
-            if (entry.stage == .combined_pending or
-                entry.stage == .route_prefetch_pending) return true;
+        // Check if any pipeline slot is awaiting a sidecar response.
+        for (&h.server.pipeline_slots) |*slot| {
+            if (slot.stage == .handle_pending or
+                slot.stage == .route_prefetch_pending) return true;
         }
         return false;
     }
