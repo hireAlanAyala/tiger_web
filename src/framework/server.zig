@@ -332,12 +332,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `commit_dispatch_resume(slot_b)` mid-`commit_dispatch(slot_a)`.
         /// Per Decision A in `docs/plans/runtime-topology.md`.
         ///
-        /// True while a dispatch is in progress, INCLUDING across
-        /// the async pending interval until `commit_dispatch_resume`
-        /// clears it. The defer in `commit_dispatch` keeps it set
-        /// for callback-driven pending exits (`.handle_pending`,
-        /// `.route_prefetch_pending`) so the on_frame → resume path
-        /// asserts the invariant correctly. Per A/A/A audit Q-A.
+        /// Stack-frame guard ONLY: set on dispatch entry, cleared on
+        /// every exit (including early return into a callback-pending
+        /// stage). Holding it across the async wait would block other
+        /// concurrent slots from dispatching. TB's invariant is wider
+        /// (matches its serial commit chain) but doesn't fit our N-slot
+        /// model. See substep 2.3b-2 commit message for the audit.
         commit_dispatch_entered: bool = false,
         /// True if this dispatch finished a request (rendered response
         /// or unmapped error). Set by completion paths; cleared in
@@ -1780,32 +1780,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!server.commit_dispatch_completed);
             server.commit_dispatch_entered = true;
             defer {
-                // Per A/A/A audit (Q-A): _entered stays SET across
-                // an async pending interval — `_resume` clears it
-                // before re-entering. Callback-driven pending stages
-                // are `.handle_pending` and `.route_prefetch_pending`.
-                // `.handle_wait` is woken from `wake_handle_waiters`
-                // which calls `commit_dispatch` afresh (not _resume),
-                // so it clears _entered like a normal exit.
-                const callback_pending = slot.stage == .handle_pending or
-                    slot.stage == .route_prefetch_pending;
-                if (!callback_pending) {
-                    server.commit_dispatch_entered = false;
-                }
+                // _entered is a stack-frame guard, NOT an "awaiting
+                // async completion" flag. With N concurrent pipeline
+                // slots (default pipeline_slots = 4), holding _entered
+                // across a slot's async pending interval would block
+                // every other slot's dispatch. That diverges from TB
+                // (which has serial commits) but matches our N-slot
+                // concurrency model. Always clear on exit.
+                server.commit_dispatch_entered = false;
                 // Decision A: drain runs after the guard clears so
                 // try_dispatch's recursive commit_dispatch call is
                 // safe. Drain only on completion — busy/error paths
                 // suspend the connection mid-dispatch; draining
                 // would pull it straight back and recurse forever
                 // under sustained faults.
-                //
-                // When callback_pending is true, the dispatch isn't
-                // truly complete; the request will resume on RESULT
-                // arrival via commit_dispatch_resume. Skip the drain
-                // check.
-                if (!callback_pending and server.commit_dispatch_completed) {
+                if (server.commit_dispatch_completed) {
                     assert(slot.stage == .idle);
-                    assert(!server.commit_dispatch_entered);
                     server.commit_dispatch_completed = false;
                     server.drain_suspended_after_dispatch();
                 }
@@ -1835,11 +1825,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Resume `commit_dispatch` from an async callback (e.g.
-        /// `on_frame` after a sidecar RESULT). Mirrors TB's
-        /// `commit_dispatch_resume` at `vsr/replica.zig:4544-4545`:
-        /// asserts the guard is held (we're inside the dispatch chain
-        /// from the IO completion), clears it, then re-enters the
-        /// loop. Per Decision A.
+        /// `on_frame` after a sidecar RESULT). Diverges from TB's
+        /// `commit_dispatch_resume` (vsr/replica.zig:4544-4545):
+        /// TB asserts `_entered` is held across the async interval
+        /// because TB has serial commits. We have N concurrent slot
+        /// pipelines, so `_entered` is per-stack-frame (always cleared
+        /// on dispatch exit). `_resume` is just a re-entry that
+        /// distinguishes callback-driven re-entries from fresh
+        /// dispatches for tracing — it forwards to `commit_dispatch`
+        /// which sets/clears `_entered` itself.
         ///
         /// Substep 2.3a lands this primitive; substep 2.3b's
         /// migration commit wires `on_frame` to call it after parsing
@@ -1847,13 +1841,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// self-ref below satisfies tidy's dead-code detector during
         /// the migration window — removed when the caller lands.
         fn commit_dispatch_resume(server: *Server, slot: *PipelineSlot) void {
-            assert(server.commit_dispatch_entered);
             assert(slot.stage != .idle);
-            server.commit_dispatch_entered = false;
             server.commit_dispatch(slot);
         }
         comptime {
-            // TODO(2.3b): remove once on_frame's slot-based rewrite
+            // TODO(2.3b-3): remove once on_frame's slot-based rewrite
             // calls commit_dispatch_resume directly. See memory entry
             // `feedback_tidy_dead_code_blocks_primitive_first_discipline`.
             _ = &commit_dispatch_resume;
