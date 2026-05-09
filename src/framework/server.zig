@@ -32,6 +32,39 @@ pub fn batch_profile_init() void {
     _batch_profile_enabled = std.posix.getenv("TIGER_BATCH_PROFILE") != null;
 }
 
+/// Pipeline stage for each slot. Single source of truth for both the
+/// dispatch state machine (server.zig commit_dispatch loop) and the
+/// tracer (trace_event.zig imports `.Tag` directly). At file scope so
+/// trace_event.zig can import without depending on `ServerType`'s
+/// generic parameters. Mirrors TB's `CommitStage` at
+/// `vsr/replica.zig:84`.
+///
+/// Stages progress forward: idle → route → prefetch → handle → render →
+/// idle. `handle_wait` stalls on the SQLite write lock. Sidecar
+/// additions per substep 2.3 (`runtime-topology.md`):
+/// - `route_prefetch_pending`: 2-RT slot awaiting sidecar's
+///   route+prefetch RESULT
+/// - `handle_pending`: slot awaiting sidecar's handle RESULT
+/// - `execute_route_prefetch`: framework runs declared prefetch SQL,
+///   sends handle_render CALL → transitions to `.handle_pending`
+/// - `execute_writes`: framework applies parsed handle writes
+///   (sidecar-only stage between handle_pending and render)
+/// For native ops, all stages complete in one tick. For sidecar ops,
+/// `route_prefetch_pending`/`handle_pending` span ticks until
+/// `on_frame` fires `commit_dispatch_resume`.
+pub const CommitStage = enum {
+    idle,
+    route,
+    prefetch,
+    handle,
+    handle_wait,
+    handle_pending,
+    route_prefetch_pending,
+    execute_route_prefetch,
+    execute_writes,
+    render,
+};
+
 pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type) type {
     comptime {
         // Validate App declarations — good errors at the boundary, not inside the guts.
@@ -132,31 +165,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(pipeline_slots_max >= 1);
         }
 
-        /// Pipeline stage for each slot. Stages progress forward:
-        /// idle → route → prefetch → handle → render → idle.
-        /// `handle_wait` is a stall state (waiting for handle_lock).
-        /// Sidecar additions per substep 2.3 (`runtime-topology.md`):
-        /// - `route_prefetch_pending`: 2-RT slot awaiting sidecar's
-        ///   route+prefetch RESULT
-        /// - `handle_pending`: slot awaiting sidecar's handle RESULT
-        /// - `execute_writes`: server applies parsed handle writes
-        ///   (sidecar-only stage between handle_pending and render)
-        /// For native ops, all stages complete in one tick. For sidecar
-        /// ops, `route_prefetch_pending`/`handle_pending` span ticks
-        /// until `on_frame` fires `commit_dispatch_resume`.
-        const CommitStage = enum {
-            idle, // No request in pipeline
-            route, // Resolve raw HTTP to typed Message
-            prefetch, // Auth + handler data loading (native: SQL; 2-RT: send route_prefetch CALL)
-            handle, // Execute handler (native: in-process; sidecar: send handle_render CALL)
-            handle_wait, // Waiting for handle_lock (another slot writing)
-            handle_pending, // Sidecar: awaiting handle_render RESULT
-            route_prefetch_pending, // 2-RT sidecar: awaiting route+prefetch RESULT
-            // 2-RT sidecar: framework runs declared prefetch SQL + sends handle_render CALL.
-            execute_route_prefetch,
-            execute_writes, // Sidecar: framework applies parsed handle writes (post-handle_pending)
-            render, // Render HTML + encode response
-        };
+        // CommitStage lives at file scope (above `pub fn ServerType`)
+        // so trace_event.zig imports it directly. See top of this file.
 
         const PipelineResponse = msg_types.PipelineResponse;
 

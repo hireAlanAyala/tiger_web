@@ -42,14 +42,12 @@ fn enum_count(EnumOrUnion: type) u8 {
     return Enum.fields.len;
 }
 
-/// Pipeline stage identifier — matches CommitStage in server.zig.
-pub const Stage = enum {
-    route,
-    prefetch,
-    handle,
-    handle_wait,
-    render,
-};
+/// Pipeline stage identifier — re-export of `framework/server.zig`'s
+/// `CommitStage` so the dispatch state machine and the tracer share
+/// one source. Mirrors TB at `trace/event.zig:9` which imports
+/// `CommitStage` from `vsr/replica.zig`. Adding a stage to the server
+/// automatically extends the tracer.
+pub const Stage = @import("framework/server.zig").CommitStage;
 
 /// Sidecar CALL function — the 4 protocol round-trips.
 pub const CallFunction = enum {
