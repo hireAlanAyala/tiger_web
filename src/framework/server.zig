@@ -92,7 +92,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
     // Socket bus — control plane for sidecar READY handshake and
     // lifecycle detection. No data frames — all traffic is SHM.
-    const SidecarBus = if (App.sidecar_enabled) blk: {
+    const SidecarBus = if (App.wire_shm_machinery) blk: {
         const mbus = @import("../framework/message_bus.zig");
         const proto = @import("../protocol.zig");
         const slots_per_conn: u16 =
@@ -107,7 +107,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     } else void;
 
     // SHM dispatch — 1-RT and 2-RT protocol over shared memory.
-    const ShmBus = if (App.sidecar_enabled)
+    const ShmBus = if (App.wire_shm_machinery)
         @import("shm_bus.zig").SharedMemoryBusType(.{
             .slot_count = @import("constants.zig").pipeline_slots_max,
         })
@@ -119,7 +119,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     // directly to &server.shm_bus.
 
     // Worker dispatch — concurrent CALL/RESULT over a separate SHM region.
-    const WorkerDispatch = if (App.sidecar_enabled)
+    const WorkerDispatch = if (App.wire_shm_machinery)
         @import("worker_dispatch.zig").WorkerDispatchType(
             @import("constants.zig").in_flight_workers_max,
         )
@@ -132,7 +132,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     // per Decision A's substep 2.2, native is no longer locked at
     // 1; the staged commit_dispatch loop already supports N
     // concurrent slots.
-    const slots_max: u8 = if (App.sidecar_enabled)
+    const slots_max: u8 = if (App.wire_shm_machinery)
         SidecarBus.connections_max
     else
         constants.pipeline_slots_max;
@@ -406,20 +406,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         // Sidecar infrastructure — embedded in the Server (TB pattern:
         // Replica embeds MessageBus). Comptime-eliminated when
-        // sidecar_enabled = false (void fields, zero bytes).
-        shm_bus: if (App.sidecar_enabled) ShmBus else void = if (App.sidecar_enabled) .{} else {},
-        worker_dispatch: if (App.sidecar_enabled) WorkerDispatch else void =
-            if (App.sidecar_enabled) .{} else {},
-        sidecar_bus: SidecarBus = if (App.sidecar_enabled) undefined else {},
+        // wire_shm_machinery = false (void fields, zero bytes).
+        shm_bus: if (App.wire_shm_machinery) ShmBus else void =
+            if (App.wire_shm_machinery) .{} else {},
+        worker_dispatch: if (App.wire_shm_machinery) WorkerDispatch else void =
+            if (App.wire_shm_machinery) .{} else {},
+        sidecar_bus: SidecarBus = if (App.wire_shm_machinery) undefined else {},
 
         /// Per-connection READY state. Each connection validates its
         /// own READY handshake independently. find_free_slot checks
         /// this to skip slots whose connections aren't ready.
-        /// Comptime-eliminated when sidecar is disabled.
-        sidecar_connections_ready: if (App.sidecar_enabled)
+        /// Comptime-eliminated when SHM machinery isn't wired.
+        sidecar_connections_ready: if (App.wire_shm_machinery)
             [App.sidecar_count]bool
         else
-            void = if (App.sidecar_enabled)
+            void = if (App.wire_shm_machinery)
             .{false} ** App.sidecar_count
         else {},
 
@@ -890,9 +891,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // Focus CLI mode: skip native routing. All dispatch goes through
             // 2-RT to the sidecar which owns route matching for user handlers.
-            // This flag is only set for the focus binary (not sim tests which
-            // exercise 1-RT with native routes + sidecar_enabled).
-            if (@import("build_options").skip_native_routes) return null;
+            // The flag is only false for the focus binary (not sim tests which
+            // exercise 1-RT with native routes + SHM machinery).
+            if (!App.populate_native_routes) return null;
 
             const query_sep = std.mem.indexOfScalar(u8, path, '?');
             const clean_path = if (query_sep) |q| path[0..q] else path;
@@ -1416,7 +1417,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             allocator: std.mem.Allocator,
             sidecar_path: ?[]const u8,
         ) !void {
-            if (!App.sidecar_enabled) return;
+            if (!App.wire_shm_machinery) return;
             // Pre: wire runs once, after init, before tick. Handlers haven't
             // been bound to connection indices yet.
             comptime assert(App.sidecar_count > 0);
@@ -1454,7 +1455,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Test-only: wire sidecar with anonymous mmap (no /dev/shm).
         /// Used by sim_sidecar.zig to avoid filesystem dependencies.
         pub fn wire_sidecar_test(server: *Server, allocator: std.mem.Allocator) !void {
-            if (!App.sidecar_enabled) return;
+            if (!App.wire_shm_machinery) return;
             comptime assert(App.sidecar_count > 0);
             for (&server.handlers, 0..) |*handler, i| {
                 handler.connection_index = @intCast(i % App.sidecar_count);

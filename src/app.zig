@@ -233,6 +233,66 @@ pub fn StateMachineWithType(comptime StorageParam: type) type {
 pub const sidecar_enabled = @import("build_options").sidecar_enabled;
 pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 
+// =====================================================================
+// Three-axes vocabulary for substep 2.4 (runtime-topology.md).
+//
+// `App.sidecar_enabled` (the `-Dsidecar=true|false` build flag) gates ~62
+// callsites in `src/framework/server.zig` today, but those callsites fall
+// into THREE orthogonal axes that the single flag conflates:
+//
+//   1. wire_shm_machinery   — does this binary embed `shm_bus` /
+//                              `worker_dispatch` and run `wire_sidecar`?
+//                              Controls the SHM transport plumbing.
+//   2. populate_native_routes — is `routes.generated.zig.routes` non-empty
+//                                (1-RT path available)? Controls whether
+//                                native_route returns matches.
+//   3. has_sidecar_handlers — does the manifest declare any non-root op
+//                              that routes to a sidecar runtime? Lives in
+//                              `generated/handlers.generated.zig` (landed
+//                              in commit f6a6b33). Controls per-op
+//                              dispatch decisions.
+//
+// Today's three deployments map onto the axes as:
+//   * `main`        — wire_shm=false, native_routes=true,  has_sc=true
+//   * `sidecar-sim` — wire_shm=true,  native_routes=true,  has_sc=true
+//   * `focus`       — wire_shm=true,  native_routes=false, has_sc=true
+//
+// This commit introduces `wire_shm_machinery` and `populate_native_routes`
+// as ALIASES of today's build flags. They DO NOT yet derive from manifest.
+// The point is to make each callsite EXPLICIT about which axis it gates
+// on, so the future flag-drop can replace the source per-axis without
+// touching every callsite. See the migration table in docs/plans/
+// runtime-topology.md substep 2.4 for the per-callsite buckets.
+//
+// Migration is intentionally partial:
+//   * Embedded SHM-machinery fields, `wire_sidecar`, and `wire_sidecar_test`
+//     migrate to `wire_shm_machinery` (unambiguous: SHM transport plumbing).
+//   * `native_route`'s skip check migrates to `!populate_native_routes`
+//     (unambiguous: route table population).
+//   * `if (App.sidecar_enabled) unreachable` guards in commit_route /
+//     prefetch / handle, the dispatch-fork sites, and `comptime assert`s
+//     stay on `sidecar_enabled` for now — those are about per-op
+//     transport selection (future `has_sidecar_handlers`) and renaming
+//     them today is pure churn.
+//
+// Per `feedback_default_toward_tb_shape`: divergence from "single flag"
+// is justified by the three deployments concretely needing distinct
+// axes — focus is the third deployment that already breaks the binary
+// flag, so collapsing back is no longer feasible.
+// =====================================================================
+
+/// Axis 1: does this binary wire SHM machinery (shm_bus, worker_dispatch,
+/// sidecar_bus) and run `wire_sidecar`? Today an alias of
+/// `sidecar_enabled`; in the future, derives from
+/// `has_sidecar_handlers OR has_workers`.
+pub const wire_shm_machinery: bool = sidecar_enabled;
+
+/// Axis 2: is the native route table populated (1-RT fast path
+/// available)? Today an alias of `!build_options.skip_native_routes`;
+/// in the future, derives from `routes.generated.zig.routes.len > 0`.
+pub const populate_native_routes: bool =
+    !@import("build_options").skip_native_routes;
+
 comptime {
     // Substep 2.4 work-in-progress (2026-05-09): two related but
     // distinct facts about the build.
