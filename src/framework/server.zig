@@ -182,10 +182,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// + accessor methods compute slices on demand against the
         /// stable buffer (avoids slice invalidation that would break a
         /// tagged-union storage model).
-        // TODO(2.4): swap `App.sidecar_enabled` for `App.has_sidecar_handlers`
+        // TODO(2.4): swap `App.wire_shm_machinery` for `App.has_sidecar_handlers`
         // once substep 2.4 introduces the manifest-derived predicate. The
         // current build flag is the proxy during the migration window.
-        const SidecarSlot = if (App.sidecar_enabled) struct {
+        const SidecarSlot = if (App.wire_shm_machinery) struct {
             const sidecar_consts = struct {
                 const msg_mod = @import("../message.zig");
                 const proto = @import("../protocol.zig");
@@ -441,8 +441,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Read by main.zig for supervisor wiring and by
         /// process_inbox for 503 gating.
         pub fn sidecar_any_ready(server: *const Server) bool {
-            comptime assert(App.sidecar_count > 0 or !App.sidecar_enabled);
-            if (!App.sidecar_enabled) return false;
+            comptime assert(App.sidecar_count > 0 or !App.wire_shm_machinery);
+            if (!App.wire_shm_machinery) return false;
             if (!server.shm_bus.ready) return false;
             for (server.sidecar_connections_ready) |ready| {
                 if (ready) return true;
@@ -463,8 +463,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// by `sim_sidecar.zig`'s "HTTP before READY → suspend then
         /// succeed" and "startup race" tests.
         pub fn sidecar_any_connection_in_handshake(server: *const Server) bool {
-            comptime assert(App.sidecar_count > 0 or !App.sidecar_enabled);
-            if (!App.sidecar_enabled) return false;
+            comptime assert(App.sidecar_count > 0 or !App.wire_shm_machinery);
+            if (!App.wire_shm_machinery) return false;
             for (0..App.sidecar_count) |i| {
                 if (server.sidecar_connections_ready[i]) continue;
                 if (server.sidecar_bus.connections[i].state == .connected) return true;
@@ -489,7 +489,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // zero wait and spin the tick loop — the caller's bug.
             assert(base_ns > 0);
 
-            if (!App.sidecar_enabled) return base_ns;
+            if (!App.wire_shm_machinery) return base_ns;
             for (&server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) return 0;
             }
@@ -497,7 +497,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Initialize the server. Allocates the connection pool on the heap.
-        /// When sidecar_enabled, also initializes the embedded Bus and Client,
+        /// When wire_shm_machinery, also initializes the embedded Bus and Client,
         /// wires per-slot handlers, and starts listening on the socket path.
         /// TB pattern: Replica.init creates the MessageBus last, after all
         /// other state is ready.
@@ -607,7 +607,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             //   c) No sidecar is READY and none is mid-handshake → 503
             //      immediately. Sidecar is genuinely unavailable;
             //      caller should retry after supervisor restart.
-            if (App.sidecar_enabled and !server.sidecar_any_ready()) {
+            if (App.wire_shm_machinery and !server.sidecar_any_ready()) {
                 if (server.sidecar_any_connection_in_handshake()) {
                     server.suspend_connection(conn);
                     return;
@@ -622,7 +622,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.connection_dispatched(conn)) return;
 
             // SHM dispatch — slot-based 1-RT/2-RT pipelined protocol.
-            if (App.sidecar_enabled) {
+            if (App.wire_shm_machinery) {
                 server.try_dispatch_sidecar(conn);
                 return;
             }
@@ -653,7 +653,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// .route_prefetch_pending. On overload: 503 immediately.
         /// Replaces try_shm_dispatch + try_dispatch_1rt + all_slots_stuck.
         fn try_dispatch_sidecar(server: *Server, conn: *Connection) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(conn.state == .ready);
 
             const slot = server.find_free_slot() orelse {
@@ -707,7 +707,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// half the response timeout. Signals overload — new requests
         /// 503 immediately rather than queueing.
         fn all_sidecar_slots_stuck(server: *Server) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             comptime assert(sidecar_response_timeout_ticks > 1);
             const half_timeout = sidecar_response_timeout_ticks / 2;
             assert(half_timeout > 0);
@@ -730,7 +730,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             path: []const u8,
             body: []const u8,
         ) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(path.len > 0);
             assert(slot.stage == .idle);
 
@@ -778,7 +778,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             rows_data: []const u8,
             row_set_count: u8,
         ) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.stage == .idle);
             assert(msg.operation != .root);
 
@@ -835,7 +835,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             path: []const u8,
             body: []const u8,
         ) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(path.len > 0);
             assert(path.len <= http.max_header_size);
             assert(body.len <= http.body_max);
@@ -1252,7 +1252,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Called every tick — cost is slot_count atomic loads + worker
         /// slot_count atomic loads. Bounded, no syscalls.
         fn poll_shm(server: *Server) void {
-            if (!App.sidecar_enabled) return;
+            if (!App.wire_shm_machinery) return;
             server.shm_bus.poll_responses();
             server.worker_dispatch.poll_completions(server.state_machine.storage);
         }
@@ -1267,7 +1267,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// stage helper.
         fn shm_on_frame(ctx: *anyopaque, _: u8, frame: []const u8) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
-            if (!App.sidecar_enabled) return;
+            if (!App.wire_shm_machinery) return;
             assert(frame.len > 0);
             if (frame.len < 5) {
                 log.warn("dispatch: frame too short ({d} bytes)", .{frame.len});
@@ -1474,7 +1474,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         pub fn deinit(server: *Server, allocator: std.mem.Allocator) void {
             assert(server.connections.len == connections_max);
-            if (App.sidecar_enabled) {
+            if (App.wire_shm_machinery) {
                 server.shm_bus.deinit();
                 server.worker_dispatch.deinit();
                 server.sidecar_bus.deinit(allocator);
@@ -1503,7 +1503,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.time.tick();
             defer if (constants.verify) server.invariants();
 
-            if (App.sidecar_enabled) {
+            if (App.wire_shm_machinery) {
                 server.sidecar_bus.tick_connections();
                 server.sidecar_bus.tick_accept();
             }
@@ -1514,9 +1514,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // driven retry. Cost is O(pipeline_slots_max) per tick, not O(N
             // connections) — bounded by the slot array scan in try_dispatch.
             if (server.suspended_head != null) server.resume_suspended();
-            if (App.sidecar_enabled) server.timeout_sidecar_response();
+            if (App.wire_shm_machinery) server.timeout_sidecar_response();
             server.poll_shm();
-            if (App.sidecar_enabled) {
+            if (App.wire_shm_machinery) {
                 server.dispatch_pending_workers();
                 server.process_worker_completions();
                 server.check_worker_deadlines();
@@ -1566,7 +1566,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Returns null if no slot is free or no connections are ready.
         fn find_free_slot(server: *Server) ?*PipelineSlot {
             comptime assert(pipeline_slots_max > 0);
-            if (!App.sidecar_enabled) {
+            if (!App.wire_shm_machinery) {
                 const slot = &server.pipeline_slots[0];
                 return if (slot.stage == .idle) slot else null;
             }
@@ -1705,14 +1705,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // Sidecar-only stages: gated so the helpers don't
                     // instantiate in non-sidecar builds (they reference
                     // slot.sidecar fields that only exist when
-                    // App.sidecar_enabled). Non-sidecar slots cannot
+                    // App.wire_shm_machinery). Non-sidecar slots cannot
                     // reach these stages — only the sidecar dispatch
                     // entry sets them.
-                    .execute_route_prefetch => if (App.sidecar_enabled)
+                    .execute_route_prefetch => if (App.wire_shm_machinery)
                         server.commit_execute_route_prefetch(slot)
                     else
                         unreachable,
-                    .execute_writes => if (App.sidecar_enabled)
+                    .execute_writes => if (App.wire_shm_machinery)
                         server.commit_execute_writes(slot)
                     else
                         unreachable,
@@ -1763,7 +1763,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // and never reach .route. Mirror the .execute_* switch arms so
             // a misrouted sidecar slot crashes loudly instead of running
             // native handler logic with stub methods.
-            if (App.sidecar_enabled) unreachable;
+            if (App.wire_shm_machinery) unreachable;
             assert(slot.stage == .route);
             assert(slot.msg == null); // route hasn't produced one yet
             const conn = slot.connection orelse return false;
@@ -1812,7 +1812,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (no slot/cache available), reset and suspend the connection;
         /// resume_suspended will re-dispatch from the tick loop.
         fn commit_prefetch(server: *Server, slot: *PipelineSlot) bool {
-            if (App.sidecar_enabled) unreachable; // sidecar slots skip .prefetch
+            if (App.wire_shm_machinery) unreachable; // sidecar slots skip .prefetch
             assert(slot.stage == .prefetch);
             assert(slot.msg != null); // route produced a message
             const sm = server.state_machine;
@@ -1866,7 +1866,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// through `handle_lock` (SQLite WAL allows concurrent readers
         /// but a single writer); read-only operations skip the lock.
         fn commit_handle(server: *Server, slot: *PipelineSlot) bool {
-            if (App.sidecar_enabled) unreachable; // sidecar slots skip .handle
+            if (App.wire_shm_machinery) unreachable; // sidecar slots skip .handle
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
@@ -1974,7 +1974,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// may be in `.render` pending simultaneously.
         fn commit_render(server: *Server, slot: *PipelineSlot) bool {
             assert(slot.stage == .render);
-            if (App.sidecar_enabled) return server.commit_render_sidecar(slot);
+            if (App.wire_shm_machinery) return server.commit_render_sidecar(slot);
             const conn = slot.connection orelse return false;
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
@@ -2082,7 +2082,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *PipelineSlot,
             data: []const u8,
         ) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.stage == .handle_pending);
             _ = server; // mutation watermark unaffected by parse alone
 
@@ -2102,7 +2102,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// slot: status, session_action, write_count. Returns the byte
         /// offset past the header, or null if the frame is malformed.
         fn parse_combined_header_into_slot(slot: *PipelineSlot, data: []const u8) ?usize {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             const protocol = @import("../protocol.zig");
             if (data.len < protocol.handle_result_min_size) return null;
 
@@ -2145,7 +2145,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             write_data: []const u8,
             buf_pos: *u16,
         ) usize {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             const protocol = @import("../protocol.zig");
             if (slot.sidecar.handle_write_count == 0) {
                 slot.sidecar.handle_writes_offset = 0;
@@ -2189,7 +2189,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             dispatch_data: []const u8,
             buf_pos: *u16,
         ) usize {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             if (dispatch_data.len == 0) {
                 slot.sidecar.handle_dispatch_count = 0;
                 slot.sidecar.handle_dispatches_offset = 0;
@@ -2236,7 +2236,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             html_data: []const u8,
             buf_pos: u16,
         ) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             const handle_buf = &slot.sidecar.handle_buf;
             const buf_start: usize = buf_pos;
             assert(buf_start <= handle_buf.len);
@@ -2267,7 +2267,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *PipelineSlot,
             data: []const u8,
         ) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.stage == .route_prefetch_pending);
 
             if (data.len < 20) return false;
@@ -2337,7 +2337,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// SidecarDispatch.recompute_lowest_pending_mutation but
         /// iterates pipeline_slots.
         fn recompute_sidecar_lowest_pending_mutation(server: *Server) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             var lowest: u32 = std.math.maxInt(u32);
             for (&server.pipeline_slots) |*s| {
                 switch (s.stage) {
@@ -2368,7 +2368,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// slot. Returns null if no slot is in a callback-pending stage
         /// with the given request_id.
         fn find_slot_by_request_id(server: *Server, request_id: u64) ?*PipelineSlot {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             for (&server.pipeline_slots) |*slot| {
                 switch (slot.stage) {
                     .handle_pending, .route_prefetch_pending => {},
@@ -2385,7 +2385,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// model + commit_dispatch_entered guard); reachability audit
         /// 2026-05-09 confirmed via assert + full gate run.
         fn commit_execute_writes(server: *Server, slot: *PipelineSlot) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.stage == .execute_writes);
             assert(server.handle_lock == null);
 
@@ -2449,7 +2449,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Execute SQL writes + append WAL for a slot. Standalone helper
         /// to keep commit_execute_writes under the 70-line limit.
         fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(server.handle_lock != null);
             const sm = server.state_machine;
             const use_recording = slot.sidecar.is_mutation and server.wal != null;
@@ -2488,7 +2488,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             recorded_writes: []const u8,
             record_count: u8,
         ) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.sidecar.is_mutation);
             const wal = server.wal orelse return;
             if (wal.disabled) return;
@@ -2525,7 +2525,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *const PipelineSlot,
             wal_op: u64,
         ) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(wal_op > 0);
             assert(slot.sidecar.handle_dispatch_count > 0);
             const pd = @import("pending_dispatch.zig");
@@ -2568,7 +2568,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// process_route_prefetch_complete + send_handle_render_for_entry.
         /// Returns false (waits for RESULT — exits dispatch loop).
         fn commit_execute_route_prefetch(server: *Server, slot: *PipelineSlot) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.stage == .execute_route_prefetch);
             assert(slot.msg != null);
             const proto = @import("../protocol.zig");
@@ -2603,7 +2603,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             rows_data: []const u8,
             row_set_count: u8,
         ) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             const msg = slot.msg.?;
             assert(msg.operation != .root);
             const body = msg.body[0..slot.sidecar.body_len];
@@ -2689,7 +2689,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *PipelineSlot,
             ctx: CancelContext,
         ) void {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             // Pair-assert: caller's declared context must match the
             // actual dispatch state. If a future caller picks the
             // wrong enum variant, this fires loudly at the call site
@@ -2741,7 +2741,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// user_id from slot.sidecar/slot.msg directly — no
         /// PipelineResponse materialization.
         fn commit_render_sidecar(server: *Server, slot: *PipelineSlot) bool {
-            comptime assert(App.sidecar_enabled);
+            comptime assert(App.wire_shm_machinery);
             assert(slot.stage == .render);
 
             const conn_opt = slot.connection;
@@ -2821,7 +2821,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         // =============================================================
-        // Sidecar bus callbacks — only compiled when sidecar_enabled.
+        // Sidecar bus callbacks — only compiled when wire_shm_machinery.
         //
         // The bus delivers frames via on_frame_fn. The server processes
         // them through the sidecar client, then resumes the pipeline
@@ -2838,7 +2838,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ///   Marks connection ready.
         /// - After handshake: routes to connection's paired handler.
         pub fn sidecar_on_frame(ctx: *anyopaque, connection_index: u8, frame: []const u8) void {
-            if (!App.sidecar_enabled) unreachable;
+            if (!App.wire_shm_machinery) unreachable;
             assert(connection_index < App.sidecar_count);
             assert(frame.len > 0);
             const server: *Server = @ptrCast(@alignCast(ctx));
@@ -2895,7 +2895,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             connection_index: u8,
             reason: SidecarBus.Connection.CloseReason,
         ) void {
-            if (!App.sidecar_enabled) unreachable;
+            if (!App.wire_shm_machinery) unreachable;
             assert(connection_index < App.sidecar_count);
             const server: *Server = @ptrCast(@alignCast(ctx));
             log.info(
@@ -2940,7 +2940,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// the slot. main.zig detects the disconnect and tells the
         /// supervisor to restart.
         fn terminate_sidecar_connection(server: *Server, connection_idx: u8) void {
-            if (!App.sidecar_enabled) unreachable;
+            if (!App.wire_shm_machinery) unreachable;
             assert(connection_idx < App.sidecar_count);
             server.sidecar_bus.terminate_connection(connection_idx);
         }
@@ -2950,7 +2950,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// loop, deadlocked await, long GC) blocks the pipeline.
         /// Uses existing recovery: kill → on_close → 503 or render fallback.
         fn timeout_sidecar_response(server: *Server) void {
-            if (!App.sidecar_enabled) return;
+            if (!App.wire_shm_machinery) return;
             if (!server.sidecar_any_ready()) return;
             comptime assert(sidecar_response_timeout_ticks > 0);
 
@@ -3013,7 +3013,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ///     set) and resolve the pending index. This ensures the WAL completion
         ///     is atomic with the completion handler's SQL writes.
         fn process_worker_completions(server: *Server) void {
-            if (!App.sidecar_enabled) return;
+            if (!App.wire_shm_machinery) return;
 
             while (server.worker_dispatch.take_completed()) |w_entry| {
                 const dispatch_op = w_entry.dispatch_op;
@@ -3196,7 +3196,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // framework-internal; no HTTP connection ever
                     // existed. They are marked by a non-zero
                     // worker_completes_op on the sidecar SlotState.
-                    if (App.sidecar_enabled and
+                    if (App.wire_shm_machinery and
                         slot.sidecar.worker_completes_op != 0)
                     {
                         // No connection expected — synthesized by

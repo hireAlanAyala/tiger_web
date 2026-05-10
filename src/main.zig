@@ -150,7 +150,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     );
     server.wire_connections();
 
-    if (App.sidecar_enabled) {
+    if (App.wire_shm_machinery) {
         const sidecar_path: ?[]const u8 = opts.sidecar orelse "/tmp/tiger_web_sidecar.sock";
         try server.wire_sidecar(allocator, sidecar_path);
     }
@@ -429,7 +429,7 @@ fn resolve_port(listen_fd: IO.fd_t, requested: u16) u16 {
 
 /// Wire sidecar bus after server is at its final address.
 fn wire_sidecar(server: *Server, cli: StartArgs, allocator: std.mem.Allocator) !void {
-    const sidecar_path: ?[]const u8 = if (App.sidecar_enabled)
+    const sidecar_path: ?[]const u8 = if (App.wire_shm_machinery)
         (cli.sidecar orelse "/tmp/tiger_web_sidecar.sock")
     else
         null;
@@ -453,7 +453,7 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
         Server.connections_max,
     });
     if (opts.log_debug) log.info("log_level=debug log_trace={}", .{opts.log_trace});
-    if (App.sidecar_enabled) log.info("sidecar mode enabled", .{});
+    if (App.wire_shm_machinery) log.info("sidecar mode enabled", .{});
     log.info("listening on port {d}", .{actual_port});
 }
 
