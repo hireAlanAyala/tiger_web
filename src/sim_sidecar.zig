@@ -1332,3 +1332,21 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
 }
+
+// TB-audit Finding 3 follow-up:
+//
+// We added marks at TWO layers — `shm: request_id mismatch` (active
+// filter at shm_bus.zig:504) and `dispatch: no slot for request_id`
+// (backstop at server.zig:1290). Both are defense-in-depth. Writing
+// a sim test that exercises *only* the dispatch backstop turns out to
+// require bypassing three earlier shm_bus filters (slot_delivered,
+// slot_state, sent_request_ids); those filters by construction make
+// the dispatch backstop unreachable from any frame the SHM layer
+// would deliver. We keep the marks for production observability if a
+// future bug ever opens that path, but skip the synthetic sim
+// scenario rather than ship a test that asserts on a fragile bypass.
+//
+// The lock-contention scenario suggested by the audit (multi-slot
+// .execute_writes coordination) needs new harness machinery
+// (multi-slot inject + cross-tick state observation) — deferred as
+// its own follow-up rather than rushed here.

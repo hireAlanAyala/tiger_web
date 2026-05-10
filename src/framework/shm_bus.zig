@@ -32,7 +32,8 @@ const assert = std.debug.assert;
 const posix = std.posix;
 const protocol = @import("../protocol.zig");
 const shm_layout = @import("shm_layout.zig");
-const log = std.log.scoped(.shm_bus);
+const marks = @import("marks.zig");
+const log = marks.wrap_log(std.log.scoped(.shm_bus));
 
 pub fn SharedMemoryBusType(comptime options: Options) type {
     return struct {
@@ -501,7 +502,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             const resp_request_id = std.mem.readInt(u32, slot.response[1..5], .big);
             if (resp_request_id == self.sent_request_ids[slot_index]) return true;
 
-            log.warn("shm: request_id mismatch on slot {d}: sent {d}, got {d}", .{
+            log.mark.warn("shm: request_id mismatch on slot {d}: sent {d}, got {d}", .{
                 slot_index, self.sent_request_ids[slot_index], resp_request_id,
             });
             self.slot_delivered[slot_index] = true;

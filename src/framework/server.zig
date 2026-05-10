@@ -1287,7 +1287,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             };
             const slot = server.find_slot_by_request_id(parsed.request_id) orelse {
-                log.warn(
+                log.mark.warn(
                     "dispatch: no slot for request_id {d}",
                     .{parsed.request_id},
                 );
