@@ -42,7 +42,7 @@ export class ShmClient {
   // Handler receives pre-parsed fields: (slotIndex, funcIndex, requestId, argsBuffer)
   // funcIndex: 0=route, 1=prefetch, 2=handle, 3=render, 4=handle_render
   // Must return Uint8Array with the RESULT frame payload.
-  private onDispatch: ((slotIndex: number, funcIndex: number, requestId: number, args: Buffer) => Uint8Array) | null = null;
+  private onDispatch: ((slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) | null = null;
 
   constructor(opts: ShmClientOptions) {
     this.slotCount = opts.slotCount;
@@ -71,7 +71,7 @@ export class ShmClient {
     return new ShmClient({ shmName, slotCount, slotDataSize: frameMax });
   }
 
-  setDispatchHandler(handler: (slotIndex: number, funcIndex: number, requestId: number, args: Buffer) => Uint8Array) {
+  setDispatchHandler(handler: (slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) {
     this.onDispatch = handler;
   }
 

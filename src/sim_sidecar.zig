@@ -129,14 +129,14 @@ const SimSidecar = struct {
         shm_slot: *ShmBus.SlotPair,
         slot_idx: u8,
     ) void {
-        // CALL format: [tag=0x10][request_id: u32 BE][name_len: u16 BE][name][args...]
-        assert(payload.len >= 7);
+        // CALL format: [tag=0x10][request_id: u64 BE][name_len: u16 BE][name][args...]
+        assert(payload.len >= 11);
         assert(payload[0] == @intFromEnum(protocol.CallTag.call));
-        const request_id = std.mem.readInt(u32, payload[1..5], .big);
-        const name_len = std.mem.readInt(u16, payload[5..7], .big);
-        assert(7 + name_len <= payload.len);
-        const name = payload[7..][0..name_len];
-        const args = payload[7 + name_len ..];
+        const request_id = std.mem.readInt(u64, payload[1..9], .big);
+        const name_len = std.mem.readInt(u16, payload[9..11], .big);
+        assert(11 + name_len <= payload.len);
+        const name = payload[11..][0..name_len];
+        const args = payload[11 + name_len ..];
 
         // Build RESULT data based on function name.
         var data_buf: [1024]u8 = undefined;

@@ -69,29 +69,29 @@ export const SlotHeader = {
 // Pre-allocated encoder — never allocate in the hot path.
 const _encoder = new TextEncoder();
 
-/** Build a CALL frame: [tag:0x10][request_id: u32 BE][name_len: u16 BE][name][args] */
-export function buildCallFrame(buf: Uint8Array, requestId: number, name: string, args: Uint8Array): number {
+/** Build a CALL frame: [tag:0x10][request_id: u64 BE][name_len: u16 BE][name][args] */
+export function buildCallFrame(buf: Uint8Array, requestId: bigint, name: string, args: Uint8Array): number {
   const nameBytes = _encoder.encode(name);
-  const needed = 7 + nameBytes.length + args.length;
+  const needed = 11 + nameBytes.length + args.length;
   if (needed > buf.length) throw new RangeError(`CALL frame (${needed}B) exceeds buffer (${buf.length}B)`);
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.call; pos += 1;
-  dv.setUint32(pos, requestId, false); pos += 4;
+  dv.setBigUint64(pos, requestId, false); pos += 8;
   dv.setUint16(pos, nameBytes.length, false); pos += 2;
   buf.set(nameBytes, pos); pos += nameBytes.length;
   buf.set(args, pos); pos += args.length;
   return pos;
 }
 
-/** Build a RESULT frame: [tag:0x11][request_id: u32 BE][flag: u8][payload] */
-export function buildResultFrame(buf: Uint8Array, requestId: number, flag: number, payload: Uint8Array): number {
-  const needed = 6 + payload.length;
+/** Build a RESULT frame: [tag:0x11][request_id: u64 BE][flag: u8][payload] */
+export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: number, payload: Uint8Array): number {
+  const needed = 10 + payload.length;
   if (needed > buf.length) throw new RangeError(`RESULT frame (${needed}B) exceeds buffer (${buf.length}B)`);
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.result; pos += 1;
-  dv.setUint32(pos, requestId, false); pos += 4;
+  dv.setBigUint64(pos, requestId, false); pos += 8;
   buf[pos] = flag; pos += 1;
   buf.set(payload, pos); pos += payload.length;
   return pos;
@@ -109,31 +109,31 @@ export function buildReadyFrame(buf: Uint8Array, version: number): number {
 
 // === Frame Parsers ===
 
-export interface ParsedCall { requestId: number; name: string; args: Uint8Array; }
+export interface ParsedCall { requestId: bigint; name: string; args: Uint8Array; }
 
 /** Parse a CALL frame. Returns null if invalid. */
 export function parseCallFrame(data: Uint8Array): ParsedCall | null {
-  if (data.length < 7) return null;
+  if (data.length < 11) return null;
   if (data[0] !== CallTag.call) return null;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const requestId = dv.getUint32(1, false);
-  const nameLen = dv.getUint16(5, false);
-  if (7 + nameLen > data.length) return null;
-  const name = new TextDecoder().decode(data.subarray(7, 7 + nameLen));
-  const args = data.subarray(7 + nameLen);
+  const requestId = dv.getBigUint64(1, false);
+  const nameLen = dv.getUint16(9, false);
+  if (11 + nameLen > data.length) return null;
+  const name = new TextDecoder().decode(data.subarray(11, 11 + nameLen));
+  const args = data.subarray(11 + nameLen);
   return { requestId, name, args };
 }
 
-export interface ParsedResult { requestId: number; flag: number; payload: Uint8Array; }
+export interface ParsedResult { requestId: bigint; flag: number; payload: Uint8Array; }
 
 /** Parse a RESULT frame. Returns null if invalid. */
 export function parseResultFrame(data: Uint8Array): ParsedResult | null {
-  if (data.length < 6) return null;
+  if (data.length < 10) return null;
   if (data[0] !== CallTag.result) return null;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const requestId = dv.getUint32(1, false);
-  const flag = data[5];
-  const payload = data.subarray(6);
+  const requestId = dv.getBigUint64(1, false);
+  const flag = data[9];
+  const payload = data.subarray(10);
   return { requestId, flag, payload };
 }
 

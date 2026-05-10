@@ -123,8 +123,8 @@ static napi_value mmap_shm(napi_env env, napi_callback_info info) {
 //   funcIndex: 0=route, 1=prefetch, 2=handle, 3=render, -1=unknown
 // =====================================================================
 
-// CALL frame layout: [tag:1][request_id:4 BE][name_len:2 BE][name][args...]
-// RESULT frame layout: [tag:1][request_id:4 BE][flag:1][data...]
+// CALL frame layout: [tag:1][request_id:8 BE][name_len:2 BE][name][args...]
+// RESULT frame layout: [tag:1][request_id:8 BE][flag:1][data...]
 
 // Slot header offsets (match shm_bus.zig SlotHeader).
 #define SHM_SERVER_SEQ   0
@@ -223,19 +223,23 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
     uint32_t computed_crc = compute_crc(payload, request_len);
     if (stored_crc != computed_crc) continue;
 
-    // Parse CALL frame: [tag:1][request_id:4 BE][name_len:2 BE][name][args]
-    if (request_len < 7) continue;
+    // Parse CALL frame: [tag:1][request_id:8 BE][name_len:2 BE][name][args]
+    if (request_len < 11) continue;
     if (payload[0] != 0x10) continue; // Not a CALL tag
 
-    uint32_t request_id = ((uint32_t)payload[1] << 24) |
-                          ((uint32_t)payload[2] << 16) |
-                          ((uint32_t)payload[3] << 8) |
-                          (uint32_t)payload[4];
-    uint16_t name_len = ((uint16_t)payload[5] << 8) | (uint16_t)payload[6];
-    if (7 + name_len > request_len) continue;
+    uint64_t request_id = ((uint64_t)payload[1] << 56) |
+                          ((uint64_t)payload[2] << 48) |
+                          ((uint64_t)payload[3] << 40) |
+                          ((uint64_t)payload[4] << 32) |
+                          ((uint64_t)payload[5] << 24) |
+                          ((uint64_t)payload[6] << 16) |
+                          ((uint64_t)payload[7] << 8) |
+                          (uint64_t)payload[8];
+    uint16_t name_len = ((uint16_t)payload[9] << 8) | (uint16_t)payload[10];
+    if (11 + name_len > request_len) continue;
 
-    int func_idx = func_name_index(payload + 7, name_len);
-    uint32_t args_offset = 7 + name_len;
+    int func_idx = func_name_index(payload + 11, name_len);
+    uint32_t args_offset = 11 + name_len;
     uint32_t args_len = request_len - args_offset;
 
     // Create args Buffer (subarray of the mmap — zero-copy).
@@ -243,10 +247,11 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
     napi_create_external_buffer(env, args_len, payload + args_offset, NULL, NULL, &args_buf);
 
     // Call JS: callback(slotIndex, funcIndex, requestId, argsBuffer)
+    // requestId is u64 — passed as BigInt (u32 wrapped at 24h sustained 50K rps).
     napi_value js_slot, js_func, js_reqid;
     napi_create_int32(env, i, &js_slot);
     napi_create_int32(env, func_idx, &js_func);
-    napi_create_uint32(env, request_id, &js_reqid);
+    napi_create_bigint_uint64(env, request_id, &js_reqid);
 
     napi_value js_args[4] = { js_slot, js_func, js_reqid, args_buf };
     napi_value js_result;

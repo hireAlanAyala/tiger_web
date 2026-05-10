@@ -130,7 +130,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// Tracks the request_id sent in each slot's CALL. Verified against
         /// the RESULT's request_id on response — catches sidecar bugs that
         /// respond to the wrong request (silent data corruption).
-        sent_request_ids: [slot_count]u32 = [_]u32{0} ** slot_count,
+        sent_request_ids: [slot_count]u64 = [_]u64{0} ** slot_count,
 
         // Message pool — heap-allocated to avoid 4MB inline in Server struct.
         message_pool: ?[*]Message = null,
@@ -348,10 +348,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // silently overwrite the first request.
             assert(slot.header.slot_state == .free);
 
-            // Extract request_id from CALL frame (offset 1, u32 BE) for
+            // Extract request_id from CALL frame (offset 1, u64 BE) for
             // verification when the RESULT comes back.
-            assert(payload_len >= 5); // tag + request_id minimum
-            self.sent_request_ids[slot_index] = std.mem.readInt(u32, slot.request[1..5], .big);
+            assert(payload_len >= 9); // tag + request_id minimum
+            self.sent_request_ids[slot_index] = std.mem.readInt(u64, slot.request[1..9], .big);
 
             slot.header.request_len = payload_len;
             slot.header.request_crc = shm_layout.crc_frame(payload_len, &slot.request);
@@ -392,8 +392,8 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             );
 
             // Extract request_id from CALL frame for response verification.
-            assert(payload_len >= 5);
-            self.sent_request_ids[slot_index] = std.mem.readInt(u32, slot.request[1..5], .big);
+            assert(payload_len >= 9);
+            self.sent_request_ids[slot_index] = std.mem.readInt(u64, slot.request[1..9], .big);
 
             // Update header (non-atomic — only seq needs ordering).
             // CRC convention (len ++ payload) is defined in shm_layout.
@@ -497,9 +497,9 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             assert(slot_index < slot_count);
             assert(response_len <= slot_data_size);
 
-            if (response_len < 5) return true; // too short to carry a request_id
+            if (response_len < 9) return true; // too short to carry a request_id
 
-            const resp_request_id = std.mem.readInt(u32, slot.response[1..5], .big);
+            const resp_request_id = std.mem.readInt(u64, slot.response[1..9], .big);
             if (resp_request_id == self.sent_request_ids[slot_index]) return true;
 
             log.mark.warn("shm: request_id mismatch on slot {d}: sent {d}, got {d}", .{

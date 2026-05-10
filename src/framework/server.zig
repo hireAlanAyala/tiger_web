@@ -376,7 +376,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `sidecar_dispatch.next_request_id` — moves to server so
         /// `on_frame` can look up by request_id directly against
         /// `pipeline_slots`. Substep 2.3c widens to u64.
-        sidecar_next_request_id: u32 = 1,
+        sidecar_next_request_id: u64 = 1,
 
         /// Monotonic sequence counter for mutation-order tracking.
         /// Was on `sidecar_dispatch.next_sequence`.
@@ -2403,7 +2403,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Used by shm_on_frame (post-flip) to route a RESULT to its
         /// slot. Returns null if no slot is in a callback-pending stage
         /// with the given request_id.
-        fn find_slot_by_request_id(server: *Server, request_id: u32) ?*PipelineSlot {
+        fn find_slot_by_request_id(server: *Server, request_id: u64) ?*PipelineSlot {
             comptime assert(App.sidecar_enabled);
             for (&server.pipeline_slots) |*slot| {
                 switch (slot.stage) {

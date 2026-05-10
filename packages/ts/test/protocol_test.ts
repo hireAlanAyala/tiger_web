@@ -92,12 +92,12 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   {
     const { payload, dv: fdv } = readFrame();
     assertEq(payload[0], 0x10, "CALL: tag");
-    assertEq(fdv.getUint32(1, false), 1, "CALL: request_id");
-    const nameLen = fdv.getUint16(5, false);
+    assertEq(fdv.getBigUint64(1, false), 1n, "CALL: request_id");
+    const nameLen = fdv.getUint16(9, false);
     assertEq(nameLen, 8, "CALL: name_len");
-    const name = new TextDecoder().decode(payload.subarray(7, 7 + nameLen));
+    const name = new TextDecoder().decode(payload.subarray(11, 11 + nameLen));
     assertEq(name, "prefetch", "CALL: name");
-    const args = payload.subarray(7 + nameLen);
+    const args = payload.subarray(11 + nameLen);
     assertEq(args[0], 0x14, "CALL: args op");
     for (let i = 0; i < 16; i++) assertEq(args[1 + i], i + 1, `CALL: id byte ${i}`);
     passed++;
@@ -108,9 +108,9 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   {
     const { payload, dv: fdv } = readFrame();
     assertEq(payload[0], 0x11, "RESULT: tag");
-    assertEq(fdv.getUint32(1, false), 1, "RESULT: request_id");
-    assertEq(payload[5], 0x00, "RESULT: flag=success");
-    const d = payload.subarray(6);
+    assertEq(fdv.getBigUint64(1, false), 1n, "RESULT: request_id");
+    assertEq(payload[9], 0x00, "RESULT: flag=success");
+    const d = payload.subarray(10);
     const statusLen = new DataView(d.buffer, d.byteOffset).getUint16(0, false);
     assertEq(statusLen, 2, "RESULT: status_len");
     assertEq(new TextDecoder().decode(d.subarray(2, 4)), "ok", "RESULT: status");
@@ -123,12 +123,12 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   {
     const { payload, dv: fdv } = readFrame();
     assertEq(payload[0], 0x12, "QUERY: tag");
-    assertEq(fdv.getUint32(1, false), 1, "QUERY: request_id");
-    assertEq(fdv.getUint16(5, false), 7, "QUERY: query_id");
-    const sqlLen = fdv.getUint16(7, false);
-    const sql = new TextDecoder().decode(payload.subarray(9, 9 + sqlLen));
+    assertEq(fdv.getBigUint64(1, false), 1n, "QUERY: request_id");
+    assertEq(fdv.getUint16(9, false), 7, "QUERY: query_id");
+    const sqlLen = fdv.getUint16(11, false);
+    const sql = new TextDecoder().decode(payload.subarray(13, 13 + sqlLen));
     assertEq(sql, "SELECT id FROM products WHERE id = ?1", "QUERY: sql");
-    let p = 9 + sqlLen;
+    let p = 13 + sqlLen;
     assertEq(payload[p], 0x00, "QUERY: mode=query"); p++;
     assertEq(payload[p], 1, "QUERY: param_count"); p++;
     assertEq(payload[p], TypeTag.text, "QUERY: param type"); p++;
@@ -142,9 +142,9 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   {
     const { payload, dv: fdv } = readFrame();
     assertEq(payload[0], 0x13, "QUERY_RESULT: tag");
-    assertEq(fdv.getUint32(1, false), 1, "QUERY_RESULT: request_id");
-    assertEq(fdv.getUint16(5, false), 7, "QUERY_RESULT: query_id");
-    const rsDv = new DataView(payload.buffer, payload.byteOffset + 7, payload.byteLength - 7);
+    assertEq(fdv.getBigUint64(1, false), 1n, "QUERY_RESULT: request_id");
+    assertEq(fdv.getUint16(9, false), 7, "QUERY_RESULT: query_id");
+    const rsDv = new DataView(payload.buffer, payload.byteOffset + 11, payload.byteLength - 11);
     const { result } = readRowSet(rsDv, 0);
     assertEq(result.columns.length, 1, "QUERY_RESULT: col count");
     assertEq(result.columns[0].name, "id", "QUERY_RESULT: col name");

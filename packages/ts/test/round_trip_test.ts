@@ -78,11 +78,11 @@ let passed = 0;
 {
   const buf = new Uint8Array(256);
   const args = new TextEncoder().encode("test_args");
-  const len = buildCallFrame(buf, 42, "handle_render", args);
+  const len = buildCallFrame(buf, 42n, "handle_render", args);
 
   const parsed = parseCallFrame(buf.subarray(0, len));
   assert(parsed !== null, "CALL round-trip parse");
-  assert(parsed!.requestId === 42, "CALL requestId");
+  assert(parsed!.requestId === 42n, "CALL requestId");
   assert(parsed!.name === "handle_render", "CALL name");
   assert(new TextDecoder().decode(parsed!.args) === "test_args", "CALL args");
 
@@ -94,11 +94,11 @@ let passed = 0;
 {
   const buf = new Uint8Array(256);
   const payload = new TextEncoder().encode("ok_data");
-  const len = buildResultFrame(buf, 99, ResultFlag.success, payload);
+  const len = buildResultFrame(buf, 99n, ResultFlag.success, payload);
 
   const parsed = parseResultFrame(buf.subarray(0, len));
   assert(parsed !== null, "RESULT round-trip parse");
-  assert(parsed!.requestId === 99, "RESULT requestId");
+  assert(parsed!.requestId === 99n, "RESULT requestId");
   assert(parsed!.flag === ResultFlag.success, "RESULT flag");
   assert(new TextDecoder().decode(parsed!.payload) === "ok_data", "RESULT payload");
 
@@ -133,7 +133,7 @@ let passed = 0;
   const callData = data.subarray(pos, pos + callLen); pos += callLen;
   const call = parseCallFrame(callData);
   assert(call !== null, "frames.bin CALL parse");
-  assert(call!.requestId === 1, "frames.bin CALL requestId");
+  assert(call!.requestId === 1n, "frames.bin CALL requestId");
   assert(call!.name === "prefetch", "frames.bin CALL name");
 
   // Frame 1: RESULT
@@ -141,7 +141,7 @@ let passed = 0;
   const resultData = data.subarray(pos, pos + resultLen); pos += resultLen;
   const result = parseResultFrame(resultData);
   assert(result !== null, "frames.bin RESULT parse");
-  assert(result!.requestId === 1, "frames.bin RESULT requestId");
+  assert(result!.requestId === 1n, "frames.bin RESULT requestId");
   assert(result!.flag === ResultFlag.success, "frames.bin RESULT flag");
 
   passed++;
@@ -152,7 +152,8 @@ let passed = 0;
 {
   assert(parseCallFrame(new Uint8Array(0)) === null, "empty CALL");
   assert(parseCallFrame(new Uint8Array([0xFF])) === null, "wrong tag CALL");
-  assert(parseCallFrame(new Uint8Array([0x10, 0, 0, 0, 1, 0xFF, 0xFF])) === null, "truncated CALL name");
+  // CALL header: tag(1) + request_id(8) + name_len(2) = 11 bytes; name_len 0xFFFF declares 65535 bytes that aren't there.
+  assert(parseCallFrame(new Uint8Array([0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF])) === null, "truncated CALL name");
   assert(parseResultFrame(new Uint8Array(0)) === null, "empty RESULT");
   assert(parseResultFrame(new Uint8Array([0xFF])) === null, "wrong tag RESULT");
 

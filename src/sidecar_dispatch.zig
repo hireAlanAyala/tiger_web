@@ -19,7 +19,7 @@ const protocol = @import("protocol.zig");
 /// Returns the total frame length.
 pub fn build_handle_render_frame(
     buffer: []u8,
-    request_id: u32,
+    request_id: u64,
     operation: message.Operation,
     id: u128,
     body: []const u8,
@@ -29,11 +29,11 @@ pub fn build_handle_render_frame(
     const func_name = "handle_render";
     var pos: usize = 0;
 
-    // CALL header: [tag:1][request_id:4 BE][name_len:2 BE][name]
+    // CALL header: [tag:1][request_id:8 BE][name_len:2 BE][name]
     buffer[pos] = 0x10;
     pos += 1;
-    std.mem.writeInt(u32, buffer[pos..][0..4], request_id, .big);
-    pos += 4;
+    std.mem.writeInt(u64, buffer[pos..][0..8], request_id, .big);
+    pos += 8;
     std.mem.writeInt(u16, buffer[pos..][0..2], func_name.len, .big);
     pos += 2;
     stdx.copy_disjoint(.exact, u8, buffer[pos..][0..func_name.len], func_name);
@@ -77,7 +77,7 @@ pub fn send_call(
     slot_idx: u8,
     function_name: []const u8,
     args: []const u8,
-    request_id: u32,
+    request_id: u64,
 ) bool {
     assert(function_name.len > 0);
     if (!bus.is_connection_ready(0)) {

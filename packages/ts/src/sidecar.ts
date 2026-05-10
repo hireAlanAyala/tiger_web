@@ -161,7 +161,7 @@ if (socketPath) {
 // JS only runs handler logic. C writes RESULT back to SHM.
 // funcIndex: 4=handle_render (1-RT), 5=route_prefetch (2-RT first half)
 
-client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: number, args: Buffer): Uint8Array => {
+client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer): Uint8Array => {
   try {
     switch (funcIndex) {
       case 4: return dispatchHandleRender(requestId, args);
@@ -180,18 +180,18 @@ console.log("[shm] polling started");
 
 // --- Result builder ---
 // Pre-allocated response buffer — reused across calls (single-threaded).
-// Layout: [tag:1][request_id:4 BE][flag:1][payload...]
+// Layout: [tag:1][request_id:8 BE][flag:1][payload...]
 const _resultBuf = new Uint8Array(FRAME_MAX);
 const _resultDv = new DataView(_resultBuf.buffer);
 
 // Pre-allocated 2-RT route_prefetch payload buffer — reused across calls.
 // `dispatchRoutePrefetch` writes the route+queries+keys payload into this
 // buffer, then calls `buildResult` which copies it into `_resultBuf` at
-// offset 6 and returns a slice. Earlier shape allocated `new Uint8Array(
+// offset 10 and returns a slice. Earlier shape allocated `new Uint8Array(
 // FRAME_MAX)` on EVERY 2-RT request — a 256KB heap allocation per call,
 // the largest single per-request cost in the TS sidecar. Reusing matches
 // the 1-RT path's discipline (`_resultBuf` line above).
-const _routePayloadBuf = new Uint8Array(FRAME_MAX - 6);
+const _routePayloadBuf = new Uint8Array(FRAME_MAX - 10);
 const _routePayloadDv = new DataView(_routePayloadBuf.buffer);
 
 // Module-level constants hoisted out of dispatchRoutePrefetch hot path.
@@ -199,12 +199,12 @@ const _routePayloadDv = new DataView(_routePayloadBuf.buffer);
 // 2-RT request.
 const _methodNames = ["get", "put", "post", "delete"] as const;
 
-function buildResult(requestId: number, flag: number, data: Uint8Array): Uint8Array {
+function buildResult(requestId: bigint, flag: number, data: Uint8Array): Uint8Array {
   _resultBuf[0] = 0x11; // RESULT tag
-  _resultDv.setUint32(1, requestId, false);
-  _resultBuf[5] = flag;
-  if (data.length > 0) _resultBuf.set(data, 6);
-  return _resultBuf.subarray(0, 6 + data.length);
+  _resultDv.setBigUint64(1, requestId, false);
+  _resultBuf[9] = flag;
+  if (data.length > 0) _resultBuf.set(data, 10);
+  return _resultBuf.subarray(0, 10 + data.length);
 }
 
 // --- Route+Prefetch (2-RT, first half) ---
@@ -212,7 +212,7 @@ function buildResult(requestId: number, flag: number, data: Uint8Array): Uint8Ar
 // all SQL declarations. The server executes the SQL and sends
 // rows back in the handle_render CALL (second half).
 
-function dispatchRoutePrefetch(requestId: number, args: Uint8Array): Uint8Array {
+function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array {
   // Same args as dispatchRoute: [method:1][path_len:2 BE][path][body_len:2 BE][body]
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
@@ -394,7 +394,7 @@ function _budgetReport() {
   );
 }
 
-function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
+function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
@@ -485,11 +485,11 @@ function dispatchHandleRender(requestId: number, args: Uint8Array): Uint8Array {
   const t3 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Build RESULT directly into pre-allocated buffer.
-  // Layout: [tag:1][request_id:4 BE][flag:1][status_len:2 BE][status][session:1][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+  // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1][write_count:1][writes...][dispatch_count:1][dispatches...][html]
   _resultBuf[0] = 0x11;
-  _resultDv.setUint32(1, requestId, false);
-  _resultBuf[5] = 0x00; // success flag
-  let rpos = 6; // after RESULT header
+  _resultDv.setBigUint64(1, requestId, false);
+  _resultBuf[9] = 0x00; // success flag
+  let rpos = 10; // after RESULT header
 
   const statusBytes = _encoder.encode(status);
   _resultDv.setUint16(rpos, statusBytes.length, false); rpos += 2;

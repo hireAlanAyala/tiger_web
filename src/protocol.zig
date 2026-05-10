@@ -141,11 +141,11 @@ pub const TypeTag = enum(u8) {
 // throughput by 20-42%. See decision-sidecar-1call-protocol.md.
 //
 // Frame layout (all within a length-prefixed frame envelope):
-//   CALL:         [tag][request_id: u32 BE][name_len: u16 BE][name][args...]
-//   RESULT:       [tag][request_id: u32 BE][flag: u8][result...]
-//   QUERY:        [tag][request_id: u32 BE][query_id: u16 BE]
+//   CALL:         [tag][request_id: u64 BE][name_len: u16 BE][name][args...]
+//   RESULT:       [tag][request_id: u64 BE][flag: u8][result...]
+//   QUERY:        [tag][request_id: u64 BE][query_id: u16 BE]
 //                 [sql_len: u16 BE][sql][mode][param_count: u8][params...]
-//   QUERY_RESULT: [tag][request_id: u32 BE][query_id: u16 BE][row_set...]
+//   QUERY_RESULT: [tag][request_id: u64 BE][query_id: u16 BE][row_set...]
 // =====================================================================
 
 pub const CallTag = enum(u8) {
@@ -390,19 +390,19 @@ pub fn read_value(
 
 /// Write the CALL frame header into buf. Returns the byte offset
 /// after the header — the caller writes args starting here.
-/// Layout: [tag: u8][request_id: u32 BE][name_len: u16 BE][name]
+/// Layout: [tag: u8][request_id: u64 BE][name_len: u16 BE][name]
 ///
 /// Zero-copy: the caller builds args directly into buf after the
 /// header. No intermediate args buffer, no double copy.
-pub fn write_call_header(buf: []u8, request_id: u32, function_name: []const u8) usize {
+pub fn write_call_header(buf: []u8, request_id: u64, function_name: []const u8) usize {
     assert(function_name.len <= function_name_max);
-    const header_len = 1 + 4 + 2 + function_name.len;
+    const header_len = 1 + 8 + 2 + function_name.len;
     assert(header_len <= buf.len);
     var pos: usize = 0;
     buf[pos] = @intFromEnum(CallTag.call);
     pos += 1;
-    std.mem.writeInt(u32, buf[pos..][0..4], request_id, .big);
-    pos += 4;
+    std.mem.writeInt(u64, buf[pos..][0..8], request_id, .big);
+    pos += 8;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(function_name.len), .big);
     pos += 2;
     stdx.copy_disjoint(.exact, u8, buf[pos..][0..function_name.len], function_name);
@@ -411,18 +411,18 @@ pub fn write_call_header(buf: []u8, request_id: u32, function_name: []const u8) 
 }
 
 /// Build a CALL frame in buf. Returns the payload length.
-/// Layout: [tag: u8][request_id: u32 BE][name_len: u16 BE][name][args...]
-pub fn build_call(buf: []u8, request_id: u32, function_name: []const u8, args: []const u8) ?usize {
+/// Layout: [tag: u8][request_id: u64 BE][name_len: u16 BE][name][args...]
+pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: []const u8) ?usize {
     assert(function_name.len <= function_name_max);
-    const total = 1 + 4 + 2 + function_name.len + args.len;
+    const total = 1 + 8 + 2 + function_name.len + args.len;
     if (total > buf.len) return null;
     if (total > frame_max) return null;
 
     var pos: usize = 0;
     buf[pos] = @intFromEnum(CallTag.call);
     pos += 1;
-    std.mem.writeInt(u32, buf[pos..][0..4], request_id, .big);
-    pos += 4;
+    std.mem.writeInt(u64, buf[pos..][0..8], request_id, .big);
+    pos += 8;
     std.mem.writeInt(u16, buf[pos..][0..2], @intCast(function_name.len), .big);
     pos += 2;
     stdx.copy_disjoint(.exact, u8, buf[pos..][0..function_name.len], function_name);
@@ -435,18 +435,18 @@ pub fn build_call(buf: []u8, request_id: u32, function_name: []const u8, args: [
 }
 
 /// Build a RESULT frame in buf. Returns the payload length.
-/// Layout: [tag: 0x11][request_id: u32 BE][flag: u8][data...]
+/// Layout: [tag: 0x11][request_id: u64 BE][flag: u8][data...]
 /// Mirrors build_call for the response direction.
-pub fn build_result(buf: []u8, request_id: u32, flag: ResultFlag, data: []const u8) ?usize {
-    const total = 1 + 4 + 1 + data.len;
+pub fn build_result(buf: []u8, request_id: u64, flag: ResultFlag, data: []const u8) ?usize {
+    const total = 1 + 8 + 1 + data.len;
     if (total > buf.len) return null;
     if (total > frame_max) return null;
 
     var pos: usize = 0;
     buf[pos] = @intFromEnum(CallTag.result);
     pos += 1;
-    std.mem.writeInt(u32, buf[pos..][0..4], request_id, .big);
-    pos += 4;
+    std.mem.writeInt(u64, buf[pos..][0..8], request_id, .big);
+    pos += 8;
     buf[pos] = @intFromEnum(flag);
     pos += 1;
     if (data.len > 0) {
@@ -458,17 +458,17 @@ pub fn build_result(buf: []u8, request_id: u32, flag: ResultFlag, data: []const 
 }
 
 /// Build a QUERY_RESULT frame in buf. Returns the payload length.
-/// Layout: [tag: u8][request_id: u32 BE][query_id: u16 BE][row_set...]
-pub fn build_query_result(buf: []u8, request_id: u32, query_id: u16, row_set: []const u8) ?usize {
-    const total = 1 + 4 + 2 + row_set.len;
+/// Layout: [tag: u8][request_id: u64 BE][query_id: u16 BE][row_set...]
+pub fn build_query_result(buf: []u8, request_id: u64, query_id: u16, row_set: []const u8) ?usize {
+    const total = 1 + 8 + 2 + row_set.len;
     if (total > buf.len) return null;
     if (total > frame_max) return null;
 
     var pos: usize = 0;
     buf[pos] = @intFromEnum(CallTag.query_result);
     pos += 1;
-    std.mem.writeInt(u32, buf[pos..][0..4], request_id, .big);
-    pos += 4;
+    std.mem.writeInt(u64, buf[pos..][0..8], request_id, .big);
+    pos += 8;
     std.mem.writeInt(u16, buf[pos..][0..2], query_id, .big);
     pos += 2;
     if (row_set.len > 0) {
@@ -482,19 +482,19 @@ pub fn build_query_result(buf: []u8, request_id: u32, query_id: u16, row_set: []
 /// and payload (everything after tag + request_id).
 pub const SidecarFrame = struct {
     tag: CallTag,
-    request_id: u32,
+    request_id: u64,
     payload: []const u8,
 };
 
 pub fn parse_sidecar_frame(frame: []const u8) ?SidecarFrame {
-    if (frame.len < 5) return null; // tag(1) + request_id(4)
+    if (frame.len < 9) return null; // tag(1) + request_id(8)
     const tag = std.meta.intToEnum(CallTag, frame[0]) catch return null;
     if (tag != .result and tag != .query) return null; // sidecar only sends these
-    const request_id = std.mem.readInt(u32, frame[1..5], .big);
+    const request_id = std.mem.readInt(u64, frame[1..9], .big);
     return .{
         .tag = tag,
         .request_id = request_id,
-        .payload = frame[5..],
+        .payload = frame[9..],
     };
 }
 
@@ -876,14 +876,14 @@ test "CALL frame build and parse round trip" {
     const len = build_call(&buf, 42, "handle_create_product", "args_data") orelse unreachable;
     // Tag
     try std.testing.expectEqual(@as(u8, @intFromEnum(CallTag.call)), buf[0]);
-    // Request ID
-    try std.testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, buf[1..5], .big));
+    // Request ID (8 bytes BE)
+    try std.testing.expectEqual(@as(u64, 42), std.mem.readInt(u64, buf[1..9], .big));
     // Function name length
-    try std.testing.expectEqual(@as(u16, 21), std.mem.readInt(u16, buf[5..7], .big));
+    try std.testing.expectEqual(@as(u16, 21), std.mem.readInt(u16, buf[9..11], .big));
     // Function name
-    try std.testing.expectEqualStrings("handle_create_product", buf[7..28]);
+    try std.testing.expectEqualStrings("handle_create_product", buf[11..32]);
     // Args
-    try std.testing.expectEqualStrings("args_data", buf[28..len]);
+    try std.testing.expectEqualStrings("args_data", buf[32..len]);
 }
 
 test "RESULT parse" {
@@ -903,12 +903,12 @@ test "RESULT parse — failure" {
 test "sidecar frame parse — RESULT" {
     var buf: [64]u8 = undefined;
     buf[0] = @intFromEnum(CallTag.result);
-    std.mem.writeInt(u32, buf[1..5], 99, .big);
-    buf[5] = @intFromEnum(ResultFlag.success);
-    stdx.copy_disjoint(.exact, u8, buf[6..10], "data");
-    const frame = parse_sidecar_frame(buf[0..10]) orelse unreachable;
+    std.mem.writeInt(u64, buf[1..9], 99, .big);
+    buf[9] = @intFromEnum(ResultFlag.success);
+    stdx.copy_disjoint(.exact, u8, buf[10..14], "data");
+    const frame = parse_sidecar_frame(buf[0..14]) orelse unreachable;
     try std.testing.expectEqual(CallTag.result, frame.tag);
-    try std.testing.expectEqual(@as(u32, 99), frame.request_id);
+    try std.testing.expectEqual(@as(u64, 99), frame.request_id);
     const result = parse_result_payload(frame.payload) orelse unreachable;
     try std.testing.expectEqual(ResultFlag.success, result.flag);
     try std.testing.expectEqualStrings("data", result.data);
@@ -917,16 +917,16 @@ test "sidecar frame parse — RESULT" {
 test "sidecar frame parse — QUERY" {
     var buf: [64]u8 = undefined;
     buf[0] = @intFromEnum(CallTag.query);
-    std.mem.writeInt(u32, buf[1..5], 7, .big);
+    std.mem.writeInt(u64, buf[1..9], 7, .big);
     // query_id = 3
-    std.mem.writeInt(u16, buf[5..7], 3, .big);
+    std.mem.writeInt(u16, buf[9..11], 3, .big);
     // sql_len = 11, sql = "SELECT * .."
     const sql = "SELECT * ..";
-    std.mem.writeInt(u16, buf[7..9], @intCast(sql.len), .big);
-    stdx.copy_disjoint(.exact, u8, buf[9..20], sql);
-    buf[20] = @intFromEnum(QueryMode.query); // mode
-    buf[21] = 0; // param_count = 0
-    const frame = parse_sidecar_frame(buf[0..22]) orelse unreachable;
+    std.mem.writeInt(u16, buf[11..13], @intCast(sql.len), .big);
+    stdx.copy_disjoint(.exact, u8, buf[13..24], sql);
+    buf[24] = @intFromEnum(QueryMode.query); // mode
+    buf[25] = 0; // param_count = 0
+    const frame = parse_sidecar_frame(buf[0..26]) orelse unreachable;
     try std.testing.expectEqual(CallTag.query, frame.tag);
     const query = parse_query_payload(frame.payload) orelse unreachable;
     try std.testing.expectEqual(@as(u16, 3), query.query_id);
@@ -940,20 +940,20 @@ test "QUERY_RESULT frame build" {
     const row_data = "row_set_bytes";
     const len = build_query_result(&buf, 7, 42, row_data) orelse unreachable;
     try std.testing.expectEqual(@as(u8, @intFromEnum(CallTag.query_result)), buf[0]);
-    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, buf[1..5], .big));
-    try std.testing.expectEqual(@as(u16, 42), std.mem.readInt(u16, buf[5..7], .big));
-    try std.testing.expectEqualStrings("row_set_bytes", buf[7..len]);
+    try std.testing.expectEqual(@as(u64, 7), std.mem.readInt(u64, buf[1..9], .big));
+    try std.testing.expectEqual(@as(u16, 42), std.mem.readInt(u16, buf[9..11], .big));
+    try std.testing.expectEqualStrings("row_set_bytes", buf[11..len]);
 }
 
 test "parse rejects invalid sidecar tag" {
     var buf: [64]u8 = undefined;
     buf[0] = @intFromEnum(CallTag.call); // server sends CALL, not sidecar
-    std.mem.writeInt(u32, buf[1..5], 1, .big);
-    try std.testing.expect(parse_sidecar_frame(buf[0..10]) == null);
+    std.mem.writeInt(u64, buf[1..9], 1, .big);
+    try std.testing.expect(parse_sidecar_frame(buf[0..14]) == null);
 }
 
 test "parse rejects truncated frame" {
-    var buf: [3]u8 = undefined; // too short for tag + request_id
+    var buf: [5]u8 = undefined; // too short for tag(1) + request_id(8)
     try std.testing.expect(parse_sidecar_frame(&buf) == null);
 }
 
@@ -1017,14 +1017,14 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     {
         var buf: [256]u8 = undefined;
         buf[0] = @intFromEnum(CallTag.result);
-        std.mem.writeInt(u32, buf[1..5], 1, .big); // request_id
-        buf[5] = @intFromEnum(ResultFlag.success); // flag
+        std.mem.writeInt(u64, buf[1..9], 1, .big); // request_id (8 bytes)
+        buf[9] = @intFromEnum(ResultFlag.success); // flag
         // data: [status_len: u16 BE][status_str][write_count: u8]
-        std.mem.writeInt(u16, buf[6..8], 2, .big); // status_len = 2
-        buf[8] = 'o';
-        buf[9] = 'k';
-        buf[10] = 0; // write_count = 0
-        const len: usize = 11;
+        std.mem.writeInt(u16, buf[10..12], 2, .big); // status_len = 2
+        buf[12] = 'o';
+        buf[13] = 'k';
+        buf[14] = 0; // write_count = 0
+        const len: usize = 15;
         std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
         fpos += 4;
         stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
@@ -1035,12 +1035,12 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     {
         var buf: [256]u8 = undefined;
         buf[0] = @intFromEnum(CallTag.query);
-        std.mem.writeInt(u32, buf[1..5], 1, .big); // request_id
-        std.mem.writeInt(u16, buf[5..7], 7, .big); // query_id
+        std.mem.writeInt(u64, buf[1..9], 1, .big); // request_id (8 bytes)
+        std.mem.writeInt(u16, buf[9..11], 7, .big); // query_id
         const sql = "SELECT id FROM products WHERE id = ?1";
-        std.mem.writeInt(u16, buf[7..9], @intCast(sql.len), .big);
-        stdx.copy_disjoint(.exact, u8, buf[9..][0..sql.len], sql);
-        var pos: usize = 9 + sql.len;
+        std.mem.writeInt(u16, buf[11..13], @intCast(sql.len), .big);
+        stdx.copy_disjoint(.exact, u8, buf[13..][0..sql.len], sql);
+        var pos: usize = 13 + sql.len;
         buf[pos] = @intFromEnum(QueryMode.query); // mode
         pos += 1;
         buf[pos] = 1; // param_count
@@ -1064,23 +1064,19 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     {
         var buf: [256]u8 = undefined;
         buf[0] = @intFromEnum(CallTag.query_result);
-        std.mem.writeInt(u32, buf[1..5], 1, .big); // request_id
-        std.mem.writeInt(u16, buf[5..7], 7, .big); // query_id
+        std.mem.writeInt(u64, buf[1..9], 1, .big); // request_id (8 bytes)
+        std.mem.writeInt(u16, buf[9..11], 7, .big); // query_id
         // row_set: 1 column "id" integer, 1 row, value=42
-        var pos: usize = 7;
+        const header_end: usize = 11;
+        var pos: usize = header_end;
         const columns = [_]Column{.{ .type_tag = .integer, .name = "id" }};
-        pos = 7 + (write_row_set_header(buf[7..], &columns) orelse unreachable);
-        pos = pos + (write_row_count(buf[pos - 7 ..], 0, 1) orelse unreachable);
 
-        // Simpler: just write inline since offsets are tricky with slicing.
-        // Reset and build the row set in a separate buffer.
+        // Build the row set in a separate buffer to keep offset math simple.
         var rs_buf: [128]u8 = undefined;
         var rs_pos = write_row_set_header(&rs_buf, &columns) orelse unreachable;
         rs_pos = write_row_count(&rs_buf, rs_pos, 1) orelse unreachable;
         rs_pos = write_value(&rs_buf, rs_pos, .{ .integer = 42 }) orelse unreachable;
 
-        // Now build QUERY_RESULT frame.
-        pos = 7;
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..rs_pos], rs_buf[0..rs_pos]);
         pos += rs_pos;
 
@@ -1131,25 +1127,25 @@ test "cross-language CRC vector — verify CRC32 convention" {
 // =====================================================================
 
 comptime {
-    // CALL frame: [tag: u8][request_id: u32 BE][name_len: u16 BE][name][args...]
+    // CALL frame: [tag: u8][request_id: u64 BE][name_len: u16 BE][name][args...]
     assert(@intFromEnum(CallTag.call) == 0x10);
     assert(@intFromEnum(CallTag.result) == 0x11);
     assert(@intFromEnum(CallTag.query) == 0x12);
     assert(@intFromEnum(CallTag.query_result) == 0x13);
     assert(@intFromEnum(CallTag.ready) == 0x20);
-    // CALL header: tag(1) + request_id(4) + name_len(2) = 7 bytes minimum
-    const call_header_min = 1 + 4 + 2;
-    assert(call_header_min == 7);
-    // RESULT header: tag(1) + request_id(4) + flag(1) = 6 bytes minimum
-    const result_header_min = 1 + 4 + 1;
-    assert(result_header_min == 6);
-    // QUERY header: tag(1) + request_id(4) + query_id(2) + sql_len(2) = 9 bytes
+    // CALL header: tag(1) + request_id(8) + name_len(2) = 11 bytes minimum
+    const call_header_min = 1 + 8 + 2;
+    assert(call_header_min == 11);
+    // RESULT header: tag(1) + request_id(8) + flag(1) = 10 bytes minimum
+    const result_header_min = 1 + 8 + 1;
+    assert(result_header_min == 10);
+    // QUERY header: tag(1) + request_id(8) + query_id(2) + sql_len(2) = 13 bytes
     //               + sql + mode(1) + param_count(1).
-    const query_header_min = 1 + 4 + 2 + 2;
-    assert(query_header_min == 9);
-    // QUERY_RESULT header: tag(1) + request_id(4) + query_id(2) = 7 bytes minimum
-    const qr_header_min = 1 + 4 + 2;
-    assert(qr_header_min == 7);
+    const query_header_min = 1 + 8 + 2 + 2;
+    assert(query_header_min == 13);
+    // QUERY_RESULT header: tag(1) + request_id(8) + query_id(2) = 11 bytes minimum
+    const qr_header_min = 1 + 8 + 2;
+    assert(qr_header_min == 11);
     // Result flags
     assert(@intFromEnum(ResultFlag.success) == 0x00);
     assert(@intFromEnum(ResultFlag.failure) == 0x01);
@@ -1180,27 +1176,27 @@ test "CALL frame round-trip" {
 
     // Tag
     try std.testing.expectEqual(@as(u8, 0x10), frame[0]);
-    // Request ID
-    try std.testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, frame[1..5], .big));
+    // Request ID (8 bytes BE)
+    try std.testing.expectEqual(@as(u64, 42), std.mem.readInt(u64, frame[1..9], .big));
     // Name
-    const name_len = std.mem.readInt(u16, frame[5..7], .big);
+    const name_len = std.mem.readInt(u16, frame[9..11], .big);
     try std.testing.expectEqual(@as(u16, 5), name_len);
-    try std.testing.expectEqualStrings("route", frame[7..12]);
+    try std.testing.expectEqualStrings("route", frame[11..16]);
     // Args
-    try std.testing.expectEqualStrings("hello", frame[12..17]);
+    try std.testing.expectEqualStrings("hello", frame[16..21]);
 }
 
 test "RESULT parse round-trip" {
     // Build a RESULT frame manually: [tag][request_id BE][flag][data]
     var buf: [64]u8 = undefined;
     buf[0] = @intFromEnum(CallTag.result);
-    std.mem.writeInt(u32, buf[1..5], 99, .big);
-    buf[5] = @intFromEnum(ResultFlag.success);
-    stdx.copy_disjoint(.exact, u8, buf[6..11], "hello");
+    std.mem.writeInt(u64, buf[1..9], 99, .big);
+    buf[9] = @intFromEnum(ResultFlag.success);
+    stdx.copy_disjoint(.exact, u8, buf[10..15], "hello");
 
-    const frame = parse_sidecar_frame(buf[0..11]) orelse unreachable;
+    const frame = parse_sidecar_frame(buf[0..15]) orelse unreachable;
     try std.testing.expectEqual(CallTag.result, frame.tag);
-    try std.testing.expectEqual(@as(u32, 99), frame.request_id);
+    try std.testing.expectEqual(@as(u64, 99), frame.request_id);
 
     const result = parse_result_payload(frame.payload) orelse unreachable;
     try std.testing.expectEqual(ResultFlag.success, result.flag);
@@ -1213,11 +1209,11 @@ test "build_result round-trip" {
     var buf: [256]u8 = undefined;
     const data = "test_payload";
     const len = build_result(&buf, 42, .success, data) orelse unreachable;
-    try std.testing.expectEqual(@as(usize, 1 + 4 + 1 + data.len), len);
+    try std.testing.expectEqual(@as(usize, 1 + 8 + 1 + data.len), len);
 
     const frame = parse_sidecar_frame(buf[0..len]) orelse unreachable;
     try std.testing.expectEqual(CallTag.result, frame.tag);
-    try std.testing.expectEqual(@as(u32, 42), frame.request_id);
+    try std.testing.expectEqual(@as(u64, 42), frame.request_id);
 
     const result = parse_result_payload(frame.payload) orelse unreachable;
     try std.testing.expectEqual(ResultFlag.success, result.flag);
@@ -1234,7 +1230,7 @@ test "build_result — failure flag" {
 }
 
 test "build_result — overflow returns null" {
-    var buf: [5]u8 = undefined; // too small for header (6 bytes min)
+    var buf: [9]u8 = undefined; // too small for header (10 bytes min)
     try std.testing.expect(build_result(&buf, 1, .success, "") == null);
 }
 
@@ -1248,9 +1244,9 @@ test "QUERY_RESULT build round-trip" {
     // from the sidecar. parse_sidecar_frame rejects it (correct).
     // Verify raw byte layout instead.
     try std.testing.expectEqual(@as(u8, 0x13), frame[0]); // tag
-    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, frame[1..5], .big)); // request_id
-    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, frame[5..7], .big)); // query_id
-    try std.testing.expectEqualStrings(row_set, frame[7..16]); // payload
+    try std.testing.expectEqual(@as(u64, 7), std.mem.readInt(u64, frame[1..9], .big)); // request_id
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, frame[9..11], .big)); // query_id
+    try std.testing.expectEqualStrings(row_set, frame[11..20]); // payload
 }
 
 test "handle RESULT payload format" {
