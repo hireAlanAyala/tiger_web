@@ -1295,7 +1295,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
 
             if (result.flag != .success) {
-                server.cancel_slot_with_503(slot);
+                server.cancel_slot_with_503(slot, .out_of_dispatch);
                 return;
             }
 
@@ -1322,7 +1322,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .op = null,
                     } });
                     if (!server.parse_route_prefetch_result_into_slot(slot, result.data)) {
-                        server.cancel_slot_with_503(slot);
+                        server.cancel_slot_with_503(slot, .out_of_dispatch);
                         return;
                     }
                     slot.stage = .execute_route_prefetch;
@@ -2638,7 +2638,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const slot_idx = server.slot_index(slot);
 
             if (!server.shm_bus.ready) {
-                cancel_slot_with_503(server, slot);
+                cancel_slot_with_503(server, slot, .in_dispatch);
                 return false;
             }
             const bus = &server.shm_bus;
@@ -2651,7 +2651,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 args_buf[0..pos],
                 request_id,
             )) {
-                cancel_slot_with_503(server, slot);
+                cancel_slot_with_503(server, slot, .in_dispatch);
                 return false;
             }
             slot.sidecar.request_id = request_id;
@@ -2670,18 +2670,36 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
-        /// Cancel a slot with a 503 response. Safe to call from either
-        /// inside commit_dispatch (e.g. send_handle_render_for_slot on
-        /// send failure) or from a callback (shm_on_frame on RESULT
-        /// failure / parse failure). In-dispatch path defers the drain
-        /// to commit_dispatch's defer; out-of-dispatch path drains
-        /// inline.
-        fn cancel_slot_with_503(server: *Server, slot: *PipelineSlot) void {
+        /// Caller's dispatch context for cancel_slot_with_503.
+        /// Per TB-audit Finding 4: caller passes the context as an
+        /// explicit enum so the function can pair-assert against
+        /// `commit_dispatch_entered` instead of reading it as a
+        /// runtime fork. Type-system documents the contract.
+        const CancelContext = enum { in_dispatch, out_of_dispatch };
+
+        /// Cancel a slot with a 503 response. Caller declares whether
+        /// it's calling from inside `commit_dispatch` (where the
+        /// re-entrancy guard is set) or from a callback after dispatch
+        /// returned. The function asserts the declared context matches
+        /// the actual `commit_dispatch_entered` state — catches the
+        /// "future wrong caller" failure mode.
+        fn cancel_slot_with_503(
+            server: *Server,
+            slot: *PipelineSlot,
+            ctx: CancelContext,
+        ) void {
             comptime assert(App.sidecar_enabled);
+            // Pair-assert: caller's declared context must match the
+            // actual dispatch state. If a future caller picks the
+            // wrong enum variant, this fires loudly at the call site
+            // rather than silently corrupting `commit_dispatch_completed`.
+            switch (ctx) {
+                .in_dispatch => assert(server.commit_dispatch_entered),
+                .out_of_dispatch => assert(!server.commit_dispatch_entered),
+            }
             // Mirror TB's commit_dispatch_cancel (vsr/replica.zig:4550):
             // an idle slot has no work to cancel, so a call here is
             // either a double-cancel or a logic error in the caller.
-            // Crash loudly rather than silently no-op.
             assert(slot.stage != .idle);
             // Mutation watermark cleanup if slot was a mutation.
             if (slot.sidecar.is_mutation) {
@@ -2707,12 +2725,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             // Cancel any open tracer spans for this slot.
             server.tracer.cancel_slot(server.slot_index(slot));
-            const in_dispatch = server.commit_dispatch_entered;
             server.pipeline_reset(slot);
-            if (in_dispatch) {
-                server.commit_dispatch_completed = true;
-            } else {
-                server.drain_suspended_after_dispatch();
+            switch (ctx) {
+                .in_dispatch => server.commit_dispatch_completed = true,
+                .out_of_dispatch => server.drain_suspended_after_dispatch(),
             }
         }
 
@@ -2899,7 +2915,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .idle => continue,
                     .handle_pending,
                     .route_prefetch_pending,
-                    => server.cancel_slot_with_503(slot),
+                    => server.cancel_slot_with_503(slot, .out_of_dispatch),
                     .route,
                     .prefetch,
                     .handle,
