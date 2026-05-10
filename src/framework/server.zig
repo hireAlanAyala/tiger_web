@@ -695,6 +695,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             }
             slot.stage = .route_prefetch_pending;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .route_prefetch_pending,
+                .slot = server.slot_index(slot),
+                .op = null,
+            } });
         }
 
         /// True iff every pipeline slot has been pending longer than
@@ -810,6 +815,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
             slot.stage = .handle_pending;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .handle_pending,
+                .slot = server.slot_index(slot),
+                .op = @intFromEnum(msg.operation),
+            } });
             return true;
         }
 
@@ -1289,17 +1299,38 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             }
 
+            const slot_idx = server.slot_index(slot);
             switch (slot.stage) {
                 .handle_pending => {
+                    server.tracer.stop(.{ .pipeline_stage = .{
+                        .stage = .handle_pending,
+                        .slot = slot_idx,
+                        .op = @intFromEnum(slot.sidecar.operation),
+                    } });
                     server.parse_combined_result_into_slot(slot, result.data);
                     slot.stage = .execute_writes;
+                    server.tracer.start(.{ .pipeline_stage = .{
+                        .stage = .execute_writes,
+                        .slot = slot_idx,
+                        .op = @intFromEnum(slot.sidecar.operation),
+                    } });
                 },
                 .route_prefetch_pending => {
+                    server.tracer.stop(.{ .pipeline_stage = .{
+                        .stage = .route_prefetch_pending,
+                        .slot = slot_idx,
+                        .op = null,
+                    } });
                     if (!server.parse_route_prefetch_result_into_slot(slot, result.data)) {
                         server.cancel_slot_with_503(slot);
                         return;
                     }
                     slot.stage = .execute_route_prefetch;
+                    server.tracer.start(.{ .pipeline_stage = .{
+                        .stage = .execute_route_prefetch,
+                        .slot = slot_idx,
+                        .op = @intFromEnum(slot.sidecar.operation),
+                    } });
                 },
                 else => unreachable, // find_slot_by_request_id only returns those two
             }
@@ -2441,6 +2472,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.recompute_sidecar_lowest_pending_mutation();
             }
 
+            // Transition .execute_writes → .render.
+            server.tracer.stop(.{ .pipeline_stage = .{
+                .stage = .execute_writes,
+                .slot = idx,
+                .op = @intFromEnum(slot.sidecar.operation),
+            } });
             slot.stage = .render;
             server.tracer.start(.{ .pipeline_stage = .{
                 .stage = .render,
@@ -2660,7 +2697,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
             slot.sidecar.request_id = request_id;
+            // Transition .execute_route_prefetch → .handle_pending.
+            server.tracer.stop(.{ .pipeline_stage = .{
+                .stage = .execute_route_prefetch,
+                .slot = slot_idx,
+                .op = @intFromEnum(slot.sidecar.operation),
+            } });
             slot.stage = .handle_pending;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .handle_pending,
+                .slot = slot_idx,
+                .op = @intFromEnum(slot.sidecar.operation),
+            } });
             return false;
         }
 
@@ -2699,6 +2747,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     conn.set_response(resp.offset, resp.len);
                 }
             }
+            // Cancel any open tracer spans for this slot.
+            server.tracer.cancel_slot(server.slot_index(slot));
             const in_dispatch = server.commit_dispatch_entered;
             server.pipeline_reset(slot);
             if (in_dispatch) {
@@ -2722,6 +2772,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const conn_opt = slot.connection;
             if (conn_opt == null) {
                 // Worker completion — no HTTP response to deliver.
+                // Cancel any open spans for this slot before reset
+                // (the .render start emitted in commit_execute_writes
+                // would otherwise leak).
+                server.tracer.cancel_slot(server.slot_index(slot));
                 assert(server.commit_dispatch_entered);
                 server.commit_dispatch_completed = true;
                 server.pipeline_reset(slot);
