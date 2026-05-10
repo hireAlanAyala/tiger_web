@@ -9,6 +9,17 @@
 // and PrefetchCache auto-derive from the import table.
 //
 // When adding a sidecar-only Operation: add it to is_sidecar_operation.
+//
+// PROVENANCE NOTE (2026-05-09, substep 2.4-prep): despite the
+// `.generated.zig` suffix, this file is currently hand-maintained.
+// The scanner's `emit_handlers_zig` (`src/annotation_scanner.zig`)
+// emits a different shape (runtime switch over Operation) and is NOT
+// run as part of `zig build scan`. Until the scanner is realigned to
+// emit this shape, edits here must be by hand AND the corresponding
+// emit_handlers_zig must be kept aware of the divergence. The
+// `has_sidecar_handlers` constant below was added by hand; a future
+// scanner-emit must reproduce it (or the scanner alignment must be
+// done before the next regeneration).
 
 const std = @import("std");
 const message = @import("../message.zig");
@@ -36,6 +47,32 @@ pub fn is_sidecar_operation(comptime op: Operation) bool {
     if (op == .root) return true;
     return !@hasDecl(handler_imports, @tagName(op));
 }
+
+/// True if ANY non-root operation routes to a sidecar runtime per the
+/// manifest. Derived from `is_sidecar_operation` so the manifest is
+/// the single source of truth (substep 2.4 first concrete step,
+/// 2026-05-09).
+///
+/// CAVEAT: this is NOT equivalent to today's `App.sidecar_enabled` and
+/// callsites have NOT been migrated. `App.sidecar_enabled` is a
+/// deployment fact ("does this binary wire SHM machinery?"); this is a
+/// per-op manifest fact ("does any op need sidecar transport?").
+/// They disagree on `main` builds: workers (charge_payment,
+/// process_image, send_order_email) have no Zig handlers so
+/// `is_sidecar_operation == true`, making `has_sidecar_handlers`
+/// `true` even though `main` is built with `sidecar_enabled=false`
+/// and workers are non-functional there. The reconciliation is the
+/// later substep; this constant is added now so the comptime
+/// derivation exists before the rename.
+pub const has_sidecar_handlers: bool = blk: {
+    @setEvalBranchQuota(10_000);
+    for (@typeInfo(Operation).@"enum".fields) |f| {
+        const op: Operation = @enumFromInt(f.value);
+        if (op == .root) continue;
+        if (is_sidecar_operation(op)) break :blk true;
+    }
+    break :blk false;
+};
 
 /// Returns the runtime that hosts each operation's handler. Comptime
 /// function — value is known at compile time, allowing dispatch sites

@@ -232,6 +232,36 @@ pub fn StateMachineWithType(comptime StorageParam: type) type {
 /// sidecar mode explicitly.
 pub const sidecar_enabled = @import("build_options").sidecar_enabled;
 pub const sidecar_count: u8 = @import("build_options").sidecar_count;
+
+comptime {
+    // Substep 2.4 work-in-progress (2026-05-09): two related but
+    // distinct facts about the build.
+    //
+    //   `sidecar_enabled` — deployment fact: this binary wires SHM
+    //                       machinery (shm_bus, worker_dispatch,
+    //                       wire_sidecar). Set via `-Dsidecar=true`.
+    //
+    //   `handlers_generated.has_sidecar_handlers` — manifest fact:
+    //                       at least one non-root operation has no
+    //                       Zig handler import (i.e. routes to a
+    //                       sidecar runtime per the codegen).
+    //
+    // These are NOT equivalent today and NO assertion below requires
+    // they agree:
+    //   * `main` builds: sidecar_enabled=false BUT
+    //     has_sidecar_handlers=true (workers like charge_payment have
+    //     no Zig handler — they're non-functional in main).
+    //   * `sidecar-sim` / `focus`: sidecar_enabled=true AND
+    //     has_sidecar_handlers=true.
+    //
+    // The substep 2.4 rename (`sidecar_enabled` → derive from manifest)
+    // requires first separating SHM-machinery wiring from per-op
+    // routing — see docs/plans/runtime-topology.md Substep 2.4 for the
+    // three-axes analysis. Until that lands, both facts stay distinct
+    // and callsites continue using `App.sidecar_enabled`.
+    _ = sidecar_enabled;
+    _ = @import("generated/handlers.generated.zig").has_sidecar_handlers;
+}
 /// Resolve the Handlers type based on sidecar_enabled.
 /// Native path: full handler dispatch (route/prefetch/execute/render).
 /// Sidecar path: no-op stub — all dispatch goes through ShmDispatch.

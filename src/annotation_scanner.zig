@@ -2291,6 +2291,18 @@ fn emit_routes_zig(
     try file.writeAll(buf.items);
 }
 
+// DIVERGENCE NOTE (2026-05-09, substep 2.4-prep):
+// This emitter produces a runtime-switch shape that is NOT what
+// `src/generated/handlers.generated.zig` currently uses. That file is
+// hand-maintained (uses comptime `@hasDecl(handler_imports, ...)` and
+// includes a `pub const has_sidecar_handlers` constant added by hand).
+// Running this emitter against `src/generated/handlers.generated.zig`
+// will silently overwrite the hand-maintained shape and lose
+// `has_sidecar_handlers`. Before regenerating, either:
+//   (a) realign this emitter to produce the hand-maintained shape +
+//       the `has_sidecar_handlers` derivation, OR
+//   (b) restore the hand edits manually after regeneration.
+// Substep 2.4 follow-up will collapse this divergence.
 fn emit_handlers_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
