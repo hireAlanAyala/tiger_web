@@ -1386,6 +1386,50 @@ requires; don't restate build-time facts.
 
 ## Update log
 
+- **2026-05-10 (substep 2.4 axis-vocabulary work landed)** —
+  Three commits implement the three-axes split surfaced in the
+  2026-05-09 complexity analysis:
+  - `f6a6b33` adds `pub const has_sidecar_handlers: bool` to
+    `src/generated/handlers.generated.zig` (comptime-derived from
+    manifest via `is_sidecar_operation`). No callsites migrated; the
+    constant exists alongside `App.sidecar_enabled` with a doc block
+    explaining why they disagree on `main` builds.
+  - `4a921be` introduces `App.wire_shm_machinery` and
+    `App.populate_native_routes` as comptime constants in `src/app.zig`,
+    with a docs block explaining the per-callsite migration buckets.
+    Migrates the unambiguous SHM-machinery embedded fields and
+    `native_route`'s skip check.
+  - `c2af125` completes the `App.sidecar_enabled` →
+    `App.wire_shm_machinery` rename across the remaining ~50 callsites
+    in `framework/server.zig` + `main.zig`. Drops `pub const
+    sidecar_enabled` from `src/app.zig`. `wire_shm_machinery` now
+    reads directly from `build_options.sidecar_enabled`.
+
+  **What's done:** callsite vocabulary now distinguishes axes —
+  future substep 2.4 work can change ONE axis (e.g. derive
+  `wire_shm_machinery` from manifest, drop `-Dsidecar`) without
+  touching ~60 callsites.
+
+  **What's still left in substep 2.4:**
+  1. Decide if `main` builds tolerate always-wired SHM (cost: mmap
+     + idle poll). If yes, derive `wire_shm_machinery` from
+     `has_sidecar_handlers OR has_workers` and drop `-Dsidecar` from
+     `build.zig`.
+  2. Drop `skip_native_routes` build flag — derive from
+     `routes.generated.zig.routes.len > 0`.
+  3. Drop `sidecar-count` and `pipeline-slots` build flags — both can
+     become constants or stay configurable via a config file.
+  4. Drop `SidecarHandlersStub` — requires `examples/ecommerce-ts/focus/`
+     to have its own focus-specific `handlers.generated.zig` so the
+     focus binary's `HandlersForType` can return real native handlers.
+  5. Migrate per-op transport-selection sites (commit_dispatch's
+     `if (App.wire_shm_machinery) unreachable` guards in
+     commit_route/prefetch/handle, the dispatch-fork in try_dispatch)
+     to gate on `has_sidecar_handlers` per-op rather than the binary-
+     level wire flag.
+
+  Each of those is its own atomic step. None is blocked by the others
+  except (4) which depends on (1).
 - **2026-05-09 (substep 2.3b complete + post-flip TB-shape audit)** —
   Substep 2.3b landed in 7 commits (prep follow-up + 2.3b-1/2/3a/3b/4
   + Q-A revert mid-stream). Net −275 LOC; `sidecar_dispatch.zig`
