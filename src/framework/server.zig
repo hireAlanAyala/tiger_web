@@ -621,23 +621,92 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Already dispatched to a slot — don't double-dispatch.
             if (server.connection_dispatched(conn)) return;
 
-            // SHM dispatch — slot-based 1-RT/2-RT pipelined protocol.
-            if (App.wire_shm_machinery) {
+            // Sidecar-sim test mode: route every HTTP request through
+            // SHM to exercise the sidecar transport path. Production
+            // binaries (main, focus) never set this flag — they fall
+            // through to the per-op fork below. See
+            // `App.sim_force_sidecar_dispatch` doc block for context.
+            if (App.sim_force_sidecar_dispatch) {
                 server.try_dispatch_sidecar(conn);
                 return;
             }
 
-            // Native path — sequential slot-based dispatch.
-            const slot = server.find_free_slot() orelse {
-                if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
-                server.suspend_connection(conn);
-                return;
+            // Per-op routing: parse HTTP + native_route to determine the
+            // op, then fork on whether the op has a Zig handler (native)
+            // or routes to a sidecar runtime.
+            //
+            //   - native_route matches AND op has a Zig handler →
+            //     native dispatch.
+            //   - native_route matches AND op is sidecar-runtime → SHM
+            //     dispatch (1-RT). No deployment hits this branch today
+            //     (sidecar-routed ops have no route_match annotation),
+            //     but the branch is structurally correct for future
+            //     mixed-runtime binaries.
+            //   - native_route is null AND populate_native_routes →
+            //     URL is genuinely unmapped, return 404-equivalent.
+            //   - native_route is null AND !populate_native_routes →
+            //     sidecar owns routing entirely, fall through to 2-RT.
+            assert(conn.recv_pos > 0);
+            const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
+                .complete => |p| p,
+                .incomplete, .invalid => unreachable,
             };
 
-            slot.stage = .route;
-            slot.pending_since = server.tick_count;
-            slot.connection = conn;
-            server.commit_dispatch(slot);
+            if (native_route(parsed.method, parsed.path)) |route_result| {
+                // Per-op sidecar branch is only reachable in binaries
+                // that wire SHM. In a !wire_shm_machinery build the
+                // route table cannot contain sidecar-runtime ops
+                // (they're never route_match-annotated), so the
+                // is_sidecar branch is structurally dead — comptime-
+                // gate it to keep `try_dispatch_sidecar`'s
+                // `comptime assert(wire_shm_machinery)` honest.
+                if (App.wire_shm_machinery) {
+                    const handlers_gen = @import("../generated/handlers.generated.zig");
+                    const op = route_result.operation;
+                    const is_sidecar_op = switch (op) {
+                        inline else => |comptime_op| handlers_gen.is_sidecar_operation(comptime_op),
+                    };
+                    if (is_sidecar_op) {
+                        // Route in table but op is sidecar-runtime.
+                        // Future mixed-runtime case; structurally
+                        // supported.
+                        server.try_dispatch_sidecar(conn);
+                        return;
+                    }
+                }
+
+                // Native dispatch: existing path.
+                const slot = server.find_free_slot() orelse {
+                    if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
+                    server.suspend_connection(conn);
+                    return;
+                };
+                slot.stage = .route;
+                slot.pending_since = server.tick_count;
+                slot.connection = conn;
+                server.commit_dispatch(slot);
+                return;
+            }
+
+            if (App.populate_native_routes) {
+                // Native route table is the source of truth and didn't
+                // match. The URL is genuinely unmapped.
+                log.mark.warn(
+                    "unmapped request: {s} {s} fd={d}",
+                    .{ @tagName(parsed.method), parsed.path, conn.fd },
+                );
+                const resp = unmapped_response(conn);
+                conn.keep_alive = false;
+                conn.set_response(resp.offset, resp.len);
+                return;
+            }
+
+            // No native routes; sidecar owns routing — 2-RT path.
+            // !populate_native_routes implies wire_shm_machinery (focus
+            // is the only such binary today), so this branch is only
+            // structurally reachable when SHM is wired.
+            comptime assert(App.wire_shm_machinery);
+            server.try_dispatch_sidecar(conn);
         }
 
         // =============================================================

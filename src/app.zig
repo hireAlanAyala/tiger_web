@@ -289,6 +289,29 @@ pub const wire_shm_machinery: bool = @import("build_options").sidecar_enabled;
 pub const populate_native_routes: bool =
     !@import("build_options").skip_native_routes;
 
+/// Test-only instrumentation for the `sidecar-sim` binary.
+///
+/// `sidecar-sim` is a deliberate hybrid: it imports the native
+/// `src/handlers/` set AND wires SHM machinery, so that simulation
+/// tests can exercise the SHM transport path while reusing the real
+/// handler implementations. Per-op dispatch routing (fork on
+/// `is_sidecar_operation(op)`) would always pick the native branch
+/// for that binary and never touch SHM, defeating the test.
+///
+/// When this flag is true, the framework's dispatch entry
+/// (`server.try_dispatch`) short-circuits to `try_dispatch_sidecar`
+/// for every request, regardless of which handler is registered for
+/// the op. Only `sidecar-sim` sets this — `main` and `focus` leave
+/// it at false (they get the per-op fork below).
+///
+/// This flag is the minimum scope needed to keep sidecar-sim's SHM
+/// coverage working while substep 2.4 introduces per-op dispatch.
+/// It will be removed once sidecar-sim either grows its own
+/// sidecar-only manifest (Step 5 option (b) in the substep 2.4
+/// update log) or is split from the production dispatch path.
+pub const sim_force_sidecar_dispatch: bool =
+    @import("build_options").sim_force_sidecar_dispatch;
+
 comptime {
     // Substep 2.4 work-in-progress (2026-05-09): two related but
     // distinct facts about the build.

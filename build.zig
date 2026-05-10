@@ -138,6 +138,15 @@ fn build_options_for(b: *std.Build, options: struct {
     git_commit: [40]u8,
     release: []const u8,
     release_client_min: []const u8,
+    /// Sim-only test instrumentation: when true, the framework's
+    /// dispatch fork short-circuits to `try_dispatch_sidecar` for
+    /// every request, exercising the SHM transport path even when
+    /// native handlers are available. Set ONLY for `sidecar-sim`;
+    /// `main` and `focus` leave this at the default (false). Will
+    /// be removed once `sidecar-sim` either grows its own
+    /// sidecar-only manifest or is split from the production
+    /// dispatch path entirely.
+    sim_force_sidecar_dispatch: bool = false,
 }) *std.Build.Step.Options {
     const o = b.addOptions();
     o.addOption(bool, "sidecar_enabled", options.sidecar_enabled);
@@ -148,6 +157,7 @@ fn build_options_for(b: *std.Build, options: struct {
     o.addOption(?[40]u8, "git_commit", options.git_commit);
     o.addOption([]const u8, "release", options.release);
     o.addOption([]const u8, "release_client_min", options.release_client_min);
+    o.addOption(bool, "sim_force_sidecar_dispatch", options.sim_force_sidecar_dispatch);
     return o;
 }
 
@@ -321,9 +331,14 @@ pub fn build(b: *std.Build) void {
         .git_commit = git_commit,
         .release = config_release orelse "65535.0.0",
         .release_client_min = config_release_client_min orelse "0.0.0",
+        .sim_force_sidecar_dispatch = false,
     });
 
     // Sidecar-sim always opts into config_verify regardless of the build flag.
+    // sim_force_sidecar_dispatch=true: the framework short-circuits the per-op
+    // dispatch fork to send every request through `try_dispatch_sidecar`,
+    // exercising the SHM transport path even though native handlers are
+    // available. Only sidecar-sim sets this — main and focus never do.
     const sidecar_sim_options = build_options_for(b, .{
         .sidecar_enabled = true,
         .skip_native_routes = false,
@@ -333,6 +348,7 @@ pub fn build(b: *std.Build) void {
         .git_commit = git_commit,
         .release = "65535.0.0",
         .release_client_min = "0.0.0",
+        .sim_force_sidecar_dispatch = true,
     });
 
     // Focus CLI always runs with sidecar (it embeds the server + spawns sidecar).
@@ -347,6 +363,7 @@ pub fn build(b: *std.Build) void {
         .git_commit = git_commit,
         .release = config_release orelse "65535.0.0",
         .release_client_min = config_release_client_min orelse "0.0.0",
+        .sim_force_sidecar_dispatch = false,
     });
 
     // --- Top-level steps declared up-front ---
