@@ -1731,22 +1731,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             unreachable; // loop bound exceeded — pipeline bug
         }
 
-        /// Resume `commit_dispatch` from an async callback (e.g.
-        /// `on_frame` after a sidecar RESULT). Diverges from TB's
-        /// `commit_dispatch_resume` (vsr/replica.zig:4544-4545):
-        /// TB asserts `_entered` is held across the async interval
-        /// because TB has serial commits. We have N concurrent slot
-        /// pipelines, so `_entered` is per-stack-frame (always cleared
-        /// on dispatch exit). `_resume` is just a re-entry that
-        /// distinguishes callback-driven re-entries from fresh
-        /// dispatches for tracing — it forwards to `commit_dispatch`
-        /// which sets/clears `_entered` itself.
-        ///
-        /// Substep 2.3a lands this primitive; substep 2.3b's
-        /// migration commit wires `on_frame` to call it after parsing
-        /// a sidecar RESULT into `slot.sidecar.*`. The comptime
-        /// self-ref below satisfies tidy's dead-code detector during
-        /// the migration window — removed when the caller lands.
+        /// Re-entry into `commit_dispatch` from a callback (after
+        /// parsing a sidecar RESULT). Distinct symbol so callers
+        /// self-document the re-entry vs fresh-dispatch distinction;
+        /// no other load. Diverges from TB's `commit_dispatch_resume`
+        /// (vsr/replica.zig:4544-4545) which clears `_entered` (TB
+        /// holds it across the async interval because commits are
+        /// serial). Tiger-web's `_entered` is per-stack-frame, so
+        /// nothing to clear here.
         fn commit_dispatch_resume(server: *Server, slot: *PipelineSlot) void {
             assert(slot.stage != .idle);
             server.commit_dispatch(slot);

@@ -475,7 +475,7 @@ test "stack_count covers all events" {
 
 test "slot_count covers all timing variants" {
     const expected = 1 + // tick
-        enum_count(Stage) + // pipeline_stage (5 stages)
+        enum_count(Stage) + // pipeline_stage (count derived; see CommitStage)
         enum_count(CallFunction) + // sidecar_call (4 functions)
         1 + // storage_op
         1 + // handle_lock_wait
