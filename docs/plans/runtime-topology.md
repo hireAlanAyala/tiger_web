@@ -1447,10 +1447,28 @@ requires; don't restate build-time facts.
     gate on `is_sidecar_operation(op)` per-op, the guards must move
     into the per-op `inline else` switches inside the helpers, not
     at function entry. Substantial restructure.
+  - **Step 5 has a deeper blocker uncovered 2026-05-10:**
+    `sidecar-sim` is a deliberate hybrid — it has native handlers
+    available (uses `src/handlers/`) AND routes through sidecar to
+    test the SHM transport path. Per-op routing (dispatch native iff
+    `is_sidecar_operation(op) == false`) would dispatch native for
+    every request in sidecar-sim and never exercise the SHM tests.
+    The build flag `-Dsidecar` captures this "test mode" intent that
+    is NOT a per-op manifest fact. Resolving Step 5 requires one of:
+      (a) Replace `-Dsidecar` with a smaller test-only flag like
+          `force_sidecar_dispatch` for sidecar-sim only; main loses
+          the build flag entirely.
+      (b) Make sidecar-sim use a sidecar-only manifest (no native
+          handler imports), so per-op routing naturally selects
+          sidecar dispatch. Requires sidecar-sim to have its own
+          codegen output.
+      (c) Accept that the build flag stays — substep 2.4's "drop the
+          flag" goal is unmet, but axis vocabulary is still useful.
 
   Substep 2.4 axis-vocabulary work is complete; the remaining
-  flag-drops and per-op routing each need separate design + user
-  input on the deployment-policy call.
+  flag-drops and per-op routing each need separate design.
+  **Active design question:** which of (a)/(b)/(c) for sidecar-sim?
+  Until that's settled, `-Dsidecar` stays.
 - **2026-05-09 (substep 2.3b complete + post-flip TB-shape audit)** —
   Substep 2.3b landed in 7 commits (prep follow-up + 2.3b-1/2/3a/3b/4
   + Q-A revert mid-stream). Net −275 LOC; `sidecar_dispatch.zig`
