@@ -1428,8 +1428,29 @@ requires; don't restate build-time facts.
      to gate on `has_sidecar_handlers` per-op rather than the binary-
      level wire flag.
 
-  Each of those is its own atomic step. None is blocked by the others
-  except (4) which depends on (1).
+  Each of those is its own atomic step. Investigation 2026-05-10
+  identified specific blockers per step:
+  - Step 1 (drop `-Dsidecar`): deployment-policy call. `main` builds
+    would gain always-wired SHM (mmap + idle poll cost). Acceptable
+    or not is a user decision.
+  - Step 2 (drop `skip_native_routes`): requires
+    `examples/ecommerce-ts/focus/routes.generated.zig` to be the file
+    `focus`'s server reads. Today focus's app.zig consumes
+    `src/generated/routes.generated.zig` (populated). Step 2 needs
+    per-binary codegen wiring.
+  - Step 3: small but blocked by (1) — same flag-source decision.
+  - Step 4: blocked by (1) + focus-specific `handlers.generated.zig`.
+  - Step 5 (per-op gates): the existing
+    `if (App.wire_shm_machinery) unreachable` guards sit at function
+    entry where the operation isn't yet known
+    (commit_route/commit_prefetch run before the op is bound). To
+    gate on `is_sidecar_operation(op)` per-op, the guards must move
+    into the per-op `inline else` switches inside the helpers, not
+    at function entry. Substantial restructure.
+
+  Substep 2.4 axis-vocabulary work is complete; the remaining
+  flag-drops and per-op routing each need separate design + user
+  input on the deployment-policy call.
 - **2026-05-09 (substep 2.3b complete + post-flip TB-shape audit)** —
   Substep 2.3b landed in 7 commits (prep follow-up + 2.3b-1/2/3a/3b/4
   + Q-A revert mid-stream). Net −275 LOC; `sidecar_dispatch.zig`
