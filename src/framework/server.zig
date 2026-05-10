@@ -40,8 +40,7 @@ pub fn batch_profile_init() void {
 /// `vsr/replica.zig:84`.
 ///
 /// Stages progress forward: idle → route → prefetch → handle → render →
-/// idle. `handle_wait` stalls on the SQLite write lock. Sidecar
-/// additions per substep 2.3 (`runtime-topology.md`):
+/// idle. Sidecar additions per substep 2.3 (`runtime-topology.md`):
 /// - `route_prefetch_pending`: 2-RT slot awaiting sidecar's
 ///   route+prefetch RESULT
 /// - `handle_pending`: slot awaiting sidecar's handle RESULT
@@ -57,7 +56,6 @@ pub const CommitStage = enum {
     route,
     prefetch,
     handle,
-    handle_wait,
     handle_pending,
     route_prefetch_pending,
     execute_route_prefetch,
@@ -330,8 +328,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         )} ** pipeline_slots_max,
         /// Which slot holds the exclusive write lock (null = free).
         /// SQLite WAL mode allows concurrent reads but one writer.
-        /// Only one slot can be in .handle at a time; others wait
-        /// in .handle_wait until the lock is released.
+        /// Acquire/release are bracketed within commit_handle (native)
+        /// and commit_execute_writes (sidecar); the lock is always free
+        /// between dispatches because commit_dispatch_entered blocks
+        /// re-entry. Reachability audit 2026-05-09.
         handle_lock: ?u8 = null,
         /// Round-robin index for find_free_slot dispatch.
         next_slot: u8 = 0,
@@ -1494,9 +1494,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// 1. Accept new connections (drain pending)
         /// 2. Update wall-clock time
         /// 3. Resume suspended connections (no-slot retry)
-        /// 4. Wake handle_lock waiters
-        /// 5. Sidecar response timeout (scans pipeline_slots_max only)
-        /// 6. Metrics emission
+        /// 4. Sidecar response timeout (scans pipeline_slots_max only)
+        /// 5. Metrics emission
         pub fn tick(server: *Server) void {
             assert(server.listen_fd > 0);
             server.tick_count +%= 1;
@@ -1514,7 +1513,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // driven retry. Cost is O(pipeline_slots_max) per tick, not O(N
             // connections) — bounded by the slot array scan in try_dispatch.
             if (server.suspended_head != null) server.resume_suspended();
-            server.wake_handle_waiters();
             if (App.sidecar_enabled) server.timeout_sidecar_response();
             server.poll_shm();
             if (App.sidecar_enabled) {
@@ -1586,43 +1584,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return null;
         }
 
-        /// Wake slots waiting for the handle lock. Called from tick
-        /// after process_inbox. Each woken slot's dispatch is a
-        /// separate top-level call — no re-entrancy, no pointer
-        /// corruption. Handle is synchronous: acquire lock, write,
-        /// release, continue to render. After each dispatch, the
-        /// lock is free for the next waiter.
-        fn wake_handle_waiters(server: *Server) void {
-            // Invariant: wake_handle_waiters runs between dispatches, so
-            // we should not be mid-dispatch when waking. Server-level
-            // guard per Decision A.
-            assert(!server.commit_dispatch_entered);
-            for (&server.pipeline_slots) |*slot| {
-                // Same lock-contention non-determinism as commit_execute_writes
-                // — explicit because reviewers naturally read this as "if
-                // we lost the lock, drop the work" but actually the slot
-                // stays in handle_wait/execute_writes and re-enters next
-                // tick.
-                stdx.maybe(server.handle_lock != null);
-                if (server.handle_lock != null) return;
-                // Per A/A/A audit Q-B: both .handle_wait (native) and
-                // .execute_writes (sidecar) stall on handle_lock. Wake
-                // either; commit_dispatch's loop will retry the
-                // appropriate commit_* helper, which acquires the lock
-                // on entry.
-                switch (slot.stage) {
-                    .handle_wait => {
-                        slot.stage = .handle;
-                        server.commit_dispatch(slot);
-                    },
-                    .execute_writes => {
-                        server.commit_dispatch(slot);
-                    },
-                    else => {},
-                }
-            }
-        }
-
         /// Whether a connection is already assigned to a pipeline slot.
         /// Prevents dispatching the same connection to multiple slots
         /// (the connection stays .ready during async dispatch).
@@ -1685,10 +1646,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// execute_writes, render, plus the `prefetch` re-entry point
         /// that 2-RT uses after route_prefetch RESULT (counted once
         /// since the loop bounds *iterations*, not unique stages).
-        /// The `.idle`, `.handle_wait`, `.handle_pending`, and
-        /// `.route_prefetch_pending` stages exit immediately and never
-        /// consume an iteration — they're cross-tick stalls awaiting
-        /// `commit_dispatch_resume`. If the loop exceeds the bound it
+        /// The `.idle`, `.handle_pending`, and `.route_prefetch_pending`
+        /// stages exit immediately and never consume an iteration —
+        /// they're cross-tick stalls awaiting `commit_dispatch_resume`.
+        /// If the loop exceeds the bound it
         /// means a helper made a backward jump or infinite cycle —
         /// crash (`unreachable`).
         ///
@@ -1734,7 +1695,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const advance = switch (slot.stage) {
                     // Cross-tick stall states — exit, await resume.
                     .idle,
-                    .handle_wait,
                     .handle_pending,
                     .route_prefetch_pending,
                     => return,
@@ -1917,10 +1877,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const is_mutation = msg.operation.is_mutation();
             if (is_mutation) {
-                if (server.handle_lock) |_| {
-                    slot.stage = .handle_wait;
-                    return false;
-                }
+                // Lock is always free here. Acquire/release are
+                // bracketed within commit_handle and
+                // `commit_dispatch_entered` blocks re-entry, so no
+                // other slot can hold the lock when we enter.
+                // Reachability audit 2026-05-09 confirmed via
+                // assert + full gate run.
+                assert(server.handle_lock == null);
                 server.handle_lock = idx;
             }
 
@@ -2416,19 +2379,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Execute parsed sidecar writes under handle_lock, append WAL,
-        /// resolve worker dispatches, transition to .render. Mirrors
-        /// today's execute_shm_writes (server.zig). On lock contention,
-        /// stays in .execute_writes — woken by wake_handle_waiters once
-        /// the lock frees (per A/A/A audit Q-B).
+        /// resolve worker dispatches, transition to .render. Lock is
+        /// always free between dispatches (single-threaded synchronous
+        /// model + commit_dispatch_entered guard); reachability audit
+        /// 2026-05-09 confirmed via assert + full gate run.
         fn commit_execute_writes(server: *Server, slot: *PipelineSlot) bool {
             comptime assert(App.sidecar_enabled);
             assert(slot.stage == .execute_writes);
-            // Lock contention is normal: multiple sidecar slots finishing
-            // their handle phase race for the SQLite write lock. Losing
-            // the race defers commit; the slot stays in .execute_writes
-            // and wake_handle_waiters re-enters once the lock is free.
-            stdx.maybe(server.handle_lock != null);
-            if (server.handle_lock != null) return false;
+            assert(server.handle_lock == null);
 
             const idx = server.slot_index(slot);
             server.handle_lock = idx;
@@ -2833,9 +2791,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // called from `on_connection_close` for slots whose connection
             // died mid-flight, where no dispatch is in progress.
             const idx = server.slot_index(slot);
-            if (server.handle_lock) |lock_holder| {
-                assert(lock_holder != idx);
-            }
+            // Lock is always free at reset time (acquire/release are
+            // bracketed within commit_handle / commit_execute_writes).
+            assert(server.handle_lock == null);
             server.handlers[idx].reset_handler_state();
             slot.reset();
             // Post: the slot is idle and available to find_free_slot.
@@ -2932,23 +2890,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // Slot-based recovery. Only cross-tick stall stages can
             // be observed here (the in-line stages .route, .prefetch,
-            // .handle, .render, .execute_route_prefetch all complete
-            // within their dispatch call).
-            //
-            // .execute_writes IS cross-tick when lock-contended, but
-            // its writes have NOT yet committed at that point — so
-            // 503 is the right answer (no duplicate-mutation risk).
+            // .handle, .render, .execute_route_prefetch, .execute_writes
+            // all complete within their dispatch call — handle_lock is
+            // always free between dispatches per the 2026-05-09
+            // reachability audit).
             for (&server.pipeline_slots) |*slot| {
                 switch (slot.stage) {
-                    .idle, .handle_wait => continue,
+                    .idle => continue,
                     .handle_pending,
                     .route_prefetch_pending,
-                    .execute_writes,
                     => server.cancel_slot_with_503(slot),
                     .route,
                     .prefetch,
                     .handle,
                     .execute_route_prefetch,
+                    .execute_writes,
                     .render,
                     => unreachable, // inline stages — never persisted across the close callback
                 }

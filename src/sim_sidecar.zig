@@ -854,7 +854,7 @@ test "concurrent: slot recovery — one times out, other succeeds" {
     try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
 }
 
-test "concurrent: handle_lock serializes writes" {
+test "concurrent: two-slot mutations both succeed" {
     // Two concurrent mutations. handle_lock ensures only one executes
     // writes at a time. If two slots enter .write_pending simultaneously,
     // the server's invariants (checked every tick via defer) catch it.
