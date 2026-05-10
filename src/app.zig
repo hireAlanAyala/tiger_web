@@ -80,8 +80,12 @@ pub var fault_busy_ratio: PRNG.Ratio = PRNG.Ratio.zero();
 /// SidecarHandlersType (which has fields). Native self is unused.
 pub fn HandlersType(comptime StorageParam: type) type {
     return struct {
-        // No fields — zero-size struct. Native handlers are stateless.
-        // Adding this type as a field on the SM costs zero bytes.
+        // `connection_index` is set by the server when SHM machinery is
+        // wired (one byte per slot — 4 bytes total at default
+        // pipeline_slots=4). Used for routing sidecar CALLs to the
+        // paired sidecar process. For pure-native deployments the
+        // field is unused but pays minimal memory cost.
+        connection_index: u8 = 0,
 
         pub const Cache = PrefetchCache;
         pub const FwCtx = @import("framework/handler.zig")
@@ -198,6 +202,11 @@ pub fn HandlersType(comptime StorageParam: type) type {
 
         /// Native handlers have no state — reset is a no-op.
         pub fn reset_handler_state(_: *@This()) void {}
+
+        /// Native handlers don't have a paired sidecar — close is a no-op.
+        /// Kept for interface parity with sidecar-binding deployments
+        /// that expect Handlers to expose `on_sidecar_close`.
+        pub fn on_sidecar_close(_: *@This()) void {}
     };
 }
 
@@ -340,73 +349,21 @@ comptime {
     // the three-axes analysis.
     _ = @import("generated/handlers.generated.zig").has_sidecar_handlers;
 }
-/// Resolve the Handlers type based on wire_shm_machinery.
-/// Native path: full handler dispatch (route/prefetch/execute/render).
-/// Sidecar path: no-op stub — all dispatch goes through ShmDispatch.
+/// Resolve the Handlers type. After substep 2.4 Commit B: always
+/// returns the native `HandlersType(StorageParam)`. Sidecar deployments
+/// (focus, sidecar-sim with `sim_force_sidecar_dispatch`) compile the
+/// native handlers but never invoke them — `try_dispatch`'s per-op
+/// fork routes sidecar requests through the SHM transport directly.
+/// The `SidecarHandlersStub` that previously stood in for sidecar
+/// builds was removed: the per-op fork makes the stub's `unreachable`
+/// methods structurally unreachable, and dropping the stub eliminates
+/// the type-bifurcation between deployments.
 pub fn HandlersForType(comptime StorageParam: type, comptime IOParam: type) type {
     _ = IOParam;
-    if (wire_shm_machinery) return SidecarHandlersStub;
     const H = HandlersType(StorageParam);
     validateHandlersInterface(H);
     return H;
 }
-
-/// No-op handler stub for sidecar mode. All actual dispatch goes
-/// through ShmDispatch over shared memory. This stub exists so the
-/// server's handlers array compiles — commit_dispatch references
-/// handler methods even though the SHM path never calls them.
-const SidecarHandlersStub = struct {
-    pub const Cache = void;
-    pub const FwCtx = @import("framework/handler.zig").FrameworkCtxType(message.PrefetchIdentity);
-
-    connection_index: u8 = 0,
-
-    pub fn on_sidecar_close(_: *@This()) void {}
-    pub fn reset_handler_state(_: *@This()) void {}
-    pub fn invariants(_: *const @This()) void {}
-    pub fn is_handler_pending(_: *const @This()) bool {
-        return false;
-    }
-
-    // Dead dispatch methods — never called (SHM dispatch bypasses
-    // commit_dispatch), but the compiler type-checks them.
-    pub fn handler_route(_: *@This(), _: http.Method, _: []const u8, _: []const u8) ?Message {
-        unreachable;
-    }
-    pub fn handler_prefetch(_: *@This(), _: anytype, _: *const Message) ?Cache {
-        unreachable;
-    }
-    pub fn handler_execute(
-        _: *@This(),
-        _: Cache,
-        _: Message,
-        _: FwCtx,
-        _: anytype,
-    ) state_machine.HandleResult {
-        unreachable;
-    }
-    pub fn handler_render(
-        _: *@This(),
-        _: Cache,
-        _: Operation,
-        _: message.Status,
-        _: FwCtx,
-        _: []u8,
-        _: anytype,
-    ) ?[]const u8 {
-        unreachable;
-    }
-    pub fn query_dispatch_fn(
-        _: *anyopaque,
-        _: []const u8,
-        _: []const u8,
-        _: u8,
-        _: protocol.QueryMode,
-        _: []u8,
-    ) ?[]const u8 {
-        unreachable;
-    }
-};
 
 /// Comptime assertion that a Handlers type exposes the required interface.
 /// Both native and sidecar handlers must have identical public declarations.

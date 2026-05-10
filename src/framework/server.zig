@@ -1828,11 +1828,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// "sidecar not connected" case is handled in process_inbox
         /// before the pipeline starts.)
         fn commit_route(server: *Server, slot: *PipelineSlot) bool {
-            // Sidecar slots enter at .handle_pending or .route_prefetch_pending
-            // and never reach .route. Mirror the .execute_* switch arms so
-            // a misrouted sidecar slot crashes loudly instead of running
-            // native handler logic with stub methods.
-            if (App.wire_shm_machinery) unreachable;
+            // Per-op fork in `try_dispatch` (substep 2.4 Commit A)
+            // routes sidecar-runtime ops through `try_dispatch_sidecar`
+            // before they ever reach this function. Slots that arrive
+            // at `.route` are guaranteed native by construction; the
+            // previous `if (wire_shm_machinery) unreachable` guard is
+            // now redundant.
             assert(slot.stage == .route);
             assert(slot.msg == null); // route hasn't produced one yet
             const conn = slot.connection orelse return false;
@@ -1881,7 +1882,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (no slot/cache available), reset and suspend the connection;
         /// resume_suspended will re-dispatch from the tick loop.
         fn commit_prefetch(server: *Server, slot: *PipelineSlot) bool {
-            if (App.wire_shm_machinery) unreachable; // sidecar slots skip .prefetch
+            // Per-op fork guarantees sidecar slots never reach .prefetch.
             assert(slot.stage == .prefetch);
             assert(slot.msg != null); // route produced a message
             const sm = server.state_machine;
@@ -1935,7 +1936,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// through `handle_lock` (SQLite WAL allows concurrent readers
         /// but a single writer); read-only operations skip the lock.
         fn commit_handle(server: *Server, slot: *PipelineSlot) bool {
-            if (App.wire_shm_machinery) unreachable; // sidecar slots skip .handle
+            // Per-op fork guarantees sidecar slots never reach .handle.
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
