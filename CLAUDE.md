@@ -147,13 +147,27 @@ http.zig → codec.zig → message.zig → state_machine.zig → storage
                                           (HTML page or SSE fragments)
 ```
 
-With `--sidecar`, the TypeScript sidecar handles routing and rendering:
+With `--sidecar`, the TypeScript sidecar handles routing/handle/render
+and the framework owns the prefetch+commit+WAL phases. Data plane is
+shared memory (SHM) with busy-poll signalling; the Unix socket is the
+control plane for the READY handshake + lifecycle detection only.
+Per-slot pipeline state machine drives both transports through
+`framework/server.zig`'s `commit_dispatch`:
+
 ```
-http.zig → sidecar (route) → state_machine.zig → sidecar (handle + render)
-                                (prefetch + native commit)
+1-RT (handler has native route+prefetch via the manifest):
+  HTTP → server.commit_route + commit_prefetch + send combined CALL
+       → slot.stage = .handle_pending → sidecar runs handle+render
+       → RESULT → .execute_writes (server applies SQL+WAL) → .render
+       → HTML → response
+
+2-RT (no native route — sidecar owns route):
+  HTTP → send route_prefetch CALL → slot.stage = .route_prefetch_pending
+       → sidecar declares queries → .execute_route_prefetch (server runs SQL)
+       → send handle_render CALL → .handle_pending
+       → ... same tail as 1-RT
 ```
 
-The sidecar communicates over a unix socket using a binary protocol.
 Native commit handles storage, auth, WAL. Sidecar provides HTML.
 
 ### Sidecar files
@@ -161,7 +175,7 @@ Native commit handles storage, auth, WAL. Sidecar provides HTML.
 | File | Role |
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations, validates status exhaustiveness + SQL read/write |
-| `src/sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
+| `src/sidecar_dispatch.zig` | Wire-format helpers — `build_handle_render_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
 | `src/protocol.zig` | Self-describing binary row format, frame IO, type tags |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
@@ -227,7 +241,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 
 | File | Role |
 |---|---|
-| `src/sidecar_dispatch.zig` | `SidecarDispatchType(Bus)` — SHM 1-RT/2-RT pipeline, parse RESULT, stage machine |
+| `src/sidecar_dispatch.zig` | Wire-format helpers — `build_handle_render_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
 | `src/protocol.zig` | Sidecar wire protocol — self-describing binary rows over unix socket |
 | `src/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
 | `src/zig_sidecar.zig` | Zig sidecar benchmark — measures pure IPC overhead (separate build target) |
