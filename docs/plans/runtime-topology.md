@@ -522,6 +522,42 @@ all four CI gates green):
   `sidecar-count`, `pipeline-slots`, `skip_native_routes` user
   flags from `build.zig`.
 
+  **Complexity uncovered during 2026-05-09 exploration**
+  (substep 2.4 not started — these notes unblock the next session):
+  - `sidecar_enabled` semantics are NOT "any op is sidecar" — three
+    binary shapes exist:
+    1. `main` (default): native HTTP routes + no SHM (sidecar_enabled=false)
+    2. `sidecar-sim`: native HTTP routes + SHM (sidecar_enabled=true,
+       skip_native_routes=false — uses 1-RT fast path)
+    3. `focus`: empty native HTTP routes + SHM (sidecar_enabled=true,
+       skip_native_routes=true — pure 2-RT)
+  - Workers (charge_payment, process_image, send_order_email) are
+    `is_sidecar_operation(op) == true` even in `main` builds (no Zig
+    handler imports), but `main` runs without SHM machinery — workers
+    are non-functional in main today. So per-op `is_sidecar_operation`
+    isn't equivalent to per-binary `sidecar_enabled`.
+  - The right comptime derivation isn't "any sidecar op" — it's "any
+    op uses SHM transport," which spans HTTP-routed sidecar ops AND
+    background worker ops. Manifest captures runtime per op; deriving
+    a single binary-level `has_sidecar_handlers` requires either
+    (a) emitting it in `handlers.generated.zig` based on annotation
+    scan, OR (b) accepting that workers always make it true (possibly
+    making `main` builds pay for SHM region setup unnecessarily).
+  - `HandlersForType` returning native handlers in all modes (the
+    plan's first goal) requires `examples/ecommerce-ts/focus/` to
+    have its own `handlers.generated.zig` with focus-specific
+    `handler_imports` — currently `focus` shares
+    `src/generated/handlers.generated.zig`, which references
+    `src/handlers/*.zig` files that match `main`'s op list, not
+    focus's. Today `SidecarHandlersStub` masks this mismatch.
+  - Recommended substep ordering: (1) annotation_scanner emits
+    `pub const has_sidecar_handlers` in handlers.generated.zig
+    derived from the manifest; (2) comptime-validate it matches the
+    build flag; (3) once validated across all build configs, swap
+    callers to use the constant; (4) drop the build flag.
+    `skip_native_routes` and `sidecar-count` are separate axes that
+    need their own derivations.
+
 **Done when:** all four CI gates green; one pipeline handles native
 + sidecar + mixed deployments; native runs at `pipeline_slots_max`
 in-flight requests (was 1); zero runtime dispatch indirection
