@@ -1775,6 +1775,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// "sidecar not connected" case is handled in process_inbox
         /// before the pipeline starts.)
         fn commit_route(server: *Server, slot: *PipelineSlot) bool {
+            // Sidecar slots enter at .handle_pending or .route_prefetch_pending
+            // and never reach .route. Mirror the .execute_* switch arms so
+            // a misrouted sidecar slot crashes loudly instead of running
+            // native handler logic with stub methods.
+            if (App.sidecar_enabled) unreachable;
             assert(slot.stage == .route);
             assert(slot.msg == null); // route hasn't produced one yet
             const conn = slot.connection orelse return false;
@@ -1823,6 +1828,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (no slot/cache available), reset and suspend the connection;
         /// resume_suspended will re-dispatch from the tick loop.
         fn commit_prefetch(server: *Server, slot: *PipelineSlot) bool {
+            if (App.sidecar_enabled) unreachable; // sidecar slots skip .prefetch
             assert(slot.stage == .prefetch);
             assert(slot.msg != null); // route produced a message
             const sm = server.state_machine;
@@ -1876,6 +1882,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// through `handle_lock` (SQLite WAL allows concurrent readers
         /// but a single writer); read-only operations skip the lock.
         fn commit_handle(server: *Server, slot: *PipelineSlot) bool {
+            if (App.sidecar_enabled) unreachable; // sidecar slots skip .handle
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
@@ -2673,6 +2680,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// inline.
         fn cancel_slot_with_503(server: *Server, slot: *PipelineSlot) void {
             comptime assert(App.sidecar_enabled);
+            // Mirror TB's commit_dispatch_cancel (vsr/replica.zig:4550):
+            // an idle slot has no work to cancel, so a call here is
+            // either a double-cancel or a logic error in the caller.
+            // Crash loudly rather than silently no-op.
+            assert(slot.stage != .idle);
             // Mutation watermark cleanup if slot was a mutation.
             if (slot.sidecar.is_mutation) {
                 switch (slot.stage) {
