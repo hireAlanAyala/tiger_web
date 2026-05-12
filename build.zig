@@ -130,7 +130,6 @@ fn build_native_addon(b: *std.Build) *std.Build.Step {
 /// (`tigerbeetle/build.zig:388-414`) of factoring a re-used options
 /// constructor.
 fn build_options_for(b: *std.Build, options: struct {
-    sidecar_enabled: bool,
     skip_native_routes: bool,
     sidecar_count: u8,
     pipeline_slots: u8,
@@ -149,7 +148,6 @@ fn build_options_for(b: *std.Build, options: struct {
     sim_force_sidecar_dispatch: bool = false,
 }) *std.Build.Step.Options {
     const o = b.addOptions();
-    o.addOption(bool, "sidecar_enabled", options.sidecar_enabled);
     o.addOption(bool, "skip_native_routes", options.skip_native_routes);
     o.addOption(u8, "sidecar_count", options.sidecar_count);
     o.addOption(u8, "pipeline_slots", options.pipeline_slots);
@@ -248,7 +246,11 @@ pub fn build(b: *std.Build) void {
     });
 
     // --- Build options ---
-    const sidecar_enabled = b.option(bool, "sidecar", "Enable sidecar handler mode") orelse false;
+    // -Dsidecar was dropped in substep 2.4-C-c. wire_shm_machinery is
+    // now manifest-derived (true everywhere — workers are sidecar-runtime
+    // in every binary). Whether a sidecar is actually paired at runtime
+    // is determined by main.zig's `wire_sidecar` gate on the user-passed
+    // `--sidecar` CLI arg, observed via Server.sidecar_bus_wired.
     const sidecar_count: u8 = b.option(
         u8,
         "sidecar-count",
@@ -323,7 +325,6 @@ pub fn build(b: *std.Build) void {
     // Constructed via the shared `build_options_for` helper (matches TB's
     // factored `build_vsr_module()` pattern at tigerbeetle/build.zig:388-414).
     const main_options = build_options_for(b, .{
-        .sidecar_enabled = sidecar_enabled,
         .skip_native_routes = false,
         .sidecar_count = sidecar_count,
         .pipeline_slots = pipeline_slots,
@@ -340,7 +341,6 @@ pub fn build(b: *std.Build) void {
     // exercising the SHM transport path even though native handlers are
     // available. Only sidecar-sim sets this — main and focus never do.
     const sidecar_sim_options = build_options_for(b, .{
-        .sidecar_enabled = true,
         .skip_native_routes = false,
         .sidecar_count = 2,
         .pipeline_slots = 2,
@@ -355,7 +355,6 @@ pub fn build(b: *std.Build) void {
     // 4 pipeline slots for concurrent request handling — one sidecar connection,
     // 4 concurrent in-flight requests.
     const focus_options = build_options_for(b, .{
-        .sidecar_enabled = true,
         .skip_native_routes = true,
         .sidecar_count = 1,
         .pipeline_slots = 4,
@@ -683,7 +682,7 @@ fn build_sim(
 
 /// Sidecar simulation tests + populates `test-sidecar` step. Uses
 /// caller-provided `build_options` because sidecar-sim has its own
-/// shape (sidecar_enabled=true, config_verify always on).
+/// shape (config_verify always on, sim_force_sidecar_dispatch=true).
 fn build_sidecar_sim(
     b: *std.Build,
     steps: struct { test_sidecar: *std.Build.Step },

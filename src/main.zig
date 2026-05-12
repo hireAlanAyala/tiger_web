@@ -150,7 +150,13 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     );
     server.wire_connections();
 
-    if (App.wire_shm_machinery) {
+    // Sidecar machinery is compiled in unconditionally after substep
+    // 2.4-C-c (App.wire_shm_machinery is always true), but pairing a
+    // sidecar process is opt-in at runtime: only when the user passes
+    // `--sidecar=<path>` or supplies a `--` argv for the supervisor to
+    // spawn. Pure-native deployments leave Server.sidecar_bus_wired
+    // false; tick-side SHM operations short-circuit on that flag.
+    if (opts.sidecar != null or opts.sidecar_argv != null) {
         const sidecar_path: ?[]const u8 = opts.sidecar orelse "/tmp/tiger_web_sidecar.sock";
         try server.wire_sidecar(allocator, sidecar_path);
     }
@@ -427,15 +433,6 @@ fn resolve_port(listen_fd: IO.fd_t, requested: u16) u16 {
     return bound_addr.getPort();
 }
 
-/// Wire sidecar bus after server is at its final address.
-fn wire_sidecar(server: *Server, cli: StartArgs, allocator: std.mem.Allocator) !void {
-    const sidecar_path: ?[]const u8 = if (App.wire_shm_machinery)
-        (cli.sidecar orelse "/tmp/tiger_web_sidecar.sock")
-    else
-        null;
-    try server.wire_sidecar(allocator, sidecar_path);
-}
-
 fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     // cp-discipline: from tigerbeetle@5d934474:src/tigerbeetle/main.zig:331-334.
     // Stamps the binary's identity at startup. release_client_min is the
@@ -453,7 +450,9 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
         Server.connections_max,
     });
     if (opts.log_debug) log.info("log_level=debug log_trace={}", .{opts.log_trace});
-    if (App.wire_shm_machinery) log.info("sidecar mode enabled", .{});
+    if (opts.sidecar != null or opts.sidecar_argv != null) {
+        log.info("sidecar paired", .{});
+    }
     log.info("listening on port {d}", .{actual_port});
 }
 

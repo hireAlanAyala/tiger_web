@@ -460,6 +460,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (App.wire_shm_machinery) .{} else {},
         sidecar_bus: SidecarBus = if (App.wire_shm_machinery) undefined else {},
 
+        /// Runtime flag: have we called `wire_sidecar` (or
+        /// `wire_sidecar_test`)? After substep 2.4-C-c, every binary
+        /// is compiled with `App.wire_shm_machinery = true` (the
+        /// build flag is gone), but `shm_bus`, `sidecar_bus`, and
+        /// `worker_dispatch` remain `undefined` until `wire_sidecar`
+        /// initializes them. Tick-side SHM operations and
+        /// readiness probes gate on this flag to stay safe when a
+        /// binary is started without `--sidecar` (no sidecar paired,
+        /// no listener, SHM region never allocated).
+        sidecar_bus_wired: bool = false,
+
         /// Per-sidecar-connection transport state. Plain fixed-size
         /// array; `sidecar_channels[i]` corresponds to
         /// `sidecar_bus.connections[i]`. Occupancy is derived by
@@ -494,6 +505,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub fn sidecar_any_ready(server: *const Server) bool {
             comptime assert(App.sidecar_count > 0 or !App.wire_shm_machinery);
             if (!App.wire_shm_machinery) return false;
+            if (!server.sidecar_bus_wired) return false;
             if (!server.shm_bus.ready) return false;
             for (&server.sidecar_channels) |*channel| {
                 if (channel.ready) return true;
@@ -516,6 +528,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub fn sidecar_any_connection_in_handshake(server: *const Server) bool {
             comptime assert(App.sidecar_count > 0 or !App.wire_shm_machinery);
             if (!App.wire_shm_machinery) return false;
+            if (!server.sidecar_bus_wired) return false;
             for (0..App.sidecar_count) |i| {
                 if (server.sidecar_channels[i].ready) continue;
                 if (server.sidecar_bus.connections[i].state == .connected) return true;
@@ -1383,6 +1396,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// slot_count atomic loads. Bounded, no syscalls.
         fn poll_shm(server: *Server) void {
             if (!App.wire_shm_machinery) return;
+            if (!server.sidecar_bus_wired) return;
             server.shm_bus.poll_responses();
             server.worker_dispatch.poll_completions(server.state_machine.storage);
         }
@@ -1576,6 +1590,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (sidecar_path) |path| {
                 server.sidecar_bus.start_listener(path);
             }
+            server.sidecar_bus_wired = true;
         }
 
         /// Test-only: wire sidecar with anonymous mmap (no /dev/shm).
@@ -1593,11 +1608,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 sidecar_on_frame,
                 sidecar_on_close,
             );
+            server.sidecar_bus_wired = true;
         }
 
         pub fn deinit(server: *Server, allocator: std.mem.Allocator) void {
             assert(server.connections.len == connections_max);
-            if (App.wire_shm_machinery) {
+            if (App.wire_shm_machinery and server.sidecar_bus_wired) {
                 server.shm_bus.deinit();
                 server.worker_dispatch.deinit();
                 server.sidecar_bus.deinit(allocator);
@@ -1626,7 +1642,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.time.tick();
             defer if (constants.verify) server.invariants();
 
-            if (App.wire_shm_machinery) {
+            if (App.wire_shm_machinery and server.sidecar_bus_wired) {
                 server.sidecar_bus.tick_connections();
                 server.sidecar_bus.tick_accept();
             }
@@ -1637,9 +1653,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // driven retry. Cost is O(pipeline_slots_max) per tick, not O(N
             // connections) — bounded by the slot array scan in try_dispatch.
             if (server.suspended_head != null) server.resume_suspended();
-            if (App.wire_shm_machinery) server.timeout_sidecar_response();
+            if (App.wire_shm_machinery and server.sidecar_bus_wired) {
+                server.timeout_sidecar_response();
+            }
             server.poll_shm();
-            if (App.wire_shm_machinery) {
+            if (App.wire_shm_machinery and server.sidecar_bus_wired) {
                 server.dispatch_pending_workers();
                 server.process_worker_completions();
                 server.check_worker_deadlines();
@@ -2118,7 +2136,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// may be in `.render` pending simultaneously.
         fn commit_render(server: *Server, slot: *PipelineSlot) bool {
             assert(slot.stage == .render);
-            if (App.wire_shm_machinery) return server.commit_render_sidecar(slot);
+            // Per-kind dispatch fork: sidecar slots (channel acquired
+            // in `dispatch_sidecar`) render via the sidecar handle_buf;
+            // native slots run the in-process handler. Pre substep
+            // 2.4-C this forked on `App.wire_shm_machinery`, which
+            // misrouted native dispatches in mixed binaries — the
+            // per-slot field is the right primitive.
+            if (App.wire_shm_machinery) {
+                if (slot.channel != null) return server.commit_render_sidecar(slot);
+            }
             const conn = slot.connection orelse return false;
             const sm = server.state_machine;
             const idx = server.slot_index(slot);

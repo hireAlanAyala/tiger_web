@@ -50,20 +50,12 @@ pub fn is_sidecar_operation(comptime op: Operation) bool {
 
 /// True if ANY non-root operation routes to a sidecar runtime per the
 /// manifest. Derived from `is_sidecar_operation` so the manifest is
-/// the single source of truth (substep 2.4 first concrete step,
-/// 2026-05-09).
+/// the single source of truth.
 ///
-/// CAVEAT: this is NOT equivalent to today's `App.sidecar_enabled` and
-/// callsites have NOT been migrated. `App.sidecar_enabled` is a
-/// deployment fact ("does this binary wire SHM machinery?"); this is a
-/// per-op manifest fact ("does any op need sidecar transport?").
-/// They disagree on `main` builds: workers (charge_payment,
-/// process_image, send_order_email) have no Zig handlers so
-/// `is_sidecar_operation == true`, making `has_sidecar_handlers`
-/// `true` even though `main` is built with `sidecar_enabled=false`
-/// and workers are non-functional there. The reconciliation is the
-/// later substep; this constant is added now so the comptime
-/// derivation exists before the rename.
+/// After substep 2.4-C-c, `App.wire_shm_machinery` is `true` in every
+/// binary because this constant is `true` in every binary (workers
+/// are sidecar-runtime). Runtime pairing is opt-in via
+/// `Server.sidecar_bus_wired`, set when `wire_sidecar` is called.
 pub const has_sidecar_handlers: bool = blk: {
     @setEvalBranchQuota(10_000);
     for (@typeInfo(Operation).@"enum".fields) |f| {

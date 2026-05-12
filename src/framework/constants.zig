@@ -15,8 +15,8 @@ const assert = std.debug.assert;
 
 // ---------------------------------------------------------------------------
 // Build options — flattened from build_options (set per compilation target).
-// Native: sidecar_enabled=false, sidecar_count=1.
-// Sidecar: sidecar_enabled=true, sidecar_count=N.
+// `sidecar_count` sizes the channel array; whether a sidecar is paired at
+// runtime is governed by `Server.sidecar_bus_wired` (set by `wire_sidecar`).
 // ---------------------------------------------------------------------------
 
 const build_options = @import("build_options");
@@ -36,13 +36,11 @@ const build_options = @import("build_options");
 /// correctness coverage.
 pub const verify = build_options.config_verify;
 
-pub const sidecar_enabled: bool = build_options.sidecar_enabled;
 pub const sidecar_count: u8 = build_options.sidecar_count;
 
 comptime {
     assert(sidecar_count >= 1);
     assert(sidecar_count <= 32); // bounded — pipeline_slots_max derives from this
-    if (!sidecar_enabled) assert(sidecar_count == 1);
 }
 
 // ---------------------------------------------------------------------------

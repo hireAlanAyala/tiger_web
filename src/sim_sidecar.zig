@@ -6,7 +6,9 @@
 //! RESULT frames (operation + status + writes + html), injects via SimIO.
 //! Hardcoded responses — tests the framework pipeline, not handler logic.
 //!
-//! This binary is compiled with sidecar_enabled = true (via build_options).
+//! This binary is compiled with sim_force_sidecar_dispatch = true (via
+//! build_options), so every HTTP request routes through dispatch_sidecar
+//! regardless of `is_sidecar_op(op)`.
 
 const std = @import("std");
 const stdx = @import("stdx");

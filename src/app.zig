@@ -205,9 +205,9 @@ pub fn HandlersType(comptime StorageParam: type) type {
 // =====================================================================
 // Comptime handler selection — two paths, one interface.
 //
-// `wire_shm_machinery` selects between native (in-process Zig
-// handlers) and sidecar (external runtime via CALL/RESULT protocol
-// over SHM transport). Both implement the same Handlers interface.
+// Native handlers (in-process Zig) and sidecar handlers (external runtime
+// via CALL/RESULT protocol over SHM transport) both implement the same
+// Handlers interface.
 //
 // The server resolves HandlersForType(Storage, IO) and passes the concrete
 // Handlers type to HandlersForType(Storage, IO). The SM never
@@ -222,67 +222,44 @@ pub fn StateMachineWithType(comptime StorageParam: type) type {
     return state_machine.StateMachineType(StorageParam);
 }
 
-/// Build option: true = sidecar handlers, false = native handlers.
-/// Set via `zig build -Dsidecar=true`. Reads from root module's
-/// build_options if available, otherwise defaults to false (native).
-/// Tests and fuzz binaries don't have build_options — always native.
-/// Build option: true = sidecar handlers, false = native handlers.
-/// Set via `zig build -Dsidecar=true`. Every compilation unit has
-/// build_options wired via addOptions in build.zig — no @import("root")
-/// hack needed. This is the right primitive: each binary declares its
-/// sidecar mode explicitly.
+/// Build option: number of sidecar connections (1 for `main` / `focus`,
+/// 2 for `sidecar-sim`'s primary+standby tests). Sizes the per-process
+/// channel array; whether any of those channels are actually paired at
+/// runtime is governed by `Server.sidecar_bus_wired` (see `wire_sidecar`).
 pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 
 // =====================================================================
-// Three-axes vocabulary for substep 2.4 (runtime-topology.md).
+// Deployment axes (post substep 2.4-C).
 //
-// `App.wire_shm_machinery` (today an alias of the `-Dsidecar=true|false`
-// build flag) gates ~50 callsites in `src/framework/server.zig`. Those
-// callsites fall into THREE orthogonal axes that today's single flag
-// conflates:
+// Two comptime axes survive after the `-Dsidecar` drop:
 //
-//   1. wire_shm_machinery   — does this binary embed `shm_bus` /
-//                              `worker_dispatch` and run `wire_sidecar`?
-//                              Controls the SHM transport plumbing.
+//   1. wire_shm_machinery   — does this binary compile in the SHM
+//                              transport plumbing? After C-c, true
+//                              everywhere — the manifest has at least one
+//                              sidecar-runtime op (workers) in every
+//                              binary. Kept as a `const` rather than
+//                              inlining `true` so the comptime gates in
+//                              server.zig stay readable.
 //   2. populate_native_routes — is `routes.generated.zig.routes` non-empty
-//                                (1-RT path available)? Controls whether
-//                                native_route returns matches.
-//   3. has_sidecar_handlers — does the manifest declare any non-root op
-//                              that routes to a sidecar runtime? Lives in
-//                              `generated/handlers.generated.zig` (landed
-//                              in commit f6a6b33). Controls per-op
-//                              dispatch decisions.
+//                                (1-RT path available)? Alias of
+//                                `!build_options.skip_native_routes`.
 //
-// Today's three deployments map onto the axes as:
-//   * `main`        — wire_shm=false, native_routes=true,  has_sc=true
-//   * `sidecar-sim` — wire_shm=true,  native_routes=true,  has_sc=true
-//   * `focus`       — wire_shm=true,  native_routes=false, has_sc=true
+// Runtime axis (not comptime):
 //
-// `wire_shm_machinery` and `populate_native_routes` are ALIASES of
-// today's build flags. They DO NOT yet derive from manifest. The point
-// is to make each callsite EXPLICIT about which axis it gates on, so a
-// future flag-drop can replace the source per-axis without touching
-// every callsite. See the migration table in docs/plans/runtime-topology.md
-// substep 2.4 for the per-callsite buckets.
-//
-// All `App.sidecar_enabled` callsites in `framework/server.zig` and
-// `main.zig` migrated to `App.wire_shm_machinery` because the SHM-
-// transport-plumbing axis is what they actually gate on today. The
-// per-op transport-selection axis (future `has_sidecar_handlers`) is
-// only relevant after substep 2.4's later step adds per-op dispatch
-// routing.
-//
-// Per `feedback_default_toward_tb_shape`: divergence from "single flag"
-// is justified by the three deployments concretely needing distinct
-// axes — focus is the third deployment that already breaks the binary
-// flag, so collapsing back is no longer feasible.
+//   * `Server.sidecar_bus_wired` — has `wire_sidecar` been called?
+//     `main` may run with or without a sidecar paired; `wire_sidecar` is
+//     gated in `main.zig` on the user-passed `--sidecar` CLI arg.
+//     `focus` and `sidecar-sim` always pair a sidecar.
 // =====================================================================
 
-/// Axis 1: does this binary wire SHM machinery (shm_bus, worker_dispatch,
-/// sidecar_bus) and run `wire_sidecar`? Today an alias of
-/// `build_options.sidecar_enabled` (the `-Dsidecar` flag); in the
-/// future, derives from `has_sidecar_handlers OR has_workers`.
-pub const wire_shm_machinery: bool = @import("build_options").sidecar_enabled;
+/// Axis 1: does this binary compile in the SHM transport plumbing
+/// (`shm_bus`, `worker_dispatch`, `sidecar_bus`)? After substep 2.4-C-c,
+/// true everywhere — the manifest declares sidecar-runtime ops (workers)
+/// in every binary. Kept as a named constant rather than inlined `true`
+/// so the comptime gates in `server.zig` stay grep-friendly and so a
+/// future binary with no sidecar handlers AND no workers can opt out
+/// by deriving this from `handlers_gen.has_sidecar_handlers`.
+pub const wire_shm_machinery: bool = true;
 
 /// Axis 2: is the native route table populated (1-RT fast path
 /// available)? Today an alias of `!build_options.skip_native_routes`;
@@ -314,31 +291,16 @@ pub const sim_force_sidecar_dispatch: bool =
     @import("build_options").sim_force_sidecar_dispatch;
 
 comptime {
-    // Substep 2.4 work-in-progress (2026-05-09): two related but
-    // distinct facts about the build.
+    // After substep 2.4-C-c the `-Dsidecar` build flag is gone:
+    // `wire_shm_machinery` is now `true` everywhere because the manifest
+    // declares sidecar-runtime ops (workers) in every binary. Whether a
+    // sidecar is actually paired at runtime is governed by
+    // `Server.sidecar_bus_wired`, set when `main.zig` calls
+    // `wire_sidecar` (gated on user-passed `--sidecar`).
     //
-    //   `wire_shm_machinery` — deployment fact: this binary wires SHM
-    //                          (shm_bus, worker_dispatch, wire_sidecar).
-    //                          Today an alias of the `-Dsidecar=true`
-    //                          build flag.
-    //
-    //   `has_sidecar_handlers` — manifest fact: at least one non-root
-    //                            operation has no Zig handler import
-    //                            (routes to a sidecar runtime per the
-    //                            codegen).
-    //
-    // These are NOT equivalent today and NO assertion requires they
-    // agree:
-    //   * `main` builds: wire_shm_machinery=false BUT
-    //     has_sidecar_handlers=true (workers like charge_payment have
-    //     no Zig handler — they're non-functional in main).
-    //   * `sidecar-sim` / `focus`: wire_shm_machinery=true AND
-    //     has_sidecar_handlers=true.
-    //
-    // The substep 2.4 endgame (derive `wire_shm_machinery` from
-    // manifest, drop the build flag) requires further per-op transport
-    // selection — see docs/plans/runtime-topology.md Substep 2.4 for
-    // the three-axes analysis.
+    // Keep `has_sidecar_handlers` reachable so a future binary with no
+    // sidecar handlers AND no workers can flip `wire_shm_machinery` to
+    // `has_sidecar_handlers` and dead-strip the SHM machinery.
     _ = @import("generated/handlers.generated.zig").has_sidecar_handlers;
 }
 /// Resolve the Handlers type. After substep 2.4 Commit B: always
