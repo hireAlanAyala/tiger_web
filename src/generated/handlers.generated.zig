@@ -51,9 +51,10 @@ pub fn is_sidecar_operation(comptime op: Operation) bool {
 /// True if ANY non-root operation routes to a sidecar runtime per the
 /// manifest. Derived from `is_sidecar_operation` so the manifest is the
 /// single source of truth. Today `true` in every binary (workers are
-/// sidecar-runtime); `App.wire_shm_machinery` aliases this and gates
-/// SHM-transport compilation. Runtime pairing is opt-in via
-/// `Server.sidecar_bus_wired`, set when `wire_sidecar` is called.
+/// sidecar-runtime); a future binary with no sidecar handlers AND no
+/// workers can use this to comptime-gate the SHM transport plumbing.
+/// Runtime pairing is opt-in via `Server.sidecar_bus_wired`, set when
+/// `wire_sidecar` is called.
 pub const has_sidecar_handlers: bool = blk: {
     @setEvalBranchQuota(10_000);
     for (@typeInfo(Operation).@"enum".fields) |f| {

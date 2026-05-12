@@ -231,33 +231,27 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 // =====================================================================
 // Deployment axes.
 //
-// Two comptime axes:
+// One comptime axis:
 //
-//   1. wire_shm_machinery   — does this binary compile in the SHM
-//                              transport plumbing? True everywhere
-//                              today because the manifest declares
-//                              sidecar-runtime ops (workers) in every
-//                              binary. Kept as a `const` rather than
-//                              inlining `true` so the comptime gates
-//                              in server.zig stay grep-friendly and so
-//                              a future binary with no sidecar handlers
-//                              AND no workers can opt out.
-//   2. populate_native_routes — is `routes.generated.zig.routes`
-//                                non-empty (1-RT path available)? Alias
-//                                of `!build_options.skip_native_routes`.
+//   * populate_native_routes — is `routes.generated.zig.routes`
+//                              non-empty (1-RT path available)? Alias
+//                              of `!build_options.skip_native_routes`.
+//                              `focus` opts out (sidecar owns routing);
+//                              `main` and `sidecar-sim` opt in.
 //
-// Runtime axis (not comptime):
+// One runtime axis:
 //
 //   * `Server.sidecar_bus_wired` — has `wire_sidecar` been called?
 //     `main` may run with or without a sidecar paired; `wire_sidecar` is
 //     gated in `main.zig` on the user-passed `--sidecar` CLI arg.
 //     `focus` and `sidecar-sim` always pair a sidecar.
+//
+// The SHM transport plumbing (`shm_bus`, `worker_dispatch`, `sidecar_bus`)
+// is compiled into every binary unconditionally — the manifest declares
+// sidecar-runtime ops (workers) in every binary today, so there's no
+// build to dead-strip them from. A future binary with no sidecar
+// handlers AND no workers can re-introduce a comptime gate here.
 // =====================================================================
-
-/// Does this binary compile in the SHM transport plumbing (`shm_bus`,
-/// `worker_dispatch`, `sidecar_bus`)? True everywhere today — the
-/// manifest declares sidecar-runtime ops (workers) in every binary.
-pub const wire_shm_machinery: bool = true;
 
 /// Is the native route table populated (1-RT fast path available)?
 /// Alias of `!build_options.skip_native_routes`; future evolution
@@ -284,8 +278,8 @@ pub const sim_force_sidecar_dispatch: bool =
 
 comptime {
     // Keep `has_sidecar_handlers` reachable so a future binary with no
-    // sidecar handlers AND no workers can flip `wire_shm_machinery` to
-    // `has_sidecar_handlers` and dead-strip the SHM machinery.
+    // sidecar handlers AND no workers can reintroduce a comptime gate
+    // and dead-strip the SHM machinery.
     _ = @import("generated/handlers.generated.zig").has_sidecar_handlers;
 }
 /// Resolve the Handlers type. Always returns the native

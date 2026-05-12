@@ -150,8 +150,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     );
     server.wire_connections();
 
-    // Sidecar machinery is compiled in unconditionally after substep
-    // 2.4-C-c (App.wire_shm_machinery is always true), but pairing a
+    // Sidecar machinery is compiled in unconditionally, but pairing a
     // sidecar process is opt-in at runtime: only when the user passes
     // `--sidecar=<path>` or supplies a `--` argv for the supervisor to
     // spawn. Pure-native deployments leave Server.sidecar_bus_wired
