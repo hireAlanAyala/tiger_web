@@ -1513,6 +1513,100 @@ requires; don't restate build-time facts.
     wire SHM, or (2) Commit C is scoped down to just dropping the
     `-Dsidecar` user-facing flag while keeping `wire_shm_machinery`
     derivation from some other source. Both are out of scope here.
+- **2026-05-12 (substep 2.4 Commit C — #3 root cause diagnosed
+  analytically; not re-attempted)** — Picked up the Commit C handoff,
+  traced #3 without re-running the flip by reading the dispatch path
+  end-to-end. The 26 sim-test timeouts come from a structural
+  mode-switch in `find_free_slot()` keyed on `App.wire_shm_machinery`,
+  not from SHM-region allocation or `worker_dispatch` init:
+
+    ```zig
+    // src/framework/server.zig:1638
+    if (!App.wire_shm_machinery) {
+        const slot = &server.pipeline_slots[0];
+        return if (slot.stage == .idle) slot else null;
+    }
+    // SHM branch — additionally gates on connections_ready[conn_idx]
+    while (i < pipeline_slots_max) : (i += 1) {
+        const idx = (server.next_slot +% i) % pipeline_slots_max;
+        const slot = &server.pipeline_slots[idx];
+        const conn_idx = idx % App.sidecar_count;
+        if (slot.stage == .idle and
+            server.sidecar_connections_ready[conn_idx]) {
+            server.next_slot = (idx +% 1) % pipeline_slots_max;
+            return slot;
+        }
+    }
+    return null;
+    ```
+
+  After Commit C sets `wire_shm_machinery=true` always, native
+  dispatch in pure-native binaries (`tiger-web start` without a
+  sidecar, native sim tests) enters the SHM branch.
+  `sidecar_connections_ready` is `.{false} ** sidecar_count` at init
+  and stays false because no sidecar pairs. `find_free_slot` returns
+  null for every dispatch; `try_dispatch` suspends; the suspended-
+  resume loop hits null on every tick → `run_until_response` returns
+  null after max ticks. Matches the symptom exactly (26 tests
+  touching dispatch, all timing out with the same shape).
+
+  This is NOT fixable by adding a third runtime flag —
+  `find_free_slot` itself doesn't know whether the caller is
+  dispatching native or sidecar. The dispatch **kind** is a missing
+  axis, separate from the three already named
+  (`wire_shm_machinery`, `populate_native_routes`,
+  `has_sidecar_handlers`).
+
+  A secondary issue compounds: `slots_max` ALSO mode-switches on
+  `wire_shm_machinery`
+  (`if (App.wire_shm_machinery) SidecarBus.connections_max else
+  constants.pipeline_slots_max`). After Commit C, `main`'s slot
+  count collapses 4 → 1 (sidecar_count=1), and `focus` flips 1 → 4
+  (constants.pipeline_slots_max=4). Both are concurrency-model
+  changes that the flag-drop framing didn't surface.
+
+  A tertiary issue: `main.zig:153` unconditionally calls
+  `wire_sidecar` when `wire_shm_machinery=true`. After Commit C this
+  opens a Unix listener on every `tiger-web start`, even without
+  `--sidecar`. Needs gating on `opts.sidecar != null OR
+  opts.sidecar_argv != null`.
+
+  **Recommendation: split Commit C into three commits, each
+  gates-green.**
+  - **C1 (additive):** Add `kind: enum { native, sidecar }` parameter
+    to `find_free_slot`. `.native` checks only `slot.stage == .idle`.
+    `.sidecar` retains the connections_ready gate. Two call sites:
+    `try_dispatch:679` passes `.native`; `try_dispatch_sidecar:728`
+    passes `.sidecar`. Pure refactor — current `wire_shm_machinery=true`
+    sites are sidecar deployments, so behavior is identical. ~15 LOC.
+  - **C2 (additive):** Collapse `slots_max` to
+    `constants.pipeline_slots_max` unconditionally. Verify focus's
+    test-sidecar still passes (4 slots multiplexed over 1 sidecar
+    connection via `idx % sidecar_count = 0` — needs SHM channel to
+    handle N concurrent in-flight requests; if not, separate fix).
+    ~5 LOC + test verification.
+  - **C3 (the flip):** Drop `-Dsidecar` from `build.zig` and
+    `constants.zig`. `App.wire_shm_machinery =
+    handlers_gen.has_sidecar_handlers or has_workers` (= true today
+    given workers are sidecar-runtime). Gate `main.zig`'s
+    `wire_sidecar` call on user-passed `--sidecar` /
+    `sidecar_argv`. Add `sidecar_bus_wired: bool` runtime flag on
+    Server, gate `tick` SHM steps, `sidecar_any_ready`,
+    `sidecar_any_connection_in_handshake`, `try_dispatch` readiness
+    check, `deinit`. `wire_sidecar` / `wire_sidecar_test` set
+    `sidecar_bus_wired = true`. Comptime SHM fields stay (zero-cost
+    when wired but unused for the SHM channel) but tick paths
+    structurally skip. ~50 LOC.
+
+  Total ~70 LOC, but the design axis (dispatch kind) and slot-vs-
+  connection multiplexing are real decisions worth their own
+  substep, not "just drop the flag." This is the same three-axes
+  lesson from `feedback_substep_24_three_axes_not_one_flag.md`
+  manifesting again at a finer grain.
+
+  **Status:** substep 2.4 still at Commits A + B. Commit C blocked
+  on the C1/C2/C3 design surface above. Recording the diagnosis so
+  the next session has a concrete path, not a TODO.
 - **2026-05-09 (substep 2.3b complete + post-flip TB-shape audit)** —
   Substep 2.3b landed in 7 commits (prep follow-up + 2.3b-1/2/3a/3b/4
   + Q-A revert mid-stream). Net −275 LOC; `sidecar_dispatch.zig`
