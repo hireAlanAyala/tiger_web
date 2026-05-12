@@ -49,12 +49,10 @@ pub fn is_sidecar_operation(comptime op: Operation) bool {
 }
 
 /// True if ANY non-root operation routes to a sidecar runtime per the
-/// manifest. Derived from `is_sidecar_operation` so the manifest is
-/// the single source of truth.
-///
-/// After substep 2.4-C-c, `App.wire_shm_machinery` is `true` in every
-/// binary because this constant is `true` in every binary (workers
-/// are sidecar-runtime). Runtime pairing is opt-in via
+/// manifest. Derived from `is_sidecar_operation` so the manifest is the
+/// single source of truth. Today `true` in every binary (workers are
+/// sidecar-runtime); `App.wire_shm_machinery` aliases this and gates
+/// SHM-transport compilation. Runtime pairing is opt-in via
 /// `Server.sidecar_bus_wired`, set when `wire_sidecar` is called.
 pub const has_sidecar_handlers: bool = blk: {
     @setEvalBranchQuota(10_000);

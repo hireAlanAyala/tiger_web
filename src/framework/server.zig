@@ -18,7 +18,7 @@ const Trace = @import("../trace.zig");
 /// frame, cleared on close. Sidecar dispatch refuses channels with
 /// `ready == false`.
 ///
-/// Design history (substep 2.4-C-b, recorded so we don't relitigate):
+/// Design history (recorded so we don't relitigate):
 ///
 /// First attempt used `IOPSType(SidecarChannel, sidecar_count)` —
 /// TB's canonical "fixed-size resource pool with busy bitset"
@@ -168,14 +168,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     else
         void;
 
-    // Pipeline slot count. After substep 2.4-C-b, slots and channels
-    // are independent: `constants.pipeline_slots_max` sizes the slot
-    // pool; `sidecar_count` sizes the channel array. Sidecar dispatch
-    // records its channel binding on `slot.channel`; native dispatch
-    // leaves it null. When pipeline_slots_max > sidecar_count,
-    // multiple slots may queue for the limited channel set —
-    // `acquire_ready_channel` returns null in that case, and the
-    // caller releases its slot and either suspends or 503s.
+    // Pipeline slot count. Slots and channels are independent pools:
+    // `constants.pipeline_slots_max` sizes the slot pool;
+    // `sidecar_count` sizes the channel array. Sidecar dispatch records
+    // its channel binding on `slot.channel`; native dispatch leaves it
+    // null. When pipeline_slots_max > sidecar_count, multiple slots may
+    // queue for the limited channel set — `acquire_ready_channel`
+    // returns null in that case, and the caller releases its slot and
+    // either suspends or 503s.
     const slots_max: u8 = constants.pipeline_slots_max;
     const StateMachine = App.StateMachineWithType(Storage);
 
@@ -223,9 +223,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// + accessor methods compute slices on demand against the
         /// stable buffer (avoids slice invalidation that would break a
         /// tagged-union storage model).
-        // TODO(2.4): swap `App.wire_shm_machinery` for `App.has_sidecar_handlers`
-        // once substep 2.4 introduces the manifest-derived predicate. The
-        // current build flag is the proxy during the migration window.
         const SidecarSlot = if (App.wire_shm_machinery) struct {
             const sidecar_consts = struct {
                 const msg_mod = @import("../message.zig");
@@ -460,15 +457,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (App.wire_shm_machinery) .{} else {},
         sidecar_bus: SidecarBus = if (App.wire_shm_machinery) undefined else {},
 
-        /// Runtime flag: have we called `wire_sidecar` (or
-        /// `wire_sidecar_test`)? After substep 2.4-C-c, every binary
-        /// is compiled with `App.wire_shm_machinery = true` (the
-        /// build flag is gone), but `shm_bus`, `sidecar_bus`, and
-        /// `worker_dispatch` remain `undefined` until `wire_sidecar`
-        /// initializes them. Tick-side SHM operations and
-        /// readiness probes gate on this flag to stay safe when a
-        /// binary is started without `--sidecar` (no sidecar paired,
-        /// no listener, SHM region never allocated).
+        /// Runtime flag: has `wire_sidecar` (or `wire_sidecar_test`)
+        /// been called? Every binary compiles the SHM machinery
+        /// (`App.wire_shm_machinery = true`), but `shm_bus`,
+        /// `sidecar_bus`, and `worker_dispatch` remain `undefined`
+        /// until `wire_sidecar` initializes them. Tick-side SHM
+        /// operations and readiness probes gate on this flag to stay
+        /// safe when a binary is started without `--sidecar` (no
+        /// sidecar paired, no listener, SHM region never allocated).
         sidecar_bus_wired: bool = false,
 
         /// Per-sidecar-connection transport state. Plain fixed-size
@@ -677,13 +673,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // op, then fork on whether the op has a Zig handler (native)
             // or routes to a sidecar runtime.
             //
-            // TB-shape per-kind dispatch (substep 2.4-C-b): native and
-            // sidecar each have their own helper function with explicit
-            // resource acquisition. Sidecar dispatch acquires a channel
-            // from the channel pool; native dispatch acquires only a
-            // slot. The readiness gate that used to live at the top of
-            // this function now lives inside `dispatch_sidecar` — native
-            // dispatch is unaffected by sidecar-pairing state.
+            // Per-kind dispatch: native and sidecar each have their own
+            // helper function with explicit resource acquisition.
+            // Sidecar dispatch acquires a channel from the channel pool;
+            // native dispatch acquires only a slot. The readiness gate
+            // lives inside `dispatch_sidecar` — native dispatch is
+            // unaffected by sidecar-pairing state.
             assert(conn.recv_pos > 0);
             const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
                 .complete => |p| p,
@@ -1920,12 +1915,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// "sidecar not connected" case is handled in process_inbox
         /// before the pipeline starts.)
         fn commit_route(server: *Server, slot: *PipelineSlot) bool {
-            // Per-op fork in `try_dispatch` (substep 2.4 Commit A)
-            // routes sidecar-runtime ops through `try_dispatch_sidecar`
-            // before they ever reach this function. Slots that arrive
-            // at `.route` are guaranteed native by construction; the
-            // previous `if (wire_shm_machinery) unreachable` guard is
-            // now redundant.
+            // Per-op fork in `try_dispatch` routes sidecar-runtime ops
+            // through `dispatch_sidecar` before they reach this
+            // function. Slots that arrive at `.route` are guaranteed
+            // native by construction.
             assert(slot.stage == .route);
             assert(slot.msg == null); // route hasn't produced one yet
             const conn = slot.connection orelse return false;
@@ -3106,7 +3099,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     => unreachable, // inline stages — never persisted across the close callback
                 }
             }
-
         }
 
         /// Terminate a specific sidecar bus connection. on_close will

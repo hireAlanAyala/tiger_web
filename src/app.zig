@@ -229,20 +229,22 @@ pub fn StateMachineWithType(comptime StorageParam: type) type {
 pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 
 // =====================================================================
-// Deployment axes (post substep 2.4-C).
+// Deployment axes.
 //
-// Two comptime axes survive after the `-Dsidecar` drop:
+// Two comptime axes:
 //
 //   1. wire_shm_machinery   — does this binary compile in the SHM
-//                              transport plumbing? After C-c, true
-//                              everywhere — the manifest has at least one
-//                              sidecar-runtime op (workers) in every
+//                              transport plumbing? True everywhere
+//                              today because the manifest declares
+//                              sidecar-runtime ops (workers) in every
 //                              binary. Kept as a `const` rather than
-//                              inlining `true` so the comptime gates in
-//                              server.zig stay readable.
-//   2. populate_native_routes — is `routes.generated.zig.routes` non-empty
-//                                (1-RT path available)? Alias of
-//                                `!build_options.skip_native_routes`.
+//                              inlining `true` so the comptime gates
+//                              in server.zig stay grep-friendly and so
+//                              a future binary with no sidecar handlers
+//                              AND no workers can opt out.
+//   2. populate_native_routes — is `routes.generated.zig.routes`
+//                                non-empty (1-RT path available)? Alias
+//                                of `!build_options.skip_native_routes`.
 //
 // Runtime axis (not comptime):
 //
@@ -252,18 +254,14 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 //     `focus` and `sidecar-sim` always pair a sidecar.
 // =====================================================================
 
-/// Axis 1: does this binary compile in the SHM transport plumbing
-/// (`shm_bus`, `worker_dispatch`, `sidecar_bus`)? After substep 2.4-C-c,
-/// true everywhere — the manifest declares sidecar-runtime ops (workers)
-/// in every binary. Kept as a named constant rather than inlined `true`
-/// so the comptime gates in `server.zig` stay grep-friendly and so a
-/// future binary with no sidecar handlers AND no workers can opt out
-/// by deriving this from `handlers_gen.has_sidecar_handlers`.
+/// Does this binary compile in the SHM transport plumbing (`shm_bus`,
+/// `worker_dispatch`, `sidecar_bus`)? True everywhere today — the
+/// manifest declares sidecar-runtime ops (workers) in every binary.
 pub const wire_shm_machinery: bool = true;
 
-/// Axis 2: is the native route table populated (1-RT fast path
-/// available)? Today an alias of `!build_options.skip_native_routes`;
-/// in the future, derives from `routes.generated.zig.routes.len > 0`.
+/// Is the native route table populated (1-RT fast path available)?
+/// Alias of `!build_options.skip_native_routes`; future evolution
+/// could derive from `routes.generated.zig.routes.len > 0`.
 pub const populate_native_routes: bool =
     !@import("build_options").skip_native_routes;
 
@@ -277,41 +275,24 @@ pub const populate_native_routes: bool =
 /// for that binary and never touch SHM, defeating the test.
 ///
 /// When this flag is true, the framework's dispatch entry
-/// (`server.try_dispatch`) short-circuits to `try_dispatch_sidecar`
+/// (`server.try_dispatch`) short-circuits to `dispatch_sidecar`
 /// for every request, regardless of which handler is registered for
 /// the op. Only `sidecar-sim` sets this — `main` and `focus` leave
-/// it at false (they get the per-op fork below).
-///
-/// This flag is the minimum scope needed to keep sidecar-sim's SHM
-/// coverage working while substep 2.4 introduces per-op dispatch.
-/// It will be removed once sidecar-sim either grows its own
-/// sidecar-only manifest (Step 5 option (b) in the substep 2.4
-/// update log) or is split from the production dispatch path.
+/// it at false.
 pub const sim_force_sidecar_dispatch: bool =
     @import("build_options").sim_force_sidecar_dispatch;
 
 comptime {
-    // After substep 2.4-C-c the `-Dsidecar` build flag is gone:
-    // `wire_shm_machinery` is now `true` everywhere because the manifest
-    // declares sidecar-runtime ops (workers) in every binary. Whether a
-    // sidecar is actually paired at runtime is governed by
-    // `Server.sidecar_bus_wired`, set when `main.zig` calls
-    // `wire_sidecar` (gated on user-passed `--sidecar`).
-    //
     // Keep `has_sidecar_handlers` reachable so a future binary with no
     // sidecar handlers AND no workers can flip `wire_shm_machinery` to
     // `has_sidecar_handlers` and dead-strip the SHM machinery.
     _ = @import("generated/handlers.generated.zig").has_sidecar_handlers;
 }
-/// Resolve the Handlers type. After substep 2.4 Commit B: always
-/// returns the native `HandlersType(StorageParam)`. Sidecar deployments
-/// (focus, sidecar-sim with `sim_force_sidecar_dispatch`) compile the
-/// native handlers but never invoke them — `try_dispatch`'s per-op
-/// fork routes sidecar requests through the SHM transport directly.
-/// The `SidecarHandlersStub` that previously stood in for sidecar
-/// builds was removed: the per-op fork makes the stub's `unreachable`
-/// methods structurally unreachable, and dropping the stub eliminates
-/// the type-bifurcation between deployments.
+/// Resolve the Handlers type. Always returns the native
+/// `HandlersType(StorageParam)`. Sidecar deployments (focus,
+/// sidecar-sim with `sim_force_sidecar_dispatch`) compile the native
+/// handlers but never invoke them — `try_dispatch`'s per-op fork
+/// routes sidecar requests through the SHM transport directly.
 pub fn HandlersForType(comptime StorageParam: type, comptime IOParam: type) type {
     _ = IOParam;
     const H = HandlersType(StorageParam);

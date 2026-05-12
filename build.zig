@@ -246,11 +246,11 @@ pub fn build(b: *std.Build) void {
     });
 
     // --- Build options ---
-    // -Dsidecar was dropped in substep 2.4-C-c. wire_shm_machinery is
-    // now manifest-derived (true everywhere — workers are sidecar-runtime
-    // in every binary). Whether a sidecar is actually paired at runtime
-    // is determined by main.zig's `wire_sidecar` gate on the user-passed
-    // `--sidecar` CLI arg, observed via Server.sidecar_bus_wired.
+    // `App.wire_shm_machinery` is manifest-derived (true everywhere
+    // today — workers are sidecar-runtime in every binary). Whether a
+    // sidecar is actually paired at runtime is determined by
+    // `main.zig`'s `wire_sidecar` gate on the user-passed `--sidecar`
+    // CLI arg, observed via `Server.sidecar_bus_wired`.
     const sidecar_count: u8 = b.option(
         u8,
         "sidecar-count",
