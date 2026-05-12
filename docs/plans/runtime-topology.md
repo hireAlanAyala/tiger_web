@@ -1702,6 +1702,62 @@ requires; don't restate build-time facts.
 
 ## Update log
 
+- **2026-05-12 (substep 2.4-C complete: slot/channel split + flag drop)** —
+  All four sub-commits landed:
+  - C-a (7eba93d + 98198d4): `SidecarChannel` struct + channel array
+    introduced as a parallel mirror of `sidecar_connections_ready[]`.
+    Pair-assertions at the two read sites under `constants.verify`
+    enforce the mirror invariant. Sole purpose: validate the type
+    design before consumer code depends on it.
+  - C-b (57c5b82 + bda8d7f): the irreducible dispatch flip.
+    `PipelineSlot.channel: ?*SidecarChannel` records the slot↔channel
+    binding for sidecar dispatch. `try_dispatch` becomes a per-kind
+    fork (`switch (runtime_for_op(op))` → `dispatch_native(conn)` or
+    `dispatch_sidecar(conn)`). `find_free_slot` deleted along with
+    its mode-switch on `wire_shm_machinery`; replaced by
+    `acquire_idle_slot` + `acquire_ready_channel`. `slots_max`
+    collapses to `constants.pipeline_slots_max`. Follow-up (bda8d7f)
+    drops `IOPSType` for the channel pool (wrong primitive for
+    persistent state — clobbers items on release) in favor of a
+    plain array; occupancy derives from `pipeline_slots[*].channel`
+    scan, uniqueness encoded in `server.invariants()` under
+    `constants.verify`. Doc on `SidecarChannel` records the design
+    journey (what we tried, why it didn't stick).
+  - C-c (8149ffb): drops `-Dsidecar` from `build.zig`,
+    `sidecar_enabled` from `constants.zig`, sets
+    `App.wire_shm_machinery = true` (kept as named constant for
+    grep-ability and future opt-out). Adds runtime
+    `Server.sidecar_bus_wired` flag, set in `wire_sidecar` /
+    `wire_sidecar_test`; gates all tick-side SHM ops + readiness
+    probes + deinit. `main.zig` gates `wire_sidecar` on user-passed
+    `--sidecar` / `--sidecar-argv`. First test run after the flag
+    drop failed 18 sim tests on body-content mismatches — traced to
+    `commit_render`'s `if (App.wire_shm_machinery) return
+    commit_render_sidecar(slot)` (same bug pattern as the original
+    `find_free_slot`, just at the render stage). Fixed the same way:
+    fork on `slot.channel != null` (per-slot kind indicator), not
+    on the build flag.
+  - C-d (this entry): audit pass. CLAUDE.md architecture section
+    updated to describe the slot/channel-pair-pool model.
+    `feedback_find_free_slot_dispatch_kind_is_a_missing_axis` memory
+    entry generalized to capture that the bug pattern recurs at
+    every dispatch fork site, not just `find_free_slot`. No
+    benchmark regressions (`zig build bench`: get_product 9.6μs,
+    list_products 63μs, update_product 16μs, route_match 3.9μs —
+    same envelope as pre-substep). 70 `if (App.wire_shm_machinery)`
+    sites remain in `server.zig` but all evaluate true; left as
+    seams for any future binary with no sidecar handlers AND no
+    workers (would flip `wire_shm_machinery` to
+    `has_sidecar_handlers` and dead-strip the SHM machinery).
+
+  Net diff across substep 2.4-C: ~−15 LOC for net-delete despite
+  adding a new type (`SidecarChannel`), runtime gating flag, and
+  invariant assertions. The build flag drop and the deletions of
+  `find_free_slot`, `sidecar_connections_ready[N]`,
+  `handlers[N].connection_index`, `next_slot`, `idx % sidecar_count`
+  pinning, and the IOPSType-divergence-rationalization comment
+  outweighed the additions.
+
 - **2026-05-10 (substep 2.4 axis-vocabulary work landed)** —
   Three commits implement the three-axes split surfaced in the
   2026-05-09 complexity analysis:

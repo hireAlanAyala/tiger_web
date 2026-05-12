@@ -170,6 +170,35 @@ Per-slot pipeline state machine drives both transports through
 
 Native commit handles storage, auth, WAL. Sidecar provides HTML.
 
+**Slot/channel pools (substep 2.4-C).** Two independent fixed-size pools
+back the dispatcher:
+
+- `pipeline_slots: [pipeline_slots_max]PipelineSlot` — request state
+  machines. `acquire_idle_slot` picks the first `.idle` slot; release
+  is implicit when `pipeline_reset` sets the slot back to `.idle`.
+- `sidecar_channels: [sidecar_count]SidecarChannel` — per-Unix-socket
+  transport state, one channel per sidecar process the supervisor
+  spawned. Each carries a `ready` flag (READY-handshake state).
+  Occupancy is derived by scanning `pipeline_slots` for matching
+  `slot.channel` pointers — no parallel busy bitset.
+
+`try_dispatch` forks by per-op kind (`switch (runtime_for_op(op))`):
+
+- `.native` → `dispatch_native(conn)` acquires only a slot; channel
+  stays null.
+- `.sidecar` → `dispatch_sidecar(conn)` acquires a slot **and** a
+  ready channel, stores the channel on `slot.channel`. On channel
+  close (`sidecar_on_close`), slots whose `slot.channel` matches the
+  closing channel get cancelled.
+
+The build flag `-Dsidecar` is gone. `App.wire_shm_machinery` is
+`true` in every binary because the manifest declares sidecar-runtime
+ops (workers) everywhere. Whether a sidecar is actually paired is a
+**runtime** fact: `Server.sidecar_bus_wired`, set when `main.zig`
+calls `wire_sidecar` (gated on user-passed `--sidecar`). Tick-side
+SHM operations short-circuit on `!sidecar_bus_wired`, so pure
+`tiger-web start` runs without ever opening a SHM region.
+
 ### Sidecar files
 
 | File | Role |
