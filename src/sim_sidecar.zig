@@ -375,7 +375,7 @@ const TestHarness = struct {
     fn standby_ready(h: *TestHarness) bool {
         // Standby is ready when its slot has completed READY.
         // It won't be active (primary was first).
-        return h.server.sidecar_channels.items[1].ready;
+        return h.server.sidecar_channels[1].ready;
     }
 
     fn sidecar_connected(h: *TestHarness) bool {
@@ -1264,7 +1264,7 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
     // Deterministic regression for the race where:
     //   - Sidecar Unix socket has been accepted (Connection.state == .connected)
     //   - READY frame has NOT yet been processed
-    //     (server.sidecar_channels.items[0].ready == false)
+    //     (server.sidecar_channels[0].ready == false)
     //   - An HTTP request arrives and reaches try_dispatch.
     //
     // Pre-fix, try_dispatch returned 503 because sidecar_any_ready()
