@@ -8,6 +8,23 @@ const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
+const IOPSType = @import("iops.zig").IOPSType;
+
+/// Per-sidecar-connection transport state — the "channel" half of
+/// the slot/channel split in substep 2.4-C. Today this only carries
+/// the READY-handshake flag; substep C-b moves the SHM client and
+/// in-flight tracking off `handlers[idx]` and into this struct.
+///
+/// One channel per sidecar Unix-socket connection. Acquired from
+/// `Server.sidecar_channels` (an `IOPSType` pool, TB pattern from
+/// `tigerbeetle/src/vsr/journal.zig:250-266`) by sidecar dispatch;
+/// not used by native dispatch. C-a mirrors today's
+/// `sidecar_connections_ready[i]` writes into `channels.items[i].ready`
+/// so both sources of truth coexist for one commit — validates the
+/// type design before consumer code (substep C-c) depends on it.
+pub const SidecarChannel = struct {
+    ready: bool = false,
+};
 
 /// The server orchestrator, parameterized on the App, IO, and Storage types.
 /// In production, IO is the real epoll-based implementation and Storage is SqliteStorage.
@@ -423,6 +440,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             void = if (App.wire_shm_machinery)
             .{false} ** App.sidecar_count
         else {},
+
+        /// Per-sidecar-connection transport state pool. Substep 2.4-C-a:
+        /// allocated as a parallel mirror of `sidecar_connections_ready`.
+        /// Writes to `[i].ready` happen at the same two sites that touch
+        /// `sidecar_connections_ready[i]` (READY handshake + close). No
+        /// consumer reads from this yet — substep C-b moves SHM-client
+        /// ownership in, substep C-c switches dispatch to read from here,
+        /// substep C-d deletes the parallel bool array.
+        sidecar_channels: if (App.wire_shm_machinery)
+            IOPSType(SidecarChannel, App.sidecar_count)
+        else
+            void = if (App.wire_shm_machinery) .{} else {},
 
         /// Whether any sidecar connection is ready.
         ///
@@ -2934,6 +2963,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return;
                 }
                 server.sidecar_connections_ready[connection_index] = true;
+                // Substep 2.4-C-a mirror: parallel write into the
+                // channel pool. Consumers still read the bool array;
+                // C-c flips reads to here, C-d deletes the array.
+                server.sidecar_channels.items[connection_index].ready = true;
                 log.info(
                     "sidecar: slot {d} ready (version={d})",
                     .{ connection_index, ready.version },
@@ -2974,6 +3007,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             );
 
             server.sidecar_connections_ready[connection_index] = false;
+            // Substep 2.4-C-a mirror: see READY handshake site for context.
+            server.sidecar_channels.items[connection_index].ready = false;
 
             // Slot-based recovery. Only cross-tick stall stages can
             // be observed here (the in-line stages .route, .prefetch,
