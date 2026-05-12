@@ -10,19 +10,15 @@ const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
 const IOPSType = @import("iops.zig").IOPSType;
 
-/// Per-sidecar-connection transport state — the "channel" half of
-/// the slot/channel split in substep 2.4-C. Today this only carries
-/// the READY-handshake flag; substep C-b moves the SHM client and
-/// in-flight tracking off `handlers[idx]` and into this struct.
+/// Per-sidecar-connection transport state. One channel per sidecar
+/// Unix-socket connection; held in the server's `sidecar_channels`
+/// `IOPSType` pool. Acquired by sidecar dispatch, untouched by
+/// native dispatch.
 ///
-/// One channel per sidecar Unix-socket connection. Acquired from
-/// `Server.sidecar_channels` (an `IOPSType` pool, TB pattern from
-/// `tigerbeetle/src/vsr/journal.zig:250-266`) by sidecar dispatch;
-/// not used by native dispatch. C-a mirrors today's
-/// `sidecar_connections_ready[i]` writes into `channels.items[i].ready`
-/// so both sources of truth coexist for one commit — validates the
-/// type design before consumer code (substep C-c) depends on it.
-pub const SidecarChannel = struct {
+/// `ready` reflects READY-handshake state: set true on a valid READY
+/// frame, cleared on close. Sidecar dispatch refuses channels with
+/// `ready == false`.
+const SidecarChannel = struct {
     ready: bool = false,
 };
 
@@ -441,13 +437,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             .{false} ** App.sidecar_count
         else {},
 
-        /// Per-sidecar-connection transport state pool. Substep 2.4-C-a:
-        /// allocated as a parallel mirror of `sidecar_connections_ready`.
-        /// Writes to `[i].ready` happen at the same two sites that touch
-        /// `sidecar_connections_ready[i]` (READY handshake + close). No
-        /// consumer reads from this yet — substep C-b moves SHM-client
-        /// ownership in, substep C-c switches dispatch to read from here,
-        /// substep C-d deletes the parallel bool array.
+        /// Per-sidecar-connection transport state pool. One channel per
+        /// Unix-socket connection; `channels.items[i]` corresponds to
+        /// `sidecar_bus.connections[i]`. Sidecar dispatch acquires a
+        /// channel from this pool alongside a pipeline slot.
+        ///
+        /// Currently writes shadow `sidecar_connections_ready[i]`; the
+        /// bool array still drives reads. The slot/channel split
+        /// (`docs/plans/runtime-topology.md` substep 2.4-C) flips reads
+        /// to this pool and removes the parallel array.
         sidecar_channels: if (App.wire_shm_machinery)
             IOPSType(SidecarChannel, App.sidecar_count)
         else
@@ -473,7 +471,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             comptime assert(App.sidecar_count > 0 or !App.wire_shm_machinery);
             if (!App.wire_shm_machinery) return false;
             if (!server.shm_bus.ready) return false;
-            for (server.sidecar_connections_ready) |ready| {
+            for (server.sidecar_connections_ready, 0..) |ready, i| {
+                // Mirror pair-assertion: sidecar_channels.items[i].ready
+                // must agree with the bool array until C-d deletes the
+                // array. Catches a missed write site if one slips in.
+                if (constants.verify) {
+                    assert(server.sidecar_channels.items[i].ready == ready);
+                }
                 if (ready) return true;
             }
             return false;
@@ -495,6 +499,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             comptime assert(App.sidecar_count > 0 or !App.wire_shm_machinery);
             if (!App.wire_shm_machinery) return false;
             for (0..App.sidecar_count) |i| {
+                // Mirror pair-assertion — see sidecar_any_ready.
+                if (constants.verify) {
+                    assert(server.sidecar_channels.items[i].ready ==
+                        server.sidecar_connections_ready[i]);
+                }
                 if (server.sidecar_connections_ready[i]) continue;
                 if (server.sidecar_bus.connections[i].state == .connected) return true;
             }
