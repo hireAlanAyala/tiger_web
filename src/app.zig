@@ -76,17 +76,9 @@ pub var fault_busy_ratio: PRNG.Ratio = PRNG.Ratio.zero();
 // =====================================================================
 
 /// Native handler dispatch — zero-size struct, all state external.
-/// Instance methods take `self` for interface consistency with
-/// SidecarHandlersType (which has fields). Native self is unused.
+/// Instance methods take `self` for interface consistency.
 pub fn HandlersType(comptime StorageParam: type) type {
     return struct {
-        // `connection_index` is set by the server when SHM machinery is
-        // wired (one byte per slot — 4 bytes total at default
-        // pipeline_slots=4). Used for routing sidecar CALLs to the
-        // paired sidecar process. For pure-native deployments the
-        // field is unused but pays minimal memory cost.
-        connection_index: u8 = 0,
-
         pub const Cache = PrefetchCache;
         pub const FwCtx = @import("framework/handler.zig")
             .FrameworkCtxType(message.PrefetchIdentity);
