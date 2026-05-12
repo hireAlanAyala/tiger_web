@@ -1358,7 +1358,7 @@ const DeadFilesDetector = struct {
     fn is_entry_point(file: FileName) bool {
         // Tiger-web entry points. Departs from TB's list — we don't
         // ship multiversion/jni/node bindings, but we do have:
-        //   - focus.zig at repo root (CLI shell)
+        //   - cli.zig at repo root (CLI shell — focus subcommands)
         //   - tiger_web.zig vsr-style module hub (re-export only)
         //   - sim.zig / sim_sidecar.zig / fuzz_tests.zig (test entry points
         //     run via `zig build test`, not @import'd)
@@ -1369,7 +1369,7 @@ const DeadFilesDetector = struct {
         //   - build.zig (Zig build script convention).
         const entry_points: []const []const u8 = &.{
             "build.zig",
-            "focus.zig",
+            "cli.zig",
             "tiger_web.zig",
             "tiger_unit_tests.zig",
             "main.zig",

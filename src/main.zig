@@ -81,7 +81,7 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
     };
 }
 
-/// Server configuration — passed by main or focus.zig.
+/// Server configuration — passed by main or cli.zig.
 /// No process args, no global state, no exit calls.
 pub const ServerOptions = struct {
     port: u16 = 3000,
@@ -93,10 +93,10 @@ pub const ServerOptions = struct {
     trace: bool = false,
     trace_max: ?[]const u8 = null,
     /// If non-null, the server stores the actual bound port here after listen.
-    /// Used by focus.zig to read the port from the server thread.
+    /// Used by cli.zig to read the port from the server thread.
     port_signal: ?*std.atomic.Value(u16) = null,
     /// If non-null, set to true after server init completes (SHM created, ready to serve).
-    /// Used by focus.zig to wait for the server thread to finish init.
+    /// Used by cli.zig to wait for the server thread to finish init.
     ready_signal: ?*std.atomic.Value(bool) = null,
     /// Suppress info-level logs. Only warn/err shown.
     /// Used by focus dev to avoid server noise in the dev output.
@@ -104,7 +104,7 @@ pub const ServerOptions = struct {
 };
 
 /// Run the server. Returns errors instead of calling process.exit.
-/// Callable from main.zig (standalone) and focus.zig (embedded).
+/// Callable from main.zig (standalone) and cli.zig (embedded).
 /// Blocks indefinitely in the event loop until the process is killed.
 pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const secret_key = try validate_config_opts(opts);
@@ -161,7 +161,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         try server.wire_sidecar(allocator, sidecar_path);
     }
 
-    // Signal readiness to focus.zig (server init complete, SHM created).
+    // Signal readiness to cli.zig (server init complete, SHM created).
     if (opts.ready_signal) |signal| signal.store(true, .release);
 
     if (opts.sidecar_argv) |argv| {

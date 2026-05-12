@@ -929,7 +929,7 @@ fn scan_file_content(
     return errors;
 }
 
-/// Options for the scanner — used both by main() and by in-process callers (focus.zig).
+/// Options for the scanner — used both by main() and by in-process callers (cli.zig).
 pub const ScanOptions = struct {
     scan_dir: []const u8,
     manifest_path: ?[]const u8 = null,
@@ -975,7 +975,7 @@ pub fn main() !void {
 }
 
 /// Run the annotation scanner with the given options.
-/// Callable in-process from focus.zig (no process args dependency).
+/// Callable in-process from cli.zig (no process args dependency).
 pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     const scan_dir = opts.scan_dir;
     const manifest_path = opts.manifest_path;

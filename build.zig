@@ -408,7 +408,7 @@ pub fn build(b: *std.Build) void {
     const native_addon_step = build_native_addon(b);
 
     // tiger_web module — public API root for binaries that live outside
-    // src/ (focus.zig at repo root, because @embedFile of packages/* +
+    // src/ (cli.zig at repo root, because @embedFile of packages/* +
     // templates/* requires it inside Zig's package boundary). Same pattern
     // as TigerBeetle's `vsr` module rooted at `src/vsr.zig` and hoisted to
     // `build()` for sharing across artifacts.
@@ -764,7 +764,7 @@ fn build_focus(
 ) void {
     const focus_exe = b.addExecutable(.{
         .name = "focus",
-        .root_source_file = b.path("focus.zig"),
+        .root_source_file = b.path("cli.zig"),
         .target = options.target,
         .optimize = options.optimize,
     });
