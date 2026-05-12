@@ -1444,35 +1444,48 @@ ready-state churn becomes a bottleneck — not today.)
    for one commit. No dispatch changes yet. Gates green by construction
    (additive). Validates the type design before consumer code depends
    on it.
-2. **C-b: Migrate SHM-client ownership from `handlers[i]` to
-   `sidecar_channels.items[i]`.** Move the SHM-client field. Update
-   all `server.handlers[i].shm_client` references to
-   `server.sidecar_channels.items[i].shm_client`. Keep
-   `find_free_slot`'s SHM branch reading `sidecar_channels.items[i].ready`
-   (mirrored in C-a) so old logic still works. Gates green. The slot/
-   channel binding is now structurally separable, even though dispatch
-   still treats them as pinned.
-3. **C-c: Introduce per-kind dispatch + acquire functions.** Add
-   `dispatch_native(slot)`, `dispatch_sidecar(slot, channel)`,
-   `acquire_ready_channel()`. Rewrite `try_dispatch` as the
-   `switch (runtime_for_op(op))` form above. `find_free_slot` is
-   replaced by `pipeline_slots.acquire()` at native call sites and
-   `pipeline_slots.acquire() + acquire_ready_channel()` at sidecar
-   call sites. **This is the irreducible flip** — the dispatch
-   model changes in one commit. Delete `find_free_slot`,
-   `sidecar_connections_ready[N]` array, `handlers[N]` array,
-   `idx % sidecar_count` pinning. Native sim tests pass because
-   they never need a channel; sidecar-sim tests pass because
+   **(Originally planned C-b — "migrate SHM-client ownership from
+   `handlers[i]` to `sidecar_channels.items[i]`" — struck mid-substep
+   after discovering `handlers[i]` doesn't own SHM transport state.
+   `HandlersType` in `src/app.zig:81` is a zero-size struct with one
+   field, `connection_index: u8`, used as a slot↔sidecar-Unix-connection
+   binding by exactly one call site (`sidecar_on_close` recovery loop).
+   `send_call` in `sidecar_dispatch.zig:74` already hard-codes 0 for
+   the SHM data plane — there's no per-handler SHM client. The
+   originally-planned C-b would have been a 20-LOC mirror of a 1-byte
+   field whose only consumer dies in the next commit. TB rule: don't
+   ship known-throwaway code. Folded the work into the dispatch flip.
+   Renumbered C-c→C-b, C-d→C-c, C-e→C-d.)**
+2. **C-b: Introduce per-kind dispatch + acquire functions
+   (irreducible flip).** Add `slot.channel: ?*SidecarChannel = null`
+   field. Add `dispatch_native(slot)`, `dispatch_sidecar(slot, channel)`,
+   `acquire_ready_channel()`, `release_channel(channel)`. Rewrite
+   `try_dispatch` as the `switch (runtime_for_op(op))` form above.
+   `find_free_slot` is replaced by `pipeline_slots.acquire()` at
+   native call sites and `pipeline_slots.acquire() + acquire_ready_
+   channel()` at sidecar call sites. Delete `find_free_slot`,
+   `handlers[N].connection_index` field (and its writes at
+   `wire_connections` / `wire_sidecar_test`), `idx % sidecar_count`
+   pinning. Switch `sidecar_on_close` to walk `pipeline_slots` for
+   matching `slot.channel` references. The
+   `sidecar_connections_ready[N]` array stays put for one more commit
+   — readers can flip to `sidecar_channels.items[i].ready` in this
+   commit (already mirrored since C-a), but the field itself is
+   deleted in C-c alongside the build-flag drop to keep this commit
+   focused on dispatch shape. Native sim tests pass because they
+   never need a channel; sidecar-sim tests pass because
    `wire_sidecar_test` flips `ready=true` on channels.
-4. **C-d: Drop `-Dsidecar` + the `wire_shm_machinery` axis.**
+3. **C-c: Drop `-Dsidecar` + the `wire_shm_machinery` axis.**
    `build.zig` loses the option + the field in three configs.
    `constants.zig` loses `sidecar_enabled`. `app.zig` loses
    `wire_shm_machinery`. All `comptime assert(App.wire_shm_machinery)`
    guards in `server.zig` swap to `assert(slot.channel != null)` at
-   their respective call sites. `main.zig:153` gates `wire_sidecar`
-   on `opts.sidecar != null or opts.sidecar_argv != null`. Pure
-   cleanup at this point; behavior is already correct from C-c.
-5. **C-e: Audit-pass + memory update.** Grep for stragglers
+   their respective call sites. Delete the now-dead
+   `sidecar_connections_ready[N]` array (pair-assert mirror from
+   C-a was the bridge). `main.zig:153` gates `wire_sidecar` on
+   `opts.sidecar != null or opts.sidecar_argv != null`. Pure
+   cleanup at this point; behavior is already correct from C-b.
+4. **C-d: Audit-pass + memory update.** Grep for stragglers
    (`wire_shm_machinery`, `sidecar_enabled`, `find_free_slot`,
    `sidecar_connections_ready`, `idx % sidecar_count`). Update
    `CLAUDE.md`'s architecture description (the slot/channel pair-
