@@ -1255,6 +1255,309 @@ explicit `reset(slot)` method that:
   separate mechanism — encode this as the assert, not as prose.
 - Gates: all four green.
 
+**Substep 2.4-C — slot/channel split via `IOPSType` (TB-1:1)** (~2-3 days)
+
+Replaces the C1/C2/C3 split proposed in the 2026-05-12 plan-update.
+That split was workaround-shaped — it parameterized `find_free_slot`
+with a `kind` argument and collapsed `slots_max`, but kept the
+structural conflation of "in-flight request state" and "sidecar
+transport binding" inside `PipelineSlot`. Audit against TB
+(`vsr/journal.zig:250-266`, `iops.zig`, `message_pool.zig`) found
+the conflation IS the bug; the kind-axis confusion in `find_free_slot`
+is downstream of it. TB unambiguously splits distinct resources into
+distinct `IOPSType` pools, with per-pool acquisition at call sites.
+
+This substep ports that pattern. The flag-drop (`-Dsidecar` removal,
+`wire_shm_machinery` evaporation) falls out as a side effect once
+the resource model is right.
+
+**Why this is the right primitive (not a workaround):**
+
+- The conflation: `PipelineSlot` today bundles two resources with
+  different cardinalities (`pipeline_slots_max` vs `sidecar_count`),
+  different lifetimes (request-scoped vs sidecar-process-scoped),
+  and different applicability (native dispatch needs only one of
+  them). The `handlers[idx]` array's `idx % sidecar_count` pinning
+  at `src/framework/server.zig:1648` is the smoking gun — index-
+  space mapping between resources that should be acquired
+  independently.
+- TB-shape: `vsr/journal.zig:250-266` has two `IOPSType` pools
+  (`reads`, `writes`) — distinct types, distinct sizes, no shared
+  acquisition function. Callers do `journal.reads.acquire().?` —
+  they already know which pool they need because they know what
+  work they're doing. Push-ifs-up made into a primitive.
+- `wire_shm_machinery` is a build flag asking a runtime question.
+  After the split, the compile-time question ("is the sidecar
+  dispatch path present?") is answered by the manifest
+  (`has_sidecar_handlers = true` everywhere today), and the runtime
+  question ("are channels available?") is answered by
+  `channels.available() > 0`. No flag bridging the two.
+
+**Primitive port (gates-green prerequisite, landed):**
+
+- `src/framework/iops.zig` — `cp` of `tigerbeetle@HEAD:src/iops.zig`,
+  byte-identical (134 lines, `diff -q` silent). Wired into
+  `src/tiger_unit_tests.zig` so TB's `test "IOPS"` block runs.
+  Dependency `stdx.BitSetType` was already byte-identical. (Commit
+  86e25d2.)
+
+**Type design:**
+
+```zig
+// src/framework/server.zig — new types
+const PipelineSlot = struct {
+    stage: CommitStage,
+    connection: ?*Connection,
+    // Buffers (stage-encoded validity, per substep 2.3b convention):
+    route_buf: [route_buf_max]u8,
+    route_buf_offset: u32,
+    route_buf_len: u32,
+    handle_buf: [handle_buf_max]u8,
+    handle_buf_offset: u32,
+    handle_buf_len: u32,
+    // Channel reference held during sidecar dispatch; null for native.
+    // Released back to server.sidecar_channels on completion.
+    channel: ?*SidecarChannel = null,
+    pending_since: u64 = 0,
+    // suspended-queue intrusive list pointers, etc.
+};
+
+const SidecarChannel = struct {
+    // SHM client wired to ONE sidecar Unix-socket connection.
+    shm_client: ShmClient,
+    // READY handshake state — replaces server.sidecar_connections_ready[i].
+    ready: bool = false,
+    // Per-channel in-flight tracking (was implicit via slot index pinning).
+    inflight_call_id: ?u64 = null,
+};
+
+// Server fields:
+pipeline_slots:   IOPSType(PipelineSlot,   constants.pipeline_slots_max),
+sidecar_channels: IOPSType(SidecarChannel, constants.sidecar_count),
+```
+
+Notes:
+
+- `PipelineSlot` becomes uniform. No `SidecarSlot = if (wire_shm_machinery)
+  struct ...` conditional. The `channel: ?*SidecarChannel` field
+  encodes binding at acquisition time, not at field-declaration time.
+- `SidecarChannel` absorbs `sidecar_bus.connections[i].ready`,
+  `handlers[i].shm_client`, and the per-channel in-flight bookkeeping
+  that today's `Handlers` struct holds implicitly. The `handlers[N]`
+  array dissolves.
+- `sidecar_count` becomes the channel-pool size. When zero (future
+  hypothetical pure-native binary with no workers and no sidecar
+  handlers), `sidecar_channels` is a zero-sized `IOPSType` — code
+  compiles, `.acquire()` returns null deterministically.
+
+**Dispatch becomes push-ifs-up:**
+
+```zig
+fn try_dispatch(server: *Server, conn: *Connection) void {
+    // ... readiness/handshake checks, parse HTTP, native_route lookup ...
+    const op = parsed_op;
+    switch (handlers_gen.runtime_for_op(op)) {
+        .native => {
+            const slot = server.pipeline_slots.acquire() orelse
+                return server.suspend_connection(conn);
+            slot.connection = conn;
+            slot.stage = .route;
+            server.dispatch_native(slot);
+        },
+        .sidecar => {
+            const slot = server.pipeline_slots.acquire() orelse
+                return server.suspend_connection(conn);
+            const channel = server.acquire_ready_channel() orelse {
+                server.pipeline_slots.release(slot);
+                return server.suspend_or_503(conn);
+            };
+            slot.connection = conn;
+            slot.channel = channel;
+            slot.stage = .route;
+            server.dispatch_sidecar(slot, channel);
+        },
+    }
+}
+```
+
+`acquire_ready_channel()` is a thin wrapper that iterates
+`sidecar_channels` for the first `ready=true` channel and acquires
+it. (Future: could be a separate `IOPSType` for ready channels if
+ready-state churn becomes a bottleneck — not today.)
+
+**What disappears:**
+
+- `find_free_slot` (mode-switched function at `server.zig:1636`).
+- `server.sidecar_connections_ready: [App.sidecar_count]bool` —
+  absorbed into `SidecarChannel.ready`.
+- `server.handlers: [pipeline_slots_max]Handlers` — SHM-client
+  fields move into `SidecarChannel`; pure-Zig fields move into
+  `PipelineSlot` or become inline at the dispatch call sites.
+- `idx % sidecar_count` pinning everywhere it appears (find_free_slot,
+  sidecar_on_close, possibly others — grep).
+- `slots_max = if (App.wire_shm_machinery) SidecarBus.connections_max
+  else constants.pipeline_slots_max` conditional at `server.zig:135`
+  — replaced by unconditional `constants.pipeline_slots_max`.
+- All `comptime assert(App.wire_shm_machinery)` guards in the SHM-
+  branch helpers (`server.zig` has ~15 of these per substep 2.4
+  Commit B's audit). Replaced by `assert(slot.channel != null)` at
+  use sites — same invariant, stated against the per-call data
+  rather than against a build flag.
+- `App.wire_shm_machinery` itself: the build_options field
+  `sidecar_enabled` is dropped from `build.zig` (three configs:
+  main_options, sidecar_sim_options, focus_options); the
+  `constants.zig` re-export is dropped; the `App` re-export is
+  dropped.
+
+**What changes structurally outside server.zig:**
+
+- `main.zig:153` — instead of `if (App.wire_shm_machinery)
+  wire_sidecar(...)`, gate on `opts.sidecar != null or
+  opts.sidecar_argv != null`. The channel pool exists either way;
+  what changes is whether the Unix listener is opened.
+- `sim.zig` (native) — already constructs Server without
+  `wire_sidecar`. Channel pool is allocated (size = sidecar_count
+  from main_options = 1) but stays empty (no channels ever
+  transition to `ready = true`). Sidecar ops naturally suspend or
+  503 in sim. Native dispatch uses only the slot pool.
+- `sim_sidecar.zig` — calls `wire_sidecar_test` which now populates
+  the channel pool's `ready` flags directly rather than poking
+  `server.sidecar_connections_ready[i]`.
+- `supervisor.zig` — sidecar lifecycle events
+  (process started, READY received, process died) flip the
+  corresponding `SidecarChannel.ready` flag instead of indexing
+  into `sidecar_connections_ready`.
+- `sidecar_bus.zig` (the Unix-socket message bus) — connection
+  state transitions still happen here, but the "READY received" hook
+  flips `SidecarChannel.ready` rather than the parallel bool array.
+  Channel and Unix connection are 1:1 by design — the bus's connection
+  index becomes the channel-pool index, but the pool's bitset is the
+  authoritative source of "is this channel acquired."
+
+**Sub-commit plan (each gates-green):**
+
+1. **C-a: Land `SidecarChannel` type, allocate channel pool, mirror
+   ready state.** Add `SidecarChannel` struct + `sidecar_channels:
+   IOPSType(SidecarChannel, sidecar_count)` field on Server. Mirror
+   today's `sidecar_connections_ready[i]` writes into
+   `sidecar_channels.items[i].ready` — both sources of truth coexist
+   for one commit. No dispatch changes yet. Gates green by construction
+   (additive). Validates the type design before consumer code depends
+   on it.
+2. **C-b: Migrate SHM-client ownership from `handlers[i]` to
+   `sidecar_channels.items[i]`.** Move the SHM-client field. Update
+   all `server.handlers[i].shm_client` references to
+   `server.sidecar_channels.items[i].shm_client`. Keep
+   `find_free_slot`'s SHM branch reading `sidecar_channels.items[i].ready`
+   (mirrored in C-a) so old logic still works. Gates green. The slot/
+   channel binding is now structurally separable, even though dispatch
+   still treats them as pinned.
+3. **C-c: Introduce per-kind dispatch + acquire functions.** Add
+   `dispatch_native(slot)`, `dispatch_sidecar(slot, channel)`,
+   `acquire_ready_channel()`. Rewrite `try_dispatch` as the
+   `switch (runtime_for_op(op))` form above. `find_free_slot` is
+   replaced by `pipeline_slots.acquire()` at native call sites and
+   `pipeline_slots.acquire() + acquire_ready_channel()` at sidecar
+   call sites. **This is the irreducible flip** — the dispatch
+   model changes in one commit. Delete `find_free_slot`,
+   `sidecar_connections_ready[N]` array, `handlers[N]` array,
+   `idx % sidecar_count` pinning. Native sim tests pass because
+   they never need a channel; sidecar-sim tests pass because
+   `wire_sidecar_test` flips `ready=true` on channels.
+4. **C-d: Drop `-Dsidecar` + the `wire_shm_machinery` axis.**
+   `build.zig` loses the option + the field in three configs.
+   `constants.zig` loses `sidecar_enabled`. `app.zig` loses
+   `wire_shm_machinery`. All `comptime assert(App.wire_shm_machinery)`
+   guards in `server.zig` swap to `assert(slot.channel != null)` at
+   their respective call sites. `main.zig:153` gates `wire_sidecar`
+   on `opts.sidecar != null or opts.sidecar_argv != null`. Pure
+   cleanup at this point; behavior is already correct from C-c.
+5. **C-e: Audit-pass + memory update.** Grep for stragglers
+   (`wire_shm_machinery`, `sidecar_enabled`, `find_free_slot`,
+   `sidecar_connections_ready`, `idx % sidecar_count`). Update
+   `CLAUDE.md`'s architecture description (the slot/channel pair-
+   pool model replaces the "N pipeline slots, handle_lock serializes
+   writes" sentence). Verify benchmarks tracking — if `state_machine_
+   benchmark` regresses, it's likely the per-channel ready check
+   overhead vs the old direct array index; budget-recalibrate per
+   `bench_calibrate.zig` if so.
+
+**Test impact:**
+
+- `sim.zig` (~30 tests): native path uses only slot pool. Channel
+  pool stays empty; sidecar ops in native sim already weren't tested
+  (Commit A introduced the per-op fork but no test exercises the
+  sidecar arm in native sim). No test refactor needed.
+- `sim_sidecar.zig`: `wire_sidecar_test` writes `ready=true` to all
+  channels at startup, replacing the bool-array poke. Per-test
+  assertions on `sidecar_connections_ready[i]` (if any) migrate to
+  `sidecar_channels.items[i].ready`.
+- `worker_integration_test.zig`: worker_dispatch path is per-channel
+  in today's model already; should port cleanly.
+- Mixed-runtime fuzzer (originally listed under substep 2.4) becomes
+  trivial — different ops naturally route to different pool
+  acquisitions. Same fuzzer registration discipline (`src/fuzzers.zig`,
+  `src/fuzz_tests.zig`, `src/scripts/cfo.zig`).
+
+**Boundedness assertions (TB rule from memory
+`feedback_translate_tb_invariants_for_concurrency_model`):**
+
+- `comptime assert(constants.connections_max >=
+  constants.pipeline_slots_max + constants.sidecar_count)` —
+  cross-pool sum bound matches TB's `messages_max` shape at
+  `tigerbeetle/src/message_pool.zig:47-95`.
+- Per-tick invariant: `sidecar_channels.executing() <=
+  pipeline_slots.executing()` — channels only acquired alongside
+  slots, so the channel pool can never have more in-flight than
+  the slot pool.
+- Per-slot invariant: `if (slot.stage in sidecar-stages) assert(slot.channel
+  != null);` — encodes the "sidecar dispatch holds a channel"
+  rule at the type-state level.
+
+**Open design questions (deferred to in-substep decision):**
+
+- Q1: should `acquire_ready_channel` round-robin or first-fit?
+  Today's `find_free_slot` round-robins for fairness across
+  sidecars. TB's `IOPSType.acquire` is first-fit
+  (`busy.first_unset()`). First-fit is simpler and TB-shape;
+  fairness for sidecars is a runtime-deployment concern, not a
+  dispatcher concern. **Default: first-fit, match TB exactly.**
+  Revisit if a sidecar-saturation benchmark surfaces unfairness.
+- Q2: what happens to a slot whose channel disconnects mid-flight?
+  Today: `sidecar_on_close` clears `sidecar_connections_ready[i]`
+  and pipeline-resets affected slots. After the split: channel's
+  `ready=false`, slot's `.channel` reference becomes stale.
+  Resolution: on channel close, scan slots for matching
+  `slot.channel == channel`, pipeline-reset them, release channel
+  back to pool. Same logic, different shape.
+- Q3: should `SidecarChannel` own the Unix-socket connection state,
+  absorbing `sidecar_bus.connections[i]` entirely? Possibly cleaner,
+  but expands scope. **Default: defer.** Channels reference bus
+  connections by index for now; full absorption is a follow-up
+  substep if the indirection causes pain.
+
+**Scope estimate:** ~300-400 LOC net change across 6-8 files
+(`server.zig` dominant). Net delete likely exceeds add — the
+`SidecarSlot = if (wire_shm_machinery) struct...` conditional
+alone is ~50 LOC, the 15+ `comptime assert(App.wire_shm_machinery)`
+guards collapse, `find_free_slot`'s SHM branch is ~20 LOC, the
+`sidecar_connections_ready` field + all its maintenance code is
+another ~30 LOC. Net add: `SidecarChannel` struct + per-channel
+methods + per-kind dispatch helpers.
+
+**Why this composes with Commits A and B:**
+
+- Commit A (per-op fork in `try_dispatch`) survives — the
+  `switch (runtime_for_op(op))` in C-c replaces today's fork but
+  preserves the per-op routing decision Commit A introduced. The
+  `sim_force_sidecar_dispatch` test flag stays valid: it short-
+  circuits to the `.sidecar` arm regardless of `runtime_for_op`.
+- Commit B (dropped `SidecarHandlersStub` + unreachable guards)
+  survives — the unified `HandlersType` becomes even more
+  unified after the per-kind dispatch split (handlers as a struct
+  largely dissolves; native logic inlines into `dispatch_native`,
+  sidecar logic inlines into `dispatch_sidecar`).
+
 ### Open questions — resolved
 
 (See resolved questions below — pipeline_slots_max, spawn condition,
