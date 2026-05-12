@@ -1469,6 +1469,50 @@ requires; don't restate build-time facts.
   flag-drops and per-op routing each need separate design.
   **Active design question:** which of (a)/(b)/(c) for sidecar-sim?
   Until that's settled, `-Dsidecar` stays.
+- **2026-05-12 (substep 2.4 commits A + B landed; commit C attempted
+  and reverted)** —
+  - Commit A (28672ac): per-op dispatch fork in `try_dispatch` +
+    `sim_force_sidecar_dispatch` sim-only flag.
+  - Commit B (80ac9fa): dropped `SidecarHandlersStub` + unreachable
+    guards in commit_route/prefetch/handle. Native HandlersType gained
+    `connection_index` + `on_sidecar_close` no-op for interface parity.
+  - Commit C attempt (drop `-Dsidecar` build flag, `wire_shm_machinery`
+    becomes `true` always): reverted. Two cascading test breakages
+    surfaced that prior analysis had missed:
+      1. Native sim tests construct `Server` without calling
+         `wire_sidecar`. When `wire_shm_machinery=true` always, the
+         tick loop reads `sidecar_bus` which is `undefined` (no
+         `init_pool` call). Added a `sidecar_bus_wired: bool` runtime
+         flag and gated tick / sidecar_any_connection_in_handshake /
+         deinit on it.
+      2. The sidecar-readiness gate at the top of `try_dispatch`
+         fires on `wire_shm_machinery and !sidecar_any_ready()`,
+         which now applies to native sim (no sidecar paired) and
+         503s every request. Gated the readiness check on
+         `sidecar_bus_wired` too.
+      3. Even with both fixes, 26 sim tests timed out
+         (`run_until_response` returned null). Root cause not fully
+         diagnosed — likely an additional invariant broken by
+         always-wire (perhaps the unconditional `worker_dispatch`
+         field allocating something, or sidecar_bus tick paths
+         changing scheduling). The exact fault wasn't traceable in
+         remaining session context.
+  - **Lesson recorded:** Commit C's "user said yes, do it now" was
+    insufficient design — the implementation revealed that
+    `wire_shm_machinery=true` in pure-native binaries is NOT just a
+    cost-vs-benefit tradeoff but introduces new state-management
+    burden on the SHM/worker_dispatch machinery's "uninitialized"
+    case that the existing tests aren't equipped to handle. Either
+    (a) sim tests need to call `wire_sidecar` even when they don't
+    use it, OR (b) the SHM machinery needs a stronger
+    "unconfigured-but-present" mode that all tick-loop callsites
+    handle defensively. Both are real work.
+  - **Status:** substep 2.4 paused at Commits A + B. The flag-drop
+    (Commit C) is genuinely blocked on the design Commit B has not
+    yet enabled. Either: (1) sim test harnesses get refactored to
+    wire SHM, or (2) Commit C is scoped down to just dropping the
+    `-Dsidecar` user-facing flag while keeping `wire_shm_machinery`
+    derivation from some other source. Both are out of scope here.
 - **2026-05-09 (substep 2.3b complete + post-flip TB-shape audit)** —
   Substep 2.3b landed in 7 commits (prep follow-up + 2.3b-1/2/3a/3b/4
   + Q-A revert mid-stream). Net −275 LOC; `sidecar_dispatch.zig`
