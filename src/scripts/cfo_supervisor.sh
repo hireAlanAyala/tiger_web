@@ -45,7 +45,10 @@ do
         export ZIG_EXE="./zig/zig"
         # Run via `&`/`wait` rather than running directly, to ensure that it runs in the background,
         # but still allows signal processing, so that `kill`ing the supervisor doesn't just stall.
-        ./zig/zig build scripts -- cfo &
+        # Thermal cap (this machine): default concurrency = getCpuCount() = 28 pinned every
+        # core at Tjmax (100C) and throttled. 20 leaves headroom so the package settles ~85C.
+        # Tune after reboot via `sensors`; raise/lower the number to taste.
+        ./zig/zig build scripts -- cfo --concurrency=20 &
         wait "$!"
     ) || sleep 10 # Be resilient to cfo bugs and network errors, but avoid busy-loop retries.
 done
