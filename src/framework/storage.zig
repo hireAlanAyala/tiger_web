@@ -301,10 +301,12 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// on the hot path (was 22% of CPU before caching).
         stmt_cache: [stmt_cache_size]?*c.sqlite3_stmt,
 
-        /// Runtime prepared statement cache for query_raw / execute_raw.
-        /// Keyed by SQL string pointer identity (project.generated.zig
-        /// strings are comptime — same pointer every call).
-        raw_cache_keys: [raw_stmt_cache_size]?[]const u8 = .{null} ** raw_stmt_cache_size,
+        /// Runtime prepared statement cache for query_raw, one
+        /// statement per slot of a hash of the SQL text. The key is the
+        /// text SQLite keeps with the statement it prepared
+        /// (`sqlite3_sql`): the caller's text is in a buffer the next
+        /// query reuses, so neither its address nor a slice of it can
+        /// be kept.
         raw_cache_stmts: [raw_stmt_cache_size]?*c.sqlite3_stmt = .{null} ** raw_stmt_cache_size,
 
         pub fn init(path: [*:0]const u8) !Storage {
@@ -372,8 +374,19 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                     slot.* = null;
                 }
             }
+            for (&self.raw_cache_stmts) |*slot| {
+                if (slot.*) |cached| {
+                    _ = c.sqlite3_finalize(cached);
+                    slot.* = null;
+                }
+            }
 
-            _ = c.sqlite3_close(self.db);
+            // Closing with a statement still open is refused, and the
+            // connection would stay open with its file: every
+            // statement is one of the two caches' or was finalized by
+            // whoever prepared it.
+            const closed = c.sqlite3_close(self.db);
+            assert(closed == c.SQLITE_OK);
         }
 
         // --- Typed SQL interface ---
@@ -644,25 +657,25 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return @intCast(h % raw_stmt_cache_size);
         }
 
-        /// Look up a cached prepared statement by SQL content hash.
-        /// Content comparison avoids stale hits when different SQL
-        /// reuses the same buffer address (2-RT dispatch entries).
+        /// The cached statement that was prepared from exactly this
+        /// text, or null.
         fn raw_cache_get(self: *Storage, sql: []const u8) ?*c.sqlite3_stmt {
-            const slot = sql_hash(sql);
-            if (self.raw_cache_keys[slot]) |cached_key| {
-                if (cached_key.len == sql.len and std.mem.eql(u8, cached_key, sql)) {
-                    return self.raw_cache_stmts[slot];
-                }
-            }
-            return null;
+            const stmt = self.raw_cache_stmts[sql_hash(sql)] orelse return null;
+            const prepared_from: [*:0]const u8 = c.sqlite3_sql(stmt) orelse return null;
+            if (!std.mem.eql(u8, std.mem.span(prepared_from), sql)) return null;
+            return stmt;
         }
 
+        /// `stmt` was prepared from `sql`. Whatever held the slot is
+        /// finalized. A text SQLite did not take whole (it prepares
+        /// the first statement of several) is never found again, and
+        /// is prepared each time: slower, not wrong.
         fn raw_cache_put(self: *Storage, sql: []const u8, stmt: *c.sqlite3_stmt) void {
             const slot = sql_hash(sql);
             if (self.raw_cache_stmts[slot]) |old| {
+                assert(old != stmt);
                 _ = c.sqlite3_finalize(old);
             }
-            self.raw_cache_keys[slot] = sql;
             self.raw_cache_stmts[slot] = stmt;
         }
 
@@ -1710,6 +1723,37 @@ test "query_raw: cache distinguishes different SQL at same buffer address" {
     // Must succeed — before the fix, the cache returned sql_a's statement
     // for sql_b, causing a wrong query or param mismatch.
     try std.testing.expect(result_b != null);
+}
+
+test "query_raw: a query is never answered by another query's statement" {
+    // Sidecar SQL arrives in a buffer that the next query reuses: a
+    // frame, a slot of shared memory. The cache kept the address of
+    // the text it was given, so its key changed under it, and two
+    // queries of one length in one buffer that fell in the same cache
+    // slot were one query: the second ran the first's statement.
+    //
+    // Ninety queries of one length in one buffer, thirty-two cache
+    // slots: some share a slot, whatever the hash.
+    var s = try SqliteStorage.init(":memory:");
+    defer s.deinit();
+
+    var sql_buf: [32]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    for (0..2) |_| {
+        var value: i64 = 10;
+        while (value < 100) : (value += 1) {
+            const sql = std.fmt.bufPrint(&sql_buf, "SELECT {d} AS v", .{value}) catch unreachable;
+            assert(sql.ptr == &sql_buf);
+            assert(sql.len == 14);
+
+            const result = s.query_raw(sql, "", 0, .query, &out_buf).?;
+            const header = proto.read_row_set_header(result, 0).?;
+            const rows = proto.read_row_count(result, header.pos).?;
+            try std.testing.expectEqual(@as(u32, 1), rows.count);
+            const cell = proto.read_value(result, rows.pos, .integer).?;
+            try std.testing.expectEqual(value, cell.value.integer);
+        }
+    }
 }
 
 test "WriteView recording captures SQL and params" {
