@@ -492,21 +492,47 @@ ships that a later step is known to replace.
     app finds a native handler through the dispatch table. The route
     check has an explicit compile-time budget. No behaviour change: no
     binary yet compiles a TypeScript project's table.
-  - [ ] **3b-2. One round trip must not skip the route function.**
-    Blocks any binary from using a TypeScript project's table. Today,
-    when the server matches a URL itself, it sends the sidecar the path
-    `:id` and the raw request body, and the handler's `route` never
-    runs. So on that path its validation (`return null`), defaults and
-    reshaping (`target_id` from `:sub_id`, `id` from the body) are
-    skipped, and `handle` sees a different `ctx` than on the
-    two-round-trip path. Most write routes in the TypeScript example
-    do one of these. Rule to implement: the sidecar runs `route` in
-    process at the start of the combined call (no extra round trip);
-    the server runs the queries itself only when the scanner can prove
-    their parameters do not depend on what `route` changed, and
-    otherwise uses two round trips. A declined route (`null`) must
-    reach the client as unmapped. Test first: one request, both paths,
-    same `ctx`.
+  - [ ] **3b-2. One round trip must not skip the route function, and
+    must stay one round trip.** Blocks any binary from using a
+    TypeScript project's table.
+    - **The defect.** The 1-RT plan (2026-04-07) said the framework
+      routes "via `app.zig:handler_route()`", the native route
+      function. What was built matches the URL pattern only, then
+      sends the path `:id` and the raw body. The handler's `route`
+      never runs on that path, so two things go wrong in the
+      TypeScript example today:
+      - the server's own queries use the wrong values:
+        `create_product` looks up `msg.id`, which `route` takes from
+        the body, with the path id (zero); `transfer_inventory` looks
+        up `msg.body.target_id`, which `route` builds from `:sub_id`,
+        in the raw body;
+      - `handle` sees a `ctx` without `route`'s validation, defaults
+        and reshaping.
+      Read from the code; reproduce in a test first.
+    - **No record that this was a chosen trade-off** in the owner's
+      prompts, the decision doc or the commit messages. Worker
+      completions are not affected: they have no route (owner,
+      2026-04-09).
+    - **The fix keeps one round trip.** Throughput was the point of
+      this path (owner, 2026-12-04), so falling back to two round
+      trips is the last resort, not the rule.
+      1. The scanner reads what `route` returns the way it already
+         reads `prefetch`: where `id` and each `body` field come from
+         (a path parameter, a query parameter, a body field). The
+         server's queries then take their parameters from the right
+         place.
+      2. The combined call carries the matched path parameters, and
+         the sidecar runs `route` in process before `handle`. No extra
+         round trip; `handle` gets exactly the `ctx` it gets on the
+         two-round-trip path. A declined route (`null`) comes back as
+         a flag and the client gets the unmapped response.
+      3. Two round trips only where a query parameter depends on
+         something the scanner cannot trace through `route`, and for
+         routes that share a method and pattern (only `route` can
+         choose between them).
+    - **Measure before and after** with the existing load tool, same
+      mix as `decision-shm-1rt-protocol.md`. Expected cost: one JS call
+      and a second parse of the body per request.
   - [ ] **3c. Query table sized by the registry, worker list.**
   - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
     `emit_handlers_zig`.**
