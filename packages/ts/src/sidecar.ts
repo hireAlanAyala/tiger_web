@@ -31,9 +31,9 @@ import { readRowSet, writeParams } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
-  dispatches_per_handle_max, worker_name_max, worker_args_max, worker_result_max,
-  worker_queries_max, sql_max,
+  worker_result_max, worker_queries_max, sql_max,
 } from "./protocol_generated.ts";
+import { DispatchScope, runHandle } from "./worker.ts";
 
 // Native addon must use require (Node.js doesn't support import for .node files).
 // Platform detection follows TB's index.ts pattern — same as shm_client.ts.
@@ -100,55 +100,8 @@ const _writeDb = {
     _writes.push(a as any);
   }
 };
-// What a handler's `worker.<name>(id, body)` calls recorded, already in
-// wire form: checked where the handler made the call, so the error
-// names the handler's line and not the frame builder.
-const _workerDispatches: Array<{ name: Uint8Array, id: Uint8Array, body: Uint8Array }> = [];
-const _workerIdPattern = /^[0-9a-fA-F]{32}$/;
+/// The id's size in a worker's args: [id:16 LE][body JSON].
 const workerIdSize = 16;
-
-/// An id as the wire carries it: 16 bytes, little-endian, the inverse of
-/// the decode in `dispatchHandleRender`.
-function workerIdBytes(id: string): Uint8Array {
-  const bytes = new Uint8Array(workerIdSize);
-  for (let i = 0; i < workerIdSize; i++) {
-    bytes[i] = parseInt(id.substring((workerIdSize - 1 - i) * 2, (workerIdSize - i) * 2), 16);
-  }
-  return bytes;
-}
-
-// The third argument of `handle`: `worker.charge_payment(id, { amount })`.
-// `id` is the entity the work is about: the worker receives it as
-// `ctx.id`, and so does the handler that completes it. The limits are
-// the server's (protocol_generated.ts): a dispatch past them would be
-// refused there, with the whole request.
-const worker: Record<string, (id: string, body?: any) => void> = new Proxy({} as any, {
-  get(_target: any, prop: string | symbol) {
-    if (typeof prop !== "string") return undefined;
-    return (id: string, body?: any) => {
-      if (typeof id !== "string" || !_workerIdPattern.test(id)) {
-        throw new Error(
-          `worker.${prop}: the first argument is the id, 32 hex characters; ` +
-          `got ${JSON.stringify(id)}`);
-      }
-      if (_workerDispatches.length >= dispatches_per_handle_max) {
-        throw new Error(
-          `worker.${prop}: a handler dispatches at most ${dispatches_per_handle_max} workers`);
-      }
-      const nameBytes = _encoder.encode(prop);
-      if (nameBytes.length === 0 || nameBytes.length > worker_name_max) {
-        throw new Error(`worker.${prop}: a worker name is 1 to ${worker_name_max} bytes`);
-      }
-      const bodyBytes = _encoder.encode(JSON.stringify(body ?? {}));
-      if (workerIdSize + bodyBytes.length > worker_args_max) {
-        throw new Error(
-          `worker.${prop}: the body is ${bodyBytes.length} bytes of JSON; ` +
-          `the most is ${worker_args_max - workerIdSize}`);
-      }
-      _workerDispatches.push({ name: nameBytes, id: workerIdBytes(id), body: bodyBytes });
-    };
-  }
-});
 
 // The context of a handler that completes a worker. Its own object: a
 // request's context has no `worker_failed`, and a completion's always
@@ -667,14 +620,16 @@ function handleRender(
   const mod = modules[opName];
   const t1 = _budgetProfileEnabled ? performance.now() : 0;
 
-  // Handle phase — reuse write array and dispatch list.
+  // Handle phase — reuse write array. What the handle dispatches
+  // (`worker.<name>(...)`, from the SDK) lands in a scope that is this
+  // run's alone: see worker.ts.
   _writes.length = 0;
-  _workerDispatches.length = 0;
+  const scope = new DispatchScope(opName);
 
   let status = "ok";
   let sessionAction = 0;
   if (mod?.handle) {
-    const r = mod.handle(ctx, _writeDb, worker);
+    const r = runHandle(scope, mod.handle, ctx, _writeDb);
     if (typeof r === "string") status = r || "ok";
     else if (r && typeof r === "object") {
       status = (r as any).status || "ok";
@@ -720,8 +675,8 @@ function handleRender(
   // Dispatch section: [dispatch_count:1][dispatches...]
   // Each dispatch: [name_len:1][name][args_len:2 BE][args],
   // args := [id:16 LE][body JSON]
-  _resultBuf[rpos] = _workerDispatches.length; rpos += 1;
-  for (const d of _workerDispatches) {
+  _resultBuf[rpos] = scope.dispatches.length; rpos += 1;
+  for (const d of scope.dispatches) {
     _resultBuf[rpos] = d.name.length; rpos += 1;
     _resultBuf.set(d.name, rpos); rpos += d.name.length;
     _resultDv.setUint16(rpos, d.id.length + d.body.length, false); rpos += 2;

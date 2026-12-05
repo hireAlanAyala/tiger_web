@@ -1,0 +1,156 @@
+// `worker` (src/worker.ts): a dispatch belongs to the handle that made
+// the call, and to nothing else.
+//
+// The sidecar runs each handle in a scope of its own (`runHandle`).
+// These tests hold `worker` to what that promises: what one handle
+// dispatches never reaches another, and a call that is not inside a
+// running handle is refused instead of landing somewhere.
+//
+// Run: npx tsx packages/ts/test/worker_test.ts
+
+import { worker } from "../src/index.ts";
+import { DispatchScope, runHandle } from "../src/worker.ts";
+import {
+  dispatches_per_handle_max, worker_args_max,
+} from "../src/protocol_generated.ts";
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (ok) {
+    console.log(`  ${name}: OK`);
+  } else {
+    failed += 1;
+    console.error(`  ${name}: FAILED ${detail}`);
+  }
+}
+function throws(fn: () => void, text: string): boolean {
+  try {
+    fn();
+  } catch (e: any) {
+    return String(e?.message).includes(text);
+  }
+  return false;
+}
+
+const decoder = new TextDecoder();
+const id_a = "0123456789abcdef0123456789abcdef";
+const id_b = "ffffffffffffffffffffffffffffff01";
+const names = (scope: DispatchScope) =>
+  scope.dispatches.map((d) => decoder.decode(d.name)).join(",");
+
+// --- A call is recorded in the scope of the handle that made it.
+{
+  const scope = new DispatchScope("create_order");
+  const result = runHandle(scope, (ctx: { id: string }, _db: null) => {
+    worker.charge_payment(ctx.id, { amount: 5 });
+    worker.send_order_email(ctx.id);
+    return "ok";
+  }, { id: id_a }, null);
+  check("handle's return value is passed on", result === "ok");
+  check("both calls recorded, in order", names(scope) === "charge_payment,send_order_email");
+  const first = scope.dispatches[0];
+  // The id is 16 bytes little-endian: the last hex pair first.
+  check("id is little-endian", first.id.length === 16 && first.id[0] === 0xef && first.id[15] === 0x01);
+  check("body is JSON", decoder.decode(first.body) === '{"amount":5}');
+  check("no body is {}", decoder.decode(scope.dispatches[1].body) === "{}");
+  check("the scope is closed when the handle returns", scope.open === false);
+}
+
+// --- Outside a handle there is nowhere for a dispatch to go.
+check("a call outside any handle throws",
+  throws(() => worker.charge_payment(id_a), "only a [handle] can dispatch"));
+
+// --- One handle's dispatches never reach another's scope.
+{
+  const first = new DispatchScope("first");
+  const second = new DispatchScope("second");
+  runHandle(first, () => { worker.a(id_a); }, null, null);
+  runHandle(second, () => { worker.b(id_b); }, null, null);
+  check("sequential handles keep their own", names(first) === "a" && names(second) === "b");
+
+  // A handle that runs inside another (the sidecar never does this;
+  // the scope must hold anyway).
+  const outer = new DispatchScope("outer");
+  const inner = new DispatchScope("inner");
+  runHandle(outer, () => {
+    worker.before(id_a);
+    runHandle(inner, () => { worker.inside(id_b); }, null, null);
+    worker.after(id_a);
+  }, null, null);
+  check("a nested run does not take or leave calls",
+    names(outer) === "before,after" && names(inner) === "inside");
+}
+
+// --- A scope is used once.
+{
+  const scope = new DispatchScope("once");
+  runHandle(scope, () => { worker.a(id_a); }, null, null);
+  check("a scope cannot run a second handle",
+    throws(() => runHandle(scope, () => {}, null, null), "one run of one handle"));
+}
+
+// --- A handle that throws dispatches nothing that is used, and its
+// scope is closed all the same.
+{
+  const scope = new DispatchScope("throws");
+  const threw = throws(() => runHandle(scope, () => {
+    worker.a(id_a);
+    throw new Error("handler bug");
+  }, null, null), "handler bug");
+  check("the handle's error is the caller's", threw);
+  check("its scope is closed", scope.open === false);
+}
+
+// --- Limits, as the server would enforce them.
+{
+  const scope = new DispatchScope("limits");
+  let fifth = false;
+  let bad_id = false;
+  let big_body = false;
+  runHandle(scope, () => {
+    bad_id = throws(() => worker.a("not-an-id"), "32 hex characters");
+    big_body = throws(
+      () => worker.a(id_a, { text: "x".repeat(worker_args_max) }), "bytes of JSON");
+    for (let i = 0; i < dispatches_per_handle_max; i++) worker.a(id_a);
+    fifth = throws(() => worker.a(id_a), `at most ${dispatches_per_handle_max}`);
+  }, null, null);
+  check("an id that is not 32 hex characters throws", bad_id);
+  check("a body over the limit throws", big_body);
+  check("one dispatch too many throws", fifth);
+  check("what was refused was not recorded",
+    scope.dispatches.length === dispatches_per_handle_max);
+}
+
+// --- `worker` holds nothing and takes nothing.
+check("nothing can be assigned to worker",
+  throws(() => { (worker as any).charge_payment = () => {}; }, "nothing can be assigned"));
+
+// --- A call that outlives its handle is refused. The promise below was
+// started inside the handle, so it still knows which handle it came
+// from; that handle has returned, and a second one is running by then.
+{
+  const late = new DispatchScope("late");
+  let outcome = "not run";
+  runHandle(late, () => {
+    worker.on_time(id_a);
+    Promise.resolve().then(() => {
+      try {
+        worker.too_late(id_a);
+        outcome = "dispatched";
+      } catch (e: any) {
+        outcome = String(e?.message);
+      }
+    });
+  }, null, null);
+
+  await new Promise((resolve) => setImmediate(resolve));
+  check("a call after the handle returned throws",
+    outcome.includes("has already returned"), outcome);
+  check("and is not recorded", names(late) === "on_time");
+}
+
+if (failed > 0) {
+  console.error(`\n${failed} worker test(s) failed.`);
+  process.exit(1);
+}
+console.log("\nAll worker tests passed.");

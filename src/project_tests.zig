@@ -123,12 +123,11 @@ const find_item_source =
     \\
 ;
 
-/// A handler that hands work to a worker: `worker` is the third
-/// argument of `handle`, and the call names the item the work is about.
+/// A handler that hands work to a worker: `worker` is the SDK's, and
+/// the call names the item the work is about.
 const stamp_request_source =
-    \\import type {
-    \\  RouteRequest, RouteResult, HandleContext, WriteDb, Workers,
-    \\} from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import { worker } from "tigerweb-node";
     \\
     \\// [route] .request_stamp
     \\// match POST /stamp
@@ -143,7 +142,7 @@ const stamp_request_source =
     \\export async function prefetch() { return {}; }
     \\
     \\// [handle] .request_stamp
-    \\export function handle(ctx: HandleContext, _db: WriteDb, worker: Workers): string {
+    \\export function handle(ctx: HandleContext, _db: WriteDb): string {
     \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", mode: ctx.body.mode });
     \\  return "ok";
     \\}

@@ -1220,9 +1220,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     //
     // A [handle] that calls `worker.<name>(` names a worker: there has
     // to be a `[worker] .<name>`. The call is the declaration; there is
-    // no second list to keep in step with it.
+    // no second list to keep in step with it. Only a [handle] can
+    // dispatch: what it dispatches is committed with its writes, and no
+    // other phase has writes.
     for (annotations.items) |ann| {
-        if (ann.phase != .execute) continue;
         if (!ann.has_body) continue;
 
         const content = for (files.items) |f| {
@@ -1235,6 +1236,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             .tokens = .{ .body = body, .line_comment = line_comment },
         };
         while (calls.next()) |name| {
+            if (ann.phase != .execute) {
+                try stderr.print(
+                    "error: {s}:{d}: [{s}] .{s} calls worker.{s}: only a [handle] can dispatch\n",
+                    .{ ann.file, ann.line, user_phase_name(ann.phase), ann.operation, name },
+                );
+                errors += 1;
+                continue;
+            }
             if (worker_declared(annotations.items, name)) continue;
             try stderr.print(
                 "error: {s}:{d}: [handle] .{s} calls worker.{s}, and no [worker] .{s} exists\n",

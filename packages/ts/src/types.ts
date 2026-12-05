@@ -56,8 +56,10 @@ export interface HandleContext<P = any> {
 
 // --- Workers ---
 //
+//   import { worker } from "tigerweb-node";
+//
 //   // [handle] .create_order
-//   export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+//   export function handle(ctx: HandleContext, db: WriteDb): string {
 //     db.execute("INSERT INTO orders ...", ctx.id);
 //     worker.charge_payment(ctx.id, { amount: 500 });
 //     return "ok";
@@ -75,14 +77,16 @@ export interface HandleContext<P = any> {
 //     return "ok";
 //   }
 
-/** The third argument of `handle`: `worker.<name>(id, body)` asks for
- *  the worker `<name>` to run after this handler's writes are
+/** The type of `worker` (worker.ts): `worker.<name>(id, body)` asks for
+ *  the worker `<name>` to run after the calling handle's writes are
  *  committed. It records the request and returns nothing: the worker
  *  runs later, and the `[handle]` of the same name is given its
  *  result. `id` is the 32 hex characters of the entity the work is
  *  about. At most 4 calls per handle, and 4080 bytes of body as JSON;
- *  past either the call throws. */
-export type Workers = Record<string, (id: string, body?: Record<string, unknown>) => void>;
+ *  past either the call throws. Only a `[handle]` can call it. */
+export type Workers = {
+  readonly [name: string]: (id: string, body?: Record<string, unknown>) => void;
+};
 
 /** What a `[worker]` function is given: the id and body of the
  *  `worker.<name>(id, body)` call that asked for it. */

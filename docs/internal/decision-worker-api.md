@@ -19,8 +19,10 @@ not from taste. Where an earlier doc disagrees, this one wins.
 ## The shape
 
 ```ts
+import { worker } from "tigerweb-node";
+
 // [handle] .create_order
-export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute("INSERT INTO orders ...", ctx.id, total);
   worker.charge_payment(ctx.id, { amount: total });
   return "ok";
@@ -59,32 +61,51 @@ handler's SQL writes, and runs the worker afterwards.
   SDK throws on the fifth, the same way it throws past `writes_max`. A
   silent drop is a lost payment.
 
-## 2. `worker` is the third argument to `handle`
+## 2. `worker` is an SDK primitive, not an argument of `handle`
 
-This reverses a recorded decision. `decision-worker-architecture.md`
-said "the scanner generates one global `worker` object". The owner
-proposed `handler(ctx, db, worker)` on 2026-03-27 and was argued out of
-it; the reasoning from that session is lost.
+**Owner's decision, 2026-12-05.** `worker` is imported from the SDK
+(`import { worker } from "tigerweb-node"`), and `handle` keeps its
+signature, `(ctx, db)`. For one day (steps 5 to 7 of the plan) `worker`
+was a third argument of `handle`, taken without the owner; that was
+reverted. The owner's constraints, which any other language's SDK
+holds to as well:
 
-Taken on 2026-12-05 without the owner in the room, from the principles
-below, and built that way: the sidecar passes `worker` as the third
-argument. If the owner picks the global instead, the change is in one
-place (`sidecar.ts`, where `handle` is called) and no wire format moves.
+- `worker` is an SDK primitive, not a dependency handed to the handler.
+- `worker.<name>(...)` is an instruction to dispatch. It runs nothing,
+  is synchronous, and returns neither the worker's result nor a
+  promise.
+- The SDK captures the instruction as part of the operation and does
+  no IO. The runtime owns scheduling, execution, isolation and
+  retries.
+- A dispatch has the operation's commit and failure semantics: it is
+  committed with the handle's writes or not at all.
+- A worker's completion starts a separate operation through the
+  ordinary lifecycle.
+- The compiler recognizes the call and validates its target (§3).
+- **`worker` is not mutable global state.** The SDK ties each
+  instruction to the operation that issued it, and nothing leaks
+  between executions.
 
-The case for the argument: not an import, not a global, not a field on
-`db`.
+How the last one is met in TypeScript (`packages/ts/src/worker.ts`):
+`worker` is a frozen object with no state. The sidecar runs each handle
+inside a scope of its own (`AsyncLocalStorage.run`, one new
+`DispatchScope` per run), and a call finds the scope of the execution
+it is made in. So:
 
-- **Explicit.** The dispatch list is an effect of this one call to
-  `handle`. An imported `worker` object would be module-level mutable
-  state shared across requests, which is exactly the hidden channel the
-  determinism note in memory warns about.
-- **Symmetry with `db`.** `db` is the queue of SQL writes; `worker` is
-  the queue of dispatches. Both are committed together or not at all.
-  They are separate objects because they are separate things: `db` is
-  SQL, and overloading it would give one name two meanings.
-- **Uniform across languages.** A parameter exists in every language.
-  Handlers that never dispatch omit it where the language allows
-  (TS, Ruby, PHP) and ignore it where it does not (Rust, Go).
+- there is no list that a second handle could add to;
+- a call that is not inside a running handle (in a worker, a render, a
+  route, a prefetch, at import) finds no scope and throws;
+- the scope is closed when the handle returns, so a call from a
+  promise or callback the handle started, which still carries that
+  handle's scope, throws as well and is not recorded.
+
+The cost is about 10 ns per handle call (measured, Node 22). A module
+variable set around the call would be free, and would be exactly the
+mutable global the decision rules out.
+
+This also settles what `decision-worker-architecture.md` left loose
+("the scanner generates one global `worker` object"): one `worker`,
+yes; generated, no; global state, no.
 
 ## 3. The call site is the declaration
 
@@ -96,12 +117,15 @@ what a handle may dispatch.
   to keep in step with the calls. See
   `feedback_collapse_paired_lists_to_single_source` in memory.
 
-What the scanner sees is the call as written: the argument named
-`worker`, a dot, a name, a parenthesis (`WorkerCallIterator`). A
-dispatch made another way (the argument renamed or handed to a helper,
-a name worked out at run time) passes the build. The server refuses
-that one when it arrives, with the whole request: the build check is
-the early answer, the server's is the one that cannot be got around.
+What the scanner sees is the call as written: `worker`, a dot, a name,
+a parenthesis (`WorkerCallIterator`). In a `[handle]` the name has to
+be a `[worker]`; in any other phase the call is an error, because only
+a handle can dispatch. A dispatch made another way (`worker` imported
+under another name or handed to a helper, a name worked out at run
+time) passes the build. The server refuses a name that is no worker
+when it arrives, with the whole request, and the SDK refuses a call
+outside a handle: the build check is the early answer, those two are
+the ones that cannot be got around.
 
 ## 4. Dispatch arguments have a fixed layout
 

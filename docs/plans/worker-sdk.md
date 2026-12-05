@@ -106,9 +106,10 @@ the SDK that speaks it.
   a handler dispatches, the worker reads the item and returns, its
   handler writes what it was given (and the same for a worker that
   throws).
-  - `worker` is the third argument of `handle`, decided without the
-    owner (`decision-worker-api.md` §2). It had to exist for the live
-    test; step 7 keeps the types and the scanner check.
+  - `worker` was made the third argument of `handle` here, without
+    the owner. Reverted on the owner's decision: it is an SDK
+    primitive, `import { worker } from "tigerweb-node"`
+    (`decision-worker-api.md` §2).
   - A worker's return value past `worker_result_max` is a failure. It
     was cut to the limit and passed on as a success.
   - The worker limits are protocol constants now (`protocol.zig`,
@@ -181,8 +182,14 @@ Carried over from `project-compile.md` when it was closed:
   on** (`wal.zig` `append_entry`). After that the log's position no
   longer moves, so every later dispatch has the identity of an earlier
   one and is dropped with a warning; before step 4 the same happened by
-  position alone. TigerBeetle's answer is to stop. Owner decision,
-  because it changes what a full disk does to a running shop.
+  position alone. TigerBeetle's answer is to stop.
+  **Decided by the owner, 2026-12-05: keep running and warn.** A
+  TigerBeetle replica that stops has others to take over; this server
+  is the only one, and a shop that is down is worse than a shop without
+  its log. Still to do under that decision: say what a dispatch does
+  when there is no log to record it in (today it is dropped with a
+  warning, by accident of its identity), and make the warning one that
+  is seen.
 - **Sixteen dispatches waiting at once** (`in_flight_workers_max`). The
   seventeenth is a 503 for the request that made it. Reasoned, not
   measured; revisit with step 8's example under load.
