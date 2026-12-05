@@ -360,11 +360,6 @@ Each has a recommendation; none blocks the worker work.
 4. **Where the shop lives.** In `src/` as now, or in `examples/` as an
    ordinary project. *Recommendation: move it, as one mechanical
    commit with nothing else in it.*
-5. **What a client beyond the connection limit sees.** The server
-   holds 128 connections; the 129th waits in the kernel's listen queue
-   with no answer and no log line. *Recommendation: keep the wait,
-   which is what a bounded server does, and log once when the limit is
-   first reached.*
 
 ## Tickets
 
