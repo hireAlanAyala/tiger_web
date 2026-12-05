@@ -3171,17 +3171,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     @tagName(completion_op),
                 });
 
-                // Acquire a pipeline slot for the synthetic worker
-                // completion. No channel — completion writes a WAL
-                // entry through `commit_execute_writes`, not a sidecar
-                // CALL.
+                // The completion handler runs in the sidecar, so this
+                // is a sidecar dispatch like any other: it holds a slot
+                // AND a channel until the RESULT is committed. Both
+                // acquires are read-only scans, so on either miss the
+                // worker entry is left completed and retried next tick.
                 const slot = server.acquire_idle_slot() orelse {
                     log.warn(
                         "worker completion: no free slot for .{s}, retry next tick",
                         .{@tagName(completion_op)},
                     );
-                    return; // Leave in completed state, retry next tick.
+                    return;
                 };
+                // No log: a sidecar that is down misses here every tick.
+                const channel = server.acquire_ready_channel() orelse return;
+                assert(slot.stage == .idle);
+                assert(slot.channel == null);
 
                 // Build synthetic message with worker result as body.
                 var msg = std.mem.zeroes(msg_mod.Message);
@@ -3200,6 +3205,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // entry (not a normal mutation) and resolves the
                 // pending index.
                 slot.connection = null;
+                slot.channel = channel;
                 slot.pending_since = server.tick_count;
                 slot.sidecar.body_len = @intCast(result_len);
                 slot.sidecar.worker_completes_op = dispatch_op;

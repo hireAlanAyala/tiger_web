@@ -24,6 +24,8 @@ const time_mod = @import("framework/time.zig");
 const init_time = time_mod.init_time;
 const auth = @import("framework/auth.zig");
 const SimIO = @import("sim_io.zig").SimIO;
+const shm_layout = @import("framework/shm_layout.zig");
+const ResultFlag = @import("framework/wire.zig").ResultFlag;
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -43,6 +45,13 @@ const ShmBus = @import("framework/shm_bus.zig").SharedMemoryBusType(.{
     .slot_count = @import("build_options").pipeline_slots,
 });
 
+/// The worker the lifecycle tests dispatch. Its completion runs as the
+/// operation of the same name, so the SimSidecar recognises a
+/// completion CALL by this operation.
+const worker_operation: message.Operation = .charge_payment;
+const worker_name = @tagName(worker_operation);
+const worker_dispatch_args = "sim-worker-args";
+
 const SimSidecar = struct {
     io: *SimIO,
     shm_bus: *ShmBus,
@@ -61,6 +70,14 @@ const SimSidecar = struct {
     /// injecting a fault during render).
     calls_processed: u32,
 
+    /// When set, a handle_render RESULT for a request (not for a worker
+    /// completion) carries one worker dispatch with this name.
+    dispatch_worker_name: ?[]const u8,
+
+    /// Count of handle_render CALLs for the worker's completion
+    /// operation. Tests use this to prove the completion handler ran.
+    completion_calls_processed: u32,
+
     fn init(io: *SimIO, shm_bus: *ShmBus, slot: usize, listen_fd: SimIO.fd_t) SimSidecar {
         return .{
             .io = io,
@@ -70,6 +87,8 @@ const SimSidecar = struct {
             .last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count,
             .enabled = false,
             .calls_processed = 0,
+            .dispatch_worker_name = null,
+            .completion_calls_processed = 0,
         };
     }
 
@@ -146,7 +165,14 @@ const SimSidecar = struct {
 
         if (std.mem.eql(u8, name, "handle_render")) {
             // 1-RT combined: [status][session][writes][dispatches][html]
-            data_pos += build_handle_result(data_buf[data_pos..]);
+            // Args start with the operation byte. A completion never
+            // dispatches again, or the lifecycle test would not end.
+            assert(args.len >= 1);
+            const operation: message.Operation = @enumFromInt(args[0]);
+            const is_completion = operation == worker_operation;
+            if (is_completion) self.completion_calls_processed += 1;
+            const dispatch_name = if (is_completion) null else self.dispatch_worker_name;
+            data_pos += build_handle_result(data_buf[data_pos..], dispatch_name);
             const html_content = "<div>sim</div>";
             stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html_content.len], html_content);
             data_pos += html_content.len;
@@ -223,7 +249,8 @@ const SimSidecar = struct {
 
     /// Build handle RESULT data:
     /// [status_name_len: u16 BE]["ok"][session_action: 0][write_count: 0]
-    fn build_handle_result(buf: []u8) usize {
+    /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
+    fn build_handle_result(buf: []u8, dispatch_name: ?[]const u8) usize {
         var pos: usize = 0;
         const status_name = "ok";
         std.mem.writeInt(u16, buf[pos..][0..2], status_name.len, .big);
@@ -234,8 +261,27 @@ const SimSidecar = struct {
         pos += 1;
         buf[pos] = 0; // write_count = 0
         pos += 1;
-        buf[pos] = 0; // dispatch_count = 0
+        const name = dispatch_name orelse {
+            buf[pos] = 0; // dispatch_count = 0
+            pos += 1;
+            return pos;
+        };
+        assert(name.len > 0);
+        buf[pos] = 1; // dispatch_count = 1
         pos += 1;
+        buf[pos] = @intCast(name.len);
+        pos += 1;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
+        pos += name.len;
+        std.mem.writeInt(u16, buf[pos..][0..2], worker_dispatch_args.len, .big);
+        pos += 2;
+        stdx.copy_disjoint(
+            .exact,
+            u8,
+            buf[pos..][0..worker_dispatch_args.len],
+            worker_dispatch_args,
+        );
+        pos += worker_dispatch_args.len;
         return pos;
     }
 };
@@ -284,7 +330,11 @@ const TestHarness = struct {
     sidecar_b: SimSidecar, // standby (hot standby tests)
     allocator: std.mem.Allocator,
     post_count: u8,
+    /// Present only for worker tests: dispatches are recorded in the
+    /// WAL, so without one the server never queues a worker.
+    wal: ?App.Wal,
 
+    const wal_path = "/tmp/tiger_sim_sidecar_worker_test.wal";
     const http_listen_fd: SimIO.fd_t = 1;
     const sidecar_listen_fd: SimIO.fd_t = 2;
     const sidecar_slot: usize = 0;
@@ -300,6 +350,10 @@ const TestHarness = struct {
     /// before init because Server stores &io and &sm pointers.
     /// Caller: `var h: TestHarness = undefined; try h.init();`
     fn init(h: *TestHarness) !void {
+        try h.init_options(.{ .wal = false });
+    }
+
+    fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
         h.allocator = std.testing.allocator;
         var seed_prng = PRNG.from_seed_testing();
         h.io = SimIO.init(seed_prng.int(u64));
@@ -308,6 +362,16 @@ const TestHarness = struct {
         var time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
         h.tracer = try Trace.Tracer.init(h.allocator, time_sim.time(), .{});
+
+        var pending_index = App.Wal.PendingIndex{};
+        h.wal = null;
+        if (options.wal) {
+            // A stale file from a crashed run would be recovered as state.
+            std.posix.unlink(wal_path) catch {};
+            h.wal = App.Wal.init(wal_path, &pending_index);
+            assert(pending_index.len == 0);
+        }
+
         h.server = try Server.init(
             h.allocator,
             &h.io,
@@ -315,8 +379,8 @@ const TestHarness = struct {
             &h.tracer,
             http_listen_fd,
             time_sim.time(),
-            null,
-            .{},
+            if (h.wal) |*wal| wal else null,
+            pending_index,
         );
         h.server.wire_connections();
         try h.server.wire_sidecar_test(h.allocator);
@@ -341,6 +405,10 @@ const TestHarness = struct {
         h.server.deinit(h.allocator);
         h.tracer.deinit(h.allocator);
         h.storage.deinit();
+        if (h.wal) |*wal| {
+            wal.deinit();
+            std.posix.unlink(wal_path) catch {};
+        }
     }
 
     fn all_bus_connections_closed(h: *TestHarness) bool {
@@ -497,6 +565,96 @@ const TestHarness = struct {
             if (h.io.read_close_response(http_slot)) |resp| return resp;
         }
         return null;
+    }
+
+    // --- Worker helpers ---
+
+    /// Index of the worker SHM slot holding an in-flight worker CALL.
+    fn worker_in_flight_index(h: *TestHarness) ?u8 {
+        for (&h.server.worker_dispatch.entries, 0..) |*entry, index| {
+            if (entry.state == .in_flight) return @intCast(index);
+        }
+        return null;
+    }
+
+    fn worker_in_flight(h: *TestHarness) bool {
+        return h.worker_in_flight_index() != null;
+    }
+
+    /// Play the worker: check the CALL the server wrote names our
+    /// worker, then write its RESULT into the worker SHM slot.
+    fn complete_worker(h: *TestHarness, flag: ResultFlag, data: []const u8) void {
+        const dispatch = &h.server.worker_dispatch;
+        const index = h.worker_in_flight_index().?;
+        const shm_slot = &dispatch.region.?.slots[index];
+
+        // CALL: [tag][request_id: u32 BE][name_len: u16 BE][name][args]
+        const call = shm_slot.request[0..shm_slot.header.request_len];
+        assert(call[0] == @intFromEnum(protocol.CallTag.call));
+        const call_name_len = std.mem.readInt(u16, call[5..7], .big);
+        assert(std.mem.eql(u8, call[7..][0..call_name_len], worker_name));
+        assert(std.mem.eql(u8, call[7 + call_name_len ..], worker_dispatch_args));
+
+        // RESULT: [tag][request_id: u32 BE][flag][data]
+        var pos: usize = 0;
+        shm_slot.response[pos] = @intFromEnum(protocol.CallTag.result);
+        pos += 1;
+        const request_id = dispatch.entries[index].request_id;
+        std.mem.writeInt(u32, shm_slot.response[pos..][0..4], request_id, .big);
+        pos += 4;
+        shm_slot.response[pos] = @intFromEnum(flag);
+        pos += 1;
+        stdx.copy_disjoint(.exact, u8, shm_slot.response[pos..][0..data.len], data);
+        pos += data.len;
+
+        const response_len: u32 = @intCast(pos);
+        shm_slot.header.response_len = response_len;
+        shm_slot.header.response_crc = shm_layout.crc_frame(response_len, &shm_slot.response);
+        const server_seq = dispatch.server_seqs[index];
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
+    }
+
+    /// The dispatch is resolved and nothing of it is left behind: no
+    /// pending entry, no worker slot, no pipeline slot.
+    fn worker_lifecycle_settled(h: *TestHarness) bool {
+        if (h.server.pending_index.len != 0) return false;
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state != .free) return false;
+        }
+        for (&h.server.pipeline_slots) |*slot| {
+            if (slot.stage != .idle) return false;
+        }
+        return true;
+    }
+
+    /// One full lifecycle: a request whose handler dispatches the
+    /// worker, the worker's RESULT, then the completion handler.
+    fn run_worker_lifecycle(h: *TestHarness, flag: ResultFlag, data: []const u8) !void {
+        const completions_before = h.sidecar.completion_calls_processed;
+
+        h.sidecar.dispatch_worker_name = worker_name;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.sidecar.dispatch_worker_name = null;
+
+        // The dispatch is recorded and the worker CALL goes out. The
+        // completion must not run before the worker answers.
+        h.run_until(worker_in_flight);
+        try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+        try std.testing.expectEqual(completions_before, h.sidecar.completion_calls_processed);
+        const wal_op_dispatched = h.wal.?.op;
+
+        h.complete_worker(flag, data);
+        h.run_until(worker_lifecycle_settled);
+
+        // The completion handler ran once and committed one WAL entry.
+        try std.testing.expectEqual(
+            completions_before + 1,
+            h.sidecar.completion_calls_processed,
+        );
+        try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+        h.prepare_next_request();
     }
 
     // --- Concurrent dispatch helpers ---
@@ -1352,3 +1510,57 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
 // .execute_writes coordination) needs new harness machinery
 // (multi-slot inject + cross-tick state observation) — deferred as
 // its own follow-up rather than rushed here.
+
+// =====================================================================
+// Worker lifecycle
+// =====================================================================
+
+test "worker: dispatch → worker RESULT → completion commits and releases the slot" {
+    // Goal: the whole worker lifecycle through the real server. A
+    // handler's RESULT dispatches a worker, the test plays the worker,
+    // and the server must run the completion handler, commit a WAL
+    // completion entry, resolve the pending index and free the slot.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try h.run_worker_lifecycle(.success, "{\"charge_id\":\"ch_1\"}");
+
+    // Liveness: the server still serves requests afterwards.
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "worker: a failed worker still runs its completion handler" {
+    // Every dispatch resolves. A worker that reports failure must
+    // reach the completion handler the same way a successful one does.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try h.run_worker_lifecycle(.failure, "card declined");
+}
+
+test "worker: completions do not leak pipeline slots" {
+    // More lifecycles than there are pipeline slots: a completion that
+    // kept its slot would leave none for the next request.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const lifecycles = @as(u32, @import("build_options").pipeline_slots) + 1;
+    for (0..lifecycles) |_| {
+        try h.run_worker_lifecycle(.success, "{}");
+    }
+    try std.testing.expectEqual(lifecycles, h.sidecar.completion_calls_processed);
+}
