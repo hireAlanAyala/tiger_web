@@ -240,6 +240,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// completion: `commit_execute_writes` records a WAL
             /// completion entry and resolves the pending index.
             worker_completes_op: u64 = 0,
+            /// Worker completion: the worker entry that holds the result
+            /// this slot's handler was given, until that is decided:
+            /// released when the completion commits, delivered again or
+            /// given up as dead when it does not (`pipeline_reset`).
+            worker_entry: ?u8 = null,
 
             /// Per-slot CALL+RESULT buffers — stable address, sized to
             /// stage maximums.
@@ -3013,6 +3018,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (server.wal) |wal| assert(wal.op == wal_op_before);
                 sm.rollback_batch();
                 server.handle_lock = null;
+                // A completion's write that fails would fail again with
+                // the same result: the dispatch ends here.
+                if (slot.sidecar.worker_entry) |index| {
+                    slot.sidecar.worker_entry = null;
+                    server.worker_resolve_dead(
+                        &server.worker_dispatch.entries[index],
+                        "a write of its completion handler failed",
+                    );
+                }
                 server.cancel_slot(slot, .in_dispatch, .failed);
                 return false;
             }
@@ -3026,6 +3040,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             if (slot.sidecar.worker_completes_op != 0) {
                 server.pending_index.resolve(slot.sidecar.worker_completes_op, .completed);
+                // The result has been used: its completion is in the
+                // database and the log.
+                const entry = &server.worker_dispatch.entries[slot.sidecar.worker_entry.?];
+                assert(entry.state == .delivering);
+                assert(entry.dispatch_op == slot.sidecar.worker_completes_op);
+                server.worker_dispatch.release(entry);
+                slot.sidecar.worker_entry = null;
             }
             server.handle_lock = null;
 
@@ -3439,6 +3460,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // waits for its RESULT, and the next sidecar process must
             // not find it and run it.
             if (server.sidecar_bus_wired) server.shm_bus.release(idx);
+            // A completion that ends here did not commit (one that
+            // does lets go of its entry first): its worker's result is
+            // still the only copy.
+            if (slot.sidecar.worker_entry) |index| {
+                assert(slot.sidecar.worker_completes_op != 0);
+                server.worker_completion_abandoned(&server.worker_dispatch.entries[index]);
+            }
             server.handlers[idx].reset_handler_state();
             // slot.reset() clears slot.channel, which ends the slot's
             // binding to its sidecar — see `ready_channel` and
@@ -3724,7 +3752,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     msg.body[0..result_len],
                     w_entry.result_data[0..result_len],
                 );
-                server.worker_dispatch.release(w_entry);
+                // The entry keeps the result until this completion
+                // commits: `msg` is a copy, and it dies with the slot.
+                server.worker_dispatch.deliver(w_entry);
 
                 // Worker completion: no HTTP connection. Tag the slot
                 // so commit_execute_writes records a WAL completion
@@ -3735,6 +3765,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.pending_since = server.tick_count;
                 slot.sidecar.body_len = @intCast(result_len);
                 slot.sidecar.worker_completes_op = dispatch_op;
+                slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
 
                 if (!server.send_combined_for_slot(slot, msg, null, "", 0)) {
                     log.warn(
@@ -3752,28 +3783,58 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const deadline = @import("constants.zig").worker_deadline_ticks;
             comptime assert(deadline > 0);
             while (server.worker_dispatch.check_deadlines(server.tick_count, deadline)) |entry| {
-                const dispatch_op = entry.dispatch_op;
-                assert(dispatch_op > 0);
+                server.worker_resolve_dead(entry, "the worker did not answer by its deadline");
+            }
+        }
 
-                // WAL: record dead-dispatch entry.
-                if (server.wal) |wal| {
-                    if (!wal.disabled) {
-                        if (server.pending_index.find_by_op(dispatch_op)) |pd_entry| {
-                            const sm = server.state_machine;
-                            wal.append_dead_dispatch(
-                                @enumFromInt(pd_entry.operation),
-                                sm.now,
-                                dispatch_op,
-                                &server.wal_scratch,
-                            );
-                        }
+        /// A completion handler was given this worker's result and did
+        /// not commit: its sidecar died, its answer was refused, or the
+        /// answer never came. The result is delivered again, a bounded
+        /// number of times.
+        fn worker_completion_abandoned(server: *Server, entry: *WorkerDispatch.Entry) void {
+            assert(entry.state == .delivering);
+            assert(entry.dispatch_op > 0);
+            if (entry.deliveries < constants.worker_completion_deliveries_max) {
+                log.mark.warn("worker completion: op={d} did not commit, delivery {d} of {d}. " ++
+                    "Delivering the result again", .{
+                    entry.dispatch_op,
+                    entry.deliveries,
+                    constants.worker_completion_deliveries_max,
+                });
+                server.worker_dispatch.redeliver(entry);
+            } else {
+                server.worker_resolve_dead(entry, "its completion handler never committed");
+            }
+        }
+
+        /// The end of a dispatch that will not complete: recorded in the
+        /// log, so that a restart does not run the worker again, and
+        /// forgotten.
+        fn worker_resolve_dead(
+            server: *Server,
+            entry: *WorkerDispatch.Entry,
+            reason: []const u8,
+        ) void {
+            assert(entry.state != .free);
+            const dispatch_op = entry.dispatch_op;
+            assert(dispatch_op > 0);
+
+            if (server.wal) |wal| {
+                if (!wal.disabled) {
+                    if (server.pending_index.find_by_op(dispatch_op)) |pd_entry| {
+                        wal.append_dead_dispatch(
+                            @enumFromInt(pd_entry.operation),
+                            server.state_machine.now,
+                            dispatch_op,
+                            &server.wal_scratch,
+                        );
                     }
                 }
-
-                server.pending_index.resolve(dispatch_op, .dead);
-                server.worker_dispatch.release(entry);
-                log.warn("worker deadline: op={d}", .{dispatch_op});
             }
+
+            server.pending_index.resolve(dispatch_op, .dead);
+            server.worker_dispatch.release(entry);
+            log.mark.warn("worker dispatch dead: op={d}: {s}", .{ dispatch_op, reason });
         }
 
         fn log_metrics(server: *Server) void {

@@ -932,6 +932,46 @@ const TestHarness = struct {
         return true;
     }
 
+    /// The request whose handler dispatches the worker, up to the
+    /// worker's CALL being out. Returns the log's next op.
+    fn dispatch_worker(h: *TestHarness) !u64 {
+        h.sidecar.dispatch_worker_name = worker_name;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.sidecar.dispatch_worker_name = null;
+        h.run_until(worker_in_flight);
+        try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+        return h.wal.?.op;
+    }
+
+    /// A completion CALL is out and not yet answered.
+    fn completion_in_flight(h: *TestHarness) bool {
+        for (&h.server.pipeline_slots) |*slot| {
+            if (slot.stage == .handle_pending and slot.sidecar.worker_completes_op != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn pipeline_idle(h: *TestHarness) bool {
+        for (&h.server.pipeline_slots) |*slot| {
+            if (slot.stage != .idle) return false;
+        }
+        return true;
+    }
+
+    /// `worker_lifecycle_settled` within the usual wait, as a result
+    /// and not a panic: these tests are about lifecycles that hang.
+    fn worker_lifecycle_settles(h: *TestHarness) bool {
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (h.worker_lifecycle_settled()) return true;
+        }
+        return false;
+    }
+
     /// One full lifecycle: a request whose handler dispatches the
     /// worker, the worker's RESULT, then the completion handler.
     fn run_worker_lifecycle(h: *TestHarness, flag: ResultFlag, data: []const u8) !void {
@@ -2924,6 +2964,92 @@ test "worker: a dispatch recovered from the log completes in the worker's own ha
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
     h.run_until(TestHarness.worker_lifecycle_settled);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+}
+
+test "worker: the sidecar dies while the completion handler runs; the result is delivered again" {
+    // The worker has answered and its result is in the server's hands.
+    // Until the completion handler's writes are committed that result
+    // is the only copy: if the sidecar dies in between, it must be
+    // handed to the next sidecar, not dropped (the dispatch would hang
+    // until a restart, and the worker would then run a second time).
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.run_server_until(TestHarness.completion_in_flight);
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.pipeline_idle);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(wal_op_dispatched, h.wal.?.op);
+
+    h.sidecar.restart_as_new_process();
+    h.connect_sidecar();
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+}
+
+test "worker: a completion whose write fails resolves the dispatch as dead, once" {
+    // Delivering the same result again would fail the same way for
+    // ever. The dispatch is over: recorded as dead, in the log, so that
+    // a restart does not run the worker again either.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+
+    const row_taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'b', 1);";
+    try std.testing.expect(h.storage.execute(row_taken, .{}));
+    h.sidecar.write_sql = row_taken;
+
+    const mark = marks.check("handler write failed");
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+
+    // Not delivered again.
+    for (0..50) |_| h.tick_all();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+
+    // And not pending after a restart: the log holds its end.
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: a completion that cannot be delivered is given up after a fixed number of tries" {
+    // A sidecar that answers the completion with a RESULT the server
+    // refuses does so every time. Redelivery is bounded: after
+    // `worker_completion_deliveries_max` tries the dispatch is dead.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+
+    h.sidecar.handle_result_cut_short = true;
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(
+        @as(u32, constants.worker_completion_deliveries_max),
+        h.sidecar.completion_calls_processed,
+    );
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
 test "mutation turn: a worker completion waits for the mutation in flight, then goes first" {

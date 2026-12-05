@@ -110,11 +110,21 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             result_flag: ResultFlag = .success,
             result_data: [constants.worker_result_max]u8 = undefined,
             result_len: usize = 0,
+            /// How many times the result was handed to the completion
+            /// handler (`deliver`).
+            deliveries: u8 = 0,
 
             pub const State = enum(u8) {
                 free = 0,
+                /// The CALL is out; the worker has not answered.
                 in_flight = 1,
+                /// The worker answered. The result waits here, the
+                /// only copy, for a completion handler to take it.
                 completed = 2,
+                /// The result is with a completion handler that has
+                /// not committed yet. From here: `release` when it
+                /// commits, `redeliver` when it does not.
+                delivering = 3,
             };
         };
 
@@ -459,10 +469,30 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
+        /// The result is handed to a completion handler. The entry keeps
+        /// it until that handler's writes are committed.
+        pub fn deliver(self: *WorkerDispatch, entry: *Entry) void {
+            assert(entry.state == .completed);
+            assert(entry.dispatch_op > 0);
+            assert(entry.deliveries < constants.worker_completion_deliveries_max);
+            assert(self.entry_index(entry) < max_entries);
+            entry.state = .delivering;
+            entry.deliveries += 1;
+        }
+
+        /// The completion handler did not commit: the result is to be
+        /// delivered again.
+        pub fn redeliver(self: *WorkerDispatch, entry: *Entry) void {
+            assert(entry.state == .delivering);
+            assert(entry.deliveries >= 1);
+            assert(entry.deliveries < constants.worker_completion_deliveries_max);
+            assert(self.entry_index(entry) < max_entries);
+            entry.state = .completed;
+        }
+
         /// Release an entry back to free.
         pub fn release(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state != .free); // Negative space: releasing a free entry is a bug.
-            assert(entry.state == .completed or entry.state == .in_flight);
             assert(entry.dispatch_op > 0); // Pair: active entries always have a dispatch op.
             const idx = self.entry_index(entry);
             assert(idx < max_entries);
@@ -471,7 +501,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// Get the entry index from a pointer (pointer arithmetic).
-        fn entry_index(self: *const WorkerDispatch, entry: *const Entry) u8 {
+        pub fn entry_index(self: *const WorkerDispatch, entry: *const Entry) u8 {
             const base = @intFromPtr(&self.entries);
             const ptr = @intFromPtr(entry);
             assert(ptr >= base);
@@ -502,6 +532,14 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .completed => {
                         assert(entry.request_id > 0);
                         assert(entry.dispatch_op > 0);
+                        assert(entry.deliveries < constants.worker_completion_deliveries_max);
+                        completed += 1;
+                    },
+                    .delivering => {
+                        assert(entry.request_id > 0);
+                        assert(entry.dispatch_op > 0);
+                        assert(entry.deliveries >= 1);
+                        assert(entry.deliveries <= constants.worker_completion_deliveries_max);
                         completed += 1;
                     },
                 }

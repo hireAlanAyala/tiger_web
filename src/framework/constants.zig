@@ -265,12 +265,21 @@ pub const worker_result_max: u16 = 4096;
 /// Maximum worker dispatches per handler invocation.
 pub const dispatches_per_handle_max: u8 = 4;
 
+/// How many times a worker's result is handed to its completion
+/// handler before the dispatch is given up as dead. A delivery that
+/// does not end in a commit (the sidecar died, or answered with
+/// something the server refuses) is tried again, because the result
+/// is the only copy; this bounds the trying. Three: one sidecar crash
+/// is ordinary, a handler that fails three times running is broken.
+pub const worker_completion_deliveries_max: u8 = 3;
+
 /// Worker deadline in milliseconds. Documented in ms; ticks derived.
 pub const worker_deadline_ms: u32 = 30_000;
 pub const worker_deadline_ticks: u32 = worker_deadline_ms / tick_ms;
 
 comptime {
     assert(in_flight_workers_max >= 1);
+    assert(worker_completion_deliveries_max >= 1);
     assert(in_flight_workers_max <= 64); // bounded — static allocation
     assert(worker_name_max >= 1);
     assert(worker_name_max <= 128);

@@ -20,7 +20,7 @@ test before its fix.
 | F | `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
 | G | Handlers cannot dispatch: `worker` is never passed to `handle`. `ctx.worker_failed` is never set. | `sidecar.ts` |
 | H | The dispatch body is dropped. The encoder has no case for an object and writes null, so the worker sees `body = {}`. | `sidecar.ts` dispatch section |
-| I | If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
+| I | ✅ fixed (step 3). If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
 | J | Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
 | L | A restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
@@ -56,15 +56,29 @@ the SDK that speaks it.
     that name no worker and asserts recovery skips them.
   - Found on the way: the sidecar simulation's clock was a pointer into
     a returned function's stack (fixed in its own commit).
-- [ ] **3. Hold the worker result until the completion commits** (I).
-  Release the worker entry in `commit_execute_writes`, not on send. On
-  slot cancel the entry returns to completed and is redelivered. Test:
-  kill the sidecar between the completion CALL and its RESULT.
-  A completion whose write fails is the other way into the same hole
-  (since 2026-12-04 the request is rolled back and the slot cancelled).
-  Redelivering that one would fail the same way for ever, so it must
-  resolve the dispatch as dead, with a log entry, and not redeliver.
-  Test: a completion handler returns a write that breaks a constraint.
+- [x] **3. Hold the worker result until the completion commits** (I).
+  A worker entry has a fourth state, `delivering`: the result is with a
+  completion handler that has not committed. The entry is released in
+  `commit_execute_writes`, with the pending index, and not on send.
+  - A completion slot that ends any other way (`pipeline_reset`: its
+    sidecar died, its RESULT was refused or never came, the CALL could
+    not be sent) puts the entry back to `completed`, and the result is
+    delivered again.
+  - Redelivery is bounded: `worker_completion_deliveries_max` (3). After
+    that the dispatch is dead.
+  - A completion whose write fails is dead at once: the same result
+    would fail the same way.
+  - Dead means a `dead_dispatch` entry in the log, so a restart does
+    not run the worker again. One function for it
+    (`worker_resolve_dead`), shared with the deadline.
+  - Tests (`sim_sidecar.zig`): the sidecar is killed between the
+    completion CALL and its RESULT; a completion returns a write that
+    breaks a constraint; a completion is answered with a RESULT the
+    server refuses every time. Each fails on the server before this
+    step.
+  - Still true, by design: the result is held in memory. If the server
+    itself dies before the completion commits, the dispatch is pending
+    in the log and the worker runs again. A worker is at-least-once.
 - [ ] **4. Dispatch identity (op, index)** (D, J). WAL header change;
   own commit with every fixture and the replay tool. Completion entries
   carry their own dispatches. Test: two dispatches from one handle both
