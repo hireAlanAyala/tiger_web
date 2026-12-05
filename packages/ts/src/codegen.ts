@@ -174,7 +174,7 @@ for (const ann of manifest.annotations) {
 }
 
 // Generate OperationValues from operations.json — ensures new operations
-// are available to the sidecar runtime without hand-editing types.generated.ts.
+// are available to the sidecar runtime without editing a type by hand.
 let opsJson: Record<string, number> = {};
 if (opsRegistryPath) {
   try { opsJson = JSON.parse(readFileSync(opsRegistryPath, "utf-8")); } catch { /* no ops registry */ }
@@ -186,7 +186,7 @@ if (opsRegistryPath) {
 }
 
 // Generate Operation type union from operations.json — gives IDE type
-// checking for new operations without hand-editing types.generated.ts.
+// checking for new operations without editing a type by hand.
 const opNames = Object.keys(opsJson).filter(k => k !== "root");
 const opType = opNames.length > 0
   ? opNames.map(n => `"${n}"`).join(" | ")

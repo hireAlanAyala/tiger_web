@@ -5,7 +5,7 @@
 //
 // If this fails, the TypeScript matchRoute() diverges from Zig's match_route().
 
-import { matchRoute } from "./routing.ts";
+import { matchRoute } from "../../packages/ts/src/routing.ts";
 import { readFileSync } from "fs";
 
 const vectors = JSON.parse(
