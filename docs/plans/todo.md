@@ -357,12 +357,15 @@ Each has a recommendation; none blocks the worker work.
    frames. Widening is a format change in three languages and costs
    least before the first release. *Recommendation: two bytes, as its
    own commit, before the worker wire changes (worker-sdk step 5).*
-3. **Should a log remember which operation list wrote it?** The
-   registry file cannot prove the log on disk was written under an
-   earlier version of the same list. Storing the count and a checksum
-   of the list in the log's root entry would. *Recommendation: yes,
-   decided with the review of the log format (worker-sdk step 4
-   changes that header anyway).*
+3. ~~Should a log remember which operation list wrote it?~~ **No**
+   (2026-12-05, checked against the code). Nothing the server reads
+   back from the log depends on an operation's number: an entry holds
+   the SQL that was run, and recovery finds a pending dispatch's
+   handler by the worker's name. The number is a label, read only by
+   the inspection tool (`replay.zig`). A list that moved would
+   mislabel old entries there and run nothing wrongly, which does not
+   pay for a format feature. The registry rules stay: they are what
+   keeps the labels true.
 4. **Where the shop lives.** In `src/` as now, or in `examples/` as an
    ordinary project. *Recommendation: move it, as one mechanical
    commit with nothing else in it.*

@@ -153,9 +153,11 @@ The server prints its port when it is ready, always; that line is how
 
 ## The operation list is a saved format
 
-An operation's number is written into every log entry and read back on
-recovery. If numbers move, an old log is replayed against the wrong
-handlers. So `tigerweb/operations.json` is checked in and:
+An operation's number is written into every log entry, where it says
+which operation made the entry, and into every frame the server and
+the sidecar exchange. If numbers moved, the log would name the wrong
+operation for everything written before. So `tigerweb/operations.json`
+is checked in and:
 
 - Only grows. A number is never reused; an operation whose handlers are
   deleted stays in the registry and the enum, with no route and no
@@ -171,9 +173,11 @@ handlers. So `tigerweb/operations.json` is checked in and:
 its `handle` names neither `db` nor `worker`. The server refuses writes
 or dispatches returned for a read operation.
 
-What the registry cannot prove is that the log on disk was written under
-an earlier version of the same list. Open, with the log review
-(`docs/plans/todo.md`).
+The log does not record which list wrote it, and does not need to.
+Nothing the server reads back from the log depends on the number: an
+entry holds the SQL that was run, and recovery finds the handler of a
+pending worker dispatch by the worker's name. Only the inspection tool
+(`replay.zig`) reads the number, as a label.
 
 ## One name, two programs
 
