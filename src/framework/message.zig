@@ -9,7 +9,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
-const cs = @import("checksum.zig");
 
 /// Session action — set by handle (verify_login_code, logout).
 pub const SessionAction = enum { none, set_authenticated, clear };
@@ -53,8 +52,8 @@ pub const PrefetchIdentity = extern struct {
 /// (see `handler_dispatch.zig`).
 ///
 /// Fields ordered largest-to-smallest alignment to avoid padding gaps.
-/// WAL fields (checksum, checksum_body, parent, op, timestamp) are populated
-/// by wal.zig at commit time. Zeroed when constructed by codec/fuzz/tests.
+/// The message is never stored: the write-ahead log has its own entry
+/// header (`wal.zig`), so nothing here is a checksum or a log position.
 pub fn MessageType(
     comptime Operation: type,
     comptime body_max: comptime_int,
@@ -63,13 +62,8 @@ pub fn MessageType(
     return extern struct {
         const Message = @This();
 
-        checksum: u128,
-        checksum_body: u128,
-        parent: u128,
         id: u128,
         user_id: u128,
-        op: u64,
-        timestamp: i64,
         operation: Operation,
         credential: [credential_max]u8,
         credential_len: u8,
@@ -78,7 +72,7 @@ pub fn MessageType(
 
         pub const credential_max = 97; // auth.cookie_value_max
 
-        /// Byte offset where the body begins. Header = [16..body_offset], body = [body_offset..].
+        /// Byte offset where the body begins.
         pub const body_offset = @offsetOf(Message, "body");
 
         /// What the body of each operation's message is: the body type
@@ -92,7 +86,7 @@ pub fn MessageType(
 
         comptime {
             assert(stdx.no_padding(Message));
-            assert(body_offset == 208);
+            assert(body_offset == 144);
             assert(@sizeOf(Message) == body_offset + body_max);
             assert(body_max > 0);
             // The body sits at 16-byte alignment so a handler's body type
@@ -119,7 +113,7 @@ pub fn MessageType(
         }
 
         /// Construct a message with a typed event value copied into the body.
-        /// Zeroes all fields first — WAL fields default to 0.
+        /// Zeroes all fields first, so the bytes no field covers are zero.
         pub fn init(operation: Operation, id: u128, user_id: u128, event: anytype) Message {
             var msg = std.mem.zeroes(Message);
             msg.operation = operation;
@@ -146,37 +140,6 @@ pub fn MessageType(
             }
             return @ptrCast(@alignCast(&self.body));
         }
-
-        /// Compute checksum_body over body, then checksum over the header
-        /// region only (bytes [16..body_offset]). Follows TigerBeetle's
-        /// set_checksum_body() then set_checksum() pattern.
-        ///
-        /// checksum covers the header (which includes checksum_body), so it
-        /// transitively covers the body. But the two checksums are independent:
-        /// checksum validates the header, checksum_body validates the body.
-        pub fn set_checksum(self: *Message) void {
-            self.checksum_body = cs.checksum(&self.body);
-            const checksum_size = @sizeOf(@TypeOf(self.checksum));
-            self.checksum = cs.checksum(std.mem.asBytes(self)[checksum_size..body_offset]);
-        }
-
-        /// Validate header checksum only (bytes [16..body_offset]).
-        /// Sufficient for recovery scanning — one Aegis pass over the
-        /// header region, not the full entry.
-        pub fn valid_checksum_header(self: *const Message) bool {
-            const checksum_size = @sizeOf(@TypeOf(self.checksum));
-            return self.checksum == cs.checksum(std.mem.asBytes(self)[checksum_size..body_offset]);
-        }
-
-        /// Validate body checksum independently.
-        pub fn valid_checksum_body(self: *const Message) bool {
-            return self.checksum_body == cs.checksum(&self.body);
-        }
-
-        /// Validate both checksums. Header first (cheap reject), then body.
-        pub fn valid_checksum(self: *const Message) bool {
-            return self.valid_checksum_header() and self.valid_checksum_body();
-        }
     };
 }
 
@@ -194,7 +157,7 @@ test "MessageType: a project's own operations, body limit and body types" {
     };
     const Message = MessageType(Operation, 32, handler_imports);
 
-    try std.testing.expectEqual(@as(usize, 208 + 32), @sizeOf(Message));
+    try std.testing.expectEqual(@as(usize, 144 + 32), @sizeOf(Message));
     try std.testing.expect(Message.BodyType(.put) == Entry);
     try std.testing.expect(Message.BodyType(.get) == void);
     try std.testing.expect(Message.BodyType(.root) == void);
@@ -203,11 +166,4 @@ test "MessageType: a project's own operations, body limit and body types" {
     const message = Message.init(.put, 1, 2, entry);
     try std.testing.expectEqual(Operation.put, message.operation);
     try std.testing.expectEqual(@as(u128, 9), message.body_as(Entry).value);
-
-    var checked = message;
-    checked.set_checksum();
-    try std.testing.expect(checked.valid_checksum());
-    checked.body[0] ^= 1;
-    try std.testing.expect(checked.valid_checksum_header());
-    try std.testing.expect(!checked.valid_checksum_body());
 }
