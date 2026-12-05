@@ -10,6 +10,10 @@
 //!   zig build fuzz -- smoke                             # all fuzzers, small event counts
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const fuzz = @import("fuzz_lib.zig");

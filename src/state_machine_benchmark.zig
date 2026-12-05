@@ -16,16 +16,20 @@
 //! holds the 3-run calibration. Phase F regenerates on `ubuntu-22.04`.
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const Duration = stdx.Duration;
 const Bench = @import("framework/bench.zig");
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const StateMachine = App.SM;
-const fuzz = @import("project.zig").fuzz_messages;
+const fuzz = @import("project").fuzz_messages;
 const PRNG = stdx.PRNG;
 
 // Per-operation smoke-mode budgets. Calibrated 10×max(3 runs) at

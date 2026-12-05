@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const constants = @import("framework/constants.zig");
 const wal_mod = @import("framework/wal.zig");
 const Storage = @import("app.zig").Storage;

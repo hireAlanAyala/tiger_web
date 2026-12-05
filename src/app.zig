@@ -21,7 +21,7 @@ const log = marks.wrap_log(std.log.scoped(.app));
 // names `project`, whose root gives the scanner's generated names and,
 // optionally, a body limit and a schema. Nothing here knows which
 // project it is.
-const project = @import("project.zig");
+const project = @import("project");
 const project_shapes = @import("framework/project.zig");
 const fw_message = @import("framework/message.zig");
 const SqliteStorageType = @import("storage.zig").SqliteStorageType;

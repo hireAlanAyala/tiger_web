@@ -1,7 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("framework/constants.zig");
-const project = @import("project.zig");
+const project = @import("project");
 
 /// Domain types — imported directly, same as TB's trace/event.zig
 /// imports from tigerbeetle.zig, vsr.zig, and state_machine.zig.

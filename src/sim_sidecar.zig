@@ -11,10 +11,14 @@
 //! regardless of `is_sidecar_op(op)`.
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const protocol = @import("framework/protocol.zig");
 const sidecar_dispatch = @import("framework/sidecar_dispatch.zig");
 const App = @import("app.zig");

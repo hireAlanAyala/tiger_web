@@ -29,7 +29,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const app = @import("app.zig");
 const http = @import("framework/http.zig");
 const auth = @import("framework/auth.zig");

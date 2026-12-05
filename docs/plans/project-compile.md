@@ -805,12 +805,37 @@ ships that a later step is known to replace.
     since step 4, so a missing project file no longer stops the
     scanner from building.
 
-  - [ ] **5a. The shop becomes the `project` module.** Its files
-    (`handlers/`, `prelude.zig`, the types in `message.zig`,
-    `sql.zig`, the schema, `project.zig` as root) reach the framework
-    through `host`; framework and test files reach the shop through
-    `project`. `app.zig` keeps only what holds for any project. Tests
-    that are about the shop go with it.
+  - [x] **5a. The shop becomes the `project` module.** In the server,
+    both simulations, the fuzzers, the replay tool and the benchmarks
+    the shop's files (`project.zig` as root, `handlers/`,
+    `prelude.zig`, `message.zig`, `sql.zig`, `fuzz_messages.zig`, the
+    schema) are a module of their own. They name the framework only as
+    `@import("host").tiger_web`; everything else names the shop only
+    as `@import("project")`. `app.zig` derives `Message`, `Storage`,
+    the routes and dispatch from the project's generated names and
+    knows no particular project. `build.zig`: `project_add`.
+    - Unit tests: a file that reaches a project is tested once, in the
+      aggregated binary (`tiger_unit_tests.zig`), where the project's
+      files are in the root module so that their own tests run. Eight
+      per-file test roots went. Counts: unit tests 1811 to 1393,
+      simulation 265 to 255, sidecar simulation 279 to 269. All of the
+      difference is repeats: the same test collected by several
+      binaries. The aggregated binary runs 419 and its own check that
+      it lists every file with tests now runs too (it had never been
+      run, and was failing).
+    - The scanner and the scripts binary get no project, so the
+      scanner still builds when the project file is missing.
+    - A failing `test-project` run leaves its shared-memory files in
+      `/dev/shm` (seen twice, removed by hand). To fix with step 6,
+      when that test turns green; check a killed server's cleanup then.
+    - Found on the way: the changelog parser crashed on the
+      repository's own `CHANGELOG.md` (fixed); a storage test wrote a
+      fixed file in `/tmp` while storage tests run in several binaries
+      at once (fixed).
+    - Not done here: `state_machine_test.zig` and the other tests about
+      the shop still sit on the framework's side and name the shop
+      through `project`. They compile only with the shop as the
+      project, which is all there is until 5c.
   - [ ] **5b. The binding for a project with no Zig code.** Body limit
     (see step 4's note), storage with no schema, an empty handler
     table. The TypeScript example compiles as a project; the sidecar

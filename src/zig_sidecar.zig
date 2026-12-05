@@ -11,12 +11,16 @@
 //! TS sidecar (52K) tells us the exact Node.js runtime cost.
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const stdx = @import("stdx");
 const posix = std.posix;
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("framework/protocol.zig");
-const message = @import("project.zig").message;
+const message = @import("project").message;
 
 const REGION_HEADER_SIZE = 64;
 const SLOT_HEADER_SIZE = 64;

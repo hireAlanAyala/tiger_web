@@ -31,6 +31,35 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// In this binary the project is not a module of its own: its files
+/// are here by path, so that their tests run (only the root module's
+/// do). The build names this module both `host` and `project`, so this
+/// file is what the shop's files and the framework's files each find,
+/// and it passes on what each asks for.
+pub const tiger_web = @import("tiger_web.zig");
+
+const project = @import("project.zig");
+pub const Operation = project.Operation;
+pub const Status = project.Status;
+pub const registry_checksum = project.registry_checksum;
+pub const routes = project.routes;
+pub const prefetch_specs = project.prefetch_specs;
+pub const handler_imports = project.handler_imports;
+pub const body_max = project.body_max;
+pub const schema = project.schema;
+pub const message = project.message;
+pub const sql = project.sql;
+pub const fuzz_messages = project.fuzz_messages;
+
+comptime {
+    // Everything the shop's root gives is passed on.
+    for (@typeInfo(project).@"struct".decls) |decl| {
+        if (!@hasDecl(@This(), decl.name)) {
+            @compileError("tiger_unit_tests.zig does not pass on project." ++ decl.name);
+        }
+    }
+}
+
 comptime {
     // Root-level app modules.
     _ = @import("app.zig");

@@ -585,6 +585,21 @@ pub fn build(b: *std.Build) void {
 // centralize C linking either.
 // =====================================================================
 
+/// Give a binary its project: the module the framework's files import
+/// as `project`. The project's Zig files find the framework through
+/// `host`, the root file of the binary they are compiled into
+/// (docs/plans/project-compile.md, step 5).
+fn project_add(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    stdx_module: *std.Build.Module,
+) void {
+    const project = b.createModule(.{ .root_source_file = b.path("src/project.zig") });
+    project.addImport("stdx", stdx_module);
+    project.addImport("host", compile.root_module);
+    compile.root_module.addImport("project", project);
+}
+
 /// Main tiger-web binary + populates `install` and `run` steps.
 fn build_tiger_web(
     b: *std.Build,
@@ -603,6 +618,7 @@ fn build_tiger_web(
         .optimize = options.optimize,
     });
     exe.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, exe, options.stdx_module);
     exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
@@ -635,6 +651,7 @@ fn build_check(
         .optimize = options.optimize,
     });
     check_exe.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, check_exe, options.stdx_module);
     check_exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(check_exe);
     steps.check.dependOn(&check_exe.step);
@@ -658,6 +675,7 @@ fn build_replay(
         .optimize = options.optimize,
     });
     replay_exe.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, replay_exe, options.stdx_module);
     replay_exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(replay_exe);
     steps.install.dependOn(&b.addInstallArtifact(replay_exe, .{}).step);
@@ -685,6 +703,7 @@ fn build_sim(
         .optimize = options.optimize,
     });
     sim_tests.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, sim_tests, options.stdx_module);
     sim_tests.root_module.addOptions("build_options", options.build_options);
     link_sqlite(sim_tests);
     const run_sim_tests = b.addRunArtifact(sim_tests);
@@ -711,6 +730,7 @@ fn build_sidecar_sim(
         .optimize = options.optimize,
     });
     sidecar_sim.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, sidecar_sim, options.stdx_module);
     sidecar_sim.root_module.addOptions("build_options", options.build_options);
     link_sqlite(sidecar_sim);
     const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
@@ -744,6 +764,7 @@ fn build_fuzz(
         .optimize = options.optimize,
     });
     fuzz_exe.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, fuzz_exe, options.stdx_module);
     fuzz_exe.root_module.addOptions("build_options", options.build_options);
     link_sqlite(fuzz_exe);
     steps.install.dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
@@ -819,6 +840,14 @@ fn build_focus(
     focus_exe.root_module.addImport("stdx", options.stdx_module);
     focus_exe.root_module.addOptions("build_options", options.build_options);
     focus_exe.root_module.addImport("tiger_web", options.tiger_web_module);
+    // The framework's files are in the tiger_web module here, so that
+    // module is the one that imports the project.
+    {
+        const project = b.createModule(.{ .root_source_file = b.path("src/project.zig") });
+        project.addImport("stdx", options.stdx_module);
+        project.addImport("host", focus_exe.root_module);
+        options.tiger_web_module.addImport("project", project);
+    }
 
     focus_exe.step.dependOn(options.native_addon_step);
     link_sqlite(focus_exe);
@@ -851,6 +880,7 @@ fn build_zig_sidecar(
     });
     // Allow imports from the root (protocol.zig, message.zig).
     exe.root_module.addImport("stdx", options.stdx_module);
+    project_add(b, exe, options.stdx_module);
     link_sqlite(exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 }
@@ -1037,6 +1067,10 @@ fn build_unit_test_binary(
         .optimize = options.optimize,
     });
     unit_test_binary.root_module.addImport("stdx", options.stdx_module);
+    // The project's files are in this binary's own module, so that
+    // their tests run; see the head of tiger_unit_tests.zig.
+    unit_test_binary.root_module.addImport("project", unit_test_binary.root_module);
+    unit_test_binary.root_module.addImport("host", unit_test_binary.root_module);
     unit_test_binary.root_module.addOptions("build_options", options.build_options);
     // `test_options` matches TB's `tigerbeetle/build.zig:885-893,915`
     // pattern: a build-time module that exposes a `benchmark: bool`
@@ -1348,6 +1382,7 @@ fn build_bench(
             .optimize = options.optimize,
         });
         bench_smoke.root_module.addImport("stdx", options.stdx_module);
+        project_add(b, bench_smoke, options.stdx_module);
         bench_smoke.root_module.addOptions("build_options", options.build_options);
         bench_smoke.root_module.addOptions("test_options", bench_smoke_options);
         link_sqlite(bench_smoke);
@@ -1361,6 +1396,7 @@ fn build_bench(
             .optimize = options.optimize,
         });
         bench_real.root_module.addImport("stdx", options.stdx_module);
+        project_add(b, bench_real, options.stdx_module);
         bench_real.root_module.addOptions("build_options", options.build_options);
         bench_real.root_module.addOptions("test_options", bench_real_options);
         link_sqlite(bench_real);

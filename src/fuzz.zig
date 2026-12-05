@@ -10,12 +10,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const fuzz_lib = @import("fuzz_lib.zig");
-const fuzz_messages = @import("project.zig").fuzz_messages;
+const fuzz_messages = @import("project").fuzz_messages;
 const FuzzArgs = fuzz_lib.FuzzArgs;
 const StateMachine = App.SM;
 const PRNG = @import("stdx").PRNG;

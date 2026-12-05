@@ -1,7 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
-const tiger_web = @import("tiger_web.zig");
+const tiger_web = @import("host").tiger_web;
 const fw_message = tiger_web.message;
 
 pub const maybe = stdx.maybe;

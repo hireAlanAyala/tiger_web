@@ -7,7 +7,7 @@
 //! each app defines its own prelude based on its domain types.
 
 const std = @import("std");
-const tiger_web = @import("tiger_web.zig");
+const tiger_web = @import("host").tiger_web;
 const sm = tiger_web.state_machine;
 const fw_parse = tiger_web.parse;
 const fw_handler = tiger_web.handler;

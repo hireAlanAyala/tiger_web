@@ -42,13 +42,17 @@
 //! holds the 3-run calibration. Phase F regenerates on `ubuntu-22.04`.
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const assert = std.debug.assert;
 
 const stdx = @import("stdx");
 
 const Bench = @import("framework/bench.zig");
 
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const Wal = @import("framework/wal.zig").WalType(message.Operation);
 const parse_one_dispatch = @import("framework/pending_dispatch.zig").parse_one_dispatch;
 

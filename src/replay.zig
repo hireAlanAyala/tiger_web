@@ -10,12 +10,16 @@
 //! Entries are read sequentially (forward scan, length-prefixed).
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const wal_mod = @import("framework/wal.zig");
 const cs = @import("framework/checksum.zig");
 const pd = @import("framework/pending_dispatch.zig");
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const protocol = @import("framework/protocol.zig");
 const Storage = @import("app.zig").Storage;
 

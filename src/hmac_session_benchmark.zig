@@ -39,6 +39,10 @@
 //! holds the 3-run calibration. Phase F regenerates on `ubuntu-22.04`.
 
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const assert = std.debug.assert;
 
 const auth = @import("framework/auth.zig");

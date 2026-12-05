@@ -43,6 +43,10 @@
 
 const std = @import("std");
 
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
+
 const cache_line_size = @import("framework/constants.zig").cache_line_size;
 const shm_layout = @import("framework/shm_layout.zig");
 

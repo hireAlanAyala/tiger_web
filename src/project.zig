@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const tiger_web = @import("tiger_web.zig");
+const tiger_web = @import("host").tiger_web;
 const generated = @import("generated/project.generated.zig");
 
 pub const Operation = generated.Operation;

@@ -1,7 +1,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const testing = std.testing;
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const wal_mod = @import("framework/wal.zig");
 const Wal = wal_mod.WalType(message.Operation);
 

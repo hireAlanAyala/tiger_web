@@ -24,7 +24,9 @@ const stdx = @import("stdx");
 // requires it inside Zig's package boundary; the src/ entry points
 // it references go through modules rather than relative `src/...zig` paths
 // relative paths. Matches TB's pattern of `vsr`, `stdx` as modules.
-const tiger_web = @import("tiger_web");
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web");
 const scanner = tiger_web.scanner;
 const server_main = tiger_web.main;
 const builtin = @import("builtin");

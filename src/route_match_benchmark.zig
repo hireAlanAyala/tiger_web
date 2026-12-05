@@ -43,13 +43,17 @@
 
 const std = @import("std");
 
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
+
 const stdx = @import("stdx");
 
 const Bench = @import("framework/bench.zig");
 
 const http = @import("framework/http.zig");
 const parse = @import("framework/parse.zig");
-const message = @import("project.zig").message;
+const message = @import("project").message;
 const gen = @import("app.zig");
 
 const repetitions = 35;

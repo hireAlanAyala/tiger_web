@@ -1,4 +1,8 @@
 const std = @import("std");
+
+/// Where the project compiled into this binary finds the framework
+/// (it imports this file as `host`).
+pub const tiger_web = @import("tiger_web.zig");
 const stdx = @import("stdx");
 pub const build_options = @import("build_options");
 const IO = @import("framework/io.zig").IO;
