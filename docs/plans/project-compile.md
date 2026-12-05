@@ -756,6 +756,53 @@ ships that a later step is known to replace.
 - [ ] **5. The `project` module.** `build.zig` takes a project
   directory; the repository's default is the ecommerce app. All
   existing gates now run through the project path.
+
+  Three compiler rules decide the layout. Each was run as a small
+  experiment on 2026-12-04, not read from documentation:
+  1. A module cannot import a file above its root file's directory.
+     So the generated file cannot be a module root while it sits in
+     `generated/` and imports `../handlers/x.zig`.
+  2. A file cannot belong to two modules. So the framework's files
+     cannot be both "the files `main.zig` imports by path" and "the
+     module a project's Zig handler imports by name".
+  3. Two modules may import each other, and may share a directory as
+     long as no file is in both.
+
+  What follows from them (TigerBeetle's own shape: `vsr` is a module,
+  binaries import it by name):
+  - The framework is one module, `tiger_web`, rooted at
+    `src/tiger_web.zig`. Every binary and test root imports it by
+    name; none imports a framework file by path. The unit tests are
+    that module's own tests.
+  - The project is one module, `project`. For a project with no Zig
+    code its root is the generated file. For a project with Zig code
+    (the shop; later a user's mixed project) its root is a
+    hand-written `project.zig` at the top of the project, which
+    re-exports the generated tables by name and is where the project's
+    own Zig tests hang. The framework asks only for the generated
+    names, so the two kinds look the same to it.
+  - The shop's files (`handlers/`, `prelude.zig`, the types in
+    `message.zig`, `sql.zig`, the schema) are the `project` module and
+    import `tiger_web` by name. Tests that are about the shop
+    (`state_machine_test.zig`, the body generators in `fuzz.zig`) go
+    with it. They stay in `src/` (rule 3); moving them is owner
+    question 4.
+  - No longer a problem: the scanner imports only the wire protocol
+    and the HTTP parser, neither of which reaches a generated file
+    since step 4, so a missing project file no longer stops the
+    scanner from building.
+
+  - [ ] **5a. Binary and test roots import `tiger_web` by name.** One
+    root at a time; the hub exports what each needs. No behaviour
+    change.
+  - [ ] **5b. The shop becomes the `project` module.** Its files
+    import `tiger_web`; the framework imports `project`. `app.zig`
+    keeps only what holds for any project.
+  - [ ] **5c. The binding for a project with no Zig code.** Body limit
+    (see step 4's note), storage with no schema, an empty handler
+    table. The TypeScript example compiles as a project; the sidecar
+    simulation's copy of its project file can then go (step 7).
+  - [ ] **5d. `build.zig` takes `-Dproject=`.** Default: the shop.
 - [ ] **6. The CLI drives the compiler.** Compiler download and cache,
   embedded framework source, `build` = scan + compile, `dev` runs the
   built server as a child. **Deletes:** the server thread inside the
