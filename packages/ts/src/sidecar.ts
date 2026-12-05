@@ -28,7 +28,7 @@ import {
   type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
-import { readRowSet, writeParams } from "./serde.ts";
+import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
@@ -391,9 +391,7 @@ function prefetchResult(
   buf[rpos] = capturedQueries.length; rpos += 1;
   for (const q of capturedQueries) {
     buf[rpos] = q.mode === "query" ? 0x00 : 0x01; rpos += 1;
-    const sqlBytes = _encoder.encode(q.sql);
-    bufDv.setUint16(rpos, sqlBytes.length, false); rpos += 2;
-    buf.set(sqlBytes, rpos); rpos += sqlBytes.length;
+    rpos = writeText16(bufDv, rpos, String(q.sql), "prefetch SQL");
     buf[rpos] = q.params.length; rpos += 1;
     rpos += writeParams(bufDv, rpos, q.params);
   }
@@ -671,16 +669,13 @@ function handleRender(
   _resultBuf[9] = 0x00; // success flag
   let rpos = 10; // after RESULT header
 
-  const statusBytes = _encoder.encode(status);
-  _resultDv.setUint16(rpos, statusBytes.length, false); rpos += 2;
-  _resultBuf.set(statusBytes, rpos); rpos += statusBytes.length;
+  // Text is encoded where it goes (writeText16, serde.ts).
+  rpos = writeText16(_resultDv, rpos, status, "status");
   _resultBuf[rpos] = sessionAction; rpos += 1;
   _resultBuf[rpos] = _writes.length; rpos += 1;
   for (const w of _writes) {
-    const sqlB = _encoder.encode(String(w[0]));
     const wParams = w.slice(1);
-    _resultDv.setUint16(rpos, sqlB.length, false); rpos += 2;
-    _resultBuf.set(sqlB, rpos); rpos += sqlB.length;
+    rpos = writeText16(_resultDv, rpos, String(w[0]), "write SQL");
     _resultBuf[rpos] = wParams.length; rpos += 1;
     // The one encoder (serde.ts): a fraction stays a fraction, and a
     // value SQL has no type for throws instead of being written NULL.

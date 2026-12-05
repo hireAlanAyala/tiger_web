@@ -162,6 +162,31 @@ export function writeParams(buf: DataView, offset: number, params: unknown[]): n
   return pos - offset;
 }
 
+/**
+ * Write `text` as [length: u16 BE][UTF-8 bytes] at `pos`; returns the
+ * position after it. `what` names it in the two errors: longer than
+ * 65535 bytes, or more than the buffer has room for. Never cut.
+ *
+ * Encoded where it goes, behind its length: encoding to an array of
+ * its own first costs twenty times as much (0.8 µs a string against
+ * 0.04, Node 22). The window ends at the buffer's end or at the
+ * longest the text may be, whichever is first, so text that stops
+ * short of its own end did not fit one of the two.
+ */
+export function writeText16(buf: DataView, pos: number, text: string, what: string): number {
+  const start = pos + 2;
+  const room = Math.min(buf.byteLength - start, 0xFFFF);
+  if (room < 0) throw new RangeError(what + ": no room for its length");
+  const window = new Uint8Array(buf.buffer, buf.byteOffset + start, room);
+  const { read, written } = _encoder.encodeInto(text, window);
+  if (read < text.length) {
+    if (room < 0xFFFF) throw new RangeError(what + " does not fit the buffer");
+    throw new Error(what + " exceeds u16 max length: " + _encoder.encode(text).length);
+  }
+  buf.setUint16(pos, written, false);
+  return start + written;
+}
+
 const I64_MAX = 2n ** 63n - 1n;
 const I64_MIN = -(2n ** 63n);
 
@@ -218,23 +243,7 @@ export function writeTypedParam(buf: DataView, pos: number, val: unknown): numbe
 
   if (typeof val === "string") {
     buf.setUint8(pos, TypeTag.text);
-    // Encoded where it goes, behind the two bytes of its length:
-    // encoding to an array of its own first costs twenty times as
-    // much (0.8 µs a string against 0.04, Node 22). The window ends
-    // at the buffer's end or at the longest a parameter may be,
-    // whichever is first, so text that stops short of its own end did
-    // not fit one of the two.
-    const start = pos + 3;
-    const room = Math.min(buf.byteLength - start, 0xFFFF);
-    if (room < 0) throw new RangeError("text param: no room for its length");
-    const window = new Uint8Array(buf.buffer, buf.byteOffset + start, room);
-    const { read, written } = _encoder.encodeInto(val, window);
-    if (read < val.length) {
-      if (room < 0xFFFF) throw new RangeError("text param does not fit the buffer");
-      throw new Error("text param exceeds u16 max length: " + _encoder.encode(val).length);
-    }
-    buf.setUint16(pos + 1, written, false);
-    return start + written;
+    return writeText16(buf, pos + 1, val, "text param");
   }
 
   if (val instanceof Uint8Array) {

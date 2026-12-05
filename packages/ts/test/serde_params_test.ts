@@ -6,7 +6,7 @@
 //
 // Run: npx tsx packages/ts/test/serde_params_test.ts
 
-import { writeParams } from "../src/serde.ts";
+import { writeParams, writeText16 } from "../src/serde.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -96,6 +96,36 @@ check("parameters follow one another",
 
   const object = throws(() => writeParams(new DataView(bytes.buffer), 0, [{ a: 1 }]));
   check("a value SQL has no type for is refused", object.includes("unsupported param type"), object);
+}
+
+// --- Text with its length, as a status and a statement's SQL are
+// written: the same bytes as a text parameter's, without the tag.
+{
+  const bytes = new Uint8Array(64).fill(0xee);
+  const view = new DataView(bytes.buffer);
+  const end = writeText16(view, 10, "ok", "status");
+  check("a status: its length (u16 BE), its bytes, and its end",
+    end === 14 && hex(bytes.subarray(8, 16)) === "eeee" + "0002" + "6f6b" + "eeee");
+
+  const sql = "UPDATE t SET name = 'é' WHERE id = ?1";
+  const sqlEnd = writeText16(view, 0, sql, "write SQL");
+  const expected = new TextEncoder().encode(sql);
+  check("SQL: counted in bytes, written whole, nothing after it",
+    sqlEnd === 2 + expected.length && bytes[0] === 0 && bytes[1] === expected.length &&
+    hex(bytes.subarray(2, sqlEnd)) === hex(expected) && bytes[sqlEnd] === 0xee);
+
+  check("empty text is a length of 0",
+    writeText16(view, 20, "", "status") === 22 && bytes[20] === 0 && bytes[21] === 0);
+
+  const big = new DataView(new ArrayBuffer(0x10010));
+  const long = throws(() => writeText16(big, 0, "a".repeat(0x10000), "write SQL"));
+  check("65536 bytes are refused, and the error says of what",
+    long === "Error: write SQL exceeds u16 max length: 65536", long);
+  const full = throws(() => writeText16(new DataView(new ArrayBuffer(6)), 0, "abcde", "status"));
+  check("text that does not fit the buffer is refused, not cut",
+    full === "RangeError: status does not fit the buffer", full);
+  const none = throws(() => writeText16(new DataView(new ArrayBuffer(4)), 3, "", "status"));
+  check("as is one with no room for its length", none.startsWith("RangeError"), none);
 }
 
 if (failed > 0) {
