@@ -101,7 +101,7 @@ fn fuzz_dispatch(
     assert(slot < 8);
     const op: u64 = prng.range_inclusive(u64, 1, 1_000_000);
     const index = prng.range_inclusive(u8, 0, constants.dispatches_per_handle_max - 1);
-    assert(wd.dispatch(slot, "fuzz_worker", "fuzz_args", .{ .op = op, .index = index }, tick));
+    wd.dispatch(slot, "fuzz_worker", "fuzz_args", .{ .op = op, .index = index }, tick);
     slots[slot] = .{ .op = op, .request_id = wd.entries[slot].request_id };
     counters.dispatches_total += 1;
     return 1;
@@ -194,8 +194,12 @@ fn fuzz_invalid_query_mode(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *
 }
 
 fn fuzz_deadline(wd: *WorkerDispatch, dispatched_count: *u8, counters: *Counters, tick: u32) void {
-    if (wd.check_deadlines(tick +% 100_000, 3000)) |entry| {
-        wd.release(entry);
+    if (wd.expire_past_deadline(tick +% 100_000, 3000)) |expired| {
+        // It waits for its completion handler like an answered one.
+        assert(expired.state == .completed);
+        assert(expired.outcome == .dead);
+        assert(expired.result_len == 0);
+        wd.release(&wd.entries[wd.entry_index(expired)]);
         dispatched_count.* -%= 1;
         counters.deadlines_detected += 1;
     }

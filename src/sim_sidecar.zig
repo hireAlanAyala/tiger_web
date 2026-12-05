@@ -1005,12 +1005,24 @@ const TestHarness = struct {
     /// Play the worker: check the CALL the server wrote names our
     /// worker, then write its RESULT into the worker SHM slot.
     fn complete_worker(h: *TestHarness, flag: ResultFlag, data: []const u8) void {
-        const dispatch = &h.server.worker_dispatch;
         const index = h.worker_unanswered_index().?;
+        const request_id = h.server.worker_dispatch.entries[index].request_id;
+        h.complete_worker_call(index, request_id, flag, data);
+    }
+
+    /// The RESULT of the CALL `request_id`, which the worker slot
+    /// `index` holds: the server may have given up on it since.
+    fn complete_worker_call(
+        h: *TestHarness,
+        index: u8,
+        request_id: u64,
+        flag: ResultFlag,
+        data: []const u8,
+    ) void {
+        const dispatch = &h.server.worker_dispatch;
         const shm_slot = &dispatch.region.?.slots[index];
 
         // CALL: [tag][request_id: u64 BE][name_len: u16 BE][name][args]
-        const request_id = dispatch.entries[index].request_id;
         const call = shm_slot.request[0..shm_slot.header.request_len];
         assert(call[0] == @intFromEnum(protocol.CallTag.call));
         assert(std.mem.readInt(u64, call[1..9], .big) == request_id);
@@ -3459,6 +3471,50 @@ test "worker: a failed worker's error text is logged, not given to the handler" 
     try std.testing.expectEqual(worker_dispatch_id, seen.id);
     try std.testing.expectEqual(protocol.WorkerOutcome.failure, seen.outcome);
     try std.testing.expectEqualStrings("", seen.body());
+}
+
+test "worker: one that misses its deadline completes as dead, and a late answer is ignored" {
+    // The deadline wrote an entry to the log and stopped: the handler
+    // that marks the order failed never ran, so the order stayed as it
+    // was for ever.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+    const index = h.worker_unanswered_index().?;
+    const request_id = h.server.worker_dispatch.entries[index].request_id;
+
+    // One tick short of the deadline nothing has happened.
+    for (0..constants.worker_deadline_ticks - 10) |_| h.tick_all();
+    try std.testing.expect(h.worker_in_flight());
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.completion_calls_processed);
+
+    const mark = marks.check("worker missed its deadline");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(worker_operation, seen.operation);
+    try std.testing.expectEqual(worker_dispatch_id, seen.id);
+    try std.testing.expectEqual(protocol.WorkerOutcome.dead, seen.outcome);
+    try std.testing.expectEqualStrings("", seen.body());
+    // Its end is the completion's entry: the handler's writes and the
+    // dispatch's resolution are one entry.
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+
+    // The worker answers after all. Nobody is waiting.
+    h.complete_worker_call(index, request_id, .success, "{\"charge_id\":\"late\"}");
+    for (0..50) |_| h.tick_all();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expect(h.worker_lifecycle_settled());
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
 test "worker: a result over the size limit is a failure, not a cut body" {

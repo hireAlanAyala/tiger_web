@@ -3798,19 +3798,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(pd_entry.id.valid());
 
                 const slot = server.worker_dispatch.acquire_slot() orelse return; // backpressure
-                if (!server.worker_dispatch.dispatch(
+                server.worker_dispatch.dispatch(
                     slot,
                     pd_entry.name[0..pd_entry.name_len],
                     pd_entry.args[0..pd_entry.args_len],
                     pd_entry.id,
                     server.tick_count,
-                )) {
-                    log.warn("worker dispatch failed (frame too large) for op={d} index={d}", .{
-                        pd_entry.id.op,
-                        pd_entry.id.index,
-                    });
-                    continue; // skip this dispatch, try others
-                }
+                );
                 pd_entry.state = .in_flight;
             }
         }
@@ -3830,10 +3824,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             while (server.worker_dispatch.take_completed()) |w_entry| {
                 const dispatch_id = w_entry.dispatch_id();
                 assert(dispatch_id.valid());
-                const outcome: WorkerOutcome = switch (w_entry.result_flag) {
-                    .success => .success,
-                    .failure => .failure,
-                };
+                const outcome: WorkerOutcome = w_entry.outcome;
 
                 // Look up the completion operation from the pending index.
                 const pd_entry = server.pending_index.find(dispatch_id) orelse {
@@ -3877,7 +3868,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // A failed worker's data is its error text: for the
                 // log, never for the handler to read as a result.
                 const result = w_entry.result_data[0..w_entry.result_len];
-                if (outcome != .success and w_entry.deliveries == 0) {
+                if (outcome == .dead) assert(result.len == 0);
+                if (outcome == .failure and w_entry.deliveries == 0) {
                     log.mark.warn("worker failed: .{s} (dispatch op={d} index={d}): {s}", .{
                         @tagName(completion_op),
                         dispatch_id.op,
@@ -3909,13 +3901,25 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Check for in-flight workers past their deadline. Resolve as dead.
+        /// A worker that has not answered by its deadline will not be
+        /// waited for: its completion handler runs, told the outcome
+        /// is `dead`, as it would for a worker that answered. The
+        /// dispatch is resolved when that handler commits.
         fn check_worker_deadlines(server: *Server) void {
             assert(server.sidecar_bus_wired);
             const deadline = @import("constants.zig").worker_deadline_ticks;
             comptime assert(deadline > 0);
-            while (server.worker_dispatch.check_deadlines(server.tick_count, deadline)) |entry| {
-                server.worker_resolve_dead(entry, "the worker did not answer by its deadline");
+            while (server.worker_dispatch.expire_past_deadline(
+                server.tick_count,
+                deadline,
+            )) |entry| {
+                assert(entry.state == .completed);
+                assert(entry.outcome == .dead);
+                log.mark.warn("worker missed its deadline: op={d} index={d}. " ++
+                    "Its completion handler is told", .{
+                    entry.dispatch_op,
+                    entry.dispatch_index,
+                });
             }
         }
 

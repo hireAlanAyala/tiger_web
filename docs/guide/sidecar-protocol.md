@@ -308,6 +308,10 @@ worker's return value, `{}` unless the outcome is success), and with
 `worker_failed`: a boolean, true unless the outcome is success. What a
 failed worker threw is in the server's log and is not passed on.
 
+`dead` is a worker that did not answer within 30 seconds
+(`worker_deadline_ms`). The server stops waiting; if a RESULT for that
+CALL arrives later it is ignored.
+
 The RESULT data has the layout of the handle_render RESULT: status,
 writes, dispatches (a completion may dispatch the next worker). The
 html is ignored.

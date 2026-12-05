@@ -90,7 +90,10 @@ after a machine failure is manual.
 4. The scanner checks at build time that a completion handler reads
    `ctx.worker_failed`.
 
-Guarantees 1 and 3 are not yet true without any crash at all: a
-dispatch past its deadline never runs its completion handler, and only
-the first dispatch from a handle is tracked. Those are defects, not
-accepted gaps, and are fixed under `docs/plans/worker-sdk.md`.
+Guarantee 3 has one limit. The handler runs for a worker that answered,
+one that failed, and one that missed its deadline (`outcome = dead`).
+What ends a dispatch without its handler's writes is that handler
+itself: one whose write is refused, or that does not commit in
+`worker_completion_deliveries_max` deliveries. Running it again would
+fail the same way, so the dispatch's end is written to the log as dead
+and a warning names it.

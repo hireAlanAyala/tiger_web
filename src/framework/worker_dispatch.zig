@@ -89,6 +89,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         };
 
         const slot_data_size = constants.frame_max;
+        /// The largest CALL: tag, request id, name length, name, args.
+        const call_size_max = 1 + 8 + 2 + constants.worker_name_max + constants.worker_args_max;
 
         pub const SlotPair = extern struct {
             header: SlotHeader,
@@ -123,7 +125,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             dispatch_op: u64 = 0,
             dispatch_index: u8 = 0,
             dispatched_tick: u32 = 0, // server tick count for deadline
-            result_flag: ResultFlag = .success,
+            /// How it ended. `dead`: no answer by the deadline.
+            outcome: protocol.WorkerOutcome = .success,
             result_data: [constants.worker_result_max]u8 = undefined,
             result_len: usize = 0,
             /// How many times the result was handed to the completion
@@ -139,8 +142,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 free = 0,
                 /// The CALL is out; the worker has not answered.
                 in_flight = 1,
-                /// The worker answered. The result waits here, the
-                /// only copy, for a completion handler to take it.
+                /// The worker answered, or its deadline passed. The
+                /// result waits here, the only copy, for a completion
+                /// handler to take it.
                 completed = 2,
                 /// The result is with a completion handler that has
                 /// not committed yet. From here: `release` when it
@@ -262,9 +266,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
-        /// Dispatch a worker CALL to the given SHM slot.
-        /// Dispatch a worker CALL to the given SHM slot.
-        /// Returns false if the CALL frame is too large (name + args exceed frame_max).
+        /// Dispatch a worker CALL to the given SHM slot. The largest
+        /// name and args a dispatch can have fit a slot (below), so
+        /// there is no CALL that cannot be sent.
         pub fn dispatch(
             self: *WorkerDispatch,
             slot_index: u8,
@@ -272,13 +276,17 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             args: []const u8,
             id: DispatchId,
             tick: u32,
-        ) bool {
+        ) void {
+            comptime assert(call_size_max <= slot_data_size);
+            comptime assert(constants.worker_name_max <= protocol.function_name_max);
             assert(slot_index < max_entries);
             assert(self.region != null);
             assert(self.entries[slot_index].state == .free);
             // Pair: free state implies no active dispatch.
             assert(self.entries[slot_index].dispatch_op == 0);
             assert(name.len > 0);
+            assert(name.len <= constants.worker_name_max);
+            assert(args.len <= constants.worker_args_max);
             assert(id.valid());
 
             const region = self.region.?;
@@ -290,13 +298,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 self.next_request_id,
                 name,
                 args,
-            ) orelse {
-                log.warn(
-                    "CALL frame too large: name_len={d} args_len={d}",
-                    .{ name.len, args.len },
-                );
-                return false;
-            };
+            ).?;
+            assert(payload_len <= call_size_max);
 
             // CRC convention (len ++ payload) is defined in shm_layout.
             const len32: u32 = @intCast(payload_len);
@@ -317,7 +320,6 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             };
 
             self.next_request_id += 1;
-            return true;
         }
 
         /// Poll all in-flight slots for RESULT or QUERY frames from the sidecar.
@@ -375,12 +377,15 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     result.data.len,
                     constants.worker_result_max,
                 });
-                entry.result_flag = .failure;
+                entry.outcome = .failure;
                 entry.result_len = 0;
                 entry.state = .completed;
                 return;
             }
-            entry.result_flag = flag;
+            entry.outcome = switch (flag) {
+                .success => .success,
+                .failure => .failure,
+            };
             stdx.copy_disjoint(
                 .exact,
                 u8,
@@ -458,18 +463,26 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
-        /// Return the first in-flight entry past its deadline, or null.
+        /// End the first in-flight entry past its deadline, and return
+        /// it, or null. It ends as an answered one does, with the
+        /// outcome `dead` and no result: its completion handler runs,
+        /// and an answer that comes later finds nobody waiting.
         /// `current_tick` is the server's monotonic tick count.
         /// `deadline_ticks` is the max ticks before a dispatch is dead.
-        pub fn check_deadlines(
+        pub fn expire_past_deadline(
             self: *WorkerDispatch,
             current_tick: u32,
             deadline_ticks: u32,
-        ) ?*Entry {
+        ) ?*const Entry {
             assert(deadline_ticks > 0);
             for (&self.entries) |*entry| {
                 if (entry.state != .in_flight) continue;
-                if (current_tick -% entry.dispatched_tick >= deadline_ticks) return entry;
+                if (current_tick -% entry.dispatched_tick < deadline_ticks) continue;
+                assert(entry.deliveries == 0);
+                entry.outcome = .dead;
+                entry.result_len = 0;
+                entry.state = .completed;
+                return entry;
             }
             return null;
         }
@@ -600,7 +613,7 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
     defer wd.deinit_test();
 
     const slot: u8 = 0;
-    assert(wd.dispatch(slot, "charge_payment", "test_args", .{ .op = 1, .index = 0 }, 100));
+    wd.dispatch(slot, "charge_payment", "test_args", .{ .op = 1, .index = 0 }, 100);
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[slot].state);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].request_id);
@@ -622,7 +635,7 @@ test "WorkerDispatch: poll detects completion" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    assert(wd.dispatch(0, "process_image", "", .{ .op = 5, .index = 0 }, 200));
+    wd.dispatch(0, "process_image", "", .{ .op = 5, .index = 0 }, 200);
 
     // Simulate sidecar writing a RESULT.
     simulate_result(&wd, 0, 1, .success, "result_data_123");
@@ -630,7 +643,7 @@ test "WorkerDispatch: poll detects completion" {
     wd.poll_completions(&DummyStorage{});
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
-    try testing.expectEqual(ResultFlag.success, wd.entries[0].result_flag);
+    try testing.expectEqual(protocol.WorkerOutcome.success, wd.entries[0].outcome);
     try testing.expectEqualSlices(
         u8,
         "result_data_123",
@@ -645,7 +658,7 @@ test "WorkerDispatch: take_completed returns entry" {
     // No completed entries yet.
     try testing.expect(wd.take_completed() == null);
 
-    assert(wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, 300));
+    wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, 300);
     simulate_result(&wd, 0, 1, .success, "done");
     wd.poll_completions(&DummyStorage{});
 
@@ -663,11 +676,11 @@ test "WorkerDispatch: failure result" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    assert(wd.dispatch(0, "flaky_worker", "", .{ .op = 15, .index = 0 }, 400));
+    wd.dispatch(0, "flaky_worker", "", .{ .op = 15, .index = 0 }, 400);
     simulate_result(&wd, 0, 1, .failure, "error: timeout");
     wd.poll_completions(&DummyStorage{});
 
-    try testing.expectEqual(ResultFlag.failure, wd.entries[0].result_flag);
+    try testing.expectEqual(protocol.WorkerOutcome.failure, wd.entries[0].outcome);
     try testing.expectEqualSlices(
         u8,
         "error: timeout",
@@ -675,19 +688,31 @@ test "WorkerDispatch: failure result" {
     );
 }
 
-test "WorkerDispatch: deadline detection" {
+test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answer is ignored" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    assert(wd.dispatch(0, "slow_worker", "", .{ .op = 20, .index = 0 }, 100));
+    wd.dispatch(0, "slow_worker", "", .{ .op = 20, .index = 0 }, 100);
 
     // Not past deadline yet.
-    try testing.expect(wd.check_deadlines(200, 3000) == null);
+    try testing.expect(wd.expire_past_deadline(3099, 3000) == null);
+    try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
 
-    // Past deadline.
-    const expired = wd.check_deadlines(3200, 3000);
-    try testing.expect(expired != null);
-    try testing.expectEqual(@as(u64, 20), expired.?.dispatch_op);
+    // Past deadline: it ends as an answered one does.
+    const expired = wd.expire_past_deadline(3100, 3000).?;
+    try testing.expectEqual(@as(u64, 20), expired.dispatch_op);
+    try testing.expectEqual(protocol.WorkerOutcome.dead, expired.outcome);
+    try testing.expectEqual(@as(usize, 0), expired.result_len);
+    try testing.expect(wd.take_completed().? == expired);
+    // Once.
+    try testing.expect(wd.expire_past_deadline(9000, 3000) == null);
+
+    // The worker answers after all.
+    simulate_result(&wd, 0, 1, .success, "late");
+    wd.poll_completions(&DummyStorage{});
+    try testing.expectEqual(protocol.WorkerOutcome.dead, wd.entries[0].outcome);
+    try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
+    wd.invariants();
 }
 
 test "WorkerDispatch: invariants" {
@@ -696,8 +721,8 @@ test "WorkerDispatch: invariants" {
 
     wd.invariants();
 
-    assert(wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, 10));
-    assert(wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, 20));
+    wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, 10);
+    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, 20);
     wd.invariants();
 
     simulate_result(&wd, 0, 1, .success, "");

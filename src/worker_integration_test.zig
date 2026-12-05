@@ -126,13 +126,13 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     // Scan pending index for .pending entries, dispatch via SHM.
     const slot = worker_dispatch.acquire_slot().?;
     const pd_mut = pending.find_mut(dispatch_id).?;
-    assert(worker_dispatch.dispatch(
+    worker_dispatch.dispatch(
         slot,
         pd_mut.name[0..pd_mut.name_len],
         pd_mut.args[0..pd_mut.args_len],
         dispatch_id,
         100, // tick
-    ));
+    );
     pd_mut.state = .in_flight;
 
     try testing.expectEqual(pd.PendingDispatch.State.in_flight, pd_mut.state);
@@ -189,7 +189,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     }
 }
 
-test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved" {
+test "worker lifecycle: dispatch → deadline → no completion commits → WAL dead" {
     cleanup_wal();
     defer cleanup_wal();
 
@@ -224,21 +224,25 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
 
     const slot = worker_dispatch.acquire_slot().?;
     const pd_mut = pending.find_mut(dispatch_id).?;
-    assert(worker_dispatch.dispatch(slot, pd_mut.name[0..pd_mut.name_len], "", dispatch_id, 100));
+    worker_dispatch.dispatch(slot, pd_mut.name[0..pd_mut.name_len], "", dispatch_id, 100);
     pd_mut.state = .in_flight;
 
-    // No RESULT — check deadline after threshold.
-    const expired = worker_dispatch.check_deadlines(
+    // No RESULT: past the deadline the dispatch ends as dead, and
+    // waits for its completion handler like an answered one.
+    const expired = worker_dispatch.expire_past_deadline(
         100 + constants.worker_deadline_ticks + 1,
         constants.worker_deadline_ticks,
-    );
-    try testing.expect(expired != null);
-    try testing.expect(dispatch_id.eql(expired.?.dispatch_id()));
+    ).?;
+    try testing.expect(dispatch_id.eql(expired.dispatch_id()));
+    try testing.expectEqual(protocol.WorkerOutcome.dead, expired.outcome);
+    const entry = worker_dispatch.take_completed().?;
+    try testing.expect(entry == expired);
 
-    // Record WAL dead-dispatch entry.
+    // That handler never commits (the server gives up after a fixed
+    // number of deliveries): the dispatch's end is a dead entry.
     wal.append_dead_dispatch(.create_order, 2100, dispatch_id, &scratch);
     pending.resolve(dispatch_id, .dead);
-    worker_dispatch.release(expired.?);
+    worker_dispatch.release(entry);
 
     try testing.expectEqual(@as(u8, 0), pending.pending_count());
 

@@ -14,7 +14,7 @@ test before its fix.
 |---|---|---|
 | A | ✅ fixed. A completion took a pipeline slot without a sidecar channel. Verify builds crashed in `invariants()`. By reading, other builds left the slot in `.render` with nothing to reset it, so a few completions would use up every slot. Regression from substep 2.4-C. | `process_worker_completions` |
 | B | ✅ fixed (step 5). The failure flag is computed and only logged. The sidecar never learns the worker failed, and a failed worker's error text is sent as the body, which the SDK then parses as JSON. | `process_worker_completions`, `sidecar.ts` `dispatchHandleRender` |
-| C | A worker that hits its deadline never runs its completion handler. | `check_worker_deadlines` |
+| C | ✅ fixed (step 6). A worker that hits its deadline never runs its completion handler. | `check_worker_deadlines` |
 | D | ✅ fixed (step 4). Only the first dispatch from a handle survives. The pending index keys on WAL op and all dispatches from one handle share an op. | `PendingIndex.add`, `add_slot_dispatches_to_pending` |
 | E | ✅ fixed (step 2). After a restart, a recovered dispatch completes into the wrong handler: recovery records the dispatching operation, the live path records the worker's. | `wal.zig` `recover_dispatches` |
 | F | ✅ fixed (step 5). `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
@@ -23,7 +23,7 @@ test before its fix.
 | I | ✅ fixed (step 3). If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
 | J | ✅ fixed (step 4). Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
-| L | A restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
+| L | Also: a worker the server gave up on (deadline) keeps running in the sidecar, and when it returns it writes its RESULT, or a QUERY, into a slot that may hold another worker by then. The server ignores the frame by its request id, but the write lands on the other worker's response. The worker client must not write for a request its slot no longer holds. — A restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
 
 ## Steps
 
@@ -114,10 +114,18 @@ the SDK that speaks it.
   - The worker limits are protocol constants now (`protocol.zig`,
     generated into `protocol_generated.ts`), so the sidecar refuses a
     fifth dispatch or an oversize body where the handler made the call.
-- [ ] **6. Dead dispatches complete** (C). `check_worker_deadlines`
-  queues a completion with `outcome = dead`. Test: advance past the
-  deadline, assert the completion handler ran with the dead outcome and
-  a late RESULT is ignored.
+- [x] **6. Dead dispatches complete** (C). Past its deadline a worker
+  ends as an answered one does, with `outcome = dead` and no result:
+  the same delivery, the same commit, one log entry for the handler's
+  writes and the dispatch's end. A late RESULT finds nobody waiting.
+  `append_dead_dispatch` is left for a dispatch whose own completion
+  handler will not commit.
+  - A worker CALL that is too large cannot exist: the largest name and
+    args fit a slot, asserted at compile time, and `dispatch` no
+    longer returns "could not send".
+  - Not tested against the real sidecar: the deadline is 30 seconds
+    and a constant. The sidecar's code for `dead` is the code for
+    `failure` (`outcome !== 0`), which `test-project` runs.
 - [ ] **7. SDK.** `Workers`, `WorkerContext`, `ReadDb` types exported
   from `tigerweb-node`; a completion handler's context type has
   `worker_failed: boolean`. Scanner rejects `worker.<name>(` with no
@@ -148,9 +156,9 @@ Landed alongside step 1 (2026-12-04, not plan steps):
 
 Carried over from `project-compile.md` when it was closed:
 
-- A worker dispatch whose frame is too large stays pending for ever and
-  logs a warning on every poll (`dispatch_pending_workers`). It must
-  resolve as dead, once, with a log entry. Goes with step 6.
+- ✅ done (step 6): it cannot happen. A worker dispatch whose frame is
+  too large stayed pending for ever and logged a warning on every poll
+  (`dispatch_pending_workers`).
 - ✅ done (step 5, first commit). The worker region's `request_id` was
   32 bits and wrapped; it is 64 like the request region's, and both
   use the frame builders in `protocol.zig` (`wire.zig`, the worker
