@@ -31,7 +31,8 @@ import { readRowSet, writeParams } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
-  dispatches_per_handle_max, worker_name_max, worker_args_max, worker_result_max, sql_max,
+  dispatches_per_handle_max, worker_name_max, worker_args_max, worker_result_max,
+  worker_queries_max, sql_max,
 } from "./protocol_generated.ts";
 
 // Native addon must use require (Node.js doesn't support import for .node files).
@@ -868,9 +869,20 @@ if (workerFns && Object.keys(workerFns).length > 0) {
         const slot = i;
         const rid = requestId;
         let queryCounter = 0;
+        // A worker has a fixed number of queries. The server ends a
+        // worker that asks for one more; refuse it here first, as an
+        // error the worker can read.
+        const runQuery = (sql: string, params: any[], mode: "query" | "queryAll") => {
+          if (queryCounter >= worker_queries_max) {
+            return Promise.reject(new Error(
+              `db.${mode}: a worker may make ${worker_queries_max} queries, and this one has`));
+          }
+          return workerQuery(workerBuf, slot, WHDR, WSLOT_PAIR, workerFrameMax, rid,
+            queryCounter++, sql, params, mode);
+        };
         const workerDb = {
-          query: (sql: string, ...params: any[]) => workerQuery(workerBuf, slot, WHDR, WSLOT_PAIR, workerFrameMax, rid, queryCounter++, sql, params, "query"),
-          queryAll: (sql: string, ...params: any[]) => workerQuery(workerBuf, slot, WHDR, WSLOT_PAIR, workerFrameMax, rid, queryCounter++, sql, params, "queryAll"),
+          query: (sql: string, ...params: any[]) => runQuery(sql, params, "query"),
+          queryAll: (sql: string, ...params: any[]) => runQuery(sql, params, "queryAll"),
         };
 
         // Run async worker function with (ctx, db).

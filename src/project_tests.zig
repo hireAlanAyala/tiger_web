@@ -162,8 +162,9 @@ const stamp_request_source =
 /// worker's result, and whether the worker failed.
 ///
 /// In the mode `types` the worker runs a query that cannot work, which
-/// has to throw, and passes a boolean and a fraction as parameters;
-/// its handler writes a fraction and a boolean.
+/// has to throw, passes a boolean and a fraction as parameters, and
+/// asks for one query more than a worker has; its handler writes a
+/// fraction and a boolean.
 const stamp_item_source =
     \\import type {
     \\  CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb,
@@ -180,7 +181,15 @@ const stamp_item_source =
     \\      threw = "query-threw";
     \\    }
     \\    const row = await db.query("SELECT ?1 AS flag, ?2 AS ratio", true, 1.5);
-    \\    return { name: `${threw}:${row.flag}:${row.ratio}`, types: true };
+    \\    // A worker has 64 queries. Those were two; the 65th is refused.
+    \\    for (let i = 2; i < 64; i++) await db.query("SELECT 1 AS one");
+    \\    let last = "no-limit";
+    \\    try {
+    \\      await db.query("SELECT 1 AS one");
+    \\    } catch {
+    \\      last = "limit";
+    \\    }
+    \\    return { name: `${threw}:${row.flag}:${row.ratio}:${last}`, types: true };
     \\  }
     \\  const item = await db.query("SELECT name FROM items WHERE id = ?1", ctx.id);
     \\  return { name: item.name + ctx.body.suffix };
@@ -306,7 +315,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     const stamp_types = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"types\"}";
     const typed = try dev.request(.POST, "/stamp", stamp_types);
     try std.testing.expectEqual(std.http.Status.ok, typed.status);
-    try dev.wait_until_body(.GET, "/", "types:2.5:1:query-threw:1:1.5");
+    try dev.wait_until_body(.GET, "/", "types:2.5:1:query-threw:1:1.5:limit");
 
     // A worker that throws: its handler is told so, with no body.
     const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}";

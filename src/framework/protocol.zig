@@ -55,6 +55,9 @@ pub const dispatches_per_handle_max = 4;
 pub const worker_name_max = 64;
 pub const worker_args_max = 4096;
 pub const worker_result_max = 4096;
+/// The most queries one worker may make. A worker that asks for one
+/// more has failed: the server answers no more of them.
+pub const worker_queries_max = 64;
 
 /// Maximum number of queries in a prefetch or render declaration.
 /// A framework limit, like `writes_max`. If a handler exceeds this,
@@ -946,7 +949,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}," ++
         "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
         "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
-        "\"worker_args_max\":{d},\"worker_result_max\":{d}", .{
+        "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
+        "\"worker_queries_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -959,6 +963,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         worker_name_max,
         worker_args_max,
         worker_result_max,
+        worker_queries_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 

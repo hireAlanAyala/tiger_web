@@ -132,6 +132,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// How many times the result was handed to the completion
             /// handler (`deliver`).
             deliveries: u8 = 0,
+            /// How many queries the worker has been answered.
+            queries: u8 = 0,
 
             pub fn dispatch_id(entry: *const Entry) DispatchId {
                 assert(entry.state != .free);
@@ -401,7 +403,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// the QUERY_RESULT.
         fn handle_query(
             self: *WorkerDispatch,
-            entry: *const Entry,
+            entry: *Entry,
             slot: *SlotPair,
             frame: protocol.SidecarFrame,
             slot_index: u8,
@@ -419,11 +421,24 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 return;
             };
 
+            // A worker has a fixed number of queries. One more and it
+            // has failed: it is told so (a QUERY_RESULT with no row
+            // set is a query that could not run), the database is not
+            // asked, and nothing it sends after this is looked at.
+            assert(entry.queries <= constants.worker_queries_max);
+            const over_limit = entry.queries == constants.worker_queries_max;
+            if (over_limit) {
+                log.warn("worker slot {d}: more than {d} queries: taken as a failure", .{
+                    slot_index,
+                    constants.worker_queries_max,
+                });
+            }
+
             // Sized so that whatever the query returns fits the frame
             // with its header: [tag:1][request_id:8][query_id:2].
             var query_result_buffer: [slot_data_size - (1 + 8 + 2)]u8 = undefined;
             const QueryMode = @TypeOf(storage.*).QueryMode;
-            const row_set = storage.query_raw(
+            const row_set = if (over_limit) null else storage.query_raw(
                 query.sql,
                 query.params_buf,
                 query.param_count,
@@ -449,10 +464,13 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.server_seqs[slot_index] +%= 1;
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
-            log.debug(
-                "worker slot {d}: QUERY handled, sql_length={d}.",
-                .{ slot_index, query.sql.len },
-            );
+            if (over_limit) {
+                entry.outcome = .failure;
+                entry.result_len = 0;
+                entry.state = .completed;
+            } else {
+                entry.queries += 1;
+            }
         }
 
         /// Return the first completed entry, or null.
@@ -536,6 +554,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .free => {
                         assert(entry.request_id == 0);
                         assert(entry.dispatch_op == 0);
+                        assert(entry.queries == 0);
                     },
                     .in_flight => {
                         assert(entry.request_id > 0);
@@ -712,6 +731,98 @@ test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answ
     wd.poll_completions(&DummyStorage{});
     try testing.expectEqual(protocol.WorkerOutcome.dead, wd.entries[0].outcome);
     try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
+    wd.invariants();
+}
+
+/// Answers every query with a row set of no columns and no rows, and
+/// counts them.
+const CountingStorage = struct {
+    pub const QueryMode = enum { query, query_all };
+    calls: *u32,
+
+    pub fn query_raw(
+        storage: *const CountingStorage,
+        _: []const u8,
+        _: []const u8,
+        _: u8,
+        _: QueryMode,
+        out: []u8,
+    ) ?[]const u8 {
+        storage.calls.* += 1;
+        @memset(out[0..6], 0); // column_count: u16, row_count: u32.
+        return out[0..6];
+    }
+};
+
+/// Play the worker asking the database something.
+fn simulate_query(wd: anytype, slot_index: u8, request_id: u64, query_id: u16) void {
+    const sql = "SELECT 1";
+    const slot = &wd.region.?.slots[slot_index];
+    var pos: usize = 0;
+    slot.response[pos] = @intFromEnum(protocol.CallTag.query);
+    pos += 1;
+    std.mem.writeInt(u64, slot.response[pos..][0..8], request_id, .big);
+    pos += 8;
+    std.mem.writeInt(u16, slot.response[pos..][0..2], query_id, .big);
+    pos += 2;
+    std.mem.writeInt(u16, slot.response[pos..][0..2], sql.len, .big);
+    pos += 2;
+    stdx.copy_disjoint(.exact, u8, slot.response[pos..][0..sql.len], sql);
+    pos += sql.len;
+    slot.response[pos] = 0x00; // mode: one row.
+    slot.response[pos + 1] = 0; // param_count.
+    pos += 2;
+
+    const response_len: u32 = @intCast(pos);
+    slot.header.response_len = response_len;
+    slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
+    @atomicStore(u32, &slot.header.sidecar_seq, wd.server_seqs[slot_index], .release);
+}
+
+test "WorkerDispatch: a worker's queries are answered up to the limit, and one more ends it" {
+    var wd = WorkerDispatchType(4).init_test();
+    defer wd.deinit_test();
+
+    var calls: u32 = 0;
+    const storage = CountingStorage{ .calls = &calls };
+    const slot = &wd.region.?.slots[0];
+
+    wd.dispatch(0, "asks_a_lot", "", .{ .op = 30, .index = 0 }, 100);
+    const request_id = wd.entries[0].request_id;
+
+    for (0..constants.worker_queries_max) |query| {
+        const query_id: u16 = @intCast(query);
+        simulate_query(&wd, 0, request_id, query_id);
+        wd.poll_completions(&storage);
+
+        try testing.expectEqual(@as(u32, query_id) + 1, calls);
+        try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
+        // The answer: [tag][request_id][query_id][row set of 6 bytes].
+        try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
+        try testing.expectEqual(@intFromEnum(protocol.CallTag.query_result), slot.request[0]);
+        try testing.expectEqual(query_id, std.mem.readInt(u16, slot.request[9..11], .big));
+        wd.invariants();
+    }
+
+    // One more. The database is not asked; the worker is told its
+    // query failed (no row set), and has failed.
+    simulate_query(&wd, 0, request_id, constants.worker_queries_max);
+    wd.poll_completions(&storage);
+    try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
+    try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
+    try testing.expectEqual(protocol.WorkerOutcome.failure, wd.entries[0].outcome);
+    try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
+    try testing.expectEqual(@as(u32, 1 + 8 + 2), slot.header.request_len);
+    try testing.expectEqual(
+        @as(u16, constants.worker_queries_max),
+        std.mem.readInt(u16, slot.request[9..11], .big),
+    );
+
+    // Whatever it then returns is not its result.
+    simulate_result(&wd, 0, request_id, .success, "{}");
+    wd.poll_completions(&storage);
+    try testing.expectEqual(protocol.WorkerOutcome.failure, wd.entries[0].outcome);
+    try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     wd.invariants();
 }
 

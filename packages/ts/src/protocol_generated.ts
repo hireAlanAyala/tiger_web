@@ -54,6 +54,7 @@ export const dispatches_per_handle_max = 4;
 export const worker_name_max = 64;
 export const worker_args_max = 4096;
 export const worker_result_max = 4096;
+export const worker_queries_max = 64;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {

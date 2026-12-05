@@ -83,14 +83,9 @@ comptime {
 /// Maximum payload size for a single CALL/RESULT/QUERY frame.
 pub const frame_max: u32 = 256 * 1024; // 256 KB
 
-/// Maximum QUERY round-trips per CALL. Bounds the QUERY sub-protocol
-/// to prevent a rogue sidecar from sending unbounded queries.
-pub const queries_max: u32 = 64;
-
 comptime {
     assert(frame_max >= 1024); // reasonable minimum
     assert(frame_max <= 1024 * 1024); // 1 MB max
-    assert(queries_max >= 1);
 }
 
 // HTTP buffer sizes live in framework/http.zig — the single source of truth
@@ -268,6 +263,9 @@ pub const worker_result_max: u16 = protocol.worker_result_max;
 
 /// Maximum worker dispatches per handler invocation.
 pub const dispatches_per_handle_max: u8 = protocol.dispatches_per_handle_max;
+
+/// Maximum queries one worker may make.
+pub const worker_queries_max: u8 = protocol.worker_queries_max;
 
 /// How many times a worker's result is handed to its completion
 /// handler before the dispatch is given up as dead. A delivery that

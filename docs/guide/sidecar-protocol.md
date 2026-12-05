@@ -365,7 +365,10 @@ request SHM. Differences:
   slot alternates between sidecar-writes and server-writes. Each
   exchange bumps the respective seq counter. See diagram below.
 - **RESULT**: terminates the worker execution. Tag 0x11 marks completion.
-- **Maximum QUERY round-trips**: 64 per worker execution (`queries_max`).
+- **Maximum QUERY round-trips**: 64 per worker execution
+  (`worker_queries_max`). The 65th is answered as a query that could
+  not run, the database is not asked, and the worker has failed:
+  whatever it sends after that is ignored.
 
 ### Worker QUERY sequence diagram
 
@@ -476,7 +479,7 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 | `protocol_version` | 6 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
-| `queries_max` | 64 | Max QUERY round-trips per worker |
+| `worker_queries_max` | 64 | Max QUERY round-trips per worker |
 | `worker_name_max` | 64 | Max worker function name length |
 | `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
 | `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
