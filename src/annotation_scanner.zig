@@ -49,7 +49,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("message.zig");
 const protocol = @import("protocol.zig");
 
 /// Phases the scanner recognizes.
@@ -410,12 +409,8 @@ fn user_phase_name(phase: Phase) []const u8 {
 // Status extraction — language-adapter pattern matching
 // =====================================================================
 
-/// Maximum statuses per handler. Must fit all Status enum variants.
+/// Maximum statuses one handler may return.
 const max_statuses = 16;
-comptime {
-    // If Status gains more variants than max_statuses, this fires.
-    assert(@typeInfo(message.Status).@"enum".fields.len <= max_statuses);
-}
 
 /// Fixed-size set of status names, deduplicated.
 const StatusSet = struct {
@@ -522,7 +517,9 @@ const zig_adapter = LanguageAdapter{
 };
 
 /// TypeScript adapter.
-/// handle: `status: "not_found"` → "not_found"
+/// handle: `return "not_found"` or `status: "not_found"` → "not_found"
+///   A handle returns its status as a bare string or as an object with
+///   a `status` field; the runtime accepts both.
 /// render: `case "not_found":` or `=== "not_found"` → status names
 ///
 /// `!==` is deliberately excluded. `if (status !== "ok")` is a catch-all
@@ -535,6 +532,7 @@ const ts_adapter = LanguageAdapter{
     .comment_prefix = "//",
     .handle_patterns = &.{
         .{ .prefix = "status: \"", .terminators = "\"" },
+        .{ .prefix = "return \"", .terminators = "\"" },
     },
     .render_patterns = &.{
         .{ .prefix = "case \"", .terminators = "\"" },
@@ -1421,7 +1419,15 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             try stderr.print("error: --operations-zig needs --registry\n", .{});
             std.process.exit(1);
         }
-        try emit_operations_zig(allocator, out_path, registry.items);
+        var statuses = statuses_collect(allocator, op_statuses.items, stderr) catch |err| {
+            switch (err) {
+                error.StatusInvalid => std.process.exit(1),
+                else => return err,
+            }
+        };
+        defer statuses.deinit();
+
+        try emit_operations_zig(allocator, out_path, registry.items, statuses.items);
         try stdout.print("Operations: {s}\n", .{out_path});
     }
 
@@ -2274,11 +2280,60 @@ fn registry_checksum(allocator: std.mem.Allocator, registry: []const OperationEn
 
 /// operations.generated.zig: the enum, which operations write, and the
 /// registry checksum.
+/// Statuses the framework itself produces, whatever the project.
+/// Every handler can return `ok`; `storage_error` is what a request
+/// gets when its handler's result cannot be used.
+const statuses_framework = [_][]const u8{ "ok", "storage_error" };
+
+/// The project's status list: the framework's, then every status a
+/// scanned `[handle]` returns, by name. A status crosses the wire as
+/// its name and its number is stored nowhere, so unlike operations the
+/// numbers may change from build to build.
+fn statuses_collect(
+    allocator: std.mem.Allocator,
+    op_statuses: []const OperationStatuses,
+    stderr: anytype,
+) !std.ArrayList([]const u8) {
+    var statuses = std.ArrayList([]const u8).init(allocator);
+    errdefer statuses.deinit();
+
+    for (op_statuses) |operation| {
+        for (operation.statuses.slice()) |name| {
+            if (!operation_name_valid(name)) {
+                try stderr.print("error: .{s} returns status '{s}': use a-z, 0-9 and _\n", .{
+                    operation.operation, name,
+                });
+                return error.StatusInvalid;
+            }
+            const listed = for (statuses.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) break true;
+            } else for (statuses_framework) |existing| {
+                if (std.mem.eql(u8, existing, name)) break true;
+            } else false;
+            if (!listed) try statuses.append(name);
+        }
+    }
+    std.mem.sort([]const u8, statuses.items, {}, string_less);
+    try statuses.insertSlice(0, &statuses_framework);
+
+    // Status is an enum(u8) numbered from 1.
+    if (statuses.items.len > std.math.maxInt(u8)) {
+        try stderr.print("error: {d} statuses; the limit is {d}\n", .{
+            statuses.items.len, std.math.maxInt(u8),
+        });
+        return error.StatusInvalid;
+    }
+    return statuses;
+}
+
 fn emit_operations_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
     registry: []const OperationEntry,
+    statuses: []const []const u8,
 ) !void {
+    assert(statuses.len >= statuses_framework.len);
+    assert(statuses.len <= std.math.maxInt(u8));
     assert(registry.len > 0);
     assert(registry[0].value == registry_value_root);
     assert(!registry[0].mutation);
@@ -2330,6 +2385,25 @@ fn emit_operations_zig(
         \\
         \\    pub fn from_string(name: []const u8) ?Operation {
         \\        inline for (@typeInfo(Operation).@"enum".fields) |f| {
+        \\            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
+        \\        }
+        \\        return null;
+        \\    }
+        \\};
+        \\
+        \\/// Every status a handler of this project returns, plus the framework's
+        \\/// own. A status crosses the wire as its name; the numbers are not
+        \\/// stored anywhere and may change between builds.
+        \\pub const Status = enum(u8) {
+        \\
+    );
+    for (statuses, 1..) |name, value| {
+        try w.print("    {s} = {d},\n", .{ name, value });
+    }
+    try w.writeAll(
+        \\
+        \\    pub fn from_string(name: []const u8) ?Status {
+        \\        inline for (@typeInfo(Status).@"enum".fields) |f| {
         \\            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
         \\        }
         \\        return null;
@@ -4312,4 +4386,62 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
     try std.testing.expect(!registry[3].mutation); // [handle] with no body
     try std.testing.expect(registry[4].mutation); // worker completion
     try std.testing.expect(registry[5].mutation); // no handler scanned
+}
+
+// --- Status list ---
+
+test "ts handle: a status returned as a bare string is extracted" {
+    const content =
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  if (ctx.worker_failed) return "failed";
+        \\  if (!ctx.prefetched.item) return { status: "not_found" };
+        \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.id);
+        \\  return "archived";
+        \\}
+    ;
+    const statuses = extract_statuses_from_handle(content, 1, ts_adapter.handle_patterns);
+    // `ok` is always present: every handler can return it.
+    try std.testing.expectEqual(@as(u8, 4), statuses.len);
+    try std.testing.expect(has_name(&statuses, "ok"));
+    try std.testing.expect(has_name(&statuses, "failed"));
+    try std.testing.expect(has_name(&statuses, "not_found"));
+    try std.testing.expect(has_name(&statuses, "archived"));
+}
+
+test "statuses_collect: framework statuses first, the rest by name, each once" {
+    var a = StatusSet{};
+    a.add("ok");
+    a.add("not_found");
+    var b = StatusSet{};
+    b.add("archived");
+    b.add("not_found");
+    b.add("storage_error");
+    const op_statuses = [_]OperationStatuses{
+        .{ .operation = "get_item", .statuses = a },
+        .{ .operation = "archive_item", .statuses = b },
+    };
+    var statuses = try statuses_collect(std.testing.allocator, &op_statuses, std.io.null_writer);
+    defer statuses.deinit();
+
+    const expected = [_][]const u8{ "ok", "storage_error", "archived", "not_found" };
+    try std.testing.expectEqual(expected.len, statuses.items.len);
+    for (expected, statuses.items) |name_expected, name| {
+        try std.testing.expectEqualStrings(name_expected, name);
+    }
+
+    // No handlers at all: the framework's statuses still exist.
+    var none = try statuses_collect(std.testing.allocator, &.{}, std.io.null_writer);
+    defer none.deinit();
+
+    try std.testing.expectEqual(statuses_framework.len, none.items.len);
+}
+
+test "statuses_collect: a status that cannot be an enum field is an error" {
+    var a = StatusSet{};
+    a.add("Not Found");
+    const op_statuses = [_]OperationStatuses{.{ .operation = "get_item", .statuses = a }};
+    try std.testing.expectError(
+        error.StatusInvalid,
+        statuses_collect(std.testing.allocator, &op_statuses, std.io.null_writer),
+    );
 }

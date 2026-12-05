@@ -476,6 +476,22 @@ ships that a later step is known to replace.
   check. Dispatch body moves to `src/framework/handler_dispatch.zig`;
   `emit_handlers_zig` and both divergence notes are deleted. CI's
   freshness check covers every generated file.
+  - [x] **3a. Status list.** `Status` is generated: `ok` and
+    `storage_error`, then every status a scanned `[handle]` returns.
+    The hand-written list in `src/message.zig` is gone and the scanner
+    imports nothing from the demo. The TypeScript pattern only matched
+    `status: "x"`; handlers return a bare string (`return "failed"`),
+    so no TypeScript status had ever been extracted and the
+    render-covers-every-status check never ran for them. With the
+    pattern added it found three renders in the example that did not
+    name `ok`; fixed. The reference app's list lost `invalid_code` and
+    `code_expired`: nothing in `src/handlers/` returns them (the login
+    stubs again).
+  - [ ] **3b. Routes for every language.**
+  - [ ] **3c. Query table sized by the registry, worker list.**
+  - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
+    `emit_handlers_zig`.**
+  - [ ] **3e. One project file; CI freshness for all of it.**
 - [ ] **4. The framework takes the domain through `App` only.** Remove
   the 29 direct imports from `server.zig`. `Message` becomes a
   framework type. The schema leaves `SqliteStorage`. Add the tidy rule.

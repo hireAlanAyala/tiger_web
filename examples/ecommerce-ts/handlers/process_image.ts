@@ -30,5 +30,8 @@ export function handle(ctx: any, db: any): string {
 // [render] .process_image
 export function render(ctx: any): string {
   if (ctx.status === "failed") return `<div class="error">Image processing failed.</div>`;
-  return `<img src="${ctx.body.thumbnail_url}" alt="Product image ready">`;
+  if (ctx.status === "ok") {
+    return `<img src="${ctx.body.thumbnail_url}" alt="Product image ready">`;
+  }
+  throw new Error("unreachable: " + ctx.status);
 }

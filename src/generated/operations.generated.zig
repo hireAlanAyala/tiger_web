@@ -86,6 +86,26 @@ pub const Operation = enum(u8) {
     }
 };
 
+/// Every status a handler of this project returns, plus the framework's
+/// own. A status crosses the wire as its name; the numbers are not
+/// stored anywhere and may change between builds.
+pub const Status = enum(u8) {
+    ok = 1,
+    storage_error = 2,
+    insufficient_inventory = 3,
+    not_found = 4,
+    order_expired = 5,
+    order_not_pending = 6,
+    version_conflict = 7,
+
+    pub fn from_string(name: []const u8) ?Status {
+        inline for (@typeInfo(Status).@"enum".fields) |f| {
+            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
+        }
+        return null;
+    }
+};
+
 /// Checksum of the registry above, as the scanner computed it from
 /// operations.json. A sidecar reports the checksum of its registry
 /// in READY and the server refuses a different one. protocol.zig

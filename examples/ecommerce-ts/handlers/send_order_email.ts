@@ -26,5 +26,6 @@ export function handle(ctx: any, db: any): string {
 // [render] .send_order_email
 export function render(ctx: any): string {
   if (ctx.status === "failed") return `<div class="warning">Email delivery failed.</div>`;
-  return "";
+  if (ctx.status === "ok") return "";
+  throw new Error("unreachable: " + ctx.status);
 }

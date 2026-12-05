@@ -36,5 +36,8 @@ export function render(ctx: any): string {
   if (ctx.status === "failed") {
     return `<div class="error">Payment failed for order ${ctx.id}.</div>`;
   }
-  return `<div>Payment confirmed for order ${ctx.id}.</div>`;
+  if (ctx.status === "ok") {
+    return `<div>Payment confirmed for order ${ctx.id}.</div>`;
+  }
+  throw new Error("unreachable: " + ctx.status);
 }
