@@ -78,6 +78,10 @@ const SimSidecar = struct {
     /// completion) carries one worker dispatch with this name.
     dispatch_worker_name: ?[]const u8,
 
+    /// When set, every handle_render RESULT carries this one SQL write,
+    /// whatever the operation.
+    write_sql: ?[]const u8,
+
     /// Count of handle_render CALLs for the worker's completion
     /// operation. Tests use this to prove the completion handler ran.
     completion_calls_processed: u32,
@@ -92,6 +96,7 @@ const SimSidecar = struct {
             .enabled = false,
             .calls_processed = 0,
             .dispatch_worker_name = null,
+            .write_sql = null,
             .completion_calls_processed = 0,
         };
     }
@@ -180,7 +185,11 @@ const SimSidecar = struct {
             const is_completion = operation == worker_operation;
             if (is_completion) self.completion_calls_processed += 1;
             const dispatch_name = if (is_completion) null else self.dispatch_worker_name;
-            data_pos += build_handle_result(data_buf[data_pos..], dispatch_name);
+            data_pos += build_handle_result(
+                data_buf[data_pos..],
+                dispatch_name,
+                self.write_sql,
+            );
             const html_content = "<div>sim</div>";
             stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html_content.len], html_content);
             data_pos += html_content.len;
@@ -256,9 +265,14 @@ const SimSidecar = struct {
     }
 
     /// Build handle RESULT data:
-    /// [status_name_len: u16 BE]["ok"][session_action: 0][write_count: 0]
+    /// [status_name_len: u16 BE]["ok"][session_action: 0]
+    /// [write_count: u8][sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
-    fn build_handle_result(buf: []u8, dispatch_name: ?[]const u8) usize {
+    fn build_handle_result(
+        buf: []u8,
+        dispatch_name: ?[]const u8,
+        write_sql: ?[]const u8,
+    ) usize {
         var pos: usize = 0;
         const status_name = "ok";
         std.mem.writeInt(u16, buf[pos..][0..2], status_name.len, .big);
@@ -267,8 +281,20 @@ const SimSidecar = struct {
         pos += status_name.len;
         buf[pos] = 0; // session_action = none
         pos += 1;
-        buf[pos] = 0; // write_count = 0
-        pos += 1;
+        if (write_sql) |sql| {
+            assert(sql.len > 0);
+            buf[pos] = 1; // write_count = 1
+            pos += 1;
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql.len), .big);
+            pos += 2;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
+            pos += sql.len;
+            buf[pos] = 0; // param_count = 0
+            pos += 1;
+        } else {
+            buf[pos] = 0; // write_count = 0
+            pos += 1;
+        }
         const name = dispatch_name orelse {
             buf[pos] = 0; // dispatch_count = 0
             pos += 1;
@@ -893,6 +919,28 @@ test "sidecar: READY from a different operation registry is refused → 503" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+}
+
+test "sidecar: a read operation that returns a write is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // list_products is a read: the server took no write lock, opened no
+    // transaction and will append no WAL entry for it.
+    assert(!message.Operation.list_products.is_mutation());
+    h.sidecar.write_sql = "DELETE FROM products";
+
+    const mark = marks.check("sidecar: read operation");
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    // The handler's page is not served as if the write had happened.
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
 }
 
 test "sidecar: response timeout → terminate → 503" {

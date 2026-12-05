@@ -2228,6 +2228,32 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var buf_pos: u16 = 0;
             pos += copy_writes_section_into_slot(slot, data[pos..], &buf_pos);
             pos += copy_dispatches_section_into_slot(slot, data[pos..], &buf_pos);
+
+            // A read operation took no write lock, opened no transaction
+            // and gets no WAL entry. Writes or dispatches from one would
+            // be applied outside all three, so they are refused, the
+            // same way a malformed header is: nothing is applied and
+            // the handler's page is not served.
+            if (!slot.sidecar.is_mutation) {
+                const write_count = slot.sidecar.handle_write_count;
+                const dispatch_count = slot.sidecar.handle_dispatch_count;
+                if (write_count > 0 or dispatch_count > 0) {
+                    log.mark.warn("sidecar: read operation .{s} returned {d} writes and " ++
+                        "{d} dispatches. Refused: the operation is not marked as a " ++
+                        "write. Rebuild the project.", .{
+                        @tagName(slot.sidecar.operation),
+                        write_count,
+                        dispatch_count,
+                    });
+                    slot.sidecar.handle_write_count = 0;
+                    slot.sidecar.handle_writes_len = 0;
+                    slot.sidecar.handle_dispatch_count = 0;
+                    slot.sidecar.handle_dispatches_len = 0;
+                    slot.sidecar.html_len = 0;
+                    slot.sidecar.handle_status = .storage_error;
+                    return;
+                }
+            }
             copy_html_remainder_into_slot(slot, data[pos..], buf_pos);
         }
 
