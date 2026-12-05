@@ -200,6 +200,8 @@ Used in SQL parameters and row set values.
 [route_len: u16 BE]           — 0 = no route section
 [method: u8]                  — only if route_len > 0: 0=get 1=put 2=post 3=delete
 [path: route_len - 1 bytes]   — only if route_len > 0: request target, query string included
+[params_len: u16 BE]          — 0 exactly when route_len is 0
+[params: params_len bytes]    — what the server gave its own prefetch queries
 [body_len: u16 BE]
 [body: body_len bytes]        — JSON body
 [row_set_count: u8]
@@ -214,6 +216,25 @@ The route section says whether the handler's `route` still has to run.
   on `method`, `path` and `body`. If it accepts, `handle` and `render`
   see the id and body that `route` returned (the request body when it
   returned none), exactly as they would after `route_prefetch`.
+
+  The rows that follow were fetched before `route` ran, with
+  parameters the server took from the request itself: the path's
+  `:id`, fields of the raw body. `params` is what it used:
+
+  ```
+  [query_count: u8]
+  per query: [param_count: u8][params: type tag + value, as in a row]
+  ```
+
+  Only `route` decides the id and body, so the adapter must work out
+  the parameters the operation's queries call for from `route`'s
+  result (the manifest lists them per operation, under `queries`) and
+  compare them with `params`, byte for byte. If they differ, the rows
+  are for the wrong parameters and must not reach `handle`: answer
+  `rerouted` with this same operation's `route_prefetch` result. The
+  server then runs the queries as declared and sends a second
+  `handle_render`. A route that takes its id from the body is the
+  usual case.
 
   If it returns null, another operation may share the pattern (list
   and search on one URL, told apart by the query string). The server

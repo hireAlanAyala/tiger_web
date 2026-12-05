@@ -20,10 +20,26 @@ const http = @import("framework/http.zig");
 /// CALL when the server matched the route pattern itself and has not
 /// run `route`: the sidecar runs it before `handle`, in the same round
 /// trip. The path includes the query string.
+///
+/// To stay at one round trip the server has already run the
+/// operation's prefetch queries, on parameters it took from the
+/// request itself, before `route` could say what the id and body are.
+/// `params` is what it gave them, so that the sidecar can check them
+/// against what `route` returns and refuse the rows if they differ:
+///
+///   [query_count:1] then per query [param_count:1][params...]
+///
+/// each param in the row format's encoding (`protocol.TypeTag`).
 pub const Route = struct {
     method: http.Method,
     path: []const u8,
+    params: []const u8,
 };
+
+/// The most bytes of query parameters a handle_render CALL carries for
+/// that check. An operation whose parameters do not fit takes two
+/// round trips.
+pub const handle_render_params_max = 1024;
 
 const handle_render_name = "handle_render";
 
@@ -32,9 +48,9 @@ const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
 
 /// Everything in handle_render args except the row sets, at its
 /// largest: [operation:1][id:16][route_len:2][method:1][path]
-/// [body_len:2][body][row_set_count:1].
+/// [params_len:2][params][body_len:2][body][row_set_count:1].
 const handle_render_args_fixed_max = 1 + 16 + 2 + 1 + http.max_header_size +
-    2 + http.body_max + 1;
+    2 + handle_render_params_max + 2 + http.body_max + 1;
 
 /// The most row-set bytes a handle_render CALL can carry. Prefetch
 /// serializes into a buffer of exactly this size, so a frame built
@@ -50,6 +66,7 @@ comptime {
     // route_len is a u16 and counts the method byte.
     assert(1 + http.max_header_size <= std.math.maxInt(u16));
     assert(http.body_max <= std.math.maxInt(u16));
+    assert(handle_render_params_max <= std.math.maxInt(u16));
     assert(handle_render_rows_max > protocol.frame_max / 2);
     assert(handle_render_header_size + handle_render_args_max == protocol.frame_max);
 }
@@ -59,14 +76,17 @@ comptime {
 ///
 ///   [operation:1][id:16 LE]
 ///   [route_len:2 BE][method:1][path: route_len - 1]
+///   [params_len:2 BE][params]
 ///   [body_len:2 BE][body]
 ///   [row_set_count:1][row sets...]
 ///
-/// `route_len` is 0 when `route` is null: the handler's `route` has
-/// already run (2-RT) or there is no request (worker completion), and
-/// `id` and `body` are its results. Otherwise `id` and `body` are what
-/// the server took from the request to run prefetch, and the sidecar
-/// runs `route` on method, path and body to produce the handler's own.
+/// `route_len` and `params_len` are 0 when `route` is null: the
+/// handler's `route` has already run (2-RT) or there is no request
+/// (worker completion), and `id` and `body` are its results. Otherwise
+/// `id` and `body` are what the server took from the request to run
+/// prefetch, and the sidecar runs `route` on method, path and body to
+/// produce the handler's own, then checks `params` against them (see
+/// `Route`).
 pub fn build_handle_render_args(
     buffer: []u8,
     operation: message.Operation,
@@ -95,7 +115,16 @@ pub fn build_handle_render_args(
         pos += 1;
         stdx.copy_disjoint(.exact, u8, buffer[pos..][0..r.path.len], r.path);
         pos += r.path.len;
+        // At least the query count.
+        assert(r.params.len > 0);
+        assert(r.params.len <= handle_render_params_max);
+        std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(r.params.len), .big);
+        pos += 2;
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..r.params.len], r.params);
+        pos += r.params.len;
     } else {
+        std.mem.writeInt(u16, buffer[pos..][0..2], 0, .big);
+        pos += 2;
         std.mem.writeInt(u16, buffer[pos..][0..2], 0, .big);
         pos += 2;
     }

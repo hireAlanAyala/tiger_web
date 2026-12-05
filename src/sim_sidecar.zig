@@ -119,8 +119,16 @@ const SimSidecar = struct {
         method: http.Method,
         path_buf: [path_max]u8,
         path_len: u16,
+        /// What the server gave its own prefetch queries.
+        params_buf: [params_max]u8,
+        params_len: u16,
 
         const path_max = 256;
+        const params_max = 256;
+
+        fn params(seen: *const RouteSeen) []const u8 {
+            return seen.params_buf[0..seen.params_len];
+        }
 
         fn path(seen: *const RouteSeen) []const u8 {
             return seen.path_buf[0..seen.path_len];
@@ -311,19 +319,34 @@ const SimSidecar = struct {
         assert(args.len >= 19 + route_len);
         const path = args[20..][0 .. route_len - 1];
         assert(path[0] == '/');
+        const params = handle_render_params(args);
         var seen: RouteSeen = .{
             .method = @enumFromInt(args[19]),
             .path_buf = undefined,
             .path_len = @intCast(path.len),
+            .params_buf = undefined,
+            .params_len = @intCast(params.len),
         };
         stdx.copy_disjoint(.exact, u8, seen.path_buf[0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, seen.params_buf[0..params.len], params);
         return seen;
     }
 
-    /// The request body of handle_render args, after the route section.
+    /// The query parameters of handle_render args, after the route
+    /// section: what the server gave its own prefetch queries.
+    fn handle_render_params(args: []const u8) []const u8 {
+        const route_len = std.mem.readInt(u16, args[17..19], .big);
+        const params_at = 19 + route_len;
+        const params_len = std.mem.readInt(u16, args[params_at..][0..2], .big);
+        if (route_len == 0) assert(params_len == 0);
+        if (route_len > 0) assert(params_len > 0);
+        return args[params_at + 2 ..][0..params_len];
+    }
+
+    /// The request body of handle_render args, after the parameters.
     fn handle_render_body(args: []const u8) []const u8 {
         const route_len = std.mem.readInt(u16, args[17..19], .big);
-        const body_at = 19 + route_len;
+        const body_at = 19 + route_len + 2 + handle_render_params(args).len;
         const body_len = std.mem.readInt(u16, args[body_at..][0..2], .big);
         return args[body_at + 2 ..][0..body_len];
     }
@@ -1075,6 +1098,13 @@ test "1-RT: the combined CALL carries the request's method and path" {
     const seen = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(http.Method.put, seen.method);
     try std.testing.expectEqualStrings(path, seen.path());
+
+    // And what the server gave its own query, so that the sidecar can
+    // refuse the rows if `route` returns a different id: one query,
+    // one text parameter, the id from the path.
+    const params_expected = [_]u8{ 1, 1, @intFromEnum(protocol.TypeTag.text), 0, 32 } ++
+        "aabbccdd11223344aabbccdd11223344";
+    try std.testing.expectEqualSlices(u8, params_expected, seen.params());
 }
 
 test "2-RT: the second CALL carries no route, it was already run" {

@@ -878,21 +878,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const sd = @import("../sidecar_dispatch.zig");
             var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
+            var params_buf: [sd.handle_render_params_max]u8 = undefined;
             const prefetch_result = execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
                 &msg,
                 body,
                 &rows_buf,
-            );
+                &params_buf,
+            ) orelse return false; // Too many parameters to send along: two round trips.
 
             // The server matched the pattern; the handler's `route`
             // has not run. Send the request along so the sidecar runs
-            // it before `handle`, in this same round trip.
+            // it before `handle`, in this same round trip, with the
+            // parameters the queries above were given: `route` decides
+            // the id and body, and the sidecar refuses these rows if
+            // the queries would have been given anything else.
             return server.send_combined_for_slot(
                 slot,
                 msg,
-                .{ .method = method, .path = path },
+                .{
+                    .method = method,
+                    .path = path,
+                    .params = params_buf[0..prefetch_result.params_len],
+                },
                 rows_buf[0..prefetch_result.rows_len],
                 prefetch_result.row_set_count,
             );
@@ -1080,21 +1089,37 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Execute prefetch SQL queries and serialize row sets into rows_buf.
+        /// Execute prefetch SQL queries and serialize row sets into
+        /// rows_buf, and the parameters each query was given into
+        /// params_buf (layout: `sidecar_dispatch.Route.params`). Null
+        /// if the parameters do not fit.
         fn execute_prefetch_queries(
             storage: *Storage,
             spec: *const prefetch_specs.PrefetchSpec,
             msg: *const @import("../message.zig").Message,
             body: []const u8,
             rows_buf: *[@import("../sidecar_dispatch.zig").handle_render_rows_max]u8,
-        ) struct { rows_len: usize, row_set_count: u8 } {
+            params_buf: *[@import("../sidecar_dispatch.zig").handle_render_params_max]u8,
+        ) ?struct { rows_len: usize, row_set_count: u8, params_len: usize } {
             assert(spec.queries.len <= std.math.maxInt(u8));
             var rows_pos: usize = 0;
             const row_set_count: u8 = @intCast(spec.queries.len);
+            params_buf[0] = row_set_count;
+            var params_pos: usize = 1;
 
             for (spec.queries) |query| {
                 var param_buf: [4096]u8 = undefined;
                 const params = assemble_query_params(query.params, msg, body, &param_buf);
+                if (params_pos + 1 + params.len > params_buf.len) return null;
+                params_buf[params_pos] = params.count;
+                params_pos += 1;
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    params_buf[params_pos..][0..params.len],
+                    param_buf[0..params.len],
+                );
+                params_pos += params.len;
 
                 const result = storage.query_raw(
                     query.sql,
@@ -1115,7 +1140,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             assert(rows_pos <= rows_buf.len);
-            return .{ .rows_len = rows_pos, .row_set_count = row_set_count };
+            assert(params_pos <= params_buf.len);
+            return .{
+                .rows_len = rows_pos,
+                .row_set_count = row_set_count,
+                .params_len = params_pos,
+            };
         }
 
         /// Assemble binary wire-format params for a prefetch query.

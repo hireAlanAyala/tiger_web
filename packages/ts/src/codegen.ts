@@ -26,6 +26,8 @@ interface ManifestAnnotation {
   has_body?: boolean;
   route_match?: { method: string; pattern: string; query_params?: string[] };
   returns?: string;
+  /** Prefetch only: the queries the server runs itself (one round trip). */
+  queries?: Array<{ params: unknown[] }>;
 }
 
 // Read manifest.
@@ -163,6 +165,14 @@ for (const ann of manifest.annotations) {
   } catch { /* Skip files that can't be read. */ }
 }
 
+// The queries the server runs itself, per operation, as the scanner
+// extracted them. The sidecar checks the server's parameters against
+// them (route_request.ts: prefetchParamsMatch).
+const prefetchParamsData: Record<string, Array<{ params: unknown[] }>> = {};
+for (const ann of manifest.annotations) {
+  if (ann.phase === "prefetch" && ann.queries) prefetchParamsData[ann.operation] = ann.queries;
+}
+
 // Generate OperationValues from operations.json — ensures new operations
 // are available to the sidecar runtime without hand-editing types.generated.ts.
 let opsJson: Record<string, number> = {};
@@ -185,6 +195,7 @@ const opType = opNames.length > 0
 out += `
 export interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }
 export const prefetchKeyMap: Record<string, PrefetchKeyInfo[]> = ${JSON.stringify(prefetchKeyMapData)};
+export const prefetchParams: Record<string, Array<{ params: any[] }>> = ${JSON.stringify(prefetchParamsData)};
 
 // Generated from operations.json — always includes new operations.
 export const OperationValues: Record<string, number> = ${JSON.stringify(opsJson)};

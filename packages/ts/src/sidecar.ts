@@ -25,6 +25,7 @@ import { ShmClient } from "./shm_client.ts";
 import {
   methodNames, routedBody, routedBodyJson, routedId, runRoute,
   type RouteEntry, type RouteOutcome,
+  prefetchParamsMatch, writeParam, type PrefetchQuerySpec,
 } from "./route_request.ts";
 import { readRowSet } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
@@ -53,6 +54,8 @@ export interface SidecarRegistry {
   modules: Record<string, any>;
   routeTable: Array<{ method: string; pattern: string; operation: string; query_params: string[] }>;
   prefetchKeyMap: Record<string, Array<{ key: string; mode: "query" | "queryAll" }>>;
+  /** Per operation, the queries the server runs itself (one round trip). */
+  prefetchParams: Record<string, PrefetchQuerySpec[]>;
   OperationValues: Record<string, number>;
   workerFunctions?: Record<string, { fn: (...args: any[]) => Promise<any>; returns: string }>;
 }
@@ -60,7 +63,7 @@ export interface SidecarRegistry {
 /** Start the sidecar. Connects to SHM, sends READY, starts polling. */
 export function createSidecar(shmName: string, socketPath: string, registry: SidecarRegistry): void {
 
-const { modules, routeTable, prefetchKeyMap, OperationValues } = registry;
+const { modules, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
 
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
@@ -277,7 +280,16 @@ function routePrefetch(
   }
 
   if (!routeResult) return buildResult(requestId, FLAG_ROUTE_DECLINED, new Uint8Array(0));
+  return prefetchResult(requestId, matchedOp, routeResult, body, acceptedFlag);
+}
 
+// Answer with a route result: the operation whose `route` accepted, the
+// id and body it returned, and the queries its `prefetch` declares for
+// them. The server runs the queries and sends the rows in a second CALL.
+function prefetchResult(
+  requestId: bigint, matchedOp: string, routeResult: RouteOutcome, body: string,
+  acceptedFlag: number,
+): Uint8Array {
   // --- Prefetch phase (multi-capture) ---
   const mod = modules[matchedOp];
   interface CapturedQuery { sql: string; params: unknown[]; mode: "query" | "queryAll"; }
@@ -361,13 +373,7 @@ function routePrefetch(
     bufDv.setUint16(rpos, sqlBytes.length, false); rpos += 2;
     buf.set(sqlBytes, rpos); rpos += sqlBytes.length;
     buf[rpos] = q.params.length; rpos += 1;
-    for (const p of q.params) {
-      if (p === null || p === undefined) { buf[rpos] = 0x05; rpos += 1; }
-      else if (typeof p === "number") { buf[rpos] = 0x01; rpos += 1; bufDv.setBigInt64(rpos, BigInt(Math.trunc(p)), true); rpos += 8; }
-      else if (typeof p === "string") { buf[rpos] = 0x03; rpos += 1; const s = _encoder.encode(p); bufDv.setUint16(rpos, s.length, false); rpos += 2; buf.set(s, rpos); rpos += s.length; }
-      else if (typeof p === "bigint") { buf[rpos] = 0x01; rpos += 1; bufDv.setBigInt64(rpos, p, true); rpos += 8; }
-      else { buf[rpos] = 0x05; rpos += 1; }
-    }
+    for (const p of q.params) rpos = writeParam(buf, bufDv, rpos, p);
   }
 
   // Key names + modes
@@ -383,6 +389,23 @@ function routePrefetch(
 }
 
 // --- Combined Handle+Render (1-RT) ---
+
+// Scratch for the parameters `route`'s result calls for. The server
+// sends at most this many bytes of its own (handle_render_params_max).
+const _paramsScratch = new Uint8Array(1024);
+
+// Once per operation: the fallback is correct, but it costs a round
+// trip on every request, and the developer should know why.
+const _prefetchRefused = new Set<string>();
+function warnPrefetchRefused(opName: string): void {
+  if (_prefetchRefused.has(opName)) return;
+  _prefetchRefused.add(opName);
+  console.warn(
+    `[sidecar] ${opName}: route() returned an id or body the server could not ` +
+    `predict from the request, so its prefetch queries are run a second time ` +
+    `(two round trips for this operation).`,
+  );
+}
 
 // Handler timeout warning: if handle+render exceeds this, log a warning.
 // Not a hard kill (can't abort synchronous JS), but alerts the developer.
@@ -429,7 +452,8 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   let pos = 0;
 
   // Parse: [operation:1][id:16 LE][route_len:2 BE][method:1][path]
-  //   [body_len:2 BE][body][row_set_count:1][row_sets...]
+  //   [params_len:2 BE][params][body_len:2 BE][body]
+  //   [row_set_count:1][row_sets...]
   const opValue = args[pos]; pos += 1;
   const opName = reverseOpMap[opValue];
   if (!opName) {
@@ -451,6 +475,13 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   const routePath = routeLen > 0
     ? _decoder.decode(args.subarray(pos + 1, pos + routeLen)) : "";
   pos += routeLen;
+
+  // What the server gave its own prefetch queries, having run them
+  // before `route` could say what the id and body are. Empty when
+  // there is no route section.
+  const paramsLen = dv.getUint16(pos, false); pos += 2;
+  const serverParams = args.subarray(pos, pos + paramsLen);
+  pos += paramsLen;
 
   const bodyLen = dv.getUint16(pos, false); pos += 2;
   const bodyStr = bodyLen > 0 ? _decoder.decode(args.subarray(pos, pos + bodyLen)) : "";
@@ -476,6 +507,15 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     }
     id = routedId(outcome);
     body = routedBody(outcome, bodyStr);
+    // The rows that follow are for the server's parameters. If `route`
+    // calls for others (it took the id from the body, renamed a field)
+    // they are the wrong rows: have the server run the queries again,
+    // as declared for this id and body. Two round trips, right answer.
+    const queries = prefetchParams[opName];
+    if (!queries || !prefetchParamsMatch(queries, id, body, serverParams, _paramsScratch)) {
+      warnPrefetchRefused(opName);
+      return prefetchResult(requestId, opName, outcome, bodyStr, FLAG_REROUTED);
+    }
   } else if (bodyLen > 0) {
     try {
       body = JSON.parse(bodyStr);

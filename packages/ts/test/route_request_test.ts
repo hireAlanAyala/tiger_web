@@ -12,6 +12,7 @@
 import {
   methodNames, routedBody, routedBodyJson, routedId, runRoute,
   type RouteEntry, type RouteFunction, type RouteOutcome,
+  expectedParams, prefetchParamsMatch, type PrefetchQuerySpec,
 } from "../src/route_request.ts";
 
 // Routes shaped like the example app's (examples/ecommerce-ts/handlers),
@@ -213,6 +214,100 @@ sameOnBothPaths(
 sameOnBothPaths(
   "search_products without ?q=", search_entry, search_products.route as RouteFunction,
   "get", "/products", "", null,
+);
+
+// --- The server's own prefetch is refused when `route` calls for other parameters ---
+//
+// The server builds its parameters in Zig (assemble_query_params in
+// framework/server.zig). `serverParamsFor` writes the same bytes by
+// hand, from the layout in the protocol guide, so that this test does
+// not compare the function under test with itself.
+
+const text = (value: string): number[] =>
+  [0x03, value.length >> 8, value.length & 0xff, ...new TextEncoder().encode(value)];
+const integer = (value: number): number[] => {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigInt64(0, BigInt(value), true);
+  return [0x01, ...bytes];
+};
+const serverParams = (...queries: number[][][]): Uint8Array =>
+  new Uint8Array([queries.length, ...queries.flatMap((query) => [query.length, ...query.flat()])]);
+
+const scratch = new Uint8Array(1024);
+const product_id = "aabbccdd11223344aabbccdd11223344";
+const by_id: PrefetchQuerySpec[] = [{ params: [{ source: "id" }] }];
+
+// The id is the path's: what the server used is what `route` returned.
+assert(
+  prefetchParamsMatch(by_id, product_id, {}, serverParams([text(product_id)]), scratch),
+  "prefetch params: id from the path matches",
+);
+// `route` took the id from the body; the server used the path's (zero).
+assert(
+  !prefetchParamsMatch(by_id, product_id, {}, serverParams([text("0".repeat(32))]), scratch),
+  "prefetch params: a different id is refused",
+);
+// A literal and a body field, over two queries.
+const two_queries: PrefetchQuerySpec[] = [
+  { params: [{ source: "id" }, { source: "literal_int", value: 50 }] },
+  { params: [{ source: "body_field", field: "target_id" }] },
+];
+assert(
+  prefetchParamsMatch(
+    two_queries, product_id, { target_id: "t1" },
+    serverParams([text(product_id), integer(50)], [text("t1")]), scratch,
+  ),
+  "prefetch params: literal and body field match",
+);
+// `route` renamed the field: the server found nothing under that name
+// in the request and stopped, so it sent one parameter fewer.
+assert(
+  !prefetchParamsMatch(
+    two_queries, product_id, { target_id: "t1" },
+    serverParams([text(product_id), integer(50)], []), scratch,
+  ),
+  "prefetch params: a parameter the server could not find is refused",
+);
+// The server binds a body field as text; a number in `route`'s body is
+// an integer to the handler's own prefetch. Different rows in SQLite.
+assert(
+  !prefetchParamsMatch(
+    two_queries, product_id, { target_id: 7 },
+    serverParams([text(product_id), integer(50)], [text("7")]), scratch,
+  ),
+  "prefetch params: text where the handler would pass a number is refused",
+);
+// A field `route` did not return is NULL to the handler's prefetch.
+assert(
+  expectedParams(two_queries, product_id, {}, scratch) ===
+    serverParams([text(product_id), integer(50)], [[0x05]]).length,
+  "prefetch params: a missing body field is NULL",
+);
+// An array of ids, as JSON text.
+const by_items: PrefetchQuerySpec[] = [
+  { params: [{ source: "body_json_array", field: "items", subfield: "product_id" }] },
+];
+assert(
+  prefetchParamsMatch(
+    by_items, "0".repeat(32), { items: [{ product_id: "a" }, { product_id: "b" }] },
+    serverParams([text('["a","b"]')]), scratch,
+  ),
+  "prefetch params: JSON array of a subfield matches",
+);
+// No queries at all: one byte, the count.
+assert(
+  prefetchParamsMatch([], product_id, {}, serverParams(), scratch),
+  "prefetch params: an operation with no queries matches",
+);
+// Truncated or over-long server bytes never match.
+assert(
+  !prefetchParamsMatch(by_id, product_id, {}, serverParams([text(product_id)]).subarray(0, 20), scratch),
+  "prefetch params: truncated parameters are refused",
+);
+// Parameters that do not fit the scratch buffer are refused, not cut.
+assert(
+  expectedParams(by_id, product_id, {}, new Uint8Array(8)) === -1,
+  "prefetch params: an expected list that does not fit is a difference",
 );
 
 console.log(`route_request_test: ${passed} assertions passed`);

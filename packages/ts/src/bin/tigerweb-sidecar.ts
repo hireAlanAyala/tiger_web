@@ -24,6 +24,7 @@ try {
     modules: gen.modules,
     routeTable: gen.routeTable,
     prefetchKeyMap: gen.prefetchKeyMap,
+    prefetchParams: gen.prefetchParams,
     OperationValues: gen.OperationValues,
     workerFunctions: gen.workerFunctions,
   });

@@ -2530,6 +2530,17 @@ fn emit_manifest(
             try w.writeAll(" }");
         }
 
+        // The queries the server runs itself for a sidecar operation
+        // (one round trip), as the parameters each is given, in terms
+        // of the routed message. The server runs them before `route`
+        // has run, on parameters it took from the request; the sidecar
+        // works out from this list what `route`'s result calls for and
+        // refuses the server's rows if the two differ. Absent when the
+        // operation takes two round trips.
+        if (ann.phase == .prefetch and adapter.runtime == .sidecar and !ann.extraction_failed) {
+            try emit_manifest_queries(w, ann.prefetch_queries);
+        }
+
         // Include id field for worker phase annotations.
         if (ann.id_field) |id_field| {
             try w.print(", \"id_field\": \"{s}\"", .{id_field});
@@ -2558,6 +2569,35 @@ fn emit_manifest(
     defer file.close();
 
     try file.writeAll(buf.items);
+}
+
+fn emit_manifest_queries(w: anytype, queries: []const PrefetchQuery) !void {
+    try w.writeAll(", \"queries\": [");
+    for (queries, 0..) |query, query_index| {
+        if (query_index > 0) try w.writeAll(", ");
+        try w.writeAll("{ \"params\": [");
+        for (query.params, 0..) |param, param_index| {
+            if (param_index > 0) try w.writeAll(", ");
+            switch (param.source) {
+                .id => try w.writeAll("{ \"source\": \"id\" }"),
+                .body_field => try w.print(
+                    "{{ \"source\": \"body_field\", \"field\": \"{s}\" }}",
+                    .{param.field},
+                ),
+                .literal_int => try w.print(
+                    "{{ \"source\": \"literal_int\", \"value\": {d} }}",
+                    .{param.int_val},
+                ),
+                .body_json_array => try w.print(
+                    "{{ \"source\": \"body_json_array\", \"field\": \"{s}\", " ++
+                        "\"subfield\": \"{s}\" }}",
+                    .{ param.field, param.subfield },
+                ),
+            }
+        }
+        try w.writeAll("] }");
+    }
+    try w.writeAll("]");
 }
 
 /// Emit generated/routes.generated.zig — comptime route table from annotations.
@@ -2666,10 +2706,16 @@ fn render_routes_zig(
             ".pattern = \"{s}\", .query_params = &.{{", .{
             route.operation, route.method, route.pattern,
         });
-        for (route.query_params.names[0..route.query_params.len], 0..) |name, qi| {
+        // As `zig fmt` writes a list: spaces inside the braces once
+        // there are two elements. The committed file must pass both
+        // the format check and the freshness check.
+        const names = route.query_params.names[0..route.query_params.len];
+        if (names.len > 1) try w.writeAll(" ");
+        for (names, 0..) |name, qi| {
             if (qi > 0) try w.writeAll(", ");
             try w.print("\"{s}\"", .{name});
         }
+        if (names.len > 1) try w.writeAll(" ");
         try w.writeAll("} },\n");
     }
 
@@ -4503,4 +4549,53 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
     try expect(std.mem.indexOf(u8, text.items, "@import(\"../handlers") == null);
     try expect(std.mem.indexOf(u8, text.items, ".handler =") == null);
     try expect(std.mem.indexOf(u8, text.items, "handler: type") == null);
+}
+
+test "manifest: a sidecar operation's queries list each parameter's source" {
+    // The sidecar reads this list to work out the parameters `route`'s
+    // result calls for, and compares them with what the server used.
+    const queries = [_]PrefetchQuery{
+        .{
+            .sql = "SELECT 1",
+            .mode = .query,
+            .params = &.{
+                .{ .source = .id, .field = "", .int_val = 0 },
+                .{ .source = .literal_int, .field = "", .int_val = 50 },
+            },
+            .key = "a",
+        },
+        .{
+            .sql = "SELECT 2",
+            .mode = .query_all,
+            .params = &.{
+                .{ .source = .body_field, .field = "target_id", .int_val = 0 },
+                .{
+                    .source = .body_json_array,
+                    .field = "items",
+                    .subfield = "product_id",
+                    .int_val = 0,
+                },
+            },
+            .key = "b",
+        },
+    };
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+
+    try emit_manifest_queries(buf.writer(), &queries);
+    try std.testing.expectEqualStrings(
+        ", \"queries\": [" ++
+            "{ \"params\": [{ \"source\": \"id\" }, " ++
+            "{ \"source\": \"literal_int\", \"value\": 50 }] }, " ++
+            "{ \"params\": [{ \"source\": \"body_field\", \"field\": \"target_id\" }, " ++
+            "{ \"source\": \"body_json_array\", \"field\": \"items\", " ++
+            "\"subfield\": \"product_id\" }] }]",
+        buf.items,
+    );
+
+    // No queries is still a list: the operation takes one round trip,
+    // and the server sends a count of zero.
+    buf.clearRetainingCapacity();
+    try emit_manifest_queries(buf.writer(), &.{});
+    try std.testing.expectEqualStrings(", \"queries\": []", buf.items);
 }

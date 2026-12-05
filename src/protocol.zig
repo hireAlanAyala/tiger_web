@@ -185,7 +185,7 @@ pub const CallTag = enum(u8) {
 /// Version 2 added `registry_checksum` to READY.
 /// Version 3 added the route section to handle_render args and the
 /// `route_declined` and `rerouted` RESULT flags.
-pub const protocol_version: u16 = 3;
+pub const protocol_version: u16 = 4;
 
 /// tag(1) + version(2) + registry_checksum(4).
 pub const ready_frame_size = 7;

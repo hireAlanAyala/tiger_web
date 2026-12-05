@@ -93,3 +93,110 @@ export function routedBodyJson(outcome: RouteOutcome, requestBody: string): stri
 export function routedBody(outcome: RouteOutcome, requestBody: string): unknown {
   return JSON.parse(routedBodyJson(outcome, requestBody));
 }
+
+// --- The server's own prefetch, checked against `route`'s result ---
+//
+// To stay at one round trip the server runs an operation's prefetch
+// queries before `route` has run, on parameters it took from the
+// request itself. Only `route` decides the id and body, so the sidecar
+// works out the parameters the queries call for from `route`'s result
+// and compares. If they differ, the server's rows are for the wrong
+// parameters and must not reach `handle`.
+
+/** Where one query parameter comes from, in terms of the routed message. */
+export type PrefetchParamSpec =
+  | { source: "id" }
+  | { source: "body_field"; field: string }
+  | { source: "literal_int"; value: number }
+  | { source: "body_json_array"; field: string; subfield: string };
+
+/** One query the server runs itself. From the manifest. */
+export interface PrefetchQuerySpec { params: PrefetchParamSpec[] }
+
+const encoder = new TextEncoder();
+
+/**
+ * Write one query parameter in the row format's encoding
+ * (protocol.TypeTag). Returns the position after it.
+ */
+export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: unknown): number {
+  if (typeof value === "number") {
+    buf[pos] = 0x01;
+    dv.setBigInt64(pos + 1, BigInt(Math.trunc(value)), true);
+    return pos + 9;
+  }
+  if (typeof value === "bigint") {
+    buf[pos] = 0x01;
+    dv.setBigInt64(pos + 1, value, true);
+    return pos + 9;
+  }
+  if (typeof value === "string") {
+    const text = encoder.encode(value);
+    buf[pos] = 0x03;
+    dv.setUint16(pos + 1, text.length, false);
+    buf.set(text, pos + 3);
+    return pos + 3 + text.length;
+  }
+  buf[pos] = 0x05;
+  return pos + 1;
+}
+
+/** The value a handler's own `prefetch` would pass for this parameter. */
+function paramValue(spec: PrefetchParamSpec, id: string, body: any): unknown {
+  switch (spec.source) {
+    case "id": return id;
+    case "body_field": return body?.[spec.field];
+    case "literal_int": return spec.value;
+    case "body_json_array": {
+      const items = body?.[spec.field];
+      if (!Array.isArray(items)) return undefined;
+      return JSON.stringify(items.map((item: any) => item?.[spec.subfield]));
+    }
+  }
+}
+
+/**
+ * The parameters an operation's queries call for, given the id and
+ * body `route` produced, in the layout the server sends its own:
+ *
+ *   [query_count:1] then per query [param_count:1][params...]
+ *
+ * Returns the length written, or -1 if they do not fit `out` (the
+ * server's never exceed it, so that is a difference too).
+ */
+export function expectedParams(
+  queries: PrefetchQuerySpec[], id: string, body: unknown, out: Uint8Array,
+): number {
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  // A string parameter is at most 3 bytes per UTF-16 unit, plus its header.
+  const room = (value: unknown) => typeof value === "string" ? 3 + value.length * 3 : 9;
+  let pos = 0;
+  if (pos + 1 > out.length) return -1;
+  out[pos] = queries.length; pos += 1;
+  for (const query of queries) {
+    if (pos + 1 > out.length) return -1;
+    out[pos] = query.params.length; pos += 1;
+    for (const spec of query.params) {
+      const value = paramValue(spec, id, body);
+      if (pos + room(value) > out.length) return -1;
+      pos = writeParam(out, dv, pos, value);
+    }
+  }
+  return pos;
+}
+
+/**
+ * True when the parameters the server gave its queries (`serverParams`)
+ * are the ones `route`'s result calls for.
+ */
+export function prefetchParamsMatch(
+  queries: PrefetchQuerySpec[], id: string, body: unknown,
+  serverParams: Uint8Array, scratch: Uint8Array,
+): boolean {
+  const length = expectedParams(queries, id, body, scratch);
+  if (length !== serverParams.length) return false;
+  for (let i = 0; i < length; i++) {
+    if (scratch[i] !== serverParams[i]) return false;
+  }
+  return true;
+}

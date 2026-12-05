@@ -534,20 +534,36 @@ ships that a later step is known to replace.
 
         No loss. Four connections because above the slot count the
         numbers measure the pacing defect below, not this change.
-    - [ ] **(ii) The server's own queries take their parameters from
-      where `route` takes them.** Still wrong after (i), reproduced
-      with the real sidecar: a second `create_product` with the same
-      id is looked up with the path id (zero), finds nothing, and the
-      INSERT fails ("handle SQL failed", empty 200) where the
-      two-round-trip path answers `version_conflict`.
-      `transfer_inventory` looks up `msg.body.target_id` in the raw
-      body. The scanner reads what `route` returns the way it already
-      reads `prefetch`: where `id` and each `body` field come from (a
-      path parameter, a query parameter, a body field). Two round
-      trips only where a query parameter depends on something the
-      scanner cannot trace through `route`. Then the sidecar checks
-      the id the server used against the id `route` returned, so a
-      wrong trace is a loud failure and not a wrong row.
+    - **(ii) The server's own queries must be given what `route`
+      returns.** Still wrong after (i), reproduced with the real
+      sidecar: a second `create_product` with the same id was looked
+      up with the path id (zero), found nothing, and the INSERT failed
+      ("handle SQL failed", empty 200) where the two-round-trip path
+      answers `version_conflict`. `transfer_inventory` looks up
+      `msg.body.target_id` in the raw body.
+      - [x] **(ii-a) The sidecar refuses rows fetched for the wrong
+        parameters.** The server cannot know what `route` will return,
+        so what it runs before `route` is a prediction. It now sends
+        the parameters it gave each query with the call (protocol
+        version 4). The sidecar works out from the manifest's new
+        `queries` list what `route`'s result calls for and compares,
+        byte for byte. If they differ it answers `rerouted` with the
+        same operation, and the server runs the queries as the
+        handler's `prefetch` declares them: two round trips, right
+        answer, one warning per operation. So a prediction the scanner
+        gets wrong costs time and never a wrong row; that includes a
+        body field the server could not find, and text where the
+        handler would pass a number. The duplicate create now answers
+        "Product already exists". Measured, 64 connections, req/s:
+        `get_product` 68k and a create whose id is predicted 72k (one
+        trip); a create whose id is in the body 44k (two trips).
+      - [ ] **(ii-b) Predict more, so those stay one trip.** The
+        scanner reads what `route` returns the way it already reads
+        `prefetch`: where `id` and each `body` field come from (a path
+        parameter, a query parameter, a body field, a constant). The
+        server then predicts an id taken from the body
+        (`create_product`, `create_order`) and a renamed field. Purely
+        a speed step now: (ii-a) catches every miss.
     - **Found while measuring. All of it predates this step.**
       - [x] **A tick is 10 ms again, and the loop no longer waits out
         the tick with a request in flight.** The main loop ticked on
@@ -592,6 +608,20 @@ ships that a later step is known to replace.
         `sockaddr_un` (unreachable in `posix.bind`).
       - The protocol guide gives `request_id` as u32 for every frame;
         CALL and RESULT on the request path are u64.
+      - [x] The scanner wrote a route's query parameter list in a
+        form `zig fmt` rewrites, so the committed routes file could
+        pass the format check or the freshness check, not both.
+      - The two-round-trip path captures a handler's queries by
+        calling its `prefetch` with a recording database. An `async`
+        prefetch is not captured in full: the call returns at the
+        first `await` (read from the code, not yet reproduced; the
+        example's `create_order` was rewritten around it). One-trip
+        operations are not affected (the
+        scanner extracts their queries). Needs its own fix before a
+        project that always takes two trips can be trusted.
+      - The example's generated files are regenerated and committed
+        (they had gone stale); CI does not check their freshness yet
+        (3e).
   - [ ] **3c. Query table sized by the registry, worker list.**
   - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
     `emit_handlers_zig`.**
