@@ -211,6 +211,22 @@ calls `wire_sidecar` (gated on user-passed `--sidecar`). Tick-side
 SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 `tiger-web start` runs without ever opening a SHM region.
 
+**Every project compiles its own server**
+(`docs/internal/decision-project-compile.md`; for users,
+`docs/guide/build-dev-deploy.md`). What a running server keeps:
+
+- The write-ahead log is `<db>.wal`, beside its database. A database
+  that is not a file is refused.
+- Shared memory is named by port: `/dev/shm/tiger-<port>` and
+  `tiger-<port>-workers`. One pair per port; the next server on the
+  port replaces it.
+- `start ... -- <command>` runs and supervises the sidecar, which is
+  given `SHM` and `SOCK` in its environment and exits when its control
+  socket closes. The server has no shutdown procedure: it is killed.
+
+Why one pipeline serves both runtimes, and where that leaves
+TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
+
 ### Sidecar files
 
 | File | Role |

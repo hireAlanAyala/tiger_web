@@ -85,6 +85,19 @@ Landed alongside step 1 (2026-12-04, not plan steps):
   proves the completion handler reads the flag, not that it branches
   on it.
 
+Carried over from `project-compile.md` when it was closed:
+
+- A worker dispatch whose frame is too large stays pending for ever and
+  logs a warning on every poll (`dispatch_pending_workers`). It must
+  resolve as dead, once, with a log entry. Goes with step 6.
+- A dispatch that names an operation that is not a worker is not
+  refused at run time (the scanner and the route table are checked;
+  the RESULT frame is not). Goes with step 2.
+- The worker region's `request_id` is 32 bits and wraps; the request
+  region's was widened to 64 so that a late frame can never match a
+  reused slot (`decision-runtime-topology.md`, decision B). Same
+  reason, same fix, with step 5's wire change.
+
 ## Open before the plan is complete
 
 - **Global `worker` or third argument** (step 7). The decision doc

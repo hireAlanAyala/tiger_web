@@ -147,11 +147,16 @@ payload writes are visible to the other side's acquire-load.
 
 ## Frame Types
 
+The request region and the worker region use the same frame tags with
+one difference: `request_id` is 64 bits in the request region's CALL
+and RESULT, and 32 bits in every frame of the worker region (CALL,
+RESULT, QUERY, QUERY_RESULT).
+
 ### CALL (0x10) — server → sidecar
 
 ```
 [tag: u8 = 0x10]
-[request_id: u32 BE]
+[request_id: u64 BE]          — u32 BE on the worker region (see below)
 [name_len: u16 BE]
 [name: name_len bytes]        — function name (e.g., "handle_render")
 [args: remaining bytes]       — function-specific payload
@@ -161,7 +166,7 @@ payload writes are visible to the other side's acquire-load.
 
 ```
 [tag: u8 = 0x11]
-[request_id: u32 BE]
+[request_id: u64 BE]          — u32 BE on the worker region (see below)
 [flag: u8]                    — see below
 [data: remaining bytes]       — function-specific payload
 ```

@@ -15,8 +15,6 @@
    `docs/internal/decision-worker-architecture.md`.
 
    **Remaining items:**
-   - Fire-and-forget workers: `[worker]` without `[handle]`/`[render]`.
-     Framework auto-generates no-op completion (resolve pending, done).
    - TIGER_STYLE naming pass: `slot_idx` → `slot_index`, `shm_fd` →
      `shm_file_descriptor`, `buf` → `buffer`, `len` → `length` throughout
      worker files. Comment punctuation (capital, period).
@@ -135,9 +133,8 @@
    Fine for one command. Extract when a second admin command is added.
 
 21. **build.zig: extract per-artifact builder functions** — DONE / promoted
-   Promoted to Phase 0b of `docs/plans/runtime-topology.md` as a
-   prerequisite. Phase 2 wiring needs a clean orchestrator to land in
-   instead of a monolithic `build()`. See plan for full scope.
+   Done as a prerequisite of the per-operation dispatch work
+   (`docs/internal/decision-runtime-topology.md`).
 
 17. **Cut v0.1.0 release** — DEFERRED (was Phase 7 of release.md)
    All release-engineering primitives landed (Phases 0-6 + 5d of release.md,
@@ -194,7 +191,7 @@
    - `upstream-tb-sha.txt` records TB SHA `5d934474eac1c0e7bb975b9a3f23dff1b5166c55`.
 
 18. **One name: `tiger-web`** — ✅ done 2026-12-05
-   (`docs/plans/project-compile.md`, step 8). The CLI is `tiger-web`,
+   (`docs/internal/decision-project-compile.md`). The CLI is `tiger-web`,
    the config file `.tigerweb`, the generated directory `tigerweb/`.
    Not done as first planned: the CLI was not folded into
    `src/main.zig`. Every project now compiles its own server, and the
@@ -295,6 +292,79 @@
    deleted. Op enums cleaned up across IO, SimIO, TestIO.
 
 ---
+
+## After the per-project compile (2026-12-05)
+
+What `project-compile.md` and `runtime-topology.md` left open when they
+were closed. The design is in `docs/internal/decision-project-compile.md`
+and `docs/internal/decision-runtime-topology.md`.
+
+### Defects and gaps
+
+- **An `async` prefetch is not captured in full on the two-trip path.**
+  That path learns a handler's queries by calling its `prefetch` with a
+  recording database; the call returns at the first `await`, so queries
+  after it are missed. Read from the code, not yet reproduced (the
+  example's `create_order` was rewritten around it). One-trip
+  operations are not affected: the scanner extracts their queries.
+  Needs a failing test, then a fix, before a project whose operations
+  always take two trips can be trusted. The scanner could also refuse
+  an `async` prefetch outright.
+- **Two sidecars on one region both answer every CALL.** Seen in the
+  simulation (four CALLs counted eight times) and true of the real
+  sidecar by reading: each process polls every slot. The server applies
+  a handler's writes once, so nothing is written twice, but two
+  processes write the same answer bytes at once. A user's build has one
+  sidecar; only `-Dsidecar-count` above one reaches it. Decide with the
+  hot-standby work: slots owned per sidecar, or one region per sidecar.
+- **A new connection is accepted on the next tick,** so a client that
+  does not keep its connection open waits 5 ms on average (100 req/s on
+  one such connection). A request the handler's `route` declines closes
+  the connection, so it shows there too. TB accepts from an IO
+  completion, not from the tick.
+- **A native handler must export `gen_fuzz_message`.** Right for the
+  shop. To decide when a user's project first has a native handler.
+- **`pipeline_slots_max` is 4 by reasoning.** Measure with the
+  TypeScript sidecar across 1, 2, 4, 8, 16, 32 slots and pick the knee;
+  both runtimes use the slots the same way now, so the result
+  transfers.
+- **The per-project compile has not been run on macOS.**
+- **Shipping SQLite precompiled per platform** would take about 9 s off
+  a machine's first build. Not proposed; recorded.
+
+### Owner decisions
+
+Each has a recommendation; none blocks the worker work.
+
+1. **Build for the builder's CPU, or pin a baseline?** A server is
+   compiled for the CPU and glibc of the machine that builds it, and
+   can stop with an illegal instruction on an older one. TigerBeetle
+   pins (`x86_64_v3+aes`, `baseline+aes+neon`); our port of its build
+   file dropped the pin. Pinning makes the session HMAC 1.5 µs → 7–9 µs
+   per authenticated request (SHA-256 without the SHA extensions);
+   other benchmarks do not move. *Recommendation: pin, as TigerBeetle
+   does, and pin glibc to an old version; a server that runs everywhere
+   it is copied is worth 6 µs. Offer `-Dcpu=native` for those who
+   build where they run.*
+2. **255 operations for the life of a project, deleted ones included.**
+   The number is one byte in the log entry, the message and the wire
+   frames. Widening is a format change in three languages and costs
+   least before the first release. *Recommendation: two bytes, as its
+   own commit, before the worker wire changes (worker-sdk step 5).*
+3. **Should a log remember which operation list wrote it?** The
+   registry file cannot prove the log on disk was written under an
+   earlier version of the same list. Storing the count and a checksum
+   of the list in the log's root entry would. *Recommendation: yes,
+   decided with the review of the log format (worker-sdk step 4
+   changes that header anyway).*
+4. **Where the shop lives.** In `src/` as now, or in `examples/` as an
+   ordinary project. *Recommendation: move it, as one mechanical
+   commit with nothing else in it.*
+5. **What a client beyond the connection limit sees.** The server
+   holds 128 connections; the 129th waits in the kernel's listen queue
+   with no answer and no log line. *Recommendation: keep the wait,
+   which is what a bounded server does, and log once when the limit is
+   first reached.*
 
 ## Tickets
 
