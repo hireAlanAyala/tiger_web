@@ -25,6 +25,8 @@
 //! among that entry's dispatches: (op, index). One handler can dispatch
 //! several workers, and they share an entry.
 //!
+//! The first entry is the root: op 0, and its body is the lineage.
+//!
 //! Entry header: 80 bytes (extern struct, no padding).
 //!   [u128 checksum]       Aegis128L over everything after checksum
 //!   [u128 parent]         previous entry's checksum (hash chain)
@@ -62,20 +64,30 @@
 //! *dispatch lifecycle observability*. Neither role makes the WAL
 //! a queue — the queue is reconstructed, not stored.
 //!
-//! **No fsync — dispatch is best-effort.** The kernel flushes on its
-//! own schedule. If the process crashes after SQLite commits but before
-//! the WAL entry reaches disk, the dispatch is lost. The SQL writes
-//! survive (SQLite fsyncs), but no worker runs. The application
-//! recovers orphans via schema-level checks (e.g., orders stuck in
-//! "processing"). See docs/internal/decision-wal-dispatch-crash.md.
+//! **No fsync per entry.** The kernel flushes on its own schedule, and
+//! SQLite syncs at its checkpoints: after a machine failure either
+//! file may have lost its end. A process that dies loses nothing of
+//! either. See docs/internal/decision-wal-dispatch-crash.md.
 //!
 //! **Why not input replay?** TigerBeetle stores inputs because replay
 //! IS the replication protocol. We don't replicate. SQLite handles
 //! crash recovery. This log is for replay/debug and dispatch recovery.
 //!
-//! **Append ordering:** DB first, then WAL. A missing entry is obvious
-//! and safe (detectable gap). A phantom entry is silent and dangerous
-//! (WAL lies).
+//! **The order of a transaction:** its SQL; for an entry that
+//! dispatches or completes a worker, the marker (`Identity`), in the
+//! same transaction; the entry, written here; COMMIT. So an entry can
+//! be in the log while its transaction is not in the database (the
+//! process died before COMMIT), and the marker is what tells: it names
+//! the last worker entry whose transaction committed. The next start
+//! reads the log against it before the server accepts work (`recover`):
+//! a worker runs only for a dispatch the database holds, and counts as
+//! done only when the database holds its completion. Entries that
+//! touch no worker do not move the marker and cost the database
+//! nothing.
+//!
+//! **One history.** The database and the log are given the same
+//! `lineage` when they begin, in the database's row and in the log's
+//! root entry. A start on two files that do not share it is refused.
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -104,9 +116,87 @@ pub const EntryFlags = enum(u8) {
 
 /// The layout of an entry: this header and the two body sections. It
 /// changes whenever a byte of either means something else. Version 1
-/// is the first to be numbered: the 80-byte header with a two-byte
-/// operation.
-pub const format_version: u8 = 1;
+/// was the first to be numbered: the 80-byte header with a two-byte
+/// operation. Version 2: the root entry carries the lineage.
+pub const format_version: u8 = 2;
+
+/// What the database says about this log (`storage.zig`,
+/// `LogIdentity`), given to `init`.
+pub const Identity = struct {
+    /// The value this log's root entry must carry. Not zero.
+    lineage: u128,
+    /// The last entry that dispatched or completed a worker and whose
+    /// transaction committed; 0 when there has been none.
+    marker_op: u64,
+    /// That entry's checksum; 0 when the log could not take the entry.
+    marker_checksum: u128,
+};
+
+/// What a start found in the log and did about it.
+pub const Recovery = struct {
+    /// Entries kept, the root among them.
+    entries: u64 = 0,
+    /// Places where the numbering jumps, and how many entries those
+    /// jumps leave out: entries a log that could not be written never
+    /// took, or a tail that a machine failure took. Found and reported
+    /// at every start.
+    gaps: u32 = 0,
+    gap_ops: u64 = 0,
+    /// The database committed worker work whose entry is not in the
+    /// log: a dispatch that will not run again, or a completion whose
+    /// worker will. It cannot be rebuilt: what was dispatched is only
+    /// in the entry that is missing.
+    marker_missing: bool = false,
+    /// Bytes moved from the end of the log to a file of their own.
+    aside_bytes: u64 = 0,
+    /// The first entry moved, when the tail began with a worker entry
+    /// whose transaction did not commit; 0 when it was unreadable.
+    aside_op: u64 = 0,
+};
+
+/// Setting a tail aside, in the order it must happen: the copy is on
+/// disk under its final name before a byte of the log is given up.
+/// The order is data so that tests can stop after any step, as a
+/// crash would, and start again.
+pub const SetAsideStep = enum {
+    archive_write,
+    archive_sync,
+    archive_rename,
+    directory_sync,
+    log_truncate,
+    log_sync,
+};
+
+pub const set_aside_steps = [_]SetAsideStep{
+    .archive_write,
+    .archive_sync,
+    .archive_rename,
+    .directory_sync,
+    .log_truncate,
+    .log_sync,
+};
+
+comptime {
+    // The log is cut only after the copy's bytes, its name and the
+    // directory entry of that name are synced.
+    const cut = std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .log_truncate).?;
+    for ([_]SetAsideStep{ .archive_write, .archive_sync, .archive_rename, .directory_sync }) |s| {
+        assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, s).? < cut);
+    }
+    assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_write).? <
+        std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_sync).?);
+    assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_sync).? <
+        std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_rename).?);
+    assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_rename).? <
+        std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .directory_sync).?);
+    assert(set_aside_steps.len == std.enums.values(SetAsideStep).len);
+}
+
+/// What follows the log's path in the name of a file of set-aside
+/// entries. Such a file does not begin with a root entry, and no
+/// server opens a path it did not derive from `--db`: it is read by
+/// people, never by recovery.
+pub const aside_suffix = ".aside-";
 
 /// WAL entry header. Extern struct, largest-alignment-first to avoid padding.
 /// 80 bytes: all fields packed, no tail padding.
@@ -145,6 +235,14 @@ pub const EntryHeader = extern struct {
     pub fn completes(self: *const EntryHeader) pd.DispatchId {
         assert(self.entry_flags != .normal);
         return .{ .op = self.completes_op, .index = self.completes_index };
+    }
+
+    /// The entry dispatches or completes a worker: the kind whose
+    /// transaction moves the marker. Read from disk too, so the flag
+    /// is compared as a number.
+    pub fn worker_related(self: *const EntryHeader) bool {
+        if (self.dispatch_count > 0) return true;
+        return @intFromEnum(self.entry_flags) == @intFromEnum(EntryFlags.completion);
     }
 
     pub fn valid_checksum(self: *const EntryHeader, full_entry: []const u8) bool {
@@ -188,26 +286,61 @@ pub fn WalType(comptime Operation: type) type {
         /// How many entries took a place and were not written.
         entries_unwritten: u64,
 
-        // Root entry — deterministic sentinel at op 0.
-        // Operation .root, zero writes. Checksum anchors the chain.
-        pub fn root_entry() EntryHeader {
-            var hdr = EntryHeader{
-                .entry_len = @sizeOf(EntryHeader),
-                .checksum = 0,
-                .parent = 0,
-                .op = 0,
-                .timestamp = 0,
-                .completes_op = 0,
-                .operation = @intFromEnum(@as(Operation, .root)),
-                .write_count = 0,
+        /// What this start found in the file (`Recovery`).
+        recovery: Recovery,
+        /// An entry assembled and not yet written: between
+        /// `prepare_*` and `commit_prepared`.
+        prepared: ?Prepared,
+        /// The entry appended inside the transaction that is open:
+        /// its COMMIT has not returned. 0 when there is none. No other
+        /// entry is appended until it has (`transaction_committed`).
+        op_uncommitted: u64,
+
+        /// An assembled entry: its place, and the checksum the marker
+        /// is given (0 while the log takes no writes).
+        pub const Prepared = struct {
+            op: u64,
+            checksum: u128,
+            entry_len: u32,
+            worker: bool,
+        };
+
+        /// The first entry: a sentinel at op 0 that carries the
+        /// lineage. Its checksum anchors the chain, so every entry
+        /// after it belongs to this lineage and no other.
+        pub const RootEntry = extern struct {
+            header: EntryHeader,
+            lineage: u128,
+
+            comptime {
+                assert(@sizeOf(RootEntry) == 96);
+                assert(@offsetOf(RootEntry, "lineage") == @sizeOf(EntryHeader));
+                assert(stdx.no_padding(RootEntry));
+            }
+        };
+
+        pub fn root_entry(lineage: u128) RootEntry {
+            assert(lineage != 0);
+            var root = RootEntry{
+                .header = .{
+                    .entry_len = @sizeOf(RootEntry),
+                    .checksum = 0,
+                    .parent = 0,
+                    .op = 0,
+                    .timestamp = 0,
+                    .completes_op = 0,
+                    .operation = @intFromEnum(@as(Operation, .root)),
+                    .write_count = 0,
+                },
+                .lineage = lineage,
             };
             const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
-            const bytes = std.mem.asBytes(&hdr);
-            hdr.checksum = cs.checksum(bytes[checksum_offset..]);
+            const bytes = std.mem.asBytes(&root);
+            root.header.checksum = cs.checksum(bytes[checksum_offset..]);
             // The root's checksum anchors the parent chain — a zero
             // checksum would clash with the uninitialized disk region.
-            assert(hdr.checksum != 0);
-            return hdr;
+            assert(root.header.checksum != 0);
+            return root;
         }
 
         pub const PendingIndex = pd.PendingIndexType(constants.in_flight_workers_max);
@@ -220,20 +353,113 @@ pub fn WalType(comptime Operation: type) type {
         /// Sized to entry_max (256KB). Used only during recovery scan.
         var recovery_buffer: [entry_max]u8 align(@alignOf(EntryHeader)) = undefined;
 
-        /// Recovery state returned by scan_entries.
+        /// Recovery state returned by `recover` and `create_new`.
         const RecoveryResult = struct {
             op: u64,
             parent: u128,
+            recovery: Recovery,
         };
+
+        /// Nothing was changed by a start that ends in one of these.
+        ///
+        /// - `NotALog`: the file does not begin with a root entry of
+        ///   this format.
+        /// - `LineageMismatch`: it is a log, of another database.
+        /// - `HistoryMismatch`: it is this database's log, and at the
+        ///   marker's place it holds another entry than the one the
+        ///   database committed: the two went separate ways.
+        /// - `SetAsideFailed`: entries had to be moved out of the log
+        ///   and could not be (the copy could not be written or
+        ///   synced). The log still holds them.
+        pub const InitError = error{
+            NotALog,
+            LineageMismatch,
+            HistoryMismatch,
+            SetAsideFailed,
+        };
+
+        pub const OpenError = InitError || error{
+            /// The database's row about its log is not one this
+            /// server wrote.
+            LogIdentityUnreadable,
+            /// There is a log, and the database has never had one.
+            DatabaseNotOfThisLog,
+        };
+
+        /// Open the log of the database `storage`, at `path`: the one
+        /// way a server gets its log.
+        ///
+        /// A database that has never had a log is given `lineage_new`
+        /// (synced to disk), and then its log is begun. One that has
+        /// is given no choice: the log must be its own (`init`).
+        pub fn open(
+            path: [:0]const u8,
+            pending: ?*PendingIndex,
+            storage: anytype,
+            lineage_new: u128,
+        ) OpenError!Wal {
+            assert(lineage_new != 0);
+            if (try storage.log_identity_read()) |row| {
+                return init(path, pending, .{
+                    .lineage = row.lineage,
+                    .marker_op = row.marker_op,
+                    .marker_checksum = row.marker_checksum,
+                });
+            }
+            switch (probe(path)) {
+                .absent => {},
+                .log => {
+                    log.mark.warn("{s}: is a log, and the database has never had one. They " ++
+                        "are not one history. Nothing was changed", .{path});
+                    return error.DatabaseNotOfThisLog;
+                },
+                .other => {
+                    log.warn("{s}: not a write-ahead log of this server. The file is left " ++
+                        "as it is", .{path});
+                    return error.NotALog;
+                },
+            }
+            // The database first, and on disk: see
+            // `Storage.log_identity_create`.
+            storage.log_identity_create(lineage_new);
+            return init(path, pending, .{
+                .lineage = lineage_new,
+                .marker_op = 0,
+                .marker_checksum = 0,
+            });
+        }
+
+        /// What is at the log's path, without changing it.
+        fn probe(path: [:0]const u8) enum { absent, log, other } {
+            const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch |err| {
+                return switch (err) {
+                    error.FileNotFound => .absent,
+                    else => .other,
+                };
+            };
+            defer std.posix.close(read_fd);
+
+            const stat = std.posix.fstat(read_fd) catch return .other;
+            if (stat.size == 0) return .absent;
+            return if (root_read(read_fd) != null) .log else .other;
+        }
 
         /// Initialize a WAL from the given path. If `pending` is non-null,
         /// the recovery scan populates the pending dispatch index.
         ///
-        /// `error.NotALog`: the file exists and does not begin with the
-        /// root entry. It is left as it is. (It used to be deleted and a
-        /// new log begun: whatever was at the path was destroyed.)
-        pub fn init(path: [:0]const u8, pending: ?*PendingIndex) error{NotALog}!Wal {
+        /// The log is checked against `identity` before the server
+        /// accepts work (`recover`). See `InitError`: a file that is
+        /// not this database's log is left as it is. (It used to be
+        /// deleted and a new log begun: whatever was at the path was
+        /// destroyed.)
+        pub fn init(
+            path: [:0]const u8,
+            pending: ?*PendingIndex,
+            identity: Identity,
+        ) InitError!Wal {
             assert(path.len > 0);
+            assert(identity.lineage != 0);
+            if (identity.marker_op == 0) assert(identity.marker_checksum == 0);
             const fd = std.posix.open(
                 path,
                 .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
@@ -250,12 +476,12 @@ pub fn WalType(comptime Operation: type) type {
             const file_size: u64 = @intCast(stat.size);
 
             const result = if (file_size > 0)
-                recover(path, fd, file_size, pending) catch |err| {
+                recover(path, fd, file_size, pending, identity) catch |err| {
                     std.posix.close(fd);
                     return err;
                 }
             else
-                create_new(fd);
+                create_new(path, fd, identity);
 
             var wal = Wal{
                 .fd = fd,
@@ -264,31 +490,111 @@ pub fn WalType(comptime Operation: type) type {
                 .disabled = false,
                 .op_unwritten_first = 0,
                 .entries_unwritten = 0,
+                .recovery = result.recovery,
+                .prepared = null,
+                .op_uncommitted = 0,
             };
             wal.invariants();
             return wal;
         }
 
-        /// Create a new WAL file — write the root entry.
-        fn create_new(fd: std.posix.fd_t) RecoveryResult {
+        /// Read a log without changing it and without a database: for
+        /// tools. The marker is not known, so nothing is held to be
+        /// uncommitted, and an unreadable tail is counted, not cut.
+        pub fn inspect(path: [:0]const u8, pending: ?*PendingIndex) error{NotALog}!Recovery {
+            assert(path.len > 0);
+            const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
+                return error.NotALog;
+            };
+            defer std.posix.close(read_fd);
+
+            const stat = std.posix.fstat(read_fd) catch return error.NotALog;
+            const file_size: u64 = @intCast(stat.size);
+            if (root_read(read_fd) == null) return error.NotALog;
+            const scan = scan_entries(read_fd, file_size, pending, null);
+            return .{
+                .entries = scan.entries,
+                .gaps = scan.gaps,
+                .gap_ops = scan.gap_ops,
+                .aside_bytes = file_size - scan.end,
+            };
+        }
+
+        /// Create a new WAL file: write the root entry, and sync it
+        /// and its name. A database whose marker is past the
+        /// beginning has lost its whole log.
+        fn create_new(path: [:0]const u8, fd: std.posix.fd_t, identity: Identity) RecoveryResult {
             assert(fd > 0);
-            const root_hdr = root_entry();
-            write_all(fd, std.mem.asBytes(&root_hdr)) catch |err| {
+            const root = root_entry(identity.lineage);
+            write_all(fd, std.mem.asBytes(&root)) catch |err| {
                 log.err("root write failed: {}", .{err});
                 @panic("wal: failed to write root entry");
             };
+            std.posix.fsync(fd) catch |err| {
+                log.err("root sync failed: {}", .{err});
+                @panic("wal: failed to sync root entry");
+            };
+            directory_sync(path) catch |err| {
+                log.warn("{s}: its directory could not be synced ({}): a machine failure " ++
+                    "now may lose the new log's name", .{ path, err });
+            };
             log.info("created new WAL", .{});
-            // First user op is 1; op 0 is the root sentinel.
-            return .{ .op = 1, .parent = root_hdr.checksum };
+
+            var recovery = Recovery{ .entries = 1 };
+            if (identity.marker_op > 0) {
+                recovery.marker_missing = true;
+                marker_missing_report(identity.marker_op, 0);
+            }
+            // First user op is 1; op 0 is the root sentinel. A marker
+            // names places that were given out: they are not given
+            // out again.
+            return .{
+                .op = identity.marker_op + 1,
+                .parent = root.header.checksum,
+                .recovery = recovery,
+            };
         }
 
-        /// Recover an existing WAL — verify root, scan entries.
+        /// Recover an existing log, before the server accepts work.
+        ///
+        /// 1. The root must carry the database's lineage.
+        /// 2. Entries are read while they are whole, chained and
+        ///    numbered upwards. A jump in the numbering is a gap,
+        ///    reported.
+        /// 3. The entry at the marker's place must be the one the
+        ///    database committed (its checksum).
+        /// 4. The first entry past the marker that dispatches or
+        ///    completes a worker did not commit: the database keeps a
+        ///    prefix of its commits, and the marker would have moved.
+        ///    Neither did anything after it. From there the log is
+        ///    moved to a file of its own (`set_aside`), so that no
+        ///    later start can read it as committed once the marker has
+        ///    moved past its number. An unreadable tail goes the same
+        ///    way.
+        /// 5. A marker whose entry the log does not hold: committed
+        ///    worker work is missing. Reported; the server starts.
+        /// 6. Numbering goes on after the larger of the log's last
+        ///    entry and the marker.
+        ///
+        /// Nothing is written to the database, and step 4 is a copy
+        /// followed by a cut, so a start that is interrupted anywhere
+        /// is followed by the same recovery.
+        ///
+        /// What this rests on, and is not checked here (it is asserted
+        /// where it is made true): one transaction at a time
+        /// (`Server.mutation_turn`); an entry is written only after
+        /// its transaction's SQL and marker succeeded, and no other
+        /// until its COMMIT has returned (`commit_prepared`,
+        /// `op_uncommitted`); a COMMIT that fails stops the process
+        /// (`Storage.commit`); and SQLite and this file each keep a
+        /// prefix of what they were given.
         fn recover(
             path: [:0]const u8,
             fd: std.posix.fd_t,
             file_size: u64,
             pending: ?*PendingIndex,
-        ) error{NotALog}!RecoveryResult {
+            identity: Identity,
+        ) InitError!RecoveryResult {
             assert(fd > 0);
             assert(file_size > 0);
             const read_fd = std.posix.open(
@@ -301,7 +607,7 @@ pub fn WalType(comptime Operation: type) type {
             };
             defer std.posix.close(read_fd);
 
-            if (root_unfinished(read_fd, file_size)) {
+            if (root_unfinished(read_fd, file_size, identity.lineage)) {
                 // The server died while it wrote the first entry of a
                 // new log. Nothing was in it: begin it again.
                 log.warn("{s}: holds {d} bytes of an unfinished root entry, starting it again", .{
@@ -312,121 +618,363 @@ pub fn WalType(comptime Operation: type) type {
                     log.err("ftruncate failed: {}", .{err});
                     @panic("wal: failed to truncate an unfinished log");
                 };
-                return create_new(fd);
+                return create_new(path, fd, identity);
             }
 
-            if (!verify_root(read_fd)) {
+            const lineage = root_read(read_fd) orelse {
                 log.warn("{s}: not a write-ahead log of this server: it does not begin " ++
                     "with the root entry. The file is left as it is", .{path});
                 return error.NotALog;
+            };
+            if (lineage != identity.lineage) {
+                log.mark.warn("{s}: is the log of another database (lineage {x:0>32}, and " ++
+                    "this database's is {x:0>32}). Nothing was changed", .{
+                    path,
+                    lineage,
+                    identity.lineage,
+                });
+                return error.LineageMismatch;
             }
 
-            return scan_entries(read_fd, fd, file_size, pending);
+            const scan = scan_entries(read_fd, file_size, pending, .{
+                .op = identity.marker_op,
+                .checksum = identity.marker_checksum,
+            });
+            if (scan.marker_conflict) {
+                log.mark.warn("{s}: at op {d} the log holds another entry than the one the " ++
+                    "database committed. The two files are of one beginning and went " ++
+                    "separate ways (one of them was restored from a copy). Nothing was " ++
+                    "changed", .{ path, identity.marker_op });
+                return error.HistoryMismatch;
+            }
+            return recover_finish(path, file_size, identity, &scan);
         }
 
-        /// The file is shorter than a root entry and is the beginning of
-        /// one: a log whose creation was cut short. Any other short file
-        /// is not ours.
-        fn root_unfinished(read_fd: std.posix.fd_t, file_size: u64) bool {
+        /// Steps 4 to 6 of `recover`.
+        fn recover_finish(
+            path: [:0]const u8,
+            file_size: u64,
+            identity: Identity,
+            scan: *const Scan,
+        ) InitError!RecoveryResult {
+            assert(!scan.marker_conflict);
+            assert(scan.end <= file_size);
+            var recovery = Recovery{
+                .entries = scan.entries,
+                .gaps = scan.gaps,
+                .gap_ops = scan.gap_ops,
+            };
+            if (scan.end < file_size) {
+                try set_aside(path, scan.end, file_size, set_aside_steps.len);
+                recovery.aside_bytes = file_size - scan.end;
+                recovery.aside_op = scan.uncommitted_op;
+            }
+            if (identity.marker_op > 0 and !scan.marker_found) {
+                recovery.marker_missing = true;
+                marker_missing_report(identity.marker_op, scan.op_last);
+            }
+            const op_last = @max(scan.op_last, identity.marker_op);
+            log.info("recovered: entries={d} next_op={d}", .{ scan.entries, op_last + 1 });
+            return .{ .op = op_last + 1, .parent = scan.checksum_last, .recovery = recovery };
+        }
+
+        fn marker_missing_report(marker_op: u64, op_last: u64) void {
+            assert(marker_op > 0);
+            log.mark.warn("the database committed worker work at op {d} that the log does " ++
+                "not hold (the log's last entry is op {d}). What is missing cannot be " ++
+                "rebuilt: a worker dispatched there will not run, and a worker whose end " ++
+                "was recorded there runs again. Look for rows left in a waiting state", .{
+                marker_op,
+                op_last,
+            });
+        }
+
+        /// The file is shorter than a root entry and is the beginning
+        /// of this lineage's: a log whose creation was cut short. Any
+        /// other short file is not ours.
+        fn root_unfinished(read_fd: std.posix.fd_t, file_size: u64, lineage: u128) bool {
             assert(read_fd > 0);
             assert(file_size > 0);
-            if (file_size >= @sizeOf(EntryHeader)) return false;
-            var prefix: [@sizeOf(EntryHeader)]u8 = undefined;
+            if (file_size >= @sizeOf(RootEntry)) return false;
+            var prefix: [@sizeOf(RootEntry)]u8 = undefined;
             const read = std.posix.pread(read_fd, prefix[0..file_size], 0) catch return false;
             if (read != file_size) return false;
-            const expected = root_entry();
+            const expected = root_entry(lineage);
             return std.mem.eql(u8, prefix[0..read], std.mem.asBytes(&expected)[0..read]);
         }
 
-        /// Verify the root entry matches the expected deterministic sentinel.
-        fn verify_root(read_fd: std.posix.fd_t) bool {
+        /// The lineage of the log that begins this file, or null when
+        /// no log of this format does.
+        pub fn root_read(read_fd: std.posix.fd_t) ?u128 {
             assert(read_fd > 0);
-            var root_buf: [@sizeOf(EntryHeader)]u8 align(@alignOf(EntryHeader)) = undefined;
+            var root_buf: [@sizeOf(RootEntry)]u8 align(@alignOf(RootEntry)) = undefined;
             const root_n = std.posix.pread(read_fd, &root_buf, 0) catch 0;
-            if (root_n < @sizeOf(EntryHeader)) return false;
+            if (root_n < @sizeOf(RootEntry)) return null;
 
-            // Every byte: the root entry is a constant, so anything else
-            // at the start of the file is not it.
-            const expected = root_entry();
-            assert(expected.checksum != 0);
-            return std.mem.eql(u8, &root_buf, std.mem.asBytes(&expected));
+            // Every byte: but for its lineage the root entry is a
+            // constant, so anything else at the start of the file is
+            // not it.
+            const found: *const RootEntry = @ptrCast(&root_buf);
+            if (found.lineage == 0) return null;
+            const expected = root_entry(found.lineage);
+            if (!std.mem.eql(u8, &root_buf, std.mem.asBytes(&expected))) return null;
+            return found.lineage;
         }
 
-        /// Forward-scan all entries, verify checksums + parent chain,
-        /// rebuild pending dispatch index, truncate corrupt tail.
+        const Marker = struct { op: u64, checksum: u128 };
+
+        const Scan = struct {
+            op_last: u64 = 0,
+            checksum_last: u128,
+            /// Where the kept entries end.
+            end: u64,
+            entries: u64 = 1,
+            gaps: u32 = 0,
+            gap_ops: u64 = 0,
+            marker_found: bool = false,
+            marker_conflict: bool = false,
+            /// The worker entry past the marker that ended the scan.
+            uncommitted_op: u64 = 0,
+        };
+
+        /// Forward-scan the entries after the root: checksums, the
+        /// parent chain, the numbering, and, when `marker` is given,
+        /// the entry at its place and the first worker entry past it.
+        /// Rebuilds the pending dispatch index from the entries kept.
+        /// Reads only.
         fn scan_entries(
             read_fd: std.posix.fd_t,
-            write_fd: std.posix.fd_t,
             file_size: u64,
             pending: ?*PendingIndex,
-        ) RecoveryResult {
+            marker: ?Marker,
+        ) Scan {
             assert(read_fd > 0);
-            assert(write_fd > 0);
-            assert(file_size >= @sizeOf(EntryHeader)); // root entry must fit
-            const expected_root = root_entry();
-            var scan_offset: u64 = 0;
-            var last_valid_checksum: u128 = expected_root.checksum;
-            var last_valid_op: u64 = 0;
-            var last_valid_end: u64 = @sizeOf(EntryHeader);
-            var entries_read: u64 = 0;
-            const entry_buf = &recovery_buffer;
+            assert(file_size >= @sizeOf(RootEntry)); // `root_read` passed.
+            const root = entry_read(read_fd, 0, file_size).?;
+            assert(root.op == 0);
+            var scan = Scan{ .checksum_last = root.checksum, .end = root.entry_len };
 
-            while (scan_offset < file_size) {
-                const n = std.posix.pread(
-                    read_fd,
-                    entry_buf[0..@sizeOf(EntryHeader)],
-                    scan_offset,
-                ) catch break;
-                if (n < @sizeOf(EntryHeader)) break;
-
-                const hdr: *const EntryHeader = @ptrCast(@alignCast(entry_buf.ptr));
-                if (hdr.entry_len < @sizeOf(EntryHeader) or hdr.entry_len > entry_max) break;
-                if (scan_offset + hdr.entry_len > file_size) break;
-
-                const full_n = std.posix.pread(
-                    read_fd,
-                    entry_buf[0..hdr.entry_len],
-                    scan_offset,
-                ) catch break;
-                if (full_n != hdr.entry_len) break;
-
-                if (hdr.parent != last_valid_checksum and entries_read > 0) break;
-
-                const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
-                const computed = cs.checksum(entry_buf[checksum_offset..hdr.entry_len]);
-                if (computed != hdr.checksum) break;
-                // Written as zero by every version that writes this
-                // header; anything else was not written by one.
-                if (!stdx.zeroed(&hdr.reserved)) break;
-                if (hdr.version != format_version) break;
+            while (scan.end < file_size) {
+                const hdr = entry_read(read_fd, scan.end, file_size) orelse break;
+                if (hdr.parent != scan.checksum_last) break;
+                // Numbered upwards: an entry at a place already seen
+                // was not written by this log's server.
+                if (hdr.op <= scan.op_last) break;
 
                 // Pair-assertion (read side): every accepted entry has a
                 // non-zero checksum, anchoring the chain. Matches the
-                // write-side assertion in `append_entry`. The root
-                // entry (entries_read == 0) intentionally has parent=0;
-                // every subsequent entry's parent is a prior checksum
-                // and thus non-zero.
+                // write-side assertion in `entry_prepare`.
                 assert(hdr.checksum != 0);
-                if (entries_read > 0) assert(hdr.parent != 0);
+                assert(hdr.parent != 0);
 
+                if (marker) |m| {
+                    if (hdr.op == m.op and hdr.checksum != m.checksum) {
+                        scan.marker_conflict = true;
+                        return scan;
+                    }
+                    if (hdr.op > m.op and hdr.worker_related()) {
+                        scan.uncommitted_op = hdr.op;
+                        break;
+                    }
+                    if (hdr.op == m.op) scan.marker_found = true;
+                }
+                if (hdr.op != scan.op_last + 1) scan_gap(&scan, hdr.op);
                 if (pending) |idx| {
-                    recover_dispatches(idx, hdr, entry_buf[0..hdr.entry_len]);
+                    recover_dispatches(idx, hdr, recovery_buffer[0..hdr.entry_len]);
                 }
 
-                last_valid_checksum = hdr.checksum;
-                last_valid_op = hdr.op;
-                entries_read += 1;
-                last_valid_end = scan_offset + hdr.entry_len;
-                scan_offset += hdr.entry_len;
+                scan.checksum_last = hdr.checksum;
+                scan.op_last = hdr.op;
+                scan.entries += 1;
+                scan.end += hdr.entry_len;
             }
+            return scan;
+        }
 
-            if (last_valid_end < file_size) {
-                log.warn("truncating {d} corrupt bytes at tail", .{file_size - last_valid_end});
-                std.posix.ftruncate(write_fd, last_valid_end) catch {};
+        /// The numbering jumps from the last entry kept to `op`.
+        fn scan_gap(scan: *Scan, op: u64) void {
+            assert(op > scan.op_last + 1);
+            scan.gaps += 1;
+            scan.gap_ops += op - scan.op_last - 1;
+            // A line for each of the first few; the count says the rest.
+            if (scan.gaps <= 8) {
+                log.mark.warn("log gap: ops {d} to {d} are not in the log (it could not be " ++
+                    "written then, or lost its end to a machine failure)", .{
+                    scan.op_last + 1,
+                    op - 1,
+                });
             }
-            log.info("recovered: entries={d} next_op={d}", .{ entries_read, last_valid_op + 1 });
+        }
 
-            return .{ .op = last_valid_op + 1, .parent = last_valid_checksum };
+        /// The whole entry at `offset`, in the recovery buffer, or
+        /// null when what is there is not one: cut short, of a wrong
+        /// length, with a wrong checksum, or of another format.
+        fn entry_read(read_fd: std.posix.fd_t, offset: u64, file_size: u64) ?*const EntryHeader {
+            assert(offset < file_size);
+            const entry_buf = &recovery_buffer;
+            const n = std.posix.pread(
+                read_fd,
+                entry_buf[0..@sizeOf(EntryHeader)],
+                offset,
+            ) catch return null;
+            if (n < @sizeOf(EntryHeader)) return null;
+
+            const hdr: *const EntryHeader = @ptrCast(@alignCast(entry_buf.ptr));
+            if (hdr.entry_len < @sizeOf(EntryHeader) or hdr.entry_len > entry_max) return null;
+            if (offset + hdr.entry_len > file_size) return null;
+
+            const full_n = std.posix.pread(
+                read_fd,
+                entry_buf[0..hdr.entry_len],
+                offset,
+            ) catch return null;
+            if (full_n != hdr.entry_len) return null;
+
+            const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
+            const computed = cs.checksum(entry_buf[checksum_offset..hdr.entry_len]);
+            if (computed != hdr.checksum) return null;
+            // Written as zero by every version that writes this
+            // header; anything else was not written by one.
+            if (!stdx.zeroed(&hdr.reserved)) return null;
+            if (hdr.version != format_version) return null;
+            return hdr;
+        }
+
+        /// The path of the file a tail is set aside to. It names what
+        /// it holds (where it began, how long, and a checksum of its
+        /// beginning), so setting the same tail aside again writes the
+        /// same file, and another tail never replaces it.
+        fn aside_path(
+            buf: *[std.fs.max_path_bytes]u8,
+            path: [:0]const u8,
+            read_fd: std.posix.fd_t,
+            offset: u64,
+            file_size: u64,
+        ) error{SetAsideFailed}![:0]const u8 {
+            assert(offset < file_size);
+            const head_len: usize = @intCast(@min(file_size - offset, entry_max));
+            const read = std.posix.pread(read_fd, recovery_buffer[0..head_len], offset) catch {
+                return error.SetAsideFailed;
+            };
+            if (read != head_len) return error.SetAsideFailed;
+            return std.fmt.bufPrintZ(buf, "{s}" ++ aside_suffix ++ "{d}-{d}-{x:0>32}", .{
+                path,
+                offset,
+                file_size - offset,
+                cs.checksum(recovery_buffer[0..head_len]),
+            }) catch error.SetAsideFailed;
+        }
+
+        /// Move the log from `offset` to its end into a file of its
+        /// own, in the order of `set_aside_steps`. `steps_count` is
+        /// all of them, except in tests, which stop early as a crash
+        /// would.
+        ///
+        /// What a machine failure can leave is the reason for the
+        /// order. Until `directory_sync` has returned, the copy may be
+        /// missing, short, or without its name; the log is untouched,
+        /// and the next start does all of it again. From then on the
+        /// copy is on disk, and losing the cut (it is synced last)
+        /// only means cutting again.
+        pub fn set_aside(
+            path: [:0]const u8,
+            offset: u64,
+            file_size: u64,
+            steps_count: usize,
+        ) error{SetAsideFailed}!void {
+            assert(offset >= @sizeOf(RootEntry));
+            assert(offset < file_size);
+            assert(steps_count <= set_aside_steps.len);
+            const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
+                return error.SetAsideFailed;
+            };
+            defer std.posix.close(read_fd);
+
+            var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const final = try aside_path(&final_buf, path, read_fd, offset, file_size);
+            var temp_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const temp = std.fmt.bufPrintZ(
+                &temp_buf,
+                "{s}" ++ aside_suffix ++ "tmp",
+                .{path},
+            ) catch return error.SetAsideFailed;
+
+            for (set_aside_steps[0..steps_count]) |step| {
+                const result = switch (step) {
+                    .archive_write => archive_write(temp, read_fd, offset, file_size),
+                    .archive_sync => file_sync(temp),
+                    .archive_rename => std.posix.rename(temp, final),
+                    .directory_sync => directory_sync(path),
+                    .log_truncate => log_truncate(path, offset),
+                    .log_sync => file_sync(path),
+                };
+                result catch |err| {
+                    log.mark.warn("{s}: entries from byte {d} must be set aside, and could " ++
+                        "not be ({s}: {}). The log still holds them", .{
+                        path,
+                        offset,
+                        @tagName(step),
+                        err,
+                    });
+                    return error.SetAsideFailed;
+                };
+            }
+            if (steps_count == set_aside_steps.len) {
+                log.mark.warn("set aside {d} bytes of the log, from byte {d}, to {s}: a " ++
+                    "worker entry whose transaction is not in the database and what " ++
+                    "followed it, or an unreadable end. Kept for reading; no start reads it", .{
+                    file_size - offset,
+                    offset,
+                    final,
+                });
+            }
+        }
+
+        fn archive_write(
+            temp: [:0]const u8,
+            read_fd: std.posix.fd_t,
+            offset: u64,
+            file_size: u64,
+        ) !void {
+            const temp_fd = try std.posix.open(
+                temp,
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+                0o644,
+            );
+            defer std.posix.close(temp_fd);
+
+            var at = offset;
+            while (at < file_size) {
+                const want: usize = @intCast(@min(file_size - at, recovery_buffer.len));
+                const read = try std.posix.pread(read_fd, recovery_buffer[0..want], at);
+                if (read == 0) return error.WroteNothing;
+                try write_all(temp_fd, recovery_buffer[0..read]);
+                at += read;
+            }
+        }
+
+        fn log_truncate(path: [:0]const u8, offset: u64) !void {
+            const fd = try std.posix.open(path, .{ .ACCMODE = .WRONLY }, 0);
+            defer std.posix.close(fd);
+
+            try std.posix.ftruncate(fd, offset);
+        }
+
+        fn file_sync(path: [:0]const u8) !void {
+            const fd = try std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0);
+            defer std.posix.close(fd);
+
+            try std.posix.fsync(fd);
+        }
+
+        /// Sync the directory `path` is in: what makes a new name, or
+        /// a rename, outlast a machine failure.
+        fn directory_sync(path: [:0]const u8) !void {
+            const directory = std.fs.path.dirname(path) orelse ".";
+            const fd = try std.posix.open(directory, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+            defer std.posix.close(fd);
+
+            try std.posix.fsync(fd);
         }
 
         /// Parse dispatch/completion/dead entries and update the pending index.
@@ -579,8 +1127,9 @@ pub fn WalType(comptime Operation: type) type {
             wal.* = undefined;
         }
 
-        /// Append a mutation entry to the WAL (writes + optional dispatches).
-        pub fn append_writes(
+        /// Assemble a mutation's entry (writes + optional dispatches).
+        /// It is written by `commit_prepared`.
+        pub fn prepare_writes(
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
@@ -596,7 +1145,7 @@ pub fn WalType(comptime Operation: type) type {
             // Buffer must hold the full entry — header plus both body sections.
             assert(buf.len >= @sizeOf(EntryHeader) + writes_data.len + dispatches_data.len);
             var hdr = EntryHeader{
-                .entry_len = undefined, // set by append_entry
+                .entry_len = undefined, // set by entry_prepare
                 .checksum = 0,
                 .parent = wal.parent,
                 .op = wal.op,
@@ -607,13 +1156,13 @@ pub fn WalType(comptime Operation: type) type {
                 .dispatch_count = dispatch_count,
                 .entry_flags = .normal,
             };
-            wal.append_entry(&hdr, writes_data, dispatches_data, buf);
+            wal.entry_prepare(&hdr, writes_data, dispatches_data, buf);
         }
 
-        /// Append a completion entry: a worker's completion handler
-        /// committed. Carries its writes, the dispatches it made, and
-        /// the dispatch it ends.
-        pub fn append_completion(
+        /// Assemble a completion entry: a worker's completion handler
+        /// ran. Carries its writes, the dispatches it made, and the
+        /// dispatch it ends. It is written by `commit_prepared`.
+        pub fn prepare_completion(
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
@@ -641,10 +1190,60 @@ pub fn WalType(comptime Operation: type) type {
                 .dispatch_count = dispatch_count,
                 .entry_flags = .completion,
             };
-            wal.append_entry(&hdr, writes_data, dispatches_data, buf);
+            wal.entry_prepare(&hdr, writes_data, dispatches_data, buf);
         }
 
-        /// Append a dead-dispatch entry — marks a dispatch resolved-dead (deadline).
+        /// Write the prepared entry, inside the transaction it
+        /// records and after that transaction's SQL succeeded. This
+        /// is the one place the order is made:
+        ///
+        /// 1. An entry that dispatches or completes a worker first
+        ///    moves the marker to its own place, in the transaction
+        ///    (`Storage.log_marker_advance`). Any other entry does not
+        ///    touch the database.
+        /// 2. The entry is written to the file.
+        /// 3. The caller commits, and says so (`transaction_committed`).
+        ///
+        /// False: the marker could not be written. Nothing was logged
+        /// and the caller rolls back. A failed write to the file is
+        /// not a failure of the transaction (`disabled`).
+        pub fn commit_prepared(wal: *Wal, storage: anytype, buf: []const u8) bool {
+            const prepared = wal.prepared.?;
+            assert(prepared.op == wal.op);
+            assert(wal.op_uncommitted == 0);
+            assert(storage.in_transaction());
+            if (prepared.worker) {
+                if (!storage.log_marker_advance(prepared.op, prepared.checksum)) {
+                    wal.prepared = null;
+                    return false;
+                }
+            }
+            wal.entry_write(buf);
+            wal.op_uncommitted = prepared.op;
+            return true;
+        }
+
+        /// The transaction of the entry last written has committed.
+        /// A mutation that logged nothing (no writes, no workers)
+        /// commits too.
+        pub fn transaction_committed(wal: *Wal) void {
+            assert(wal.prepared == null);
+            stdx.maybe(wal.op_uncommitted == 0);
+            if (wal.op_uncommitted != 0) assert(wal.op_uncommitted == wal.op - 1);
+            wal.op_uncommitted = 0;
+        }
+
+        /// A transaction is rolled back only before its entry is
+        /// written: afterwards there is the COMMIT and nothing else,
+        /// and a COMMIT that fails stops the process.
+        pub fn transaction_rolled_back(wal: *const Wal) void {
+            assert(wal.prepared == null);
+            assert(wal.op_uncommitted == 0);
+        }
+
+        /// Append a dead-dispatch entry — marks a dispatch resolved-dead
+        /// (deadline). It belongs to no transaction and does not move
+        /// the marker: the database knows nothing of it.
         pub fn append_dead_dispatch(
             wal: *Wal,
             operation: Operation,
@@ -667,11 +1266,13 @@ pub fn WalType(comptime Operation: type) type {
                 .dispatch_count = 0,
                 .entry_flags = .dead_dispatch,
             };
-            wal.append_entry(&hdr, "", "", buf);
+            wal.entry_prepare(&hdr, "", "", buf);
+            assert(!wal.prepared.?.worker);
+            wal.entry_write(buf);
         }
 
-        /// Shared entry assembly: header + body sections → checksum → write.
-        fn append_entry(
+        /// Shared entry assembly: header + body sections → checksum.
+        fn entry_prepare(
             wal: *Wal,
             hdr: *EntryHeader,
             section_a: []const u8,
@@ -679,10 +1280,20 @@ pub fn WalType(comptime Operation: type) type {
             buf: []u8,
         ) void {
             assert(wal.op > 0);
-            defer if (constants.verify) wal.invariants();
+            assert(hdr.op == wal.op);
+            assert(wal.prepared == null);
+            // The entry before this one is committed: were it not, a
+            // crash now would leave two entries the database does not
+            // hold, and recovery reads the first as the last.
+            assert(wal.op_uncommitted == 0);
 
             if (wal.disabled) {
-                wal.entry_unwritten();
+                wal.prepared = .{
+                    .op = wal.op,
+                    .checksum = 0,
+                    .entry_len = 0,
+                    .worker = hdr.worker_related(),
+                };
                 return;
             }
 
@@ -730,23 +1341,49 @@ pub fn WalType(comptime Operation: type) type {
                 buf[@offsetOf(EntryHeader, "checksum")..][0..@sizeOf(u128)],
                 std.mem.asBytes(&hdr.checksum),
             );
+            wal.prepared = .{
+                .op = wal.op,
+                .checksum = hdr.checksum,
+                .entry_len = entry_len,
+                .worker = hdr.worker_related(),
+            };
+        }
 
-            // Write entry to file.
-            write_all(wal.fd, buf[0..entry_len]) catch |err| {
+        /// Write the prepared entry to the file, or count it when the
+        /// file takes no writes.
+        fn entry_write(wal: *Wal, buf: []const u8) void {
+            defer if (constants.verify) wal.invariants();
+
+            const prepared = wal.prepared.?;
+            wal.prepared = null;
+            assert(prepared.op == wal.op);
+
+            if (wal.disabled) {
+                wal.entry_unwritten();
+                return;
+            }
+            assert(prepared.checksum != 0);
+            assert(prepared.entry_len <= buf.len);
+
+            write_all(wal.fd, buf[0..prepared.entry_len]) catch |err| {
                 log.mark.warn("write failed ({}) at op {d}: the server keeps running without " ++
                     "its log, and nothing more is written to it until the server is " ++
                     "started again. Until then: a worker dispatched from now on runs, but " ++
                     "is lost if the server stops before it has finished; a worker that " ++
                     "finishes is not recorded as finished, so one dispatched before now " ++
                     "runs again after a restart; and the log holds no write from op {d} " ++
-                    "on, without saying so", .{ err, wal.op, wal.op });
+                    "on. The next start reports worker work that is missing from it", .{
+                    err,
+                    wal.op,
+                    wal.op,
+                });
                 wal.disabled = true;
                 wal.op_unwritten_first = wal.op;
                 wal.entry_unwritten();
                 return;
             };
 
-            wal.parent = hdr.checksum;
+            wal.parent = prepared.checksum;
             wal.op += 1;
         }
 
@@ -763,6 +1400,8 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.fd > 0);
             assert(wal.op > 0);
             assert(wal.parent != 0);
+            if (wal.prepared) |prepared| assert(prepared.op == wal.op);
+            if (wal.op_uncommitted != 0) assert(wal.op_uncommitted == wal.op - 1);
             if (wal.disabled) {
                 assert(wal.op_unwritten_first > 0);
                 assert(wal.entries_unwritten > 0);

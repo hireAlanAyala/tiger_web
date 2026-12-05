@@ -1,7 +1,10 @@
 # Decision: WAL dispatch crash semantics
 
 **Status:** accepted 2026-04-09; facts corrected and decision reconfirmed
-by the owner on 2026-12-04. The earlier version said SQLite is fsynced and
+by the owner on 2026-12-04; a marker for worker transactions and a
+start that checks the log against it adopted on 2026-12-05 (the section
+"Decision: a marker for worker transactions" below, which changes what
+a crash can do). The earlier version said SQLite is fsynced and
 that the WAL is written after the commit. Both were wrong.
 
 ## Context
@@ -19,9 +22,10 @@ Neither file is synced per commit:
   commit. This was measured at +21% throughput over `FULL`
   (`load-findings.md`).
 
-The commit order is BEGIN → SQL → WAL write → COMMIT → update the
+The commit order is BEGIN → SQL → the marker, for an entry that
+dispatches or completes a worker → WAL write → COMMIT → update the
 in-memory pending index (`commit_execute_writes` in
-`src/framework/server.zig`).
+`src/framework/server.zig`, `Wal.commit_prepared`).
 
 ## What a crash can do
 
@@ -29,9 +33,12 @@ in-memory pending index (`commit_execute_writes` in
 
 - No dispatch is lost. Once COMMIT returns, the WAL entry is already in
   the kernel's page cache and survives the process.
-- A phantom dispatch is possible: a crash between the WAL write and
-  COMMIT leaves a dispatch for an order that rolled back. The window is
-  one syscall. The worker must tolerate a missing row.
+- A crash between the WAL write and COMMIT leaves a dispatch in the
+  log for an order that rolled back. Before 2026-12-05 its worker ran
+  at the next start, for a row that does not exist. Now the marker
+  shows that the entry did not commit, and the start sets it aside:
+  the worker does not run. A completion caught the same way leaves its
+  dispatch pending, and the worker runs again.
 - Every dispatch in flight (at most `in_flight_workers_max`) runs again
   after restart.
 
@@ -40,6 +47,11 @@ in-memory pending index (`commit_execute_writes` in
 - The two files reach disk on separate schedules, so any combination is
   possible: the order without its dispatch, the dispatch without its
   order, or both lost after the client was told success.
+- The dispatch without its order is set aside at the next start, as
+  above: no worker runs for it then. If its worker had already run
+  before the machine failed, what it did outside stays done.
+- The order without its dispatch is reported at the next start
+  (committed worker work the log does not hold) and cannot be rebuilt.
 - A lost completion entry means a finished worker runs again.
 
 ## Decision: accept the gap
@@ -103,7 +115,7 @@ What running without the log costs, until the next start:
 |---|---|---|
 | A dispatch runs and its completion handler commits | yes | yes |
 | A result is delivered to its handler again when the handler did not commit | yes | yes (it is kept in memory) |
-| A dispatch that is unfinished when the server stops runs after the restart | yes | **no**: it was never recorded, and its row stays as its first handler left it |
+| A dispatch that is unfinished when the server stops runs after the restart | yes | **no**: it was never recorded, and its row stays as its first handler left it. The next start says that worker work is missing |
 | A worker that finished does not run again after a restart | yes | **no**, for a dispatch that was logged before the failure: its end could not be recorded |
 | The log holds every committed write | yes | **no**: everything from the failure on is missing |
 
@@ -112,15 +124,14 @@ and at every metrics interval while it lasts, with counts: entries not
 written, dispatches not recorded, recorded dispatches that ended
 unrecorded.
 
-**Still open: the log does not say that it has a hole.** After the
-restart the log continues at the place where the writing stopped, and
-the places the unwritten entries took are given out again. Nothing in
-memory outlives the process, so no dispatch can meet another with its
-identity; but the file reads as a complete history and is not one.
-`replay verify` would notice a jump in the numbering, and there is
-none. The same is true, and always was, of a machine failure that
-loses the log's tail. Telling a log with a hole from a whole one after
-a crash needs something that was written while the log could not be.
+**The log says that it has a hole when a worker's entry is in it**
+(since 2026-12-05). The marker moves with every worker transaction,
+written or not, so after the restart it names a place the log does not
+hold: the start reports committed worker work that is missing, and
+numbering goes on after the marker, which leaves the hole in the file
+as a jump that every later start finds and reports. The same holds for
+a machine failure that takes the log's end. A hole of plain mutations
+only is still silent: nothing was written while the log could not be.
 
 ## Investigated, not adopted: a commit marker in SQLite (2026-12-05)
 
@@ -195,98 +206,224 @@ log from another machine), and equal numbers alone would call that
 consistent. And it settles nothing about work done outside: a worker
 whose entry the database lost may already have charged the card.
 
-## Investigated, not implemented: the selective marker (2026-12-05)
+## Decision: a marker for worker transactions, and a tail set aside at startup (2026-12-05)
 
-Option 2 above, looked at closely. The guarantee asked of it is narrow:
-worker execution agrees with committed transactions. Not a complete
-log, and not recovery of lost writes.
+Adopted (owner, 2026-12-05). Option 2 above, with the recovery step it
+turned out to need. Built in `src/framework/wal.zig` and
+`src/framework/storage.zig`.
 
-**The marker alone is not enough.** After a COMMIT fails, the marker
-says rightly that the logged dispatch did not commit. But the entry is
-still in the log, and once a later worker transaction moves the marker
-past its number, the next start reads it as committed. The decision
-has to be made permanent at the start that makes it.
+### What it guarantees
 
-The recovery that was checked, before the server accepts work:
+Worker execution agrees with committed transactions:
 
-1. Scan the log (its hash chain, as now). L is its last entry.
-2. Read the marker: the number and checksum of the last entry that
-   dispatched or completed a worker and whose transaction committed.
-3. If the log holds an entry at the marker's number with another
-   checksum: these are not one history. Refuse to start.
-4. If the log does not hold the marker's entry (it is past L, or in a
-   gap): the database committed worker work the log does not have.
-   Report it. Nothing can be rebuilt: what the dispatch was is only in
-   the entry that is missing.
-5. The first entry after the marker that dispatches or completes a
-   worker did not commit, and neither did anything after it (the
-   database keeps a prefix of its commits). That tail is copied to a
-   file beside the log and cut from the log. After a process crash it
-   is one entry, the last.
-6. Numbering goes on after the larger of L and the marker, so a gap
-   stays visible in the file as a jump.
+1. A worker runs only for a dispatch whose transaction is in the
+   database.
+2. A dispatch counts as finished only when its completion's
+   transaction is in the database (or the dispatch was given up:
+   `dead`).
+3. A committed worker transaction whose entry the log does not hold is
+   reported at the next start, and at every start after it.
+4. A start on a database and a log that are not one history is
+   refused, and changes nothing.
 
-Nothing is written to the database during recovery, and step 5 is a
-copy and a truncation, so a crash at any point of it is followed by
-the same recovery.
+It does not make the log complete, does not recover lost writes, and
+replays nothing.
 
-What this rests on, none of it verified at startup: transactions are
-serial, an entry is logged only after its SQL succeeded, a failed
-COMMIT stops the process, and SQLite and the log each keep a prefix of
-what they were given. What is verified is one thing: that the marker's
-entry is in this log with this checksum. That shows the two files
-agree on that entry and, by the chain, on the entries the log holds
-before it. It does not show the database holds every plain mutation
-before it, and it cannot recognise another deployment's log that has
-no entry at the marker's number (then it reports a hole).
+### What is stored
 
-Checked with a model (`selective-marker-model.py`, beside this file):
-the log, the database, workers and this recovery, under process
-crashes at each point of a mutation, failed commits, a log that stops
-being written, machine failures that cut both files, a restored older
-database, another deployment's log, and crashes inside recovery.
-100,000 schedules each:
+One row in a table of the framework's own, `tiger_web_log`, in the
+project's database:
 
-| | A worker runs for a transaction not in the database | A completion held as done whose writes are not in the database |
-|---|---|---|
-| As the server is | 70,824 schedules | 26,590 |
-| Marker, entries past it skipped, log left alone | 55,573 | 23,086 |
-| Marker, tail set aside at startup | 0 | 0 |
+- **The lineage**: 128 random bits, written once when a database is
+  first opened by a server, and synced to disk then. The log's root
+  entry carries the same value in its body, and every later entry is
+  chained from the root, so every entry belongs to that lineage. No
+  write per transaction.
+- **The marker**: the number and checksum of the last entry that
+  dispatched or completed a worker and whose transaction committed.
+  It is written inside that transaction and no other. A plain mutation
+  and a `dead` entry do not touch the database for it.
 
-In the last, a committed worker transaction missing from the log was
-reported at the next start every time, and no start on files of one
-history was refused. Not prevented, and not preventable here: 444,721
-workers had already run for a transaction a machine failure then took
-from the database, and 3,876 schedules ended with a foreign log not
-recognised.
+Nothing about what a worker is or was given is in SQLite. That stays
+in the log.
 
-Cost, measured with a prototype that was then removed. A share of the
-create_product requests also write an order row and the marker, and a
-second transaction (the completion) updates that row and writes the
-marker; the baseline does the same without the marker. 64 connections,
-200,000 requests, ReleaseSafe, ext4 on NVMe, a machine with other load
-(runs differ by 5 to 10%):
+### The order of a transaction
 
-| Requests that dispatch a worker | req/s without | with the selective marker | pages journalled per request |
+BEGIN → the handler's SQL → the marker (worker entries only) → the
+entry is written to the log → COMMIT (`Wal.commit_prepared`).
+
+The marker is written before the entry so that a marker SQLite refuses
+(a full disk) fails the request like any other write, with nothing in
+the log. After the entry is written only the COMMIT is left, and a
+COMMIT that fails stops the process.
+
+### What a start does, before the server accepts work
+
+| What it finds | What it does |
+|---|---|
+| The log's lineage is the database's, and the entry at the marker's number has the marker's checksum | Starts |
+| A worker entry after the marker (its transaction did not commit), and whatever follows it | Copies that tail to `<db>.wal.aside-...`, syncs the copy and its name, then cuts it from the log. Starts |
+| An unreadable end (a torn write) | The same |
+| The marker names an entry the log does not hold (the log is short, or was not there) | Starts, and says that committed worker work is missing. Numbering goes on after the marker, so the hole stays in the file as a jump |
+| A jump in the numbering from an earlier hole | Starts, and says so again |
+| Another lineage; or a log beside a database that has no row | Refuses |
+| The entry at the marker's number has another checksum | Refuses: the two files went separate ways |
+| The file is not a log of this format; or the database's row is not what the server wrote | Refuses |
+| The copy of a tail cannot be written or synced | Refuses. The log still holds the tail |
+
+**Why the marker alone is not enough.** After a process dies between
+the log write and COMMIT, the marker says rightly that the entry did
+not commit. But the entry is still in the log, and once a later worker
+transaction moves the marker past its number, the next start would
+read it as committed. The cut makes the decision permanent at the
+start that makes it.
+
+**Setting aside is safe to interrupt.** Nothing is written to the
+database during recovery. The steps are: write the copy, sync it,
+rename it to its final name, sync the directory, cut the log, sync the
+log (`set_aside_steps`, asserted in that order at compile time). The
+copy's name is made of where the tail began, its length and a checksum
+of its beginning, so doing it again writes the same file and another
+tail never replaces it. Until the directory is synced the log is
+untouched and the next start does all of it again; from then on the
+copy is on disk.
+
+**The copy never takes part in recovery.** It does not begin with a
+root entry, so it is refused as a log (`error.NotALog`), and no server
+opens a path it did not derive from `--db`.
+
+### What it rests on
+
+Four things, none of which a start can check. Each is asserted where
+it is made true, so a change to the order of execution fails a test
+instead of quietly breaking recovery:
+
+| Assumption | Where it is held |
+|---|---|
+| One transaction at a time | `Server.mutation_turn`, `handle_lock`; `Wal.op_uncommitted`: no entry is prepared while the one before it awaits its COMMIT |
+| An entry is logged only after its SQL and its marker succeeded | `Wal.commit_prepared` is the only way to write a transaction's entry, and asserts a transaction is open; `transaction_rolled_back` asserts nothing was written |
+| A COMMIT that fails stops the process | `Storage.commit` panics |
+| SQLite and the log each keep a prefix of what they were given | Not ours to assert. `Wal.disabled` keeps our side of it: a log that failed a write takes no later one |
+
+The marker only moves forward (`log_marker_advance` asserts it, and
+the UPDATE refuses to move it back).
+
+What a start verifies is exactly this: the root carries the database's
+lineage, the chain from the root is unbroken as far as it is read, and
+the entry at the marker's number is the one the database committed. It
+does not show that the database holds every plain mutation the log
+holds.
+
+### What it does not do
+
+- **A dispatch that was never logged cannot be recovered.** While the
+  log cannot be written, and after a machine failure that took the
+  log's end, the database may hold committed worker work the log does
+  not. The server says so; it cannot say what. What a dispatch was is
+  only in its entry.
+- **Acknowledged transactions can be lost.** Neither file is synced
+  per commit. A process that dies loses nothing; a machine that fails
+  can lose the last seconds of both files, after the client was told
+  success.
+- **An effect outside can outlive its transaction.** A worker that
+  charged the card, followed by a machine failure that took the
+  order's row and the dispatch's entry, leaves a charge with no order.
+  Idempotency keeps a rerun from charging twice. It does not undo an
+  effect whose row is gone.
+- **Not every divergence after a restore is seen.** Two files of one
+  lineage that went separate ways are refused when the log holds an
+  entry at the marker's number and it is another entry. When the log
+  holds none there, the start cannot tell that from a log that lost
+  its end, and reports missing work.
+- **A set-aside tail after a restored older database can be long.**
+  Everything from the first worker entry the older database does not
+  hold goes aside, plain mutations among it.
+- **Plain mutations lost from the log leave no trace** unless a worker
+  transaction was lost with them.
+
+### How it was checked
+
+- **A model** (`selective-marker-model.py`): 100,000 schedules each.
+  As the server was: a worker ran for a transaction not in the
+  database in 70,824, and a completion was held as done without its
+  writes in 26,590. With the marker and the log left alone: 55,573 and
+  23,086. With the tail set aside: 0 and 0.
+- **The implementation, case by case** (`src/wal_recovery_test.zig`):
+  each failure the model names, on real files: an uncommitted
+  dispatch, an uncommitted completion, the marker moving past a stale
+  entry's number, a log that could not be written followed by more
+  commits, a restored older database, a diverged log, a deleted log,
+  an unreadable end, another database's log, a row changed from
+  outside, a marker SQLite refuses. Setting aside is stopped after
+  each of its steps and started again (the process died), and again
+  with what a machine failure could take at that step removed by hand.
+- **The server's own commit path** (`src/sim_sidecar.zig`): the server
+  dies at the COMMIT of a dispatching request and of a completion; a
+  refused marker fails the request; a log that cannot be written is
+  reported at the next start.
+- **A fuzzer** (`src/wal_recovery_fuzz.zig`, in the smoke run and the
+  continuous one): random schedules of transactions, process deaths at
+  each point, a log that stops, machine failures that cut each file
+  separately, restored copies, deleted and foreign logs, and recovery
+  interrupted at a random step, on SQLite and the log file. The
+  database is the oracle: after every start no worker entry is in the
+  log without its transaction, pending is exactly what the kept
+  entries say, missing committed work is reported, and no start on one
+  history is refused.
+- **Planted bugs**: recovery without the cut, without the checksum
+  comparison, without the lineage comparison, reusing numbers under
+  the marker, silent about missing work or gaps, the marker written
+  after the entry, no marker at all, a cut without a copy. Each fails
+  a test.
+
+Not testable from a test: that `fsync` reaches the disk. The order of
+the syncs is fixed in code; what they are worth is the file system's.
+
+### What it costs
+
+Through the real sidecar, as built: a scaffolded TypeScript project
+with a plain insert, an insert that dispatches a worker, the worker
+(it answers at once) and its completion handler, which updates the
+row. So a worker request is two transactions that each write the
+marker, plus the trips to the sidecar. 64 connections, 100,000
+requests, ReleaseSafe, ext4 on NVMe, one sidecar process, a machine
+with other load. Medians of five alternating runs against the commit
+before the marker; the range of the runs is in brackets:
+
+| Requests that dispatch a worker | req/s before | with the marker | p99, before and with |
+|---|---|---|---|
+| 0% | 20,100 [19,100 to 28,000] | 19,300 [18,100 to 25,000] | 20 ms, 21 ms |
+| 1% | 17,900 [16,100 to 18,900] | 19,400 [18,800 to 20,000] | 22 ms, 19 ms |
+| 5% | 19,100 [15,900 to 19,400] | 17,800 [9,200 to 19,000] | 20 ms, 21 ms |
+| 10% | 17,300 [10,200 to 17,800] | 17,700 [13,300 to 18,300] | 21 ms, 20 ms |
+| 25% | 16,800 [15,000 to 17,700] | 15,400 [14,800 to 15,700] | 20 ms, 21 ms |
+| 100% | 12,900 [12,200 to 13,400] | 9,900 [9,400 to 10,100] | 21 ms, 22 ms |
+
+Up to 10% the two cannot be told apart in this noise. At 25% the
+marker costs about 8%, and when every request dispatches a worker,
+about 24%. The median request took 1.5 ms in both up to 10%, and 2.6
+against 2.9 ms at 100%; the slowest was about 90 ms in both. Every
+worker ran and completed in every run, and none was refused. The log
+is 16 bytes longer (the lineage).
+
+The prototype measured earlier, without a sidecar (a share of
+create_product requests also writes a row and the marker, and a second
+transaction completes it; 64 connections, 200,000 requests):
+
+| Requests that dispatch a worker | req/s without | with the marker | pages journalled per request |
 |---|---|---|---|
 | 0% | 21,400 | 21,800 | 1.29, 1.29 |
 | 1% | 20,600 | 21,100 | 1.30, 1.32 |
-| 5% | 19,700 | 19,200 (-2.5%) | 1.33, 1.43 |
-| 10% | 18,900 and 18,300 | 18,800 and 18,900 (within noise) | 1.38, 1.58 |
-| 25% | 17,200 and 17,500 | 13,700 and 15,300 (-20% and -13%) | 1.53, 2.04 |
-| 100% | 12,300 | 8,700 (-29%) | 2.28, 4.28 |
+| 5% | 19,700 | 19,200 | 1.33, 1.43 |
+| 10% | 18,900 and 18,300 | 18,800 and 18,900 | 1.38, 1.58 |
+| 25% | 17,200 and 17,500 | 13,700 and 15,300 | 1.53, 2.04 |
+| 100% | 12,300 | 8,700 | 2.28, 4.28 |
 
-p99 was 18 to 22 ms in every row but one (47 ms in the first 25% run)
-and the slowest request 70 to 110 ms, with and without. Checkpoints
-come once per thousand pages, so their frequency follows the last
-column. Not measured: a real sidecar's dispatch and completion, whose
-own cost (two trips to the sidecar, the worker's run) is far larger
-than a page and is paid today.
-
-Open, the owner's: whether to build it; whether a start on mismatched
-files refuses or warns; whether the tail is set aside or only cut; and
-that the framework would keep a one-row table of its own in the
-project's database.
+The cost is one more page in SQLite's journal for each worker
+transaction (the dispatch and the completion each write the marker's
+page), so checkpoints, which come once per thousand pages, follow the
+last column. A mutation that touches no worker writes nothing more
+than before.
 
 **Replay at startup is a separate decision, and not taken.** Applying
 a logged entry whose commit failed would make the log the record of
@@ -299,8 +436,8 @@ nothing can be rebuilt from it alone.
 
 ## What the framework guarantees
 
-1. If the WAL entry survives, the dispatch resolves: success, failure
-   or dead.
+1. If the WAL entry survives and its transaction is in the database,
+   the dispatch resolves: success, failure or dead.
 2. The pending index is rebuilt from the WAL at startup.
 3. A completion handler runs for every resolved dispatch.
 4. The scanner checks at build time that a completion handler reads

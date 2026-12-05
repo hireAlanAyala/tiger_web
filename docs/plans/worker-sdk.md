@@ -187,16 +187,16 @@ Carried over from `project-compile.md` when it was closed:
   not it is written, so no dispatch is dropped; the server warns once
   and then at every metrics interval, with counts
   (`decision-wal-dispatch-crash.md`, "When the log cannot be written").
-  Open, and the owner's to decide (review of 2026-12-05):
-  - The log has a hole and does not say so, after this and after a
-    machine failure.
-  - A dispatch whose COMMIT failed is in the log and runs for a row
-    that does not exist.
-  A commit marker written with every mutation would settle both and
-  was measured at 20 to 27% of small-write throughput: not adopted
-  (owner, 2026-12-05). What was found, and the cheaper options still
-  open, are in `decision-wal-dispatch-crash.md`, "Investigated, not
-  adopted". Replay at startup is not approved.
+  - ✅ done (owner approved, 2026-12-05): a marker written only by
+    worker transactions, a lineage shared by the database and its log,
+    and a start that sets aside what did not commit. A dispatch whose
+    COMMIT failed no longer runs, and committed worker work missing
+    from the log is reported at every start
+    (`decision-wal-dispatch-crash.md`, "Decision: a marker for worker
+    transactions"). A marker in every mutation (20 to 27% of
+    small-write throughput) was not adopted, and replay at startup is
+    not approved. Still as it was: a plain mutation lost from the log
+    leaves no trace.
   - ✅ done: a restarted sidecar ran the last worker of every slot
     again (L). Three runs after a process ended is the owner's initial
     default (2026-12-05).

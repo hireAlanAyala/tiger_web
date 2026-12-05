@@ -15,6 +15,7 @@
 pub const names = [_][]const u8{
     "state_machine",
     "replay",
+    "wal_recovery",
     "message_bus",
     "row_format",
     "worker_dispatch",

@@ -221,6 +221,15 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 
 - The write-ahead log is `<db>.wal`, beside its database. A database
   that is not a file is refused.
+- One row of the server's own in the database (table `tiger_web_log`):
+  the lineage the database shares with its log, and the marker, the
+  last log entry that dispatched or completed a worker and whose
+  transaction committed. The marker is written in worker transactions
+  only. At every start the log is read against it before the server
+  accepts work: a worker entry past the marker did not commit and is
+  moved, with what follows it, to `<db>.wal.aside-...`; a log of
+  another lineage is refused
+  (`docs/internal/decision-wal-dispatch-crash.md`).
 - Shared memory is named by port: `/dev/shm/tiger-<port>` and
   `tiger-<port>-workers`. One pair per port; the next server on the
   port replaces it.
@@ -255,7 +264,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/connection.zig` | `ConnectionType(IO, FollowupState)` — per-connection state machine (accepting → receiving → ready → sending) |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `run_once_for_ns` (ours) |
-| `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL + worker dispatch queue, completion/dead entries, pending index recovery |
+| `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`src/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
@@ -274,7 +283,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `src/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, and `routes_check`. The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
-| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of its own: a project's schema is a parameter (`src/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`) |
+| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`src/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker) |
 | `src/framework/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
 | `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
 | `src/framework/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
@@ -329,6 +338,8 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: no native handlers, so every request goes to the simulated sidecar |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
+| `src/wal_recovery_test.zig` | What a start does with a log and the database's word about it: lineage, marker, entries set aside (stopped after each step), refusals. Real files, and SQLite for `Wal.open` |
+| `src/wal_testing.zig` | For tests, fuzzers and benchmarks that write a log without a database: the marker held in memory, appends in a server's order |
 | `src/worker_integration_test.zig` | Worker integration — exercises full dispatch → completion lifecycle |
 | `src/integration_tests.zig` | TB-shape binary smoke — spawns `./tiger-web`, asserts boots/listens/serves. Wired as `zig build test-integration` |
 | `src/tiger_unit_tests.zig` | Aggregated unit-test binary — single executable with every test block, kcov-attachable. Run by `zig build unit-test`: it is where every file that reaches a project is tested |
@@ -345,6 +356,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
 | `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
+| `src/wal_recovery_fuzz.zig` | Recovery fuzzer — transactions on SQLite and the log file under process deaths, a log that stops, machine failures, restored copies, foreign logs and interrupted recovery; the database is the oracle |
 
 **Benchmarks**
 

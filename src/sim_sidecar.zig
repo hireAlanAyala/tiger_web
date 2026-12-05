@@ -786,7 +786,9 @@ const TestHarness = struct {
 
         var pending_index = App.Wal.PendingIndex{};
         assert(h.wal == null);
-        if (wal) h.wal = try App.Wal.init(wal_path, &pending_index);
+        if (wal) {
+            h.wal = try App.Wal.open(wal_path, &pending_index, &h.storage, seed_prng.int(u128) | 1);
+        }
 
         h.server = try Server.init(
             h.allocator,
@@ -1103,6 +1105,27 @@ const TestHarness = struct {
         h.run_until(worker_in_flight);
         try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
         return h.wal.?.op;
+    }
+
+    /// The server process has died at a COMMIT (`Storage.commit`,
+    /// `test_die_at_commit`): its transaction was rolled back, as
+    /// SQLite does for one that was open when its process ended. The
+    /// code after that COMMIT has run all the same, in a process that
+    /// in truth no longer exists; nothing it does may reach the log,
+    /// and nothing does. Another process starts on the same database
+    /// and log.
+    fn restart_after_death(h: *TestHarness) !void {
+        assert(h.wal != null);
+        assert(h.storage.test_died);
+        const size_at_death = (try std.fs.cwd().statFile(wal_path)).size;
+        h.server_stop();
+        try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(wal_path)).size);
+        h.storage.test_died = false;
+        try h.server_start(true);
+    }
+
+    fn server_died(h: *TestHarness) bool {
+        return h.storage.test_died;
     }
 
     /// From here on every write to the log fails, as on a full disk:
@@ -3283,11 +3306,128 @@ test "worker: when the log cannot be written, every dispatch still runs, under i
     // failure began. A restart knows nothing of the two dispatches
     // made after it, and takes the one made before it for unfinished,
     // because its completion could not be recorded: that worker runs
-    // again.
+    // again. It does know that something is missing, and says so: the
+    // database's marker names the last of the five transactions, a
+    // place the log does not hold. Those places are not given out
+    // again, so the file shows the hole as a jump in its numbering.
+    const missing = marks.check("the database committed worker work");
     try h.restart();
-    try std.testing.expectEqual(op_before, h.wal.?.op);
+    try missing.expect_hit();
+    try std.testing.expect(h.wal.?.recovery.marker_missing);
+    try std.testing.expectEqual(op_before + 5, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     try std.testing.expectEqual(op_logged, h.server.pending_index.entries[0].id.op);
+}
+
+test "worker: the server dies at the COMMIT of a dispatching request; its worker never runs" {
+    // The entry is in the log and the transaction is not in the
+    // database. Before the marker, the next start ran the worker for
+    // an order that does not exist.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const op_committed = (try h.dispatch_worker()) - 1;
+
+    h.prepare_next_request();
+    h.storage.test_die_at_commit = true;
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.inject_post();
+    h.run_until(TestHarness.server_died);
+    h.sidecar.dispatch_worker_name = null;
+    const op_died = h.wal.?.op - 1;
+    try std.testing.expectEqual(op_committed + 1, op_died);
+
+    const aside = marks.check("set aside");
+    try h.restart_after_death();
+    try aside.expect_hit();
+    try std.testing.expectEqual(op_died, h.wal.?.recovery.aside_op);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(op_committed, h.server.pending_index.entries[0].id.op);
+
+    // Only the committed dispatch's worker runs, and it completes.
+    h.connect_sidecar();
+    h.connect_http();
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+
+    // Workers go on being dispatched and completed, and the marker
+    // moves past the number the lost entry had. A later start still
+    // does not run it: the entry is not in the log any more.
+    try h.run_worker_lifecycle(.success, "{}");
+    try h.run_worker_lifecycle(.success, "{}");
+    try std.testing.expect(h.wal.?.op > op_died + 2);
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    try std.testing.expectEqual(@as(u64, 0), h.wal.?.recovery.aside_bytes);
+}
+
+test "worker: the server dies at the COMMIT of a completion; the worker runs again" {
+    // The completion's entry is in the log and its writes are not in
+    // the database. Before the marker, the next start took the
+    // dispatch for finished: the order stayed 'charging' for ever.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const op_dispatched = (try h.dispatch_worker()) - 1;
+
+    h.storage.test_die_at_commit = true;
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.server_died);
+    try std.testing.expectEqual(op_dispatched + 2, h.wal.?.op);
+
+    try h.restart_after_death();
+    try std.testing.expectEqual(op_dispatched + 1, h.wal.?.recovery.aside_op);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(op_dispatched, h.server.pending_index.entries[0].id.op);
+
+    // The worker runs again; this time its completion commits.
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: a marker the database refuses fails the request, and nothing is dispatched" {
+    // The marker is a write of the request's transaction. When it
+    // cannot be made (a full disk) the request fails as it does for
+    // any write: no entry, no worker, and the next request is served.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.storage.script_execute("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
+        "BEGIN SELECT RAISE(FAIL, 'no room'); END;");
+    const op_before = h.wal.?.op;
+    const mark = marks.check("log marker: write refused");
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expect(resp.status_code != 200);
+    h.sidecar.dispatch_worker_name = null;
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+
+    h.storage.script_execute("DROP TRIGGER refuse;");
+    h.prepare_next_request();
+    try h.run_worker_lifecycle(.success, "{}");
 }
 
 test "worker: a dispatch recovered from the log completes in the worker's own handler" {

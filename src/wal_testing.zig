@@ -1,0 +1,109 @@
+//! For tests, fuzzers and benchmarks that write a log without a
+//! database: the marker row the database would hold, kept in memory,
+//! and appends that go through the same order a server's do
+//! (`Wal.commit_prepared`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const wal_mod = @import("framework/wal.zig");
+const pd = @import("framework/pending_dispatch.zig");
+
+/// Any value but zero: these logs belong to no database.
+pub const lineage: u128 = 0x7469676572_5f776562_5f74657374;
+
+/// Stands where the database stands for a log: it holds the marker and
+/// is always inside a transaction that commits.
+pub const Marker = struct {
+    op: u64 = 0,
+    checksum: u128 = 0,
+
+    pub fn in_transaction(_: *const Marker) bool {
+        return true;
+    }
+
+    pub fn log_marker_advance(marker: *Marker, op: u64, checksum: u128) bool {
+        assert(op > marker.op);
+        marker.op = op;
+        marker.checksum = checksum;
+        return true;
+    }
+
+    /// What a start is told about the log.
+    pub fn identity(marker: *const Marker) wal_mod.Identity {
+        return .{
+            .lineage = lineage,
+            .marker_op = marker.op,
+            .marker_checksum = marker.checksum,
+        };
+    }
+};
+
+/// A mutation's entry, committed.
+pub fn append_writes(
+    wal: anytype,
+    marker: *Marker,
+    operation: anytype,
+    timestamp: i64,
+    writes_data: []const u8,
+    write_count: u8,
+    dispatches_data: []const u8,
+    dispatch_count: u8,
+    buf: []u8,
+) void {
+    wal.prepare_writes(
+        operation,
+        timestamp,
+        writes_data,
+        write_count,
+        dispatches_data,
+        dispatch_count,
+        buf,
+    );
+    const written = wal.commit_prepared(marker, buf);
+    assert(written);
+    wal.transaction_committed();
+}
+
+/// A completion's entry, committed.
+pub fn append_completion(
+    wal: anytype,
+    marker: *Marker,
+    operation: anytype,
+    timestamp: i64,
+    writes_data: []const u8,
+    write_count: u8,
+    dispatches_data: []const u8,
+    dispatch_count: u8,
+    completes: pd.DispatchId,
+    buf: []u8,
+) void {
+    wal.prepare_completion(
+        operation,
+        timestamp,
+        writes_data,
+        write_count,
+        dispatches_data,
+        dispatch_count,
+        completes,
+        buf,
+    );
+    const written = wal.commit_prepared(marker, buf);
+    assert(written);
+    wal.transaction_committed();
+}
+
+/// Remove a log and the files set aside from it.
+pub fn remove(path: [:0]const u8) void {
+    std.posix.unlink(path) catch {};
+    const directory = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.basename(path);
+    var dir = std.fs.cwd().openDir(directory, .{ .iterate = true }) catch return;
+    defer dir.close();
+
+    var entries = dir.iterate();
+    while (entries.next() catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, name)) continue;
+        if (!std.mem.startsWith(u8, entry.name[name.len..], wal_mod.aside_suffix)) continue;
+        dir.deleteFile(entry.name) catch {};
+    }
+}

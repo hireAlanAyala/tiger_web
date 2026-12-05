@@ -113,12 +113,37 @@ What the server keeps, and where:
 | | |
 |---|---|
 | `app.db` | The database (with SQLite's own `app.db-wal`, `app.db-shm`) |
-| `app.db.wal` | The server's write-ahead log, beside its database. Move them together. If a file of that name is not the server's log, the server refuses to start and leaves the file alone |
+| `app.db.wal` | The server's write-ahead log, beside its database. Move them together, back them up together, restore them together |
+| `app.db.wal.aside-...` | Entries the server took out of its log at a start: the database did not hold what they record (the server had died in the middle of a request, or the database was restored from an older copy), or the end of the log could not be read. Kept for you to read. The server never reads them. Delete them when you have no use for them |
+| The table `tiger_web_log`, in `app.db` | One row, the server's own: which log belongs to this database, and how far the work of workers is saved. Leave it alone, and do not give a table of yours that name |
 | `/dev/shm/tiger-<port>`, `tiger-<port>-workers` | Memory shared with the sidecar, about 11 MB. One pair per port: the next server on the port replaces them |
 
 **Stopping it.** The server has no shutdown procedure. Kill it. What it
 had answered is on disk, the sidecar notices and exits, and the next
 start picks up from the log.
+
+**When it refuses to start.** The server starts only on a database and
+a log it can show to belong together. It refuses, and changes nothing,
+when:
+
+- the file at the log's path is not a log, or was written by a version
+  with another log format;
+- the log is another database's, or the database has never had a log
+  and one is there (you copied a database, or a log, from another
+  deployment);
+- the database and the log began together and went separate ways (one
+  of them was put back from a copy and used, then the other was put
+  back).
+
+The message names which. The way out is the same each time: put back
+the file that belongs, or move the log away. Without a log the server
+begins a new one, and says what the database had saved for workers
+that is no longer recorded. Those workers do not run again.
+
+It does start, and says so in its log output, when the log is only
+short: missing its end after a machine failure, or missing what it
+could not write while the disk was full
+([workers](workers.md), "What the server checks when it starts").
 
 ## Deploy
 

@@ -194,6 +194,49 @@ server keeps running without its log`) and repeats `running without
 the log since op ...` with counts for as long as it lasts. Watch for
 those two lines; free the disk and restart the server.
 
+The next start, and every start after it, says that worker work is
+missing from the log (`the database committed worker work ... that the
+log does not hold`, `log gap`). It cannot say which workers: what was
+asked for was only ever going to be in the entries that could not be
+written.
+
+## What the server checks when it starts
+
+Before it takes a request, the server reads its log against the
+database.
+
+- **A worker runs only for work the database holds.** If the server
+  died while saving an order and its request for a charge, and the
+  order was not saved, no charge is made at the next start. The log
+  entry that asked for it is moved to a file beside the log
+  (`app.db.wal.aside-...`). It is kept for you to read; the server
+  never reads it again.
+- **A worker counts as finished only when its handler's writes are
+  saved.** If they were not, the worker runs again.
+- **The log has to be this database's.** A log that belongs to another
+  database, or to another past of this one, stops the server before it
+  does anything (see "When it refuses to start" in
+  [build, dev, deploy](build-dev-deploy.md)).
+
+What it cannot do, and you should plan for:
+
+- **Find a request for work that was never written down.** When the
+  log could not be written, or a machine failure took its end, the
+  server knows that something is missing and says so at every start.
+  It cannot run those workers. Their rows stay as the first handler
+  left them, so give such rows a state and a time you can search for
+  (`payment_status = 'charging'` and older than a minute).
+- **Keep what the machine lost.** The server does not force each
+  request to disk before it answers. A process that dies loses
+  nothing. A machine that loses power, or whose kernel crashes, can
+  lose the last seconds of what was answered: an order the client was
+  told was saved may be gone.
+- **Take back what a worker did.** If the worker charged the card and
+  the machine failed before the order reached disk, the charge exists
+  and the order does not. An idempotency key stops a second charge; it
+  does not undo the first. Use a key you can look up at the service
+  (the id your client sent), so the two can be compared afterwards.
+
 ## Limits
 
 | | |

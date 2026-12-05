@@ -2553,6 +2553,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (is_mutation) {
                 server.append_writes_to_wal(msg.operation, sm.now, &write_view);
                 sm.commit_batch();
+                if (server.wal) |wal| wal.transaction_committed();
             }
 
             slot.pipeline_resp = .{
@@ -2602,7 +2603,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(operation.is_mutation());
             assert(now >= 0);
             const wal = server.wal orelse return;
-            wal.append_writes(
+            wal.prepare_writes(
                 operation,
                 now,
                 if (write_view.record_buf) |buf| buf[0..write_view.record_pos] else "",
@@ -2611,6 +2612,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 0,
                 &server.wal_scratch,
             );
+            // An entry without workers does not move the marker, so
+            // there is nothing of it that can be refused.
+            assert(!wal.prepared.?.worker);
+            const written = wal.commit_prepared(server.state_machine.storage, &server.wal_scratch);
+            assert(written);
         }
 
         /// Render: call the handler's render fn to produce HTML, then
@@ -3139,6 +3145,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // handler rendered describes writes that did not happen.
                 assert(slot.sidecar.is_mutation);
                 if (server.wal) |wal| assert(wal.op == wal_op_before);
+                if (server.wal) |wal| wal.transaction_rolled_back();
                 sm.rollback_batch();
                 server.handle_lock = null;
                 // A completion's write that fails would fail again with
@@ -3154,7 +3161,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
 
-            if (slot.sidecar.is_mutation) sm.commit_batch();
+            if (slot.sidecar.is_mutation) {
+                sm.commit_batch();
+                if (server.wal) |wal| wal.transaction_committed();
+            }
 
             // Update pending index AFTER commit — derived state must
             // not advance before the transaction is durable. In the
@@ -3195,7 +3205,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Execute SQL writes + append WAL for a slot. Standalone helper
         /// to keep commit_execute_writes under the 70-line limit.
         ///
-        /// False when a write failed: no WAL entry was appended and the
+        /// False when a write failed, the handler's or the marker's
+        /// (`Wal.commit_prepared`): no WAL entry was appended and the
         /// caller must roll the transaction back.
         fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) bool {
             assert(server.handle_lock != null);
@@ -3221,12 +3232,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         buf[0..write_view.record_pos]
                     else
                         "";
-                    slot_append_wal(server, slot, recorded, write_view.record_count);
+                    return slot_append_wal(server, slot, recorded, write_view.record_count);
                 }
             } else if (slot.sidecar.worker_completes_op != 0 and slot.sidecar.is_mutation) {
-                slot_append_wal(server, slot, "", 0);
+                return slot_append_wal(server, slot, "", 0);
             } else if (slot.sidecar.handle_dispatch_count > 0 and slot.sidecar.is_mutation) {
-                slot_append_wal(server, slot, "", 0);
+                return slot_append_wal(server, slot, "", 0);
             }
             return true;
         }
@@ -3234,20 +3245,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Append a WAL entry for a slot. Handles normal writes vs
         /// worker completions. Mirrors shm_append_wal but reads
         /// slot.sidecar.* instead of entry.*.
+        ///
+        /// False when the entry dispatches or completes a worker and
+        /// the marker could not be moved to it: nothing was appended.
         fn slot_append_wal(
             server: *Server,
             slot: *PipelineSlot,
             recorded_writes: []const u8,
             record_count: u8,
-        ) void {
+        ) bool {
             assert(slot.sidecar.is_mutation);
-            const wal = server.wal orelse return;
+            const wal = server.wal orelse return true;
             const sm = server.state_machine;
 
             if (slot.sidecar.worker_completes_op != 0) {
                 // A completion handler's own dispatches are logged with
                 // it: they are as durable as any handler's.
-                wal.append_completion(
+                wal.prepare_completion(
                     slot.sidecar.operation,
                     sm.now,
                     recorded_writes,
@@ -3258,7 +3272,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     &server.wal_scratch,
                 );
             } else {
-                wal.append_writes(
+                wal.prepare_writes(
                     slot.sidecar.operation,
                     sm.now,
                     recorded_writes,
@@ -3268,6 +3282,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     &server.wal_scratch,
                 );
             }
+            // Pair: the marker moves for exactly the entries recovery
+            // takes to be worker entries (`EntryHeader.worker_related`).
+            const worker = slot.sidecar.worker_completes_op != 0 or
+                slot.sidecar.handle_dispatch_count > 0;
+            assert(wal.prepared.?.worker == worker);
+            return wal.commit_prepared(sm.storage, &server.wal_scratch);
         }
 
         /// The dispatch a worker-completion slot ends.

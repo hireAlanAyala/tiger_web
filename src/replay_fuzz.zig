@@ -11,6 +11,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("framework/constants.zig");
 const wal_mod = @import("framework/wal.zig");
+const wt = @import("wal_testing.zig");
 const Storage = @import("app.zig").Storage;
 const replay = @import("replay.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
@@ -47,10 +48,15 @@ const Operation = enum(u16) {
 /// Every log opened here was written by this fuzzer, whole or cut
 /// short at a random byte. Recovery must take all of them.
 fn wal_open(path: [:0]const u8, pending: ?*Wal.PendingIndex) Wal {
-    return Wal.init(path, pending) catch |err| switch (err) {
-        error.NotALog => @panic("replay fuzz: recovery refused the fuzzer's own log"),
+    return Wal.init(path, pending, marker.identity()) catch {
+        @panic("replay fuzz: recovery refused the fuzzer's own log");
     };
 }
+
+/// The marker a database would hold for the log this fuzzer writes:
+/// every worker entry it appends is committed. A copy cut short is
+/// opened with the same marker, as a log that lost its end is.
+var marker = wt.Marker{};
 
 /// A dispatch that names no worker. A server refuses one before it is
 /// logged, but recovery reads from disk and must skip it.
@@ -142,8 +148,10 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "/tmp/tiger_replay_fuzz.{d}.{x}.wal",
         .{ pid, seed },
     );
-    std.fs.cwd().deleteFile(wal_path) catch {};
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    wt.remove(wal_path);
+    defer wt.remove(wal_path);
+
+    marker = .{};
 
     // entries_log is the independent model phase 4 consumes; phase 1
     // populates it, phase 4 reads it. Heap-allocated so phases share.
@@ -209,7 +217,9 @@ fn phase_1_write_entries(
         const roll = prng.range_inclusive(u32, 0, 99);
         if (roll >= 60 and roll < 75 and model.room() > 0) {
             const dispatches = build_dispatches(prng, dispatch_count_random(prng, model.room()));
-            wal.append_writes(
+            wt.append_writes(
+                &wal,
+                &marker,
                 op,
                 timestamp,
                 writes,
@@ -225,7 +235,9 @@ fn phase_1_write_entries(
                 prng,
                 if (prng.boolean()) 0 else dispatch_count_random(prng, model.room()),
             );
-            wal.append_completion(
+            wt.append_completion(
+                &wal,
+                &marker,
                 .fuzz_worker,
                 timestamp,
                 writes,
@@ -239,7 +251,7 @@ fn phase_1_write_entries(
         } else if (roll >= 90 and model.len > 0) {
             wal.append_dead_dispatch(.fuzz_worker, timestamp, model.remove_random(prng), &scratch);
         } else {
-            wal.append_writes(op, timestamp, writes, 1, "", 0, &scratch);
+            wt.append_writes(&wal, &marker, op, timestamp, writes, 1, "", 0, &scratch);
         }
 
         const fstat = std.posix.fstat(wal.fd) catch unreachable;
@@ -445,10 +457,10 @@ fn crash_restart_equivalence(
         "/tmp/tiger_replay_fuzz.{d}.{x}.crash_b.wal",
         .{ pid, seed },
     );
-    std.fs.cwd().deleteFile(trunc_a_path) catch {};
-    std.fs.cwd().deleteFile(trunc_b_path) catch {};
-    defer std.fs.cwd().deleteFile(trunc_a_path) catch {};
-    defer std.fs.cwd().deleteFile(trunc_b_path) catch {};
+    wt.remove(trunc_a_path);
+    wt.remove(trunc_b_path);
+    defer wt.remove(trunc_a_path);
+    defer wt.remove(trunc_b_path);
 
     const trunc_offsets = 16;
     var ok_truncations: u32 = 0;

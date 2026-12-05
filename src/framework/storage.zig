@@ -21,6 +21,7 @@
 //! be removed as handlers migrate to the new API.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const proto = @import("protocol.zig");
@@ -56,6 +57,26 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
 
 /// What a project's database must hold before the server uses it.
 /// The framework has no tables of its own: these are the project's.
+/// What the database holds about the server's log (`wal.zig`), in one
+/// row of a table that is the framework's own, `tiger_web_log`:
+///
+/// - `lineage`: given once, when the database and its log begin
+///   together, and never changed. The log's first entry carries the
+///   same value. Two files with different values are not one history.
+/// - the marker (`marker_op`, `marker_checksum`): the place and checksum
+///   of the last log entry that dispatched or completed a worker and
+///   whose transaction committed. It is written in that transaction
+///   and in no other, so a mutation that touches no worker pays
+///   nothing for it. Zero: no such transaction has committed.
+///
+/// Nothing else about workers is in the database: what a dispatch is
+/// stays in the log (`decision-wal-dispatch-crash.md`).
+pub const LogIdentity = struct {
+    lineage: u128,
+    marker_op: u64,
+    marker_checksum: u128,
+};
+
 pub const Schema = struct {
     /// DDL for a fresh database (`PRAGMA user_version` 0).
     sql: [:0]const u8,
@@ -314,6 +335,21 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// without first walking the text for its end.
         raw_cache_lens: [raw_stmt_cache_size]u32 = .{0} ** raw_stmt_cache_size,
 
+        /// The statement that moves the marker (`log_marker_advance`),
+        /// prepared when the row is first read or created.
+        log_marker_stmt: ?*c.sqlite3_stmt = null,
+        /// The marker as the database holds it, to assert that it only
+        /// ever moves forward.
+        log_marker_op: u64 = 0,
+
+        /// Test only: the next `commit` is where the process dies. The
+        /// transaction is rolled back, as SQLite does for one that was
+        /// open when its process ended, and `test_died` is set: the
+        /// test then lets go of the server and starts another on the
+        /// same database and log.
+        test_die_at_commit: bool = false,
+        test_died: bool = false,
+
         pub fn init(path: [*:0]const u8) !Storage {
             var db: ?*c.sqlite3 = null;
             const rc = c.sqlite3_open(path, &db);
@@ -363,8 +399,180 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             exec(self.db, "BEGIN;");
         }
 
+        /// A COMMIT that fails stops the process (`exec`). Recovery
+        /// rests on it: an entry that is in the log while its
+        /// transaction is not in the database must be the last thing
+        /// that process logged (`wal.zig`, "What recovery rests on").
         pub fn commit(self: *Storage) void {
+            if (builtin.is_test and self.test_die_at_commit) {
+                self.test_die_at_commit = false;
+                self.test_died = true;
+                exec(self.db, "ROLLBACK;");
+                return;
+            }
             exec(self.db, "COMMIT;");
+        }
+
+        /// A transaction is open on this connection.
+        pub fn in_transaction(self: *const Storage) bool {
+            return c.sqlite3_get_autocommit(self.db) == 0;
+        }
+
+        // =================================================================
+        // The log's identity and marker (`LogIdentity`)
+        // =================================================================
+
+        const log_table_exists_sql =
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'tiger_web_log';";
+        const log_identity_read_sql =
+            "SELECT lineage, marker_op, marker_checksum FROM tiger_web_log WHERE id = 1;";
+        const log_marker_advance_sql =
+            "UPDATE tiger_web_log SET marker_op = ?1, marker_checksum = ?2 " ++
+            "WHERE id = 1 AND marker_op < ?1;";
+
+        /// The row, or null when the database has none: it has never
+        /// been a server's database. `error.LogIdentityUnreadable`: the
+        /// table is there and its row is not what this server writes.
+        /// The row can be changed by anyone who can open the file, so
+        /// this is checked and not asserted.
+        pub fn log_identity_read(self: *Storage) error{LogIdentityUnreadable}!?LogIdentity {
+            assert(!self.in_transaction());
+            if (!self.log_table_exists()) return null;
+
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, log_identity_read_sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) return error.LogIdentityUnreadable;
+            defer _ = c.sqlite3_finalize(stmt.?);
+
+            if (c.sqlite3_step(stmt.?) != c.SQLITE_ROW) return error.LogIdentityUnreadable;
+            const lineage = column_u128(stmt.?, 0) orelse return error.LogIdentityUnreadable;
+            const marker_op = c.sqlite3_column_int64(stmt.?, 1);
+            const marker_checksum = column_u128(stmt.?, 2) orelse
+                return error.LogIdentityUnreadable;
+            if (lineage == 0) return error.LogIdentityUnreadable;
+            if (marker_op < 0) return error.LogIdentityUnreadable;
+            if (marker_op == 0 and marker_checksum != 0) return error.LogIdentityUnreadable;
+
+            self.log_marker_prepare();
+            self.log_marker_op = @intCast(marker_op);
+            return .{
+                .lineage = lineage,
+                .marker_op = @intCast(marker_op),
+                .marker_checksum = marker_checksum,
+            };
+        }
+
+        /// Give a database that has no row its lineage. Called once in
+        /// a database's life, before its log is created, and synced to
+        /// disk before it returns: a log must never be older on disk
+        /// than the row that names it, or the next start would find a
+        /// log beside a database that knows of none, and refuse.
+        pub fn log_identity_create(self: *Storage, lineage: u128) void {
+            assert(lineage != 0);
+            assert(!self.in_transaction());
+            assert(!self.log_table_exists());
+            assert(self.log_marker_stmt == null);
+
+            exec(self.db, "PRAGMA synchronous=FULL;");
+            exec(self.db, "BEGIN IMMEDIATE;" ++
+                "CREATE TABLE tiger_web_log (" ++
+                "id INTEGER PRIMARY KEY CHECK (id = 1), " ++
+                "lineage BLOB NOT NULL, " ++
+                "marker_op INTEGER NOT NULL, " ++
+                "marker_checksum BLOB NOT NULL);");
+
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(
+                self.db,
+                "INSERT INTO tiger_web_log VALUES (1, ?1, 0, ?2);",
+                -1,
+                &stmt,
+                null,
+            );
+            if (rc != c.SQLITE_OK) @panic("storage: cannot prepare the log identity row");
+            const lineage_bytes = std.mem.toBytes(lineage);
+            const zero_bytes = std.mem.toBytes(@as(u128, 0));
+            bind_ok(c.sqlite3_bind_blob(stmt.?, 1, &lineage_bytes, 16, null));
+            bind_ok(c.sqlite3_bind_blob(stmt.?, 2, &zero_bytes, 16, null));
+            if (c.sqlite3_step(stmt.?) != c.SQLITE_DONE) {
+                @panic("storage: cannot write the log identity row");
+            }
+            _ = c.sqlite3_finalize(stmt.?);
+
+            exec(self.db, "COMMIT;");
+            // The commit above is synced to SQLite's journal. Moving
+            // it into the database file as well leaves nothing of it
+            // that depends on the journal surviving.
+            exec(self.db, "PRAGMA wal_checkpoint(FULL);");
+            exec(self.db, "PRAGMA synchronous=NORMAL;");
+
+            self.log_marker_prepare();
+            self.log_marker_op = 0;
+        }
+
+        /// Move the marker to the log entry at `op`, inside the
+        /// transaction that entry records. False when SQLite refused
+        /// the write (a full disk): the caller rolls back, as for any
+        /// write that fails. `checksum` is zero for an entry the log
+        /// could not take (`Wal.disabled`): the marker then names a
+        /// place the log does not hold, which is how the next start
+        /// knows.
+        pub fn log_marker_advance(self: *Storage, op: u64, checksum: u128) bool {
+            assert(self.in_transaction());
+            assert(op > self.log_marker_op);
+            assert(op <= std.math.maxInt(i64));
+            const stmt = self.log_marker_stmt.?;
+
+            _ = c.sqlite3_reset(stmt);
+            const checksum_bytes = std.mem.toBytes(checksum);
+            bind_ok(c.sqlite3_bind_int64(stmt, 1, @intCast(op)));
+            bind_ok(c.sqlite3_bind_blob(stmt, 2, &checksum_bytes, 16, null));
+            const rc = c.sqlite3_step(stmt);
+            _ = c.sqlite3_reset(stmt);
+            if (rc != c.SQLITE_DONE) {
+                log.mark.warn("log marker: write refused at op {d}: {s}", .{
+                    op,
+                    c.sqlite3_errmsg(self.db),
+                });
+                return false;
+            }
+            // The row was read at startup and only this function
+            // changes it. If it took no update it is gone, or names a
+            // later place than this process gave out: the database is
+            // no longer the one this server started on.
+            if (c.sqlite3_changes(self.db) != 1) {
+                @panic("storage: the log marker row is missing or was changed from outside");
+            }
+            self.log_marker_op = op;
+            return true;
+        }
+
+        fn log_table_exists(self: *Storage) bool {
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, log_table_exists_sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) @panic("storage: cannot read sqlite_master");
+            defer _ = c.sqlite3_finalize(stmt.?);
+
+            if (c.sqlite3_step(stmt.?) != c.SQLITE_ROW) @panic("storage: sqlite_master: no row");
+            return c.sqlite3_column_int(stmt.?, 0) == 1;
+        }
+
+        fn log_marker_prepare(self: *Storage) void {
+            if (self.log_marker_stmt != null) return;
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, log_marker_advance_sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) @panic("storage: cannot prepare the log marker statement");
+            self.log_marker_stmt = stmt.?;
+        }
+
+        /// A 16-byte blob column as the integer it holds, or null when
+        /// it is anything else.
+        fn column_u128(stmt: *c.sqlite3_stmt, column: c_int) ?u128 {
+            if (c.sqlite3_column_type(stmt, column) != c.SQLITE_BLOB) return null;
+            if (c.sqlite3_column_bytes(stmt, column) != 16) return null;
+            const bytes: [*]const u8 = @ptrCast(c.sqlite3_column_blob(stmt, column) orelse
+                return null);
+            return std.mem.bytesToValue(u128, bytes[0..16]);
         }
 
         pub fn rollback(self: *Storage) void {
@@ -384,6 +592,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                     _ = c.sqlite3_finalize(cached);
                     slot.* = null;
                 }
+            }
+            if (self.log_marker_stmt) |stmt| {
+                _ = c.sqlite3_finalize(stmt);
+                self.log_marker_stmt = null;
             }
 
             // Closing with a statement still open is refused, and the
@@ -1961,5 +2173,99 @@ test "schema: created when fresh, migrated when behind, left alone when current"
 
         try std.testing.expectEqual(@as(i64, 2), test_count(&s, columns));
         try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM things"));
+    }
+}
+
+test "log identity: a database has none until it is given one, and keeps it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&file_buf, "{s}/identity.db", .{dir_path});
+
+    const lineage: u128 = 0x0123456789abcdef_fedcba9876543210;
+    {
+        var s = try SqliteStorageType(null).init(path);
+        defer s.deinit();
+
+        try std.testing.expectEqual(@as(?LogIdentity, null), try s.log_identity_read());
+        s.log_identity_create(lineage);
+        const identity = (try s.log_identity_read()).?;
+        try std.testing.expectEqual(lineage, identity.lineage);
+        try std.testing.expectEqual(@as(u64, 0), identity.marker_op);
+        try std.testing.expectEqual(@as(u128, 0), identity.marker_checksum);
+    }
+    {
+        var s = try SqliteStorageType(null).init(path);
+        defer s.deinit();
+
+        const identity = (try s.log_identity_read()).?;
+        try std.testing.expectEqual(lineage, identity.lineage);
+    }
+}
+
+test "log marker: moves with the transaction that moves it, and not without" {
+    var s = try SqliteStorageType(null).init(":memory:");
+    defer s.deinit();
+
+    s.log_identity_create(7);
+
+    // Committed: the marker is where the transaction put it.
+    s.begin();
+    try std.testing.expect(s.log_marker_advance(5, 0xaa));
+    s.commit();
+    var identity = (try s.log_identity_read()).?;
+    try std.testing.expectEqual(@as(u64, 5), identity.marker_op);
+    try std.testing.expectEqual(@as(u128, 0xaa), identity.marker_checksum);
+    try std.testing.expectEqual(@as(u128, 7), identity.lineage);
+
+    // Rolled back: it stays where the last commit left it.
+    s.begin();
+    try std.testing.expect(s.log_marker_advance(9, 0xbb));
+    s.rollback();
+    identity = (try s.log_identity_read()).?;
+    try std.testing.expectEqual(@as(u64, 5), identity.marker_op);
+    try std.testing.expectEqual(@as(u128, 0xaa), identity.marker_checksum);
+
+    // The process dies at COMMIT: the same.
+    s.begin();
+    try std.testing.expect(s.log_marker_advance(9, 0xbb));
+    s.test_die_at_commit = true;
+    s.commit();
+    try std.testing.expect(s.test_died);
+    identity = (try s.log_identity_read()).?;
+    try std.testing.expectEqual(@as(u64, 5), identity.marker_op);
+
+    // An entry the log could not take has no checksum.
+    s.begin();
+    try std.testing.expect(s.log_marker_advance(12, 0));
+    s.commit();
+    identity = (try s.log_identity_read()).?;
+    try std.testing.expectEqual(@as(u64, 12), identity.marker_op);
+    try std.testing.expectEqual(@as(u128, 0), identity.marker_checksum);
+}
+
+test "log identity: a row this server did not write is refused, not read" {
+    const rows = [_][*:0]const u8{
+        // No row.
+        "DELETE FROM tiger_web_log;",
+        // A lineage of the wrong size, and of zero.
+        "UPDATE tiger_web_log SET lineage = x'0102';",
+        "UPDATE tiger_web_log SET lineage = zeroblob(16);",
+        // A marker before the beginning, and a checksum for no entry.
+        "UPDATE tiger_web_log SET marker_op = -1;",
+        "UPDATE tiger_web_log SET marker_checksum = x'01000000000000000000000000000000';",
+        "UPDATE tiger_web_log SET marker_checksum = 'text';",
+    };
+    for (rows) |change| {
+        var s = try SqliteStorageType(null).init(":memory:");
+        defer s.deinit();
+
+        s.log_identity_create(7);
+        _ = try s.log_identity_read();
+        s.script_execute(change);
+        try std.testing.expectError(error.LogIdentityUnreadable, s.log_identity_read());
     }
 }

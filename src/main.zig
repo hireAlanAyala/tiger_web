@@ -138,19 +138,16 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     };
 
     var pending_index = App.Wal.PendingIndex{};
-    var wal = App.Wal.init(wal_path, &pending_index) catch |err| switch (err) {
-        error.NotALog => {
-            log.err("{s} is not this server's write-ahead log, or a version with another " ++
-                "log format wrote it (this one reads format {d}). It is where the log of " ++
-                "--db={s} is kept. Nothing was changed: move the file away to begin a " ++
-                "new log, or give the database it belongs to", .{
-                wal_path,
-                App.Wal.entry_format_version,
-                opts.db,
-            });
-            return error.InvalidConfig;
-        },
+    const wal_opened = App.Wal.open(
+        wal_path,
+        &pending_index,
+        &storage,
+        lineage_new(),
+    ) catch |err| {
+        log_open_refused(err, wal_path, opts.db);
+        return error.InvalidConfig;
     };
+    var wal = wal_opened;
     defer wal.deinit();
 
     var time_real = TimeOS{};
@@ -491,6 +488,57 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
 /// The write-ahead log's file is the database's path with this added.
 /// SQLite's own files beside a database are `-wal` and `-shm`.
 const wal_suffix = ".wal";
+
+/// The lineage for a database that has never had a log: random, so
+/// that no two deployments share one.
+fn lineage_new() u128 {
+    while (true) {
+        const lineage = std.crypto.random.int(u128);
+        if (lineage != 0) return lineage;
+    }
+}
+
+/// Why the server does not start on this database and this log. It
+/// starts on files it can show to be one history, and on a log that is
+/// missing its end (said in the log output); on anything else it does
+/// not, and changes nothing.
+fn log_open_refused(err: App.Wal.OpenError, wal_path: []const u8, db: []const u8) void {
+    const resolve = "Nothing was changed. Give the server the files that belong together, " ++
+        "or move the log away: the server then begins a new one, and says what the " ++
+        "database committed that it no longer has";
+    switch (err) {
+        error.NotALog => log.err("{s} is not this server's write-ahead log, or a version " ++
+            "with another log format wrote it (this one reads format {d}). It is where " ++
+            "the log of --db={s} is kept. Nothing was changed: move the file away to " ++
+            "begin a new log, or give the database it belongs to", .{
+            wal_path,
+            App.Wal.entry_format_version,
+            db,
+        }),
+        error.LineageMismatch => log.err("{s} is the log of another database than " ++
+            "--db={s}. {s}", .{ wal_path, db, resolve }),
+        error.DatabaseNotOfThisLog => log.err("{s} is a log, and --db={s} has never had " ++
+            "one: the database is new, or not the one this log was written for. {s}", .{
+            wal_path,
+            db,
+            resolve,
+        }),
+        error.HistoryMismatch => log.err("{s} and --db={s} began together and went " ++
+            "separate ways: the log holds another entry than the one the database " ++
+            "committed last for a worker. One of the two was restored from a copy. {s}", .{
+            wal_path,
+            db,
+            resolve,
+        }),
+        error.SetAsideFailed => log.err("{s} holds entries that must be moved to a file " ++
+            "beside it before the server can start, and the copy could not be written " ++
+            "or synced (is the disk full?). Nothing was removed from the log", .{wal_path}),
+        error.LogIdentityUnreadable => log.err("--db={s}: its table tiger_web_log, which " ++
+            "is the server's own, does not hold the row the server wrote. The server " ++
+            "cannot tell which log belongs to this database. Restore the row or the " ++
+            "database", .{db}),
+    }
+}
 
 /// Where a sidecar connects when the server is given a sidecar command
 /// and no `--sidecar=<path>`.

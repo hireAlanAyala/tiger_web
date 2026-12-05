@@ -12,6 +12,7 @@ const testing = std.testing;
 const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
+const wt = @import("wal_testing.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const constants = @import("framework/constants.zig");
 const protocol = @import("framework/protocol.zig");
@@ -54,8 +55,12 @@ fn test_wal_path() [:0]const u8 {
     return "/tmp/tiger_worker_integration_test.wal";
 }
 
+/// The marker a database would hold for the log under test.
+var marker = wt.Marker{};
+
 fn cleanup_wal() void {
-    std.posix.unlink(test_wal_path()) catch {};
+    wt.remove(test_wal_path());
+    marker = .{};
 }
 
 /// Build a dispatch section for the WAL: [name_len:1][name][args_len:2 BE][args]
@@ -88,13 +93,15 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
 
     // --- Phase 1: Record a dispatch in the WAL ---
     var pending = PendingIndex{};
-    var wal = try Wal.init(test_wal_path(), &pending);
+    var wal = try Wal.init(test_wal_path(), &pending, marker.identity());
     defer wal.deinit();
 
     // Simulate a handler committing SQL writes + a worker dispatch.
     const dispatch_section = build_dispatch("charge_payment", test_args);
     var scratch: [8192]u8 = undefined;
-    wal.append_writes(
+    wt.append_writes(
+        &wal,
+        &marker,
         .create_order,
         1000,
         "",
@@ -162,7 +169,9 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     try testing.expect(dispatch_id.eql(completed.dispatch_id()));
 
     // Record WAL completion entry.
-    wal.append_completion(
+    wt.append_completion(
+        &wal,
+        &marker,
         .create_order, // operation (would be completion op in real code)
         1001, // timestamp
         "", // no writes (completion handler writes come from sidecar)
@@ -185,7 +194,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     // --- Phase 6: Verify WAL recovery rebuilds correctly ---
     {
         var recovered_pending = PendingIndex{};
-        var wal2 = try Wal.init(test_wal_path(), &recovered_pending);
+        var wal2 = try Wal.init(test_wal_path(), &recovered_pending, marker.identity());
         defer wal2.deinit();
 
         // The dispatch was completed — recovery should find zero pending.
@@ -198,12 +207,14 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
     defer cleanup_wal();
 
     var pending = PendingIndex{};
-    var wal = try Wal.init(test_wal_path(), &pending);
+    var wal = try Wal.init(test_wal_path(), &pending, marker.identity());
     defer wal.deinit();
 
     const dispatch_section = build_dispatch("slow_worker", test_args);
     var scratch: [8192]u8 = undefined;
-    wal.append_writes(
+    wt.append_writes(
+        &wal,
+        &marker,
         .create_order,
         2000,
         "",
@@ -254,7 +265,7 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
     // Verify recovery.
     {
         var recovered = PendingIndex{};
-        var wal2 = try Wal.init(test_wal_path(), &recovered);
+        var wal2 = try Wal.init(test_wal_path(), &recovered, marker.identity());
         defer wal2.deinit();
 
         try testing.expectEqual(@as(u8, 0), recovered.pending_count());

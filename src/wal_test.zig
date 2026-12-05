@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const Wal = wal_mod.WalType(Operation);
 const pd = @import("framework/pending_dispatch.zig");
+const wt = @import("wal_testing.zig");
 const checksum = @import("framework/checksum.zig").checksum;
 
 /// The log and the pending index are the framework's and take any
@@ -43,8 +44,12 @@ fn test_path() [:0]const u8 {
     return "/tmp/tiger_web_wal_test.wal";
 }
 
+/// The marker a database would hold for the log under test.
+var marker = wt.Marker{};
+
 fn cleanup() void {
-    std.posix.unlink(test_path()) catch {};
+    wt.remove(test_path());
+    marker = .{};
 }
 
 // Sample SQL writes for testing — same format as sidecar protocol.
@@ -72,7 +77,7 @@ test "WAL create and recover" {
 
     // Create a new WAL, write some entries.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 1), wal.op);
@@ -81,18 +86,38 @@ test "WAL create and recover" {
 
         const writes = sample_writes();
         var scratch: [4096]u8 = undefined;
-        wal.append_writes(.create_product, 1000, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            1000,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         wal.invariants();
         try testing.expectEqual(@as(u64, 2), wal.op);
 
-        wal.append_writes(.create_product, 1001, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            1001,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         wal.invariants();
         try testing.expectEqual(@as(u64, 3), wal.op);
     }
 
     // Reopen — should recover op=3.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 3), wal.op);
@@ -102,7 +127,17 @@ test "WAL create and recover" {
         // Can continue appending.
         const writes = sample_writes();
         var scratch: [4096]u8 = undefined;
-        wal.append_writes(.create_product, 1002, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            1002,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         try testing.expectEqual(@as(u64, 4), wal.op);
     }
 }
@@ -113,10 +148,10 @@ test "WAL: a file that is not a log is refused and left as it is" {
 
     // As long as a root entry, so it is not mistaken for an unfinished one.
     const contents = "somebody else's file, or a log of another version. " ** 4;
-    comptime assert(contents.len >= @sizeOf(wal_mod.EntryHeader));
+    comptime assert(contents.len >= @sizeOf(Wal.RootEntry));
     try std.fs.cwd().writeFile(.{ .sub_path = test_path(), .data = contents });
 
-    try testing.expectError(error.NotALog, Wal.init(test_path(), null));
+    try testing.expectError(error.NotALog, Wal.init(test_path(), null, marker.identity()));
 
     var buffer: [512]u8 = undefined;
     const kept = try std.fs.cwd().readFile(test_path(), &buffer);
@@ -124,7 +159,7 @@ test "WAL: a file that is not a log is refused and left as it is" {
 
     // Shorter than a root entry and not the beginning of one: refused too.
     try std.fs.cwd().writeFile(.{ .sub_path = test_path(), .data = "short" });
-    try testing.expectError(error.NotALog, Wal.init(test_path(), null));
+    try testing.expectError(error.NotALog, Wal.init(test_path(), null, marker.identity()));
     try testing.expectEqualStrings("short", try std.fs.cwd().readFile(test_path(), &buffer));
 }
 
@@ -132,12 +167,12 @@ test "WAL: a root entry cut short is a log whose creation did not finish" {
     cleanup();
     defer cleanup();
 
-    const root = Wal.root_entry();
+    const root = Wal.root_entry(wt.lineage);
     const root_bytes = std.mem.asBytes(&root);
     for ([_]usize{ 1, 16, root_bytes.len - 1 }) |length| {
         try std.fs.cwd().writeFile(.{ .sub_path = test_path(), .data = root_bytes[0..length] });
 
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 1), wal.op);
@@ -147,20 +182,24 @@ test "WAL: a root entry cut short is a log whose creation did not finish" {
 }
 
 test "WAL root deterministic" {
-    const a = Wal.root_entry();
-    const b = Wal.root_entry();
-    try testing.expectEqual(a.checksum, b.checksum);
-    try testing.expect(a.checksum != 0);
+    const a = Wal.root_entry(wt.lineage);
+    const b = Wal.root_entry(wt.lineage);
+    try testing.expectEqual(a.header.checksum, b.header.checksum);
+    try testing.expect(a.header.checksum != 0);
+
+    // Another lineage is another root, and so another chain.
+    const other = Wal.root_entry(wt.lineage + 1);
+    try testing.expect(other.header.checksum != a.header.checksum);
 }
 
 test "WAL hash chain" {
     cleanup();
     defer cleanup();
 
-    var wal = try Wal.init(test_path(), null);
+    var wal = try Wal.init(test_path(), null, marker.identity());
     defer wal.deinit();
 
-    const root_checksum = Wal.root_entry().checksum;
+    const root_checksum = Wal.root_entry(wt.lineage).header.checksum;
     try testing.expectEqual(wal.parent, root_checksum);
 
     const writes = sample_writes();
@@ -168,12 +207,32 @@ test "WAL hash chain" {
 
     // After first entry, parent should have changed.
     const parent_before = wal.parent;
-    wal.append_writes(.create_product, 100, writes.data[0..writes.len], 1, "", 0, &scratch);
+    wt.append_writes(
+        &wal,
+        &marker,
+        .create_product,
+        100,
+        writes.data[0..writes.len],
+        1,
+        "",
+        0,
+        &scratch,
+    );
     try testing.expect(wal.parent != parent_before);
 
     // After second entry, parent should be different again.
     const parent_after_1 = wal.parent;
-    wal.append_writes(.create_product, 101, writes.data[0..writes.len], 1, "", 0, &scratch);
+    wt.append_writes(
+        &wal,
+        &marker,
+        .create_product,
+        101,
+        writes.data[0..writes.len],
+        1,
+        "",
+        0,
+        &scratch,
+    );
     try testing.expect(wal.parent != parent_after_1);
 }
 
@@ -185,13 +244,15 @@ test "WAL truncation recovery" {
 
     // Write some entries.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         const writes = sample_writes();
         var scratch: [4096]u8 = undefined;
         for (0..5) |i| {
-            wal.append_writes(
+            wt.append_writes(
+                &wal,
+                &marker,
                 .create_product,
                 @intCast(i),
                 writes.data[0..writes.len],
@@ -219,7 +280,7 @@ test "WAL truncation recovery" {
 
     // Recover — should ignore the garbage and resume from the last valid entry.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(wal.op, expected_op);
@@ -231,13 +292,13 @@ test "WAL empty writes (read-only mutation)" {
     cleanup();
     defer cleanup();
 
-    var wal = try Wal.init(test_path(), null);
+    var wal = try Wal.init(test_path(), null, marker.identity());
     defer wal.deinit();
 
     // Append entry with zero writes — technically a mutation that decided
     // not to write (e.g., handler returned early with an error status).
     var scratch: [4096]u8 = undefined;
-    wal.append_writes(.create_product, 1000, "", 0, "", 0, &scratch);
+    wt.append_writes(&wal, &marker, .create_product, 1000, "", 0, "", 0, &scratch);
 
     try testing.expectEqual(@as(u64, 2), wal.op);
     wal.invariants();
@@ -264,9 +325,11 @@ test "WAL seeded corruption recovery" {
 
         // Write entries.
         {
-            var wal = try Wal.init(test_path(), null);
+            var wal = try Wal.init(test_path(), null, marker.identity());
             for (0..num_entries) |i| {
-                wal.append_writes(
+                wt.append_writes(
+                    &wal,
+                    &marker,
                     .create_product,
                     @intCast(i),
                     writes.data[0..writes.len],
@@ -301,13 +364,14 @@ test "WAL seeded corruption recovery" {
         // survived) to last_op (corruption missed all entries).
         {
             const size_before = (try std.fs.cwd().statFile(test_path())).size;
-            var wal = Wal.init(test_path(), null) catch |err| switch (err) {
+            var wal = Wal.init(test_path(), null, marker.identity()) catch |err| switch (err) {
                 error.NotALog => {
                     const size_after = (try std.fs.cwd().statFile(test_path())).size;
                     try testing.expectEqual(size_before, size_after);
                     refused += 1;
                     continue;
                 },
+                else => return err,
             };
             defer wal.deinit();
 
@@ -344,10 +408,20 @@ test "WAL: a write that fails stops the writing, not the counting" {
     var scratch: [4096]u8 = undefined;
     var size_written: u64 = 0;
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
-        wal.append_writes(.create_product, 1000, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            1000,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         try testing.expectEqual(@as(u64, 2), wal.op);
         size_written = @intCast((try std.posix.fstat(wal.fd)).size);
         const parent_written = wal.parent;
@@ -357,11 +431,31 @@ test "WAL: a write that fails stops the writing, not the counting" {
         try std.posix.dup2(full, wal.fd);
         std.posix.close(full);
 
-        wal.append_writes(.create_product, 1001, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            1001,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         try testing.expect(wal.disabled);
         try testing.expectEqual(@as(u64, 2), wal.op_unwritten_first);
         wal.append_dead_dispatch(.charge_payment, 1002, .{ .op = 1, .index = 0 }, &scratch);
-        wal.append_writes(.create_product, 1003, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            1003,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         wal.invariants();
 
         try testing.expectEqual(@as(u64, 5), wal.op);
@@ -373,9 +467,11 @@ test "WAL: a write that fails stops the writing, not the counting" {
     const stat = try std.fs.cwd().statFile(test_path());
     try testing.expectEqual(size_written, stat.size);
 
-    // The next start reads what the file holds, and nothing says that
-    // three entries are missing: `decision-wal-dispatch-crash.md`.
-    var wal = try Wal.init(test_path(), null);
+    // The next start reads what the file holds. These were plain
+    // mutations: no worker's transaction is missing, the marker did
+    // not move, and nothing says that three entries are gone
+    // (`decision-wal-dispatch-crash.md`, "What it does not do").
+    var wal = try Wal.init(test_path(), null, marker.identity());
     defer wal.deinit();
 
     try testing.expectEqual(@as(u64, 2), wal.op);
@@ -414,10 +510,12 @@ test "WAL dispatch entry: writes + dispatches" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             2000,
             writes.data[0..writes.len],
@@ -431,7 +529,7 @@ test "WAL dispatch entry: writes + dispatches" {
 
     // Recover and verify dispatch section is preserved in the hash chain.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 2), wal.op);
@@ -448,10 +546,12 @@ test "WAL dispatch recovery builds pending index" {
 
     // Write a dispatch entry.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_product,
             3000,
             writes.data[0..writes.len],
@@ -467,7 +567,7 @@ test "WAL dispatch recovery builds pending index" {
     // Recover with pending index — should find the dispatch.
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
@@ -493,12 +593,14 @@ test "WAL dispatch recovery skips a dispatch that names no worker" {
     // hold one: written by another project's server, or before a
     // worker was removed from this one.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         inline for (.{ "create_product", "no_such_worker", "charge_payment" }) |name| {
             const dispatch = sample_dispatch(name, "");
-            wal.append_writes(
+            wt.append_writes(
+                &wal,
+                &marker,
                 .create_order,
                 3000,
                 writes.data[0..writes.len],
@@ -512,7 +614,7 @@ test "WAL dispatch recovery skips a dispatch that names no worker" {
 
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
@@ -530,11 +632,13 @@ test "WAL completion resolves dispatch in pending index" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         // Op 1: dispatch entry.
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             4000,
             writes.data[0..writes.len],
@@ -545,7 +649,9 @@ test "WAL completion resolves dispatch in pending index" {
         );
 
         // Op 2: completion entry referencing dispatch at op 1.
-        wal.append_completion(
+        wt.append_completion(
+            &wal,
+            &marker,
             .charge_payment,
             4001,
             writes.data[0..writes.len],
@@ -561,7 +667,7 @@ test "WAL completion resolves dispatch in pending index" {
     // Recover — dispatch should be resolved, pending index empty.
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 0), pending.pending_count());
@@ -578,11 +684,13 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         // Op 1: dispatch entry.
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             5000,
             writes.data[0..writes.len],
@@ -605,7 +713,7 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
     // Recover — dispatch should be resolved dead, pending index empty.
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 0), pending.pending_count());
@@ -622,11 +730,13 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         // Op 1: first dispatch.
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             6000,
             writes.data[0..writes.len],
@@ -637,7 +747,9 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         );
 
         // Op 2: second dispatch.
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             6001,
             writes.data[0..writes.len],
@@ -648,7 +760,9 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         );
 
         // Op 3: complete first dispatch.
-        wal.append_completion(
+        wt.append_completion(
+            &wal,
+            &marker,
             .worker_a,
             6002,
             writes.data[0..writes.len],
@@ -663,7 +777,7 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
     // Recover — only the second dispatch should be pending.
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
@@ -699,10 +813,12 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
 
     // Op 1 dispatches two workers.
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             7000,
             writes.data[0..writes.len],
@@ -714,7 +830,7 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
     }
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 2), pending.pending_count());
@@ -726,7 +842,9 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
         try testing.expectEqualSlices(u8, "second", second.args_slice()[sample_id_size..]);
 
         // The second one completes. The first is still owed.
-        wal.append_completion(
+        wt.append_completion(
+            &wal,
+            &marker,
             .process_image,
             7001,
             writes.data[0..writes.len],
@@ -739,7 +857,7 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
     }
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
@@ -752,7 +870,7 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
     }
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 0), pending.pending_count());
@@ -769,11 +887,13 @@ test "WAL: a dispatch made by a completion is recovered" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         // Op 1 dispatches a worker.
-        wal.append_writes(
+        wt.append_writes(
+            &wal,
+            &marker,
             .create_order,
             8000,
             writes.data[0..writes.len],
@@ -783,7 +903,9 @@ test "WAL: a dispatch made by a completion is recovered" {
             &scratch,
         );
         // Op 2 completes it, and its handler dispatches two more.
-        wal.append_completion(
+        wt.append_completion(
+            &wal,
+            &marker,
             .charge_payment,
             8001,
             writes.data[0..writes.len],
@@ -796,7 +918,7 @@ test "WAL: a dispatch made by a completion is recovered" {
     }
     {
         var pending = Wal.PendingIndex{};
-        var wal = try Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 2), pending.pending_count());
@@ -819,12 +941,32 @@ test "WAL: an entry whose reserved bytes are not zero ends the log" {
     var second_offset: u64 = 0;
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
-        wal.append_writes(.create_product, 9000, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            9000,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         second_offset = @intCast((try std.posix.fstat(wal.fd)).size);
-        wal.append_writes(.create_product, 9001, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            9001,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         try testing.expectEqual(@as(u64, 3), wal.op);
     }
 
@@ -850,7 +992,7 @@ test "WAL: an entry whose reserved bytes are not zero ends the log" {
     }
 
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 2), wal.op);
@@ -887,12 +1029,32 @@ test "WAL: a log in another format version is refused, not misread" {
     var scratch: [4096]u8 = undefined;
     var second_offset: u64 = 0;
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
-        wal.append_writes(.create_product, 9100, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            9100,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
         second_offset = @intCast((try std.posix.fstat(wal.fd)).size);
-        wal.append_writes(.create_product, 9101, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wt.append_writes(
+            &wal,
+            &marker,
+            .create_product,
+            9101,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            &scratch,
+        );
     }
     const version_offset = @offsetOf(wal_mod.EntryHeader, "version");
 
@@ -900,7 +1062,7 @@ test "WAL: a log in another format version is refused, not misread" {
     // ends before it.
     try entry_rewrite(second_offset, version_offset, wal_mod.format_version + 1);
     {
-        var wal = try Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null, marker.identity());
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 2), wal.op);
@@ -909,6 +1071,6 @@ test "WAL: a log in another format version is refused, not misread" {
     // A root of another version: the whole file is another version's.
     try entry_rewrite(0, version_offset, wal_mod.format_version + 1);
     const size_before = (try std.fs.cwd().statFile(test_path())).size;
-    try testing.expectError(error.NotALog, Wal.init(test_path(), null));
+    try testing.expectError(error.NotALog, Wal.init(test_path(), null, marker.identity()));
     try testing.expectEqual(size_before, (try std.fs.cwd().statFile(test_path())).size);
 }

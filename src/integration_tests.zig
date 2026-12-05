@@ -295,3 +295,82 @@ test "start: a file at the log's path that is not this server's log is refused, 
     const kept = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), wal_file, 4096);
     try std.testing.expectEqualStrings(contents, kept);
 }
+
+/// Start a server on `db` until it listens, then end it: the database
+/// and its log exist and belong together.
+fn database_begin(shell: *Shell, db: []const u8) !void {
+    var port_buffer: [6]u8 = undefined;
+    const spawned = try shell.spawn_server_read_port(
+        &port_buffer,
+        "{tiger_web} start --port=0 --db={db}",
+        .{ .tiger_web = tiger_web, .db = db },
+    );
+    var child = spawned.child;
+    _ = std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
+    _ = child.wait() catch {};
+}
+
+test "start: a log that is not this database's is refused, and both files are kept" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    const db_a = "./.zig-cache/tmp/tiger-web-int-lineage-a.db";
+    const db_b = "./.zig-cache/tmp/tiger-web-int-lineage-b.db";
+    const db_new = "./.zig-cache/tmp/tiger-web-int-lineage-new.db";
+    const cleanup = struct {
+        fn all() void {
+            inline for (.{ db_a, db_b, db_new }) |db| {
+                inline for (.{ "", "-wal", "-shm", ".wal" }) |suffix| {
+                    std.fs.cwd().deleteFile(db ++ suffix) catch {};
+                }
+            }
+        }
+    };
+    cleanup.all();
+    defer cleanup.all();
+
+    try database_begin(shell, db_a);
+    try database_begin(shell, db_b);
+    // Each starts again on its own files.
+    try database_begin(shell, db_a);
+
+    // The log of A beside the database of B.
+    const cwd = std.fs.cwd();
+    try cwd.copyFile(db_a ++ ".wal", cwd, db_b ++ ".wal", .{});
+    const log_a = try cwd.readFileAlloc(shell.arena.allocator(), db_a ++ ".wal", 4096);
+    {
+        const result = try shell.exec_raw(
+            "{tiger_web} start --port=0 --db={db}",
+            .{ .tiger_web = tiger_web, .db = db_b },
+        );
+        try std.testing.expect(result.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+        try std.testing.expect(
+            std.mem.indexOf(u8, result.stderr, "is the log of another database") != null,
+        );
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "panic") == null);
+        const kept = try cwd.readFileAlloc(shell.arena.allocator(), db_b ++ ".wal", 4096);
+        try std.testing.expectEqualSlices(u8, log_a, kept);
+    }
+
+    // The log of A beside a database that has never been a server's.
+    try cwd.copyFile(db_a ++ ".wal", cwd, db_new ++ ".wal", .{});
+    {
+        const result = try shell.exec_raw(
+            "{tiger_web} start --port=0 --db={db}",
+            .{ .tiger_web = tiger_web, .db = db_new },
+        );
+        try std.testing.expect(result.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "has never had") != null);
+        const kept = try cwd.readFileAlloc(shell.arena.allocator(), db_new ++ ".wal", 4096);
+        try std.testing.expectEqualSlices(u8, log_a, kept);
+    }
+
+    // Moving the wrong log away is the way out: B begins a new one.
+    try cwd.deleteFile(db_b ++ ".wal");
+    try database_begin(shell, db_b);
+}

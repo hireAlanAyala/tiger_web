@@ -45,6 +45,7 @@ const fuzzer_registry = @import("fuzzers.zig");
 const Fuzzers = .{
     .state_machine = @import("fuzz.zig"),
     .replay = @import("replay_fuzz.zig"),
+    .wal_recovery = @import("wal_recovery_fuzz.zig"),
     .message_bus = @import("message_bus_fuzz.zig"),
     .row_format = @import("row_format_fuzz.zig"),
     .worker_dispatch = @import("worker_dispatch_fuzz.zig"),
@@ -136,6 +137,7 @@ fn main_smoke(gpa: std.mem.Allocator) !void {
             .canary => continue,
             .state_machine => 10_000,
             .replay => 5_000,
+            .wal_recovery => 1_000,
             .message_bus => 10_000,
             .row_format => 10_000,
             .worker_dispatch => 10_000,

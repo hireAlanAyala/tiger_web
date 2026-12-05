@@ -125,18 +125,20 @@ fn verify(path: []const u8) void {
     var buf = alloc_entry_buf();
     defer free_entry_buf(buf);
 
-    // Verify root.
-    const root_hdr = read_header(fd, 0) orelse fatal_ret("cannot read root header");
-    const expected = Wal.root_entry();
-    if (root_hdr.checksum != expected.checksum) {
-        fatal("root checksum mismatch — WAL written by incompatible version");
-    }
+    // Verify root: it carries the lineage, the value this log shares
+    // with its database.
+    const lineage = Wal.root_read(fd) orelse
+        fatal_ret("no root entry of this format: not a log, or written by another version");
+    const root_hdr = Wal.root_entry(lineage).header;
+    stdout.print("lineage: {x:0>32}\n", .{lineage}) catch {};
 
     var prev_checksum = root_hdr.checksum;
     var prev_op: u64 = 0;
-    var offset: u64 = @sizeOf(EntryHeader); // skip root (header only, no writes)
+    var offset: u64 = root_hdr.entry_len; // skip root (no writes)
     var entries: u64 = 1;
     var errors: u64 = 0;
+    var gaps: u64 = 0;
+    var gap_ops: u64 = 0;
     var first_timestamp: i64 = 0;
     var last_timestamp: i64 = 0;
 
@@ -179,13 +181,23 @@ fn verify(path: []const u8) void {
             errors += 1;
         }
 
-        // Sequential op.
-        if (hdr.op != prev_op + 1) {
+        // Numbered upwards. A jump is a gap: entries the log could
+        // not take, or lost to a machine failure. The server reports
+        // the same at every start. It is said, and is not an error of
+        // the file: what the file holds is intact.
+        if (hdr.op <= prev_op) {
             stdout.print(
-                "error: op not sequential at offset {d}: got {d}, expected {d}\n",
-                .{ offset, hdr.op, prev_op + 1 },
+                "error: op not above the one before at offset {d}: got {d} after {d}\n",
+                .{ offset, hdr.op, prev_op },
             ) catch {};
             errors += 1;
+        } else if (hdr.op != prev_op + 1) {
+            stdout.print("gap: ops {d} to {d} are not in the log\n", .{
+                prev_op + 1,
+                hdr.op - 1,
+            }) catch {};
+            gaps += 1;
+            gap_ops += hdr.op - prev_op - 1;
         }
 
         if (first_timestamp == 0) first_timestamp = hdr.timestamp;
@@ -199,6 +211,9 @@ fn verify(path: []const u8) void {
 
     if (errors == 0) {
         stdout.print("OK: {d} entries, ops 0..{d}\n", .{ entries, prev_op }) catch {};
+        if (gaps > 0) {
+            stdout.print("    {d} gaps: {d} ops are not in the log\n", .{ gaps, gap_ops }) catch {};
+        }
         if (first_timestamp != 0) {
             stdout.print(
                 "    timestamps: {d} .. {d}\n",
@@ -296,13 +311,15 @@ fn inspect(args: InspectArgs) void {
     // Worker summary — rebuild pending index from the WAL and display.
     if (args.workers) {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(to_sentinel(args.path), &pending) catch |err| switch (err) {
+        // Read only: this tool has no database, so it cannot know
+        // which entries committed, and it changes nothing. A server
+        // starting on this log may hold fewer dispatches pending.
+        _ = Wal.inspect(to_sentinel(args.path), &pending) catch |err| switch (err) {
             error.NotALog => {
                 stdout.print("{s}: not a write-ahead log\n", .{args.path}) catch {};
                 return;
             },
         };
-        wal.deinit();
 
         stdout.print("\n--- Worker dispatches ---\n", .{}) catch {};
         if (pending.pending_count() == 0) {
