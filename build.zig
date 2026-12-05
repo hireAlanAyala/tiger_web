@@ -423,18 +423,12 @@ pub fn build(b: *std.Build) void {
     // doesn't have to refactor module ownership. Built with focus_options
     // because focus is its only consumer pre-merge; will rebuild with
     // unified options post-merge if needed.
-    const tiger_web_module = b.createModule(.{
-        .root_source_file = b.path("src/tiger_web.zig"),
+    const tiger_web_module = tiger_web_module_create(b, .{
         .target = target,
         .optimize = optimize,
+        .stdx_module = stdx_module,
+        .build_options = focus_options,
     });
-    tiger_web_module.addImport("stdx", stdx_module);
-    tiger_web_module.addOptions("build_options", focus_options);
-    // tiger_web re-exports storage.zig which @cImports sqlite3_zig.h;
-    // the module compiles separately from its consumers so it needs
-    // its own include path + libc link.
-    tiger_web_module.addIncludePath(b.path("src/vendor/sqlite3"));
-    tiger_web_module.link_libc = true;
 
     // --- Artifacts ---
     //
@@ -585,6 +579,35 @@ pub fn build(b: *std.Build) void {
 // centralize C linking either.
 // =====================================================================
 
+/// The framework as a module, for one binary. A module per binary
+/// because the build options differ between binaries. Imports itself
+/// by its own name, so that a file reached both as part of the module
+/// and from a binary's root (`main.zig`) says the same thing in both.
+fn tiger_web_module_create(
+    b: *std.Build,
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
+    },
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/tiger_web.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    module.addImport("stdx", options.stdx_module);
+    module.addOptions("build_options", options.build_options);
+    module.addImport("tiger_web", module);
+    // The module holds storage.zig, which @cImports sqlite3_zig.h. It
+    // compiles separately from its consumers, so it needs its own
+    // include path and libc link.
+    module.addIncludePath(b.path("src/vendor/sqlite3"));
+    module.link_libc = true;
+    return module;
+}
+
 /// Main tiger-web binary + populates `install` and `run` steps.
 fn build_tiger_web(
     b: *std.Build,
@@ -598,12 +621,16 @@ fn build_tiger_web(
 ) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = "tiger-web",
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path("src/tiger_web_main.zig"),
         .target = options.target,
         .optimize = options.optimize,
     });
-    exe.root_module.addImport("stdx", options.stdx_module);
-    exe.root_module.addOptions("build_options", options.build_options);
+    exe.root_module.addImport("tiger_web", tiger_web_module_create(b, .{
+        .target = options.target,
+        .optimize = options.optimize,
+        .stdx_module = options.stdx_module,
+        .build_options = options.build_options,
+    }));
     link_sqlite(exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
@@ -630,12 +657,16 @@ fn build_check(
 ) void {
     const check_exe = b.addExecutable(.{
         .name = "tiger-web-check",
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path("src/tiger_web_main.zig"),
         .target = options.target,
         .optimize = options.optimize,
     });
-    check_exe.root_module.addImport("stdx", options.stdx_module);
-    check_exe.root_module.addOptions("build_options", options.build_options);
+    check_exe.root_module.addImport("tiger_web", tiger_web_module_create(b, .{
+        .target = options.target,
+        .optimize = options.optimize,
+        .stdx_module = options.stdx_module,
+        .build_options = options.build_options,
+    }));
     link_sqlite(check_exe);
     steps.check.dependOn(&check_exe.step);
 }

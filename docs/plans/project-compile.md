@@ -795,6 +795,23 @@ ships that a later step is known to replace.
   - [ ] **5a. Binary and test roots import `tiger_web` by name.** One
     root at a time; the hub exports what each needs. No behaviour
     change.
+    - [x] The server binary: its root is `src/tiger_web_main.zig`, a
+      few lines; `main.zig` is in the module. `build.zig` makes the
+      module per binary (`tiger_web_module_create`), since build
+      options differ.
+    - [ ] `replay`, `sim`, `sim_sidecar`, `fuzz_tests`, the benchmarks
+      that reach the app, `zig_sidecar`.
+    - [ ] The unit tests. Today `zig build unit-test` runs about thirty
+      test binaries, each rooted at one source file (`storage.zig`,
+      `app.zig`, ...), 1811 tests counting each once per binary that
+      reaches it. A file that is a test root and also in the module is
+      in two modules (rule 2), so the files that reach the app become
+      one test binary rooted at the module (the aggregator,
+      `tiger_unit_tests.zig`, already lists them). The count will
+      fall because the repeats go; check instead that every `test`
+      declaration still runs once. Before: `test` 265, `test-sidecar`
+      279 and 1 skipped; those also fall to the tests in their own
+      root file, the rest being repeats of unit tests.
   - [ ] **5b. The shop becomes the `project` module.** Its files
     import `tiger_web`; the framework imports `project`. `app.zig`
     keeps only what holds for any project.
