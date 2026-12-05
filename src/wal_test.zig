@@ -9,7 +9,7 @@ const checksum = @import("framework/checksum.zig").checksum;
 /// The log and the pending index are the framework's and take any
 /// project's operations. These are this file's own: two that dispatch,
 /// and the workers they name.
-const Operation = enum(u8) {
+const Operation = enum(u16) {
     root = 0,
     create_product = 1,
     create_order = 2,
@@ -17,7 +17,8 @@ const Operation = enum(u8) {
     process_image = 4,
     slow_worker = 5,
     worker_a = 6,
-    worker_b = 7,
+    /// Past one byte: an operation's number is two.
+    worker_b = 300,
 
     pub fn from_string(name: []const u8) ?Operation {
         return std.meta.stringToEnum(Operation, name);
@@ -610,6 +611,7 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         const found = pending.find(.{ .op = 2, .index = 0 });
         try testing.expect(found != null);
         try testing.expectEqualSlices(u8, "worker_b", found.?.name_slice());
+        try testing.expectEqual(@as(u16, 300), found.?.operation);
     }
 }
 
@@ -793,4 +795,60 @@ test "WAL: an entry whose reserved bytes are not zero ends the log" {
 
         try testing.expectEqual(@as(u64, 2), wal.op);
     }
+}
+
+/// Change one header byte of the entry at `offset` and give the entry
+/// a checksum that matches: not damage, but an entry this version did
+/// not write.
+fn entry_rewrite(offset: u64, field_offset: usize, value: u8) !void {
+    const file = try std.fs.cwd().openFileZ(test_path(), .{ .mode = .read_write });
+    defer file.close();
+
+    var entry: [4096]u8 align(@alignOf(wal_mod.EntryHeader)) = undefined;
+    const size = try file.pread(&entry, offset);
+    const hdr: *wal_mod.EntryHeader = @ptrCast(&entry);
+    assert(hdr.entry_len <= size);
+    const bytes = entry[0..hdr.entry_len];
+    assert(hdr.valid_checksum(bytes));
+
+    assert(bytes[field_offset] != value);
+    bytes[field_offset] = value;
+    const checksum_offset = @offsetOf(wal_mod.EntryHeader, "checksum") + @sizeOf(u128);
+    hdr.checksum = checksum(bytes[checksum_offset..]);
+    assert(hdr.valid_checksum(bytes));
+    try file.pwriteAll(bytes, offset);
+}
+
+test "WAL: a log in another format version is refused, not misread" {
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    var scratch: [4096]u8 = undefined;
+    var second_offset: u64 = 0;
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        wal.append_writes(.create_product, 9100, writes.data[0..writes.len], 1, "", 0, &scratch);
+        second_offset = @intCast((try std.posix.fstat(wal.fd)).size);
+        wal.append_writes(.create_product, 9101, writes.data[0..writes.len], 1, "", 0, &scratch);
+    }
+    const version_offset = @offsetOf(wal_mod.EntryHeader, "version");
+
+    // An entry of another version after this version's root: the log
+    // ends before it.
+    try entry_rewrite(second_offset, version_offset, wal_mod.format_version + 1);
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u64, 2), wal.op);
+    }
+
+    // A root of another version: the whole file is another version's.
+    try entry_rewrite(0, version_offset, wal_mod.format_version + 1);
+    const size_before = (try std.fs.cwd().statFile(test_path())).size;
+    try testing.expectError(error.NotALog, Wal.init(test_path(), null));
+    try testing.expectEqual(size_before, (try std.fs.cwd().statFile(test_path())).size);
 }

@@ -227,10 +227,10 @@ fn build_minimal_result(name: []const u8, _: []const u8) MinimalResult {
         pos += html.len;
     } else if (std.mem.eql(u8, name, "route_prefetch")) {
         // Minimal route result:
-        // [operation: u8][id: 16 bytes][body_len: u16 BE]
+        // [operation: u16 BE][id: 16 bytes][body_len: u16 BE]
         // [query_count: u8][key_count: u8]
-        buf[pos] = 1;
-        pos += 1; // operation value (any non-zero)
+        std.mem.writeInt(u16, buf[pos..][0..2], 1, .big);
+        pos += 2; // operation value (any non-zero)
         @memset(buf[pos..][0..16], 0);
         pos += 16; // id = zero
         std.mem.writeInt(u16, buf[pos..][0..2], 2, .big);

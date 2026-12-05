@@ -162,7 +162,8 @@ is checked in and:
 - Only grows. A number is never reused; an operation whose handlers are
   deleted stays in the registry and the enum, with no route and no
   handler, so it can never be dispatched. A rename is a new operation.
-- New operations are numbered in name order. The 256th is an error.
+- New operations are numbered in name order. A number is two bytes
+  (65,535 operations); one more is an error.
 - A registry that cannot be read or is inconsistent is an error. Only a
   file that does not exist means "new project".
 - `tiger-web build --check` fails if a build would change it.
@@ -283,7 +284,6 @@ design:
   the SHA extensions) and buys a server that runs on any machine of the
   last ten years. Not changed without the owner: it is a performance
   trade.
-- **255 operations for the life of a project,** deleted ones included.
 - **`dev` loses requests in flight on a rebuild,** and the port is
   closed for a moment between the two servers.
 - **A change to `schema.sql` needs `dev` restarted.**

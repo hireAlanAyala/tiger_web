@@ -352,11 +352,12 @@ Each has a recommendation; none blocks the worker work.
    does, and pin glibc to an old version; a server that runs everywhere
    it is copied is worth 6 µs. Offer `-Dcpu=native` for those who
    build where they run.*
-2. **255 operations for the life of a project, deleted ones included.**
-   The number is one byte in the log entry, the message and the wire
-   frames. Widening is a format change in three languages and costs
-   least before the first release. *Recommendation: two bytes, as its
-   own commit, before the worker wire changes (worker-sdk step 5).*
+2. ~~255 operations for the life of a project, deleted ones
+   included.~~ **Done** (2026-12-05): an operation's number is two
+   bytes in the log entry, the message, the frames and the registry
+   checksum (protocol version 5). Taken before the worker wire changes
+   so that the frames change once. The log header got a format version
+   with it, so a log in another layout is refused and not misread.
 3. ~~Should a log remember which operation list wrote it?~~ **No**
    (2026-12-05, checked against the code). Nothing the server reads
    back from the log depends on an operation's number: an entry holds

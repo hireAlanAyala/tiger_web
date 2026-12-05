@@ -88,7 +88,7 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
     return { payload, dv: new DataView(payload.buffer, payload.byteOffset, payload.byteLength) };
   }
 
-  // Frame 0: CALL — request_id=1, name="prefetch", args=[op=0x14, id=0x01..0x10]
+  // Frame 0: CALL — request_id=1, name="prefetch", args=[op=0x0114 BE, id=0x01..0x10]
   {
     const { payload, dv: fdv } = readFrame();
     assertEq(payload[0], 0x10, "CALL: tag");
@@ -98,8 +98,8 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
     const name = new TextDecoder().decode(payload.subarray(11, 11 + nameLen));
     assertEq(name, "prefetch", "CALL: name");
     const args = payload.subarray(11 + nameLen);
-    assertEq(args[0], 0x14, "CALL: args op");
-    for (let i = 0; i < 16; i++) assertEq(args[1 + i], i + 1, `CALL: id byte ${i}`);
+    assertEq((args[0] << 8) | args[1], 0x0114, "CALL: args op");
+    for (let i = 0; i < 16; i++) assertEq(args[2 + i], i + 1, `CALL: id byte ${i}`);
     passed++;
     console.log("  CALL frame: OK");
   }

@@ -24,7 +24,7 @@ const Wal = wal_mod.WalType(Operation);
 /// The log takes any project's operations. These are the fuzzer's own:
 /// operations that write (and may dispatch), and the one worker their
 /// dispatches name.
-const Operation = enum(u8) {
+const Operation = enum(u16) {
     root = 0,
     write_a = 1,
     write_b = 2,

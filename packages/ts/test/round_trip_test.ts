@@ -164,8 +164,8 @@ let passed = 0;
   try { registryChecksum({ a: 1, b: 1 }); } catch { threw = true; }
   assert(threw, "duplicate value throws");
   threw = false;
-  try { registryChecksum({ a: 256 }); } catch { threw = true; }
-  assert(threw, "value past u8 throws");
+  try { registryChecksum({ a: 65536 }); } catch { threw = true; }
+  assert(threw, "value past u16 throws");
 
   passed++;
   console.log("  Registry checksum vector: OK");

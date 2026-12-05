@@ -345,7 +345,7 @@ function prefetchResult(
     }
   }
 
-  // Build result: [operation:1][id:16 LE][body_len:2 BE][body_json]
+  // Build result: [operation:2 BE][id:16 LE][body_len:2 BE][body_json]
   //   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
   //   [key_count:1][keys: [key_len:1][key_bytes]...[mode:1]]
   const opValue = (OperationValues as any)[matchedOp];
@@ -360,7 +360,7 @@ function prefetchResult(
   let rpos = 0;
 
   // Operation + id
-  buf[rpos] = opValue; rpos += 1;
+  bufDv.setUint16(rpos, opValue, false); rpos += 2;
   for (let i = 0; i < 16; i++) {
     buf[rpos + i] = parseInt(idHex.substr((15 - i) * 2, 2), 16);
   }
@@ -456,10 +456,10 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
-  // Parse: [operation:1][id:16 LE][route_len:2 BE][method:1][path]
+  // Parse: [operation:2 BE][id:16 LE][route_len:2 BE][method:1][path]
   //   [params_len:2 BE][params][body_len:2 BE][body]
   //   [row_set_count:1][row_sets...]
-  const opValue = args[pos]; pos += 1;
+  const opValue = dv.getUint16(pos, false); pos += 2;
   const opName = reverseOpMap[opValue];
   if (!opName) {
     console.error(`[1rt] unknown opValue=${opValue} args.len=${args.length}`);

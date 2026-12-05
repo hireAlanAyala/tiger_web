@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
+const protocol = @import("protocol.zig");
 
 /// Session action — set by handle (verify_login_code, logout).
 pub const SessionAction = enum { none, set_authenticated, clear };
@@ -67,7 +68,7 @@ pub fn MessageType(
         operation: Operation,
         credential: [credential_max]u8,
         credential_len: u8,
-        reserved: [13]u8,
+        reserved: [12]u8,
         body: [body_max]u8,
 
         pub const credential_max = 97; // auth.cookie_value_max
@@ -86,6 +87,8 @@ pub fn MessageType(
 
         comptime {
             assert(stdx.no_padding(Message));
+            // An operation is two bytes wherever it is stored.
+            assert(@sizeOf(Operation) == @sizeOf(protocol.OperationValue));
             assert(body_offset == 144);
             assert(@sizeOf(Message) == body_offset + body_max);
             assert(body_max > 0);
@@ -147,7 +150,7 @@ test "MessageType: a project's own operations, body limit and body types" {
     // Not the reference app: two operations, one native handler with a
     // 32-byte body, one operation the sidecar handles.
     const Entry = extern struct { key: u128, value: u128 };
-    const Operation = enum(u8) { root = 0, put = 1, get = 2 };
+    const Operation = enum(u16) { root = 0, put = 1, get = 2 };
     const handler_imports = struct {
         pub const put = struct {
             pub const Context = struct {

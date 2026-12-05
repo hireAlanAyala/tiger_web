@@ -1,5 +1,5 @@
 {
-  "canonical_form": "CRC32 over [value: u8][name_len: u8][name] per operation, ascending value",
+  "canonical_form": "CRC32 over [value: u16 BE][name_len: u8][name] per operation, ascending value",
   "entries": [
     {"name": "root", "value": 0},
     {"name": "create_product", "value": 1},
@@ -32,6 +32,6 @@
     {"name": "list_items", "value": 28},
     {"name": "create_item", "value": 29}
   ],
-  "checksum": 3010595093,
-  "checksum_hex": "0xb3720915"
+  "checksum": 2019913035,
+  "checksum_hex": "0x78656d4b"
 }

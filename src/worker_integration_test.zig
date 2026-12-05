@@ -20,7 +20,7 @@ const Wal = wal_mod.WalType(Operation);
 /// The log and the pending index are the framework's and take any
 /// project's operations. These are this file's own: two that dispatch,
 /// and the workers they name.
-const Operation = enum(u8) {
+const Operation = enum(u16) {
     root = 0,
     create_product = 1,
     create_order = 2,

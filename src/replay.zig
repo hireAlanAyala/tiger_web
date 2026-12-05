@@ -532,8 +532,8 @@ fn read_header(fd: std.posix.fd_t, offset: u64) ?EntryHeader {
     return hdr.*;
 }
 
-fn op_name_or_unknown(op_byte: u8) []const u8 {
-    return if (std.meta.intToEnum(message.Operation, op_byte)) |op|
+fn op_name_or_unknown(operation: u16) []const u8 {
+    return if (std.meta.intToEnum(message.Operation, operation)) |op|
         @tagName(op)
     else |_|
         "unknown";

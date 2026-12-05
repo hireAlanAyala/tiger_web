@@ -143,12 +143,12 @@ export function buildReadyFrame(buf: Uint8Array, registryChecksumValue: number):
 }
 
 /**
- * Checksum of an operation registry (name → u8 value), sent in READY.
+ * Checksum of an operation registry (name → u16 value), sent in READY.
  * The server refuses a sidecar whose registry differs from the one it
  * was compiled with, because operations cross the wire as bare numbers.
  *
  * Canonical form, matching protocol.zig registry_checksum: CRC32 over
- * [value: u8][name_len: u8][name] per operation, in ascending value
+ * [value: u16 BE][name_len: u8][name] per operation, in ascending value
  * order. Throws on a registry the server could not have: these are
  * build errors, not something to send and be refused for.
  */
@@ -158,8 +158,8 @@ export function registryChecksum(operationValues: Record<string, number>): numbe
   const parts: Uint8Array[] = [];
   let valuePrevious = -1;
   for (const [name, value] of entries) {
-    if (!Number.isInteger(value) || value < 0 || value > 255) {
-      throw new RangeError(\`operation '\${name}' has value \${value}, not a u8\`);
+    if (!Number.isInteger(value) || value < 0 || value > 65535) {
+      throw new RangeError(\`operation '\${name}' has value \${value}, not a u16\`);
     }
     if (value === valuePrevious) {
       throw new RangeError(\`operation value \${value} is assigned twice\`);
@@ -169,7 +169,7 @@ export function registryChecksum(operationValues: Record<string, number>): numbe
     if (nameBytes.length === 0 || nameBytes.length > 255) {
       throw new RangeError(\`operation name '\${name}' must be 1..255 bytes\`);
     }
-    parts.push(Uint8Array.of(value, nameBytes.length), nameBytes);
+    parts.push(Uint8Array.of(value >>> 8, value & 0xff, nameBytes.length), nameBytes);
   }
   return crc32(Buffer.concat(parts)) >>> 0;
 }

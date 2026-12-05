@@ -32,12 +32,13 @@
 //!   [i64 timestamp]       wall clock from set_time()
 //!   [u64 completes_op]    dispatch op this entry resolves (0 = none)
 //!   [u32 entry_len]       total bytes including this header
-//!   [u8 operation]        Operation enum value
+//!   [u16 operation]       Operation enum value
 //!   [u8 write_count]      number of SQL write statements
 //!   [u8 dispatch_count]   number of worker dispatch entries
 //!   [u8 entry_flags]      0=normal, 1=completion, 2=dead_dispatch
 //!   [u8 completes_index]  with completes_op: which of that entry's dispatches
-//!   [15 bytes reserved]   zero
+//!   [u8 version]          `format_version`, in every entry
+//!   [13 bytes reserved]   zero
 //!
 //! Body: variable-size, two sections in order.
 //!   [writes...]           write_count × { u16 sql_len, sql, u8 param_count, params }
@@ -81,6 +82,7 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const cs = @import("checksum.zig");
 const pd = @import("pending_dispatch.zig");
+const protocol = @import("protocol.zig");
 const constants = @import("constants.zig");
 
 const log = std.log.scoped(.wal);
@@ -99,6 +101,12 @@ pub const EntryFlags = enum(u8) {
     dead_dispatch = 2, // deadline expiry (references dispatch via completes_op)
 };
 
+/// The layout of an entry: this header and the two body sections. It
+/// changes whenever a byte of either means something else. Version 1
+/// is the first to be numbered: the 80-byte header with a two-byte
+/// operation.
+pub const format_version: u8 = 1;
+
 /// WAL entry header. Extern struct, largest-alignment-first to avoid padding.
 /// 80 bytes: all fields packed, no tail padding.
 pub const EntryHeader = extern struct {
@@ -108,20 +116,27 @@ pub const EntryHeader = extern struct {
     timestamp: i64, // 8 bytes, @40
     completes_op: u64, // 8 bytes, @48 — dispatch op this entry resolves (0 = none)
     entry_len: u32, // 4 bytes, @56
-    operation: u8, // 1 byte, @60
-    write_count: u8, // 1 byte, @61
-    dispatch_count: u8 = 0, // 1 byte, @62 — number of worker dispatch entries
-    entry_flags: EntryFlags = .normal, // 1 byte, @63
+    operation: protocol.OperationValue, // 2 bytes, @60
+    write_count: u8, // 1 byte, @62
+    dispatch_count: u8 = 0, // 1 byte, @63 — number of worker dispatch entries
+    entry_flags: EntryFlags = .normal, // 1 byte, @64
     /// With `completes_op`: which of that entry's dispatches this
     /// entry resolves. Zero in a normal entry.
-    completes_index: u8 = 0, // 1 byte, @64
+    completes_index: u8 = 0, // 1 byte, @65
+    /// `format_version`. The root entry carries it too, so a log in
+    /// another version's layout does not begin with this version's
+    /// root and is refused whole (`error.NotALog`), not misread.
+    version: u8 = format_version, // 1 byte, @66
     /// Zero. Room for the header to grow without moving a field.
-    reserved: [15]u8 = [_]u8{0} ** 15, // 15 bytes, @65
+    reserved: [13]u8 = [_]u8{0} ** 13, // 13 bytes, @67
 
     comptime {
-        // Fields: 16+16+8+8+8+4+1+1+1+1+1+15 = 80 bytes, no tail padding.
+        // Fields: 16+16+8+8+8+4+2+1+1+1+1+1+13 = 80 bytes, no tail padding.
         assert(@sizeOf(EntryHeader) == 80);
-        assert(@offsetOf(EntryHeader, "completes_index") == 64);
+        assert(@offsetOf(EntryHeader, "operation") == 60);
+        assert(@offsetOf(EntryHeader, "completes_index") == 65);
+        assert(@offsetOf(EntryHeader, "version") == 66);
+        assert(@offsetOf(EntryHeader, "reserved") == 67);
         assert(stdx.no_padding(EntryHeader));
     }
 
@@ -142,6 +157,11 @@ pub const EntryHeader = extern struct {
 };
 
 pub fn WalType(comptime Operation: type) type {
+    comptime {
+        // An entry stores the operation's number in a field of this
+        // width; a narrower enum would be stored as if it were this.
+        assert(@typeInfo(Operation).@"enum".tag_type == protocol.OperationValue);
+    }
     return struct {
         const Wal = @This();
         fd: std.posix.fd_t,
@@ -172,6 +192,10 @@ pub fn WalType(comptime Operation: type) type {
         }
 
         pub const PendingIndex = pd.PendingIndexType(constants.in_flight_workers_max);
+
+        /// The format this log reads and writes, for whoever reports
+        /// `error.NotALog`.
+        pub const entry_format_version = format_version;
 
         /// Static recovery buffer — avoids heap allocation during init.
         /// Sized to entry_max (256KB). Used only during recovery scan.
@@ -353,6 +377,7 @@ pub fn WalType(comptime Operation: type) type {
                 // Written as zero by every version that writes this
                 // header; anything else was not written by one.
                 if (!stdx.zeroed(&hdr.reserved)) break;
+                if (hdr.version != format_version) break;
 
                 // Pair-assertion (read side): every accepted entry has a
                 // non-zero checksum, anchoring the chain. Matches the

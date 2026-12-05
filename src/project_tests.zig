@@ -84,6 +84,45 @@ const archive_item_source =
     \\
 ;
 
+/// A handler whose prefetch parameter the server cannot work out from
+/// the request (it is built in the handler), so the operation takes
+/// two round trips: the sidecar answers the first with the operation
+/// and the query to run. Nothing else here sends that answer from the
+/// real sidecar.
+const find_item_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\
+    \\// [route] .find_item
+    \\// match GET /find
+    \\// query q
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const q = req.params.q || "";
+    \\  if (q.length === 0) return null;
+    \\  return { id: "0".repeat(32), body: { query: q } };
+    \\}
+    \\
+    \\// [prefetch] .find_item
+    \\export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  const q = String(msg.body.query || "");
+    \\  const sql = "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10";
+    \\  const found = await db.queryAll(sql, `%${q}%`);
+    \\  return { found };
+    \\}
+    \\
+    \\// [handle] .find_item
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .find_item
+    \\export function render(ctx: RenderContext): string {
+    \\  const found = (ctx.prefetched.found as { name: string }[] | null) || [];
+    \\  return `<p>found=${found.map((item) => item.name).join(",")}</p>`;
+    \\}
+    \\
+;
+
 /// A handler added while `dev` runs: a new operation and route, which
 /// are compiled into the server.
 const ping_source =
@@ -144,6 +183,18 @@ test "scaffolded project: its own operations are executed and recorded" {
     const list_one = try dev.request(.GET, "/", null);
     try std.testing.expectEqual(std.http.Status.ok, list_one.status);
     try std.testing.expect(std.mem.indexOf(u8, list_one.body, item_name) != null);
+
+    // An operation that takes two round trips: the sidecar says which
+    // operation the request is and what to read for it.
+    const generated = try std.fs.cwd().readFileAlloc(
+        shell.arena.allocator(),
+        try shell.fmt("{s}/tigerweb/project.generated.zig", .{project}),
+        1024 * 1024,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .find_item") != null);
+    const found = try dev.request(.GET, "/find?q=test-it", null);
+    try std.testing.expectEqual(std.http.Status.ok, found.status);
+    try std.testing.expect(std.mem.indexOf(u8, found.body, "found=" ++ item_name) != null);
 
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
@@ -383,6 +434,7 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     defer dir.close();
 
     try dir.writeFile(.{ .sub_path = "src/archive_item.ts", .data = archive_item_source });
+    try dir.writeFile(.{ .sub_path = "src/find_item.ts", .data = find_item_source });
 
     try shell.pushd(project);
     defer shell.popd();
@@ -633,17 +685,17 @@ const ProjectServer = struct {
 };
 
 /// The number the project's registry assigned to an operation.
-fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u8 {
+fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u16 {
     const arena = shell.arena.allocator();
     const path = try shell.fmt("{s}/tigerweb/operations.json", .{project});
     const text = try std.fs.cwd().readFileAlloc(arena, path, 64 * 1024);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     const value = parsed.object.get(operation) orelse return error.OperationNotInRegistry;
-    return std.math.cast(u8, value.integer) orelse error.OperationValueOutOfRange;
+    return std.math.cast(u16, value.integer) orelse error.OperationValueOutOfRange;
 }
 
 /// How many WAL entries record `operation` with exactly one SQL write.
-fn wal_entries_count(shell: *Shell, project: []const u8, operation: u8) !u32 {
+fn wal_entries_count(shell: *Shell, project: []const u8, operation: u16) !u32 {
     assert(operation != 0); // 0 is the root entry.
     const path = try shell.fmt("{s}/tiger_web.db.wal", .{project});
     const bytes = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, wal_size_max);

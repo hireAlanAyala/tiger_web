@@ -11,7 +11,7 @@ pub const Status = project.Status;
 
 /// Maps an exhaustive enum value from an enum type that might potentially start with a non-zero
 /// value or be sparse to a continuous index that fits within enum_count().
-fn index_from_enum(enum_tag: anytype) u8 {
+fn index_from_enum(enum_tag: anytype) u16 {
     const type_info = @typeInfo(@TypeOf(enum_tag));
     assert(type_info == .@"enum" or type_info == .@"union");
 
@@ -29,7 +29,7 @@ fn index_from_enum(enum_tag: anytype) u8 {
 }
 
 /// Returns the count of an exhaustive enum.
-fn enum_count(EnumOrUnion: type) u8 {
+fn enum_count(EnumOrUnion: type) u16 {
     const type_info = @typeInfo(EnumOrUnion);
     assert(type_info == .@"enum" or type_info == .@"union");
 
@@ -74,7 +74,8 @@ pub const Event = union(enum) {
     pipeline_stage: struct {
         stage: Stage,
         slot: u8,
-        op: ?u8 = null, // null at .route (operation unknown); raw Operation enum value
+        // Null at .route (operation unknown); raw Operation enum value.
+        op: ?u16 = null,
     },
 
     // Sidecar CALL→RESULT — one span per round-trip

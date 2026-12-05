@@ -312,10 +312,11 @@ const SimSidecar = struct {
 
         if (std.mem.eql(u8, name, "handle_render")) {
             // 1-RT combined: [status][session][writes][dispatches][html]
-            // Args start with the operation byte. A completion is a
-            // CALL for a worker's operation.
-            assert(args.len >= 1);
-            const operation: App.Operation = @enumFromInt(args[0]);
+            // Args start with the operation. A completion is a CALL
+            // for a worker's operation.
+            assert(args.len >= 2);
+            const operation: App.Operation =
+                @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
             const is_completion = operation.is_worker();
             if (is_completion) {
                 if (self.completion_calls_processed < self.completion_operations.len) {
@@ -419,21 +420,29 @@ const SimSidecar = struct {
         self.calls_processed += 1;
     }
 
+    /// Where the route section's method byte is in handle_render args:
+    /// after the operation, the id and the section's length.
+    const route_at = 2 + 16 + 2;
+
+    fn route_len_read(args: []const u8) u16 {
+        return std.mem.readInt(u16, args[route_at - 2 ..][0..2], .big);
+    }
+
     /// The route section of handle_render args:
-    ///   [operation: u8][id: 16 bytes LE][route_len: u16 BE]
+    ///   [operation: u16 BE][id: 16 bytes LE][route_len: u16 BE]
     ///   [method: u8][path: route_len - 1 bytes]
     /// Null when route_len is 0.
     fn route_section(args: []const u8) ?RouteSeen {
-        assert(args.len >= 1 + 16 + 2);
-        const route_len = std.mem.readInt(u16, args[17..19], .big);
+        assert(args.len >= route_at);
+        const route_len = route_len_read(args);
         if (route_len == 0) return null;
         assert(route_len >= 2); // Method and a path of at least "/".
-        assert(args.len >= 19 + route_len);
-        const path = args[20..][0 .. route_len - 1];
+        assert(args.len >= route_at + route_len);
+        const path = args[route_at + 1 ..][0 .. route_len - 1];
         assert(path[0] == '/');
         const params = handle_render_params(args);
         var seen: RouteSeen = .{
-            .method = @enumFromInt(args[19]),
+            .method = @enumFromInt(args[route_at]),
             .path_buf = undefined,
             .path_len = @intCast(path.len),
             .params_buf = undefined,
@@ -447,8 +456,8 @@ const SimSidecar = struct {
     /// The query parameters of handle_render args, after the route
     /// section: what the server gave its own prefetch queries.
     fn handle_render_params(args: []const u8) []const u8 {
-        const route_len = std.mem.readInt(u16, args[17..19], .big);
-        const params_at = 19 + route_len;
+        const route_len = route_len_read(args);
+        const params_at = route_at + route_len;
         const params_len = std.mem.readInt(u16, args[params_at..][0..2], .big);
         if (route_len == 0) assert(params_len == 0);
         if (route_len > 0) assert(params_len > 0);
@@ -457,14 +466,14 @@ const SimSidecar = struct {
 
     /// The request body of handle_render args, after the parameters.
     fn handle_render_body(args: []const u8) []const u8 {
-        const route_len = std.mem.readInt(u16, args[17..19], .big);
-        const body_at = 19 + route_len + 2 + handle_render_params(args).len;
+        const route_len = route_len_read(args);
+        const body_at = route_at + route_len + 2 + handle_render_params(args).len;
         const body_len = std.mem.readInt(u16, args[body_at..][0..2], .big);
         return args[body_at + 2 ..][0..body_len];
     }
 
     /// Build route RESULT data matching parse_route_prefetch_result:
-    ///   [operation: u8][id: 16 bytes LE][body_len: u16 BE][body]
+    ///   [operation: u16 BE][id: 16 bytes LE][body_len: u16 BE][body]
     ///   [query_count: u8 = 0][key_count: u8 = 0] — sim has no prefetch SQL
     fn build_route_result(
         buf: []u8,
@@ -486,8 +495,8 @@ const SimSidecar = struct {
                 .list_products;
 
         var pos: usize = 0;
-        buf[pos] = @intFromEnum(op);
-        pos += 1;
+        std.mem.writeInt(protocol.OperationValue, buf[pos..][0..2], @intFromEnum(op), .big);
+        pos += 2;
         @memset(buf[pos..][0..16], 0); // zero UUID
         pos += 16;
         // body_len prefix — parse_route_prefetch_result reads this.

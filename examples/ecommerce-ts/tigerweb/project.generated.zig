@@ -10,7 +10,7 @@ const std = @import("std");
 /// its operation on the wire and in every WAL entry, so it never
 /// changes and is never given to another name. New operations are
 /// assigned the next value by the scanner.
-pub const Operation = enum(u8) {
+pub const Operation = enum(u16) {
     root = 0,
     create_product = 1,
     get_product = 2,
@@ -156,7 +156,7 @@ pub const Status = enum(u8) {
 /// operations.json. A sidecar reports the checksum of its registry
 /// in READY and the server refuses a different one. protocol.zig
 /// asserts at comptime that this equals the enum's own checksum.
-pub const registry_checksum: u32 = 0xb3720915;
+pub const registry_checksum: u32 = 0x78656d4b;
 
 /// The routes, from the handlers' `// match` directives, most specific
 /// pattern first. `Route` is the framework's route type for this

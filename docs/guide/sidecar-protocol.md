@@ -41,17 +41,17 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE]
 ```
 
-- `version` is `protocol_version` (3).
+- `version` is `protocol_version` (5).
 - `registry_checksum` identifies the operation registry
   (`tigerweb/operations.json`) the sidecar was built from. Operations
-  cross the wire as `u8` values, so a sidecar built from a different
+  cross the wire as bare `u16` values, so a sidecar built from a different
   registry than the server binary would have every operation misread.
 
 `registry_checksum` is CRC32 (the same CRC as frames, no length
 prefix) over these bytes for each operation, in ascending value order:
 
 ```
-[value: u8][name_len: u8][name: UTF-8]
+[value: u16 BE][name_len: u8][name: UTF-8]
 ```
 
 Compute it from the registry the adapter actually dispatches with.
@@ -225,7 +225,7 @@ Used in SQL parameters and row set values.
 ### handle_render CALL args
 
 ```
-[operation: u8]               — Operation enum value
+[operation: u16 BE]           — Operation enum value
 [id: 16 bytes LE]             — entity UUID (u128)
 [route_len: u16 BE]           — 0 = no route section
 [method: u8]                  — only if route_len > 0: 0=get 1=put 2=post 3=delete
@@ -303,7 +303,7 @@ The route section says whether the handler's `route` still has to run.
 ### route_prefetch RESULT data (2-RT first half)
 
 ```
-[operation: u8]
+[operation: u16 BE]
 [id: 16 bytes LE]
 [body_len: u16 BE]
 [body: body_len bytes]        — JSON body (may differ from request body)
@@ -425,7 +425,7 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 3 | Sent in READY; the server refuses any other |
+| `protocol_version` | 5 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `queries_max` | 64 | Max QUERY round-trips per worker |

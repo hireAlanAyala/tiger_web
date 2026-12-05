@@ -306,7 +306,7 @@ const MockHandleResult = struct {
 };
 const MockBody = struct { name: u8 };
 
-const MockOp = enum(u8) {
+const MockOp = enum(u16) {
     root = 0,
     get_thing = 1,
     create_thing = 2,

@@ -12,6 +12,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
+const protocol = @import("protocol.zig");
 
 /// Which dispatch: the log entry that recorded it, and its place among
 /// that entry's dispatches. One handler can dispatch several workers
@@ -32,7 +33,8 @@ pub const DispatchId = struct {
 
 pub const PendingDispatch = struct {
     id: DispatchId,
-    operation: u8, // Operation enum value that created this dispatch
+    /// The operation that completes it: the worker's.
+    operation: protocol.OperationValue,
     name: [constants.worker_name_max]u8, // worker name (ASCII)
     name_len: u8, // length of name
     args: [constants.worker_args_max]u8, // serialized args (opaque)

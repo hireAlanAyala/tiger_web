@@ -159,8 +159,8 @@ pub const CallTag = enum(u8) {
 // version: protocol version. Server rejects mismatches.
 //
 // registry_checksum: checksum of the operation registry the sidecar was
-// built from (see `registry_checksum`). Operations cross the wire as u8
-// values, so a sidecar built from a different registry than the server
+// built from (see `registry_checksum`). Operations cross the wire as
+// bare numbers, so a sidecar built from a different registry than the server
 // binary would have every operation misread, silently. The server
 // refuses to pair with it instead.
 //
@@ -173,7 +173,9 @@ pub const CallTag = enum(u8) {
 /// Version 2 added `registry_checksum` to READY.
 /// Version 3 added the route section to handle_render args and the
 /// `route_declined` and `rerouted` RESULT flags.
-pub const protocol_version: u16 = 4;
+/// Version 5 made an operation two bytes, in handle_render args and in
+/// the registry checksum.
+pub const protocol_version: u16 = 5;
 
 /// tag(1) + version(2) + registry_checksum(4).
 pub const ready_frame_size = 7;
@@ -211,7 +213,7 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
 // over the registry in canonical form: for each operation, in ascending
 // value order,
 //
-//     [value: u8][name_len: u8][name]
+//     [value: u16 BE][name_len: u8][name]
 //
 // It detects a mismatched deployment, not an attacker, so 32 bits is
 // enough. The name length is included so that no two registries
@@ -226,38 +228,43 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
 // registry file with the same canonical form.
 // =====================================================================
 
+/// An operation's number as it is stored: in a frame (big-endian), in
+/// a WAL entry, in the project's `Operation` enum.
+pub const OperationValue = u16;
+
 pub const RegistryEntry = struct {
     name: []const u8,
-    value: u8,
+    value: OperationValue,
 };
 
-fn registry_checksum_update(crc: *std.hash.Crc32, name: []const u8, value: u8) void {
+fn registry_checksum_update(crc: *std.hash.Crc32, name: []const u8, value: OperationValue) void {
     assert(name.len > 0);
     assert(name.len <= std.math.maxInt(u8));
-    crc.update(&.{ value, @intCast(name.len) });
+    var value_bytes: [2]u8 = undefined;
+    std.mem.writeInt(OperationValue, &value_bytes, value, .big);
+    crc.update(&value_bytes);
+    crc.update(&.{@intCast(name.len)});
     crc.update(name);
 }
 
 /// Checksum of a compiled-in Operation enum. Comptime only.
 pub fn registry_checksum(comptime Operation: type) u32 {
     comptime {
-        assert(@typeInfo(Operation).@"enum".tag_type == u8);
+        assert(@typeInfo(Operation).@"enum".tag_type == OperationValue);
         const fields = @typeInfo(Operation).@"enum".fields;
         assert(fields.len > 0);
-        @setEvalBranchQuota(fields.len * 256 * 16 + 100_000);
-        var crc = std.hash.Crc32.init();
-        var fields_hashed: u32 = 0;
-        // Walk values, not fields: the canonical order is by value, and
-        // an enum may declare its fields in any order.
-        for (0..256) |value| {
-            for (fields) |field| {
-                if (field.value == value) {
-                    registry_checksum_update(&crc, field.name, value);
-                    fields_hashed += 1;
-                }
+        @setEvalBranchQuota(fields.len * 256 * 16 + fields.len * 64 * 32 + 100_000);
+        // The canonical order is by value, and an enum may declare its
+        // fields in any order.
+        var by_value: [fields.len]std.builtin.Type.EnumField = undefined;
+        for (fields, &by_value) |field, *target| target.* = field;
+        std.mem.sort(std.builtin.Type.EnumField, &by_value, {}, struct {
+            fn less(_: void, a: std.builtin.Type.EnumField, b: std.builtin.Type.EnumField) bool {
+                return a.value < b.value;
             }
-        }
-        assert(fields_hashed == fields.len);
+        }.less);
+        var crc = std.hash.Crc32.init();
+        for (by_value) |field| registry_checksum_update(&crc, field.name, field.value);
         return crc.final();
     }
 }
@@ -931,7 +938,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
 
 test "registry checksum: comptime and runtime paths agree, order is by value" {
     // Declared out of value order on purpose.
-    const Shuffled = enum(u8) { charlie = 7, alpha = 0, bravo = 3 };
+    const Shuffled = enum(u16) { charlie = 7, alpha = 0, bravo = 3 };
     const entries = [_]RegistryEntry{
         .{ .name = "alpha", .value = 0 },
         .{ .name = "bravo", .value = 3 },
@@ -941,9 +948,9 @@ test "registry checksum: comptime and runtime paths agree, order is by value" {
     try std.testing.expectEqual(expected, registry_checksum_entries(&entries));
 
     // A renumbered or renamed operation changes the checksum.
-    const Renumbered = enum(u8) { charlie = 7, alpha = 0, bravo = 4 };
-    const Renamed = enum(u8) { charlie = 7, alpha = 0, brave = 3 };
-    const Shorter = enum(u8) { alpha = 0, bravo = 3 };
+    const Renumbered = enum(u16) { charlie = 7, alpha = 0, bravo = 4 };
+    const Renamed = enum(u16) { charlie = 7, alpha = 0, brave = 3 };
+    const Shorter = enum(u16) { alpha = 0, bravo = 3 };
     try std.testing.expect(expected != comptime registry_checksum(Renumbered));
     try std.testing.expect(expected != comptime registry_checksum(Renamed));
     try std.testing.expect(expected != comptime registry_checksum(Shorter));
@@ -1082,7 +1089,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     //
     // Layout: [u8 frame_count][frames: { u32 BE frame_len, frame_bytes }]
     //
-    // Frame 0: CALL — request_id=1, name="prefetch", args=[op=0x14, id=0x01..0x10]
+    // Frame 0: CALL — request_id=1, name="prefetch", args=[op=0x0114 BE, id=0x01..0x10]
     // Frame 1: RESULT — request_id=1, flag=success, data=[status_len=2, "ok", write_count=0]
     // Frame 2: QUERY — request_id=1, query_id=7, sql="SELECT id FROM products WHERE id = ?1",
     //          mode=query, param_count=1, param=[text, "test_value"]
@@ -1099,11 +1106,12 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     // Frame 0: CALL
     {
         var buf: [256]u8 = undefined;
-        var args: [17]u8 = undefined;
-        args[0] = 0x14; // operation
+        var args: [18]u8 = undefined;
+        // An operation above 255, so that a reader of one byte fails.
+        std.mem.writeInt(OperationValue, args[0..2], 0x0114, .big);
         var i: usize = 0;
         while (i < 16) : (i += 1) {
-            args[1 + i] = @intCast(i + 1); // id bytes 0x01..0x10
+            args[2 + i] = @intCast(i + 1); // id bytes 0x01..0x10
         }
         const len = build_call(&buf, 1, "prefetch", &args) orelse unreachable;
         std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);

@@ -82,7 +82,7 @@ the SDK that speaks it.
 - [x] **4. Dispatch identity (op, index)** (D, J). A dispatch is known
   by the log entry that recorded it and its place in that entry
   (`pending_dispatch.DispatchId`). The log header grew from 64 to 80
-  bytes (`completes_index`, 15 reserved bytes that must be zero).
+  bytes (`completes_index`, reserved bytes that must be zero).
   Completion entries carry their own dispatches. Tests: two dispatches
   from one handle both complete; a completion that dispatches survives
   a restart; the replay fuzzer's model is by identity, with one to four

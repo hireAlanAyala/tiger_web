@@ -46,9 +46,9 @@ const handle_render_name = "handle_render";
 const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
 
 /// Everything in handle_render args except the row sets, at its
-/// largest: [operation:1][id:16][route_len:2][method:1][path]
+/// largest: [operation:2][id:16][route_len:2][method:1][path]
 /// [params_len:2][params][body_len:2][body][row_set_count:1].
-const handle_render_args_fixed_max = 1 + 16 + 2 + 1 + http.max_header_size +
+const handle_render_args_fixed_max = 2 + 16 + 2 + 1 + http.max_header_size +
     2 + handle_render_params_max + 2 + http.body_max + 1;
 
 /// The most row-set bytes a handle_render CALL can carry. Prefetch
@@ -73,7 +73,7 @@ comptime {
 /// Build handle_render args. Single definition of the layout, shared
 /// by the 1-RT direct write and the 2-RT second CALL:
 ///
-///   [operation:1][id:16 LE]
+///   [operation:2 BE][id:16 LE]
 ///   [route_len:2 BE][method:1][path: route_len - 1]
 ///   [params_len:2 BE][params]
 ///   [body_len:2 BE][body]
@@ -88,7 +88,7 @@ comptime {
 /// `Route`).
 pub fn build_handle_render_args(
     buffer: []u8,
-    operation: u8,
+    operation: protocol.OperationValue,
     id: u128,
     route: ?Route,
     body: []const u8,
@@ -100,8 +100,8 @@ pub fn build_handle_render_args(
     assert(rows_data.len <= handle_render_rows_max);
     var pos: usize = 0;
 
-    buffer[pos] = operation;
-    pos += 1;
+    std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], operation, .big);
+    pos += 2;
     std.mem.writeInt(u128, buffer[pos..][0..16], id, .little);
     pos += 16;
     if (route) |r| {
@@ -149,7 +149,7 @@ pub fn build_handle_render_args(
 pub fn build_handle_render_frame(
     buffer: []u8,
     request_id: u64,
-    operation: u8,
+    operation: protocol.OperationValue,
     id: u128,
     route: ?Route,
     body: []const u8,

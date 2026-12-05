@@ -2562,18 +2562,19 @@ fn has_name(ss: *const StatusSet, name: []const u8) bool {
 // =====================================================================
 // Operation registry
 //
-// operations.json maps each operation name to the u8 that stands for it
-// on the wire and in every WAL entry. It is a saved format: a number,
-// once given, is never given to another name, or an existing WAL would
-// replay against the wrong handlers. So the file only grows. An
-// operation whose handlers are deleted keeps its entry.
+// operations.json maps each operation name to the number (two bytes)
+// that stands for it on the wire and in every WAL entry. It is a saved
+// format: a number, once given, is never given to another name, or an
+// existing WAL would name the wrong operation for what it holds. So
+// the file only grows. An operation whose handlers are deleted keeps
+// its entry.
 // =====================================================================
 
 /// One operation of the project: its registry entry plus what the scan
 /// derived about it.
 const OperationEntry = struct {
     name: []const u8,
-    value: u8,
+    value: OperationValue,
     /// False only when the scanned `[handle]` provably cannot write. An
     /// operation with no scanned handler (deleted, or served by another
     /// handler set) has nothing to prove it, so it stays a write.
@@ -2585,7 +2586,10 @@ const OperationEntry = struct {
 
 const registry_file_size_max = 64 * 1024;
 const registry_value_root = 0;
-const registry_value_max = std.math.maxInt(u8);
+/// What an operation's number is stored as: in the generated enum, in
+/// a WAL entry, in a frame.
+const OperationValue = u16;
+const registry_value_max = std.math.maxInt(OperationValue);
 const registry_name_root = "root";
 
 /// Read the registry. A file that does not exist is a new project and
@@ -2640,7 +2644,10 @@ fn registry_parse(
         return error.RegistryInvalid;
     }
 
-    var names_by_value = [_]?[]const u8{null} ** (registry_value_max + 1);
+    const names_by_value = try allocator.alloc(?[]const u8, registry_value_max + 1);
+    defer allocator.free(names_by_value);
+
+    @memset(names_by_value, null);
     var entries = parsed.object.iterator();
     while (entries.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -2648,8 +2655,8 @@ fn registry_parse(
             try stderr.print("error: {s}: '{s}' is not an operation name\n", .{ path, name });
             return error.RegistryInvalid;
         }
-        const value: u8 = switch (entry.value_ptr.*) {
-            .integer => |integer| std.math.cast(u8, integer),
+        const value: OperationValue = switch (entry.value_ptr.*) {
+            .integer => |integer| std.math.cast(OperationValue, integer),
             else => null,
         } orelse {
             try stderr.print("error: {s}: the value of '{s}' must be an integer 0..{d}\n", .{
@@ -2741,7 +2748,7 @@ fn registry_assign(
     std.mem.sort([]const u8, names_new.items, {}, string_less);
 
     // Sorted by value, so the last entry holds the highest one.
-    var value_last: u8 = registry.items[registry.items.len - 1].value;
+    var value_last: OperationValue = registry.items[registry.items.len - 1].value;
     for (names_new.items) |name| {
         if (!operation_name_valid(name)) {
             try stderr.print(
@@ -2949,7 +2956,7 @@ fn emit_operations_section(
         \\/// its operation on the wire and in every WAL entry, so it never
         \\/// changes and is never given to another name. New operations are
         \\/// assigned the next value by the scanner.
-        \\pub const Operation = enum(u8) {
+        \\pub const Operation = enum(u16) {
         \\
     );
     for (registry) |entry| {
@@ -3407,9 +3414,6 @@ fn emit_prefetch_section(
     // highest value and unused values are null. The registry is sorted
     // by value.
     const spec_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
-    var enum_names_all = [_]?[]const u8{null} ** (registry_value_max + 1);
-    for (registry) |entry| enum_names_all[entry.value] = entry.name;
-    const enum_names = enum_names_all[0..spec_count];
 
     try w.writeAll(
         \\/// What the server may run itself before a sidecar handler, so that
@@ -3425,7 +3429,15 @@ fn emit_prefetch_section(
     );
     try w.writeAll("    return .{\n");
 
-    for (enum_names, 0..) |maybe_name, val| {
+    var registry_next: usize = 0;
+    for (0..spec_count) |val| {
+        // The registry is sorted by value and no value is listed twice
+        // (`registry_parse`), so one pass finds each value's name.
+        var maybe_name: ?[]const u8 = null;
+        if (registry[registry_next].value == val) {
+            maybe_name = registry[registry_next].name;
+            registry_next += 1;
+        }
         if (maybe_name == null) {
             try w.print("        null, // unused value {d}\n", .{val});
             continue;
@@ -4511,9 +4523,9 @@ test "registry: a valid file is read, sorted by value" {
     defer registry.deinit();
 
     try std.testing.expectEqual(@as(usize, 3), registry.items.len);
-    try std.testing.expectEqual(@as(u8, 0), registry.items[0].value);
-    try std.testing.expectEqual(@as(u8, 2), registry.items[1].value);
-    try std.testing.expectEqual(@as(u8, 7), registry.items[2].value);
+    try std.testing.expectEqual(@as(OperationValue, 0), registry.items[0].value);
+    try std.testing.expectEqual(@as(OperationValue, 2), registry.items[1].value);
+    try std.testing.expectEqual(@as(OperationValue, 7), registry.items[2].value);
 }
 
 test "registry: a file that cannot be trusted is an error, never an empty registry" {
@@ -4522,7 +4534,7 @@ test "registry: a file that cannot be trusted is an error, never an empty regist
         "{ \"root\": 0, ", // truncated
         "[0, 1]", // not an object
         "{ \"root\": 0, \"a\": \"1\" }", // value not an integer
-        "{ \"root\": 0, \"a\": 256 }", // value does not fit
+        "{ \"root\": 0, \"a\": 65536 }", // value does not fit
         "{ \"root\": 0, \"a\": -1 }",
         "{ \"root\": 0, \"a\": 1, \"b\": 1 }", // one value, two names
         "{ \"root\": 0, \"a\": 1, \"a\": 2 }", // one name, two values
@@ -4577,7 +4589,7 @@ test "registry: new operations are numbered by name, not by scan order" {
         try std.testing.expectEqualStrings("create_item", registry.items[2].name);
         try std.testing.expectEqualStrings("list_items", registry.items[3].name);
         for (registry.items, 0..) |entry, index| {
-            try std.testing.expectEqual(@as(u8, @intCast(index)), entry.value);
+            try std.testing.expectEqual(@as(OperationValue, @intCast(index)), entry.value);
         }
     }
 }
@@ -4601,17 +4613,17 @@ test "registry: existing numbers are kept and a freed number is never reused" {
     try std.testing.expectEqual(@as(u32, 1), try test_registry_assign(&registry, &annotations));
     try std.testing.expectEqual(@as(usize, 4), registry.items.len);
     try std.testing.expectEqualStrings("list_items", registry.items[1].name);
-    try std.testing.expectEqual(@as(u8, 2), registry.items[1].value);
+    try std.testing.expectEqual(@as(OperationValue, 2), registry.items[1].value);
     try std.testing.expectEqualStrings("gone", registry.items[2].name);
     try std.testing.expectEqualStrings("create_item", registry.items[3].name);
-    try std.testing.expectEqual(@as(u8, 6), registry.items[3].value);
+    try std.testing.expectEqual(@as(OperationValue, 6), registry.items[3].value);
 
     // A second scan of the same handlers changes nothing.
     try std.testing.expectEqual(@as(u32, 0), try test_registry_assign(&registry, &annotations));
     try std.testing.expectEqual(@as(usize, 4), registry.items.len);
 }
 
-test "registry: the 256th operation is an error, not a wrapped number" {
+test "registry: an operation past the last number is an error, not a wrapped number" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 

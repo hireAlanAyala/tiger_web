@@ -2914,7 +2914,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Parse 2-RT route+prefetch RESULT into slot. Format:
-        ///   [operation:1][id:16 LE][body_len:2 BE][body]
+        ///   [operation:2 BE][id:16 LE][body_len:2 BE][body]
         ///   [query_count:1][queries...][key_count:1][keys...]
         /// On success populates slot.msg, slot.sidecar.{operation,
         /// body_len, sequence, is_mutation, route_buf, route_len},
@@ -2928,13 +2928,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) bool {
             assert(slot.stage == .route_prefetch_pending);
 
-            if (data.len < 20) return false;
+            const protocol = @import("protocol.zig");
+            // Operation, id, body length, query count.
+            if (data.len < 2 + 16 + 2 + 1) return false;
 
             var pos: usize = 0;
-            const op = std.meta.intToEnum(App.Operation, data[pos]) catch {
+            const operation_value = std.mem.readInt(protocol.OperationValue, data[0..2], .big);
+            const op = std.meta.intToEnum(App.Operation, operation_value) catch {
                 return false;
             };
-            pos += 1;
+            pos += 2;
             if (op == .root) return false;
 
             slot.sidecar.operation = op;
@@ -2942,7 +2945,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             msg.operation = op;
             msg.id = std.mem.readInt(u128, data[pos..][0..16], .little);
             pos += 16;
-            assert(pos == 17);
+            assert(pos == 18);
 
             const body_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;

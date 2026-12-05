@@ -168,7 +168,7 @@ test "cross-language registry checksum vector — write the compiled-in registry
     const w = fbs.writer();
     w.writeAll("{\n") catch unreachable;
     w.writeAll(
-        "  \"canonical_form\": \"CRC32 over [value: u8][name_len: u8][name] " ++
+        "  \"canonical_form\": \"CRC32 over [value: u16 BE][name_len: u8][name] " ++
             "per operation, ascending value\",\n",
     ) catch unreachable;
     w.writeAll("  \"entries\": [\n") catch unreachable;
