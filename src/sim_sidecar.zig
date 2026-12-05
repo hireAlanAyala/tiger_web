@@ -89,6 +89,10 @@ const SimSidecar = struct {
     /// whatever the operation.
     write_sql: ?[]const u8,
 
+    /// When set along with `write_sql`, the RESULT carries this as a
+    /// second SQL write, after the first.
+    write_sql_second: ?[]const u8,
+
     /// Count of handle_render CALLs for the worker's completion
     /// operation. Tests use this to prove the completion handler ran.
     completion_calls_processed: u32,
@@ -151,6 +155,7 @@ const SimSidecar = struct {
             .calls_processed = 0,
             .dispatch_worker_name = null,
             .write_sql = null,
+            .write_sql_second = null,
             .completion_calls_processed = 0,
             .route_decline = .never,
             .route_seen = null,
@@ -263,6 +268,7 @@ const SimSidecar = struct {
                     data_buf[data_pos..],
                     dispatch_name,
                     self.write_sql,
+                    self.write_sql_second,
                 );
                 const html = "<div>sim</div>";
                 stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
@@ -401,12 +407,13 @@ const SimSidecar = struct {
 
     /// Build handle RESULT data:
     /// [status_name_len: u16 BE]["ok"][session_action: 0]
-    /// [write_count: u8][sql_len: u16 BE][sql][param_count: 0]
+    /// [write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
     fn build_handle_result(
         buf: []u8,
         dispatch_name: ?[]const u8,
         write_sql: ?[]const u8,
+        write_sql_second: ?[]const u8,
     ) usize {
         var pos: usize = 0;
         const status_name = "ok";
@@ -416,18 +423,19 @@ const SimSidecar = struct {
         pos += status_name.len;
         buf[pos] = 0; // session_action = none
         pos += 1;
-        if (write_sql) |sql| {
+        if (write_sql == null) assert(write_sql_second == null);
+        const write_count_pos = pos;
+        buf[write_count_pos] = 0;
+        pos += 1;
+        for ([_]?[]const u8{ write_sql, write_sql_second }) |write| {
+            const sql = write orelse continue;
             assert(sql.len > 0);
-            buf[pos] = 1; // write_count = 1
-            pos += 1;
+            buf[write_count_pos] += 1;
             std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql.len), .big);
             pos += 2;
             stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
             pos += sql.len;
             buf[pos] = 0; // param_count = 0
-            pos += 1;
-        } else {
-            buf[pos] = 0; // write_count = 0
             pos += 1;
         }
         const name = dispatch_name orelse {
@@ -1082,6 +1090,53 @@ test "sidecar: a read operation that returns a write is refused" {
     // The write was not applied: the row is still there, so inserting
     // its primary key again fails.
     try std.testing.expect(!h.storage.execute(row_insert, .{}));
+}
+
+test "sidecar: a write that fails rolls the request back and fails it" {
+    // A handler returned two writes and a worker dispatch. The second
+    // write breaks a constraint. Nothing of the request may remain: not
+    // the first write, not a WAL entry, not the dispatch. And the
+    // handler's page, rendered as if all of it had happened, is not
+    // served.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const row_taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'b', 1);";
+    const row_new = "INSERT INTO login_codes (email, code, expires_at) VALUES ('c', 'd', 1);";
+    try std.testing.expect(h.storage.execute(row_taken, .{}));
+    h.sidecar.write_sql = row_new;
+    h.sidecar.write_sql_second = row_taken;
+    h.sidecar.dispatch_worker_name = worker_name;
+    const wal_op_before = h.wal.?.op;
+
+    const mark = marks.check("handler write failed");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+
+    // The first write was rolled back: its row can still be inserted.
+    try std.testing.expect(h.storage.execute(row_new, .{}));
+    try std.testing.expect(h.storage.execute("DELETE FROM login_codes WHERE email = 'c';", .{}));
+    try std.testing.expectEqual(wal_op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+
+    // The request gave its turn back: the next mutation is served and
+    // its write is applied.
+    h.sidecar.write_sql_second = null;
+    h.sidecar.dispatch_worker_name = null;
+    h.prepare_next_request();
+    h.inject_post();
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expect(!h.storage.execute(row_new, .{}));
+    try std.testing.expectEqual(wal_op_before + 1, h.wal.?.op);
 }
 
 test "1-RT: the combined CALL carries the request's method and path" {

@@ -105,6 +105,12 @@ pub fn StateMachineType(comptime Storage: type) type {
             self.storage.commit();
         }
 
+        /// Ends the transaction `begin_batch` opened, undoing every
+        /// write made in it.
+        pub fn rollback_batch(self: *StateMachine) void {
+            self.storage.rollback();
+        }
+
         /// Resolve cookie credential → identity. Cross-cutting auth concern
         /// owned by the SM, not the handlers. Returns the identity — caller
         /// stores it per-slot.

@@ -147,3 +147,18 @@ Status codes matter to caches, proxies, and CDNs — a cached 200 "not found"
 page is a cached error. Tiger_web has no caching layer, no CDN, no reverse
 proxy. Same-origin, single-process, `Cache-Control: no-cache` on every
 response. If a caching layer is added, this decision should be revisited.
+
+## Exceptions: the framework failing, not the app answering
+
+Two fixed responses are not 200. Neither is an outcome a handler
+chose; both mean "the server did not carry your request out", which
+is the transport-level fact a status code is for. Both close the
+connection and carry a plain-text body, never a handler's page.
+
+- **503** when the sidecar could not answer (down, timed out, sent a
+  frame the server refused). Nothing was applied. Retrying can work.
+- **500** when a write the handler returned failed (added 2026-12-04).
+  The whole request is rolled back: no write, no log entry, no worker
+  dispatch. The handler's page is not sent, because it was rendered as
+  if the writes had happened. Retrying gives the same failure until
+  the handler or the schema is fixed.

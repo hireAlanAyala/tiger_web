@@ -856,12 +856,17 @@ ships that a later step is known to replace.
     not built (they are written against the shop's types): what is
     built is that project's server.
   - Found on the way, each to be fixed test-first:
-    - [ ] **A handler's write that fails is answered 200.** The server
-      logs a warning, applies the request's other writes, commits, and
-      sends the page the handler rendered for success. Seen with a
-      missing table: 19,968 transfers "succeeded" and nothing was
-      written. A constraint violation takes the same path. The request
-      must roll back whole and fail.
+    - [x] **A handler's write that failed was answered 200.** The
+      server logged a warning, applied the request's other writes,
+      committed, and sent the page the handler rendered for success.
+      Seen with a missing table: 19,968 transfers "succeeded" and
+      nothing was written. A constraint violation took the same path.
+      Now the request is rolled back whole (no write, no log entry, no
+      worker dispatch) and answered with a fixed 500. A write list cut
+      short, which used to drop the rest silently, fails the same way.
+      Still open, for the worker plan: a worker's completion handler
+      whose write fails is cancelled like any slot, so the worker's
+      result is dropped and the dispatch ends "dead" at its deadline.
     - The example has no `schema.sql`; it has lived on the shop's
       tables being created by the server. It needs its own for step 6.
       It cannot be added before: `focus dev` applies a project's

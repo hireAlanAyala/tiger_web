@@ -1515,34 +1515,46 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Execute parsed write statements from sidecar RESULT data.
         /// Standalone with primitive args for hot-loop extraction (TB pattern).
+        ///
+        /// False when a statement fails or the list does not hold the
+        /// count it declares. It stops there: the caller rolls back
+        /// what ran, so running the rest would be work thrown away.
         fn execute_parsed_writes(
             write_view: *Storage.WriteView,
             data: []const u8,
             write_count: u8,
-        ) void {
+        ) bool {
             if (write_count > 0) assert(data.len > 0);
             const proto = @import("protocol.zig");
             var dpos: usize = 0;
-            for (0..write_count) |_| {
-                if (dpos + 2 > data.len) break;
-                const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
-                dpos += 2;
-                if (dpos + sql_len > data.len) break;
-                const sql = data[dpos..][0..sql_len];
-                dpos += sql_len;
-                if (dpos >= data.len) break;
-                const param_count = data[dpos];
-                dpos += 1;
-                const params_start = dpos;
-                dpos = proto.skip_params(data, dpos, param_count) orelse break;
-                if (!write_view.execute_raw(sql, data[params_start..dpos], param_count)) {
-                    log.warn(
-                        "handle SQL failed: \"{s}\" (params={d}). " ++
-                            "Check table names and column types.",
-                        .{ sql, param_count },
-                    );
+            for (0..write_count) |write_index| {
+                const sql, const params, const param_count = parsed: {
+                    if (dpos + 2 > data.len) break :parsed null;
+                    const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
+                    dpos += 2;
+                    if (dpos + sql_len > data.len) break :parsed null;
+                    const sql = data[dpos..][0..sql_len];
+                    dpos += sql_len;
+                    if (dpos >= data.len) break :parsed null;
+                    const param_count = data[dpos];
+                    dpos += 1;
+                    const params_start = dpos;
+                    dpos = proto.skip_params(data, dpos, param_count) orelse
+                        break :parsed null;
+                    break :parsed .{ sql, data[params_start..dpos], param_count };
+                } orelse {
+                    log.mark.warn("handler write failed: write {d} of {d} is cut short. " ++
+                        "The request is rolled back.", .{ write_index + 1, write_count });
+                    return false;
+                };
+                if (!write_view.execute_raw(sql, params, param_count)) {
+                    log.mark.warn("handler write failed: \"{s}\" (params={d}). The request " ++
+                        "is rolled back. Check table names, column types and " ++
+                        "constraints.", .{ sql, param_count });
+                    return false;
                 }
             }
+            return true;
         }
 
         /// Poll SHM for new sidecar responses and worker completions.
@@ -2927,7 +2939,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.is_mutation) sm.begin_batch();
 
             const wal_op_before = if (server.wal) |wal| wal.op else 0;
-            slot_execute_sql_and_wal(server, slot);
+            if (!slot_execute_sql_and_wal(server, slot)) {
+                // Nothing of the request may remain, and the page the
+                // handler rendered describes writes that did not happen.
+                assert(slot.sidecar.is_mutation);
+                if (server.wal) |wal| assert(wal.op == wal_op_before);
+                sm.rollback_batch();
+                server.handle_lock = null;
+                server.cancel_slot(slot, .in_dispatch, .failed);
+                return false;
+            }
 
             if (slot.sidecar.is_mutation) sm.commit_batch();
 
@@ -2958,8 +2979,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Execute SQL writes + append WAL for a slot. Standalone helper
         /// to keep commit_execute_writes under the 70-line limit.
-        fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) void {
+        ///
+        /// False when a write failed: no WAL entry was appended and the
+        /// caller must roll the transaction back.
+        fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) bool {
             assert(server.handle_lock != null);
+            // Pair: writes from a read operation were refused when its
+            // RESULT was parsed, so these run inside a transaction.
+            if (slot.sidecar.handle_write_count > 0) assert(slot.sidecar.is_mutation);
             const sm = server.state_machine;
             const use_recording = slot.sidecar.is_mutation and server.wal != null;
 
@@ -2968,11 +2995,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     Storage.WriteView.init_recording(sm.storage, &server.wal_record_scratch)
                 else
                     Storage.WriteView.init(sm.storage);
-                execute_parsed_writes(
+                if (!execute_parsed_writes(
                     &write_view,
                     slot.sidecar.handle_writes(),
                     slot.sidecar.handle_write_count,
-                );
+                )) return false;
 
                 if (use_recording) {
                     const recorded = if (write_view.record_buf) |buf|
@@ -2986,6 +3013,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             } else if (slot.sidecar.handle_dispatch_count > 0 and slot.sidecar.is_mutation) {
                 slot_append_wal(server, slot, "", 0);
             }
+            return true;
         }
 
         /// Append a WAL entry for a slot. Handles normal writes vs
@@ -3210,6 +3238,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The app does not accept this request. Same response as a
             /// request no route pattern matches.
             unmapped,
+            /// 500: the request was rolled back, nothing of it was
+            /// applied. Retrying gives the same answer until the
+            /// handler is fixed.
+            failed,
         };
 
         /// Give up on a slot's request: answer the client, release the
@@ -3242,6 +3274,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         },
                         .unmapped => {
                             const resp = unmapped_response(conn);
+                            conn.set_response(resp.offset, resp.len);
+                        },
+                        .failed => {
+                            const resp = request_failed_response(conn);
                             conn.set_response(resp.offset, resp.len);
                         },
                     }
@@ -3729,6 +3765,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn sidecar_unavailable_response(conn: *Connection) struct { offset: u32, len: u32 } {
             const body = "service unavailable\n";
             const response = "HTTP/1.1 503 Service Unavailable\r\n" ++
+                "Content-Type: text/plain\r\n" ++
+                "Content-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n" ++
+                "Connection: close\r\n" ++
+                "\r\n" ++
+                body;
+            assert(response.len <= conn.send_buf.len);
+            stdx.copy_disjoint(.exact, u8, conn.send_buf[0..response.len], response);
+            return .{ .offset = 0, .len = response.len };
+        }
+
+        /// Fixed 500 for a request the framework rolled back. Not the
+        /// 503 above: the sidecar answered, and asking again gives the
+        /// same failure. The handler's own outcomes stay 200 (see
+        /// docs/internal/decision-always-200.md); this is the server
+        /// failing to carry one out.
+        fn request_failed_response(conn: *Connection) struct { offset: u32, len: u32 } {
+            const body = "internal server error\n";
+            const response = "HTTP/1.1 500 Internal Server Error\r\n" ++
                 "Content-Type: text/plain\r\n" ++
                 "Content-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n" ++
                 "Connection: close\r\n" ++
