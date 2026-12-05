@@ -14,36 +14,91 @@ const assert = std.debug.assert;
 const log = std.log.scoped(.sidecar_dispatch);
 const message = @import("message.zig");
 const protocol = @import("protocol.zig");
+const http = @import("framework/http.zig");
 
-/// Build a handle_render CALL frame directly into the SHM slot buffer.
-/// Returns the total frame length.
-pub fn build_handle_render_frame(
+/// The request a handler's `route` runs on. Sent with a handle_render
+/// CALL when the server matched the route pattern itself and has not
+/// run `route`: the sidecar runs it before `handle`, in the same round
+/// trip. The path includes the query string.
+pub const Route = struct {
+    method: http.Method,
+    path: []const u8,
+};
+
+const handle_render_name = "handle_render";
+
+/// CALL header: [tag:1][request_id:8 BE][name_len:2 BE][name]
+const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
+
+/// Everything in handle_render args except the row sets, at its
+/// largest: [operation:1][id:16][route_len:2][method:1][path]
+/// [body_len:2][body][row_set_count:1].
+const handle_render_args_fixed_max = 1 + 16 + 2 + 1 + http.max_header_size +
+    2 + http.body_max + 1;
+
+/// The most row-set bytes a handle_render CALL can carry. Prefetch
+/// serializes into a buffer of exactly this size, so a frame built
+/// from it always fits the SHM slot.
+pub const handle_render_rows_max = protocol.frame_max -
+    handle_render_header_size - handle_render_args_fixed_max;
+
+/// Upper bound on handle_render args, for callers that build them on
+/// the stack before `send_call`.
+pub const handle_render_args_max = handle_render_args_fixed_max + handle_render_rows_max;
+
+comptime {
+    // route_len is a u16 and counts the method byte.
+    assert(1 + http.max_header_size <= std.math.maxInt(u16));
+    assert(http.body_max <= std.math.maxInt(u16));
+    assert(handle_render_rows_max > protocol.frame_max / 2);
+    assert(handle_render_header_size + handle_render_args_max == protocol.frame_max);
+}
+
+/// Build handle_render args. Single definition of the layout, shared
+/// by the 1-RT direct write and the 2-RT second CALL:
+///
+///   [operation:1][id:16 LE]
+///   [route_len:2 BE][method:1][path: route_len - 1]
+///   [body_len:2 BE][body]
+///   [row_set_count:1][row sets...]
+///
+/// `route_len` is 0 when `route` is null: the handler's `route` has
+/// already run (2-RT) or there is no request (worker completion), and
+/// `id` and `body` are its results. Otherwise `id` and `body` are what
+/// the server took from the request to run prefetch, and the sidecar
+/// runs `route` on method, path and body to produce the handler's own.
+pub fn build_handle_render_args(
     buffer: []u8,
-    request_id: u64,
     operation: message.Operation,
     id: u128,
+    route: ?Route,
     body: []const u8,
     rows_data: []const u8,
     row_set_count: u8,
 ) usize {
-    const func_name = "handle_render";
+    assert(operation != .root);
+    assert(body.len <= http.body_max);
+    assert(rows_data.len <= handle_render_rows_max);
     var pos: usize = 0;
 
-    // CALL header: [tag:1][request_id:8 BE][name_len:2 BE][name]
-    buffer[pos] = 0x10;
-    pos += 1;
-    std.mem.writeInt(u64, buffer[pos..][0..8], request_id, .big);
-    pos += 8;
-    std.mem.writeInt(u16, buffer[pos..][0..2], func_name.len, .big);
-    pos += 2;
-    stdx.copy_disjoint(.exact, u8, buffer[pos..][0..func_name.len], func_name);
-    pos += func_name.len;
-
-    // Args: [operation:1][id:16 LE][body_len:2 BE][body][row_set_count:1][rows...]
     buffer[pos] = @intFromEnum(operation);
     pos += 1;
     std.mem.writeInt(u128, buffer[pos..][0..16], id, .little);
     pos += 16;
+    if (route) |r| {
+        assert(r.path.len > 0);
+        assert(r.path[0] == '/');
+        assert(r.path.len <= http.max_header_size);
+        std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(1 + r.path.len), .big);
+        pos += 2;
+        buffer[pos] = @intFromEnum(r.method);
+        pos += 1;
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..r.path.len], r.path);
+        pos += r.path.len;
+    } else {
+        std.mem.writeInt(u16, buffer[pos..][0..2], 0, .big);
+        pos += 2;
+    }
     std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(body.len), .big);
     pos += 2;
     if (body.len > 0) {
@@ -57,7 +112,52 @@ pub fn build_handle_render_frame(
         pos += rows_data.len;
     }
 
-    assert(pos <= buffer.len);
+    assert(pos <= handle_render_args_max);
+    return pos;
+}
+
+/// Build a handle_render CALL frame directly into the SHM slot buffer.
+/// Returns the total frame length.
+pub fn build_handle_render_frame(
+    buffer: []u8,
+    request_id: u64,
+    operation: message.Operation,
+    id: u128,
+    route: ?Route,
+    body: []const u8,
+    rows_data: []const u8,
+    row_set_count: u8,
+) usize {
+    assert(buffer.len >= protocol.frame_max);
+    var pos: usize = 0;
+
+    // CALL header: [tag:1][request_id:8 BE][name_len:2 BE][name]
+    buffer[pos] = 0x10;
+    pos += 1;
+    std.mem.writeInt(u64, buffer[pos..][0..8], request_id, .big);
+    pos += 8;
+    std.mem.writeInt(u16, buffer[pos..][0..2], handle_render_name.len, .big);
+    pos += 2;
+    stdx.copy_disjoint(
+        .exact,
+        u8,
+        buffer[pos..][0..handle_render_name.len],
+        handle_render_name,
+    );
+    pos += handle_render_name.len;
+    assert(pos == handle_render_header_size);
+
+    pos += build_handle_render_args(
+        buffer[pos..],
+        operation,
+        id,
+        route,
+        body,
+        rows_data,
+        row_set_count,
+    );
+
+    assert(pos <= protocol.frame_max);
     return pos;
 }
 

@@ -1,0 +1,218 @@
+// A request must give a handler the same id and body whether the
+// sidecar ran its `route` in a route_prefetch CALL (2-RT) or in a
+// handle_render CALL that carried the request (1-RT).
+//
+// Both paths use route_request.ts. On 2-RT the id and body then cross
+// to the server and back as 16 bytes and JSON text; this test makes
+// that crossing by hand and compares it with what 1-RT hands over
+// directly.
+//
+// Run: npx tsx packages/ts/test/route_request_test.ts
+
+import {
+  methodNames, routedBody, routedBodyJson, routedId, runRoute,
+  type RouteEntry, type RouteFunction, type RouteOutcome,
+} from "../src/route_request.ts";
+
+// Routes shaped like the example app's (examples/ecommerce-ts/handlers),
+// one per way a route can depart from "id is the path's :id, body is
+// the request's". Written out here so this test needs no installed
+// example project.
+const create_product = {
+  // The id comes from the body.
+  route: ((req) => {
+    const parsed = JSON.parse(req.body || "{}");
+    const name = String(parsed.name || "");
+    if (name.length === 0) return null;
+    const id = String(parsed.id || "0".repeat(32));
+    return {
+      id,
+      body: {
+        id, name,
+        description: String(parsed.description || ""),
+        price_cents: Number(parsed.price_cents ?? 0),
+        inventory: Number(parsed.inventory ?? 0),
+      },
+    };
+  }) as RouteFunction,
+};
+const transfer_inventory = {
+  // A body field comes from a path param.
+  route: ((req) => {
+    const parsed = JSON.parse(req.body || "{}");
+    const quantity = Number(parsed.quantity ?? 0);
+    if (quantity <= 0) return null;
+    return { id: req.params.id, body: { target_id: req.params.sub_id, quantity } };
+  }) as RouteFunction,
+};
+const list_products = {
+  // Declines when the query string belongs to another operation.
+  route: ((req) => (req.params.q ? null : {})) as RouteFunction,
+};
+const search_products = {
+  // The body comes from the query string.
+  route: ((req) => {
+    const q = req.params.q || "";
+    if (q.length === 0) return null;
+    return { id: "0".repeat(32), body: { query: q } };
+  }) as RouteFunction,
+};
+
+let passed = 0;
+
+function assert(condition: boolean, msg: string): void {
+  if (!condition) { console.error(`FAIL: ${msg}`); process.exit(1); }
+  passed += 1;
+}
+
+function assertEq(actual: unknown, expected: unknown, msg: string): void {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(`FAIL: ${msg}: expected ${e}, got ${a}`); process.exit(1); }
+  passed += 1;
+}
+
+/** The 2-RT crossing: id as 16 LE bytes, body as JSON text, and back. */
+function crossing(outcome: RouteOutcome, requestBody: string): { id: string; body: unknown } {
+  const idHex = routedId(outcome);
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) bytes[i] = parseInt(idHex.substr((15 - i) * 2, 2), 16);
+  let id = "";
+  for (let i = 15; i >= 0; i--) id += bytes[i].toString(16).padStart(2, "0");
+  const text = new TextDecoder().decode(new TextEncoder().encode(routedBodyJson(outcome, requestBody)));
+  return { id, body: JSON.parse(text) };
+}
+
+/** What 1-RT hands to `handle`. */
+function direct(outcome: RouteOutcome, requestBody: string): { id: string; body: unknown } {
+  return { id: routedId(outcome), body: routedBody(outcome, requestBody) };
+}
+
+const uuid_a = "aabbccdd11223344aabbccdd11223344";
+const uuid_b = "0123456789abcdef0123456789abcdef";
+
+// --- methodNames match http.Method's wire values -----------------------
+assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
+
+// --- runRoute: method, pattern, params, decline -------------------------
+{
+  const entry: RouteEntry = {
+    method: "get", pattern: "/things/:id", operation: "get_thing", query_params: ["tab", "page"],
+  };
+  let seen: any = null;
+  const accept: RouteFunction = (request) => { seen = request; return { id: request.params.id }; };
+
+  assert(runRoute(entry, accept, "post", "/things/1", "") === null, "method mismatch → null");
+  assert(seen === null, "route not called on method mismatch");
+  assert(runRoute(entry, accept, "get", "/other/1", "") === null, "pattern mismatch → null");
+  assert(seen === null, "route not called on pattern mismatch");
+
+  const outcome = runRoute(entry, accept, "get", "/things/7?tab=stock&ignored=x", "{}");
+  assertEq(outcome, { id: "7" }, "route result returned");
+  assertEq(seen.params, { id: "7", tab: "stock" }, "path param + declared query param only");
+  assertEq(seen.path, "/things/7?tab=stock&ignored=x", "route sees the full request target");
+  assertEq(seen.method, "get", "route sees the method");
+  assertEq(seen.body, "{}", "route sees the raw body");
+
+  assert(runRoute(entry, () => null, "get", "/things/7", "") === null, "declined → null");
+  assert(runRoute(entry, () => undefined, "get", "/things/7", "") === null, "undefined → null");
+}
+
+// --- routedId -----------------------------------------------------------
+assertEq(routedId({}), "0".repeat(32), "no id → zero");
+assertEq(routedId({ id: "" }), "0".repeat(32), "empty id → zero");
+assertEq(routedId({ id: uuid_a }), uuid_a, "32 hex kept");
+assertEq(
+  routedId({ id: "aabbccdd-1122-3344-aabb-ccdd11223344" }), uuid_a, "dashes stripped",
+);
+assertEq(routedId({ id: "ff" }), "0".repeat(30) + "ff", "short id left-padded");
+
+// --- routedBody ---------------------------------------------------------
+assertEq(routedBody({}, ""), {}, "no route body, no request body → {}");
+assertEq(routedBody({}, "{\"a\":1}"), { a: 1 }, "no route body → request body");
+assertEq(routedBody({ body: { b: 2 } }, "{\"a\":1}"), { b: 2 }, "route body wins");
+{
+  // What JSON cannot carry looks the same on both paths.
+  const outcome: RouteOutcome = { body: { kept: 1, dropped: undefined, when: new Date(0) } };
+  const one = direct(outcome, "") as any;
+  assert(!("dropped" in one.body), "undefined field absent on 1-RT, as after the crossing");
+  assertEq(one.body.when, "1970-01-01T00:00:00.000Z", "Date is text on 1-RT, as after the crossing");
+  assertEq(one, crossing(outcome, ""), "non-JSON values: 1-RT equals 2-RT");
+}
+
+// --- Routes like the example app's: 1-RT input equals 2-RT input ---------
+function sameOnBothPaths(
+  name: string, entry: RouteEntry, routeFn: RouteFunction,
+  method: string, path: string, body: string, expected: { id: string; body: unknown } | null,
+): void {
+  const outcome = runRoute(entry, routeFn, method, path, body);
+  if (expected === null) {
+    assert(outcome === null, `${name}: declined`);
+    return;
+  }
+  assert(outcome !== null, `${name}: accepted`);
+  assertEq(direct(outcome!, body), expected, `${name}: handler input`);
+  assertEq(direct(outcome!, body), crossing(outcome!, body), `${name}: 1-RT equals 2-RT`);
+}
+
+// create_product takes its id from the body, not the path.
+sameOnBothPaths(
+  "create_product",
+  { method: "post", pattern: "/products", operation: "create_product", query_params: [] },
+  create_product.route as RouteFunction,
+  "post", "/products", JSON.stringify({ id: uuid_a, name: "Widget", price_cents: 100 }),
+  { id: uuid_a, body: { id: uuid_a, name: "Widget", description: "", price_cents: 100, inventory: 0 } },
+);
+sameOnBothPaths(
+  "create_product without a name",
+  { method: "post", pattern: "/products", operation: "create_product", query_params: [] },
+  create_product.route as RouteFunction,
+  "post", "/products", JSON.stringify({ id: uuid_a }), null,
+);
+
+// transfer_inventory builds a body field from a path param.
+sameOnBothPaths(
+  "transfer_inventory",
+  {
+    method: "post", pattern: "/products/:id/transfer-inventory/:sub_id",
+    operation: "transfer_inventory", query_params: [],
+  },
+  transfer_inventory.route as RouteFunction,
+  "post", `/products/${uuid_a}/transfer-inventory/${uuid_b}`, JSON.stringify({ quantity: 3 }),
+  { id: uuid_a, body: { target_id: uuid_b, quantity: 3 } },
+);
+sameOnBothPaths(
+  "transfer_inventory of nothing",
+  {
+    method: "post", pattern: "/products/:id/transfer-inventory/:sub_id",
+    operation: "transfer_inventory", query_params: [],
+  },
+  transfer_inventory.route as RouteFunction,
+  "post", `/products/${uuid_a}/transfer-inventory/${uuid_b}`, JSON.stringify({ quantity: 0 }), null,
+);
+
+// GET /products is two operations; the query string decides.
+const list_entry: RouteEntry = {
+  method: "get", pattern: "/products", operation: "list_products", query_params: ["q", "cursor"],
+};
+const search_entry: RouteEntry = {
+  method: "get", pattern: "/products", operation: "search_products", query_params: ["q"],
+};
+sameOnBothPaths(
+  "list_products", list_entry, list_products.route as RouteFunction,
+  "get", "/products", "", { id: "0".repeat(32), body: {} },
+);
+sameOnBothPaths(
+  "list_products with ?q=", list_entry, list_products.route as RouteFunction,
+  "get", "/products?q=widget", "", null,
+);
+sameOnBothPaths(
+  "search_products", search_entry, search_products.route as RouteFunction,
+  "get", "/products?q=widget", "", { id: "0".repeat(32), body: { query: "widget" } },
+);
+sameOnBothPaths(
+  "search_products without ?q=", search_entry, search_products.route as RouteFunction,
+  "get", "/products", "", null,
+);
+
+console.log(`route_request_test: ${passed} assertions passed`);

@@ -30,7 +30,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE]
 ```
 
-- `version` is `protocol_version` (2).
+- `version` is `protocol_version` (3).
 - `registry_checksum` identifies the operation registry
   (`focus/operations.json`) the sidecar was built from. Operations
   cross the wire as `u8` values, so a sidecar built from a different
@@ -137,9 +137,22 @@ payload writes are visible to the other side's acquire-load.
 ```
 [tag: u8 = 0x11]
 [request_id: u32 BE]
-[flag: u8]                    — 0x00 = success, 0x01 = failure
+[flag: u8]                    — see below
 [data: remaining bytes]       — function-specific payload
 ```
+
+| Flag | Value | Meaning | The client gets |
+|------|-------|---------|-----------------|
+| success | 0x00 | `data` is the function's result | the rendered page |
+| failure | 0x01 | the sidecar could not answer (handler threw, unknown operation) | 503 |
+| route_declined | 0x02 | no handler's `route` accepted this request | the same response as an unknown URL |
+| rerouted | 0x03 | the named operation's `route` declined and another's accepted; `data` is a `route_prefetch` result | the rendered page, after one more CALL |
+
+`route_declined` is valid only in answer to a CALL that asked for
+`route`: `route_prefetch`, or `handle_render` with a route section.
+`rerouted` is valid only in answer to `handle_render` with a route
+section. In answer to anything else the server treats either as a
+failure.
 
 ### QUERY (0x12) — sidecar → server (worker SHM only)
 
@@ -179,16 +192,39 @@ Used in SQL parameters and row set values.
 
 ## Function-Specific Payloads
 
-### handle_render CALL args (1-RT)
+### handle_render CALL args
 
 ```
 [operation: u8]               — Operation enum value
 [id: 16 bytes LE]             — entity UUID (u128)
+[route_len: u16 BE]           — 0 = no route section
+[method: u8]                  — only if route_len > 0: 0=get 1=put 2=post 3=delete
+[path: route_len - 1 bytes]   — only if route_len > 0: request target, query string included
 [body_len: u16 BE]
 [body: body_len bytes]        — JSON body
 [row_set_count: u8]
 [row_sets: ...]               — prefetch results (may be 0)
 ```
+
+The route section says whether the handler's `route` still has to run.
+
+- **Present (1-RT).** The server matched the route pattern and ran the
+  prefetch queries itself; it has not run `route`. `body` is the
+  request body as received. The adapter runs the operation's `route`
+  on `method`, `path` and `body`. If it accepts, `handle` and `render`
+  see the id and body that `route` returned (the request body when it
+  returned none), exactly as they would after `route_prefetch`.
+
+  If it returns null, another operation may share the pattern (list
+  and search on one URL, told apart by the query string). The server
+  only named the first. Try the other routes in the table as for
+  `route_prefetch`: if one accepts, answer `rerouted` with its
+  `route_prefetch` result, and the server runs that operation's
+  queries and sends a second `handle_render` with no route section.
+  If none accepts, answer `route_declined`.
+- **Absent.** `route` already ran in a `route_prefetch` CALL (2-RT), or
+  the CALL is a worker completion and there is no request. `id` and
+  `body` are final.
 
 ### handle_render RESULT data
 
@@ -327,7 +363,7 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 2 | Sent in READY; the server refuses any other |
+| `protocol_version` | 3 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `queries_max` | 64 | Max QUERY round-trips per worker |
@@ -344,8 +380,10 @@ An adapter must:
 2. **Poll request slots**: scan for `server_seq > last_seen`, validate
    CRC, parse CALL, dispatch to handler, write RESULT, bump `sidecar_seq`.
 3. **Handle two CALL types**:
-   - `handle_render` (name = "handle_render") — 1-RT dispatch.
-   - `route_prefetch` (name = "route_prefetch") — 2-RT first half.
+   - `handle_render` (name = "handle_render") — run `handle` and
+     `render`; first run `route` when the CALL carries a route section.
+   - `route_prefetch` (name = "route_prefetch") — 2-RT first half: try
+     each route in the table, answer `route_declined` if none accepts.
 4. **Optionally poll worker slots**: same protocol, different region.
    Worker CALLs name the worker function. QUERY sub-protocol for
    database reads during worker execution.

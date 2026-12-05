@@ -183,7 +183,9 @@ pub const CallTag = enum(u8) {
 // =====================================================================
 
 /// Version 2 added `registry_checksum` to READY.
-pub const protocol_version: u16 = 2;
+/// Version 3 added the route section to handle_render args and the
+/// `route_declined` and `rerouted` RESULT flags.
+pub const protocol_version: u16 = 3;
 
 /// tag(1) + version(2) + registry_checksum(4).
 pub const ready_frame_size = 7;
@@ -297,10 +299,20 @@ comptime {
 /// Maximum function name length (e.g., "handle_create_product").
 pub const function_name_max = 128;
 
-/// RESULT flag byte — success or failure.
+/// RESULT flag byte.
 pub const ResultFlag = enum(u8) {
     success = 0x00,
     failure = 0x01,
+    /// No handler's `route` accepted the request the CALL carried: the
+    /// sidecar is healthy and the request is not one the app accepts.
+    /// Valid only in answer to a CALL that asked for `route`
+    /// (route_prefetch, or handle_render with a route section).
+    route_declined = 0x02,
+    /// Answer to a handle_render CALL with a route section: the named
+    /// operation's `route` declined and another operation's accepted.
+    /// The data is that operation's route_prefetch result; the server
+    /// carries on as after a route_prefetch CALL.
+    rerouted = 0x03,
 };
 
 /// Query mode — single row or array.
@@ -1343,6 +1355,8 @@ comptime {
     // Result flags
     assert(@intFromEnum(ResultFlag.success) == 0x00);
     assert(@intFromEnum(ResultFlag.failure) == 0x01);
+    assert(@intFromEnum(ResultFlag.route_declined) == 0x02);
+    assert(@intFromEnum(ResultFlag.rerouted) == 0x03);
 }
 
 // Handle RESULT payload layout:

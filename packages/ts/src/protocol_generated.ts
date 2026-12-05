@@ -26,6 +26,8 @@ export const CallTag = {
 export const ResultFlag = {
   success: 0,
   failure: 1,
+  route_declined: 2,
+  rerouted: 3,
 } as const;
 
 export const QueryMode = {
@@ -46,7 +48,7 @@ export const column_name_max = 128;
 export const cell_value_max = 4096;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 2;
+export const protocol_version = 3;
 export const ready_frame_size = 7;
 
 // === SHM Region Header (64 bytes) ===

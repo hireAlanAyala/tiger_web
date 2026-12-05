@@ -22,10 +22,15 @@
 import net from "node:net";
 import { createRequire } from "node:module";
 import { ShmClient } from "./shm_client.ts";
-import { matchRoute } from "./routing.ts";
+import {
+  methodNames, routedBody, routedBodyJson, routedId, runRoute,
+  type RouteEntry, type RouteOutcome,
+} from "./route_request.ts";
 import { readRowSet } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
-import { buildReadyFrame, ready_frame_size, registryChecksum } from "./protocol_generated.ts";
+import {
+  buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
+} from "./protocol_generated.ts";
 
 // Native addon must use require (Node.js doesn't support import for .node files).
 // Platform detection follows TB's index.ts pattern — same as shm_client.ts.
@@ -205,10 +210,24 @@ const _resultDv = new DataView(_resultBuf.buffer);
 const _routePayloadBuf = new Uint8Array(FRAME_MAX - 10);
 const _routePayloadDv = new DataView(_routePayloadBuf.buffer);
 
-// Module-level constants hoisted out of dispatchRoutePrefetch hot path.
-// Earlier shape allocated `["get", "put", "post", "delete"]` on every
-// 2-RT request.
-const _methodNames = ["get", "put", "post", "delete"] as const;
+// RESULT flags, generated from protocol.zig's ResultFlag.
+const FLAG_SUCCESS = ResultFlag.success;
+const FLAG_FAILURE = ResultFlag.failure;
+// No handler's `route` accepted the request: it is not one the app
+// accepts. The server answers it as it answers an unknown URL.
+const FLAG_ROUTE_DECLINED = ResultFlag.route_declined;
+// Answer to a handle_render CALL that carried the request: the named
+// operation's `route` declined and another's accepted. The data is
+// that operation's route_prefetch result.
+const FLAG_REROUTED = ResultFlag.rerouted;
+
+// Routes by operation, for a handle_render CALL that carries the
+// request: the server matched the pattern and named the operation, and
+// only that operation's routes are run.
+const routesByOperation: Record<string, RouteEntry[]> = {};
+for (const entry of routeTable) {
+  (routesByOperation[entry.operation] ||= []).push(entry);
+}
 
 function buildResult(requestId: bigint, flag: number, data: Uint8Array): Uint8Array {
   _resultBuf[0] = 0x11; // RESULT tag
@@ -233,33 +252,31 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
   const bodyLen = dv.getUint16(pos, false); pos += 2;
   const body = _decoder.decode(args.subarray(pos, pos + bodyLen));
 
-  // --- Route phase ---
-  const methodStr = _methodNames[method] || "get";
-  const queryIdx = path.indexOf("?");
-  const queryString = queryIdx >= 0 ? path.slice(queryIdx + 1) : "";
-  // Skip URLSearchParams allocation when no query string — most requests.
-  const queryParams = queryString ? new URLSearchParams(queryString) : null;
+  const methodStr = methodNames[method];
+  if (!methodStr) return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+  return routePrefetch(requestId, methodStr, path, body, "", FLAG_SUCCESS);
+}
 
-  let routeResult: any = null;
+// Try every route in the table on a request; for the first whose
+// `route` accepts, run its prefetch and answer with the route result
+// under `acceptedFlag`. `skipOperation` names an operation whose routes
+// the caller already ran (and which declined), or is "".
+function routePrefetch(
+  requestId: bigint, methodStr: string, path: string, body: string,
+  skipOperation: string, acceptedFlag: number,
+): Uint8Array {
+  // --- Route phase ---
+  let routeResult: RouteOutcome | null = null;
   let matchedOp = "";
   for (const entry of routeTable) {
-    if (entry.method !== methodStr) continue;
-    const params = matchRoute(path, entry.pattern);
-    if (!params) continue;
-    if (queryParams) {
-      for (const qname of entry.query_params) {
-        const qval = queryParams.get(qname);
-        if (qval !== null) params[qname] = qval;
-      }
-    }
+    if (entry.operation === skipOperation) continue;
     const routeFn = modules[entry.operation]?.route;
     if (!routeFn) continue;
-    const req = { method: methodStr, path, body, params };
-    routeResult = routeFn(req);
+    routeResult = runRoute(entry, routeFn, methodStr, path, body);
     if (routeResult) { matchedOp = entry.operation; break; }
   }
 
-  if (!routeResult) return buildResult(requestId, 0x01, new Uint8Array(0));
+  if (!routeResult) return buildResult(requestId, FLAG_ROUTE_DECLINED, new Uint8Array(0));
 
   // --- Prefetch phase (multi-capture) ---
   const mod = modules[matchedOp];
@@ -280,11 +297,12 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
 
   // Extract return keys from handler source (same as dispatchPrefetch).
   const capturedKeys: string[] = [];
-  const parsedBody = body.length > 0 ? JSON.parse(body) : {};
+  const idHex = routedId(routeResult);
+  const bodyJsonText = routedBodyJson(routeResult, body);
   const msg = {
     operation: matchedOp,
-    id: (routeResult.id || "").replace(/-/g, ""),
-    body: routeResult.body || parsedBody,
+    id: idHex,
+    body: JSON.parse(bodyJsonText),
     ...(routeResult.params || {}),
   };
 
@@ -314,8 +332,7 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
   //   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
   //   [key_count:1][keys: [key_len:1][key_bytes]...[mode:1]]
   const opValue = (OperationValues as any)[matchedOp];
-  const idHex = (routeResult.id || "0".repeat(32)).replace(/-/g, "").padStart(32, "0");
-  const bodyJson = _encoder.encode(JSON.stringify(routeResult.body || parsedBody));
+  const bodyJson = _encoder.encode(bodyJsonText);
 
   // Reuse the module-level payload buffer instead of allocating
   // `new Uint8Array(FRAME_MAX)` per request. See `_routePayloadBuf`
@@ -362,7 +379,7 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
     buf[rpos] = (capturedQueries[i]?.mode === "query") ? 0x00 : 0x01; rpos += 1;
   }
 
-  return buildResult(requestId, 0x00, buf.subarray(0, rpos));
+  return buildResult(requestId, acceptedFlag, buf.subarray(0, rpos));
 }
 
 // --- Combined Handle+Render (1-RT) ---
@@ -411,7 +428,8 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
-  // Parse: [operation:1][id:16 LE][body_len:2 BE][body][row_set_count:1][row_sets...]
+  // Parse: [operation:1][id:16 LE][route_len:2 BE][method:1][path]
+  //   [body_len:2 BE][body][row_set_count:1][row_sets...]
   const opValue = args[pos]; pos += 1;
   const opName = reverseOpMap[opValue];
   if (!opName) {
@@ -424,10 +442,41 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
   pos += 16;
 
+  // Route section. Present when the server matched the pattern itself
+  // and the handler's `route` has not run: run it here, on the request
+  // it would have been given on 2-RT. Absent (route_len 0) when `route`
+  // already ran, or for a worker completion: id and body are final.
+  const routeLen = dv.getUint16(pos, false); pos += 2;
+  const routeMethod = routeLen > 0 ? methodNames[args[pos]] : undefined;
+  const routePath = routeLen > 0
+    ? _decoder.decode(args.subarray(pos + 1, pos + routeLen)) : "";
+  pos += routeLen;
+
   const bodyLen = dv.getUint16(pos, false); pos += 2;
+  const bodyStr = bodyLen > 0 ? _decoder.decode(args.subarray(pos, pos + bodyLen)) : "";
+  pos += bodyLen;
+
   let body: any = {};
-  if (bodyLen > 0) {
-    const bodyStr = _decoder.decode(args.subarray(pos, pos + bodyLen));
+  if (routeLen > 0) {
+    if (!routeMethod) return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+    let outcome: RouteOutcome | null = null;
+    const routeFn = modules[opName]?.route;
+    const entries = routesByOperation[opName];
+    if (routeFn && entries) {
+      for (const entry of entries) {
+        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr);
+        if (outcome) break;
+      }
+    }
+    // The server named this operation from the pattern alone. Another
+    // route may share the pattern (list and search on one URL): try the
+    // rest of the table, and tell the server which operation it is.
+    if (!outcome) {
+      return routePrefetch(requestId, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
+    }
+    id = routedId(outcome);
+    body = routedBody(outcome, bodyStr);
+  } else if (bodyLen > 0) {
     try {
       body = JSON.parse(bodyStr);
     } catch (e: any) {
@@ -435,7 +484,6 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
       throw e;
     }
   }
-  pos += bodyLen;
 
   const rowSetCount = args[pos]; pos += 1;
   // Row set deserialization follows.

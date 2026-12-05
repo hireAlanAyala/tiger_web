@@ -236,6 +236,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             operation: msg_types.Operation = .root,
             is_mutation: bool = false,
 
+            /// The handle_render CALL in flight carried the request's
+            /// method and path for the sidecar to run the handler's
+            /// `route` on. Only then may its RESULT be `route_declined`
+            /// or `rerouted`.
+            route_requested: bool = false,
+
             /// Worker completion: WAL op of the dispatch this slot
             /// completes. 0 = normal HTTP request. Non-zero = worker
             /// completion: `commit_execute_writes` records a WAL
@@ -858,7 +864,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const message = @import("../message.zig");
             const route_result = native_route(method, path) orelse return false;
-
             var msg = std.mem.zeroes(message.Message);
             msg.operation = route_result.operation;
             msg.id = route_result.id;
@@ -871,7 +876,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (op_idx >= prefetch_specs.specs.len) return false;
             const spec = &(prefetch_specs.specs[op_idx] orelse return false);
 
-            var rows_buf: [@import("../protocol.zig").frame_max]u8 = undefined;
+            const sd = @import("../sidecar_dispatch.zig");
+            var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
             const prefetch_result = execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
@@ -880,9 +886,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 &rows_buf,
             );
 
+            // The server matched the pattern; the handler's `route`
+            // has not run. Send the request along so the sidecar runs
+            // it before `handle`, in this same round trip.
             return server.send_combined_for_slot(
                 slot,
                 msg,
+                .{ .method = method, .path = path },
                 rows_buf[0..prefetch_result.rows_len],
                 prefetch_result.row_set_count,
             );
@@ -897,11 +907,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server: *Server,
             slot: *PipelineSlot,
             msg: App.Message,
+            route: ?@import("../sidecar_dispatch.zig").Route,
             rows_data: []const u8,
             row_set_count: u8,
         ) bool {
             assert(slot.stage == .idle);
             assert(msg.operation != .root);
+            assert(!slot.sidecar.route_requested);
+            // A worker completion has no request to route.
+            if (slot.connection == null) assert(route == null);
 
             const sd = @import("../sidecar_dispatch.zig");
             if (!server.shm_bus.ready) return false;
@@ -918,6 +932,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 request_id,
                 msg.operation,
                 msg.id,
+                route,
                 body,
                 rows_data,
                 row_set_count,
@@ -925,6 +940,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             bus.finalize_slot_send(slot_idx, @intCast(frame_len));
 
             slot.msg = msg;
+            slot.sidecar.route_requested = route != null;
             slot.sidecar.request_id = request_id;
             slot.sidecar.operation = msg.operation;
             slot.sidecar.sequence = server.sidecar_next_sequence;
@@ -1039,13 +1055,38 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return null;
         }
 
+        // Routes may share a method and pattern (GET /products: list
+        // or search, told apart by the handlers' `route` functions).
+        // `native_route` returns the first, and `try_dispatch` picks
+        // native or sidecar dispatch from it, so all of them must run
+        // in the same place.
+        comptime {
+            const gen = @import("../generated/routes.generated.zig");
+            const handlers_gen = @import("../generated/handlers.generated.zig");
+            @setEvalBranchQuota(1_000 + gen.routes.len * gen.routes.len * 200);
+            for (gen.routes, 0..) |route, route_index| {
+                for (gen.routes[route_index + 1 ..]) |other| {
+                    if (other.method != route.method) continue;
+                    if (!std.mem.eql(u8, other.pattern, route.pattern)) continue;
+                    if (handlers_gen.is_sidecar_operation(other.operation) !=
+                        handlers_gen.is_sidecar_operation(route.operation))
+                    {
+                        @compileError("routes for ." ++ @tagName(route.operation) ++
+                            " and ." ++ @tagName(other.operation) ++ " share " ++
+                            route.pattern ++ " but one is a Zig handler and the other" ++
+                            " runs in the sidecar");
+                    }
+                }
+            }
+        }
+
         /// Execute prefetch SQL queries and serialize row sets into rows_buf.
         fn execute_prefetch_queries(
             storage: *Storage,
             spec: *const prefetch_specs.PrefetchSpec,
             msg: *const @import("../message.zig").Message,
             body: []const u8,
-            rows_buf: *[@import("../protocol.zig").frame_max]u8,
+            rows_buf: *[@import("../sidecar_dispatch.zig").handle_render_rows_max]u8,
         ) struct { rows_len: usize, row_set_count: u8 } {
             assert(spec.queries.len <= std.math.maxInt(u8));
             var rows_pos: usize = 0;
@@ -1419,11 +1460,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             };
 
-            if (result.flag != .success) {
-                server.cancel_slot_with_503(slot, .out_of_dispatch);
-                return;
+            switch (result.flag) {
+                .success => server.shm_on_success(slot, result.data),
+                .failure => server.cancel_slot_with_503(slot, .out_of_dispatch),
+                .route_declined => server.shm_on_route_declined(slot),
+                .rerouted => server.shm_on_rerouted(slot, result.data),
             }
+        }
 
+        /// A successful RESULT: the next stage for the slot.
+        fn shm_on_success(server: *Server, slot: *PipelineSlot, data: []const u8) void {
             const slot_idx = server.slot_index(slot);
             switch (slot.stage) {
                 .handle_pending => {
@@ -1432,13 +1478,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .slot = slot_idx,
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
-                    server.parse_combined_result_into_slot(slot, result.data);
+                    server.parse_combined_result_into_slot(slot, data);
                     slot.stage = .execute_writes;
                     server.tracer.start(.{ .pipeline_stage = .{
                         .stage = .execute_writes,
                         .slot = slot_idx,
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
+                    server.commit_dispatch_resume(slot);
                 },
                 .route_prefetch_pending => {
                     server.tracer.stop(.{ .pipeline_stage = .{
@@ -1446,20 +1493,104 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .slot = slot_idx,
                         .op = null,
                     } });
-                    if (!server.parse_route_prefetch_result_into_slot(slot, result.data)) {
-                        server.cancel_slot_with_503(slot, .out_of_dispatch);
-                        return;
-                    }
-                    slot.stage = .execute_route_prefetch;
-                    server.tracer.start(.{ .pipeline_stage = .{
-                        .stage = .execute_route_prefetch,
-                        .slot = slot_idx,
-                        .op = @intFromEnum(slot.sidecar.operation),
-                    } });
+                    server.shm_route_result(slot, data);
                 },
                 else => unreachable, // find_slot_by_request_id only returns those two
             }
+        }
+
+        /// A route result arrived: the operation whose `route` accepted
+        /// the request, its id and body, and the queries its prefetch
+        /// declared. Run them and send the handle_render CALL.
+        fn shm_route_result(server: *Server, slot: *PipelineSlot, data: []const u8) void {
+            assert(slot.stage == .route_prefetch_pending);
+            assert(!slot.sidecar.is_mutation);
+            assert(!slot.sidecar.route_requested);
+            if (!server.parse_route_prefetch_result_into_slot(slot, data)) {
+                server.cancel_slot_with_503(slot, .out_of_dispatch);
+                return;
+            }
+            slot.stage = .execute_route_prefetch;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .execute_route_prefetch,
+                .slot = server.slot_index(slot),
+                .op = @intFromEnum(slot.sidecar.operation),
+            } });
             server.commit_dispatch_resume(slot);
+        }
+
+        /// The server guessed the operation from the route pattern and
+        /// sent a 1-RT CALL; that operation's `route` declined and
+        /// another's accepted (two routes can share a pattern). The
+        /// rows the server prefetched were for the wrong operation:
+        /// drop them and carry on as after a route_prefetch CALL.
+        fn shm_on_rerouted(server: *Server, slot: *PipelineSlot, data: []const u8) void {
+            const route_requested = switch (slot.stage) {
+                .handle_pending => slot.sidecar.route_requested,
+                // The sidecar was asked for a route result; the plain
+                // success flag carries it. This is not that.
+                .route_prefetch_pending => false,
+                else => unreachable, // find_slot_by_request_id only returns those two
+            };
+            if (!route_requested) {
+                log.warn(
+                    "sidecar: rerouted a CALL that carried no route, slot={d} stage={s}",
+                    .{ server.slot_index(slot), @tagName(slot.stage) },
+                );
+                server.cancel_slot_with_503(slot, .out_of_dispatch);
+                return;
+            }
+            assert(slot.connection != null);
+            log.mark.debug(
+                "sidecar: rerouted from .{s}, slot={d}",
+                .{ @tagName(slot.sidecar.operation), server.slot_index(slot) },
+            );
+            server.tracer.stop(.{ .pipeline_stage = .{
+                .stage = .handle_pending,
+                .slot = server.slot_index(slot),
+                .op = @intFromEnum(slot.sidecar.operation),
+            } });
+            // Give back what the guessed operation took: its place in
+            // the mutation order, and the request state built for it.
+            if (slot.sidecar.is_mutation) {
+                assert(server.sidecar_pending_mutation_count > 0);
+                server.sidecar_pending_mutation_count -= 1;
+                slot.sidecar.is_mutation = false;
+                server.recompute_sidecar_lowest_pending_mutation();
+            }
+            slot.sidecar.route_requested = false;
+            slot.sidecar.operation = .root;
+            slot.sidecar.body_len = 0;
+            slot.msg = null;
+            slot.stage = .route_prefetch_pending;
+            server.shm_route_result(slot, data);
+        }
+
+        /// The sidecar ran the handler's `route` and it returned null.
+        /// That is the handler's answer, not a fault: respond as for a
+        /// request no pattern matches. A sidecar that declines a route
+        /// it was never given is faulty, and gets the 503.
+        fn shm_on_route_declined(server: *Server, slot: *PipelineSlot) void {
+            const route_requested = switch (slot.stage) {
+                .route_prefetch_pending => true,
+                .handle_pending => slot.sidecar.route_requested,
+                else => unreachable, // find_slot_by_request_id only returns those two
+            };
+            if (!route_requested) {
+                log.warn(
+                    "sidecar: declined a route it was not given, .{s}",
+                    .{@tagName(slot.sidecar.operation)},
+                );
+                server.cancel_slot_with_503(slot, .out_of_dispatch);
+                return;
+            }
+            // A worker completion is never routed.
+            assert(slot.connection != null);
+            log.mark.warn(
+                "sidecar: route declined, slot={d} stage={s}",
+                .{ server.slot_index(slot), @tagName(slot.stage) },
+            );
+            server.cancel_slot(slot, .out_of_dispatch, .unmapped);
         }
 
         fn suspend_connection(server: *Server, conn: *Connection) void {
@@ -2446,7 +2577,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(pos + body_len <= data.len);
 
             const body_max = @import("../message.zig").body_max;
-            if (body_len > 0 and body_len <= body_max) {
+            // A body `route` built that does not fit cannot be handed
+            // to `handle`; an empty one in its place would be a lie.
+            if (body_len > body_max) {
+                log.warn(
+                    "route_prefetch: .{s} route body is {d} bytes, limit {d}",
+                    .{ @tagName(op), body_len, body_max },
+                );
+                return false;
+            }
+            if (body_len > 0) {
                 stdx.copy_disjoint(
                     .exact,
                     u8,
@@ -2723,10 +2863,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.sidecar_bus_wired);
             assert(slot.stage == .execute_route_prefetch);
             assert(slot.msg != null);
-            const proto = @import("../protocol.zig");
             const data = slot.sidecar.route_buf[0..slot.sidecar.route_len];
 
-            var rows_buf: [proto.frame_max]u8 = undefined;
+            const sd = @import("../sidecar_dispatch.zig");
+            var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
             var rows_pos: usize = 0;
             var query_count: u8 = 0;
             if (data.len > 0) {
@@ -2758,32 +2898,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const msg = slot.msg.?;
             assert(msg.operation != .root);
             const body = msg.body[0..slot.sidecar.body_len];
+            assert(!slot.sidecar.route_requested);
 
-            // Build combined CALL args inline. Format:
-            // [operation:1][id:16 LE][body_len:2 BE][body]
-            // [row_set_count:1][rows...]
-            const args_max = 1 + 16 + 2 +
-                @import("http.zig").body_max +
-                1 + @import("../protocol.zig").frame_max;
-            var args_buf: [args_max]u8 = undefined;
-            var pos: usize = 0;
-
-            args_buf[pos] = @intFromEnum(msg.operation);
-            pos += 1;
-            std.mem.writeInt(u128, args_buf[pos..][0..16], msg.id, .little);
-            pos += 16;
-            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
-            pos += 2;
-            if (body.len > 0) {
-                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
-                pos += body.len;
-            }
-            args_buf[pos] = row_set_count;
-            pos += 1;
-            if (rows_data.len > 0) {
-                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..rows_data.len], rows_data);
-                pos += rows_data.len;
-            }
+            // No route section: the first CALL ran the handler's
+            // `route`, and msg.id and body are its results.
+            const sd = @import("../sidecar_dispatch.zig");
+            var args_buf: [sd.handle_render_args_max]u8 = undefined;
+            const pos = sd.build_handle_render_args(
+                &args_buf,
+                msg.operation,
+                msg.id,
+                null,
+                body,
+                rows_data,
+                row_set_count,
+            );
 
             const request_id = server.sidecar_next_request_id;
             server.sidecar_next_request_id +%= 1;
@@ -2794,7 +2923,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
             const bus = &server.shm_bus;
-            const sd = @import("../sidecar_dispatch.zig");
             if (!sd.send_call(
                 @TypeOf(bus.*),
                 bus,
@@ -2840,6 +2968,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *PipelineSlot,
             ctx: CancelContext,
         ) void {
+            server.cancel_slot(slot, ctx, .unavailable);
+        }
+
+        /// What the client is told when its slot is cancelled.
+        const CancelResponse = enum {
+            /// 503: the sidecar could not answer. Retry.
+            unavailable,
+            /// The app does not accept this request. Same response as a
+            /// request no route pattern matches.
+            unmapped,
+        };
+
+        /// Give up on a slot's request: answer the client, release the
+        /// slot's place in the mutation order, reset the slot.
+        fn cancel_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            ctx: CancelContext,
+            response: CancelResponse,
+        ) void {
             // Pair-assert: caller's declared context must match the
             // actual dispatch state. If a future caller picks the
             // wrong enum variant, this fires loudly at the call site
@@ -2869,9 +3017,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
-                    const resp = sidecar_unavailable_response(conn);
                     conn.keep_alive = false;
-                    conn.set_response(resp.offset, resp.len);
+                    switch (response) {
+                        .unavailable => {
+                            const resp = sidecar_unavailable_response(conn);
+                            conn.set_response(resp.offset, resp.len);
+                        },
+                        .unmapped => {
+                            const resp = unmapped_response(conn);
+                            conn.set_response(resp.offset, resp.len);
+                        },
+                    }
                 }
             }
             // Cancel any open tracer spans for this slot.
@@ -3265,7 +3421,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.sidecar.body_len = @intCast(result_len);
                 slot.sidecar.worker_completes_op = dispatch_op;
 
-                if (!server.send_combined_for_slot(slot, msg, "", 0)) {
+                if (!server.send_combined_for_slot(slot, msg, null, "", 0)) {
                     log.warn(
                         "worker completion: send failed for op={d}, slot reset",
                         .{dispatch_op},

@@ -499,40 +499,78 @@ ships that a later step is known to replace.
       routes "via `app.zig:handler_route()`", the native route
       function. What was built matches the URL pattern only, then
       sends the path `:id` and the raw body. The handler's `route`
-      never runs on that path, so two things go wrong in the
-      TypeScript example today:
-      - the server's own queries use the wrong values:
-        `create_product` looks up `msg.id`, which `route` takes from
-        the body, with the path id (zero); `transfer_inventory` looks
-        up `msg.body.target_id`, which `route` builds from `:sub_id`,
-        in the raw body;
-      - `handle` sees a `ctx` without `route`'s validation, defaults
-        and reshaping.
-      Read from the code; reproduce in a test first.
-    - **No record that this was a chosen trade-off** in the owner's
-      prompts, the decision doc or the commit messages. Worker
-      completions are not affected: they have no route (owner,
-      2026-04-09).
-    - **The fix keeps one round trip.** Throughput was the point of
-      this path (owner, 2026-12-04), so falling back to two round
-      trips is the last resort, not the rule.
-      1. The scanner reads what `route` returns the way it already
-         reads `prefetch`: where `id` and each `body` field come from
-         (a path parameter, a query parameter, a body field). The
-         server's queries then take their parameters from the right
-         place.
-      2. The combined call carries the matched path parameters, and
-         the sidecar runs `route` in process before `handle`. No extra
-         round trip; `handle` gets exactly the `ctx` it gets on the
-         two-round-trip path. A declined route (`null`) comes back as
-         a flag and the client gets the unmapped response.
-      3. Two round trips only where a query parameter depends on
-         something the scanner cannot trace through `route`, and for
-         routes that share a method and pattern (only `route` can
-         choose between them).
-    - **Measure before and after** with the existing load tool, same
-      mix as `decision-shm-1rt-protocol.md`. Expected cost: one JS call
-      and a second parse of the body per request.
+      never ran on that path. No record that this was a chosen
+      trade-off in the owner's prompts, the decision doc or the commit
+      messages. Worker completions are not affected: they have no
+      route (owner, 2026-04-09). Throughput was the point of this path
+      (owner, 2026-12-04), so the fix keeps one round trip.
+    - [x] **(i) The sidecar runs `route` inside the one round trip.**
+      The combined call carries the request's method and path
+      (protocol version 3). The sidecar runs the named operation's
+      `route` before `handle`, through the same code as the
+      two-round-trip path (`packages/ts/src/route_request.ts`), so
+      `handle` gets the same `ctx` either way.
+      - The handler declines: the sidecar tries the other routes in
+        the table in the same call. Two operations can share a pattern
+        (`GET /products` is list or search); the server only guessed
+        the first. If another accepts, the answer is `rerouted` with
+        that operation's queries and the server carries on as on the
+        two-round-trip path. Plain list stays one trip, search takes
+        two. Before, the fast path served every search as a list.
+      - Nothing accepts: `route_declined`, and the client gets the
+        unmapped response. On the two-round-trip path this used to be
+        a 503.
+      - A route body over `body_max` is refused (503 and a warning);
+        it used to reach `handle` as an empty body.
+      - **Measured** (2026-12-04, ReleaseSafe, real TypeScript sidecar,
+        every request forced through it, 4 connections, 100k requests,
+        3 runs each, req/s):
+
+        | mix | before | after |
+        |---|---|---|
+        | list_products | 31.9k–32.7k | 31.2k–33.9k |
+        | create_product | 24.4k–25.7k | 25.9k–26.5k |
+        | create 80 / list 20 | 21.7k–22.8k | 22.3k–23.1k |
+
+        No loss. Four connections because above the slot count the
+        numbers measure the pacing defect below, not this change.
+    - [ ] **(ii) The server's own queries take their parameters from
+      where `route` takes them.** Still wrong after (i), reproduced
+      with the real sidecar: a second `create_product` with the same
+      id is looked up with the path id (zero), finds nothing, and the
+      INSERT fails ("handle SQL failed", empty 200) where the
+      two-round-trip path answers `version_conflict`.
+      `transfer_inventory` looks up `msg.body.target_id` in the raw
+      body. The scanner reads what `route` returns the way it already
+      reads `prefetch`: where `id` and each `body` field come from (a
+      path parameter, a query parameter, a body field). Two round
+      trips only where a query parameter depends on something the
+      scanner cannot trace through `route`. Then the sidecar checks
+      the id the server used against the id `route` returned, so a
+      wrong trace is a loud failure and not a wrong row.
+    - **Found while measuring; both predate this step and are next.**
+      - **A tick is not 10 ms while a request is in flight.** The main
+        loop stops waiting whenever a pipeline slot is busy
+        (`tick_wait_ns` returns 0) and every pass counts a tick. The
+        sidecar response timeout (500 ticks, meant as 5 s) and the
+        worker deadline are counted in those ticks, so they run out in
+        well under a millisecond of spinning. Seen: a first-time code
+        path in the sidecar answered in 17 ms and was cut off with
+        "response timeout (500 ticks)" and a 503.
+      - **Throughput through the sidecar is paced by the tick.** Same
+        binary, same sidecar, `list_products`: 1 connection 99 req/s
+        (p50 10 ms), 4 connections 23k, 64 connections 7k (p50 9 ms),
+        128 connections 3.8k (p50 33 ms). April's record is 45k–57k at
+        64–128 connections. A request that arrives while the loop is
+        in its 10 ms wait is sent to the sidecar and its answer is not
+        looked at until the wait ends. `acquire_ready_channel` also
+        gives the one sidecar channel to one slot at a time, so the
+        four pipeline slots never run together. Bisect before
+        changing anything (`98c0b88` fixed this once, 362 → 45k).
+      - The server panics on a `--sidecar` socket path longer than a
+        `sockaddr_un` (unreachable in `posix.bind`).
+      - The protocol guide gives `request_id` as u32 for every frame;
+        CALL and RESULT on the request path are u64.
   - [ ] **3c. Query table sized by the registry, worker list.**
   - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
     `emit_handlers_zig`.**

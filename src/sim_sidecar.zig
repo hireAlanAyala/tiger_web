@@ -27,6 +27,7 @@ const SimIO = @import("sim_io.zig").SimIO;
 const shm_layout = @import("framework/shm_layout.zig");
 const ResultFlag = @import("framework/wire.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
+const http = @import("framework/http.zig");
 
 /// What the server under test expects in READY.
 const registry_checksum_compiled = protocol.registry_checksum(message.Operation);
@@ -86,6 +87,45 @@ const SimSidecar = struct {
     /// operation. Tests use this to prove the completion handler ran.
     completion_calls_processed: u32,
 
+    /// Which CALLs this sidecar answers with `route_declined`, as a
+    /// handler whose `route` returned null would.
+    route_decline: RouteDecline,
+
+    /// The route section of the last handle_render CALL: the request's
+    /// method and path when the server asks the sidecar to run the
+    /// handler's `route`, null when the route was already applied.
+    route_seen: ?RouteSeen,
+
+    const RouteDecline = enum {
+        never,
+        /// Every CALL that asks for `route`: route_prefetch, and a
+        /// handle_render that carries a route section.
+        routed,
+        /// A handle_render that carries no route section. No correct
+        /// sidecar does this: there is no route to decline.
+        unrouted_handle_render,
+        /// A handle_render that carries a route section is answered
+        /// `rerouted`: the named operation's route declined, and the
+        /// operation `build_route_result` picks accepted.
+        reroute,
+        /// A CALL that carries no route (route_prefetch, or the 2-RT
+        /// handle_render) is answered `rerouted`. No correct sidecar
+        /// does this.
+        reroute_unrouted,
+    };
+
+    const RouteSeen = struct {
+        method: http.Method,
+        path_buf: [path_max]u8,
+        path_len: u16,
+
+        const path_max = 256;
+
+        fn path(seen: *const RouteSeen) []const u8 {
+            return seen.path_buf[0..seen.path_len];
+        }
+    };
+
     fn init(io: *SimIO, shm_bus: *ShmBus, slot: usize, listen_fd: SimIO.fd_t) SimSidecar {
         return .{
             .io = io,
@@ -98,6 +138,8 @@ const SimSidecar = struct {
             .dispatch_worker_name = null,
             .write_sql = null,
             .completion_calls_processed = 0,
+            .route_decline = .never,
+            .route_seen = null,
         };
     }
 
@@ -175,6 +217,7 @@ const SimSidecar = struct {
         // Build RESULT data based on function name.
         var data_buf: [1024]u8 = undefined;
         var data_pos: usize = 0;
+        var flag: protocol.ResultFlag = .success;
 
         if (std.mem.eql(u8, name, "handle_render")) {
             // 1-RT combined: [status][session][writes][dispatches][html]
@@ -184,17 +227,46 @@ const SimSidecar = struct {
             const operation: message.Operation = @enumFromInt(args[0]);
             const is_completion = operation == worker_operation;
             if (is_completion) self.completion_calls_processed += 1;
+            self.route_seen = route_section(args);
+            // A completion has no HTTP request, so no route to run.
+            if (is_completion) assert(self.route_seen == null);
+            const routed = self.route_seen != null;
+            flag = switch (self.route_decline) {
+                .never => .success,
+                .routed => if (routed) .route_declined else .success,
+                .unrouted_handle_render => if (routed) .success else .route_declined,
+                .reroute => if (routed) .rerouted else .success,
+                .reroute_unrouted => if (routed) .success else .rerouted,
+            };
+            if (flag == .rerouted and routed) {
+                const seen = &self.route_seen.?;
+                const body = handle_render_body(args);
+                data_pos = build_route_result(&data_buf, seen.method, seen.path(), body);
+            }
             const dispatch_name = if (is_completion) null else self.dispatch_worker_name;
-            data_pos += build_handle_result(
-                data_buf[data_pos..],
-                dispatch_name,
-                self.write_sql,
-            );
-            const html_content = "<div>sim</div>";
-            stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html_content.len], html_content);
-            data_pos += html_content.len;
+            if (flag == .success) {
+                data_pos += build_handle_result(
+                    data_buf[data_pos..],
+                    dispatch_name,
+                    self.write_sql,
+                );
+                const html = "<div>sim</div>";
+                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
+                data_pos += html.len;
+            }
         } else if (std.mem.eql(u8, name, "route_prefetch")) {
-            data_pos += build_route_result(data_buf[data_pos..], args);
+            // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
+            assert(args.len >= 5);
+            const path_len = std.mem.readInt(u16, args[1..3], .big);
+            const path = args[3..][0..path_len];
+            const body_len = std.mem.readInt(u16, args[3 + path_len ..][0..2], .big);
+            const body = args[3 + path_len + 2 ..][0..body_len];
+            data_pos += build_route_result(&data_buf, @enumFromInt(args[0]), path, body);
+            flag = switch (self.route_decline) {
+                .routed => .route_declined,
+                .reroute_unrouted => .rerouted,
+                .never, .unrouted_handle_render, .reroute => .success,
+            };
         } else {
             // Unknown function — empty data.
         }
@@ -203,8 +275,8 @@ const SimSidecar = struct {
         const pos = protocol.build_result(
             &shm_slot.response,
             request_id,
-            .success,
-            data_buf[0..data_pos],
+            flag,
+            if (flag == .route_declined) "" else data_buf[0..data_pos],
         ) orelse return;
 
         // Set response metadata + CRC + state.
@@ -226,27 +298,54 @@ const SimSidecar = struct {
         self.calls_processed += 1;
     }
 
+    /// The route section of handle_render args:
+    ///   [operation: u8][id: 16 bytes LE][route_len: u16 BE]
+    ///   [method: u8][path: route_len - 1 bytes]
+    /// Null when route_len is 0.
+    fn route_section(args: []const u8) ?RouteSeen {
+        assert(args.len >= 1 + 16 + 2);
+        const route_len = std.mem.readInt(u16, args[17..19], .big);
+        if (route_len == 0) return null;
+        assert(route_len >= 2); // Method and a path of at least "/".
+        assert(args.len >= 19 + route_len);
+        const path = args[20..][0 .. route_len - 1];
+        assert(path[0] == '/');
+        var seen: RouteSeen = .{
+            .method = @enumFromInt(args[19]),
+            .path_buf = undefined,
+            .path_len = @intCast(path.len),
+        };
+        stdx.copy_disjoint(.exact, u8, seen.path_buf[0..path.len], path);
+        return seen;
+    }
+
+    /// The request body of handle_render args, after the route section.
+    fn handle_render_body(args: []const u8) []const u8 {
+        const route_len = std.mem.readInt(u16, args[17..19], .big);
+        const body_at = 19 + route_len;
+        const body_len = std.mem.readInt(u16, args[body_at..][0..2], .big);
+        return args[body_at + 2 ..][0..body_len];
+    }
+
     /// Build route RESULT data matching parse_route_prefetch_result:
     ///   [operation: u8][id: 16 bytes LE][body_len: u16 BE][body]
-    ///   [sql_declarations...] (empty here — sim has no prefetch SQL)
-    fn build_route_result(buf: []u8, args: []const u8) usize {
-        // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
-        assert(args.len >= 5);
-        var apos: usize = 0;
-        _ = args[apos]; // method byte
-        apos += 1;
-        const path_len = std.mem.readInt(u16, args[apos..][0..2], .big);
-        apos += 2;
-        const path = args[apos..][0..path_len];
-        apos += path_len;
-        const body_len = std.mem.readInt(u16, args[apos..][0..2], .big);
-        apos += 2;
-        const body = args[apos..][0..body_len];
+    ///   [query_count: u8 = 0][key_count: u8 = 0] — sim has no prefetch SQL
+    fn build_route_result(
+        buf: []u8,
+        method: http.Method,
+        path: []const u8,
+        body: []const u8,
+    ) usize {
+        assert(path.len > 0);
+        // The path up to the query string picks the operation.
+        const query_start = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
+        const path_only = path[0..query_start];
 
-        const op: message.Operation = if (std.mem.eql(u8, path, "/products"))
-            .create_product
-        else
-            .list_products;
+        const op: message.Operation =
+            if (method == .post and std.mem.eql(u8, path_only, "/products"))
+                .create_product
+            else
+                .list_products;
 
         var pos: usize = 0;
         buf[pos] = @intFromEnum(op);
@@ -260,7 +359,12 @@ const SimSidecar = struct {
             stdx.copy_disjoint(.exact, u8, buf[pos..][0..body.len], body);
             pos += body.len;
         }
-        // No SQL declarations — sim renders without prefetch.
+        // No SQL declarations — sim renders without prefetch. The
+        // counts are still written, as the real sidecar writes them.
+        buf[pos] = 0; // query_count
+        pos += 1;
+        buf[pos] = 0; // key_count
+        pos += 1;
         return pos;
     }
 
@@ -947,6 +1051,222 @@ test "sidecar: a read operation that returns a write is refused" {
     // The write was not applied: the row is still there, so inserting
     // its primary key again fails.
     try std.testing.expect(!h.storage.execute(row_insert, .{}));
+}
+
+test "1-RT: the combined CALL carries the request's method and path" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The handler's `route` decides what the handler sees, so the
+    // sidecar needs the request it would have been given on 2-RT:
+    // method, path and query string, unchanged.
+    const path = "/products/aabbccdd11223344aabbccdd11223344?tab=stock";
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+
+    // One round trip.
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    const seen = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(http.Method.put, seen.method);
+    try std.testing.expectEqualStrings(path, seen.path());
+}
+
+test "2-RT: the second CALL carries no route, it was already run" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+}
+
+test "1-RT: the named operation's route declines, another's accepts → rerouted" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The server guesses update_product from PUT /products/:id, a
+    // mutation, and prefetches for it. The sidecar answers that
+    // list_products' route is the one that accepted: a read.
+    assert(message.Operation.update_product.is_mutation());
+    assert(!message.Operation.list_products.is_mutation());
+    h.sidecar.route_decline = .reroute;
+    // A write returned for the rerouted operation must be judged
+    // against that operation, not the guess: list_products is a read.
+    h.sidecar.write_sql = "DELETE FROM login_codes";
+
+    const mark = marks.check("sidecar: rerouted from");
+    const path = "/products/aabbccdd11223344aabbccdd11223344";
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    // The second CALL going out proves the server took the reroute.
+    try wait_until_calls(&h, 2);
+    try mark.expect_hit();
+
+    // The guess gave back its place in the mutation order, while the
+    // request is still in flight as a read.
+    try std.testing.expectEqual(@as(u32, 0), h.server.sidecar_pending_mutation_count);
+
+    const refused = marks.check("sidecar: read operation");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try refused.expect_hit();
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+
+    // Two round trips: the rerouted CALL, then handle_render with no
+    // route section, as after route_prefetch.
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+    try std.testing.expectEqual(@as(u32, 0), h.server.sidecar_pending_mutation_count);
+    for (&h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+}
+
+test "1-RT: rerouted to an operation that renders → 200 in two round trips" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .reroute;
+
+    // GET /products is list_products or search_products; only the
+    // handlers' `route` functions can tell.
+    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+
+    // Without a reroute the same request is one round trip.
+    h.sidecar.route_decline = .never;
+    h.prepare_next_request();
+    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.calls_processed);
+}
+
+test "sidecar: rerouting a CALL that carried no route is a failure → 503" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .reroute_unrouted;
+
+    const mark = marks.check("sidecar: rerouted from");
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_not_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    for (&h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+}
+
+/// Tick until the sidecar has answered `count` CALLs.
+fn wait_until_calls(h: *TestHarness, count: u32) !void {
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.sidecar.calls_processed >= count) return;
+        h.tick_all();
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "1-RT: a request the handler's route declines is answered as unmapped" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // A mutation, so the declined CALL also has to give back its place
+    // in the mutation order.
+    assert(message.Operation.update_product.is_mutation());
+    h.sidecar.route_decline = .routed;
+
+    const mark = marks.check("sidecar: route declined");
+    const path = "/products/aabbccdd11223344aabbccdd11223344";
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    // The same answer a request with no matching pattern gets: the
+    // sidecar is healthy, the request is not one the app accepts.
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqualStrings("invalid request\n", resp.body);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    try std.testing.expectEqual(@as(u32, 0), h.server.sidecar_pending_mutation_count);
+    for (&h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+
+    // The slot and channel are free again.
+    h.sidecar.route_decline = .never;
+    h.prepare_next_request();
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp_next.body, "<div>sim</div>") != null);
+}
+
+test "2-RT: a request no handler's route accepts is answered as unmapped" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .routed;
+
+    const mark = marks.check("sidecar: route declined");
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqualStrings("invalid request\n", resp.body);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    for (&h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+}
+
+test "sidecar: declining a route it was never given is a failure → 503" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .unrouted_handle_render;
+
+    // 2-RT: the route already ran and accepted. A second CALL answered
+    // with `route_declined` is a sidecar defect, not a bad request.
+    const mark = marks.check("sidecar: route declined");
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_not_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
 }
 
 test "sidecar: response timeout → terminate → 503" {
