@@ -159,20 +159,25 @@ if (socketPath) {
     sock.write(frame);
     console.log(`[shm] READY sent to ${socketPath}`);
   });
-  // The server answers a READY it refuses by closing the connection;
-  // the reason is in the server's log, not on this socket.
+  // The control connection is this process's reason to run: the server
+  // sends requests only to a sidecar it is connected to. Closed means
+  // the server is gone, or refused the READY above (the reason is in
+  // the server's log, not on this socket). Either way nothing will
+  // arrive, and a sidecar that stayed would poll the shared memory for
+  // ever. Exit, and let whoever started this process start another
+  // (the server's supervisor, or `tiger-web dev`).
   sock.on("close", () => {
     console.error(
-      "[shm] control connection closed by the server. If this followed READY, " +
-      "the server refused to pair (protocol version or operation registry " +
+      "[shm] control connection closed by the server: exiting. If this followed " +
+      "READY, the server refused to pair (protocol version or operation registry " +
       "mismatch): see the server log, then rebuild the project against that binary.",
     );
+    process.exit(1);
   });
   sock.on("error", (e: any) => {
     console.error(`[shm] control socket error: ${e.message}`);
     process.exit(1);
   });
-  // Keep socket alive — disconnect = server kills our requests.
 }
 
 // --- Frame dispatch ---

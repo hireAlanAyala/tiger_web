@@ -545,14 +545,14 @@ const ServerChild = struct {
         try server.child.spawn();
         errdefer _ = server.child.kill() catch {};
 
-        // The server's shared memory is named after its process id
-        // (`wire_sidecar` in framework/server.zig).
-        const shm = std.fmt.bufPrint(&server.shm_name_buf, "tiger-{d}", .{server.child.id}) catch
-            unreachable;
-        server.shm_name_len = @intCast(shm.len);
-
         server.port = try read_ready_port(server.child.stdout.?);
         if (port != 0) assert(server.port == port);
+
+        // The server's shared memory is named after its port
+        // (`wire_sidecar` in framework/server.zig).
+        const shm = std.fmt.bufPrint(&server.shm_name_buf, "tiger-{d}", .{server.port}) catch
+            unreachable;
+        server.shm_name_len = @intCast(shm.len);
         return server;
     }
 

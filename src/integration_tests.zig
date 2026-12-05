@@ -83,3 +83,57 @@ test "start smoke" {
     try std.testing.expectEqual(std.http.Status.ok, response.status);
     try std.testing.expect(response_body.items.len > 0);
 }
+
+test "start: a sidecar socket path that is too long is refused, not a crash" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    // What an operator typed, not an invariant of the program: an
+    // error that says so. It was an assertion failure.
+    const path = "/tmp/" ++ "a" ** 120 ++ ".sock";
+    const result = try shell.exec_raw(
+        "{tiger_web} start --port=0 --db=:memory: --sidecar={path}",
+        .{ .tiger_web = tiger_web, .path = path },
+    );
+    try std.testing.expect(result.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "--sidecar") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "107") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "panic") == null);
+}
+
+test "start: a sidecar socket that cannot be made stops the server" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    // The server went on without it and answered 503 to every request
+    // for a sidecar, with one warning in its log. And it must leave no
+    // shared memory behind: it never got as far as serving.
+    const regions_before = try shared_memory_count();
+    const result = try shell.exec_raw(
+        "{tiger_web} start --port=0 --db=:memory: --sidecar=/no-such-directory/sidecar.sock",
+        .{ .tiger_web = tiger_web },
+    );
+    try std.testing.expect(result.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "sidecar socket") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "panic") == null);
+    try std.testing.expectEqual(regions_before, try shared_memory_count());
+}
+
+/// Every server's regions of shared memory on this machine.
+fn shared_memory_count() !u32 {
+    var dir = try std.fs.openDirAbsolute("/dev/shm", .{ .iterate = true });
+    defer dir.close();
+
+    var count: u32 = 0;
+    var entries = dir.iterate();
+    while (try entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "tiger-")) count += 1;
+    }
+    return count;
+}

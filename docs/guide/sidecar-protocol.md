@@ -10,12 +10,23 @@ The server creates two SHM regions:
 
 | Region | Name | Purpose |
 |--------|------|---------|
-| Request | `tiger-{pid}` | HTTP request dispatch (1-RT and 2-RT) |
-| Worker | `tiger-{pid}-workers` | Async worker dispatch + QUERY sub-protocol |
+| Request | `tiger-{port}` | HTTP request dispatch (1-RT and 2-RT) |
+| Worker | `tiger-{port}-workers` | Async worker dispatch + QUERY sub-protocol |
 
-The sidecar receives the request SHM name as CLI arg 1. The worker
-SHM name is `{request_name}-workers`. Both regions are POSIX shared
-memory (POSIX `shm_open` — `/dev/shm/` on Linux, kernel-managed on macOS).
+`{port}` is the port the server listens on. The sidecar receives the
+request SHM name as CLI arg 1. The worker SHM name is
+`{request_name}-workers`. Both regions are POSIX shared memory (POSIX
+`shm_open` — `/dev/shm/` on Linux, kernel-managed on macOS).
+
+Whoever starts the sidecar is given the two values it needs, the
+request SHM name and the control socket path, as `SHM` and `SOCK`:
+`tiger-web dev` sets them for the project's `start` hook, and a server
+started with a sidecar command (`tiger-web start ... -- <command>`)
+sets them in that command's environment.
+
+A server that is killed leaves its two regions behind. The next server
+on the same port removes and recreates them, so a machine holds one
+pair per port.
 
 ## READY handshake
 
@@ -99,9 +110,14 @@ Sidecar busy-polls `server_seq` (setImmediate when active, setTimeout 1ms when i
 
 **Sidecar detects a CALL:**
 1. Acquire-load `server_seq`.
-2. If `server_seq > last_seen_server_seq[slot]`: new CALL available.
-3. Validate `request_crc`.
-4. Parse frame from `slot.request[0..request_len]`.
+2. If `server_seq > last_seen_server_seq[slot]`: the slot changed.
+   Record the new value as seen.
+3. If `request_crc` is 0: there is no CALL in the slot. Skip it. The
+   server zeroes the CRC of every CALL it is done with (see below), and
+   this is what keeps a sidecar that has just started, and so has seen
+   nothing, from running requests that were answered long ago.
+4. Validate `request_crc`.
+5. Parse frame from `slot.request[0..request_len]`.
 
 **Sidecar writes a RESULT:**
 1. Write payload to `slot.response[0..len]`.
@@ -111,11 +127,20 @@ Sidecar busy-polls `server_seq` (setImmediate when active, setTimeout 1ms when i
 Server busy-polls `sidecar_seq` via `run_for_ns(0)` when slots are in-flight.
 
 **Server detects a RESULT:**
-1. Acquire-load `sidecar_seq`.
-2. If `sidecar_seq >= server_seqs[slot]` and `slot_state == result_written`: response available.
+1. Only on a slot it has a CALL outstanding on. The server keeps that
+   in its own memory: `slot_state` is written by both sides and is not
+   what the server trusts.
+2. Acquire-load `sidecar_seq`. If it has moved since the CALL was
+   written and `slot_state == result_written`: a response is there.
 3. Validate `response_crc`.
-4. Parse frame from `slot.response[0..response_len]`.
-5. Set `slot_state = free`.
+4. Parse frame from `slot.response[0..response_len]`. A RESULT whose
+   `request_id` is not the CALL's is skipped, and the server goes on
+   waiting for the right one.
+
+**Server is done with a CALL** (answered, or given up on: its sidecar
+closed, or the response timed out):
+1. Set `request_crc = 0` and `slot_state = free`. A RESULT that still
+   arrives for it is ignored.
 
 Memory ordering: the release-store on seq guarantees all prior
 payload writes are visible to the other side's acquire-load.
@@ -396,10 +421,12 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 
 An adapter must:
 
-1. **Open SHM regions**: POSIX `shm_open("/tiger-{pid}")` + `mmap`.
+1. **Open SHM regions**: POSIX `shm_open` of the name given (`SHM`,
+   `/tiger-{port}`) + `mmap`.
    Read `slot_count` and `frame_max` from the region header.
-2. **Poll request slots**: scan for `server_seq > last_seen`, validate
-   CRC, parse CALL, dispatch to handler, write RESULT, bump `sidecar_seq`.
+2. **Poll request slots**: scan for `server_seq > last_seen`, skip a
+   slot whose `request_crc` is 0, validate CRC, parse CALL, dispatch to
+   handler, write RESULT, bump `sidecar_seq`.
 3. **Handle two CALL types**:
    - `handle_render` (name = "handle_render") — run `handle` and
      `render`; first run `route` when the CALL carries a route section.
@@ -411,3 +438,7 @@ An adapter must:
 5. **Signal readiness**: connect to the control socket and send READY
    (see [READY handshake](#ready-handshake)). Keep the socket open:
    the server treats its close as the sidecar dying.
+6. **Exit when the control socket closes.** The server is gone or has
+   refused the READY, and nothing more will arrive. A sidecar that
+   stays keeps polling the shared memory of a server that no longer
+   exists. Whoever started it starts another.

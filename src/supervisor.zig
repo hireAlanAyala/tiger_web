@@ -23,15 +23,28 @@ const log = std.log.scoped(.supervisor);
 pub const Supervisor = struct {
     processes: []Process,
     argv: []const []const u8,
+    /// The environment every sidecar is started with: the server's own,
+    /// plus what tells a sidecar which server it belongs to (`SHM`, the
+    /// name of the shared memory, and `SOCK`, the path of the socket;
+    /// set by main.zig). The command is run as given, with no shell in
+    /// between, so the environment is how the two values reach it.
+    env: *const std.process.EnvMap,
     allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator, argv: []const []const u8, count: u8) !Supervisor {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        argv: []const []const u8,
+        env: *const std.process.EnvMap,
+        count: u8,
+    ) !Supervisor {
         assert(count >= 1);
+        assert(argv.len > 0);
         const processes = try allocator.alloc(Process, count);
         for (processes) |*p| p.* = Process.init();
         return .{
             .processes = processes,
             .argv = argv,
+            .env = env,
             .allocator = allocator,
         };
     }
@@ -42,12 +55,12 @@ pub const Supervisor = struct {
 
     /// Spawn all processes.
     pub fn spawn_all(self: *Supervisor) !void {
-        for (self.processes) |*p| try p.spawn(self.argv, self.allocator);
+        for (self.processes) |*p| try p.spawn(self.argv, self.env, self.allocator);
     }
 
     /// One tick — reap, kill stuck, restart for all processes.
     pub fn tick(self: *Supervisor, tick_count: u64) void {
-        for (self.processes) |*p| p.tick(tick_count, self.argv, self.allocator);
+        for (self.processes) |*p| p.tick(tick_count, self.argv, self.env, self.allocator);
     }
 
     /// Reset backoff for all processes. Called by main.zig when
@@ -89,10 +102,16 @@ pub const Process = struct {
         };
     }
 
-    pub fn spawn(self: *Process, argv: []const []const u8, allocator: std.mem.Allocator) !void {
+    pub fn spawn(
+        self: *Process,
+        argv: []const []const u8,
+        env: *const std.process.EnvMap,
+        allocator: std.mem.Allocator,
+    ) !void {
         assert(self.state == .idle or self.state == .exited);
 
         var child = std.process.Child.init(argv, allocator);
+        child.env_map = env;
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Inherit;
         child.stderr_behavior = .Inherit;
@@ -112,13 +131,14 @@ pub const Process = struct {
         self: *Process,
         tick_count: u64,
         argv: []const []const u8,
+        env: *const std.process.EnvMap,
         allocator: std.mem.Allocator,
     ) void {
         const child_exited = if (self.state == .running) self.wait_nonblocking() else false;
         const action = self.step(tick_count, child_exited);
         switch (action) {
             .none => {},
-            .do_spawn => self.spawn(argv, allocator) catch |err| {
+            .do_spawn => self.spawn(argv, env, allocator) catch |err| {
                 log.warn("sidecar spawn failed: {}, retrying", .{err});
                 self.restart_count += 1;
                 self.restart_at = tick_count + self.backoff_ticks();
@@ -129,8 +149,10 @@ pub const Process = struct {
     /// Pure state machine — no IO. Testable without real processes.
     /// Phase 1 (reap): child exited → schedule restart with backoff.
     /// Phase 2 (restart): backoff expired → spawn.
-    /// No kill phase — the sidecar detects the closed socket and
-    /// exits on its own. The supervisor just watches via waitpid.
+    /// No kill phase — the sidecar exits on its own when its control
+    /// connection closes (`packages/ts/src/sidecar.ts`; held end to
+    /// end by `zig build test-project`). The supervisor just watches
+    /// via waitpid.
     pub const Action = enum { none, do_spawn };
 
     pub fn step(self: *Process, tick_count: u64, child_exited: bool) Action {

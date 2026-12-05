@@ -1885,17 +1885,48 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// sidecar_path: unix socket path for the sidecar listener.
         ///   Non-null: calls start_listener (production — creates socket).
         ///   Null: no listener (sim — test sets listen_fd directly after).
+        ///
+        /// port: the port the server listens on, which names its shared
+        /// memory (`tiger-<port>`, `tiger-<port>-workers`). The server
+        /// has no shutdown: it is stopped by a signal or by its own
+        /// assertions, and what it mapped stays in the system. Named
+        /// for the port, the next server on that port finds the regions
+        /// and replaces them (`create` unlinks first), so a machine
+        /// holds one pair per port however often a server is
+        /// restarted. Named for the process, as they were, every start
+        /// left 10 MB behind for good. Holding the port is what makes
+        /// replacing safe: no server that still runs can own a region
+        /// of that name.
         pub fn wire_sidecar(
             server: *Server,
             allocator: std.mem.Allocator,
             sidecar_path: ?[]const u8,
+            port: u16,
         ) !void {
             // Pre: wire runs once, after init, before tick.
             comptime assert(App.sidecar_count > 0);
+            assert(port != 0);
+            assert(!server.sidecar_bus_wired);
+            // The socket first: it is the step an operator's mistake
+            // fails (a directory that is not there), and failing it
+            // before anything is mapped leaves nothing behind. A server
+            // whose sidecar can never reach it would answer 503 to
+            // everything: it is not started at all instead. No sidecar
+            // is accepted before the first tick, so none can find the
+            // socket and not the shared memory.
+            try server.sidecar_bus.init_pool(
+                allocator,
+                server.io,
+                @ptrCast(server),
+                sidecar_on_frame,
+                sidecar_on_close,
+            );
+            if (sidecar_path) |path| try server.sidecar_bus.start_listener(path);
+
             // Wire SHM dispatch — shared memory is the sole transport.
-            const pid = @as(u32, @intCast(std.c.getpid()));
             var shm_name_buf: [64]u8 = undefined;
-            const shm_name = std.fmt.bufPrint(&shm_name_buf, "tiger-{d}", .{pid}) catch "tiger-shm";
+            const shm_name = std.fmt.bufPrint(&shm_name_buf, "tiger-{d}", .{port}) catch
+                unreachable;
             try server.shm_bus.create(shm_name, shm_on_frame, @ptrCast(server));
             server.shm_bus.set_ready();
             log.info("shm transport: {s}", .{shm_name});
@@ -1904,20 +1935,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const worker_shm_name = std.fmt.bufPrint(
                 &worker_shm_buf,
                 "tiger-{d}-workers",
-                .{pid},
-            ) catch "tiger-shm-workers";
+                .{port},
+            ) catch unreachable;
             try server.worker_dispatch.create(worker_shm_name);
             log.info("worker shm transport: {s}", .{worker_shm_name});
-            try server.sidecar_bus.init_pool(
-                allocator,
-                server.io,
-                @ptrCast(server),
-                sidecar_on_frame,
-                sidecar_on_close,
-            );
-            if (sidecar_path) |path| {
-                server.sidecar_bus.start_listener(path);
-            }
             server.sidecar_bus_wired = true;
         }
 

@@ -153,13 +153,23 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     // `--sidecar=<path>` or supplies a `--` argv for the supervisor to
     // spawn. Pure-native deployments leave Server.sidecar_bus_wired
     // false; tick-side SHM operations short-circuit on that flag.
-    if (opts.sidecar != null or opts.sidecar_argv != null) {
-        const sidecar_path: ?[]const u8 = opts.sidecar orelse "/tmp/tiger_web_sidecar.sock";
-        try server.wire_sidecar(allocator, sidecar_path);
-    }
+    const sidecar_path: ?[]const u8 = if (opts.sidecar != null or opts.sidecar_argv != null)
+        opts.sidecar orelse sidecar_path_default
+    else
+        null;
+    if (sidecar_path) |path| try server.wire_sidecar(allocator, path, actual_port);
 
     if (opts.sidecar_argv) |argv| {
-        var sup = try Supervisor.init(allocator, argv, App.sidecar_count);
+        // What tells the sidecar which server it belongs to. The same
+        // two names a project's `start` hook is given by `tiger-web dev`.
+        var sidecar_env = try std.process.getEnvMap(allocator);
+        defer sidecar_env.deinit();
+
+        const shm_bus = &server.shm_bus;
+        try sidecar_env.put("SHM", shm_bus.shm_name[0..shm_bus.shm_name_len]);
+        try sidecar_env.put("SOCK", sidecar_path.?);
+
+        var sup = try Supervisor.init(allocator, argv, &sidecar_env, App.sidecar_count);
         try sup.spawn_all();
         var state = RunState{
             .server = &server,
@@ -447,12 +457,29 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     });
     if (opts.log_debug) log.info("log_level=debug log_trace={}", .{opts.log_trace});
     if (opts.sidecar != null or opts.sidecar_argv != null) {
-        log.info("sidecar paired", .{});
+        // Not "paired": that is when one connects and passes the
+        // handshake, which the server logs then.
+        log.info("sidecar: expected on {s}", .{opts.sidecar orelse sidecar_path_default});
     }
     log.info("listening on port {d}", .{actual_port});
 }
 
+/// Where a sidecar connects when the server is given a sidecar command
+/// and no `--sidecar=<path>`.
+const sidecar_path_default = "/tmp/tiger_web_sidecar.sock";
+
 fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.key_length]u8 {
+    if (opts.sidecar) |path| {
+        // The kernel's limit on a socket address, less its final zero.
+        const path_max = @typeInfo(std.meta.FieldType(std.posix.sockaddr.un, .path)).array.len - 1;
+        if (path.len == 0 or path.len > path_max) {
+            log.err(
+                "--sidecar: a socket path has 1 to {d} bytes, this one has {d}: {s}",
+                .{ path_max, path.len, path },
+            );
+            return error.InvalidConfig;
+        }
+    }
     if (opts.log_trace and !opts.log_debug) {
         log.err("--log-debug must be provided when using --log-trace", .{});
         return error.InvalidConfig;

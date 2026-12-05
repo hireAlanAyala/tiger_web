@@ -122,7 +122,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     const project = try project_scaffold(shell);
     defer std.fs.cwd().deleteTree(project) catch {};
 
-    var dev = try DevServer.start(shell, project);
+    var dev = try ProjectServer.start(shell, project);
     defer dev.stop();
 
     try dev.wait_until_serving();
@@ -170,7 +170,7 @@ test "scaffolded project: dev reloads an edited handler and rebuilds for a new o
     const project = try project_scaffold(shell);
     defer std.fs.cwd().deleteTree(project) catch {};
 
-    var dev = try DevServer.start(shell, project);
+    var dev = try ProjectServer.start(shell, project);
     defer dev.stop();
 
     try dev.wait_until_serving();
@@ -261,6 +261,111 @@ test "scaffolded project: the CLI passes the server's commands on to the built s
     try std.testing.expect(unknown.term.Exited != 0);
 }
 
+test "scaffolded project: the built server runs its sidecar, and restarts it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    {
+        try shell.pushd(project);
+        defer shell.popd();
+
+        try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
+    }
+
+    // Short, and not in the project: a socket path has 107 bytes.
+    const socket_path = try shell.fmt("/tmp/tigerweb-test-{d}.sock", .{std.os.linux.getpid()});
+    defer std.fs.cwd().deleteFile(socket_path) catch {};
+
+    var server = try ProjectServer.start_built(shell, project, socket_path, 0);
+    defer server.stop();
+    // What a server leaves when it is killed, as this one is: its two
+    // regions of shared memory. The next server on the port replaces
+    // them (below); the last one's are removed here.
+    const port = server.port;
+    defer shared_memory_remove(shell, port);
+
+    try server.wait_until_body(.GET, "/", "No items yet");
+
+    // The sidecar dies. The server starts another, which attaches to
+    // the same shared memory and serves.
+    const sidecar_first = (try server.sidecar_pid()).?;
+    try std.posix.kill(-sidecar_first, std.posix.SIG.KILL);
+    const sidecar_second = for (0..ready_poll_count_max) |_| {
+        if (try server.sidecar_pid()) |pid| {
+            if (pid != sidecar_first) break pid;
+        }
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else return error.SidecarNeverRestarted;
+    try server.wait_until_body(.GET, "/", "No items yet");
+
+    // The server dies. Its sidecar notices and exits: nothing is left
+    // running.
+    server.stop();
+    for (0..ready_poll_count_max) |_| {
+        std.posix.kill(sidecar_second, 0) catch |err| switch (err) {
+            error.ProcessNotFound => break,
+            else => return err,
+        };
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else return error.SidecarOutlivedServer;
+
+    // A second server on the same port takes over the first one's
+    // shared memory instead of adding its own to it.
+    try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
+    server = try ProjectServer.start_built(shell, project, socket_path, port);
+    try server.wait_until_body(.GET, "/", "No items yet");
+    try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
+    try std.testing.expectEqual(@as(u32, 2), try shared_memory_count_all());
+
+    const log_text = try server.log_read();
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+}
+
+/// The regions of shared memory of the server on `port`: one for
+/// requests, one for workers.
+fn shared_memory_count(shell: *Shell, port: u16) !u32 {
+    var count: u32 = 0;
+    for ([_][]const u8{ "", "-workers" }) |suffix| {
+        const path = try shell.fmt("/dev/shm/tiger-{d}{s}", .{ port, suffix });
+        if (std.fs.cwd().access(path, .{})) |_| {
+            count += 1;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
+    return count;
+}
+
+/// Every server's regions on this machine. Tests of this file run one
+/// at a time, and each removes its own.
+fn shared_memory_count_all() !u32 {
+    var dir = try std.fs.openDirAbsolute("/dev/shm", .{ .iterate = true });
+    defer dir.close();
+
+    var count: u32 = 0;
+    var entries = dir.iterate();
+    while (try entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "tiger-")) count += 1;
+    }
+    return count;
+}
+
+fn shared_memory_remove(shell: *Shell, port: u16) void {
+    for ([_][]const u8{ "", "-workers" }) |suffix| {
+        const path = shell.fmt("/dev/shm/tiger-{d}{s}", .{ port, suffix }) catch return;
+        std.fs.cwd().deleteFile(path) catch {};
+    }
+}
+
 /// Scaffold a project in a fresh directory and install its
 /// dependencies. Returns the absolute path.
 fn project_scaffold(shell: *Shell) ![]const u8 {
@@ -299,14 +404,16 @@ const Response = struct {
     body: []const u8,
 };
 
-/// `tiger-web dev` running in the project directory, output in `dev.log`.
-const DevServer = struct {
+/// The project being served, by a process started in its directory:
+/// `tiger-web dev`, or the built server as a deployment starts it.
+/// What the process logs is in `dev.log`.
+const ProjectServer = struct {
     shell: *Shell,
     project: []const u8,
     child: ?std.process.Child,
     port: u16,
 
-    fn start(shell: *Shell, project: []const u8) !DevServer {
+    fn start(shell: *Shell, project: []const u8) !ProjectServer {
         // `exec` so the child's pid is the CLI's, and SIGTERM reaches
         // its own shutdown path (which stops the sidecar's process
         // group). Output goes to a file, not a pipe: nothing here
@@ -325,7 +432,7 @@ const DevServer = struct {
         child.stderr_behavior = .Ignore;
         try child.spawn();
 
-        var dev = DevServer{ .shell = shell, .project = project, .child = child, .port = 0 };
+        var dev = ProjectServer{ .shell = shell, .project = project, .child = child, .port = 0 };
         errdefer dev.stop();
 
         dev.port = try dev.read_port();
@@ -333,9 +440,74 @@ const DevServer = struct {
         return dev;
     }
 
+    /// The built server, started the way a deployment starts it: through
+    /// the CLI's `start`, which becomes the project's server, with the
+    /// sidecar's command after `--` for the server to run and to
+    /// restart. The server tells the sidecar which shared memory and
+    /// socket are its own through `SHM` and `SOCK`. `port` 0 lets the
+    /// server pick.
+    fn start_built(
+        shell: *Shell,
+        project: []const u8,
+        socket_path: []const u8,
+        port: u16,
+    ) !ProjectServer {
+        const arena = shell.arena.allocator();
+        // A second start in the same project: not the first one's port.
+        std.fs.cwd().deleteFile(try shell.fmt("{s}/port.txt", .{project})) catch {};
+        // The port goes to a file of its own: it is the first line of
+        // stdout, and the log is written to stderr at the same time.
+        var child = std.process.Child.init(&.{
+            "sh",
+            "-c",
+            "exec \"$0\" start --port=\"$2\" --db=built.db --sidecar=\"$1\" -- " ++
+                "sh -c 'exec npx tigerweb-sidecar \"$SHM\" \"$SOCK\"' " ++
+                ">port.txt 2>>dev.log",
+            cli_exe,
+            socket_path,
+            try shell.fmt("{d}", .{port}),
+        }, arena);
+        child.cwd = project;
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Ignore;
+        try child.spawn();
+
+        var server = ProjectServer{ .shell = shell, .project = project, .child = child, .port = 0 };
+        errdefer server.stop();
+
+        const port_path = try shell.fmt("{s}/port.txt", .{project});
+        for (0..ready_poll_count_max) |_| {
+            const text = std.fs.cwd().readFileAlloc(arena, port_path, 16) catch "";
+            if (std.mem.indexOfScalar(u8, text, '\n')) |line_end| {
+                server.port = try std.fmt.parseInt(u16, text[0..line_end], 10);
+                break;
+            }
+            std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+        } else {
+            server.log_print();
+            return error.BuiltServerNeverListened;
+        }
+        assert(server.port != 0);
+        if (port != 0) assert(server.port == port);
+        return server;
+    }
+
+    /// The process the server runs as its sidecar: its one child.
+    /// Null between two sidecars.
+    fn sidecar_pid(server: *const ProjectServer) !?std.posix.pid_t {
+        const pid = server.child.?.id;
+        const path = try server.shell.fmt("/proc/{d}/task/{d}/children", .{ pid, pid });
+        const text = try std.fs.cwd().readFileAlloc(server.shell.arena.allocator(), path, 256);
+        var pids = std.mem.tokenizeScalar(u8, text, ' ');
+        const first = pids.next() orelse return null;
+        assert(pids.next() == null);
+        return try std.fmt.parseInt(std.posix.pid_t, first, 10);
+    }
+
     /// Idempotent: the test stops the server before reading the WAL and
     /// the `defer` stops it again.
-    fn stop(dev: *DevServer) void {
+    fn stop(dev: *ProjectServer) void {
         if (dev.child) |*child| {
             std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
             _ = child.wait() catch {};
@@ -343,18 +515,18 @@ const DevServer = struct {
         }
     }
 
-    fn log_read(dev: *const DevServer) ![]const u8 {
+    fn log_read(dev: *const ProjectServer) ![]const u8 {
         const path = try dev.shell.fmt("{s}/dev.log", .{dev.project});
         return std.fs.cwd().readFileAlloc(dev.shell.arena.allocator(), path, dev_log_size_max);
     }
 
-    fn log_print(dev: *const DevServer) void {
+    fn log_print(dev: *const ProjectServer) void {
         const text = dev.log_read() catch return;
         std.debug.print("\n--- dev.log ---\n{s}\n--- end dev.log ---\n", .{text});
     }
 
     /// Wait until the log holds `text` at least `count` times.
-    fn wait_until_log_count(dev: *const DevServer, text: []const u8, count: u32) !void {
+    fn wait_until_log_count(dev: *const ProjectServer, text: []const u8, count: u32) !void {
         assert(text.len > 0);
         assert(count > 0);
         for (0..ready_poll_count_max) |_| {
@@ -369,7 +541,7 @@ const DevServer = struct {
 
     /// The CLI prints `http://localhost:<port>` once the server
     /// listens.
-    fn read_port(dev: *const DevServer) !u16 {
+    fn read_port(dev: *const ProjectServer) !u16 {
         const marker = "http://localhost:";
         for (0..ready_poll_count_max) |_| {
             const text = dev.log_read() catch "";
@@ -388,11 +560,11 @@ const DevServer = struct {
             std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
         }
         dev.log_print();
-        return error.DevServerNeverListened;
+        return error.ProjectServerNeverListened;
     }
 
     /// The server answers 503 until a sidecar has paired with it.
-    fn wait_until_serving(dev: *const DevServer) !void {
+    fn wait_until_serving(dev: *const ProjectServer) !void {
         var status_last: ?std.http.Status = null;
         for (0..ready_poll_count_max) |_| {
             if (dev.request(.GET, "/", null)) |response| {
@@ -410,7 +582,7 @@ const DevServer = struct {
     /// takes the server away (connection refused): poll until the
     /// request is answered 200 with `expected` in its body.
     fn wait_until_body(
-        dev: *const DevServer,
+        dev: *const ProjectServer,
         method: std.http.Method,
         path: []const u8,
         expected: []const u8,
@@ -435,7 +607,7 @@ const DevServer = struct {
     }
 
     fn request(
-        dev: *const DevServer,
+        dev: *const ProjectServer,
         method: std.http.Method,
         path: []const u8,
         payload: ?[]const u8,

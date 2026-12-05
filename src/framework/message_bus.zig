@@ -789,14 +789,14 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
             on_close_fn: ?*const fn (*anyopaque, u8, Connection.CloseReason) void,
         ) !void {
             try self.init_pool(allocator, io, context, on_frame_fn, on_close_fn);
-            self.start_listener(path);
+            try self.start_listener(path);
         }
 
         /// Start listening on the given unix socket path.
         /// Called after init_pool when the callback context wasn't
         /// available at init time (two-phase init).
-        pub fn start_listener(self: *MessageBus, path: []const u8) void {
-            self.listen(path);
+        pub fn start_listener(self: *MessageBus, path: []const u8) !void {
+            try self.listen(path);
         }
 
         pub fn deinit(self: *MessageBus, allocator: std.mem.Allocator) void {
@@ -809,11 +809,16 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         /// Create a unix socket listener via the IO layer.
         /// All POSIX syscalls live in IO.open_unix_listener — the bus
         /// never calls posix directly. TB pattern: IO owns the kernel seam.
-        fn listen(self: *MessageBus, path: []const u8) void {
+        ///
+        /// Fails when the socket cannot be made (a directory that is
+        /// not there, no permission): the caller stops, since no
+        /// sidecar could ever connect.
+        fn listen(self: *MessageBus, path: []const u8) !void {
+            assert(self.listen_fd == -1);
             for (&self.connections) |*conn| assert(conn.state == .closed);
             self.listen_fd = self.io.open_unix_listener(path) catch |err| {
-                log.warn("listen: {}", .{err});
-                return;
+                log.err("sidecar socket {s}: {}", .{ path, err });
+                return err;
             };
             log.info("listening on {s}", .{path});
         }
