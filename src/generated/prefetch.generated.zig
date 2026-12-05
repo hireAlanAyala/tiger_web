@@ -27,7 +27,7 @@ pub const PrefetchSpec = struct {
     queries: []const QuerySpec,
 };
 
-pub const specs = [25]?PrefetchSpec{
+pub const specs = [30]?PrefetchSpec{
     null, // .root
     .{ .queries = &.{
         .{
@@ -204,6 +204,11 @@ pub const specs = [25]?PrefetchSpec{
     } }, // .verify_login_code
     .{ .queries = &.{} }, // .logout — no SQL
     .{ .queries = &.{} }, // .page_load_login — no SQL
+    .{ .queries = &.{} }, // .charge_payment — no prefetch
+    .{ .queries = &.{} }, // .process_image — no prefetch
+    .{ .queries = &.{} }, // .send_order_email — no prefetch
+    .{ .queries = &.{} }, // .list_items — no prefetch
+    .{ .queries = &.{} }, // .create_item — no prefetch
 };
 
-pub const operation_count = 25;
+pub const operation_count = 30;

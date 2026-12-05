@@ -29,6 +29,7 @@ pub const routes = [_]Route{
     .{ .operation = .get_order, .method = .get, .pattern = "/orders/:id", .query_params = &.{} },
     .{ .operation = .get_product, .method = .get, .pattern = "/products/:id", .query_params = &.{} },
     .{ .operation = .update_product, .method = .put, .pattern = "/products/:id", .query_params = &.{} },
+    .{ .operation = .create_collection, .method = .post, .pattern = "/collections", .query_params = &.{} },
     .{ .operation = .create_order, .method = .post, .pattern = "/orders", .query_params = &.{} },
     .{ .operation = .create_product, .method = .post, .pattern = "/products", .query_params = &.{} },
     .{ .operation = .list_collections, .method = .get, .pattern = "/collections", .query_params = &.{} },
