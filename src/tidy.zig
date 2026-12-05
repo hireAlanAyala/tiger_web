@@ -35,6 +35,11 @@ test "tidy" {
     const file_buffer = try gpa.alloc(u8, 1 * MiB);
     defer gpa.free(file_buffer);
 
+    // Tiger-web addition: the CLI carries the TypeScript package inside
+    // its binary, as an explicit list of files (see below).
+    const cli_text = try std.fs.cwd().readFileAlloc(gpa, "cli.zig", 1 * MiB);
+    defer gpa.free(cli_text);
+
     const paths = try list_file_paths(shell);
     for (paths) |file_path| {
         // Principled skip — tiger-web-specific addition to TB's tidy.
@@ -53,6 +58,7 @@ test "tidy" {
         }
         if (source_file.has_extension(".ts")) {
             try check_ts_imports(source_file, &errors);
+            check_ts_package_embedded(source_file, cli_text, &errors);
         }
     }
 
@@ -100,6 +106,13 @@ const Errors = struct {
         errors.emit(
             "{s}:{d}: error: leftover {s}, remove before merge\n",
             .{ file.path, file.line_number(offset), banned_item },
+        );
+    }
+
+    pub fn add_ts_package_not_embedded(errors: *Errors, file: SourceFile) void {
+        errors.emit(
+            "{s}: error: not in cli.zig's package_files: new projects would lack it\n",
+            .{file.path},
         );
     }
 
@@ -273,9 +286,7 @@ fn tidy_file(
         // lexer-only heuristic doesn't see those usages and reports
         // every handler as dead. Principled skip — generated files
         // should not be linted with whole-program-aware rules.
-        const is_generated = std.mem.indexOf(u8, file.path, "/generated/") != null or
-            std.mem.startsWith(u8, file.path, "generated/");
-        if (!is_generated) {
+        if (!path_is_generated(file.path)) {
             tidy_dead_declarations(file, &tree, counter, errors);
         }
         tidy_ast(file, &tree, errors);
@@ -453,11 +464,20 @@ test tidy_banned {
     );
 }
 
+/// Tiger-web addition: codegen output, wherever it lands. The framework's
+/// own is under `src/generated/`; a project's is in its `focus/`
+/// directory, named `*.generated.zig`.
+fn path_is_generated(path: []const u8) bool {
+    return std.mem.indexOf(u8, path, "/generated/") != null or
+        std.mem.startsWith(u8, path, "generated/") or
+        std.mem.endsWith(u8, path, ".generated.zig");
+}
+
 fn tidy_lines(file: SourceFile, errors: *Errors) void {
     if (std.mem.endsWith(u8, file.path, "low_level_hash_vectors.zig")) return;
     // Tiger-web addition: codegen output is not human-edited; line
     // length is determined by the generator, not authorship.
-    if (std.mem.indexOf(u8, file.path, "/generated/") != null) return;
+    if (path_is_generated(file.path)) return;
     // Tiger-web addition: state_machine_test + sim use compact table-test
     // invocations of `test_execute(&sm, message.Message.init(...))` and
     // `Server.init(...)` whose argument tuples are intentionally wide for
@@ -1612,6 +1632,32 @@ test "tidy extensions" {
         }
     }
     if (bad_extension) return error.BadExtension;
+}
+
+/// Tiger-web addition: every file of the TypeScript package is embedded
+/// in the CLI. `focus` writes the package into a project's node_modules
+/// from a list in `cli.zig`; a file missing from the list is missing in
+/// every new project, where the sidecar then fails to start. That
+/// happened to `route_request.ts` (added in 0739b67, found 2026-12-04),
+/// and no test in the repo's own tree can see it: here the file exists.
+///
+/// `gen/` is exempt: it regenerates `protocol_generated.ts` from the
+/// repo's vectors and never runs in a project.
+fn check_ts_package_embedded(file: SourceFile, cli_text: []const u8, errors: *Errors) void {
+    assert(file.has_extension(".ts"));
+    assert(cli_text.len > 0);
+    const package_source = "packages/ts/src/";
+    if (!std.mem.startsWith(u8, file.path, package_source)) return;
+    if (std.mem.startsWith(u8, file.path, package_source ++ "gen/")) return;
+
+    var needle_buf: [512]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "@embedFile(\"{s}\")", .{file.path}) catch {
+        errors.add_ts_package_not_embedded(file);
+        return;
+    };
+    if (std.mem.indexOf(u8, cli_text, needle) == null) {
+        errors.add_ts_package_not_embedded(file);
+    }
 }
 
 /// Lists all files in the repository.

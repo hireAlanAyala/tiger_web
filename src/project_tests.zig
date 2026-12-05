@@ -36,7 +36,8 @@ const dev_log_size_max = 1024 * 1024;
 
 /// A handler the scaffold does not ship: its `handle` returns a status
 /// that only this project defines, and its `render` echoes the status
-/// it was given.
+/// it was given. The `case` labels are there for the scanner, which
+/// requires a render to name every status its `handle` can return.
 const archive_item_source =
     \\import type {
     \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext,
@@ -62,7 +63,12 @@ const archive_item_source =
     \\
     \\// [render] .archive_item
     \\export function render(ctx: RenderContext): string {
-    \\  return `<p>status=${ctx.status}</p>`;
+    \\  switch (ctx.status) {
+    \\    case "archived":
+    \\    case "ok":
+    \\      return `<p>status=${ctx.status}</p>`;
+    \\  }
+    \\  return "";
     \\}
     \\
 ;

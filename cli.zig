@@ -535,12 +535,18 @@ fn native_platform() []const u8 {
 /// Embedded package files — extracted to node_modules/tigerweb-node/ on first run.
 /// The binary IS the distribution: no npm install, no registry, no version skew.
 /// The native addon is selected at comptime based on the build target.
+/// Every file under packages/ts/src/ that the sidecar or codegen loads
+/// must be listed: `zig build tidy` fails for one that is not.
 const package_files = .{
     .{ "node_modules/tigerweb-node/package.json", @embedFile("packages/ts/package.json") },
     .{ "node_modules/tigerweb-node/src/index.ts", @embedFile("packages/ts/src/index.ts") },
     .{ "node_modules/tigerweb-node/src/types.ts", @embedFile("packages/ts/src/types.ts") },
     .{ "node_modules/tigerweb-node/src/serde.ts", @embedFile("packages/ts/src/serde.ts") },
     .{ "node_modules/tigerweb-node/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
+    .{
+        "node_modules/tigerweb-node/src/route_request.ts",
+        @embedFile("packages/ts/src/route_request.ts"),
+    },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{
         "node_modules/tigerweb-node/src/shm_client.ts",
