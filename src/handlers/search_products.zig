@@ -2,7 +2,6 @@ const std = @import("std");
 const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const get_product = @import("get_product.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok };
@@ -16,13 +15,13 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
-    const fuzz = @import("../fuzz.zig");
+pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    const fuzz = t.fuzz;
     return t.Message.init(.search_products, 0, prng.int(u128) | 1, fuzz.gen_search_query(prng));
 }
 
 pub fn input_valid(msg: t.Message) bool {
-    const msg_mod = @import("../message.zig");
+    const msg_mod = t.message;
     const sq = msg.body_as(msg_mod.SearchQuery);
     if (sq.query_len == 0 or sq.query_len > msg_mod.search_query_max) return false;
     if (!@import("std").unicode.utf8ValidateSlice(sq.query[0..sq.query_len])) return false;
@@ -38,7 +37,7 @@ pub fn input_valid(msg: t.Message) bool {
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = body;
     const q = params.get("q") orelse return null;
-    if (q.len == 0 or q.len > @import("../message.zig").search_query_max) return null;
+    if (q.len == 0 or q.len > t.message.search_query_max) return null;
     var sq = std.mem.zeroes(t.SearchQuery);
     stdx.copy_disjoint(.exact, u8, sq.query[0..q.len], q);
     sq.query_len = @intCast(q.len);

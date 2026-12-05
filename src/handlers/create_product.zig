@@ -15,11 +15,10 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
-pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
-    const fuzz = @import("../fuzz.zig");
+pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    const fuzz = t.fuzz;
     return t.Message.init(.create_product, 0, prng.int(u128) | 1, fuzz.gen_product(prng));
 }
 

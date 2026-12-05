@@ -1,7 +1,6 @@
 const std = @import("std");
 const t = @import("../prelude.zig");
 const get_product = @import("get_product.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok };
@@ -12,8 +11,8 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(Prefetch, t.ListParams, t.Identity, Status);
 
-pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
-    const fuzz = @import("../fuzz.zig");
+pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    const fuzz = t.fuzz;
     return t.Message.init(.list_products, 0, prng.int(u128) | 1, fuzz.gen_list_params(prng));
 }
 

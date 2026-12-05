@@ -1,8 +1,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const t = @import("../prelude.zig");
-const message = @import("../message.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
+const message = t.message;
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok, not_found, order_not_pending, order_expired };
@@ -19,9 +18,9 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
+pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     if (pools.order_ids.len == 0) return null;
-    const fuzz = @import("../fuzz.zig");
+    const fuzz = t.fuzz;
     const result: message.OrderCompletion.OrderCompletionResult =
         if (prng.boolean()) .confirmed else .failed;
     var completion = @import("std").mem.zeroes(message.OrderCompletion);

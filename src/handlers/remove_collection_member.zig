@@ -1,5 +1,4 @@
 const t = @import("../prelude.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok, not_found };
@@ -13,7 +12,7 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
+pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     if (pools.collection_ids.len == 0 or pools.product_ids.len == 0) return null;
     return t.Message.init(
         .remove_collection_member,

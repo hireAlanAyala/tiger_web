@@ -7,7 +7,6 @@
 //! each app defines its own prelude based on its domain types.
 
 const std = @import("std");
-const message = @import("message.zig");
 const sm = @import("state_machine.zig");
 const fw_parse = @import("framework/parse.zig");
 const fw_handler = @import("framework/handler.zig");
@@ -200,6 +199,10 @@ pub const HandleResult = sm.HandleResult;
 
 // --- SQL ---
 pub const sql = @import("sql.zig");
+
+/// The shop's types, and its message generators for fuzzing.
+pub const message = @import("message.zig");
+pub const fuzz = @import("fuzz_messages.zig");
 
 // --- HTML helpers ---
 pub const html = @import("html.zig");

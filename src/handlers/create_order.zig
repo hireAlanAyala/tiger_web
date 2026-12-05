@@ -1,8 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const t = @import("../prelude.zig");
-const message = @import("../message.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
+const message = t.message;
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok, not_found, insufficient_inventory };
@@ -14,9 +13,9 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(Prefetch, t.OrderRequest, t.Identity, Status);
 
-pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
+pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     if (pools.product_ids.len == 0) return null;
-    const fuzz = @import("../fuzz.zig");
+    const fuzz = t.fuzz;
     return t.Message.init(
         .create_order,
         0,

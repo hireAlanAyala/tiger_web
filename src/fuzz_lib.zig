@@ -10,15 +10,6 @@ pub const FuzzArgs = struct {
     events_max: ?usize,
 };
 
-/// ID pools for fuzz message generation. Handlers that reference
-/// existing entities (get_product, transfer_inventory, etc.) pick
-/// IDs from these pools.
-pub const IdPools = struct {
-    product_ids: []const u128,
-    collection_ids: []const u128,
-    order_ids: []const u128,
-};
-
 /// Dummy storage for tests and fuzzers that don't exercise QUERY frames.
 /// QUERY frames are never generated in unit tests — DummyStorage panics
 /// if query_raw is called (indicating a test bug).

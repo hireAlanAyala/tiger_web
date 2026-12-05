@@ -1,7 +1,6 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const t = @import("../prelude.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok };
@@ -15,8 +14,8 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
-    const fuzz = @import("../fuzz.zig");
+pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    const fuzz = t.fuzz;
     return t.Message.init(
         .request_login_code,
         0,
@@ -26,7 +25,7 @@ pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
 }
 
 pub fn input_valid(msg: t.Message) bool {
-    const msg_mod = @import("../message.zig");
+    const msg_mod = t.message;
     const ev = msg.body_as(msg_mod.LoginCodeRequest);
     if (ev.email_len == 0 or ev.email_len > msg_mod.email_max) return false;
     if (!@import("std").unicode.utf8ValidateSlice(ev.email[0..ev.email_len])) return false;

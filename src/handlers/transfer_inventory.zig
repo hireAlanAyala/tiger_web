@@ -1,5 +1,4 @@
 const t = @import("../prelude.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok, not_found, insufficient_inventory };
@@ -16,12 +15,12 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
+pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     if (pools.product_ids.len < 2) return null;
     const src_idx = prng.int_inclusive(usize, pools.product_ids.len - 1);
     var dst_idx = prng.int_inclusive(usize, pools.product_ids.len - 1);
     if (dst_idx == src_idx) dst_idx = (src_idx + 1) % pools.product_ids.len;
-    const message = @import("../message.zig");
+    const message = t.message;
     const transfer = message.InventoryTransfer{
         .target_id = pools.product_ids[dst_idx],
         .quantity = prng.range_inclusive(u32, 1, 1000),

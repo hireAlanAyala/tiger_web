@@ -1,5 +1,4 @@
 const t = @import("../prelude.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok, not_found, order_not_pending };
@@ -11,8 +10,8 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(Prefetch, void, t.Identity, Status);
 
-pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
-    const fuzz = @import("../fuzz.zig");
+pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
+    const fuzz = t.fuzz;
     return t.Message.init(
         .cancel_order,
         fuzz.pick_or_random_id(prng, pools.order_ids),

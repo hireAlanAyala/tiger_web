@@ -25,7 +25,7 @@ const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const StateMachine = App.SM;
-const fuzz = @import("fuzz.zig");
+const fuzz = @import("fuzz_messages.zig");
 const PRNG = stdx.PRNG;
 
 // Per-operation smoke-mode budgets. Calibrated 10×max(3 runs) at

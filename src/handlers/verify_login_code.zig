@@ -1,8 +1,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const t = @import("../prelude.zig");
-const message = @import("../message.zig");
-const fuzz_lib = @import("../fuzz_lib.zig");
+const message = t.message;
 const PRNG = @import("stdx").PRNG;
 
 pub const Status = enum { ok };
@@ -16,8 +15,8 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
-    const fuzz = @import("../fuzz.zig");
+pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    const fuzz = t.fuzz;
     return t.Message.init(
         .verify_login_code,
         0,
