@@ -189,13 +189,17 @@ Carried over from `project-compile.md` when it was closed:
   (`decision-wal-dispatch-crash.md`, "When the log cannot be written").
   Open, and the owner's to decide (review of 2026-12-05):
   - The log has a hole and does not say so, after this and after a
-    machine failure. Detecting it after a crash needs a record of how
-    far the database has committed, written with each commit.
+    machine failure.
   - A dispatch whose COMMIT failed is in the log and runs for a row
-    that does not exist. The same record resolves it.
+    that does not exist.
+  A commit marker written with every mutation would settle both and
+  was measured at 20 to 27% of small-write throughput: not adopted
+  (owner, 2026-12-05). What was found, and the cheaper options still
+  open, are in `decision-wal-dispatch-crash.md`, "Investigated, not
+  adopted". Replay at startup is not approved.
   - ✅ done: a restarted sidecar ran the last worker of every slot
-    again (L). The run-again limit (`worker_runs_max`, 3) is a choice
-    the owner has not yet confirmed.
+    again (L). Three runs after a process ended is the owner's initial
+    default (2026-12-05).
 - **Sixteen dispatches waiting at once** (`in_flight_workers_max`). The
   seventeenth is a 503 for the request that made it. Reasoned, not
   measured; revisit with step 8's example under load.

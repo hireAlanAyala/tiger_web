@@ -120,8 +120,89 @@ identity; but the file reads as a complete history and is not one.
 `replay verify` would notice a jump in the numbering, and there is
 none. The same is true, and always was, of a machine failure that
 loses the log's tail. Telling a log with a hole from a whole one after
-a crash needs something that was written while the log could not be:
-see the owner's review of 2026-12-05 in `docs/plans/worker-sdk.md`.
+a crash needs something that was written while the log could not be.
+
+## Investigated, not adopted: a commit marker in SQLite (2026-12-05)
+
+The idea: one framework-owned integer in the database, the place in
+the log the database has committed through, written in each mutation's
+own transaction. Comparing it with the log at startup would tell a
+dispatch whose COMMIT failed from one that committed, and a log with a
+hole from a whole one.
+
+**Not adopted (owner, 2026-12-05).** It taxes every mutation to improve
+recovery from rare failures, and it makes SQLite take part in the life
+of every log entry.
+
+What was measured (create_product only, 64 connections, 200,000
+requests, ReleaseSafe, ext4 on NVMe, a machine with other load;
+medians of 6 to 7 alternating runs):
+
+| | req/s |
+|---|---|
+| As it is | about 21,300 |
+| Marker in every mutation | about 15,500 (-27%) |
+| The same, `wal_autocheckpoint` 1500 instead of 1000 | about 17,150 (-20%) |
+
+The statement itself is about 3 µs. The rest is volume: a one-row
+insert writes 1.2 pages to SQLite's journal, and with the marker 2.2,
+so there is more to write and checkpoints, with their syncs, come
+sooner.
+
+What SQLite offers instead (3.49, `src/vendor/sqlite3`):
+
+- **No page that is written anyway.** The database header (page 1:
+  `user_version`, `application_id`, the change counter) is not written
+  by an ordinary transaction in WAL mode. `PRAGMA user_version` in the
+  transaction costs the same extra page as a row (2.3 pages measured),
+  and holds 32 bits.
+- **No counter of commits that survives.** The change counter is not
+  maintained in WAL mode (documented). `PRAGMA data_version` is in
+  memory. The journal marks each commit (a commit frame) but is
+  emptied at a checkpoint; what identifies a generation of it (its
+  salts) changes then.
+- **A second database file is not atomic with the first** in WAL mode
+  (documented), so the marker cannot live in a small file of its own.
+- **The journal's position can be read after a commit**
+  (`sqlite3_wal_hook`, documented), and the journal's file format is
+  documented. A log entry could record the position before its own
+  commit, and startup could read the journal file to see whether it
+  moved. This costs no page. It depends on when SQLite begins a new
+  journal generation, which is behaviour and not interface, on reading
+  the journal before SQLite recovers it, and on nobody having opened
+  the database in between (the `sqlite3` shell empties the journal on
+  exit). Not something to build on without owning those risks.
+
+What remains possible, for the owner to weigh, in order of cost:
+
+1. **Nothing in SQLite.** Keep the gap as documented above.
+2. **A marker only in transactions that dispatch a worker or complete
+   one.** Those are the only entries whose correctness hangs on the
+   commit: a dispatch that is logged and not committed runs a worker
+   for a row that does not exist, and a completion that is logged and
+   not committed drops a worker's result. A plain mutation and a
+   `dead` entry need none, and stay as they are. The cost falls on the
+   requests that start background work and on nothing else. It decides
+   the two cases above exactly; it does not detect a hole in the log
+   unless the hole takes a worker's entry with it.
+3. **A marker in every mutation**: the table above.
+
+Two things any marker needs that the first sketch lacked. It must hold
+the entry's checksum beside its number: the log is a hash chain, so a
+database that names an entry the log holds with another checksum
+belongs to another history (a restored backup of another deployment, a
+log from another machine), and equal numbers alone would call that
+consistent. And it settles nothing about work done outside: a worker
+whose entry the database lost may already have charged the card.
+
+**Replay at startup is a separate decision, and not taken.** Applying
+a logged entry whose commit failed would make the log the record of
+what was accepted, where today it is a record of what ran: an order
+whose transaction failed would be created by the restart and its
+payment worker run. It also cannot live with "keep running when the
+log cannot be written": operations accepted in that time are in the
+database and not in the log, so the log is not the whole history and
+nothing can be rebuilt from it alone.
 
 ## What the framework guarantees
 

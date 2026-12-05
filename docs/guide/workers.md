@@ -102,10 +102,18 @@ to the handler.
   the worker runs again at the next start. If the process running your
   code stops while a worker is running (a crash, or `tiger-web dev`
   reloading your change), the server gives that worker to the new
-  process: up to three runs in all, then it counts as failed. Make the
-  call it makes safe to repeat: pass the id as the idempotency key, as
-  above. A worker that had finished is never run again because that
-  process restarted.
+  process: up to three runs in all, then it counts as failed. A worker
+  that was interrupted may already have done what it does: the charge
+  may have gone through before the process died. So make the call it
+  makes safe to repeat (next section). A worker that had finished is
+  never run again because that process restarted.
+- **Your code failing is not retried; the machinery failing is.** A
+  worker that throws, returns too much or runs past its time has
+  given its answer: its handler is told `ctx.worker_failed`, once, and
+  the worker is not run again. Only a worker that never got to answer,
+  because its process ended under it, is given another run. If you
+  want a failed charge tried again, say so: its handler can dispatch
+  the worker again.
 - **The handler can run more than once too**, with the same result.
   Write so that the second time changes nothing (`WHERE id = ?1 AND
   payment_status != 'paid'`).
@@ -128,6 +136,46 @@ to the handler.
 - **What you pass is taken when you call.** Changing the object
   afterwards does not change what the worker receives.
 - **A worker's handler can dispatch the next worker**, the same way.
+
+## Naming what the worker does, for the service it calls
+
+A worker can run twice, so the service it calls has to be able to tell
+"the same charge again" from "another charge". That is what an
+idempotency key is for, and it has to name the one thing being done,
+not only the thing it is done to.
+
+The order's id is enough when an order is charged once in its life:
+
+```ts
+await payments.charge(amount, { idempotencyKey: ctx.id });
+```
+
+It is not enough when the same order can be charged, refunded or
+emailed more than once. A second, legitimate refund with the key
+`ctx.id` looks to the payment service like the first one repeated, and
+is dropped. Give each one its own identity, decide it in the handler
+that asks for the work, save it, and pass it in the body:
+
+```ts
+// [handle] .refund_order
+const refund_id = ctx.body.refund_id;   // made by the client, or a row id
+db.execute("INSERT INTO refunds (id, order_id, cents, status) VALUES (?1, ?2, ?3, 'pending')",
+  refund_id, ctx.id, cents);
+worker.refund_payment(ctx.id, { refund_id, cents });
+
+// [worker] .refund_payment
+await payments.refund(ctx.body.cents, { idempotencyKey: ctx.body.refund_id });
+```
+
+The rule: the key is the same every time this worker runs for this
+dispatch, and different for every other dispatch. What the handler
+passed (`ctx.id`, `ctx.body`) is exactly that: it is saved with the
+handler's writes and given unchanged to every run. Do not make the key
+in the worker (a random value or the time there is new on every run),
+and do not build it from anything that changes between runs.
+
+The framework does not hand the worker an identity of its own for the
+dispatch, on purpose: only you know what counts as "the same effect".
 
 ## When the server cannot write its log
 

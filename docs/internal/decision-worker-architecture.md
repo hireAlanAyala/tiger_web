@@ -44,6 +44,15 @@ of a slot that names it and whose checksum holds, and nothing else
 | A second sidecar process starts | Nothing changes for any worker. Each is given to one process, the ready one with the fewest running |
 | A worker runs past its deadline | Its slot stops naming its process; its completion handler is told it failed |
 
+The two kinds of failure are kept apart. A worker that threw, returned
+too much or ran past its deadline has answered: that is the
+application's failure, its completion handler is told, and nothing is
+run again. A worker whose process ended under it never answered: that
+is the machinery's failure, and only that is run again. An interrupted
+worker may already have done its work outside (the charge went
+through, then the process died), so a worker's effect must be safe to
+repeat under a key that names the effect (`docs/guide/workers.md`).
+
 So how many sidecar processes there are decides how much runs at once,
 and nothing about what runs or how often. The run count
 (`PendingDispatch.runs`) is the server's memory, not the log's: a
