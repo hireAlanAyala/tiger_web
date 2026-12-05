@@ -99,6 +99,7 @@ npm run dev                 # start sidecar + server on port 3000
 #
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
+./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
 ./zig/zig build check -Dproject=examples/ecommerce-ts/focus/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
 ./zig/zig build fuzz -- state_machine              # random seed
@@ -256,7 +257,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 
 The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `src/project.zig` is the shop's root file; `src/app.zig` gives its generated names the framework's types. The shop is compiled as a module of its own, `project` (`project_add` in `build.zig`). Its files name the framework only as `@import("host").tiger_web` (the root file of whichever binary it is compiled into, which declares `tiger_web`), and everything else names the shop only as `@import("project")`. No file of one side imports a file of the other by path: a file cannot be in two modules. The one exception is the unit-test binary, where the shop's files are in the root module so that their tests run. It doubles as the reference for benchmarks and simulation tests.
 
-`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `src/generated/`.
+`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `src/generated/` — and `focus build` compiles its own server there (`focus/bin/tiger-web`, not committed).
 
 Both handler sets implement the same operations and render the same HTML shapes. Keep them in sync when adding operations.
 
@@ -341,6 +342,10 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | File | Role |
 |---|---|
 | `src/shell.zig` | In-process sh+coreutils combo — exec, exec_stdout, spawn_server_read_port |
+| `cli.zig` | The `focus` CLI (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `focus/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own |
+| `build_project.zig` | Builds one project's server. Imported by `build.zig` for every server build, and run as the build file on a user's machine by the CLI |
+| `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
+| `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
 | `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 

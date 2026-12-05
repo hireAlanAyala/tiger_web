@@ -2,46 +2,11 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 
-/// Pinned zig version. Verbatim from TB `build.zig:44-61` — a system zig that
-/// drifts from `zig/download.sh`'s vendored 0.14.1 produces non-deterministic
-/// builds. Hard-fail at compile so the divergence is loud.
-const zig_version = std.SemanticVersion{
-    .major = 0,
-    .minor = 14,
-    .patch = 1,
-};
-
-comptime {
-    const zig_version_eq = zig_version.major == builtin.zig_version.major and
-        zig_version.minor == builtin.zig_version.minor and
-        (zig_version.patch == builtin.zig_version.patch);
-    if (!zig_version_eq) {
-        @compileError(std.fmt.comptimePrint(
-            "unsupported zig version: expected {}, found {}",
-            .{ zig_version, builtin.zig_version },
-        ));
-    }
-}
-
-/// Link SQLite from the vendored amalgamation. Zero system dependencies.
-fn link_sqlite(step: *std.Build.Step.Compile) void {
-    const sqlite_flags: []const []const u8 = &.{
-        "-DSQLITE_THREADSAFE=1",
-        "-DSQLITE_DQS=0",
-        "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-    };
-    step.addCSourceFile(.{
-        .file = step.step.owner.path("src/vendor/sqlite3/sqlite3.c"),
-        .flags = sqlite_flags,
-    });
-    // Zig shim: compiled wrappers for SQLITE_TRANSIENT (see sqlite3_zig.h).
-    step.addCSourceFile(.{
-        .file = step.step.owner.path("src/vendor/sqlite3/sqlite3_zig.c"),
-        .flags = sqlite_flags,
-    });
-    step.addIncludePath(step.step.owner.path("src/vendor/sqlite3"));
-    step.linkLibC();
-}
+/// What every server build shares, and the build file a user's machine
+/// runs for their own project. The pinned-compiler check is in there,
+/// so it holds for both.
+const build_project = @import("build_project.zig");
+const link_sqlite = build_project.sqlite_link;
 
 /// Platforms for cross-compiling the SHM native addon.
 /// Matches TigerBeetle's Platform enum pattern (build.zig line 1328).
@@ -124,40 +89,7 @@ fn build_native_addon(b: *std.Build) *std.Build.Step {
     return step;
 }
 
-/// Construct a build_options bundle. Used three times — main build,
-/// sidecar-sim test, focus CLI — with different parameter values but
-/// identical option-name shape. Matches TB's `build_vsr_module()` pattern
-/// (`tigerbeetle/build.zig:388-414`) of factoring a re-used options
-/// constructor.
-fn build_options_for(b: *std.Build, options: struct {
-    skip_native_routes: bool,
-    sidecar_count: u8,
-    pipeline_slots: u8,
-    config_verify: bool,
-    git_commit: [40]u8,
-    release: []const u8,
-    release_client_min: []const u8,
-    /// Sim-only test instrumentation: when true, the framework's
-    /// dispatch fork short-circuits to `try_dispatch_sidecar` for
-    /// every request, exercising the SHM transport path even when
-    /// native handlers are available. Set ONLY for `sidecar-sim`;
-    /// `main` and `focus` leave this at the default (false). Will
-    /// be removed once `sidecar-sim` either grows its own
-    /// sidecar-only manifest or is split from the production
-    /// dispatch path entirely.
-    sim_force_sidecar_dispatch: bool = false,
-}) *std.Build.Step.Options {
-    const o = b.addOptions();
-    o.addOption(bool, "skip_native_routes", options.skip_native_routes);
-    o.addOption(u8, "sidecar_count", options.sidecar_count);
-    o.addOption(u8, "pipeline_slots", options.pipeline_slots);
-    o.addOption(bool, "config_verify", options.config_verify);
-    o.addOption(?[40]u8, "git_commit", options.git_commit);
-    o.addOption([]const u8, "release", options.release);
-    o.addOption([]const u8, "release_client_min", options.release_client_min);
-    o.addOption(bool, "sim_force_sidecar_dispatch", options.sim_force_sidecar_dispatch);
-    return o;
-}
+const build_options_for = build_project.options_add;
 
 /// Run a build step as a subprocess. Ported from TB's build_ci_step.
 fn build_ci_step(
@@ -241,9 +173,7 @@ pub fn build(b: *std.Build) void {
     // stdx module — all compilation units use @import("stdx"), matching TB's pattern.
     // Each compilation unit has its own std_options (root owns log config), but stdx
     // is shared via module wiring so @src().file paths resolve correctly for Snap tests.
-    const stdx_module = b.addModule("stdx", .{
-        .root_source_file = b.path("src/framework/stdx/stdx.zig"),
-    });
+    const stdx_module = build_project.stdx_module_add(b);
 
     // --- Build options ---
     // The SHM transport plumbing is compiled into every binary today
@@ -325,7 +255,6 @@ pub fn build(b: *std.Build) void {
     // Constructed via the shared `build_options_for` helper (matches TB's
     // factored `build_vsr_module()` pattern at tigerbeetle/build.zig:388-414).
     const main_options = build_options_for(b, .{
-        .skip_native_routes = false,
         .sidecar_count = sidecar_count,
         .pipeline_slots = pipeline_slots,
         .config_verify = config_verify,
@@ -341,7 +270,6 @@ pub fn build(b: *std.Build) void {
     // exercising the SHM transport path even though native handlers are
     // available. Only sidecar-sim sets this — main and focus never do.
     const sidecar_sim_options = build_options_for(b, .{
-        .skip_native_routes = false,
         .sidecar_count = 2,
         .pipeline_slots = 2,
         .config_verify = true,
@@ -349,20 +277,6 @@ pub fn build(b: *std.Build) void {
         .release = "65535.0.0",
         .release_client_min = "0.0.0",
         .sim_force_sidecar_dispatch = true,
-    });
-
-    // Focus CLI always runs with sidecar (it embeds the server + spawns sidecar).
-    // 4 pipeline slots for concurrent request handling — one sidecar connection,
-    // 4 concurrent in-flight requests.
-    const focus_options = build_options_for(b, .{
-        .skip_native_routes = true,
-        .sidecar_count = 1,
-        .pipeline_slots = 4,
-        .config_verify = config_verify,
-        .git_commit = git_commit,
-        .release = config_release orelse "65535.0.0",
-        .release_client_min = config_release_client_min orelse "0.0.0",
-        .sim_force_sidecar_dispatch = false,
     });
 
     // --- Top-level steps declared up-front ---
@@ -410,31 +324,6 @@ pub fn build(b: *std.Build) void {
     // Cross-compile native addon for all platforms before building focus,
     // so @embedFile can find the platform-specific shm.node binary.
     const native_addon_step = build_native_addon(b);
-
-    // tiger_web module — public API root for binaries that live outside
-    // src/ (cli.zig at repo root, because @embedFile of packages/* +
-    // templates/* requires it inside Zig's package boundary). Same pattern
-    // as TigerBeetle's `vsr` module rooted at `src/vsr.zig` and hoisted to
-    // `build()` for sharing across artifacts.
-    //
-    // Today consumed only by `focus`. Phase 3 of `runtime-topology.md`
-    // folds focus into tiger-web's subcommands; the merged tiger-web
-    // binary will consume this module too. Hoisting now means Phase 3
-    // doesn't have to refactor module ownership. Built with focus_options
-    // because focus is its only consumer pre-merge; will rebuild with
-    // unified options post-merge if needed.
-    const tiger_web_module = b.createModule(.{
-        .root_source_file = b.path("src/tiger_web.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    tiger_web_module.addImport("stdx", stdx_module);
-    tiger_web_module.addOptions("build_options", focus_options);
-    // tiger_web re-exports storage.zig which @cImports sqlite3_zig.h;
-    // the module compiles separately from its consumers so it needs
-    // its own include path + libc link.
-    tiger_web_module.addIncludePath(b.path("src/vendor/sqlite3"));
-    tiger_web_module.link_libc = true;
 
     // --- Artifacts ---
     //
@@ -491,8 +380,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
-        .build_options = focus_options,
-        .tiger_web_module = tiger_web_module,
+        .git_commit = git_commit,
         .native_addon_step = native_addon_step,
     });
     build_zig_sidecar(b, .{ .install = steps.install }, .{
@@ -585,19 +473,14 @@ pub fn build(b: *std.Build) void {
 // centralize C linking either.
 // =====================================================================
 
-/// Give a binary its project: the module the framework's files import
-/// as `project`. The project's Zig files find the framework through
-/// `host`, the root file of the binary they are compiled into
-/// (docs/plans/project-compile.md, step 5).
+/// Give a binary its project (`build_project.project_add`), the one
+/// `-Dproject` names.
 fn project_add(
     b: *std.Build,
     compile: *std.Build.Step.Compile,
     stdx_module: *std.Build.Module,
 ) void {
-    const project = b.createModule(.{ .root_source_file = b.path(project_root(b)) });
-    project.addImport("stdx", stdx_module);
-    project.addImport("host", compile.root_module);
-    compile.root_module.addImport("project", project);
+    build_project.project_add(b, compile, stdx_module, b.path(project_root(b)));
 }
 
 /// The simulations, fuzzers, benchmarks, unit tests and the replay tool
@@ -637,16 +520,14 @@ fn build_tiger_web(
         build_options: *std.Build.Step.Options,
     },
 ) *std.Build.Step.Compile {
-    const exe = b.addExecutable(.{
+    const exe = build_project.server_add(b, .{
         .name = "tiger-web",
-        .root_source_file = b.path("src/main.zig"),
         .target = options.target,
         .optimize = options.optimize,
+        .stdx_module = options.stdx_module,
+        .build_options = options.build_options,
+        .project_root = b.path(project_root(b)),
     });
-    exe.root_module.addImport("stdx", options.stdx_module);
-    project_add(b, exe, options.stdx_module);
-    exe.root_module.addOptions("build_options", options.build_options);
-    link_sqlite(exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -670,16 +551,14 @@ fn build_check(
         build_options: *std.Build.Step.Options,
     },
 ) void {
-    const check_exe = b.addExecutable(.{
+    const check_exe = build_project.server_add(b, .{
         .name = "tiger-web-check",
-        .root_source_file = b.path("src/main.zig"),
         .target = options.target,
         .optimize = options.optimize,
+        .stdx_module = options.stdx_module,
+        .build_options = options.build_options,
+        .project_root = b.path(project_root(b)),
     });
-    check_exe.root_module.addImport("stdx", options.stdx_module);
-    project_add(b, check_exe, options.stdx_module);
-    check_exe.root_module.addOptions("build_options", options.build_options);
-    link_sqlite(check_exe);
     steps.check.dependOn(&check_exe.step);
 }
 
@@ -830,6 +709,9 @@ fn build_project_tests(
 ) void {
     const project_tests_options = b.addOptions();
     project_tests_options.addOption([]const u8, "focus_exe", b.getInstallPath(.bin, "focus"));
+    // The compiler this build runs with: the CLI under test builds the
+    // project's server with it and downloads nothing.
+    project_tests_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const project_tests = b.addTest(.{
         .name = "test-project",
@@ -847,12 +729,12 @@ fn build_project_tests(
     steps.test_project.dependOn(&run_project_tests.step);
 }
 
-/// `focus` CLI binary + populates `focus` step. Always sidecar-mode,
-/// native routes skipped, 4 pipeline slots. Embeds the `tiger_web`
-/// module (re-export hub) because it lives at repo root for
-/// @embedFile of packages/* + templates/*. Phase 3 of
-/// runtime-topology.md will fold this into tiger-web's subcommands;
-/// for now we extract as-is.
+/// `focus` CLI binary + populates `focus` step. It holds no server: it
+/// carries the source a project's server is built from, packed by
+/// `src/source_archive.zig`, and drives the compiler
+/// (docs/plans/project-compile.md, step 6). It lives at the repository
+/// root because it embeds files from packages/ and templates/, and a
+/// file can only embed what is at or below its module's root.
 fn build_focus(
     b: *std.Build,
     steps: struct { install: *std.Build.Step, focus: *std.Build.Step },
@@ -860,11 +742,29 @@ fn build_focus(
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
         stdx_module: *std.Build.Module,
-        build_options: *std.Build.Step.Options,
-        tiger_web_module: *std.Build.Module,
+        git_commit: [40]u8,
         native_addon_step: *std.Build.Step,
     },
 ) void {
+    // The archive tool runs on the machine that builds, whatever the
+    // CLI's target. Optimized: it compresses 10 MB of SQLite.
+    const source_archive = b.addExecutable(.{
+        .name = "source_archive",
+        .root_source_file = b.path("src/source_archive.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const source_archive_run = b.addRunArtifact(source_archive);
+    source_archive_run.setCwd(b.path("."));
+    const archive = source_archive_run.addOutputFileArg("framework_source.tar.gz");
+    const archive_id = source_archive_run.addOutputFileArg("framework_source.id");
+    // The tool lists the files it read, so the archive is made again
+    // when one of them changes and not otherwise.
+    _ = source_archive_run.addDepFileOutputArg("framework_source.d");
+
+    const focus_options = b.addOptions();
+    focus_options.addOption([40]u8, "git_commit", options.git_commit);
+
     const focus_exe = b.addExecutable(.{
         .name = "focus",
         .root_source_file = b.path("cli.zig"),
@@ -872,19 +772,19 @@ fn build_focus(
         .optimize = options.optimize,
     });
     focus_exe.root_module.addImport("stdx", options.stdx_module);
-    focus_exe.root_module.addOptions("build_options", options.build_options);
-    focus_exe.root_module.addImport("tiger_web", options.tiger_web_module);
-    // The framework's files are in the tiger_web module here, so that
-    // module is the one that imports the project.
-    {
-        const project = b.createModule(.{ .root_source_file = b.path(project_root(b)) });
-        project.addImport("stdx", options.stdx_module);
-        project.addImport("host", focus_exe.root_module);
-        options.tiger_web_module.addImport("project", project);
-    }
+    focus_exe.root_module.addOptions("build_options", focus_options);
+    focus_exe.root_module.addAnonymousImport("framework_source", .{
+        .root_source_file = archive,
+    });
+    focus_exe.root_module.addAnonymousImport("framework_source_id", .{
+        .root_source_file = archive_id,
+    });
+
+    // For shm_unlink: the CLI removes the shared memory of a server
+    // it stopped.
+    focus_exe.linkLibC();
 
     focus_exe.step.dependOn(options.native_addon_step);
-    link_sqlite(focus_exe);
     steps.install.dependOn(&b.addInstallArtifact(focus_exe, .{}).step);
 
     const focus_cmd = b.addRunArtifact(focus_exe);
@@ -1378,6 +1278,9 @@ fn build_ci(
         // Example project integration test (Level 2: full handler logic).
         // ci.zig builds the focus binary + symlinks it before running examples.
         build_ci_script(b, step_ci, options.scripts, &.{"ci"}, options.zig_exe);
+        // A new user's path end to end: scaffold, compile the project's
+        // own server, run it with the real sidecar.
+        build_ci_step(b, step_ci, &.{"test-project"});
     }
 }
 

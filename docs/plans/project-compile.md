@@ -886,12 +886,76 @@ ships that a later step is known to replace.
     - `tiger-web schema apply <file> --db=<path>` (the order the help
       text gives) is refused; only `schema --db=<path> apply <file>`
       works.
-- [ ] **6. The CLI drives the compiler.** Compiler download and cache,
+- [x] **6. The CLI drives the compiler.** Compiler download and cache,
   embedded framework source, `build` = scan + compile, `dev` runs the
-  built server as a child. **Deletes:** the server thread inside the
+  built server as a child. **Deleted:** the server thread inside the
   CLI (`run_server`), `focus_options`, `skip_native_routes`,
-  `populate_native_routes` and its two branches. Step 1's test turns
-  green and joins `ci`.
+  `populate_native_routes` and its two branches, the CLI's own copy of
+  the framework and SQLite. Step 1's test is green and part of
+  `ci -- clients`.
+  - **One build file for both builds.** `build_project.zig` builds a
+    project's server and nothing else. The repository's `build.zig`
+    imports it for the server, and the CLI runs it as the build file on
+    a user's machine, so the server a user gets is put together by the
+    code CI tests.
+  - **The source the CLI carries is not a list.** `src/source_archive.zig`
+    starts from the build file and the server's root and follows every
+    import and embedded file (read from the token stream), plus the
+    SQLite directory: 71 files, 2.9 MB compressed. A build-time
+    dependency file makes the archive again when one of them changes.
+    The proof that it is enough is `test-project`, which compiles a
+    server from the unpacked archive.
+  - **Where things go on a user's machine** (`src/toolchain.zig`):
+    `<cache>/zig-0.14.1/`, `<cache>/source-<id>/`, and the compiler's
+    caches, all under the user's cache directory (`TIGERWEB_CACHE`
+    moves it; `TIGERWEB_ZIG` names a compiler already there). The
+    build cache is per machine, not per project as section 3 said: a
+    second project then does not compile SQLite again. Directories are
+    unpacked beside their name and renamed, so one that exists is
+    whole. The compiler's hash is checked before unpacking; a test
+    holds the table to `zig/download.sh`.
+  - **Measured** (empty cache, this machine): download, check and
+    unpack the compiler, unpack the source, first optimized build:
+    63 s in all. Unpacking the compiler with the standard library:
+    4.2 s. First Debug build from the unpacked source: 11.3 s.
+    `test-project` with warm caches: 2 s.
+  - **`build` makes the server that ships, `dev` makes its own.**
+    `focus build` compiles ReleaseSafe to `focus/bin/tiger-web`;
+    `focus dev` compiles Debug to `focus/dev/bin/tiger-web` and runs
+    that. Not `build --release` as question 5 proposed: a plain
+    `build` that left a Debug server to be deployed by mistake is the
+    wrong default, and `dev` must not replace the one that ships.
+  - **The server says when it is ready, always.** It printed its port
+    on stdout only when started on port 0. `dev` starts it on a fixed
+    port too and still has to know when its shared memory exists, so
+    the line is now unconditional (one path, not two). New flag
+    `--log-quiet` (warnings and errors only) replaces the in-process
+    `quiet` option.
+  - **`dev` stops when the server stops on its own.** A server that
+    exits has found something wrong; it is not restarted over.
+  - The example has its own `schema.sql`, a copy of the shop's that CI
+    compares.
+  - Found on the way:
+    - [ ] **A sidecar restart can crash the server.** Found by the dev
+      loop, which restarts the sidecar on every save. Two defects.
+      A new sidecar process starts with "nothing seen" and re-runs the
+      last request left in every shared-memory slot. And when a request
+      is cancelled because its sidecar died, the server never frees the
+      shared-memory slot, and asserts on a state byte the sidecar also
+      writes; the next request on that slot panics. The simulation
+      missed both: its sidecar keeps its memory across a "disconnect"
+      and keeps answering after it. To fix test-first, by making the
+      simulated sidecar able to die and start like a process. The
+      worker region has the first defect too (a restarted sidecar
+      would run the last worker of each slot again).
+    - [x] One save caused two rebuilds: changes arriving during the
+      watcher's 200 ms pause were left queued.
+    - The `Dockerfile` runs `focus start`, a command that never
+      existed. How a TypeScript project is started in production is
+      not written down anywhere: the server can supervise the sidecar
+      (`start -- <command>`), but the sidecar has to be told the shared
+      memory's name, which contains the server's process id. For
+      step 10's guide page.
 - [ ] **7. Sidecar simulation gets its own project.** **Deletes**
   `sim_force_sidecar_dispatch`.
 - [ ] **8. Names (Phase 3 of `runtime-topology.md`).** One distributed
@@ -904,6 +968,12 @@ ships that a later step is known to replace.
   changes: one binary is *distributed*; each project also has the
   server it built.
 - [ ] **9. Dev rebuilds on a changed project file** (section 5).
+  Implemented with step 6 (`dev_reload` in `cli.zig`): after a rescan
+  the project file is compared byte for byte; the same means restart
+  the sidecar, different means compile and restart both, a failed scan
+  or compile means restart nothing. Tried by hand (edit a handler body;
+  add an operation and request it on the same port). Its end-to-end
+  test waits on the sidecar-restart crash above, which it runs into.
 - [ ] **10. Close out (Phase 4).** Simulation and integration tests
   aligned; `CLAUDE.md` architecture section; a guide page for `build`
   and `dev`; a decision record for this design in `docs/internal/`;

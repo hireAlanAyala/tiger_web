@@ -118,6 +118,10 @@ comptime {
     _ = @import("scripts/cfo.zig");
     _ = @import("scripts/changelog.zig");
 
+    // What the CLI builds a user's server with.
+    _ = @import("source_archive.zig");
+    _ = @import("toolchain.zig");
+
     // tidy.zig (TB src/tidy.zig port at 8977868dd) is intentionally
     // NOT imported here. The architectural file is in place — it's
     // the discipline-as-tests primitive that should eventually

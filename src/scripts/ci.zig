@@ -39,6 +39,18 @@ pub fn main(shell: *Shell, gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
 }
 
 fn run_tests(shell: *Shell) !void {
+    // The CLI compiles a server for each project it builds. Give it
+    // the repository's compiler, so that it downloads nothing, and a
+    // cache of its own under .zig-cache/, so that it shares nothing
+    // with the machine's.
+    const root_path = try shell.project_root.realpathAlloc(shell.arena.allocator(), ".");
+    try shell.env.put("TIGERWEB_ZIG", try shell.fmt("{s}/zig/zig", .{root_path}));
+    try shell.project_root.makePath(".zig-cache/tmp/tigerweb-cache");
+    try shell.env.put(
+        "TIGERWEB_CACHE",
+        try shell.fmt("{s}/.zig-cache/tmp/tigerweb-cache", .{root_path}),
+    );
+
     // Build focus binary — examples call ../../focus from their directory.
     // Symlink zig-out/bin/focus to repo root so the path resolves.
     {
@@ -64,7 +76,13 @@ fn run_tests(shell: *Shell) !void {
             defer shell.popd();
 
             try shell.exec("npm install", .{});
+            // Scan, generate, and compile the example's own server.
             try shell.exec("npm run build", .{});
+            try shell.exec("test -x focus/bin/tiger-web", .{});
+
+            // The example is the shop over again in TypeScript, on the
+            // same tables. Its schema is a copy; keep it one.
+            try shell.exec("cmp schema.sql ../../src/storage/schema.sql", .{});
 
             // Freshness: the build above rewrote the example's
             // generated files; the committed ones must be what it
@@ -109,7 +127,8 @@ fn run_tests(shell: *Shell) !void {
 
         try shell.exec("npm install", .{});
         // Build: scanner + codegen (tests OperationValues generation,
-        // route table for TS-only projects, operations.ts output).
+        // route table for TS-only projects, operations.ts output),
+        // then the project's server.
         try shell.exec("{focus} build src/", .{ .focus = focus });
 
         // Verify expected outputs exist.
@@ -118,10 +137,11 @@ fn run_tests(shell: *Shell) !void {
         try shell.exec("test -f focus/handlers.generated.ts", .{});
         try shell.exec("test -f focus/operations.ts", .{});
         try shell.exec("test -f focus/project.generated.zig", .{});
+        try shell.exec("test -x focus/bin/tiger-web", .{});
 
         // Dev loop: server + sidecar + watch, exits after 3s timeout.
-        // Exercises: embedded server start, SHM region creation, sidecar spawn,
-        // graceful shutdown.
+        // Exercises: the project's server built and started as a child,
+        // SHM region creation, sidecar spawn, graceful shutdown.
         //
         // Override .focus start hook with a stub sidecar (sleep) — CI doesn't have npx.
         // The real sidecar is tested in the integration test (Level 2) above.

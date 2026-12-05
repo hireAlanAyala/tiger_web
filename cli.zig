@@ -6,35 +6,39 @@
 //!
 //! Subcommands:
 //!   new --ts <name>    Scaffold a TypeScript project
-//!   build <path>       Scan annotations + generate dispatch
+//!   build <path>       Scan annotations, generate dispatch, compile the server
 //!   dev <path>         Build + server + sidecar + watch + reload
-//!   schema <args>      Apply/reset database schema
-//!   docs               Print framework reference
 //!
-//! Build configuration:
-//!   focus is compiled with sidecar_enabled=true (separate build_options in
-//!   build.zig). This is intentional — focus always embeds a sidecar-mode server.
-//!   The tiger-web binary uses the user's -Dsidecar flag. Two binaries, two roles,
-//!   two compile-time configurations. Same pattern as TB's replica vs benchmark.
+//! The CLI holds no server. Every project gets its own, compiled from
+//! the framework source this binary carries plus the file the scanner
+//! writes for the project (docs/plans/project-compile.md). `build`
+//! leaves it at `focus/bin/tiger-web`; `dev` builds a second one with
+//! every check on and runs it as a child process.
+//!
+//! This file lives at the repository root because it embeds files from
+//! packages/ and templates/, and a file can only embed what is at or
+//! below the directory of its module's root.
 
 const std = @import("std");
 const stdx = @import("stdx");
-// TB-aligned module imports (build.zig wires these). focus.zig
-// lives at root because @embedFile("packages/...") + ("templates/...")
-// requires it inside Zig's package boundary; the src/ entry points
-// it references go through modules rather than relative `src/...zig` paths
-// relative paths. Matches TB's pattern of `vsr`, `stdx` as modules.
-/// Where the project compiled into this binary finds the framework
-/// (it imports this file as `host`).
-pub const tiger_web = @import("tiger_web");
-const scanner = tiger_web.scanner;
-const server_main = tiger_web.main;
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 
-pub const std_options: std.Options = .{
-    .log_level = .debug, // compile all levels; filter at runtime
-    .logFn = server_main.log_runtime,
-};
+const scanner = @import("src/annotation_scanner.zig");
+const toolchain = @import("src/toolchain.zig");
+
+/// The source a project's server is built from, packed by
+/// `src/source_archive.zig` when this binary was built, and the id
+/// that names the directory it is unpacked into.
+const framework_source = @embedFile("framework_source");
+const framework_source_id = @embedFile("framework_source_id");
+
+/// The commit this binary was built from, passed on to every server it
+/// builds: a server says at startup which source it is.
+const git_commit: [40]u8 = @import("build_options").git_commit;
+
+/// What the scanner writes for a project and the compiler reads.
+const project_file_path = "focus/project.generated.zig";
 
 const CLIArgs = union(enum) {
     new: NewArgs,
@@ -44,7 +48,7 @@ const CLIArgs = union(enum) {
     pub const help =
         \\Usage:
         \\  focus new --ts <name>                          Scaffold a TypeScript project
-        \\  focus build [--check] <path>                   Scan annotations + generate dispatch
+        \\  focus build [--check] <path>                   Scan, generate dispatch, compile the server
         \\  focus dev [--port=N] [--timeout=N] <path>      Build + server + sidecar + watch + reload
         \\
     ;
@@ -181,10 +185,24 @@ fn cmd_new(args: NewArgs) !void {
 // focus build
 // =============================================================
 
-fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
-    const path = args.path;
-    const stdout = std.io.getStdOut().writer();
+/// The server a user ships: optimized, cheap assertions on.
+const server_release_path = "focus/bin/tiger-web";
+/// The server `dev` runs: Debug, so the expensive checks are on too and
+/// a rebuild takes seconds. Kept apart so that `dev` never replaces
+/// the one that ships.
+const server_dev_path = "focus/dev/bin/tiger-web";
 
+fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
+    const stdout = std.io.getStdOut().writer();
+    try project_generate(gpa, args.path, args.check);
+    try server_compile(gpa, .ReleaseSafe);
+    try stdout.print("Build complete: {s}\n", .{server_release_path});
+}
+
+/// Scan the handlers and write the project's generated files: the
+/// registry, the manifest, the Zig file the server is compiled with,
+/// and whatever the project's build hook makes of them.
+fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bool) !void {
     // Ensure the tigerweb-node package is extracted to node_modules/tigerweb-node/.
     // The binary bundles the package — no npm install needed.
     ensure_package();
@@ -213,14 +231,50 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
         .scan_dir = path,
         .manifest_path = "focus/manifest.json",
         .registry_path = "focus/operations.json",
-        .registry_check = args.check,
-        .project_zig_path = "focus/project.generated.zig",
+        .registry_check = registry_check,
+        .project_zig_path = project_file_path,
     });
 
     // Step 2: Run the user's build hook (from .focus file).
     try run_cmd(allocator, &.{ "sh", "-c", build_hook });
+}
 
-    try stdout.print("Build complete.\n", .{});
+/// Compile the project's server from the generated project file. The
+/// first build on a machine downloads the compiler and compiles SQLite;
+/// after that only what changed is compiled. On a compile error the
+/// compiler has printed it and the previous server, if any, is still
+/// in place.
+fn server_compile(gpa: std.mem.Allocator, optimize: toolchain.Optimize) !void {
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+
+    var cache = try toolchain.cache_open(arena);
+    defer cache.dir.close();
+
+    const zig_exe = try toolchain.compiler_ensure(arena, cache.dir, cache.path);
+    const source_path = try toolchain.source_ensure(
+        arena,
+        cache.dir,
+        cache.path,
+        framework_source,
+        framework_source_id,
+    );
+    const prefix = switch (optimize) {
+        .ReleaseSafe => "focus",
+        .Debug => "focus/dev",
+    };
+    try std.fs.cwd().makePath(prefix);
+    try toolchain.server_build(arena, .{
+        .zig_exe = zig_exe,
+        .source_path = source_path,
+        .cache_dir_path = cache.path,
+        .project_file = try std.fs.cwd().realpathAlloc(arena, project_file_path),
+        .prefix = try std.fs.cwd().realpathAlloc(arena, prefix),
+        .optimize = optimize,
+        .git_commit = &git_commit,
+    });
 }
 
 // =============================================================
@@ -240,32 +294,31 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     const hooks = try read_dev_hooks(gpa);
     defer gpa.free(hooks.dot_focus);
 
-    // Build codegen before server starts — server imports generated files.
-    try cmd_build(gpa, .{ .path = path, .@"--" = {} });
+    try project_generate(gpa, path, false);
+    try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
+    try server_compile(gpa, .Debug);
 
     // Schema apply is best-effort — absent schema.sql is fine.
     if (std.fs.cwd().access("schema.sql", .{})) |_| {
-        apply_schema(hooks.db_name);
+        try schema_apply(gpa, hooks.db_name);
     } else |_| {}
 
-    const dev = try start_dev_server(gpa, args, hooks.db_name);
-
-    // Bake $SHM and $SOCK into the shell command prefix so the sidecar
-    // inherits the full parent environment (PATH, HOME, …) plus these two.
-    var start_cmd_buf: [1024]u8 = undefined;
-    const start_cmd = std.fmt.bufPrint(&start_cmd_buf, "export SHM={s} SOCK={s}; {s}", .{
-        dev.shm_name, dev.sock_path, hooks.start_hook,
-    }) catch {
-        stderr.print("error: start hook too long\n", .{}) catch {};
-        std.process.exit(1);
-    };
-
-    var sidecar = SidecarChild.spawn(gpa, &.{ "sh", "-c", start_cmd }) catch |err| {
-        stderr.print("error: failed to start sidecar: {}\n", .{err}) catch {};
-        std.process.exit(1);
-    };
-
+    // Handlers reach the signal's flag, not the children: installed
+    // before either child exists, so there is no moment at which a
+    // Ctrl-C leaves one running.
     install_signal_handlers();
+
+    var dev = DevProcesses{
+        .gpa = gpa,
+        .db_name = hooks.db_name,
+        .start_hook = hooks.start_hook,
+        .port = args.port,
+        .server = null,
+        .sidecar = null,
+    };
+    defer dev.stop();
+
+    try dev.start();
 
     try stdout.print(
         \\
@@ -275,7 +328,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
         \\
     , .{ color("\x1b[1m"), dev.port, color("\x1b[0m"), path });
 
-    try dev_watch_loop(gpa, path, start_cmd, deadline, &sidecar);
+    try dev_watch_loop(gpa, path, deadline, &dev);
 }
 
 /// Hooks read from .focus — the three fields cmd_dev needs, parsed once.
@@ -299,99 +352,219 @@ fn read_dev_hooks(gpa: std.mem.Allocator) !DevHooks {
     return .{ .dot_focus = dot_focus, .start_hook = start_hook, .db_name = db_name };
 }
 
-/// Dev server handles: port for the URL banner, sock_path for the
-/// sidecar's control socket, shm_name for the sidecar's mmap. Returned
-/// after the server thread has signalled ready (SHM created, listening).
-const DevServer = struct {
-    port: u16,
-    sock_path: []const u8,
-    shm_name: []const u8,
-};
+/// Apply schema.sql with the project's own server binary: the schema
+/// command is part of the server, and the CLI holds no database code.
+fn schema_apply(gpa: std.mem.Allocator, db_name: []const u8) !void {
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
 
-fn start_dev_server(gpa: std.mem.Allocator, args: DevArgs, db_name: []const u8) !DevServer {
-    _ = gpa; // state is module-static, not heap-allocated (see dev_server_state)
-
-    const stdout = std.io.getStdOut().writer();
-
-    // PID-scoped paths avoid collisions between concurrent focus dev sessions.
-    const server_pid = std.c.getpid();
-    var sock_path_buf: [64]u8 = undefined;
-    const sock_path = std.fmt.bufPrint(
-        &sock_path_buf,
-        "/tmp/focus-dev-{d}.sock",
-        .{server_pid},
-    ) catch unreachable;
-    var shm_buf: [32]u8 = undefined;
-    const shm_name = std.fmt.bufPrint(&shm_buf, "tiger-{d}", .{server_pid}) catch unreachable;
-
-    const db_z = to_sentinel(db_name);
-
-    // Atomic signals: server thread publishes after init completes.
-    // State is module-scope static (see `dev_server_state` below) —
-    // the detached server thread holds pointers into it for the
-    // lifetime of the process, so heap-alloc + free is infeasible
-    // (thread may still be touching state when we'd free). Static
-    // storage side-steps the leak vs use-after-free dilemma and
-    // matches TIGER_STYLE's "all memory statically allocated at
-    // startup." `focus dev` is a singleton CLI invocation by
-    // construction; one instance per process.
-    const state = &dev_server_state;
-    state.* = .{
-        .port_signal = std.atomic.Value(u16).init(0),
-        .ready_signal = std.atomic.Value(bool).init(false),
-        .sock_path_storage = sock_path_buf,
-        .shm_name_storage = shm_buf,
-        .db_z = db_z,
-        .config = undefined, // set below — needs state's address for the pointer fields
-    };
-    state.config = ServerConfig{
-        .port = args.port,
-        .sock_path = state.sock_path_storage[0..sock_path.len],
-        .db = &state.db_z,
-        .port_signal = &state.port_signal,
-        .ready_signal = &state.ready_signal,
-    };
-
-    _ = try std.Thread.spawn(.{}, run_server, .{&state.config});
-
-    // Atomic poll — no shm_open probe needed (macOS shm_open has cross-thread issues).
-    try stdout.print("{s}[server]{s}  starting...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
-    for (0..100) |_| {
-        if (state.ready_signal.load(.acquire)) {
-            return .{
-                .port = state.port_signal.load(.acquire),
-                .sock_path = state.sock_path_storage[0..sock_path.len],
-                .shm_name = state.shm_name_storage[0..shm_name.len],
-            };
-        }
-        std.time.sleep(50 * std.time.ns_per_ms);
-    }
-    stderr.print("error: server did not start (no ready signal after 5s)\n", .{}) catch {};
-    std.process.exit(1);
+    const arena = arena_instance.allocator();
+    try run_cmd(arena, &.{
+        server_dev_path,
+        "schema",
+        try std.fmt.allocPrint(arena, "--db={s}", .{db_name}),
+        "apply",
+        "schema.sql",
+    });
 }
 
-/// Module-scope state for the detached server thread. Static
-/// allocation — see `start_dev_server` rationale above. Size is
-/// small (~300 bytes) so the BSS cost is trivial; eliminates the
-/// leak-vs-use-after-free bind that heap allocation creates when
-/// the owning fn returns but the thread keeps running.
-const DevServerState = struct {
-    port_signal: std.atomic.Value(u16),
-    ready_signal: std.atomic.Value(bool),
-    sock_path_storage: [64]u8,
-    shm_name_storage: [32]u8,
-    db_z: [128]u8,
-    config: ServerConfig,
+/// The two processes `dev` runs: the project's server and its sidecar.
+/// They are started and stopped as a pair, server first, because the
+/// sidecar attaches to shared memory the server creates and names
+/// after its own process id.
+const DevProcesses = struct {
+    gpa: std.mem.Allocator,
+    db_name: []const u8,
+    start_hook: []const u8,
+    /// 0 until the first server has started and said which port it
+    /// got. Later servers are started on that same port, so the address
+    /// printed at the start stays true across rebuilds.
+    port: u16,
+    server: ?ServerChild,
+    sidecar: ?SidecarChild,
+
+    fn start(dev: *DevProcesses) !void {
+        assert(dev.server == null);
+        assert(dev.sidecar == null);
+
+        dev.server = try ServerChild.spawn(dev.gpa, dev.port, dev.db_name);
+        dev.port = dev.server.?.port;
+        try dev.sidecar_start();
+    }
+
+    /// A server that stopped on its own has found something wrong, and
+    /// the reason is on stderr above. It is not restarted: `dev` ends.
+    fn server_check(dev: *DevProcesses) !void {
+        const exit_code = dev.server.?.check_exited() orelse return;
+        dev.server.?.remove_leftovers();
+        dev.server = null;
+        stderr.print("{s}[server]{s}  exited (code {d})\n", .{
+            color("\x1b[31m"), color("\x1b[0m"), exit_code,
+        }) catch {};
+        return error.ServerExited;
+    }
+
+    fn sidecar_start(dev: *DevProcesses) !void {
+        assert(dev.server != null);
+        assert(dev.sidecar == null);
+        const server = &dev.server.?;
+
+        // Bake $SHM and $SOCK into the shell command prefix so the sidecar
+        // inherits the full parent environment (PATH, HOME, …) plus these two.
+        var start_cmd_buf: [1024]u8 = undefined;
+        const start_cmd = std.fmt.bufPrint(&start_cmd_buf, "export SHM={s} SOCK={s}; {s}", .{
+            server.shm_name(),
+            server.sock_path(),
+            dev.start_hook,
+        }) catch {
+            stderr.print("error: start hook too long\n", .{}) catch {};
+            return error.StartHookTooLong;
+        };
+        dev.sidecar = SidecarChild.spawn(dev.gpa, &.{ "sh", "-c", start_cmd }) catch |err| {
+            stderr.print("error: failed to start sidecar: {}\n", .{err}) catch {};
+            return err;
+        };
+    }
+
+    fn sidecar_restart(dev: *DevProcesses) !void {
+        if (dev.sidecar) |*sidecar| sidecar.kill();
+        dev.sidecar = null;
+        std.time.sleep(500 * std.time.ns_per_ms); // bus deadline
+        try dev.sidecar_start();
+    }
+
+    /// Sidecar first: it holds the server's shared memory mapped.
+    /// Idempotent.
+    fn stop(dev: *DevProcesses) void {
+        if (dev.sidecar) |*sidecar| sidecar.kill();
+        dev.sidecar = null;
+        if (dev.server) |*server| server.stop();
+        dev.server = null;
+    }
 };
 
-var dev_server_state: DevServerState = undefined;
+/// The project's server, running as a child process.
+const ServerChild = struct {
+    child: std.process.Child,
+    port: u16,
+    shm_name_buf: [32]u8,
+    shm_name_len: u8,
+    sock_path_buf: [64]u8,
+    sock_path_len: u8,
+
+    /// Start the server and wait until it is ready: listening, and its
+    /// shared memory created. `port` 0 lets the server pick one.
+    fn spawn(gpa: std.mem.Allocator, port: u16, db_name: []const u8) !ServerChild {
+        var server = ServerChild{
+            .child = undefined,
+            .port = 0,
+            .shm_name_buf = undefined,
+            .shm_name_len = 0,
+            .sock_path_buf = undefined,
+            .sock_path_len = 0,
+        };
+        // Named for this process, so two `dev` sessions never share one.
+        const sock = std.fmt.bufPrint(
+            &server.sock_path_buf,
+            "/tmp/focus-dev-{d}.sock",
+            .{std.c.getpid()},
+        ) catch unreachable;
+        server.sock_path_len = @intCast(sock.len);
+
+        var port_buf: [16]u8 = undefined;
+        var db_buf: [256]u8 = undefined;
+        var sidecar_buf: [96]u8 = undefined;
+        const argv = [_][]const u8{
+            server_dev_path,
+            "start",
+            std.fmt.bufPrint(&port_buf, "--port={d}", .{port}) catch unreachable,
+            std.fmt.bufPrint(&db_buf, "--db={s}", .{db_name}) catch return error.DbNameTooLong,
+            std.fmt.bufPrint(&sidecar_buf, "--sidecar={s}", .{sock}) catch unreachable,
+            "--log-quiet",
+        };
+        server.child = std.process.Child.init(&argv, gpa);
+        server.child.stdin_behavior = .Ignore;
+        server.child.stdout_behavior = .Pipe;
+        server.child.stderr_behavior = .Inherit;
+        try server.child.spawn();
+        errdefer _ = server.child.kill() catch {};
+
+        // The server's shared memory is named after its process id
+        // (`wire_sidecar` in framework/server.zig).
+        const shm = std.fmt.bufPrint(&server.shm_name_buf, "tiger-{d}", .{server.child.id}) catch
+            unreachable;
+        server.shm_name_len = @intCast(shm.len);
+
+        server.port = try read_ready_port(server.child.stdout.?);
+        if (port != 0) assert(server.port == port);
+        return server;
+    }
+
+    /// The first line the server writes to stdout is its port, written
+    /// when it is ready (`emit_readiness_signal` in main.zig). End of
+    /// file first means it exited; why is on stderr, which it shares
+    /// with this process. No timeout: one of the two always happens.
+    fn read_ready_port(stdout: std.fs.File) !u16 {
+        var line_buf: [16]u8 = undefined;
+        var line_len: usize = 0;
+        while (line_len < line_buf.len) {
+            const read = try stdout.read(line_buf[line_len..][0..1]);
+            if (read == 0) {
+                stderr.print("error: the server exited before it was ready\n", .{}) catch {};
+                return error.ServerExitedBeforeReady;
+            }
+            if (line_buf[line_len] == '\n') {
+                const port = try std.fmt.parseInt(u16, line_buf[0..line_len], 10);
+                if (port == 0) return error.ServerReadyLineInvalid;
+                return port;
+            }
+            line_len += 1;
+        }
+        return error.ServerReadyLineInvalid;
+    }
+
+    fn shm_name(server: *const ServerChild) []const u8 {
+        return server.shm_name_buf[0..server.shm_name_len];
+    }
+
+    fn sock_path(server: *const ServerChild) []const u8 {
+        return server.sock_path_buf[0..server.sock_path_len];
+    }
+
+    /// Non-blocking: the exit code if the server has exited on its own.
+    fn check_exited(server: *ServerChild) ?u32 {
+        const result = std.posix.waitpid(server.child.id, std.c.W.NOHANG);
+        if (result.pid == 0) return null;
+        return if (std.c.W.IFEXITED(result.status))
+            std.c.W.EXITSTATUS(result.status)
+        else
+            128 + @as(u32, std.c.W.TERMSIG(result.status));
+    }
+
+    /// Stop the server and remove what it leaves behind when stopped by
+    /// a signal: its two shared memory regions and the sidecar socket.
+    fn stop(server: *ServerChild) void {
+        _ = server.child.kill() catch {};
+        server.remove_leftovers();
+    }
+
+    fn remove_leftovers(server: *const ServerChild) void {
+        var name_buf: [48]u8 = undefined;
+        const requests = std.fmt.bufPrintZ(&name_buf, "/{s}", .{server.shm_name()}) catch
+            unreachable;
+        _ = std.c.shm_unlink(requests.ptr);
+        const workers = std.fmt.bufPrintZ(&name_buf, "/{s}-workers", .{server.shm_name()}) catch
+            unreachable;
+        _ = std.c.shm_unlink(workers.ptr);
+        std.fs.cwd().deleteFile(server.sock_path()) catch {};
+    }
+};
 
 fn dev_watch_loop(
     gpa: std.mem.Allocator,
     path: []const u8,
-    start_cmd: []const u8,
     deadline: ?i128,
-    sidecar: *SidecarChild,
+    dev: *DevProcesses,
 ) !void {
     const stdout = std.io.getStdOut().writer();
     var watcher = try FileWatcher.init(gpa, path);
@@ -403,18 +576,20 @@ fn dev_watch_loop(
                 "\n{s}[dev]{s}     shutting down...\n",
                 .{ color("\x1b[36m"), color("\x1b[0m") },
             );
-            sidecar.kill();
             return;
         }
 
-        if (sidecar.check_exited()) |exit_code| {
+        try dev.server_check();
+
+        if (dev.sidecar.?.check_exited()) |exit_code| {
             try stdout.print("{s}[watch]{s}   sidecar exited (code {d}) — restarting...\n", .{
                 color("\x1b[33m"), color("\x1b[0m"), exit_code,
             });
-            sidecar.* = try SidecarChild.spawn(gpa, &.{ "sh", "-c", start_cmd });
+            dev.sidecar = null;
+            try dev.sidecar_start();
         }
 
-        // Poll in 1s slices so we re-check signals, sidecar liveness,
+        // Poll in 1s slices so we re-check signals, child liveness,
         // and the optional deadline between waits.
         const poll_ms: i32 = if (deadline) |dl| blk: {
             const remaining_ns = dl - std.time.nanoTimestamp();
@@ -423,7 +598,6 @@ fn dev_watch_loop(
                     "{s}[dev]{s}     timeout reached, shutting down\n",
                     .{ color("\x1b[36m"), color("\x1b[0m") },
                 );
-                sidecar.kill();
                 return;
             }
             const remaining_ms_clamped =
@@ -446,26 +620,68 @@ fn dev_watch_loop(
             continue;
         }
 
+        // The wait can be a second long: a server that died during it
+        // is not reloaded into.
+        try dev.server_check();
+
         try stdout.print(
             "{s}[watch]{s}   change detected, rebuilding...\n",
             .{ color("\x1b[33m"), color("\x1b[0m") },
         );
-        cmd_build(gpa, .{ .path = path, .@"--" = {} }) catch {
-            try stdout.print(
-                "{s}[watch]{s}   build failed — sidecar not restarted\n",
-                .{ color("\x1b[33m"), color("\x1b[0m") },
-            );
-            continue;
+        const reloaded = dev_reload(gpa, path, dev) catch |err| switch (err) {
+            error.ServerBuildFailed, error.ScanFailed => {
+                try stdout.print(
+                    "{s}[watch]{s}   build failed — still running the previous build\n",
+                    .{ color("\x1b[33m"), color("\x1b[0m") },
+                );
+                continue;
+            },
+            else => return err,
         };
-
-        sidecar.kill();
-        std.time.sleep(500 * std.time.ns_per_ms); // bus deadline
-        sidecar.* = try SidecarChild.spawn(gpa, &.{ "sh", "-c", start_cmd });
-        try stdout.print(
-            "{s}[watch]{s}   sidecar restarted\n",
-            .{ color("\x1b[33m"), color("\x1b[0m") },
-        );
+        try stdout.print("{s}[watch]{s}   {s}\n", .{
+            color("\x1b[33m"),
+            color("\x1b[0m"),
+            switch (reloaded) {
+                .sidecar => "sidecar restarted",
+                .server_and_sidecar => "server rebuilt, server and sidecar restarted",
+            },
+        });
     }
+}
+
+const Reloaded = enum { sidecar, server_and_sidecar };
+
+/// A source file changed. Rescan, and sort the change by what it did
+/// to the project file the server is compiled with:
+///
+/// - the same bytes: only handler bodies changed, which live in the
+///   sidecar. Restart the sidecar.
+/// - different bytes: an operation, status, route or prefetch query
+///   changed, which are compiled into the server. Compile it, then
+///   restart both.
+///
+/// The scanner is deterministic, so "the same bytes" is the whole test.
+/// If the scan or the compile fails, nothing is restarted: the server
+/// and the sidecar that are running still agree with each other.
+fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Reloaded {
+    const size_max = 16 * 1024 * 1024;
+    const before = try std.fs.cwd().readFileAlloc(gpa, project_file_path, size_max);
+    defer gpa.free(before);
+
+    project_generate(gpa, path, false) catch return error.ScanFailed;
+
+    const after = try std.fs.cwd().readFileAlloc(gpa, project_file_path, size_max);
+    defer gpa.free(after);
+
+    if (std.mem.eql(u8, before, after)) {
+        try dev.sidecar_restart();
+        return .sidecar;
+    }
+
+    try server_compile(gpa, .Debug);
+    dev.stop();
+    try dev.start();
+    return .server_and_sidecar;
 }
 
 // =============================================================
@@ -735,64 +951,6 @@ fn signal_handler(_: c_int) callconv(.C) void {
 }
 
 // =============================================================
-// Server config + thread
-// =============================================================
-
-const ServerConfig = struct {
-    port: u16,
-    sock_path: []const u8,
-    db: *const [128]u8, // sentinel-terminated buffer (see to_sentinel)
-    port_signal: *std.atomic.Value(u16),
-    ready_signal: *std.atomic.Value(bool),
-};
-
-/// Run the server in a background thread.
-fn run_server(config: *const ServerConfig) void {
-    // Find the null terminator in the fixed buffer to get a [:0] slice.
-    const db_bytes = config.db;
-    const len = std.mem.indexOfScalar(u8, db_bytes, 0) orelse db_bytes.len;
-    const db_z: [:0]const u8 = db_bytes[0..len :0];
-
-    server_main.server_run(std.heap.page_allocator, .{
-        .port = config.port,
-        .db = db_z,
-        .sidecar = config.sock_path,
-        .port_signal = config.port_signal,
-        .ready_signal = config.ready_signal,
-        .quiet = true,
-    }) catch |err| {
-        stderr.print(
-            "{s}[server]{s}  fatal: {}\n",
-            .{ color("\x1b[31m"), color("\x1b[0m"), err },
-        ) catch {};
-        std.process.exit(1);
-    };
-}
-
-/// Apply a schema SQL file to a database (same process, no subprocess).
-fn apply_schema(db_name: []const u8) void {
-    const buf = to_sentinel(db_name);
-    const len = std.mem.indexOfScalar(u8, &buf, 0) orelse buf.len;
-    const db_z: [:0]const u8 = buf[0..len :0];
-    server_main.cmd_schema(.{
-        .db = db_z,
-        .action = "apply",
-        .file = "schema.sql",
-        .@"--" = {},
-    });
-}
-
-/// Convert a runtime []const u8 to a null-terminated fixed buffer.
-/// The inherent awkwardness: SQLite's C API needs null-terminated strings,
-/// Zig slices don't carry terminators. This is the conversion boundary.
-fn to_sentinel(s: []const u8) [128]u8 {
-    var buf: [128]u8 = .{0} ** 128;
-    const len = @min(s.len, buf.len - 1);
-    stdx.copy_disjoint(.exact, u8, buf[0..len], s[0..len]);
-    return buf;
-}
-
-// =============================================================
 // File watcher — inotify (Linux) or stat polling (macOS)
 // =============================================================
 
@@ -834,8 +992,11 @@ const FileWatcher = struct {
             if (n == 0) return false; // timeout
             // Drain the inotify event buffer and check for new directories.
             self.drain_and_update_watches();
-            // Brief pause to coalesce rapid saves (editor write + rename).
+            // Brief pause to coalesce rapid saves (editor write + rename),
+            // then drain what arrived during it: one save is one change,
+            // not two rebuilds.
             std.time.sleep(200 * std.time.ns_per_ms);
+            if (std.posix.poll(&fds, 0) catch 0 > 0) self.drain_and_update_watches();
             return true;
         } else {
             // macOS: poll every second, up to timeout.

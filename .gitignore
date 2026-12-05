@@ -11,6 +11,11 @@ focus
 *.db-shm
 *.wal
 *.o
+# The server `focus build` compiles for a project, and the one `focus dev`
+# runs. The rest of an example's focus/ is committed and checked for
+# freshness in CI.
+examples/*/focus/bin/
+examples/*/focus/dev/
 # generated/ is committed — scanner outputs are checked for freshness in CI.
 # TB pattern: generate, commit, CI verifies `git diff --exit-code`.
 node_modules/

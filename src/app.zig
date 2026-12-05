@@ -293,35 +293,23 @@ pub fn StateMachineWithType(comptime StorageParam: type) type {
 pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 
 // =====================================================================
-// Deployment axes.
+// Deployment.
 //
-// One comptime axis:
-//
-//   * populate_native_routes — is the project's route table used
-//                              (1-RT path available)? Alias
-//                              of `!build_options.skip_native_routes`.
-//                              `focus` opts out (sidecar owns routing);
-//                              `main` and `sidecar-sim` opt in.
-//
-// One runtime axis:
-//
-//   * `Server.sidecar_bus_wired` — has `wire_sidecar` been called?
-//     `main` may run with or without a sidecar paired; `wire_sidecar` is
-//     gated in `main.zig` on the user-passed `--sidecar` CLI arg.
-//     `focus` and `sidecar-sim` always pair a sidecar.
+// One runtime axis: `Server.sidecar_bus_wired` — has `wire_sidecar`
+// been called? A server may run with or without a sidecar paired;
+// `wire_sidecar` is gated in `main.zig` on the user-passed `--sidecar`
+// CLI arg. `sidecar-sim` always pairs one.
 //
 // The SHM transport plumbing (`shm_bus`, `worker_dispatch`, `sidecar_bus`)
 // is compiled into every binary unconditionally — the manifest declares
 // sidecar-runtime ops (workers) in every binary today, so there's no
 // build to dead-strip them from. A future binary with no sidecar
 // handlers AND no workers can re-introduce a comptime gate here.
+//
+// There is no build without the project's route table: every server is
+// built for one project and has that project's routes
+// (docs/plans/project-compile.md).
 // =====================================================================
-
-/// Is the native route table populated (1-RT fast path available)?
-/// Alias of `!build_options.skip_native_routes`; future evolution
-/// could derive from `routes.len > 0`.
-pub const populate_native_routes: bool =
-    !@import("build_options").skip_native_routes;
 
 /// Test-only instrumentation for the `sidecar-sim` binary.
 ///

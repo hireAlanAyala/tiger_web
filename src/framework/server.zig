@@ -706,25 +706,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             }
 
-            if (App.populate_native_routes) {
-                // Native route table is the source of truth and didn't
-                // match. The URL is genuinely unmapped.
-                log.mark.warn(
-                    "unmapped request: {s} {s} fd={d}",
-                    .{ @tagName(parsed.method), parsed.path, conn.fd },
-                );
-                const resp = unmapped_response(conn);
-                conn.keep_alive = false;
-                conn.set_response(resp.offset, resp.len);
-                return;
-            }
-
-            // No native routes; sidecar owns routing — 2-RT path.
-            // This branch fires only in deployments built with
-            // `-Dskip-native-routes=true` (e.g. `focus`), which require
-            // a paired sidecar; `dispatch_sidecar`'s readiness gate
-            // handles the no-sidecar case.
-            server.dispatch_sidecar(conn);
+            // The project's route table is the source of truth and
+            // didn't match. The URL is genuinely unmapped.
+            log.mark.warn(
+                "unmapped request: {s} {s} fd={d}",
+                .{ @tagName(parsed.method), parsed.path, conn.fd },
+            );
+            const resp = unmapped_response(conn);
+            conn.keep_alive = false;
+            conn.set_response(resp.offset, resp.len);
         }
 
         /// Native dispatch: acquire an idle pipeline slot, set
@@ -1090,12 +1080,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(path.len > 0);
             assert(path[0] == '/');
             const parse = @import("parse.zig");
-            // Focus CLI mode: skip native routing. All dispatch goes through
-            // 2-RT to the sidecar which owns route matching for user handlers.
-            // The flag is only false for the focus binary (not sim tests which
-            // exercise 1-RT with native routes + SHM machinery).
-            if (!App.populate_native_routes) return null;
-
             const query_sep = std.mem.indexOfScalar(u8, path, '?');
             const clean_path = if (query_sep) |q| path[0..q] else path;
 

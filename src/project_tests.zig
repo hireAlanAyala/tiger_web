@@ -6,16 +6,20 @@
 //!
 //! This is the layer `integration_tests.zig` deliberately does not
 //! cover: that file asserts the prebuilt binary boots and serves the
-//! reference app. Here the app is one the binary has never seen. Every
-//! other test in the repo runs the ecommerce operation set, which is how
-//! a server that only knew that set went unnoticed
-//! (`docs/plans/project-compile.md`).
+//! reference app. Here the app is one no binary in the repository has
+//! seen: the CLI unpacks the framework source it carries and compiles a
+//! server for it, which is also the proof that the source it carries is
+//! all a server needs. Every other test in the repo runs the ecommerce
+//! operation set, which is how a server that only knew that set went
+//! unnoticed (`docs/plans/project-compile.md`).
 //!
 //! The test drives processes and reads files. The one framework type it
 //! shares is the WAL entry header, so that the on-disk layout has a
 //! single definition.
 //!
-//! Needs `node` and `npm` on PATH. Not part of `ci` yet.
+//! Needs `node` and `npm` on PATH. The CLI is given the repository's
+//! own compiler (`TIGERWEB_ZIG`), so nothing is downloaded, and a cache
+//! directory under `.zig-cache/` that later runs reuse.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -25,11 +29,14 @@ const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
 
 const focus_exe: []const u8 = @import("test_options").focus_exe;
+const zig_exe: []const u8 = @import("test_options").zig_exe;
 
-/// The sidecar starts under `npx tsx`, which on a cold cache takes
-/// seconds. Poll for readiness up to this long.
+/// Before it listens, `dev` compiles the project's server: SQLite the
+/// first time on a machine, seconds after that. Then the sidecar starts
+/// under `npx tsx`, which on a cold cache takes seconds more. Poll for
+/// each up to this long (two minutes).
 const ready_poll_interval_ms = 100;
-const ready_poll_count_max = 300;
+const ready_poll_count_max = 1200;
 
 const wal_size_max = 1024 * 1024;
 const dev_log_size_max = 1024 * 1024;
@@ -149,6 +156,14 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     return project;
 }
 
+/// Where the CLI under test keeps the framework source and what the
+/// compiler has built. Not removed afterwards: the next run then
+/// compiles only what changed.
+fn toolchain_cache(shell: *Shell) ![]const u8 {
+    try std.fs.cwd().makePath("./.zig-cache/tmp/tigerweb-cache");
+    return std.fs.cwd().realpathAlloc(shell.arena.allocator(), "./.zig-cache/tmp/tigerweb-cache");
+}
+
 const Response = struct {
     status: std.http.Status,
     body: []const u8,
@@ -169,8 +184,10 @@ const DevServer = struct {
         var child = std.process.Child.init(&.{
             "sh",
             "-c",
-            "exec \"$0\" dev --port=0 src/ >dev.log 2>&1",
+            "TIGERWEB_ZIG=\"$1\" TIGERWEB_CACHE=\"$2\" exec \"$0\" dev --port=0 src/ >dev.log 2>&1",
             focus_exe,
+            zig_exe,
+            try toolchain_cache(shell),
         }, shell.arena.allocator());
         child.cwd = project;
         child.stdin_behavior = .Ignore;

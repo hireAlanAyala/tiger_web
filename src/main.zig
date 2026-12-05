@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 
 /// Where the project compiled into this binary finds the framework
 /// (it imports this file as `host`).
@@ -78,6 +79,7 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
         .sidecar_argv = sidecar_argv,
         .log_debug = cli.log_debug,
         .log_trace = cli.log_trace,
+        .log_quiet = cli.log_quiet,
         .trace = cli.trace,
         .trace_max = cli.@"trace-max",
     }) catch |err| {
@@ -86,7 +88,7 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
     };
 }
 
-/// Server configuration — passed by main or cli.zig.
+/// Server configuration.
 /// No process args, no global state, no exit calls.
 pub const ServerOptions = struct {
     port: u16 = 3000,
@@ -95,21 +97,13 @@ pub const ServerOptions = struct {
     sidecar_argv: ?[]const []const u8 = null,
     log_debug: bool = false,
     log_trace: bool = false,
+    /// Only warnings and errors are logged.
+    log_quiet: bool = false,
     trace: bool = false,
     trace_max: ?[]const u8 = null,
-    /// If non-null, the server stores the actual bound port here after listen.
-    /// Used by cli.zig to read the port from the server thread.
-    port_signal: ?*std.atomic.Value(u16) = null,
-    /// If non-null, set to true after server init completes (SHM created, ready to serve).
-    /// Used by cli.zig to wait for the server thread to finish init.
-    ready_signal: ?*std.atomic.Value(bool) = null,
-    /// Suppress info-level logs. Only warn/err shown.
-    /// Used by focus dev to avoid server noise in the dev output.
-    quiet: bool = false,
 };
 
 /// Run the server. Returns errors instead of calling process.exit.
-/// Callable from main.zig (standalone) and cli.zig (embedded).
 /// Blocks indefinitely in the event loop until the process is killed.
 pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const secret_key = try validate_config_opts(opts);
@@ -131,7 +125,6 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const listen_addr = std.net.Address.parseIp4("0.0.0.0", opts.port) catch unreachable;
     const listen_fd = try io.open_listener(listen_addr);
     const actual_port = resolve_port(listen_fd, opts.port);
-    if (opts.port_signal) |signal| signal.store(actual_port, .release);
 
     var pending_index = App.Wal.PendingIndex{};
     var wal = App.Wal.init("tiger_web.wal", &pending_index);
@@ -165,9 +158,6 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         try server.wire_sidecar(allocator, sidecar_path);
     }
 
-    // Signal readiness to cli.zig (server init complete, SHM created).
-    if (opts.ready_signal) |signal| signal.store(true, .release);
-
     if (opts.sidecar_argv) |argv| {
         var sup = try Supervisor.init(allocator, argv, App.sidecar_count);
         try sup.spawn_all();
@@ -183,7 +173,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         defer state.admin.deinit();
 
         log_startup_opts(opts, actual_port);
-        emit_readiness_signal(opts.port, actual_port);
+        emit_readiness_signal(actual_port);
         run_loop(&state);
     } else {
         var state = RunState{
@@ -198,7 +188,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         defer state.admin.deinit();
 
         log_startup_opts(opts, actual_port);
-        emit_readiness_signal(opts.port, actual_port);
+        emit_readiness_signal(actual_port);
         run_loop(&state);
     }
 }
@@ -467,7 +457,11 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
         log.err("--log-debug must be provided when using --log-trace", .{});
         return error.InvalidConfig;
     }
-    log_level_runtime = if (opts.log_debug) .debug else if (opts.quiet) .warn else .info;
+    if (opts.log_quiet and opts.log_debug) {
+        log.err("--log-quiet and --log-debug ask for opposite things", .{});
+        return error.InvalidConfig;
+    }
+    log_level_runtime = if (opts.log_debug) .debug else if (opts.log_quiet) .warn else .info;
 
     const dev_default_key = "tiger-web-dev-default-key-0!!!!!";
     const secret_env = std.posix.getenv("SECRET_KEY") orelse blk: {
@@ -484,12 +478,20 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
     return secret_env[0..auth.key_length];
 }
 
-/// Readiness signal: write the port to stdout as a bare number.
-/// load_driver.zig reads this to know the server is bound.
-fn emit_readiness_signal(requested_port: u16, actual_port: u16) void {
-    if (requested_port == 0) {
-        std.io.getStdOut().writer().print("{d}\n", .{actual_port}) catch {};
-    }
+/// Readiness signal: the port, as a bare number on a line of its own,
+/// is the first thing the server writes to stdout, and it is written
+/// once the server is listening and, if it has a sidecar, the shared
+/// memory the sidecar attaches to exists. Whoever started the server
+/// (`focus dev`, the benchmark and integration harnesses) waits for it.
+///
+/// TB prints its port only when asked for port 0, since that is the
+/// only time its tests cannot know it. Ours is printed always: the dev
+/// loop starts the server on a fixed port too and still has to know
+/// when the shared memory is there, and one behaviour is one path less
+/// than two.
+fn emit_readiness_signal(actual_port: u16) void {
+    assert(actual_port != 0);
+    std.io.getStdOut().writer().print("{d}\n", .{actual_port}) catch {};
 }
 
 // --- Admin socket — local-only trace control ---
@@ -779,6 +781,8 @@ pub const StartArgs = struct {
     port: u16 = 3000,
     log_debug: bool = false,
     log_trace: bool = false,
+    /// Only warnings and errors are logged.
+    log_quiet: bool = false,
     trace: bool = false,
     @"trace-max": ?[]const u8 = null,
     sidecar: ?[]const u8 = null,
