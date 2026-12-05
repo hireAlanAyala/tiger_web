@@ -147,16 +147,16 @@ payload writes are visible to the other side's acquire-load.
 
 ## Frame Types
 
-The request region and the worker region use the same frame tags with
-one difference: `request_id` is 64 bits in the request region's CALL
-and RESULT, and 32 bits in every frame of the worker region (CALL,
-RESULT, QUERY, QUERY_RESULT).
+The request region and the worker region use the same frames:
+`request_id` is 64 bits in every one. An id is never reused, so a
+late frame from an earlier use of a slot can never be taken for an
+answer to a later one.
 
 ### CALL (0x10) — server → sidecar
 
 ```
 [tag: u8 = 0x10]
-[request_id: u64 BE]          — u32 BE on the worker region (see below)
+[request_id: u64 BE]
 [name_len: u16 BE]
 [name: name_len bytes]        — function name (e.g., "handle_render")
 [args: remaining bytes]       — function-specific payload
@@ -166,7 +166,7 @@ RESULT, QUERY, QUERY_RESULT).
 
 ```
 [tag: u8 = 0x11]
-[request_id: u64 BE]          — u32 BE on the worker region (see below)
+[request_id: u64 BE]
 [flag: u8]                    — see below
 [data: remaining bytes]       — function-specific payload
 ```
@@ -190,7 +190,7 @@ Sent during worker execution when the worker calls `db.query()`.
 
 ```
 [tag: u8 = 0x12]
-[request_id: u32 BE]
+[request_id: u64 BE]
 [query_id: u16 BE]            — per-worker query counter
 [sql_len: u16 BE]
 [sql: sql_len bytes]
@@ -203,7 +203,7 @@ Sent during worker execution when the worker calls `db.query()`.
 
 ```
 [tag: u8 = 0x13]
-[request_id: u32 BE]
+[request_id: u64 BE]
 [query_id: u16 BE]
 [row_set: remaining bytes]    — serialized rows (see Row Set Format)
 ```
@@ -366,7 +366,7 @@ detect QUERY_RESULT arrivals.
 
 ```
 [tag: 0x10]
-[request_id: u32 BE]
+[request_id: u64 BE]
 [name_len: u16 BE]
 [name: bytes]                 — worker function name (e.g., "charge_payment")
 [args: remaining bytes]       — type-tagged dispatch arguments

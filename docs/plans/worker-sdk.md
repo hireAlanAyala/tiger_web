@@ -136,10 +136,10 @@ Carried over from `project-compile.md` when it was closed:
 - A worker dispatch whose frame is too large stays pending for ever and
   logs a warning on every poll (`dispatch_pending_workers`). It must
   resolve as dead, once, with a log entry. Goes with step 6.
-- The worker region's `request_id` is 32 bits and wraps; the request
-  region's was widened to 64 so that a late frame can never match a
-  reused slot (`decision-runtime-topology.md`, decision B). Same
-  reason, same fix, with step 5's wire change.
+- ✅ done (step 5, first commit). The worker region's `request_id` was
+  32 bits and wrapped; it is 64 like the request region's, and both
+  use the frame builders in `protocol.zig` (`wire.zig`, the worker
+  region's own copy, is deleted).
 
 ## Open before the plan is complete
 

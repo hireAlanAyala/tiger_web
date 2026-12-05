@@ -14,6 +14,7 @@ const wal_mod = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const constants = @import("framework/constants.zig");
+const protocol = @import("framework/protocol.zig");
 
 const Wal = wal_mod.WalType(Operation);
 
@@ -254,24 +255,19 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
 fn simulate_worker_result(
     dispatch: *WorkerDispatch,
     slot_idx: u8,
-    request_id: u32,
+    request_id: u64,
     flag: wd_mod.ResultFlag,
     data: []const u8,
 ) void {
     const region = dispatch.region.?;
     var s = &region.slots[slot_idx];
 
-    var pos: usize = 0;
-    s.response[pos] = 0x11; // result tag
-    pos += 1;
-    std.mem.writeInt(u32, s.response[pos..][0..4], request_id, .big);
-    pos += 4;
-    s.response[pos] = @intFromEnum(flag);
-    pos += 1;
-    if (data.len > 0) {
-        stdx.copy_disjoint(.exact, u8, s.response[pos..][0..data.len], data);
-        pos += data.len;
-    }
+    const pos = protocol.build_result(
+        &s.response,
+        request_id,
+        @enumFromInt(@intFromEnum(flag)),
+        data,
+    ).?;
 
     const response_len: u32 = @intCast(pos);
     s.header.response_len = response_len;

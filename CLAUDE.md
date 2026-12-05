@@ -254,7 +254,6 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL + worker dispatch queue, completion/dead entries, pending index recovery |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`src/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
-| `src/framework/wire.zig` | CALL/RESULT binary frame primitives — shared between ShmBus and WorkerDispatch |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
 | `src/framework/message_bus.zig` | `MessageBusType(IO, options)` — sidecar Unix socket transport, connection pool, direct `accept()` per tick |

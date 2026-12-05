@@ -43,13 +43,21 @@ const constants = @import("constants.zig");
 const DispatchId = @import("pending_dispatch.zig").DispatchId;
 const shm_layout = @import("shm_layout.zig");
 
-const wire = @import("wire.zig");
+const protocol = @import("protocol.zig");
 const log = std.log.scoped(.worker_dispatch);
 
-pub const CallTag = wire.CallTag;
-pub const ResultFlag = wire.ResultFlag;
-const build_call = wire.build_call;
-const parse_result = wire.parse_result;
+/// The frames are the request region's (`protocol.zig`): one layout,
+/// one request id width. A worker's RESULT says less than a handler's:
+/// it worked or it did not.
+pub const ResultFlag = enum(u8) {
+    success = 0x00,
+    failure = 0x01,
+};
+
+comptime {
+    assert(@intFromEnum(ResultFlag.success) == @intFromEnum(protocol.ResultFlag.success));
+    assert(@intFromEnum(ResultFlag.failure) == @intFromEnum(protocol.ResultFlag.failure));
+}
 
 pub fn WorkerDispatchType(comptime max_entries: u8) type {
     return struct {
@@ -105,7 +113,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         pub const Entry = struct {
             state: State = .free,
-            request_id: u32 = 0,
+            /// Wide enough never to wrap, so a late frame from an
+            /// earlier use of the slot can never match a later one
+            /// (as the request region's: `decision-runtime-topology.md`,
+            /// decision B).
+            request_id: u64 = 0,
             /// Which dispatch this is: with `dispatch_index`, its entry
             /// in the pending index (`dispatch_id`).
             dispatch_op: u64 = 0,
@@ -142,7 +154,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         // =============================================================
 
         entries: [max_entries]Entry = [_]Entry{.{}} ** max_entries,
-        next_request_id: u32 = 1,
+        next_request_id: u64 = 1,
         region: ?*Region = null,
         shm_fd: posix.fd_t = -1,
         server_seqs: [max_entries]u32 = [_]u32{0} ** max_entries,
@@ -273,7 +285,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             var slot = &region.slots[slot_index];
 
             // Build CALL frame directly into SHM request area.
-            const payload_len = build_call(
+            const payload_len = protocol.build_call(
                 &slot.request,
                 self.next_request_id,
                 name,
@@ -304,7 +316,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 .dispatched_tick = tick,
             };
 
-            self.next_request_id +%= 1;
+            self.next_request_id += 1;
             return true;
         }
 
@@ -324,16 +336,17 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
                 if (sidecar_seq < self.server_seqs[i]) continue;
 
-                const frame = validate_response(slot) orelse continue;
-                assert(frame.len >= 1);
-
-                const tag = frame[0];
-                if (tag == @intFromEnum(CallTag.result)) {
-                    self.handle_result(entry, frame);
-                } else if (tag == @intFromEnum(CallTag.query)) {
-                    self.handle_query(entry, slot, frame, @intCast(i), storage);
+                const bytes = validate_response(slot) orelse continue;
+                // Anything but a RESULT or a QUERY for this dispatch is
+                // not an answer to it: ignored, and the deadline ends
+                // the dispatch if no answer comes.
+                const frame = protocol.parse_sidecar_frame(bytes) orelse continue;
+                if (frame.request_id != entry.request_id) continue;
+                switch (frame.tag) {
+                    .result => handle_result(entry, frame.payload),
+                    .query => self.handle_query(entry, slot, frame, @intCast(i), storage),
+                    .call, .query_result, .ready => unreachable, // `parse_sidecar_frame`.
                 }
-                // Unknown tags: silently ignored (CRC-validated but unrecognized).
             }
         }
 
@@ -348,14 +361,13 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return slot.response[0..response_length];
         }
 
-        /// Handle a RESULT frame — mark the entry completed with result data.
-        fn handle_result(self: *WorkerDispatch, entry: *Entry, frame: []const u8) void {
-            _ = self;
+        /// Handle a RESULT — mark the entry completed with result data.
+        fn handle_result(entry: *Entry, payload: []const u8) void {
             assert(entry.state == .in_flight);
-            const result = parse_result(frame) orelse return;
-            if (result.request_id != entry.request_id) return;
+            const result = protocol.parse_result_payload(payload) orelse return;
+            const flag = std.meta.intToEnum(ResultFlag, @intFromEnum(result.flag)) catch return;
 
-            entry.result_flag = result.flag;
+            entry.result_flag = flag;
             const copy_length = @min(result.data.len, constants.worker_result_max);
             stdx.copy_disjoint(
                 .exact,
@@ -365,7 +377,6 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             );
             entry.result_len = copy_length;
             entry.state = .completed;
-            assert(entry.state == .completed);
         }
 
         /// Handle a QUERY frame — execute SQL, write QUERY_RESULT, bump seq.
@@ -375,50 +386,47 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self: *WorkerDispatch,
             entry: *const Entry,
             slot: *SlotPair,
-            frame: []const u8,
+            frame: protocol.SidecarFrame,
             slot_index: u8,
             storage: anytype,
         ) void {
             assert(entry.state == .in_flight);
             assert(slot_index < max_entries);
+            assert(frame.tag == .query);
+            assert(frame.request_id == entry.request_id);
 
-            if (frame.len < wire.query_header_size) return;
-            const request_id = std.mem.readInt(u32, frame[1..5], .big);
-            if (request_id != entry.request_id) return;
-
-            const query_id = std.mem.readInt(u16, frame[5..7], .big);
-            const sql_length = std.mem.readInt(u16, frame[7..9], .big);
-            if (wire.query_header_size + sql_length + 2 > frame.len) return;
-
-            const sql = frame[wire.query_header_size..][0..sql_length];
-            const mode_byte = frame[wire.query_header_size + sql_length];
-            const param_count = frame[wire.query_header_size + sql_length + 1];
-            const params_data = frame[wire.query_header_size + sql_length + 2 ..];
-
-            // Validate mode byte — reject unknown values.
-            if (mode_byte != 0x00 and mode_byte != 0x01) {
-                log.warn(
-                    "worker slot {d}: unknown QUERY mode={d}, skipping.",
-                    .{ slot_index, mode_byte },
-                );
+            const query = protocol.parse_query_payload(frame.payload) orelse {
+                log.warn("worker slot {d}: QUERY cut short or of an unknown mode, skipping.", .{
+                    slot_index,
+                });
                 return;
-            }
+            };
 
-            var query_result_buffer: [constants.frame_max]u8 = undefined;
-            const query_mode = if (mode_byte == 0x01) @as(
-                @TypeOf(storage.*).QueryMode,
-                .query_all,
-            ) else .query;
+            // Sized so that whatever the query returns fits the frame
+            // with its header: [tag:1][request_id:8][query_id:2].
+            var query_result_buffer: [slot_data_size - (1 + 8 + 2)]u8 = undefined;
+            const QueryMode = @TypeOf(storage.*).QueryMode;
             const row_set = storage.query_raw(
-                sql,
-                params_data,
-                param_count,
-                query_mode,
+                query.sql,
+                query.params_buf,
+                query.param_count,
+                switch (query.mode) {
+                    .query => @as(QueryMode, .query),
+                    .query_all => @as(QueryMode, .query_all),
+                },
                 &query_result_buffer,
             );
 
-            // Build QUERY_RESULT and write to the slot's request area.
-            write_query_result(slot, request_id, query_id, row_set);
+            // Build QUERY_RESULT into the slot's request area.
+            const payload_len = protocol.build_query_result(
+                &slot.request,
+                frame.request_id,
+                query.query_id,
+                row_set orelse "",
+            ).?;
+            const len32: u32 = @intCast(payload_len);
+            slot.header.request_len = len32;
+            slot.header.request_crc = shm_layout.crc_frame(len32, &slot.request);
 
             // Bump server_seq (release — visible to worker).
             self.server_seqs[slot_index] +%= 1;
@@ -426,33 +434,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             log.debug(
                 "worker slot {d}: QUERY handled, sql_length={d}.",
-                .{ slot_index, sql_length },
+                .{ slot_index, query.sql.len },
             );
-        }
-
-        /// Build a QUERY_RESULT frame into the slot's request area.
-        fn write_query_result(
-            slot: *SlotPair,
-            request_id: u32,
-            query_id: u16,
-            row_set: ?[]const u8,
-        ) void {
-            var pos: u32 = 0;
-            slot.request[pos] = @intFromEnum(CallTag.query_result);
-            pos += 1;
-            std.mem.writeInt(u32, slot.request[pos..][0..4], request_id, .big);
-            pos += 4;
-            std.mem.writeInt(u16, slot.request[pos..][0..2], query_id, .big);
-            pos += 2;
-            if (row_set) |rs| {
-                assert(pos + rs.len <= slot_data_size);
-                stdx.copy_disjoint(.exact, u8, slot.request[pos..][0..rs.len], rs);
-                pos += @intCast(rs.len);
-            }
-
-            // Write length + CRC (convention defined in shm_layout).
-            slot.header.request_len = pos;
-            slot.header.request_crc = shm_layout.crc_frame(pos, &slot.request);
         }
 
         /// Return the first completed entry, or null.
@@ -608,7 +591,7 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
     assert(wd.dispatch(slot, "charge_payment", "test_args", .{ .op = 1, .index = 0 }, 100));
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[slot].state);
-    try testing.expectEqual(@as(u32, 1), wd.entries[slot].request_id);
+    try testing.expectEqual(@as(u64, 1), wd.entries[slot].request_id);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].dispatch_op);
     try testing.expectEqual(@as(u32, 100), wd.entries[slot].dispatched_tick);
 
@@ -616,8 +599,8 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
     const region = wd.region.?;
     const request = region.slots[slot].request;
     try testing.expectEqual(@as(u8, 0x10), request[0]); // call tag
-    const request_id = std.mem.readInt(u32, request[1..5], .big);
-    try testing.expectEqual(@as(u32, 1), request_id);
+    const request_id = std.mem.readInt(u64, request[1..9], .big);
+    try testing.expectEqual(@as(u64, 1), request_id);
 
     // Next slot should be 1 (slot 0 is in_flight).
     try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
@@ -740,25 +723,19 @@ test "CRC32 cross-language test vector" {
 fn simulate_result(
     wd: anytype,
     slot_index: u8,
-    request_id: u32,
+    request_id: u64,
     flag: ResultFlag,
     data: []const u8,
 ) void {
     const region = wd.region.?;
     var slot = &region.slots[slot_index];
 
-    // Build RESULT frame: [tag:0x11][request_id:4 BE][flag:1][data]
-    var pos: usize = 0;
-    slot.response[pos] = 0x11; // CallTag.result
-    pos += 1;
-    std.mem.writeInt(u32, slot.response[pos..][0..4], request_id, .big);
-    pos += 4;
-    slot.response[pos] = @intFromEnum(flag);
-    pos += 1;
-    if (data.len > 0) {
-        stdx.copy_disjoint(.exact, u8, slot.response[pos..][0..data.len], data);
-        pos += data.len;
-    }
+    const pos = protocol.build_result(
+        &slot.response,
+        request_id,
+        @enumFromInt(@intFromEnum(flag)),
+        data,
+    ).?;
 
     // Set response metadata.
     const response_len: u32 = @intCast(pos);

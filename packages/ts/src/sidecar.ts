@@ -732,14 +732,16 @@ if (workerFns && Object.keys(workerFns).length > 0) {
         const reqOffset = hdr + WSLOT_HDR;
         const reqData = workerBuf.subarray(reqOffset, reqOffset + reqLen);
 
-        // Parse CALL: [tag:1][request_id:4 BE][name_len:2 BE][name][args]
-        if (reqData.length < 7) continue;
+        // Parse CALL: [tag:1][request_id:8 BE][name_len:2 BE][name][args]
+        // The request region's layout: one frame format for both.
+        if (reqData.length < WORKER_CALL_HEADER) continue;
         if (reqData[0] !== 0x10) continue; // not a CALL tag
-        const requestId = reqData.readUInt32BE(1);
-        const nameLen = reqData.readUInt16BE(5);
-        if (7 + nameLen > reqData.length) continue;
-        const name = _decoder.decode(reqData.subarray(7, 7 + nameLen));
-        const argsRaw = reqData.subarray(7 + nameLen);
+        const requestId = reqData.readBigUInt64BE(1);
+        const nameLen = reqData.readUInt16BE(9);
+        if (WORKER_CALL_HEADER + nameLen > reqData.length) continue;
+        const name = _decoder.decode(
+          reqData.subarray(WORKER_CALL_HEADER, WORKER_CALL_HEADER + nameLen));
+        const argsRaw = reqData.subarray(WORKER_CALL_HEADER + nameLen);
 
         // Look up worker function.
         const wf = wFns[name];
@@ -786,20 +788,25 @@ if (workerFns && Object.keys(workerFns).length > 0) {
   }
 }
 
+/// Worker frames: [tag:1][request_id:8 BE] then, for a CALL,
+/// [name_len:2 BE]; for a QUERY or QUERY_RESULT, [query_id:2 BE].
+const WORKER_CALL_HEADER = 1 + 8 + 2;
+const WORKER_QUERY_RESULT_HEADER = 1 + 8 + 2;
+
 /// Write RESULT to worker SHM slot. Must follow the same write ordering
 /// as the C addon's pollDispatch: data → len → CRC → state → seq.
 /// INVARIANT: CRC is computed OVER the final data. If this function is
 /// interrupted (process killed), either CRC mismatches (partial write
 /// detected) or sidecar_seq isn't bumped (server never reads it). Safe.
 function writeWorkerResult(buf: Buffer, slot: number, regionHdr: number, slotPairSize: number,
-  frameMax: number, requestId: number, flag: number, data: Uint8Array) {
+  frameMax: number, requestId: bigint, flag: number, data: Uint8Array) {
   const hdr = regionHdr + slot * slotPairSize;
   const respOffset = hdr + 64 + frameMax; // slot header + request area.
 
   // Step 1: Write RESULT payload to response area.
   let pos = 0;
   buf[respOffset + pos] = 0x11; pos += 1;
-  buf.writeUInt32BE(requestId, respOffset + pos); pos += 4;
+  buf.writeBigUInt64BE(requestId, respOffset + pos); pos += 8;
   buf[respOffset + pos] = flag; pos += 1;
   if (data.length > 0) {
     buf.set(data, respOffset + pos);
@@ -827,16 +834,16 @@ function writeWorkerResult(buf: Buffer, slot: number, regionHdr: number, slotPai
 /// or all rows (queryAll mode).
 async function workerQuery(
   buf: Buffer, slot: number, regionHdr: number, slotPairSize: number,
-  frameMax: number, requestId: number, queryId: number,
+  frameMax: number, requestId: bigint, queryId: number,
   sql: string, params: any[], mode: "query" | "queryAll"
 ): Promise<any> {
   const hdr = regionHdr + slot * slotPairSize;
   const respOffset = hdr + 64 + frameMax; // response area.
 
-  // Build QUERY frame: [tag:0x12][request_id:4 BE][query_id:2 BE][sql_len:2 BE][sql][mode:1][param_count:1][params...]
+  // Build QUERY frame: [tag:0x12][request_id:8 BE][query_id:2 BE][sql_len:2 BE][sql][mode:1][param_count:1][params...]
   let pos = 0;
   buf[respOffset + pos] = 0x12; pos += 1;
-  buf.writeUInt32BE(requestId, respOffset + pos); pos += 4;
+  buf.writeBigUInt64BE(requestId, respOffset + pos); pos += 8;
   buf.writeUInt16BE(queryId, respOffset + pos); pos += 2;
   const sqlBytes = _encoder.encode(sql);
   buf.writeUInt16BE(sqlBytes.length, respOffset + pos); pos += 2;
@@ -869,10 +876,11 @@ async function workerQuery(
         setImmediate(poll);
         return;
       }
-      // Read QUERY_RESULT: [tag:0x13][request_id:4 BE][query_id:2 BE][row_set...]
+      // Read QUERY_RESULT: [tag:0x13][request_id:8 BE][query_id:2 BE][row_set...]
       const reqLen = buf.readUInt32LE(hdr + 8); // request_len.
-      if (reqLen < 7) { resolve(mode === "queryAll" ? [] : null); return; }
-      const rowSetData = buf.subarray(reqOffset + 7, reqOffset + reqLen);
+      if (reqLen < WORKER_QUERY_RESULT_HEADER) { resolve(mode === "queryAll" ? [] : null); return; }
+      const rowSetData = buf.subarray(
+        reqOffset + WORKER_QUERY_RESULT_HEADER, reqOffset + reqLen);
       // Parse row set using the same readRowSet as prefetch.
       try {
         // readRowSet imported at top of file (from ./serde.ts).

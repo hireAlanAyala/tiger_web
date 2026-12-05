@@ -32,7 +32,7 @@ const init_time = time_mod.init_time;
 const auth = @import("framework/auth.zig");
 const SimIO = @import("sim_io.zig").SimIO;
 const shm_layout = @import("framework/shm_layout.zig");
-const ResultFlag = @import("framework/wire.zig").ResultFlag;
+const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
 
@@ -954,25 +954,23 @@ const TestHarness = struct {
         const index = h.worker_unanswered_index().?;
         const shm_slot = &dispatch.region.?.slots[index];
 
-        // CALL: [tag][request_id: u32 BE][name_len: u16 BE][name][args]
+        // CALL: [tag][request_id: u64 BE][name_len: u16 BE][name][args]
+        const request_id = dispatch.entries[index].request_id;
         const call = shm_slot.request[0..shm_slot.header.request_len];
         assert(call[0] == @intFromEnum(protocol.CallTag.call));
-        const call_name_len = std.mem.readInt(u16, call[5..7], .big);
-        const call_name = call[7..][0..call_name_len];
+        assert(std.mem.readInt(u64, call[1..9], .big) == request_id);
+        const call_name_len = std.mem.readInt(u16, call[9..11], .big);
+        const call_name = call[11..][0..call_name_len];
         assert(App.Operation.from_string(call_name).?.is_worker());
-        assert(std.mem.eql(u8, call[7 + call_name_len ..], worker_dispatch_args));
+        assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
 
-        // RESULT: [tag][request_id: u32 BE][flag][data]
-        var pos: usize = 0;
-        shm_slot.response[pos] = @intFromEnum(protocol.CallTag.result);
-        pos += 1;
-        const request_id = dispatch.entries[index].request_id;
-        std.mem.writeInt(u32, shm_slot.response[pos..][0..4], request_id, .big);
-        pos += 4;
-        shm_slot.response[pos] = @intFromEnum(flag);
-        pos += 1;
-        stdx.copy_disjoint(.exact, u8, shm_slot.response[pos..][0..data.len], data);
-        pos += data.len;
+        // RESULT: [tag][request_id: u64 BE][flag][data]
+        const pos = protocol.build_result(
+            &shm_slot.response,
+            request_id,
+            @enumFromInt(@intFromEnum(flag)),
+            data,
+        ).?;
 
         const response_len: u32 = @intCast(pos);
         shm_slot.header.response_len = response_len;

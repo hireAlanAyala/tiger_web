@@ -12,7 +12,7 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const constants = @import("framework/constants.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
-const wire = @import("framework/wire.zig");
+const protocol = @import("framework/protocol.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 const PRNG = @import("stdx").PRNG;
@@ -24,7 +24,7 @@ const log = std.log.scoped(.fuzz);
 /// Per-slot tracking — replaces parallel arrays.
 const SlotInfo = struct {
     op: u64 = 0,
-    request_id: u32 = 0,
+    request_id: u64 = 0,
 };
 
 /// Fuzz counters for summary assertion.
@@ -167,10 +167,11 @@ fn fuzz_wrong_tag(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters,
 
 fn fuzz_truncated_query(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters) void {
     const slot = first_in_flight_slot(wd) orelse return;
-    // QUERY header needs 9 bytes; write only 5 to trigger rejection.
-    var frame: [5]u8 = undefined;
-    frame[0] = @intFromEnum(wire.CallTag.query);
-    std.mem.writeInt(u32, frame[1..5], slots[slot].request_id, .big);
+    // A QUERY is at least tag, request id, query id and SQL length;
+    // write only tag and request id to trigger rejection.
+    var frame: [9]u8 = undefined;
+    frame[0] = @intFromEnum(protocol.CallTag.query);
+    std.mem.writeInt(u64, frame[1..9], slots[slot].request_id, .big);
     write_raw_frame(wd, slot, &frame);
     wd.poll_completions(&DummyStorage{});
     assert(wd.entries[slot].state == .in_flight);
@@ -179,13 +180,13 @@ fn fuzz_truncated_query(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Cou
 
 fn fuzz_invalid_query_mode(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters) void {
     const slot = first_in_flight_slot(wd) orelse return;
-    var frame: [11]u8 = undefined;
-    frame[0] = @intFromEnum(wire.CallTag.query);
-    std.mem.writeInt(u32, frame[1..5], slots[slot].request_id, .big);
-    std.mem.writeInt(u16, frame[5..7], 0, .big); // query_id.
-    std.mem.writeInt(u16, frame[7..9], 0, .big); // sql_len = 0.
-    frame[9] = 0xFF; // Invalid mode byte.
-    frame[10] = 0; // param_count = 0.
+    var frame: [15]u8 = undefined;
+    frame[0] = @intFromEnum(protocol.CallTag.query);
+    std.mem.writeInt(u64, frame[1..9], slots[slot].request_id, .big);
+    std.mem.writeInt(u16, frame[9..11], 0, .big); // query_id.
+    std.mem.writeInt(u16, frame[11..13], 0, .big); // sql_len = 0.
+    frame[13] = 0xFF; // Invalid mode byte.
+    frame[14] = 0; // param_count = 0.
     write_raw_frame(wd, slot, &frame);
     wd.poll_completions(&DummyStorage{});
     assert(wd.entries[slot].state == .in_flight);
@@ -224,15 +225,15 @@ fn first_in_flight_slot(wd: *WorkerDispatch) ?u8 {
     return null;
 }
 
-fn write_result(wd: *WorkerDispatch, slot: u8, request_id: u32, flag: u8, data: []const u8) void {
-    write_result_with_tag(wd, slot, @intFromEnum(wire.CallTag.result), request_id, flag, data);
+fn write_result(wd: *WorkerDispatch, slot: u8, request_id: u64, flag: u8, data: []const u8) void {
+    write_result_with_tag(wd, slot, @intFromEnum(protocol.CallTag.result), request_id, flag, data);
 }
 
 fn write_result_with_tag(
     wd: *WorkerDispatch,
     slot: u8,
     tag: u8,
-    request_id: u32,
+    request_id: u64,
     flag: u8,
     data: []const u8,
 ) void {
@@ -244,8 +245,8 @@ fn write_result_with_tag(
     var pos: usize = 0;
     response.response[pos] = tag;
     pos += 1;
-    std.mem.writeInt(u32, response.response[pos..][0..4], request_id, .big);
-    pos += 4;
+    std.mem.writeInt(u64, response.response[pos..][0..8], request_id, .big);
+    pos += 8;
     response.response[pos] = flag;
     pos += 1;
     if (data.len > 0) {
