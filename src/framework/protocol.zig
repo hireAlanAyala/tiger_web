@@ -45,6 +45,17 @@ pub const writes_max = 21;
 /// Maximum SQL string length in a single query/write.
 pub const sql_max = 4096;
 
+/// Worker dispatches, as a handle RESULT carries them and the sidecar
+/// builds them: how many one handler may make, the longest worker
+/// name, the most bytes of args (a 16-byte id, then a JSON body), and
+/// the most bytes a worker may return. In the cross-language vectors,
+/// so the sidecar refuses at the call what the server would refuse at
+/// the RESULT.
+pub const dispatches_per_handle_max = 4;
+pub const worker_name_max = 64;
+pub const worker_args_max = 4096;
+pub const worker_result_max = 4096;
+
 /// Maximum number of queries in a prefetch or render declaration.
 /// A framework limit, like `writes_max`. If a handler exceeds this,
 /// it's a design problem, not a cap problem.
@@ -91,7 +102,7 @@ comptime {
         1 + queries_max * (1 + sql_max + 1 + 1);
     assert(frame_max >= max_handle_response);
 
-    // WAL entry worst case: header(64) + writes(writes_max × max_write_entry).
+    // WAL entry worst case: header + writes(writes_max × max_write_entry).
     // Must fit in wal.entry_max (the server's scratch buffer).
     const wal = @import("wal.zig");
     const max_wal_entry = @sizeOf(wal.EntryHeader) + writes_max * max_write_entry;
@@ -175,7 +186,9 @@ pub const CallTag = enum(u8) {
 /// `route_declined` and `rerouted` RESULT flags.
 /// Version 5 made an operation two bytes, in handle_render args and in
 /// the registry checksum.
-pub const protocol_version: u16 = 5;
+/// Version 6 gave dispatch args a fixed layout (the id, then the body)
+/// and a worker's completion its own CALL, `worker_completion`.
+pub const protocol_version: u16 = 6;
 
 /// tag(1) + version(2) + registry_checksum(4).
 pub const ready_frame_size = 7;
@@ -298,6 +311,15 @@ pub const ResultFlag = enum(u8) {
     /// The data is that operation's route_prefetch result; the server
     /// carries on as after a route_prefetch CALL.
     rerouted = 0x03,
+};
+
+/// How a worker dispatch ended, as its completion handler is told
+/// (the `worker_completion` CALL). `dead`: the worker never answered,
+/// or its completion could not be delivered.
+pub const WorkerOutcome = enum(u8) {
+    success = 0x00,
+    failure = 0x01,
+    dead = 0x02,
 };
 
 /// Query mode — single row or array.
@@ -922,9 +944,21 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     w.writeAll("  \"constants\": {") catch unreachable;
     w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
         "\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}," ++
-        "\"protocol_version\":{d},\"ready_frame_size\":{d}", .{
-        frame_max,        columns_max,      column_name_max, cell_value_max, sql_max, writes_max,
-        protocol_version, ready_frame_size,
+        "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
+        "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
+        "\"worker_args_max\":{d},\"worker_result_max\":{d}", .{
+        frame_max,
+        columns_max,
+        column_name_max,
+        cell_value_max,
+        sql_max,
+        writes_max,
+        protocol_version,
+        ready_frame_size,
+        dispatches_per_handle_max,
+        worker_name_max,
+        worker_args_max,
+        worker_result_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 

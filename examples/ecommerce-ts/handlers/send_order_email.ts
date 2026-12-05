@@ -2,7 +2,6 @@
 // Dispatched from complete_order via worker.send_order_email(order_id, { email }).
 
 // [worker] .send_order_email
-// id order_id
 export async function send_order_email(ctx: any, db: any) {
   // Read order details for the email body.
   const order = await db.query("SELECT * FROM orders WHERE id = ?", ctx.id);

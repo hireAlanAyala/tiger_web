@@ -189,6 +189,49 @@ pub fn build_handle_render_frame(
     return pos;
 }
 
+const worker_completion_name = "worker_completion";
+
+/// Build a worker_completion CALL frame directly into the SHM slot
+/// buffer: the CALL that runs a worker operation's `handle` and
+/// `render` once its worker has ended. Its RESULT is a handle_render
+/// RESULT. Returns the total frame length.
+///
+///   [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
+///
+/// A completion is not a request: it has an outcome, and no route and
+/// no prefetched rows. `id` is the id that was dispatched. `body` is
+/// the worker's result on success and empty otherwise.
+pub fn build_worker_completion_frame(
+    buffer: []u8,
+    request_id: u64,
+    operation: protocol.OperationValue,
+    id: u128,
+    outcome: protocol.WorkerOutcome,
+    body: []const u8,
+) usize {
+    assert(buffer.len >= protocol.frame_max);
+    assert(operation != 0); // root (0 in every project) is never dispatched.
+    assert(body.len <= std.math.maxInt(u16));
+    if (outcome != .success) assert(body.len == 0);
+
+    var pos = protocol.write_call_header(buffer, request_id, worker_completion_name);
+    std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], operation, .big);
+    pos += 2;
+    std.mem.writeInt(u128, buffer[pos..][0..16], id, .little);
+    pos += 16;
+    buffer[pos] = @intFromEnum(outcome);
+    pos += 1;
+    std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(body.len), .big);
+    pos += 2;
+    if (body.len > 0) {
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..body.len], body);
+        pos += body.len;
+    }
+
+    assert(pos <= protocol.frame_max);
+    return pos;
+}
+
 /// Send a CALL frame for an arbitrary function over the bus. Used for
 /// 2-RT route_prefetch CALLs. The fast-path 1-RT combined CALL writes
 /// directly into the SHM slot buffer via `build_handle_render_frame`

@@ -4,7 +4,6 @@
 import type { HandleContext } from '../../../src/generated/types.generated.ts';
 
 // [worker] .charge_payment
-// id order_id
 export async function charge_payment(ctx: any, db: any) {
   // Worker has full async IO + database read access.
   const order = await db.query("SELECT * FROM orders WHERE id = ?", ctx.id);

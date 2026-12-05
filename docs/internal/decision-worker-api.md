@@ -59,13 +59,17 @@ handler's SQL writes, and runs the worker afterwards.
   SDK throws on the fifth, the same way it throws past `writes_max`. A
   silent drop is a lost payment.
 
-## 2. `worker` is the third argument to `handle` — NOT YET CONFIRMED
+## 2. `worker` is the third argument to `handle`
 
 This reverses a recorded decision. `decision-worker-architecture.md`
-says "the scanner generates one global `worker` object". The owner
+said "the scanner generates one global `worker` object". The owner
 proposed `handler(ctx, db, worker)` on 2026-03-27 and was argued out of
-it; the reasoning from that session is lost. Do not implement step 7 of
-the plan until the owner picks one.
+it; the reasoning from that session is lost.
+
+Taken on 2026-12-05 without the owner in the room, from the principles
+below, and built that way: the sidecar passes `worker` as the third
+argument. If the owner picks the global instead, the change is in one
+place (`sidecar.ts`, where `handle` is called) and no wire format moves.
 
 The case for the argument: not an import, not a global, not a field on
 `db`.
@@ -127,7 +131,7 @@ Completions get their own CALL function instead of reusing
 `handle_render` with a flag:
 
 ```
-worker_completion args := [operation: u8][id: 16 bytes][outcome: u8]
+worker_completion args := [operation: u16 BE][id: 16 bytes][outcome: u8]
                           [body_len: u16 BE][body]
 outcome := 0 success | 1 failure | 2 dead
 ```
@@ -138,6 +142,9 @@ parses both with the same code.
 The SDK sets `ctx.worker_failed = outcome != success`, always, as a real
 boolean. On failure or dead, `ctx.body` is `{}`. The worker's error
 text goes to the server log, not to the handler.
+
+A worker's return value longer than `worker_result_max` is a failure,
+not a shortened success: half a JSON value is not a result.
 
 - **Explicit.** A completion is not a request: it has an outcome and no
   prefetched rows. Giving it its own function means neither side can

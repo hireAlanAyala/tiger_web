@@ -59,7 +59,11 @@ fn cleanup_wal() void {
 }
 
 /// Build a dispatch section for the WAL: [name_len:1][name][args_len:2 BE][args]
+/// A dispatch's args: a 16-byte id, then a JSON body.
+const test_args = "0123456789abcdef" ++ "{\"n\":1}";
+
 fn build_dispatch(name: []const u8, args: []const u8) struct { data: [256]u8, len: usize } {
+    assert(args.len >= pd.dispatch_args_id_size);
     var buf: [256]u8 = undefined;
     var pos: usize = 0;
     buf[pos] = @intCast(name.len);
@@ -85,7 +89,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     defer wal.deinit();
 
     // Simulate a handler committing SQL writes + a worker dispatch.
-    const dispatch_section = build_dispatch("charge_payment", "test_args");
+    const dispatch_section = build_dispatch("charge_payment", test_args);
     var scratch: [8192]u8 = undefined;
     wal.append_writes(
         .create_order,
@@ -103,7 +107,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     const d = pd.PendingDispatch.init(
         Operation,
         dispatch_id,
-        .{ .name = "charge_payment", .args = "test_args" },
+        .{ .name = "charge_payment", .args = test_args },
         1000,
     ).?;
     assert(d.operation == @intFromEnum(Operation.charge_payment));
@@ -193,7 +197,7 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     var wal = try Wal.init(test_wal_path(), &pending);
     defer wal.deinit();
 
-    const dispatch_section = build_dispatch("slow_worker", "");
+    const dispatch_section = build_dispatch("slow_worker", test_args);
     var scratch: [8192]u8 = undefined;
     wal.append_writes(
         .create_order,
@@ -210,7 +214,7 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     const d = pd.PendingDispatch.init(
         Operation,
         dispatch_id,
-        .{ .name = "slow_worker", .args = "" },
+        .{ .name = "slow_worker", .args = test_args },
         2000,
     ).?;
     assert(pending.add(d));

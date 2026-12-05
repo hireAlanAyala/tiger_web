@@ -31,6 +31,7 @@ import { readRowSet } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
+  dispatches_per_handle_max, worker_name_max, worker_args_max,
 } from "./protocol_generated.ts";
 
 // Native addon must use require (Node.js doesn't support import for .node files).
@@ -98,18 +99,64 @@ const _writeDb = {
     _writes.push(a as any);
   }
 };
-const _workerDispatches: Array<{name: string, args: any[]}> = [];
+// What a handler's `worker.<name>(id, body)` calls recorded, already in
+// wire form: checked where the handler made the call, so the error
+// names the handler's line and not the frame builder.
+const _workerDispatches: Array<{ name: Uint8Array, id: Uint8Array, body: Uint8Array }> = [];
+const _workerIdPattern = /^[0-9a-fA-F]{32}$/;
+const workerIdSize = 16;
 
-// Worker proxy — handlers call worker.charge_payment(id, { amount }) etc.
-// The first arg is the entity id. The second (optional) is the body object.
-// These are serialized into the RESULT dispatch section as type-tagged values.
+/// An id as the wire carries it: 16 bytes, little-endian, the inverse of
+/// the decode in `dispatchHandleRender`.
+function workerIdBytes(id: string): Uint8Array {
+  const bytes = new Uint8Array(workerIdSize);
+  for (let i = 0; i < workerIdSize; i++) {
+    bytes[i] = parseInt(id.substring((workerIdSize - 1 - i) * 2, (workerIdSize - i) * 2), 16);
+  }
+  return bytes;
+}
+
+// The third argument of `handle`: `worker.charge_payment(id, { amount })`.
+// `id` is the entity the work is about: the worker receives it as
+// `ctx.id`, and so does the handler that completes it. The limits are
+// the server's (protocol_generated.ts): a dispatch past them would be
+// refused there, with the whole request.
 const worker: Record<string, (id: string, body?: any) => void> = new Proxy({} as any, {
-  get(_target: any, prop: string) {
+  get(_target: any, prop: string | symbol) {
+    if (typeof prop !== "string") return undefined;
     return (id: string, body?: any) => {
-      _workerDispatches.push({ name: prop, args: [id, body ?? {}] });
+      if (typeof id !== "string" || !_workerIdPattern.test(id)) {
+        throw new Error(
+          `worker.${prop}: the first argument is the id, 32 hex characters; ` +
+          `got ${JSON.stringify(id)}`);
+      }
+      if (_workerDispatches.length >= dispatches_per_handle_max) {
+        throw new Error(
+          `worker.${prop}: a handler dispatches at most ${dispatches_per_handle_max} workers`);
+      }
+      const nameBytes = _encoder.encode(prop);
+      if (nameBytes.length === 0 || nameBytes.length > worker_name_max) {
+        throw new Error(`worker.${prop}: a worker name is 1 to ${worker_name_max} bytes`);
+      }
+      const bodyBytes = _encoder.encode(JSON.stringify(body ?? {}));
+      if (workerIdSize + bodyBytes.length > worker_args_max) {
+        throw new Error(
+          `worker.${prop}: the body is ${bodyBytes.length} bytes of JSON; ` +
+          `the most is ${worker_args_max - workerIdSize}`);
+      }
+      _workerDispatches.push({ name: nameBytes, id: workerIdBytes(id), body: bodyBytes });
     };
   }
 });
+
+// The context of a handler that completes a worker. Its own object: a
+// request's context has no `worker_failed`, and a completion's always
+// has one, a boolean.
+const _completionCtx: any = {
+  operation: "", id: "", body: {}, params: _emptyParams,
+  rows: _emptyRows, prefetched: {}, worker_failed: false,
+  write: (decl: [string, ...any[]]) => { _writes.push(decl); },
+};
 
 const _renderCtx: any = {
   operation: "", id: "", status: "", body: {}, params: _emptyParams,
@@ -183,13 +230,15 @@ if (socketPath) {
 // --- Frame dispatch ---
 // C addon pre-parses CALL frames: tag, request_id, function name → funcIndex.
 // JS only runs handler logic. C writes RESULT back to SHM.
-// funcIndex: 4=handle_render (1-RT), 5=route_prefetch (2-RT first half)
+// funcIndex: 4=handle_render (1-RT), 5=route_prefetch (2-RT first half),
+// 6=worker_completion (a worker's outcome, for the handler that completes it)
 
 client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer): Uint8Array => {
   try {
     switch (funcIndex) {
       case 4: return dispatchHandleRender(requestId, args);
       case 5: return dispatchRoutePrefetch(requestId, args);
+      case 6: return dispatchWorkerCompletion(requestId, args);
       default: return buildResult(requestId, 0x01, new Uint8Array(0));
     }
   } catch (e: any) {
@@ -474,7 +523,7 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   // Route section. Present when the server matched the pattern itself
   // and the handler's `route` has not run: run it here, on the request
   // it would have been given on 2-RT. Absent (route_len 0) when `route`
-  // already ran, or for a worker completion: id and body are final.
+  // already ran: id and body are final.
   const routeLen = dv.getUint16(pos, false); pos += 2;
   const routeMethod = routeLen > 0 ? methodNames[args[pos]] : undefined;
   const routePath = routeLen > 0
@@ -554,20 +603,77 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     }
   }
 
+  const ctx = _handleCtx;
+  ctx.operation = opName; ctx.id = id; ctx.body = body;
+  ctx.prefetched = prefetched; ctx.rows = _emptyRows;
+  return handleRender(requestId, opName, ctx, true, startTime, t0);
+}
+
+const WORKER_OUTCOME_SUCCESS = 0;
+const WORKER_OUTCOME_DEAD = 2;
+
+/// A worker finished, failed or was given up on: run the handler that
+/// completes it. Not a request: no route, no prefetched rows, nobody to
+/// render for. The answer has the layout of a handle_render RESULT.
+function dispatchWorkerCompletion(requestId: bigint, args: Uint8Array): Uint8Array {
+  const startTime = _handlerTimingEnabled ? performance.now() : 0;
+  const t0 = _budgetProfileEnabled ? performance.now() : 0;
+  const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
+  let pos = 0;
+
+  // Parse: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
+  const opValue = dv.getUint16(pos, false); pos += 2;
+  const opName = reverseOpMap[opValue];
+  if (!opName) {
+    console.error(`[worker] completion for unknown opValue=${opValue}`);
+    return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+  }
+  let id = "";
+  for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
+  pos += 16;
+  const outcome = args[pos]; pos += 1;
+  if (outcome > WORKER_OUTCOME_DEAD) {
+    console.error(`[worker] completion of ${opName} with unknown outcome=${outcome}`);
+    return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+  }
+  const bodyLen = dv.getUint16(pos, false); pos += 2;
+  if (pos + bodyLen !== args.length) {
+    console.error(`[worker] completion of ${opName}: body_len=${bodyLen} args.len=${args.length}`);
+    return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+  }
+
+  // The worker's return value, only when it returned one. A failure
+  // carries no body: what went wrong is in the server's log, and a
+  // handler must not mistake an error text for a result.
+  const succeeded = outcome === WORKER_OUTCOME_SUCCESS;
+  const ctx = _completionCtx;
+  ctx.operation = opName; ctx.id = id;
+  ctx.body = succeeded && bodyLen > 0
+    ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
+  ctx.prefetched = {}; ctx.rows = _emptyRows;
+  ctx.worker_failed = !succeeded;
+  return handleRender(requestId, opName, ctx, false, startTime, t0);
+}
+
+/// Run `handle` (and `render`, for a request) and build the RESULT.
+function handleRender(
+  requestId: bigint, opName: string, ctx: any, render: boolean,
+  startTime: number, t0: number,
+): Uint8Array {
+  const id: string = ctx.id;
+  const body = ctx.body;
+  const prefetched = ctx.prefetched;
   const mod = modules[opName];
   const t1 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Handle phase — reuse write array and dispatch list.
   _writes.length = 0;
   _workerDispatches.length = 0;
-  const ctx = _handleCtx;
-  ctx.operation = opName; ctx.id = id; ctx.body = body;
-  ctx.prefetched = prefetched; ctx.rows = _emptyRows;
 
   let status = "ok";
   let sessionAction = 0;
   if (mod?.handle) {
-    const r = mod.handle(ctx, _writeDb);
+    const r = mod.handle(ctx, _writeDb, worker);
     if (typeof r === "string") status = r || "ok";
     else if (r && typeof r === "object") {
       status = (r as any).status || "ok";
@@ -580,7 +686,7 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
 
   // Render phase — reuse pre-allocated ctx.
   let html = "";
-  if (mod?.render) {
+  if (render && mod?.render) {
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.status = status;
     rc.body = body; rc.prefetched = prefetched;
@@ -617,25 +723,15 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     }
   }
   // Dispatch section: [dispatch_count:1][dispatches...]
-  // Each dispatch: [name_len:1][name][args_len:2 BE][args]
-  // Args are serialized as type-tagged values (same as write params).
+  // Each dispatch: [name_len:1][name][args_len:2 BE][args],
+  // args := [id:16 LE][body JSON]
   _resultBuf[rpos] = _workerDispatches.length; rpos += 1;
   for (const d of _workerDispatches) {
-    const nameBytes = _encoder.encode(d.name);
-    _resultBuf[rpos] = nameBytes.length; rpos += 1;
-    _resultBuf.set(nameBytes, rpos); rpos += nameBytes.length;
-    // Serialize args as type-tagged params.
-    const argsStart = rpos;
-    rpos += 2; // reserve space for args_len
-    for (const a of d.args) {
-      if (a === null || a === undefined) { _resultBuf[rpos] = 0x05; rpos += 1; }
-      else if (typeof a === "number") { _resultBuf[rpos] = 0x01; rpos += 1; _resultDv.setBigInt64(rpos, BigInt(Math.trunc(a)), true); rpos += 8; }
-      else if (typeof a === "string") { _resultBuf[rpos] = 0x03; rpos += 1; const s = _encoder.encode(a); _resultDv.setUint16(rpos, s.length, false); rpos += 2; _resultBuf.set(s, rpos); rpos += s.length; }
-      else if (typeof a === "bigint") { _resultBuf[rpos] = 0x01; rpos += 1; _resultDv.setBigInt64(rpos, a, true); rpos += 8; }
-      else { _resultBuf[rpos] = 0x05; rpos += 1; }
-    }
-    const argsLen = rpos - argsStart - 2;
-    _resultDv.setUint16(argsStart, argsLen, false);
+    _resultBuf[rpos] = d.name.length; rpos += 1;
+    _resultBuf.set(d.name, rpos); rpos += d.name.length;
+    _resultDv.setUint16(rpos, d.id.length + d.body.length, false); rpos += 2;
+    _resultBuf.set(d.id, rpos); rpos += d.id.length;
+    _resultBuf.set(d.body, rpos); rpos += d.body.length;
   }
   // HTML directly into result buffer — no intermediate encode + copy.
   const htmlLen = _encoder.encodeInto(html, _resultBuf.subarray(rpos)).written ?? 0;
@@ -752,9 +848,25 @@ if (workerFns && Object.keys(workerFns).length > 0) {
         }
 
         // Build ctx and db for the worker function.
-        // ctx = { id, body } — id from first arg, body from second.
-        const args = deserializeArgs(argsRaw);
-        const workerCtx = { id: args[0] ?? "", body: args[1] ?? {} };
+        // args := [id:16 LE][body JSON], as the handler dispatched them.
+        if (argsRaw.length < workerIdSize) {
+          console.error(`[shm] worker ${name}: args of ${argsRaw.length} bytes carry no id`);
+          writeWorkerResult(workerBuf, i, WHDR, WSLOT_PAIR, workerFrameMax, requestId, 0x01, new Uint8Array(0));
+          continue;
+        }
+        let workerId = "";
+        for (let b = workerIdSize - 1; b >= 0; b--) workerId += _hexTable[argsRaw[b]];
+        let workerBody: any = {};
+        try {
+          if (argsRaw.length > workerIdSize) {
+            workerBody = JSON.parse(_decoder.decode(argsRaw.subarray(workerIdSize)));
+          }
+        } catch (e: any) {
+          console.error(`[shm] worker ${name}: body is not JSON: ${e.message}`);
+          writeWorkerResult(workerBuf, i, WHDR, WSLOT_PAIR, workerFrameMax, requestId, 0x01, new Uint8Array(0));
+          continue;
+        }
+        const workerCtx = { id: workerId, body: workerBody };
 
         // db provides query/queryAll over the QUERY sub-protocol.
         // Each call writes a QUERY frame to the slot's response area
@@ -894,48 +1006,6 @@ async function workerQuery(
     };
     setImmediate(poll);
   });
-}
-
-function deserializeArgs(data: Uint8Array): any[] {
-  const args: any[] = [];
-  let pos = 0;
-  while (pos < data.length) {
-    const tag = data[pos]; pos += 1;
-    switch (tag) {
-      case 0x01: { // integer
-        const dv = new DataView(data.buffer, data.byteOffset + pos, 8);
-        args.push(Number(dv.getBigInt64(0, true)));
-        pos += 8;
-        break;
-      }
-      case 0x02: { // float
-        const dv = new DataView(data.buffer, data.byteOffset + pos, 8);
-        args.push(dv.getFloat64(0, true));
-        pos += 8;
-        break;
-      }
-      case 0x03: { // text
-        const len = new DataView(data.buffer, data.byteOffset + pos, 2).getUint16(0, false);
-        pos += 2;
-        args.push(_decoder.decode(data.subarray(pos, pos + len)));
-        pos += len;
-        break;
-      }
-      case 0x04: { // blob
-        const len = new DataView(data.buffer, data.byteOffset + pos, 2).getUint16(0, false);
-        pos += 2;
-        args.push(data.slice(pos, pos + len));
-        pos += len;
-        break;
-      }
-      case 0x05: // null
-        args.push(null);
-        break;
-      default:
-        return args; // unknown tag — stop
-    }
-  }
-  return args;
 }
 
 } // end createSidecar

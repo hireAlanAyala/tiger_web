@@ -13,13 +13,13 @@ test before its fix.
 | | Defect | Where |
 |---|---|---|
 | A | ✅ fixed. A completion took a pipeline slot without a sidecar channel. Verify builds crashed in `invariants()`. By reading, other builds left the slot in `.render` with nothing to reset it, so a few completions would use up every slot. Regression from substep 2.4-C. | `process_worker_completions` |
-| B | The failure flag is computed and only logged. The sidecar never learns the worker failed, and a failed worker's error text is sent as the body, which the SDK then parses as JSON. | `process_worker_completions`, `sidecar.ts` `dispatchHandleRender` |
+| B | ✅ fixed (step 5). The failure flag is computed and only logged. The sidecar never learns the worker failed, and a failed worker's error text is sent as the body, which the SDK then parses as JSON. | `process_worker_completions`, `sidecar.ts` `dispatchHandleRender` |
 | C | A worker that hits its deadline never runs its completion handler. | `check_worker_deadlines` |
 | D | ✅ fixed (step 4). Only the first dispatch from a handle survives. The pending index keys on WAL op and all dispatches from one handle share an op. | `PendingIndex.add`, `add_slot_dispatches_to_pending` |
 | E | ✅ fixed (step 2). After a restart, a recovered dispatch completes into the wrong handler: recovery records the dispatching operation, the live path records the worker's. | `wal.zig` `recover_dispatches` |
-| F | `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
-| G | Handlers cannot dispatch: `worker` is never passed to `handle`. `ctx.worker_failed` is never set. | `sidecar.ts` |
-| H | The dispatch body is dropped. The encoder has no case for an object and writes null, so the worker sees `body = {}`. | `sidecar.ts` dispatch section |
+| F | ✅ fixed (step 5). `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
+| G | ✅ fixed (step 5; the types and the scanner check are step 7). Handlers cannot dispatch: `worker` is never passed to `handle`. `ctx.worker_failed` is never set. | `sidecar.ts` |
+| H | ✅ fixed (step 5). The dispatch body is dropped. The encoder has no case for an object and writes null, so the worker sees `body = {}`. | `sidecar.ts` dispatch section |
 | I | ✅ fixed (step 3). If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
 | J | ✅ fixed (step 4). Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
@@ -97,28 +97,43 @@ the SDK that speaks it.
     start. The handle RESULT is now refused (503) before anything is
     logged. And a completion that dispatches now frees its own place
     first, as recovery does.
-- [ ] **5. Fixed dispatch args + `worker_completion` CALL** (B, F, H).
-  Zig builder and parser, `shm.c` function index, `sidecar.ts`,
-  `sim_sidecar.zig`, `worker_dispatch_fuzz.zig`, protocol vectors,
-  `docs/guide/sidecar-protocol.md`. Delete the `// id field` directive.
-  Test: a live Zig↔TS exchange of the new frame, the category whose
-  absence hid the CRC mismatch for 14 days.
+- [x] **5. Fixed dispatch args + `worker_completion` CALL** (B, F, G,
+  H). Dispatch args are `[id: 16][body JSON]`; a completion is its own
+  CALL with an outcome byte; `ctx.id` is the id that was dispatched,
+  after a restart too; the `// id field` directive is gone;
+  `protocol_version` 6. `sim_sidecar.zig` tests the server side, and
+  `test-project` runs the exchange against the real TypeScript sidecar:
+  a handler dispatches, the worker reads the item and returns, its
+  handler writes what it was given (and the same for a worker that
+  throws).
+  - `worker` is the third argument of `handle`, decided without the
+    owner (`decision-worker-api.md` §2). It had to exist for the live
+    test; step 7 keeps the types and the scanner check.
+  - A worker's return value past `worker_result_max` is a failure. It
+    was cut to the limit and passed on as a success.
+  - The worker limits are protocol constants now (`protocol.zig`,
+    generated into `protocol_generated.ts`), so the sidecar refuses a
+    fifth dispatch or an oversize body where the handler made the call.
 - [ ] **6. Dead dispatches complete** (C). `check_worker_deadlines`
   queues a completion with `outcome = dead`. Test: advance past the
   deadline, assert the completion handler ran with the dead outcome and
   a late RESULT is ignored.
-- [ ] **7. SDK** (G). `handle(ctx, db, worker)`; `Workers`,
-  `WorkerContext`, `ReadDb` types exported from `tigerweb-node`;
-  `worker_failed` always a boolean; throw past
-  `dispatches_per_handle_max`. Scanner rejects `worker.<name>(` with no
-  matching `[worker]`.
+- [ ] **7. SDK.** `Workers`, `WorkerContext`, `ReadDb` types exported
+  from `tigerweb-node`; a completion handler's context type has
+  `worker_failed: boolean`. Scanner rejects `worker.<name>(` with no
+  matching `[worker]`. A worker's `db.query` that fails must throw: it
+  resolves as "no rows" today (`workerQuery` in `sidecar.ts`), and its
+  parameters are encoded by a hand-written copy of the write encoder
+  with no case for a boolean or a blob.
 - [ ] **8. Example** (K). Schema columns; `create_order` dispatches
   `charge_payment`; `complete_order` dispatches `send_order_email`. An
   integration test boots the real binary with the real TS sidecar and
   drives one order to `paid`.
 - [ ] **9. Docs.** Worker section in `docs/guide/`; correct
-  `decision-worker-architecture.md` where steps 3-6 changed it; delete
-  this plan.
+  `decision-worker-architecture.md` where steps 3-6 changed it (it
+  still describes a global `worker` object and type-tagged args);
+  `packages/vectors/version.json` says protocol 2 and nothing reads
+  it: delete it or generate it; delete this plan.
 
 Landed alongside step 1 (2026-12-04, not plan steps):
 

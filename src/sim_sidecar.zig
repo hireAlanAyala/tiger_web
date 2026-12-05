@@ -92,7 +92,25 @@ comptime {
     assert(worker_operation_second.is_worker());
     assert(worker_operation != worker_operation_second);
 }
-const worker_dispatch_args = "sim-worker-args";
+/// What the simulated handler dispatches: an id and a JSON body
+/// (`pending_dispatch.dispatch_args_id_size`).
+const worker_dispatch_id: u128 = 0x0f0e0d0c0b0a09080706050403020100;
+const worker_dispatch_body = "{\"amount\":1299}";
+const worker_dispatch_args = std.mem.toBytes(std.mem.nativeToLittle(u128, worker_dispatch_id)) ++
+    worker_dispatch_body;
+
+/// A worker_completion CALL as the simulated sidecar received it.
+const CompletionSeen = struct {
+    operation: App.Operation,
+    id: u128,
+    outcome: protocol.WorkerOutcome,
+    body_buf: [constants.worker_result_max]u8,
+    body_len: u16,
+
+    fn body(seen: *const CompletionSeen) []const u8 {
+        return seen.body_buf[0..seen.body_len];
+    }
+};
 
 const SimSidecar = struct {
     io: *SimIO,
@@ -141,10 +159,16 @@ const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
-    /// Count of handle_render CALLs for a worker's completion: a CALL
-    /// whose operation is a worker. Tests use this to prove the
+    /// When set, a dispatch carries these bytes as its args in place
+    /// of `worker_dispatch_args`. No correct sidecar sends args
+    /// without an id.
+    dispatch_args_override: ?[]const u8,
+
+    /// Count of worker_completion CALLs. Tests use this to prove the
     /// completion handler ran.
     completion_calls_processed: u32,
+    /// The last of them.
+    completion_last: ?CompletionSeen,
     /// The operations of those CALLs, in order (the first few).
     completion_operations: [4]App.Operation,
 
@@ -211,7 +235,9 @@ const SimSidecar = struct {
             .write_sql_second = null,
             .route_query_sql = null,
             .handle_result_cut_short = false,
+            .dispatch_args_override = null,
             .completion_calls_processed = 0,
+            .completion_last = null,
             .completion_operations = undefined,
             .route_decline = .never,
             .route_seen = null,
@@ -312,21 +338,13 @@ const SimSidecar = struct {
 
         if (std.mem.eql(u8, name, "handle_render")) {
             // 1-RT combined: [status][session][writes][dispatches][html]
-            // Args start with the operation. A completion is a CALL
-            // for a worker's operation.
+            // Args start with the operation. A worker's operation is
+            // never run by this CALL: it has worker_completion.
             assert(args.len >= 2);
             const operation: App.Operation =
                 @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
-            const is_completion = operation.is_worker();
-            if (is_completion) {
-                if (self.completion_calls_processed < self.completion_operations.len) {
-                    self.completion_operations[self.completion_calls_processed] = operation;
-                }
-                self.completion_calls_processed += 1;
-            }
+            assert(!operation.is_worker());
             self.route_seen = route_section(args);
-            // A completion has no HTTP request, so no route to run.
-            if (is_completion) assert(self.route_seen == null);
             const routed = self.route_seen != null;
             flag = switch (self.route_decline) {
                 .never => .success,
@@ -340,19 +358,16 @@ const SimSidecar = struct {
                 const body = handle_render_body(args);
                 data_pos = build_route_result(&data_buf, seen.method, seen.path(), body);
             }
-            var dispatch_names = [2]?[]const u8{ null, null };
-            if (is_completion) {
-                dispatch_names[0] = self.completion_dispatch_name;
-                self.completion_dispatch_name = null;
-            } else {
-                dispatch_names[0] = self.dispatch_worker_name;
-                dispatch_names[1] = self.dispatch_worker_name_second;
-            }
+            const dispatch_names = [2]?[]const u8{
+                self.dispatch_worker_name,
+                self.dispatch_worker_name_second,
+            };
             if (dispatch_names[0] == null) assert(dispatch_names[1] == null);
             if (flag == .success) {
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
                     dispatch_names,
+                    self.dispatch_args_override orelse worker_dispatch_args,
                     self.write_sql,
                     self.write_sql_second,
                 );
@@ -361,6 +376,30 @@ const SimSidecar = struct {
                 data_pos += html.len;
                 if (self.handle_result_cut_short) data_pos = 1;
             }
+        } else if (std.mem.eql(u8, name, "worker_completion")) {
+            // Args: [operation: u16 BE][id: 16 LE][outcome: u8]
+            //   [body_len: u16 BE][body]. The RESULT is a handle_render
+            // RESULT.
+            self.completion_last = completion_parse(args);
+            const seen = &self.completion_last.?;
+            if (self.completion_calls_processed < self.completion_operations.len) {
+                self.completion_operations[self.completion_calls_processed] = seen.operation;
+            }
+            self.completion_calls_processed += 1;
+
+            const dispatch_names = [2]?[]const u8{ self.completion_dispatch_name, null };
+            self.completion_dispatch_name = null;
+            data_pos += build_handle_result(
+                data_buf[data_pos..],
+                dispatch_names,
+                worker_dispatch_args,
+                self.write_sql,
+                self.write_sql_second,
+            );
+            const html = "<div>sim</div>";
+            stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
+            data_pos += html.len;
+            if (self.handle_result_cut_short) data_pos = 1;
         } else if (std.mem.eql(u8, name, "route_prefetch")) {
             // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
             assert(args.len >= 5);
@@ -390,7 +429,7 @@ const SimSidecar = struct {
                 .never, .unrouted_handle_render, .reroute => .success,
             };
         } else {
-            // Unknown function — empty data.
+            @panic("sim sidecar: a CALL for a function no sidecar has");
         }
 
         // Build RESULT frame using protocol helper, write to SHM.
@@ -418,6 +457,26 @@ const SimSidecar = struct {
 
         _ = slot_idx;
         self.calls_processed += 1;
+    }
+
+    fn completion_parse(args: []const u8) CompletionSeen {
+        const fixed = 2 + 16 + 1 + 2;
+        assert(args.len >= fixed);
+        const operation: App.Operation =
+            @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
+        assert(operation.is_worker());
+        const body_len = std.mem.readInt(u16, args[19..21], .big);
+        // Nothing after the body: no route, no rows.
+        assert(args.len == fixed + body_len);
+        var seen: CompletionSeen = .{
+            .operation = operation,
+            .id = std.mem.readInt(u128, args[2..18], .little),
+            .outcome = @enumFromInt(args[18]),
+            .body_buf = undefined,
+            .body_len = body_len,
+        };
+        stdx.copy_disjoint(.exact, u8, seen.body_buf[0..body_len], args[fixed..]);
+        return seen;
     }
 
     /// Where the route section's method byte is in handle_render args:
@@ -522,6 +581,7 @@ const SimSidecar = struct {
     fn build_handle_result(
         buf: []u8,
         dispatch_names: [2]?[]const u8,
+        dispatch_args: []const u8,
         write_sql: ?[]const u8,
         write_sql_second: ?[]const u8,
     ) usize {
@@ -559,15 +619,10 @@ const SimSidecar = struct {
             pos += 1;
             stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
             pos += name.len;
-            std.mem.writeInt(u16, buf[pos..][0..2], worker_dispatch_args.len, .big);
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(dispatch_args.len), .big);
             pos += 2;
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                buf[pos..][0..worker_dispatch_args.len],
-                worker_dispatch_args,
-            );
-            pos += worker_dispatch_args.len;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..dispatch_args.len], dispatch_args);
+            pos += dispatch_args.len;
         }
         return pos;
     }
@@ -962,6 +1017,7 @@ const TestHarness = struct {
         const call_name_len = std.mem.readInt(u16, call[9..11], .big);
         const call_name = call[11..][0..call_name_len];
         assert(App.Operation.from_string(call_name).?.is_worker());
+        // The worker is given what the handler dispatched: id and body.
         assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
 
         // RESULT: [tag][request_id: u64 BE][flag][data]
@@ -3343,6 +3399,123 @@ fn completion_has_the_turn(h: *TestHarness) bool {
     const holder = h.server.mutation_turn orelse return false;
     const slot = &h.server.pipeline_slots[holder];
     return slot.stage == .handle_pending and slot.sidecar.worker_completes_op != 0;
+}
+
+test "worker: the completion handler is given the id that was dispatched and the result" {
+    // The id was all zeros in every completion handler, and the worker
+    // was asked to hand it back in its result.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    const result = "{\"charge_id\":\"ch_1\"}";
+    h.complete_worker(.success, result);
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(worker_operation, seen.operation);
+    try std.testing.expectEqual(worker_dispatch_id, seen.id);
+    try std.testing.expectEqual(protocol.WorkerOutcome.success, seen.outcome);
+    try std.testing.expectEqualStrings(result, seen.body());
+}
+
+test "worker: the id reaches the completion handler after a restart too" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    try h.restart();
+
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(worker_dispatch_id, h.sidecar.completion_last.?.id);
+}
+
+test "worker: a failed worker's error text is logged, not given to the handler" {
+    // It was sent as the body, where the handler read it as a result.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    const mark = marks.check("worker failed:");
+    h.complete_worker(.failure, "card declined: do not parse me");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try mark.expect_hit();
+
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(worker_dispatch_id, seen.id);
+    try std.testing.expectEqual(protocol.WorkerOutcome.failure, seen.outcome);
+    try std.testing.expectEqualStrings("", seen.body());
+}
+
+test "worker: a result over the size limit is a failure, not a cut body" {
+    // It was cut to the limit and handed over: half a document.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    const result = "x" ** (constants.worker_result_max + 1);
+    h.complete_worker(.success, result);
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(protocol.WorkerOutcome.failure, seen.outcome);
+    try std.testing.expectEqualStrings("", seen.body());
+}
+
+test "worker: a result of exactly the size limit is given whole" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    const result = "x" ** constants.worker_result_max;
+    h.complete_worker(.success, result);
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(protocol.WorkerOutcome.success, seen.outcome);
+    try std.testing.expectEqualStrings(result, seen.body());
+}
+
+test "sidecar: a dispatch whose args hold no id is refused → 503" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_before = h.wal.?.op;
+
+    const mark = marks.check("sidecar: handle RESULT refused");
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.dispatch_args_override = "fifteen bytes..";
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(wal_op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
 test "worker: a failed worker still runs its completion handler" {

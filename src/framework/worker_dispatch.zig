@@ -367,15 +367,27 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             const result = protocol.parse_result_payload(payload) orelse return;
             const flag = std.meta.intToEnum(ResultFlag, @intFromEnum(result.flag)) catch return;
 
+            // A result that does not fit is not cut to size: half a
+            // document is not what the worker returned. The worker
+            // failed to return something its completion can be given.
+            if (result.data.len > constants.worker_result_max) {
+                log.warn("worker result is {d} bytes, the limit is {d}: taken as a failure", .{
+                    result.data.len,
+                    constants.worker_result_max,
+                });
+                entry.result_flag = .failure;
+                entry.result_len = 0;
+                entry.state = .completed;
+                return;
+            }
             entry.result_flag = flag;
-            const copy_length = @min(result.data.len, constants.worker_result_max);
             stdx.copy_disjoint(
                 .exact,
                 u8,
-                entry.result_data[0..copy_length],
-                result.data[0..copy_length],
+                entry.result_data[0..result.data.len],
+                result.data,
             );
-            entry.result_len = copy_length;
+            entry.result_len = @intCast(result.data.len);
             entry.state = .completed;
         }
 

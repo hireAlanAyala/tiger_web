@@ -20,6 +20,7 @@ const assert = std.debug.assert;
 // ---------------------------------------------------------------------------
 
 const build_options = @import("build_options");
+const protocol = @import("protocol.zig");
 
 /// Extra paranoia assertions — `if (constants.verify) { ... }` guards.
 /// Matches TB's `constants.zig:780` semantics exactly:
@@ -253,17 +254,20 @@ comptime {
 /// Maximum concurrent in-flight worker dispatches.
 pub const in_flight_workers_max: u8 = 16;
 
+// These four are wire limits: `protocol.zig` holds them, and the
+// cross-language vectors carry them to the sidecar.
+
 /// Maximum worker name length (ASCII, validated by scanner).
-pub const worker_name_max: u8 = 64;
+pub const worker_name_max: u8 = protocol.worker_name_max;
 
 /// Maximum serialized args size per dispatch.
-pub const worker_args_max: u16 = 4096;
+pub const worker_args_max: u16 = protocol.worker_args_max;
 
 /// Maximum worker result data size.
-pub const worker_result_max: u16 = 4096;
+pub const worker_result_max: u16 = protocol.worker_result_max;
 
 /// Maximum worker dispatches per handler invocation.
-pub const dispatches_per_handle_max: u8 = 4;
+pub const dispatches_per_handle_max: u8 = protocol.dispatches_per_handle_max;
 
 /// How many times a worker's result is handed to its completion
 /// handler before the dispatch is given up as dead. A delivery that

@@ -41,7 +41,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE]
 ```
 
-- `version` is `protocol_version` (5).
+- `version` is `protocol_version` (6).
 - `registry_checksum` identifies the operation registry
   (`tigerweb/operations.json`) the sidecar was built from. Operations
   cross the wire as bare `u16` values, so a sidecar built from a different
@@ -273,9 +273,8 @@ The route section says whether the handler's `route` still has to run.
   `route_prefetch` result, and the server runs that operation's
   queries and sends a second `handle_render` with no route section.
   If none accepts, answer `route_declined`.
-- **Absent.** `route` already ran in a `route_prefetch` CALL (2-RT), or
-  the CALL is a worker completion and there is no request. `id` and
-  `body` are final.
+- **Absent.** `route` already ran in a `route_prefetch` CALL (2-RT).
+  `id` and `body` are final.
 
 ### handle_render RESULT data
 
@@ -289,6 +288,29 @@ The route section says whether the handler's `route` still has to run.
 [dispatches: ...]             — dispatch_count × { u8 name_len, name, u16 args_len, args }
 [html: remaining bytes]       — rendered HTML
 ```
+
+### worker_completion CALL args
+
+A worker has answered, or will not: run the `handle` of the worker's
+own operation. This is not a request, so there is no route, no
+prefetched rows, and nobody to render for.
+
+```
+[operation: u16 BE]           — the worker's operation
+[id: 16 bytes LE]             — the id the worker was dispatched with
+[outcome: u8]                 — 0=success, 1=failure, 2=dead
+[body_len: u16 BE]
+[body: body_len bytes]        — the worker's return value (JSON); empty unless success
+```
+
+The adapter gives `handle` a context with `id`, with `body` (the
+worker's return value, `{}` unless the outcome is success), and with
+`worker_failed`: a boolean, true unless the outcome is success. What a
+failed worker threw is in the server's log and is not passed on.
+
+The RESULT data has the layout of the handle_render RESULT: status,
+writes, dispatches (a completion may dispatch the next worker). The
+html is ignored.
 
 ### route_prefetch CALL args (2-RT first half)
 
@@ -319,7 +341,8 @@ The worker SHM uses the same slot layout and frame format as the
 request SHM. Differences:
 
 - **Slot count**: `max_in_flight_workers` (default 16), read from region header.
-- **CALL**: server sends worker function name + args.
+- **CALL**: server sends worker function name + args (the id and the
+  body the handler dispatched).
 - **QUERY sub-protocol**: during worker execution, the sidecar may
   send QUERY frames (0x12) and wait for QUERY_RESULT (0x13). The
   slot alternates between sidecar-writes and server-writes. Each
@@ -369,13 +392,17 @@ detect QUERY_RESULT arrivals.
 [request_id: u64 BE]
 [name_len: u16 BE]
 [name: bytes]                 — worker function name (e.g., "charge_payment")
-[args: remaining bytes]       — type-tagged dispatch arguments
+[args: remaining bytes]       — as dispatched: [id: 16 bytes LE][body: JSON]
 ```
+
+The worker function is given the id and the parsed body.
 
 ### Worker RESULT data
 
-Same as standard RESULT frame. The `data` field contains the worker's
-return value as JSON.
+Same as standard RESULT frame. With the success flag, `data` is the
+worker's return value as JSON, at most `worker_result_max` bytes: a
+longer one is not cut short, the worker counts as failed. With the
+failure flag, `data` is an error text for the server's log.
 
 ### Dispatch serialization (in handle_render RESULT)
 
@@ -388,16 +415,20 @@ serialized in the handle_render RESULT's dispatch section:
   name_len: u8
   name: name_len bytes        — worker function name
   args_len: u16 BE
-  args: args_len bytes         — type-tagged arguments
+  args: args_len bytes         — [id: 16 bytes LE][body: JSON]
 }]
 ```
+
+`id` is the entity the work is about, in the encoding of the
+handle_render CALL's `id`. The worker receives it, and so does the
+handler that completes the worker, whether the worker answered or not.
 
 The server refuses the whole RESULT (the client gets 503, no write is
 applied, nothing is logged) when the section is not exactly this:
 
 - more than 4 dispatches;
 - a name that is empty or longer than 64 bytes, or args longer than
-  4096 bytes;
+  4096 bytes or shorter than the 16 bytes of the id;
 - an entry that is cut short;
 - a name that is not one of the project's workers (an operation with a
   `[worker]` phase). The worker's own operation is the one whose
@@ -425,13 +456,14 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 5 | Sent in READY; the server refuses any other |
+| `protocol_version` | 6 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `queries_max` | 64 | Max QUERY round-trips per worker |
 | `worker_name_max` | 64 | Max worker function name length |
-| `worker_args_max` | 4096 | Max serialized worker args |
-| `worker_result_max` | 4096 | Max worker result data |
+| `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
+| `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
+| `worker_result_max` | 4096 | Max worker return value (JSON) |
 
 ## Implementing an Adapter
 

@@ -6,6 +6,7 @@ const ConnectionType = @import("connection.zig").ConnectionType;
 const Time = @import("time.zig").Time;
 const constants = @import("constants.zig");
 const marks = @import("marks.zig");
+const WorkerOutcome = @import("protocol.zig").WorkerOutcome;
 const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
 
@@ -980,8 +981,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .idle);
             assert(msg.operation != .root);
             assert(!slot.sidecar.route_requested);
-            // A worker completion has no request to route.
-            if (slot.connection == null) assert(route == null);
+            // A request's CALL. A worker completion has its own
+            // (`send_worker_completion_for_slot`).
+            assert(slot.connection != null);
+            assert(slot.sidecar.worker_completes_op == 0);
             // Whatever rows the caller read for a mutation, it read
             // them with the turn free.
             if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
@@ -1020,6 +1023,61 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.tracer.start(.{ .pipeline_stage = .{
                 .stage = .handle_pending,
                 .slot = server.slot_index(slot),
+                .op = @intFromEnum(msg.operation),
+            } });
+            return true;
+        }
+
+        /// Send the CALL that runs a worker operation's handle and
+        /// render, now that its worker has ended. Its RESULT is a
+        /// handle_render RESULT, so from `.handle_pending` on the slot
+        /// goes the way a request's does.
+        fn send_worker_completion_for_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            msg: App.Message,
+            outcome: WorkerOutcome,
+            body: []const u8,
+        ) bool {
+            assert(slot.stage == .idle);
+            assert(slot.connection == null);
+            assert(slot.sidecar.worker_completes_op != 0);
+            assert(slot.sidecar.worker_entry != null);
+            assert(!slot.sidecar.route_requested);
+            assert(msg.operation.is_worker());
+            assert(body.len <= constants.worker_result_max);
+            if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
+
+            const sd = @import("sidecar_dispatch.zig");
+            if (!server.shm_bus.ready) return false;
+            const bus = &server.shm_bus;
+            const slot_idx = server.slot_index(slot);
+            const slot_buf = bus.get_slot_request_buf(slot_idx) orelse return false;
+
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+
+            const frame_len = sd.build_worker_completion_frame(
+                slot_buf,
+                request_id,
+                @intFromEnum(msg.operation),
+                msg.id,
+                outcome,
+                body,
+            );
+            bus.finalize_slot_send(slot_idx, @intCast(frame_len));
+
+            slot.msg = msg;
+            slot.sidecar.request_id = request_id;
+            slot.sidecar.operation = msg.operation;
+            slot.sidecar.sequence = server.sidecar_next_sequence;
+            server.sidecar_next_sequence +%= 1;
+            slot.sidecar.is_mutation = msg.operation.is_mutation();
+            if (slot.sidecar.is_mutation) server.mutation_turn = slot_idx;
+            slot.stage = .handle_pending;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .handle_pending,
+                .slot = slot_idx,
                 .op = @intFromEnum(msg.operation),
             } });
             return true;
@@ -3772,20 +3830,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             while (server.worker_dispatch.take_completed()) |w_entry| {
                 const dispatch_id = w_entry.dispatch_id();
                 assert(dispatch_id.valid());
-                const is_failure = w_entry.result_flag != .success;
+                const outcome: WorkerOutcome = switch (w_entry.result_flag) {
+                    .success => .success,
+                    .failure => .failure,
+                };
 
                 // Look up the completion operation from the pending index.
-                const pd_entry = server.pending_index.find(dispatch_id);
-                if (pd_entry == null) {
+                const pd_entry = server.pending_index.find(dispatch_id) orelse {
                     server.worker_dispatch.release(w_entry);
                     continue;
-                }
-                const completion_op: App.Operation = @enumFromInt(pd_entry.?.operation);
+                };
+                const completion_op: App.Operation = @enumFromInt(pd_entry.operation);
 
-                log.debug("worker completed: op={d} index={d} flag={s} → routing .{s}", .{
+                log.debug("worker completed: op={d} index={d} outcome={s} → routing .{s}", .{
                     dispatch_id.op,
                     dispatch_id.index,
-                    if (is_failure) @as([]const u8, "failure") else "success",
+                    @tagName(outcome),
                     @tagName(completion_op),
                 });
 
@@ -3805,18 +3865,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // like any mutation, and is likewise retried.
                 if (completion_op.is_mutation() and server.mutation_turn != null) return;
 
-                // Build synthetic message with worker result as body.
+                // The completion handler is given the id its dispatch
+                // named, whatever the worker returned: a worker that
+                // failed returned nothing, and that is the path that
+                // most needs the id.
                 var msg = std.mem.zeroes(App.Message);
                 msg.operation = completion_op;
-                const result_len = @min(w_entry.result_len, App.body_max);
-                stdx.copy_disjoint(
-                    .exact,
-                    u8,
-                    msg.body[0..result_len],
-                    w_entry.result_data[0..result_len],
-                );
-                // The entry keeps the result until this completion
-                // commits: `msg` is a copy, and it dies with the slot.
+                msg.id = pd_entry.entity_id();
+                // The worker's result goes to the handler from the
+                // entry, which keeps it until this completion commits.
+                // A failed worker's data is its error text: for the
+                // log, never for the handler to read as a result.
+                const result = w_entry.result_data[0..w_entry.result_len];
+                if (outcome != .success and w_entry.deliveries == 0) {
+                    log.mark.warn("worker failed: .{s} (dispatch op={d} index={d}): {s}", .{
+                        @tagName(completion_op),
+                        dispatch_id.op,
+                        dispatch_id.index,
+                        result,
+                    });
+                }
+                const body = if (outcome == .success) result else "";
                 server.worker_dispatch.deliver(w_entry);
 
                 // Worker completion: no HTTP connection. Tag the slot
@@ -3826,12 +3895,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.connection = null;
                 slot.channel = channel;
                 slot.pending_since = server.tick_count;
-                slot.sidecar.body_len = @intCast(result_len);
                 slot.sidecar.worker_completes_op = dispatch_id.op;
                 slot.sidecar.worker_completes_index = dispatch_id.index;
                 slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
 
-                if (!server.send_combined_for_slot(slot, msg, null, "", 0)) {
+                if (!server.send_worker_completion_for_slot(slot, msg, outcome, body)) {
                     log.warn(
                         "worker completion: send failed for op={d}, slot reset",
                         .{dispatch_id.op},

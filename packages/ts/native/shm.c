@@ -153,6 +153,7 @@ static int func_name_index(const uint8_t *name, uint16_t len) {
   if (len == 6 && memcmp(name, "render", 6) == 0) return 3;
   if (len == 13 && memcmp(name, "handle_render", 13) == 0) return 4;
   if (len == 14 && memcmp(name, "route_prefetch", 14) == 0) return 5;
+  if (len == 17 && memcmp(name, "worker_completion", 17) == 0) return 6;
   return -1;
 }
 

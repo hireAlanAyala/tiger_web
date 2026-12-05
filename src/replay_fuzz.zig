@@ -283,7 +283,10 @@ const Dispatches = struct {
     }
 };
 
-const dispatch_args_max = 32;
+/// Past the id every dispatch's args begin with.
+const dispatch_body_max = 32;
+const dispatch_args_id_size = @import("framework/pending_dispatch.zig").dispatch_args_id_size;
+const dispatch_args_max = dispatch_args_id_size + dispatch_body_max;
 /// name_len, name, args_len, args.
 const dispatch_payload_max = 1 + @as(usize, constants.worker_name_max) + 2 + dispatch_args_max;
 
@@ -318,7 +321,7 @@ fn build_dispatch_payload(prng: *PRNG, buf: []u8, name: []const u8) usize {
     dpos += 1;
     stdx.copy_disjoint(.exact, u8, buf[dpos..][0..name.len], name);
     dpos += name.len;
-    const args_len: u16 = prng.range_inclusive(u16, 0, dispatch_args_max);
+    const args_len: u16 = prng.range_inclusive(u16, dispatch_args_id_size, dispatch_args_max);
     std.mem.writeInt(u16, buf[dpos..][0..2], args_len, .big);
     dpos += 2;
     for (0..args_len) |_| {
@@ -516,7 +519,7 @@ fn expected_pending_at(entries_log: []const EntryRecord, trunc_at: u64) Model {
 /// the model make the sets equal.
 ///
 /// Also lightly validates each recovered entry's payload. Phase 1
-/// always writes name = "fuzz_worker" and args_len ∈ [0, 32]. Any
+/// always writes name = "fuzz_worker" and an id plus 0 to 32 bytes. Any
 /// deviation in the recovered state means the binary parser corrupted
 /// the payload — bug shape that identity-only set comparison misses.
 /// (A stronger per-dispatch `(name, args_len)` map is a tracked
@@ -533,6 +536,7 @@ fn assert_pending_matches_model(pending: *const Wal.PendingIndex, expected: Mode
         // The operation that completes it is the worker's, whichever
         // operation's entry dispatched it.
         assert(e.operation == @intFromEnum(Operation.fuzz_worker));
+        assert(e.args_len >= dispatch_args_id_size);
         assert(e.args_len <= dispatch_args_max);
     }
 }

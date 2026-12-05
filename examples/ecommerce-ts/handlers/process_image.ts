@@ -2,7 +2,6 @@
 // Dispatched from update_product via worker.process_image(product_id, { url }).
 
 // [worker] .process_image
-// id product_id
 export async function process_image(ctx: any, db: any) {
   // Can read current product state if needed.
   const product = await db.query("SELECT * FROM products WHERE id = ?", ctx.id);

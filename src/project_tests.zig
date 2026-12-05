@@ -123,6 +123,74 @@ const find_item_source =
     \\
 ;
 
+/// A handler that hands work to a worker: `worker` is the third
+/// argument of `handle`, and the call names the item the work is about.
+const stamp_request_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\
+    \\// [route] .request_stamp
+    \\// match POST /stamp
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  const id = String(parsed.id || "");
+    \\  if (!id) return null;
+    \\  return { id, body: { id, fail: parsed.fail === true } };
+    \\}
+    \\
+    \\// [prefetch] .request_stamp
+    \\export async function prefetch() { return {}; }
+    \\
+    \\// [handle] .request_stamp
+    \\export function handle(ctx: HandleContext, _db: WriteDb, worker: any): string {
+    \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", fail: ctx.body.fail });
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .request_stamp
+    \\export function render(): string {
+    \\  return "<p>Requested.</p>";
+    \\}
+    \\
+;
+
+/// The worker, and the handler that completes it. The worker reads the
+/// item it was given the id of and returns a new name; its handler
+/// writes what it was told into the item, so that the test can read
+/// back exactly what a completion handler receives: the id, the
+/// worker's result, and whether the worker failed.
+const stamp_item_source =
+    \\import type { HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+    \\
+    \\// [worker] .stamp_item
+    \\export async function stamp_item(ctx: any, db: any) {
+    \\  if (ctx.body.fail) throw new Error("stamp refused");
+    \\  const item = await db.query("SELECT name FROM items WHERE id = ?1", ctx.id);
+    \\  return { name: item.name + ctx.body.suffix };
+    \\}
+    \\
+    \\// [handle] .stamp_item
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  const seen = `${typeof ctx.worker_failed}:${JSON.stringify(ctx.body)}`;
+    \\  if (ctx.worker_failed) {
+    \\    db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `failed:${seen}`, ctx.id);
+    \\    return "failed";
+    \\  }
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `done:${seen}`, ctx.id);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .stamp_item
+    \\export function render(ctx: RenderContext): string {
+    \\  switch (ctx.status) {
+    \\    case "failed":
+    \\    case "ok":
+    \\      return "";
+    \\  }
+    \\  return "";
+    \\}
+    \\
+;
+
 /// A handler added while `dev` runs: a new operation and route, which
 /// are compiled into the server.
 const ping_source =
@@ -195,6 +263,24 @@ test "scaffolded project: its own operations are executed and recorded" {
     const found = try dev.request(.GET, "/find?q=test-it", null);
     try std.testing.expectEqual(std.http.Status.ok, found.status);
     try std.testing.expect(std.mem.indexOf(u8, found.body, "found=" ++ item_name) != null);
+
+    // A handler dispatches a worker. The worker is given the item's id
+    // and the body, reads the item, and returns; its handler is given
+    // the same id and what the worker returned, and writes it.
+    const stamp = "{\"id\":\"" ++ item_id ++ "\"}";
+    const stamped = try dev.request(.POST, "/stamp", stamp);
+    try std.testing.expectEqual(std.http.Status.ok, stamped.status);
+    try dev.wait_until_body(
+        .GET,
+        "/",
+        "done:boolean:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+    );
+
+    // A worker that throws: its handler is told so, with no body.
+    const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"fail\":true}";
+    const refused = try dev.request(.POST, "/stamp", stamp_fail);
+    try std.testing.expectEqual(std.http.Status.ok, refused.status);
+    try dev.wait_until_body(.GET, "/", "failed:boolean:{}");
 
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
@@ -435,6 +521,8 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
 
     try dir.writeFile(.{ .sub_path = "src/archive_item.ts", .data = archive_item_source });
     try dir.writeFile(.{ .sub_path = "src/find_item.ts", .data = find_item_source });
+    try dir.writeFile(.{ .sub_path = "src/request_stamp.ts", .data = stamp_request_source });
+    try dir.writeFile(.{ .sub_path = "src/stamp_item.ts", .data = stamp_item_source });
 
     try shell.pushd(project);
     defer shell.popd();

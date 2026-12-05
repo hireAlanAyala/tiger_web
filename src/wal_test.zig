@@ -4,6 +4,7 @@ const testing = std.testing;
 const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const Wal = wal_mod.WalType(Operation);
+const pd = @import("framework/pending_dispatch.zig");
 const checksum = @import("framework/checksum.zig").checksum;
 
 /// The log and the pending index are the framework's and take any
@@ -330,18 +331,25 @@ test "WAL seeded corruption recovery" {
 // =========================================================================
 
 // Build a sample dispatch section: [name_len:1][name][args_len:2 BE][args]
-fn sample_dispatch(name: []const u8, args: []const u8) struct { data: [256]u8, len: usize } {
+/// The id every sample dispatch names.
+const sample_id: u128 = 0x0123456789abcdef0123456789abcdef;
+const sample_id_size = pd.dispatch_args_id_size;
+
+/// One dispatch: its args are `sample_id`, then `body`.
+fn sample_dispatch(name: []const u8, body: []const u8) struct { data: [256]u8, len: usize } {
     var buf: [256]u8 = undefined;
     var pos: usize = 0;
     buf[pos] = @intCast(name.len);
     pos += 1;
     stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
     pos += name.len;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(args.len), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sample_id_size + body.len), .big);
     pos += 2;
-    if (args.len > 0) {
-        stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
-        pos += args.len;
+    std.mem.writeInt(u128, buf[pos..][0..sample_id_size], sample_id, .little);
+    pos += sample_id_size;
+    if (body.len > 0) {
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..body.len], body);
+        pos += body.len;
     }
     return .{ .data = buf, .len = pos };
 }
@@ -415,7 +423,8 @@ test "WAL dispatch recovery builds pending index" {
         const found = pending.find(.{ .op = 1, .index = 0 });
         try testing.expect(found != null);
         try testing.expectEqualSlices(u8, "process_image", found.?.name_slice());
-        try testing.expectEqualSlices(u8, "img_data", found.?.args_slice());
+        try testing.expectEqualSlices(u8, "img_data", found.?.args_slice()[sample_id_size..]);
+        try testing.expectEqual(sample_id, found.?.entity_id());
         // The operation that completes it is the worker's, not the
         // operation that dispatched it.
         try testing.expectEqual(@intFromEnum(Operation.process_image), found.?.operation);
@@ -661,9 +670,9 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
         const first = pending.find(.{ .op = 1, .index = 0 }).?;
         const second = pending.find(.{ .op = 1, .index = 1 }).?;
         try testing.expectEqualSlices(u8, "charge_payment", first.name_slice());
-        try testing.expectEqualSlices(u8, "first", first.args_slice());
+        try testing.expectEqualSlices(u8, "first", first.args_slice()[sample_id_size..]);
         try testing.expectEqualSlices(u8, "process_image", second.name_slice());
-        try testing.expectEqualSlices(u8, "second", second.args_slice());
+        try testing.expectEqualSlices(u8, "second", second.args_slice()[sample_id_size..]);
 
         // The second one completes. The first is still owed.
         wal.append_completion(

@@ -142,7 +142,6 @@ const Annotation = struct {
     prefetch_server_queries: []const []const ServerParam = &.{},
     param_hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_hint_count: u8 = 0,
-    id_field: ?[]const u8 = null, // [worker] only: field name in worker result for entity id
 };
 
 const max_annotation_param_hints = 4;
@@ -375,27 +374,6 @@ fn parse_param_directive(
         .field = spec[0..dot],
         .subfield = spec[dot + 1 ..],
     };
-}
-
-/// Parse a `// id field_name` directive for workers.
-/// Declares which field of the worker result contains the entity id.
-fn parse_id_directive(line: []const u8, prefix: []const u8) ?[]const u8 {
-    var trimmed = line;
-    while (trimmed.len > 0 and (trimmed[0] == ' ' or trimmed[0] == '\t')) {
-        trimmed = trimmed[1..];
-    }
-    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
-    var rest = trimmed[prefix.len..];
-    while (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
-    if (!std.mem.startsWith(u8, rest, "id ")) return null;
-    rest = rest[3..];
-    while (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
-    var end: usize = 0;
-    while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) {
-        end += 1;
-    }
-    if (end == 0) return null;
-    return rest[0..end];
 }
 
 fn user_phase_name(phase: Phase) []const u8 {
@@ -700,7 +678,6 @@ fn scan_file_content(
     var lines = std.mem.splitScalar(u8, content, '\n');
     var prev_annotation: ?struct { phase: Phase, operation: []const u8, line: u32 } = null;
     var pending_match: ?RouteMatch = null;
-    var pending_id_field: ?[]const u8 = null; // [worker] // id field_name
     var pending_params: [max_annotation_param_hints]?ParamHint =
         .{null} ** max_annotation_param_hints;
     var pending_param_count: u8 = 0;
@@ -774,22 +751,6 @@ fn scan_file_content(
                         }
                     }
 
-                    // `// id field_name` — worker entity id field.
-                    if (ann.phase == .worker and next_ann == null) {
-                        if (parse_id_directive(line, prefix)) |id_field| {
-                            if (pending_id_field != null) {
-                                try stderr.print(
-                                    "error: {s}:{d}: duplicate id directive for [worker] .{s}\n",
-                                    .{ path, line_num, ann.operation },
-                                );
-                                errors += 1;
-                            } else {
-                                pending_id_field = try allocator.dupe(u8, id_field);
-                            }
-                            continue;
-                        }
-                    }
-
                     // `// match` on non-route phases is an error.
                     if (ann.phase != .translate and ann.phase != .worker and next_ann == null) {
                         if (parse_match_directive(line, prefix) != null) {
@@ -829,7 +790,6 @@ fn scan_file_content(
                     prev_annotation = null;
                     if (pending_match) |rm| rm.deinit(allocator);
                     pending_match = null;
-                    pending_id_field = null;
 
                     if (next_ann) |na| {
                         prev_annotation = .{
@@ -852,12 +812,10 @@ fn scan_file_content(
                             .route_match = pending_match,
                             .param_hints = pending_params,
                             .param_hint_count = pending_param_count,
-                            .id_field = pending_id_field,
                         });
                     }
                     prev_annotation = null;
                     pending_match = null;
-                    pending_id_field = null;
                     pending_param_count = 0;
                     pending_params = .{null} ** 4;
                     continue;
@@ -3113,11 +3071,6 @@ fn emit_manifest(
         // operation takes two round trips.
         if (ann.phase == .prefetch and adapter.runtime == .sidecar and !ann.extraction_failed) {
             try emit_manifest_queries(w, ann.prefetch_queries);
-        }
-
-        // Include id field for worker phase annotations.
-        if (ann.id_field) |id_field| {
-            try w.print(", \"id_field\": \"{s}\"", .{id_field});
         }
 
         // Include statuses for execute (handle) phase annotations.

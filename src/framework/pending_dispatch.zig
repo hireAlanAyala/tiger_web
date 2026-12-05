@@ -65,6 +65,7 @@ pub const PendingDispatch = struct {
         assert(parsed.name.len > 0);
         assert(parsed.name.len <= constants.worker_name_max);
         assert(parsed.args.len <= constants.worker_args_max);
+        assert(parsed.args.len >= dispatch_args_id_size);
         const operation = completion_operation(Operation, parsed.name) orelse return null;
         var dispatch = PendingDispatch{
             .id = id,
@@ -90,6 +91,11 @@ pub const PendingDispatch = struct {
     pub fn args_slice(self: *const PendingDispatch) []const u8 {
         assert(self.args_len <= constants.worker_args_max);
         return self.args[0..self.args_len];
+    }
+
+    /// The id the handler dispatched: the completion handler's `ctx.id`.
+    pub fn entity_id(self: *const PendingDispatch) u128 {
+        return args_entity_id(self.args_slice());
     }
 };
 
@@ -221,14 +227,36 @@ pub fn completion_operation(comptime Operation: type, name: []const u8) ?Operati
     return operation;
 }
 
+/// A dispatch's arguments are `(id, body)`:
+///
+///   args := [id: 16 bytes LE][body: JSON, the remaining bytes]
+///
+/// the id in the encoding of a handle_render CALL's. Known at design
+/// time, so it is a layout and not a list of tagged values: the server
+/// reads the id to give the completion handler, and never the body.
+pub const dispatch_args_id_size = @sizeOf(u128);
+
 pub const ParsedDispatch = struct {
     name: []const u8,
     args: []const u8,
+
+    /// The id the handler dispatched: the completion handler's `ctx.id`.
+    pub fn entity_id(dispatch: ParsedDispatch) u128 {
+        return args_entity_id(dispatch.args);
+    }
 };
+
+pub fn args_entity_id(args: []const u8) u128 {
+    assert(args.len >= dispatch_args_id_size);
+    assert(args.len <= constants.worker_args_max);
+    return std.mem.readInt(u128, args[0..dispatch_args_id_size], .little);
+}
 
 /// Parse a single dispatch entry from the binary dispatch section.
 /// Returns the dispatch data and advances `pos` past it.
 /// Format: [u8 name_len][name][u16 BE args_len][args]
+/// Null when it is cut short, over a size limit, or its args do not
+/// begin with an id.
 pub fn parse_one_dispatch(data: []const u8, pos: *usize) ?ParsedDispatch {
     if (pos.* >= data.len) return null;
 
@@ -245,6 +273,7 @@ pub fn parse_one_dispatch(data: []const u8, pos: *usize) ?ParsedDispatch {
     const args_len = std.mem.readInt(u16, data[pos.*..][0..2], .big);
     pos.* += 2;
     if (args_len > constants.worker_args_max) return null;
+    if (args_len < dispatch_args_id_size) return null;
     if (pos.* + args_len > data.len) return null;
     const args = data[pos.*..][0..args_len];
     pos.* += args_len;
@@ -342,7 +371,7 @@ test "parse_one_dispatch: round trip" {
     var buf: [256]u8 = undefined;
     var pos: usize = 0;
     const name = "process_image";
-    const args = "test_args";
+    const args = "0123456789abcdef" ++ "{\"n\":1}";
 
     buf[pos] = @intCast(name.len);
     pos += 1;
@@ -360,6 +389,19 @@ test "parse_one_dispatch: round trip" {
     try std.testing.expectEqualSlices(u8, name, result.?.name);
     try std.testing.expectEqualSlices(u8, args, result.?.args);
     try std.testing.expectEqual(pos, read_pos);
+    try std.testing.expectEqual(
+        std.mem.readInt(u128, "0123456789abcdef", .little),
+        result.?.entity_id(),
+    );
+
+    // Args that do not hold an id are not a dispatch: one byte short
+    // of one, and none at all.
+    for ([_]u16{ dispatch_args_id_size - 1, 0 }) |args_len| {
+        std.mem.writeInt(u16, buf[1 + name.len ..][0..2], args_len, .big);
+        read_pos = 0;
+        const short = buf[0 .. 1 + name.len + 2 + args_len];
+        try std.testing.expect(parse_one_dispatch(short, &read_pos) == null);
+    }
 }
 
 fn make_test_dispatch(op: u64, name: []const u8) PendingDispatch {
