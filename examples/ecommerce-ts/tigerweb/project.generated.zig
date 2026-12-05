@@ -208,7 +208,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
         } }, // .create_product
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1",
+                .sql = "SELECT id, name, description, price_cents, inventory, version, active, image_status, thumbnail_url FROM products WHERE id = ?1",
                 .mode = .query,
                 .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
                 .key = "product",
@@ -311,7 +311,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
         null, // .create_order — 2-RT
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1",
+                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1",
                 .mode = .query,
                 .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
                 .key = "order",

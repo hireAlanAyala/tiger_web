@@ -1,4 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import { worker } from "tigerweb-node";
 
 // [route] .create_order
 // match POST /orders
@@ -66,8 +67,8 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 
   // Create order.
   db.execute(
-    "INSERT INTO orders (id, total_cents, items_len, status, timeout_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-    ctx.body.id, total, items.length, "pending", 0,
+    "INSERT INTO orders (id, total_cents, items_len, status, timeout_at, payment_status) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    ctx.body.id, total, items.length, "pending", 0, "charging",
   );
 
   // Create order items.
@@ -78,6 +79,12 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
       ctx.body.id, item.product_id, product.name, item.quantity, product.price_cents, product.price_cents * item.quantity,
     );
   }
+
+  // The order is written and the charge is asked for together: both
+  // are in one log entry, so there is no order without its charge and
+  // no charge without its order. The charge itself runs afterwards, in
+  // the charge_payment worker (charge_payment.ts).
+  worker.charge_payment(ctx.body.id, { amount: total });
 
   return "ok";
 }

@@ -1,42 +1,56 @@
 // Charge payment for an order.
-// Dispatched from create_order handler via worker.charge_payment(order_id, { amount }).
+// Dispatched by create_order: worker.charge_payment(order_id, { amount }).
 
-import type { HandleContext } from '../../../src/generated/types.generated.ts';
+import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
+
+// The worker: runs after the order is committed. It may wait and may
+// call other services; it reads the database and writes nothing. What
+// it returns is given to the handler below.
+//
+// A worker can run more than once for one dispatch (the server
+// restarted before its result was recorded), so the call it makes has
+// to be safe to repeat: here the order id is the payment's
+// idempotency key.
 
 // [worker] .charge_payment
-export async function charge_payment(ctx: any, db: any) {
-  // Worker has full async IO + database read access.
-  const order = await db.query("SELECT * FROM orders WHERE id = ?", ctx.id);
+export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db: ReadDb) {
+  const order = await db.query("SELECT total_cents FROM orders WHERE id = ?1", ctx.id);
+  if (!order) throw new Error(`order ${ctx.id} does not exist`);
+  if (order.total_cents !== ctx.body.amount) throw new Error("the amount is not the order's total");
 
-  // Call external payment API.
+  // Stands in for the payment provider.
   const charge = await (async () => {
-    // Simulate Stripe API call.
     await new Promise(resolve => setTimeout(resolve, 10));
-    return { id: `ch_${Date.now()}`, status: "succeeded" };
+    return { id: `ch_${ctx.id.slice(0, 12)}`, status: "succeeded" };
   })();
 
-  return { order_id: ctx.id, charge_id: charge.id, amount: ctx.body.amount };
+  return { charge_id: charge.id };
 }
 
+// The handler: runs when the worker has ended, however it ended.
+// `ctx.id` is the order id that was dispatched. `ctx.worker_failed` is
+// true when the worker threw or did not answer in time, and then there
+// is no result to read.
+
 // [handle] .charge_payment
-export function handle(ctx: HandleContext, db: any): string {
+export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteDb): string {
   if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ? AND payment_status != 'failed'", ctx.id);
+    db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?1 AND payment_status != 'failed'", ctx.id);
     return "failed";
   }
   db.execute(
-    "UPDATE orders SET payment_status = 'paid', charge_id = ? WHERE id = ? AND payment_status != 'paid'",
-    ctx.body.charge_id, ctx.id);
+    "UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1 AND payment_status != 'paid'",
+    ctx.id, ctx.body.charge_id);
   return "ok";
 }
 
+// Nobody is waiting for this page: a completion is not a request.
+
 // [render] .charge_payment
-export function render(ctx: any): string {
-  if (ctx.status === "failed") {
-    return `<div class="error">Payment failed for order ${ctx.id}.</div>`;
-  }
-  if (ctx.status === "ok") {
-    return `<div>Payment confirmed for order ${ctx.id}.</div>`;
+export function render(ctx: RenderContext): string {
+  switch (ctx.status) {
+    case "failed": return "";
+    case "ok": return "";
   }
   throw new Error("unreachable: " + ctx.status);
 }

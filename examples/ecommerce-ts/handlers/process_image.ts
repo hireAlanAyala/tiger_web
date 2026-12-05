@@ -1,36 +1,42 @@
-// Resize and optimize a product image after upload.
-// Dispatched from update_product via worker.process_image(product_id, { url }).
+// Make the thumbnail of a product's image.
+// Dispatched by update_product when it is given an image:
+// worker.process_image(product_id, { url }).
+
+import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
 
 // [worker] .process_image
-export async function process_image(ctx: any, db: any) {
-  // Can read current product state if needed.
-  const product = await db.query("SELECT * FROM products WHERE id = ?", ctx.id);
+export async function process_image(ctx: WorkerContext<{ url: string }>, db: ReadDb) {
+  const product = await db.query("SELECT id FROM products WHERE id = ?1", ctx.id);
+  if (!product) throw new Error(`product ${ctx.id} does not exist`);
 
-  // Call external image processing service.
-  await new Promise(resolve => setTimeout(resolve, 50));
-  const thumbnail = `https://cdn.example.com/${ctx.id}/thumb.jpg`;
-  const full = `https://cdn.example.com/${ctx.id}/full.jpg`;
+  // Stands in for the image service.
+  await new Promise(resolve => setTimeout(resolve, 10));
 
-  return { product_id: ctx.id, thumbnail_url: thumbnail, full_url: full };
+  return {
+    thumbnail_url: `https://cdn.example.com/${ctx.id}/thumb.jpg`,
+    full_url: ctx.body.url,
+  };
 }
 
 // [handle] .process_image
-export function handle(ctx: any, db: any): string {
+export function handle(
+  ctx: CompletionContext<{ thumbnail_url: string; full_url: string }>, db: WriteDb,
+): string {
   if (ctx.worker_failed) {
-    db.execute("UPDATE products SET image_status = 'failed' WHERE id = ? AND image_status != 'failed'", ctx.id);
+    db.execute("UPDATE products SET image_status = 'failed' WHERE id = ?1 AND image_status != 'failed'", ctx.id);
     return "failed";
   }
   db.execute(
-    "UPDATE products SET thumbnail_url = ?, image_url = ?, image_status = 'ready' WHERE id = ? AND image_status != 'ready'",
-    ctx.body.thumbnail_url, ctx.body.full_url, ctx.id);
+    "UPDATE products SET thumbnail_url = ?2, image_url = ?3, image_status = 'ready' WHERE id = ?1",
+    ctx.id, ctx.body.thumbnail_url, ctx.body.full_url);
   return "ok";
 }
 
 // [render] .process_image
-export function render(ctx: any): string {
-  if (ctx.status === "failed") return `<div class="error">Image processing failed.</div>`;
-  if (ctx.status === "ok") {
-    return `<img src="${ctx.body.thumbnail_url}" alt="Product image ready">`;
+export function render(ctx: RenderContext): string {
+  switch (ctx.status) {
+    case "failed": return "";
+    case "ok": return "";
   }
   throw new Error("unreachable: " + ctx.status);
 }

@@ -1,30 +1,34 @@
-// Send order confirmation email after order is completed.
-// Dispatched from complete_order via worker.send_order_email(order_id, { email }).
+// Send the confirmation email of a completed order.
+// Dispatched by complete_order: worker.send_order_email(order_id, { email }).
+
+import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
 
 // [worker] .send_order_email
-export async function send_order_email(ctx: any, db: any) {
-  // Read order details for the email body.
-  const order = await db.query("SELECT * FROM orders WHERE id = ?", ctx.id);
+export async function send_order_email(ctx: WorkerContext<{ email: string }>, db: ReadDb) {
+  const order = await db.query("SELECT total_cents FROM orders WHERE id = ?1", ctx.id);
+  if (!order) throw new Error(`order ${ctx.id} does not exist`);
 
-  // Send the email.
+  // Stands in for the mail service.
   await new Promise(resolve => setTimeout(resolve, 10));
 
-  return { order_id: ctx.id, email: ctx.body.email, total: order?.total || 0 };
+  return { email: ctx.body.email, total_cents: order.total_cents };
 }
 
 // [handle] .send_order_email
-export function handle(ctx: any, db: any): string {
+export function handle(ctx: CompletionContext, db: WriteDb): string {
   if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET email_status = 'failed' WHERE id = ? AND email_status != 'failed'", ctx.id);
+    db.execute("UPDATE orders SET email_status = 'failed' WHERE id = ?1 AND email_status != 'failed'", ctx.id);
     return "failed";
   }
-  db.execute("UPDATE orders SET email_status = 'sent' WHERE id = ? AND email_status != 'sent'", ctx.id);
+  db.execute("UPDATE orders SET email_status = 'sent' WHERE id = ?1 AND email_status != 'sent'", ctx.id);
   return "ok";
 }
 
 // [render] .send_order_email
-export function render(ctx: any): string {
-  if (ctx.status === "failed") return `<div class="warning">Email delivery failed.</div>`;
-  if (ctx.status === "ok") return "";
+export function render(ctx: RenderContext): string {
+  switch (ctx.status) {
+    case "failed": return "";
+    case "ok": return "";
+  }
   throw new Error("unreachable: " + ctx.status);
 }

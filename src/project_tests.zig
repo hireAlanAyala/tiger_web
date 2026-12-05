@@ -360,6 +360,81 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expectEqual(@as(u32, 3), completions);
 }
 
+test "example shop: workers charge an order, send its email and make a product's thumbnail" {
+    // The example's handlers (examples/ecommerce-ts) as a user's
+    // project: the three workers it has, each from the request that
+    // dispatches it to the row its completion handler writes, through
+    // the real server and the real sidecar.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold_example(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    const product_id = "000000000000000000000000000000a1";
+    const order_id = "000000000000000000000000000000b2";
+    const product = "{\"id\":\"" ++ product_id ++
+        "\",\"name\":\"Widget\",\"price_cents\":250,\"inventory\":5}";
+    const created = try dev.request(.POST, "/products", product);
+    try std.testing.expectEqual(std.http.Status.ok, created.status);
+
+    // create_order dispatches charge_payment. The worker reads the
+    // order, "charges" it, and its handler marks the order paid with
+    // the charge's id (which the worker made from the order's).
+    const order = "{\"id\":\"" ++ order_id ++
+        "\",\"items\":[{\"product_id\":\"" ++ product_id ++ "\",\"quantity\":2}]}";
+    const ordered = try dev.request(.POST, "/orders", order);
+    try std.testing.expectEqual(std.http.Status.ok, ordered.status);
+    try std.testing.expect(std.mem.indexOf(u8, ordered.body, "Order created") != null);
+    const order_path = "/orders/" ++ order_id;
+    try dev.wait_until_body(.GET, order_path, "payment: paid (ch_" ++ order_id[0..12] ++ ")");
+
+    // complete_order dispatches send_order_email when it is given an
+    // address.
+    const completed = try dev.request(
+        .POST,
+        order_path ++ "/complete",
+        "{\"result\":\"confirmed\",\"email\":\"buyer@example.com\"}",
+    );
+    try std.testing.expectEqual(std.http.Status.ok, completed.status);
+    try dev.wait_until_body(.GET, order_path, "email: sent");
+
+    // update_product dispatches process_image when it is given an
+    // image. The order took two of the product and with them its
+    // first version.
+    const product_path = "/products/" ++ product_id;
+    const updated = try dev.request(
+        .PUT,
+        product_path,
+        "{\"name\":\"Widget\",\"price_cents\":250,\"inventory\":3,\"version\":2," ++
+            "\"image_url\":\"https://example.com/widget.png\"}",
+    );
+    try std.testing.expectEqual(std.http.Status.ok, updated.status);
+    try dev.wait_until_body(
+        .GET,
+        product_path,
+        "https://cdn.example.com/" ++ product_id ++ "/thumb.jpg",
+    );
+
+    dev.stop();
+
+    // Each worker's completion is in the log once, with its one write.
+    inline for (.{ "charge_payment", "send_order_email", "process_image" }) |worker| {
+        const operation = try registry_value(shell, project, worker);
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            try wal_entries_count(shell, project, operation, 1),
+        );
+    }
+}
+
 test "scaffolded project: dev reloads an edited handler and rebuilds for a new operation" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -590,6 +665,36 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     defer shell.popd();
 
     try shell.exec("npm install --no-audit --no-fund", .{});
+    return project;
+}
+
+/// A scaffolded project whose handlers and schema are the example
+/// shop's (examples/ecommerce-ts), in place of the scaffold's own. The
+/// SDK it runs on is the one the CLI under test installs.
+fn project_scaffold_example(shell: *Shell) ![]const u8 {
+    const example = "examples/ecommerce-ts";
+    const project = try project_scaffold(shell);
+    errdefer std.fs.cwd().deleteTree(project) catch {};
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.deleteTree("src");
+    try dir.makeDir("src");
+    var handlers = try std.fs.cwd().openDir(example ++ "/handlers", .{ .iterate = true });
+    defer handlers.close();
+
+    var copied: u32 = 0;
+    var entries = handlers.iterate();
+    while (try entries.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".ts")) continue;
+        const target = try shell.fmt("src/{s}", .{entry.name});
+        try handlers.copyFile(entry.name, dir, target, .{});
+        copied += 1;
+    }
+    assert(copied > 0);
+    try std.fs.cwd().copyFile(example ++ "/schema.sql", dir, "schema.sql", .{});
     return project;
 }
 

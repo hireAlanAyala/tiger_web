@@ -1,4 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import { worker } from "tigerweb-node";
 
 // [route] .update_product
 // match PUT /products/:id
@@ -14,6 +15,7 @@ export function route(req: RouteRequest): RouteResult | null {
       price_cents: Number(parsed.price_cents ?? 0),
       inventory: Number(parsed.inventory ?? 0),
       version: Number(parsed.version ?? 1),
+      image_url: String(parsed.image_url || ""),
     },
   };
 }
@@ -32,6 +34,11 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     "UPDATE products SET name = ?2, description = ?3, price_cents = ?4, inventory = ?5, version = ?6, active = ?7 WHERE id = ?1",
     ctx.id, ctx.body.name, ctx.body.description || "", ctx.body.price_cents || 0, ctx.body.inventory || 0, (ctx.prefetched.product.version as number) + 1, true,
   );
+  // A new image is made into a thumbnail afterwards (process_image.ts).
+  if (ctx.body.image_url) {
+    db.execute("UPDATE products SET image_status = 'processing' WHERE id = ?1", ctx.id);
+    worker.process_image(ctx.id, { url: ctx.body.image_url });
+  }
   return "ok";
 }
 

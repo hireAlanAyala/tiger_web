@@ -145,10 +145,13 @@ the SDK that speaks it.
   - Found on the way and fixed in its own commit: the server's cache
     of statements prepared from sidecar SQL could answer one query
     with another's statement (`storage.zig`).
-- [ ] **8. Example** (K). Schema columns; `create_order` dispatches
-  `charge_payment`; `complete_order` dispatches `send_order_email`. An
-  integration test boots the real binary with the real TS sidecar and
-  drives one order to `paid`.
+- [x] **8. Example** (K). Schema columns; `create_order` dispatches
+  `charge_payment`; `complete_order` dispatches `send_order_email`;
+  `update_product` dispatches `process_image`. `zig build test-project`
+  runs the example's handlers as a project against the real server and
+  the real TS sidecar and drives an order to `paid`, its email to
+  `sent` and a product to its thumbnail (`project_tests.zig`, "example
+  shop").
 - [ ] **9. Docs.** Worker section in `docs/guide/`; correct
   `decision-worker-architecture.md` where steps 3-6 changed it (it
   still describes a global `worker` object and type-tagged args);

@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
-import { esc, price } from "tigerweb-node";
+import { esc, price, worker } from "tigerweb-node";
 
 // [route] .complete_order
 // match POST /orders/:id/complete
@@ -9,7 +9,11 @@ export function route(req: RouteRequest): RouteResult | null {
   if (result !== "confirmed" && result !== "failed") return null;
   return {
     id: req.params.id,
-    body: { result, payment_ref: String(parsed.payment_ref || "") },
+    body: {
+      result,
+      payment_ref: String(parsed.payment_ref || ""),
+      email: String(parsed.email || ""),
+    },
   };
 }
 
@@ -28,6 +32,10 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     "UPDATE orders SET status = ?2 WHERE id = ?1",
     ctx.id, ctx.body.result,
   );
+  // A confirmed order with somewhere to write to gets its email.
+  if (ctx.body.result === "confirmed" && ctx.body.email) {
+    worker.send_order_email(ctx.id, { email: ctx.body.email });
+  }
   return "ok";
 }
 

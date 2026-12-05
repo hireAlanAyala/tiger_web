@@ -9,7 +9,7 @@ export function route(req: RouteRequest): RouteResult | null {
 
 // [prefetch] .get_product
 export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const product = await db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", msg.id);
+  const product = await db.query("SELECT id, name, description, price_cents, inventory, version, active, image_status, thumbnail_url FROM products WHERE id = ?1", msg.id);
   return { product };
 }
 
@@ -30,6 +30,8 @@ export function render(ctx: RenderContext): string {
         (!p.active ? ` <span class="error">[inactive]</span>` : ``) +
         `<div class="meta">${p.id}</div>` +
         (p.description ? `<div class="meta">${esc(p.description)}</div>` : ``) +
+        (p.image_status === "ready" ? `<img src="${esc(p.thumbnail_url)}" alt="">` : ``) +
+        (p.image_status && p.image_status !== "ready" ? `<div class="meta">image: ${esc(p.image_status)}</div>` : ``) +
         `</div>`;
     }
     case "not_found":
