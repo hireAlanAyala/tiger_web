@@ -194,9 +194,13 @@ pub const ChangelogIterator = struct {
     pub fn next_changelog(it: *ChangelogIterator) ?Entry {
         if (it.done()) return null;
         assert(std.mem.startsWith(u8, it.rest, "## TigerWeb"));
-        const entry_end_index = std.mem.indexOf(u8, it.rest[2..], "\n\n## ").? + 2;
-        const text_full = it.rest[0 .. entry_end_index + 1];
-        it.rest = it.rest[entry_end_index + 2 ..];
+        // Ours, not TB's: the oldest entry is the last thing in the
+        // file. TB's changelog always has its old-style releases
+        // after the entries, so TB can require a following section.
+        const text_full, it.rest = if (std.mem.indexOf(u8, it.rest[2..], "\n\n## ")) |index|
+            .{ it.rest[0 .. index + 2 + 1], it.rest[index + 2 + 2 ..] }
+        else
+            .{ it.rest, "" };
         const entry = parse_entry(text_full);
 
         if (it.release_previous_iteration != null and entry.release != null) {
@@ -213,8 +217,10 @@ pub const ChangelogIterator = struct {
     }
 
     fn done(it: *const ChangelogIterator) bool {
-        // First old-style release.
-        return std.mem.startsWith(u8, it.rest, "## 2024-08-05");
+        // Ours, not TB's: TB stops at its first old-style release
+        // ("## 2024-08-05"). This repository has none, so the entries
+        // run to the end of the file.
+        return it.rest.len == 0;
     }
 
     fn parse_entry(text_full: []const u8) Entry {
@@ -229,8 +235,17 @@ pub const ChangelogIterator = struct {
             Release.parse(stdx.cut_prefix(first_line, "## TigerWeb ").?) catch
                 @panic("invalid changelog");
 
-        body = stdx.cut_prefix(body, "\nReleased:").?;
-        _, body = stdx.cut(body, "\n").?;
+        // Ours, not TB's: an unreleased entry has no "Released:" line
+        // yet; the release cut adds it with the version (CHANGELOG.md
+        // says so at its foot).
+        if (release == null) {
+            stdx.maybe(std.mem.startsWith(u8, body, "\nReleased:"));
+        }
+        if (stdx.cut_prefix(body, "\nReleased:")) |after| {
+            _, body = stdx.cut(after, "\n").?;
+        } else {
+            assert(release == null);
+        }
         return .{ .release = release, .text_full = text_full, .text_body = body };
     }
 };
@@ -256,9 +271,6 @@ test ChangelogIterator {
         \\Released: 2024-10-16
         \\
         \\ The beginning.
-        \\
-        \\## 2024-08-05 (prehistory)
-        \\
         \\
     ;
 

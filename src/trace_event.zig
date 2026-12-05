@@ -1,13 +1,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("framework/constants.zig");
-const message = @import("message.zig");
+const project = @import("project.zig");
 
 /// Domain types — imported directly, same as TB's trace/event.zig
 /// imports from tigerbeetle.zig, vsr.zig, and state_machine.zig.
 /// The event definitions describe the system, which includes domain types.
-pub const Operation = message.Operation;
-pub const Status = message.Status;
+pub const Operation = project.Operation;
+pub const Status = project.Status;
 
 /// Maps an exhaustive enum value from an enum type that might potentially start with a non-zero
 /// value or be sparse to a continuous index that fits within enum_count().

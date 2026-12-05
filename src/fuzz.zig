@@ -10,12 +10,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("message.zig");
+const message = @import("project.zig").message;
 const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const fuzz_lib = @import("fuzz_lib.zig");
-const fuzz_messages = @import("fuzz_messages.zig");
+const fuzz_messages = @import("project.zig").fuzz_messages;
 const FuzzArgs = fuzz_lib.FuzzArgs;
 const StateMachine = App.SM;
 const PRNG = @import("stdx").PRNG;
@@ -82,7 +82,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     op_weights.root = 0; // .root is a WAL sentinel, not an application operation.
 
     // Exclude sidecar-only operations — void bodies, no native handler.
-    const handlers = @import("project.zig").handler_dispatch;
+    const handlers = @import("app.zig").handler_dispatch;
     inline for (@typeInfo(message.Operation).@"enum".fields) |f| {
         const op: message.Operation = @enumFromInt(f.value);
         if (comptime handlers.is_sidecar_operation(op)) {
@@ -442,7 +442,7 @@ pub fn gen_message(prng: *PRNG, operation: message.Operation, pools: IdPools) ?m
         return fuzz_messages.gen_random_message(prng, operation);
     }
 
-    const handlers = @import("project.zig").handler_dispatch;
+    const handlers = @import("app.zig").handler_dispatch;
     return switch (operation) {
         .root => unreachable,
         inline else => |comptime_op| {

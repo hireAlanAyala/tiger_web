@@ -81,7 +81,7 @@ const framework_io = @import("framework/io.zig");
 const IO = framework_io.IO;
 
 const BenchmarkArgs = @import("main.zig").BenchmarkArgs;
-const message = @import("message.zig");
+const message = @import("project.zig").message;
 const Operation = message.Operation;
 
 // --- Constants ---
@@ -190,7 +190,7 @@ comptime {
     assert(histogram_buckets >= 100);
     // Name must fit in the handler's product_name_max (checked at
     // compile time via message.zig imports).
-    assert(product_name_length <= @import("message.zig").product_name_max);
+    assert(product_name_length <= @import("project.zig").message.product_name_max);
 }
 
 const OpMix = struct {

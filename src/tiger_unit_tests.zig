@@ -58,6 +58,7 @@ comptime {
     _ = @import("framework/list.zig");
     _ = @import("framework/marks.zig");
     _ = @import("framework/message_pool.zig");
+    _ = @import("framework/multiversion.zig");
     _ = @import("framework/parse.zig");
     _ = @import("framework/pending_dispatch.zig");
     _ = @import("framework/queue.zig");
@@ -85,6 +86,7 @@ comptime {
     _ = @import("shell.zig");
     _ = @import("scripts.zig");
     _ = @import("scripts/cfo.zig");
+    _ = @import("scripts/changelog.zig");
 
     // tidy.zig (TB src/tidy.zig port at 8977868dd) is intentionally
     // NOT imported here. The architectural file is in place — it's
@@ -170,6 +172,10 @@ const excluded_files = [_][]const u8{
     "src/wal_parse_benchmark.zig",
     "src/route_match_benchmark.zig",
     "src/state_machine_benchmark.zig",
+    // Test binaries of their own, each built with options this one
+    // does not have (the path of the built server; the scaffold).
+    "src/integration_tests.zig",
+    "src/project_tests.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

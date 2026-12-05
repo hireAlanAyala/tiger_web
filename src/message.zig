@@ -1,7 +1,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
-const fw_message = @import("framework/message.zig");
+const tiger_web = @import("tiger_web.zig");
+const fw_message = tiger_web.message;
 
 pub const maybe = stdx.maybe;
 
@@ -464,13 +465,9 @@ comptime {
     assert(@sizeOf(LoginVerification) <= body_max);
 }
 
-/// The request as the pipeline carries it (`framework/message.zig`),
-/// for this app's operations and its largest body.
-pub const Message = fw_message.MessageType(
-    Operation,
-    body_max,
-    @import("generated/project.generated.zig").handler_imports,
-);
+/// The request as the pipeline carries it: the framework's `Message`,
+/// bound to this app's operations and its largest body.
+pub const Message = tiger_web.app.Message;
 
 comptime {
     assert(@sizeOf(Message) == 880);
@@ -495,8 +492,8 @@ const collection_card_rendered_max = 80 + collection_name_max * html_escape_fact
 const order_row_rendered_max = 232;
 
 comptime {
-    const http = @import("framework/http.zig");
-    const header_reserve = @import("framework/http_response.zig").header_reserve;
+    const http = tiger_web.http;
+    const header_reserve = tiger_web.http_response.header_reserve;
     const response_body_max = http.send_buf_max - header_reserve;
 
     // Worst case: list_products with list_max product cards.

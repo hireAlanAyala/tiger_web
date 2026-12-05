@@ -49,8 +49,8 @@ const Bench = @import("framework/bench.zig");
 
 const http = @import("framework/http.zig");
 const parse = @import("framework/parse.zig");
-const message = @import("message.zig");
-const gen = @import("project.zig");
+const message = @import("project.zig").message;
+const gen = @import("app.zig");
 
 const repetitions = 35;
 

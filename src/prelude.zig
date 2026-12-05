@@ -7,12 +7,13 @@
 //! each app defines its own prelude based on its domain types.
 
 const std = @import("std");
-const sm = @import("state_machine.zig");
-const fw_parse = @import("framework/parse.zig");
-const fw_handler = @import("framework/handler.zig");
+const tiger_web = @import("tiger_web.zig");
+const sm = tiger_web.state_machine;
+const fw_parse = tiger_web.parse;
+const fw_handler = tiger_web.handler;
 
 // --- Framework ---
-pub const http = @import("framework/http.zig");
+pub const http = tiger_web.http;
 pub const parse = fw_parse;
 pub const stdx = @import("stdx");
 pub const RouteParams = fw_parse.RouteParams;
@@ -48,7 +49,7 @@ pub const payment_ref_max = message.payment_ref_max;
 pub const OrderStatus = message.OrderStatus;
 
 // --- Storage ---
-pub const Storage = @import("project.zig").Storage;
+pub const Storage = tiger_web.app.Storage;
 pub const BoundedListType = stdx.BoundedListType;
 
 // --- Query row types ---
@@ -205,4 +206,4 @@ pub const message = @import("message.zig");
 pub const fuzz = @import("fuzz_messages.zig");
 
 // --- HTML helpers ---
-pub const html = @import("html.zig");
+pub const html = tiger_web.html;

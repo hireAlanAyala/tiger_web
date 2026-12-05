@@ -9,10 +9,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("message.zig");
+const message = @import("project.zig").message;
 const constants = @import("framework/constants.zig");
 const wal_mod = @import("framework/wal.zig");
-const Storage = @import("project.zig").Storage;
+const Storage = @import("app.zig").Storage;
 const replay = @import("replay.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const stdx = @import("stdx");

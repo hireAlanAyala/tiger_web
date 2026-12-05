@@ -1132,7 +1132,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 // =====================================================================
 
 // The tests run on the reference app's storage: some read its tables.
-const SqliteStorage = @import("project.zig").Storage;
+const SqliteStorage = @import("app.zig").Storage;
 
 const ProductRow = struct {
     id: u128,
@@ -1811,11 +1811,15 @@ test "schema: a project with none gets an empty database" {
 }
 
 test "schema: created when fresh, migrated when behind, left alone when current" {
-    const path = "/tmp/tiger_web_schema_test.db";
-    std.fs.cwd().deleteFile(path) catch {};
-    defer std.fs.cwd().deleteFile(path) catch {};
-    defer std.fs.cwd().deleteFile(path ++ "-wal") catch {};
-    defer std.fs.cwd().deleteFile(path ++ "-shm") catch {};
+    // A directory of its own: storage tests run in several test
+    // binaries at once.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&file_buf, "{s}/schema.db", .{dir_path});
 
     const V1 = SqliteStorageType(.{
         .sql = "CREATE TABLE things (id INTEGER);",

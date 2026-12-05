@@ -20,12 +20,12 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const Duration = stdx.Duration;
 const Bench = @import("framework/bench.zig");
-const message = @import("message.zig");
+const message = @import("project.zig").message;
 const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const StateMachine = App.SM;
-const fuzz = @import("fuzz_messages.zig");
+const fuzz = @import("project.zig").fuzz_messages;
 const PRNG = stdx.PRNG;
 
 // Per-operation smoke-mode budgets. Calibrated 10×max(3 runs) at

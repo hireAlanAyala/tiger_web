@@ -15,9 +15,9 @@ const stdx = @import("stdx");
 const wal_mod = @import("framework/wal.zig");
 const cs = @import("framework/checksum.zig");
 const pd = @import("framework/pending_dispatch.zig");
-const message = @import("message.zig");
+const message = @import("project.zig").message;
 const protocol = @import("framework/protocol.zig");
-const Storage = @import("project.zig").Storage;
+const Storage = @import("app.zig").Storage;
 
 const EntryHeader = wal_mod.EntryHeader;
 const Wal = wal_mod.WalType(message.Operation);

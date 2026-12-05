@@ -12,6 +12,22 @@
 pub const main = @import("main.zig");
 pub const scanner = @import("annotation_scanner.zig");
 
+// What a project's Zig code is written against: the handler interface,
+// the types the framework binds for the project (`app`), and the
+// pieces a handler or a project's own tests name directly. A project
+// reaches this file through the binary it is compiled into, never by
+// path (docs/plans/project-compile.md, step 5).
+pub const app = @import("app.zig");
+pub const state_machine = @import("state_machine.zig");
+pub const storage = @import("storage.zig");
+pub const handler = @import("framework/handler.zig");
+pub const html = @import("html.zig");
+pub const http = @import("framework/http.zig");
+pub const http_response = @import("framework/http_response.zig");
+pub const message = @import("framework/message.zig");
+pub const parse = @import("framework/parse.zig");
+pub const protocol = @import("framework/protocol.zig");
+
 // Release engineering (Phase 1+ — landed across commits 6013ea2..d6e0e7e).
 // Only re-export what consumers outside the framework/ module actually use;
 // internal-to-multiversion symbols stay scoped to framework/multiversion.zig.

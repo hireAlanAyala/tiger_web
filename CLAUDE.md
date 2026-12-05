@@ -253,7 +253,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 
 ### Application (`src/`) — domain types, handlers, templates
 
-The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `src/project.zig` gives that file the framework's types. It doubles as the reference for benchmarks and simulation tests.
+The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `src/project.zig` is the shop's root file; `src/app.zig` gives its generated names the framework's types. The shop's files name the framework only through `tiger_web.zig`, and everything else names the shop only through `project.zig`. It doubles as the reference for benchmarks and simulation tests.
 
 `examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `src/generated/`.
 
@@ -265,7 +265,8 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema), RunState event loop, admin socket, runtime log level filtering |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
-| `src/app.zig` | App binding — wires domain modules to the framework's comptime interface |
+| `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
+| `src/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
 | `src/prelude.zig` | Handler prelude — single import for everything a handler needs |
 
 **Domain types & data**
@@ -306,11 +307,12 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 | `src/worker_integration_test.zig` | Worker integration — exercises full dispatch → completion lifecycle |
 | `src/integration_tests.zig` | TB-shape binary smoke — spawns `./tiger-web`, asserts boots/listens/serves. Wired as `zig build test-integration` |
-| `src/tiger_unit_tests.zig` | Aggregated unit-test binary — single executable with every test block, kcov-attachable |
+| `src/tiger_unit_tests.zig` | Aggregated unit-test binary — single executable with every test block, kcov-attachable. Run by `zig build unit-test`: it is where every file that reaches a project is tested |
 | `src/fuzz_tests.zig` | Fuzz test dispatcher — single binary routing to all fuzzers, matches TB's fuzz_tests.zig |
 | `src/fuzz_lib.zig` | Shared fuzz utilities — `FuzzArgs` struct, `random_enum_weights`, matches TB's testing/fuzz.zig |
 | `src/fuzz_io.zig` | FuzzIO — synthetic IO for deterministic fuzzing |
 | `src/fuzzers.zig` | Single source of truth for the real fuzzer set, comptime-validated against `fuzz_tests.zig` and `cfo.zig` |
+| `src/fuzz_messages.zig` | The shop's message generators for fuzzing — random and invalid bodies of its request types, id pools. Used by each handler's `gen_fuzz_message` |
 | `src/fuzz.zig` | State machine fuzzer — bypasses HTTP, calls prefetch/commit directly |
 | `src/codec_fuzz.zig` | HTTP parser + route translator boundary fuzzer — random/mostly-valid/boundary input modes |
 | `src/render_fuzz.zig` | `encode_response` boundary fuzzer — wire-layout invariants, header injection check |

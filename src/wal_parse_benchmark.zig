@@ -48,7 +48,7 @@ const stdx = @import("stdx");
 
 const Bench = @import("framework/bench.zig");
 
-const message = @import("message.zig");
+const message = @import("project.zig").message;
 const Wal = @import("framework/wal.zig").WalType(message.Operation);
 const parse_one_dispatch = @import("framework/pending_dispatch.zig").parse_one_dispatch;
 

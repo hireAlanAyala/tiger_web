@@ -936,10 +936,8 @@ fn build_unit_tests(
 ) void {
     // Pure modules — no libc, no sqlite.
     add_module_tests(b, steps.unit_test, options, .pure, &.{
-        "src/message.zig",
         "src/framework/message_pool.zig",
         "src/framework/multiversion.zig",
-        "src/wal_test.zig",
         "src/annotation_scanner.zig",
         "src/supervisor.zig",
     });
@@ -961,7 +959,6 @@ fn build_unit_tests(
             "src/framework/message_bus.zig",
             "src/framework/io/linux.zig",
             "src/framework/worker_dispatch.zig",
-            "src/worker_integration_test.zig",
         });
     }
 
@@ -971,18 +968,12 @@ fn build_unit_tests(
         "src/framework/io.zig",
     });
 
-    // Trace engine + event tests (libc-only, all platforms).
-    add_module_tests(b, steps.unit_test, options, .libc, &.{
-        "src/trace_event.zig",
-        "src/trace.zig",
-    });
-
-    // libc + sqlite modules (storage / state-machine).
-    add_module_tests(b, steps.unit_test, options, .sqlite, &.{
-        "src/storage.zig",
-        "src/replay.zig",
-        "src/state_machine_test.zig",
-    });
+    // Every file that reaches a project (the app binding, storage,
+    // the state machine, tracing, the write-ahead log's tests, the
+    // shop's own files) is tested in the aggregated binary
+    // (`build_unit_test_binary`), once, not as a root of its own: a
+    // project is one module and those files are compiled against it
+    // (docs/plans/project-compile.md, step 5).
 
     // Shell + scripts tests (pure — no libc, no sqlite).
     add_module_tests(b, steps.unit_test, options, .pure, &.{
@@ -1073,6 +1064,10 @@ fn build_unit_test_binary(
     link_sqlite(unit_test_binary);
     unit_test_binary.linkLibC();
     steps.unit_test_build.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
+
+    const run_unit_test_binary = b.addRunArtifact(unit_test_binary);
+    run_unit_test_binary.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    steps.unit_test.dependOn(&run_unit_test_binary.step);
 
     // stdx tests as a separate target. Mirrors TigerBeetle's
     // `test-stdx` at `tigerbeetle/build.zig:895-903`: separate

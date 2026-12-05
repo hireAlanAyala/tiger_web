@@ -1,9 +1,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("message.zig");
+const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 // Tracer removed from SM — owned by server. See framework/trace.zig.
-const PRNG = @import("stdx").PRNG;
+const stdx = @import("stdx");
+const PRNG = stdx.PRNG;
 
 /// Storage result — the availability contract between framework and database.
 ///
@@ -24,15 +25,15 @@ pub const StorageResult = enum { ok, not_found, err, busy, corruption };
 /// between framework and handlers. Both native and sidecar handlers
 /// return this type.
 pub const HandleResult = struct {
-    status: message.Status = .ok,
-    session_action: message.SessionAction = .none,
+    status: App.Status = .ok,
+    session_action: App.SessionAction = .none,
 };
 
 /// Validate a message's body for a given operation. Dispatches to the
 /// handler's `input_valid` function if it exports one, otherwise returns true.
 /// Used by the fuzzer to filter random messages before calling prefetch/commit.
-pub fn input_valid(msg: message.Message) bool {
-    const handlers = @import("project.zig").handler_dispatch;
+pub fn input_valid(msg: App.Message) bool {
+    const handlers = App.handler_dispatch;
     return switch (msg.operation) {
         .root => false,
         inline else => |comptime_op| {
@@ -109,8 +110,8 @@ pub fn StateMachineType(comptime Storage: type) type {
         /// stores it per-slot.
         pub fn resolve_credential(
             self: *StateMachine,
-            msg: message.Message,
-        ) message.PrefetchIdentity {
+            msg: App.Message,
+        ) App.PrefetchIdentity {
             if (msg.credential_slice()) |cv| {
                 if (auth.verify_cookie(cv, self.secret_key)) |verified| {
                     return .{
@@ -136,7 +137,7 @@ pub fn StateMachineType(comptime Storage: type) type {
         fn mint_user_id(prng: *PRNG) u128 {
             while (true) {
                 const id = prng.int(u128);
-                message.maybe(id == 0);
+                stdx.maybe(id == 0);
                 if (id != 0) return id;
             }
         }
