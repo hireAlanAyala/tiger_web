@@ -1412,7 +1412,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             std.process.exit(1);
         }
         registry_derive_mutations(registry.items, annotations.items, files.items);
-        if (!opts.registry_check) try registry_write(allocator, path, registry.items);
+        // Rewritten only when it grew: an unchanged registry is left
+        // byte for byte as it was committed.
+        if (added > 0) try registry_write(allocator, path, registry.items);
     }
     if (operations_zig_path) |out_path| {
         if (registry_path == null) {
@@ -2326,6 +2328,34 @@ fn statuses_collect(
     return statuses;
 }
 
+/// The `Status` enum of operations.generated.zig.
+fn emit_status_enum(w: anytype, statuses: []const []const u8) !void {
+    assert(statuses.len >= statuses_framework.len);
+    assert(statuses.len <= std.math.maxInt(u8));
+    try w.writeAll(
+        \\/// Every status a handler of this project returns, plus the framework's
+        \\/// own. A status crosses the wire as its name; the numbers are not
+        \\/// stored anywhere and may change between builds.
+        \\pub const Status = enum(u8) {
+        \\
+    );
+    for (statuses, 1..) |name, value| {
+        try w.print("    {s} = {d},\n", .{ name, value });
+    }
+    try w.writeAll(
+        \\
+        \\    pub fn from_string(name: []const u8) ?Status {
+        \\        inline for (@typeInfo(Status).@"enum".fields) |f| {
+        \\            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
+        \\        }
+        \\        return null;
+        \\    }
+        \\};
+        \\
+        \\
+    );
+}
+
 fn emit_operations_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
@@ -2391,25 +2421,10 @@ fn emit_operations_zig(
         \\    }
         \\};
         \\
-        \\/// Every status a handler of this project returns, plus the framework's
-        \\/// own. A status crosses the wire as its name; the numbers are not
-        \\/// stored anywhere and may change between builds.
-        \\pub const Status = enum(u8) {
         \\
     );
-    for (statuses, 1..) |name, value| {
-        try w.print("    {s} = {d},\n", .{ name, value });
-    }
+    try emit_status_enum(w, statuses);
     try w.writeAll(
-        \\
-        \\    pub fn from_string(name: []const u8) ?Status {
-        \\        inline for (@typeInfo(Status).@"enum".fields) |f| {
-        \\            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
-        \\        }
-        \\        return null;
-        \\    }
-        \\};
-        \\
         \\/// Checksum of the registry above, as the scanner computed it from
         \\/// operations.json. A sidecar reports the checksum of its registry
         \\/// in READY and the server refuses a different one. protocol.zig

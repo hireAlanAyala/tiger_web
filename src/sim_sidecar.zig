@@ -932,7 +932,9 @@ test "sidecar: a read operation that returns a write is refused" {
     // list_products is a read: the server took no write lock, opened no
     // transaction and will append no WAL entry for it.
     assert(!message.Operation.list_products.is_mutation());
-    h.sidecar.write_sql = "DELETE FROM products";
+    const row_insert = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'b', 1);";
+    try std.testing.expect(h.storage.execute(row_insert, .{}));
+    h.sidecar.write_sql = "DELETE FROM login_codes";
 
     const mark = marks.check("sidecar: read operation");
     h.io.inject_get(TestHarness.http_slot, "/products");
@@ -941,6 +943,10 @@ test "sidecar: a read operation that returns a write is refused" {
 
     // The handler's page is not served as if the write had happened.
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+
+    // The write was not applied: the row is still there, so inserting
+    // its primary key again fails.
+    try std.testing.expect(!h.storage.execute(row_insert, .{}));
 }
 
 test "sidecar: response timeout → terminate → 503" {
