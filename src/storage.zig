@@ -543,7 +543,19 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 .query_all => std.math.maxInt(u32),
             };
 
-            while (step_result(real_stmt) == .row and row_count < rows_max) {
+            while (row_count < rows_max) {
+                switch (step_result(real_stmt)) {
+                    .row => {},
+                    .done => break,
+                    // Not the end of the rows: the rows so far are
+                    // not the query's answer.
+                    .busy, .err, .corruption => {
+                        log.mark.warn("query_raw: step failed: {s}", .{
+                            c.sqlite3_errmsg(self.db),
+                        });
+                        return null;
+                    },
+                }
                 // First row: backfill column types from actual SQLite types.
                 if (row_count == 0) {
                     var header_pos: usize = 2; // skip col_count u16
@@ -1517,6 +1529,19 @@ test "query_raw: bad SQL returns null" {
     var out_buf: [4096]u8 = undefined;
     const result = s.query_raw("NOT VALID SQL;", &[_]u8{}, 0, .query, &out_buf);
     try std.testing.expect(result == null);
+    try mark.expect_hit();
+}
+
+test "query_raw: a statement that fails while running returns null" {
+    // The statement prepares, and fails when stepped (integer overflow).
+    // That is a failure, not the end of the rows.
+    var s = try SqliteStorage.init(":memory:");
+    defer s.deinit();
+
+    const mark = marks.check("query_raw: step failed");
+    var out_buf: [4096]u8 = undefined;
+    const sql = "SELECT abs(-9223372036854775807 - 1);";
+    try std.testing.expect(s.query_raw(sql, &[_]u8{}, 0, .query_all, &out_buf) == null);
     try mark.expect_hit();
 }
 

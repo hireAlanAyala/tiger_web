@@ -93,6 +93,10 @@ const SimSidecar = struct {
     /// second SQL write, after the first.
     write_sql_second: ?[]const u8,
 
+    /// When set, a route_prefetch RESULT declares this one prefetch
+    /// query (mode `query_all`, no parameters).
+    route_query_sql: ?[]const u8,
+
     /// Count of handle_render CALLs for the worker's completion
     /// operation. Tests use this to prove the completion handler ran.
     completion_calls_processed: u32,
@@ -156,6 +160,7 @@ const SimSidecar = struct {
             .dispatch_worker_name = null,
             .write_sql = null,
             .write_sql_second = null,
+            .route_query_sql = null,
             .completion_calls_processed = 0,
             .route_decline = .never,
             .route_seen = null,
@@ -282,6 +287,21 @@ const SimSidecar = struct {
             const body_len = std.mem.readInt(u16, args[3 + path_len ..][0..2], .big);
             const body = args[3 + path_len + 2 ..][0..body_len];
             data_pos += build_route_result(&data_buf, @enumFromInt(args[0]), path, body);
+            if (self.route_query_sql) |sql| {
+                // Replace the two zero counts `build_route_result` ends
+                // with: one query declaration, then key_count = 0.
+                // [mode: 1][sql_len: u16 BE][sql][param_count: 1]
+                data_pos -= 2;
+                data_buf[data_pos] = 1; // query_count
+                data_buf[data_pos + 1] = 0x01; // mode = query_all
+                std.mem.writeInt(u16, data_buf[data_pos + 2 ..][0..2], @intCast(sql.len), .big);
+                data_pos += 4;
+                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..sql.len], sql);
+                data_pos += sql.len;
+                data_buf[data_pos] = 0; // param_count
+                data_buf[data_pos + 1] = 0; // key_count
+                data_pos += 2;
+            }
             flag = switch (self.route_decline) {
                 .routed => .route_declined,
                 .reroute_unrouted => .rerouted,
@@ -1990,6 +2010,62 @@ test "2-RT: single request to non-native path succeeds" {
     h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", body);
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "2-RT: a prefetch query that fails fails the request" {
+    // The handler's `prefetch` declared a query the database cannot
+    // run. The handler must not be handed "no rows", which it cannot
+    // tell from an empty table: it is never called, and the mutation's
+    // turn is given back.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.route_query_sql = "SELECT id FROM no_such_table";
+    const mark = marks.check("prefetch query failed");
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt-mutation", "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+    // The one CALL was route_prefetch; no handle_render followed.
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    // A query that runs is served, rows and all.
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes";
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt-mutation", "{}");
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+}
+
+test "1-RT: a prefetch query that fails is not sent as an empty table" {
+    // The server runs the handler's queries itself before the one
+    // CALL. When one fails, that CALL does not go out with rows the
+    // handler would read as "nothing there": the request takes two
+    // round trips, where the handler's own declaration decides.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try std.testing.expect(h.storage.execute("DROP TABLE products;", .{}));
+    const mark = marks.check("1-RT: prefetch query failed");
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    // route_prefetch, then handle_render with no route section.
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
 }
 

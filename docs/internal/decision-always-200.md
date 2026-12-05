@@ -157,8 +157,10 @@ connection and carry a plain-text body, never a handler's page.
 
 - **503** when the sidecar could not answer (down, timed out, sent a
   frame the server refused). Nothing was applied. Retrying can work.
-- **500** when a write the handler returned failed (added 2026-12-04).
-  The whole request is rolled back: no write, no log entry, no worker
-  dispatch. The handler's page is not sent, because it was rendered as
-  if the writes had happened. Retrying gives the same failure until
-  the handler or the schema is fixed.
+- **500** when a query the handler's prefetch declared, or a write the
+  handler returned, failed (added 2026-12-04). Nothing of the request
+  is applied: no write, no log entry, no worker dispatch. On a failed
+  query the handler is not called, because "no rows" would look like
+  an empty table. On a failed write its page is not sent, because it
+  was rendered as if the writes had happened. Retrying gives the same
+  failure until the handler or the schema is fixed.

@@ -922,7 +922,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 &rows_buf,
                 &params_buf,
             ) orelse {
-                // Too many parameters to send along: two round trips.
+                // Too many parameters to send along, or a query
+                // failed: two round trips. Rows of a failed query are
+                // never sent; there the handler's own declaration is
+                // run, and the request fails if that fails too.
                 slot.sidecar.body_len = 0;
                 return .two_trips;
             };
@@ -1147,8 +1150,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Execute prefetch SQL queries and serialize row sets into
         /// rows_buf, and the parameters each query was given into
         /// params_buf (layout: `sidecar_dispatch.Route.params`). Null
-        /// if the parameters do not fit; nothing has been changed, the
-        /// queries only read.
+        /// if the parameters do not fit or a query fails (bad SQL, rows
+        /// that do not fit); nothing has been changed, the queries only
+        /// read. A failed query is never passed on as an empty row set:
+        /// a handler cannot tell that from an empty table.
         fn execute_prefetch_queries(
             storage: *Storage,
             spec: *const project_shapes.PrefetchSpec,
@@ -1192,14 +1197,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     rows_buf[rows_pos..],
                 );
 
-                if (result) |rows| {
-                    rows_pos += rows.len;
-                } else if (rows_pos + 6 <= rows_buf.len) {
-                    // Empty row set header: col_count=0, row_count=0.
-                    std.mem.writeInt(u16, rows_buf[rows_pos..][0..2], 0, .big);
-                    std.mem.writeInt(u32, rows_buf[rows_pos + 2 ..][0..4], 0, .big);
-                    rows_pos += 6;
-                }
+                const rows = result orelse {
+                    log.mark.warn("1-RT: prefetch query failed: \"{s}\" (params={d}). " ++
+                        "Falling back to two round trips.", .{ query.sql, params.count });
+                    return null;
+                };
+                rows_pos += rows.len;
             }
 
             assert(rows_pos <= rows_buf.len);
@@ -1412,7 +1415,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Parse one query declaration from the stream, execute it against
         /// storage, and append the row set to `rows_buf`. Advances `pos`
         /// past the consumed bytes and `rows_pos` past the appended rows.
-        /// Returns false if the stream is malformed — caller breaks out.
+        /// Returns false if the stream is malformed or the query fails
+        /// (bad SQL, rows that do not fit): the caller fails the
+        /// request. A failed query is never passed on as an empty row
+        /// set: a handler cannot tell that from an empty table.
         ///
         /// Wire format of one declaration:
         ///   [mode:1][sql_len:2 BE][sql][param_count:1][params...]
@@ -1467,21 +1473,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 mode,
                 rows_buf[rows_pos.*..],
             );
-            if (result) |rows| {
-                rows_pos.* += rows.len;
-            } else {
-                log.warn(
-                    "prefetch SQL failed: \"{s}\" (params={d}). " ++
-                        "Check param placeholders (?1, ?2) and table names.",
-                    .{ sql, param_count },
-                );
-                // Empty row set sentinel: u16 column_count=0, u32 row_count=0.
-                if (rows_pos.* + 6 <= rows_buf.len) {
-                    std.mem.writeInt(u16, rows_buf[rows_pos.*..][0..2], 0, .big);
-                    std.mem.writeInt(u32, rows_buf[rows_pos.* + 2 ..][0..4], 0, .big);
-                    rows_pos.* += 6;
-                }
-            }
+            const rows = result orelse {
+                log.mark.warn("prefetch query failed: \"{s}\" (params={d}). The request " ++
+                    "fails. Check param placeholders (?1, ?2) and table " ++
+                    "names.", .{ sql, param_count });
+                return false;
+            };
+            rows_pos.* += rows.len;
             return true;
         }
 
@@ -3134,7 +3132,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 query_count = data[pos];
                 pos += 1;
                 for (0..query_count) |_| {
-                    if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) break;
+                    if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) {
+                        // The handler is not called with rows that
+                        // are not its queries' answers.
+                        server.cancel_slot(slot, .in_dispatch, .failed);
+                        return false;
+                    }
                 }
             }
             return server.send_handle_render_for_slot(
@@ -3238,9 +3241,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The app does not accept this request. Same response as a
             /// request no route pattern matches.
             unmapped,
-            /// 500: the request was rolled back, nothing of it was
-            /// applied. Retrying gives the same answer until the
-            /// handler is fixed.
+            /// 500: a query or write of the handler's failed. Nothing
+            /// of the request was applied. Retrying gives the same
+            /// answer until the handler is fixed.
             failed,
         };
 
@@ -3775,7 +3778,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return .{ .offset = 0, .len = response.len };
         }
 
-        /// Fixed 500 for a request the framework rolled back. Not the
+        /// Fixed 500 for a request whose query or write failed. Not the
         /// 503 above: the sidecar answered, and asking again gives the
         /// same failure. The handler's own outcomes stay 200 (see
         /// docs/internal/decision-always-200.md); this is the server

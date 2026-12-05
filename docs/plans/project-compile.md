@@ -733,12 +733,17 @@ ships that a later step is known to replace.
       rows (the shop's page size), silently; the starter template asks
       for 50. Now every row the query yields, bounded by the buffer;
       rows that do not fit fail the query with a warning.
-    - [ ] A prefetch query that fails (bad SQL, rows that do not fit)
-      reaches the handler as "no rows" on both the one-trip and the
-      two-trip path. A handler cannot tell it from an empty table. The
-      request should fail instead. On the one-trip path, when fewer
-      than 6 bytes are left, nothing is written for the query at all
-      and the row-set count is then wrong.
+    - [x] A prefetch query that failed (bad SQL, rows that do not fit)
+      reached the handler as "no rows" on both the one-trip and the
+      two-trip path. A handler cannot tell it from an empty table. Now
+      the request fails with a fixed 500 and the handler is not
+      called. On the one-trip path the server's own run of the query
+      failing only drops the request to two trips, where the handler's
+      declaration decides (one failure path, not two); this also ends
+      the wrong row-set count when fewer than 6 bytes were left. A
+      query that fails part-way through its rows used to return the
+      rows so far; it is a failure now. A query list cut short used to
+      send the handler fewer row sets; it fails the request too.
     - `Message` still carries five write-ahead-log fields (checksums,
       parent, op, timestamp) and `set_checksum`, which only its own
       tests use; the log has had its own entry header since it became
