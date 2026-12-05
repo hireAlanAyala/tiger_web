@@ -35,13 +35,18 @@ connecting to it, the sidecar sends one READY frame. The server sends
 no requests (clients get 503) until it has accepted a READY.
 
 Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
-[CRC Convention](#crc-convention). READY payload (7 bytes):
+[CRC Convention](#crc-convention). READY payload (15 bytes):
 
 ```
-[tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE]
+[tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
 ```
 
-- `version` is `protocol_version` (6).
+- `version` is `protocol_version` (7).
+- `process` is this sidecar process's id: 64 random bits, chosen anew
+  by every process, never 0. The server refuses a READY whose id is 0
+  or is another connected sidecar's. It names this id in the worker
+  slots whose CALL is for this process (see
+  [Worker Dispatch](#worker-dispatch), "Whose CALL").
 - `registry_checksum` identifies the operation registry
   (`tigerweb/operations.json`) the sidecar was built from. Operations
   cross the wire as bare `u16` values, so a sidecar built from a different
@@ -398,6 +403,25 @@ Server                          Sidecar (worker slot N)
   │    worker dispatch completed   │
 ```
 
+**Whose CALL**: a worker slot's header holds `owner: u64 LE @ 24`, the
+id of the process its CALL is for, or 0. The server writes it with the
+CALL and sets it back to 0 when the worker's run is over (answered,
+past its deadline, or its process gone). The whole rule for an
+adapter:
+
+- Run the CALL of a slot whose `owner` is your id and whose
+  `request_crc` matches. Run no other. A process that starts later
+  finds finished workers' CALLs still in their slots, and a second
+  process sees every slot: neither may run them.
+- Never write `owner`.
+- Answer a frame by storing that frame's `server_seq` in
+  `sidecar_seq`, after the answer and its CRC. Do not add one to what
+  was there: the process before you may have died between a frame and
+  its answer.
+
+When a process ends with a worker running, the server gives the worker
+to a ready process again (three runs at most), with a new CALL.
+
 **Turn tracking**: the seq counters determine whose turn it is.
 After the server bumps `server_seq` (CALL or QUERY_RESULT), the
 sidecar's next write to `response` is expected. After the sidecar
@@ -476,7 +500,7 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 6 | Sent in READY; the server refuses any other |
+| `protocol_version` | 7 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |

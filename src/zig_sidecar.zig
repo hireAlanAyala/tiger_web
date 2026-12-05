@@ -261,9 +261,14 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
     // enum, so it reports the compiled-in registry.
     const payload_size = protocol.ready_frame_size;
     var ready_payload: [payload_size]u8 = undefined;
+    // The id of this process: a number no other sidecar process has
+    // had. The server names it in the work it gives this process.
+    var process: u64 = 0;
+    while (process == 0) process = std.crypto.random.int(u64);
     protocol.build_ready_frame(
         &ready_payload,
         comptime protocol.registry_checksum(message.Operation),
+        process,
     );
 
     var wire_buf: [8 + payload_size]u8 = undefined;

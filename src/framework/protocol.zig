@@ -191,20 +191,33 @@ pub const CallTag = enum(u8) {
 /// the registry checksum.
 /// Version 6 gave dispatch args a fixed layout (the id, then the body)
 /// and a worker's completion its own CALL, `worker_completion`.
-pub const protocol_version: u16 = 6;
+/// Version 7 gave READY the sidecar process's own id, and a worker's
+/// slot an owner: the process the server gave the worker to.
+pub const protocol_version: u16 = 7;
 
-/// tag(1) + version(2) + registry_checksum(4).
-pub const ready_frame_size = 7;
+/// tag(1) + version(2) + registry_checksum(4) + process(8).
+pub const ready_frame_size = 15;
+
+/// Where a worker slot's header names the sidecar process its CALL is
+/// for (u64, little-endian, as the header's other fields): 0 for none.
+/// The header is `WorkerDispatch.SlotHeader`, which asserts this
+/// offset; the TypeScript sidecar reads it from here.
+pub const worker_slot_owner_offset = 24;
 
 pub const ReadyPayload = struct {
     version: u16,
     registry_checksum: u32,
+    /// The id the sidecar process chose for itself when it started: a
+    /// number no other process has had. The server names it in the
+    /// work it gives that process and no other. 0 is no process.
+    process: u64,
 };
 
-pub fn build_ready_frame(buf: *[ready_frame_size]u8, checksum: u32) void {
+pub fn build_ready_frame(buf: *[ready_frame_size]u8, checksum: u32, process: u64) void {
     buf[0] = @intFromEnum(CallTag.ready);
     std.mem.writeInt(u16, buf[1..3], protocol_version, .big);
     std.mem.writeInt(u32, buf[3..7], checksum, .big);
+    std.mem.writeInt(u64, buf[7..15], process, .big);
 }
 
 pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
@@ -214,11 +227,14 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
     // Another version's frame has another layout. Return the version
     // alone so the server reports the real problem, a version mismatch,
     // rather than an invalid frame.
-    if (version != protocol_version) return .{ .version = version, .registry_checksum = 0 };
+    if (version != protocol_version) {
+        return .{ .version = version, .registry_checksum = 0, .process = 0 };
+    }
     if (frame.len != ready_frame_size) return null;
     return .{
         .version = version,
         .registry_checksum = std.mem.readInt(u32, frame[3..7], .big),
+        .process = std.mem.readInt(u64, frame[7..15], .big),
     };
 }
 
@@ -950,7 +966,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
         "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
         "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
-        "\"worker_queries_max\":{d}", .{
+        "\"worker_queries_max\":{d},\"worker_slot_owner_offset\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -964,6 +980,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         worker_args_max,
         worker_result_max,
         worker_queries_max,
+        worker_slot_owner_offset,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
@@ -1083,11 +1100,15 @@ test "parse rejects truncated frame" {
 
 test "READY frame round-trip" {
     var frame: [ready_frame_size]u8 = undefined;
-    build_ready_frame(&frame, 0xDEADBEEF);
+    build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708);
     try std.testing.expectEqual(@intFromEnum(CallTag.ready), frame[0]);
     const ready = parse_ready_frame(&frame).?;
     try std.testing.expectEqual(protocol_version, ready.version);
     try std.testing.expectEqual(@as(u32, 0xDEADBEEF), ready.registry_checksum);
+    try std.testing.expectEqual(@as(u64, 0x0102030405060708), ready.process);
+    // Big-endian, after the checksum.
+    try std.testing.expectEqual(@as(u8, 0x01), frame[7]);
+    try std.testing.expectEqual(@as(u8, 0x08), frame[14]);
 }
 
 test "READY frame rejects truncated version" {
@@ -1097,7 +1118,7 @@ test "READY frame rejects truncated version" {
 
 test "READY frame rejects wrong length for the current version" {
     var frame: [ready_frame_size + 1]u8 = undefined;
-    build_ready_frame(frame[0..ready_frame_size], 1);
+    build_ready_frame(frame[0..ready_frame_size], 1, 1);
     frame[ready_frame_size] = 0;
     try std.testing.expect(parse_ready_frame(frame[0 .. ready_frame_size - 1]) == null);
     try std.testing.expect(parse_ready_frame(&frame) == null);
@@ -1113,7 +1134,7 @@ test "READY frame from another version reports that version" {
 
 test "READY frame rejects wrong tag" {
     var frame: [ready_frame_size]u8 = undefined;
-    build_ready_frame(&frame, 1);
+    build_ready_frame(&frame, 1, 1);
     frame[0] = @intFromEnum(CallTag.call);
     try std.testing.expect(parse_ready_frame(&frame) == null);
 }

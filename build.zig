@@ -1154,6 +1154,7 @@ fn build_adapter_tests(b: *std.Build, steps: struct { test_adapter: *std.Build.S
         "packages/ts/test/protocol_test.ts",
         "packages/ts/test/route_request_test.ts",
         "packages/ts/test/worker_test.ts",
+        "packages/ts/test/worker_slot_test.ts",
         "packages/ts/test/round_trip_test.ts",
         "packages/ts/test/fuzz_test.ts",
     }) |test_file| {

@@ -160,6 +160,10 @@ const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
+    /// The id this process gives in READY. Its own, and another one
+    /// each time it is restarted as a new process.
+    process: u64,
+
     /// When set, a handle_render RESULT is flagged a failure, as when
     /// the handler threw, and still carries everything a success
     /// would: the writes and the dispatches. A correct sidecar sends
@@ -187,6 +191,9 @@ const SimSidecar = struct {
     /// method and path when the server asks the sidecar to run the
     /// handler's `route`, null when the route was already applied.
     route_seen: ?RouteSeen,
+
+    const process_first: u64 = 0x5100;
+    const process_step: u64 = 0x1_0000;
 
     const RouteDecline = enum {
         never,
@@ -243,6 +250,7 @@ const SimSidecar = struct {
             .route_query_sql = null,
             .handle_result_cut_short = false,
             .handle_fails = false,
+            .process = process_first + slot,
             .dispatch_args_override = null,
             .completion_calls_processed = 0,
             .completion_last = null,
@@ -271,7 +279,7 @@ const SimSidecar = struct {
     /// checksum.
     fn inject_ready_with_checksum(self: *SimSidecar, registry_checksum: u32) void {
         var ready_payload: [protocol.ready_frame_size]u8 = undefined;
-        protocol.build_ready_frame(&ready_payload, registry_checksum);
+        protocol.build_ready_frame(&ready_payload, registry_checksum, self.process);
         var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
         const wire = build_wire_frame(&wire_buf, &ready_payload);
         self.io.inject_bytes(self.slot, wire);
@@ -291,6 +299,7 @@ const SimSidecar = struct {
         assert(!self.enabled);
         assert(!self.io.clients[self.slot].connected);
         self.last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count;
+        self.process += process_step;
     }
 
     /// Process one tick. Scans SHM slots for new CALLs (server_seq
@@ -867,6 +876,14 @@ const TestHarness = struct {
         return h.server.sidecar_channels[1].ready;
     }
 
+    fn standby_closed(h: *TestHarness) bool {
+        return h.server.sidecar_bus.connections[1].state == .closed;
+    }
+
+    fn primary_closed(h: *TestHarness) bool {
+        return h.server.sidecar_bus.connections[0].state == .closed;
+    }
+
     fn sidecar_connected(h: *TestHarness) bool {
         return h.server.sidecar_any_ready();
     }
@@ -1092,6 +1109,28 @@ const TestHarness = struct {
         defer std.posix.close(full);
 
         try std.posix.dup2(full, h.wal.?.fd);
+    }
+
+    /// The sidecar process the worker slot `index` names, 0 for none:
+    /// what a sidecar process reads to know whether a CALL is its own.
+    fn worker_slot_owner(h: *TestHarness, index: u8) u64 {
+        return h.server.worker_dispatch.region.?.slots[index].header.owner;
+    }
+
+    /// No worker slot names any process: nothing for one to run.
+    fn worker_slots_unowned(h: *TestHarness) bool {
+        for (0..h.server.worker_dispatch.entries.len) |index| {
+            if (h.worker_slot_owner(@intCast(index)) != 0) return false;
+        }
+        return true;
+    }
+
+    /// The primary sidecar process ends and another takes its place.
+    fn sidecar_replace(h: *TestHarness) void {
+        h.sidecar.disconnect();
+        h.run_server_until(TestHarness.sidecar_disconnected);
+        h.sidecar.restart_as_new_process();
+        h.connect_sidecar();
     }
 
     fn workers_in_flight_count(h: *TestHarness) u8 {
@@ -3735,6 +3774,227 @@ test "sidecar: a dispatch whose args hold no id is refused → 503" {
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
     try std.testing.expectEqual(wal_op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: a slot names the process its worker is for, and only while the worker runs" {
+    // The server owns a worker's state. A sidecar process runs the
+    // CALL of a slot that names it and nothing else, so what the slot
+    // names is what decides who runs what: one process while the
+    // worker runs, none from the moment its run is over. A process
+    // that starts later finds nothing left over.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.worker_slots_unowned());
+
+    _ = try h.dispatch_worker();
+    const index = h.worker_in_flight_index().?;
+    try std.testing.expectEqual(h.sidecar.process, h.worker_slot_owner(index));
+
+    // The worker answers: withdrawn when the server takes the answer,
+    // before the completion handler has even run.
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_slots_unowned);
+    h.run_until(TestHarness.worker_lifecycle_settled);
+
+    // A new process: nothing to run, and the worker is not sent again.
+    const mark = marks.check("its sidecar process ended while it ran");
+    h.sidecar_replace();
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(h.worker_slots_unowned());
+        try std.testing.expect(!h.worker_in_flight());
+    }
+    try mark.expect_not_hit();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+}
+
+test "worker: one past its deadline is withdrawn too" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    for (0..constants.worker_deadline_ticks - 10) |_| h.tick_all();
+    try std.testing.expect(!h.worker_slots_unowned());
+
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expect(h.worker_slots_unowned());
+    try std.testing.expectEqual(
+        protocol.WorkerOutcome.dead,
+        h.sidecar.completion_last.?.outcome,
+    );
+}
+
+test "worker: its sidecar process ends while it runs; the server runs it again, on the next" {
+    // The server cannot see how far the worker got. It decides: run it
+    // again, on the process that takes the place of the one that
+    // ended, and under a new request id, so that nothing the old
+    // process left behind can be taken for its answer.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    const index_first = h.worker_in_flight_index().?;
+    const request_first = h.server.worker_dispatch.entries[index_first].request_id;
+    const process_first = h.sidecar.process;
+
+    const mark = marks.check("It is run again");
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    try mark.expect_hit();
+
+    // With no process to run it, it waits: pending, in no slot.
+    try std.testing.expect(!h.worker_in_flight());
+    try std.testing.expect(h.worker_slots_unowned());
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    const pending = &h.server.pending_index.entries[0];
+    try std.testing.expect(pending.state == .pending);
+    try std.testing.expectEqual(@as(u8, 1), pending.runs);
+
+    h.sidecar.restart_as_new_process();
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_in_flight);
+    const index = h.worker_in_flight_index().?;
+    try std.testing.expect(h.sidecar.process != process_first);
+    try std.testing.expectEqual(h.sidecar.process, h.worker_slot_owner(index));
+    try std.testing.expect(h.server.worker_dispatch.entries[index].request_id != request_first);
+    try std.testing.expectEqual(@as(u8, 2), h.server.pending_index.entries[0].runs);
+
+    // It answers, and its completion handler runs once.
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(
+        protocol.WorkerOutcome.success,
+        h.sidecar.completion_last.?.outcome,
+    );
+}
+
+test "worker: one whose process ends every time it runs is given up, and its handler told" {
+    // A worker that takes its process down would do so for ever.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    for (1..constants.worker_runs_max) |run| {
+        try std.testing.expectEqual(run, h.server.pending_index.entries[0].runs);
+        h.sidecar_replace();
+        h.run_until(TestHarness.worker_in_flight);
+    }
+    try std.testing.expectEqual(
+        constants.worker_runs_max,
+        h.server.pending_index.entries[0].runs,
+    );
+
+    const mark = marks.check("It is not run again");
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    try mark.expect_hit();
+    try std.testing.expect(!h.worker_in_flight());
+    try std.testing.expect(h.worker_slots_unowned());
+
+    // The next process runs the completion handler, not the worker.
+    h.sidecar.restart_as_new_process();
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(protocol.WorkerOutcome.dead, h.sidecar.completion_last.?.outcome);
+}
+
+test "worker: a second sidecar process changes how much runs, not what runs" {
+    // A worker is given to one process. Another process that is there,
+    // that arrives or that leaves does not run it and does not disturb
+    // it; when its own process ends, the other is given it at once.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    const index = h.worker_in_flight_index().?;
+    const request_first = h.server.worker_dispatch.entries[index].request_id;
+    try std.testing.expectEqual(h.sidecar.process, h.worker_slot_owner(index));
+
+    // A second process arrives, then leaves, then another arrives.
+    const mark_other = marks.check("its sidecar process ended while it ran");
+    h.connect_standby();
+    try std.testing.expect(h.sidecar_b.process != h.sidecar.process);
+    for (0..20) |_| h.tick_all();
+    try std.testing.expectEqual(h.sidecar.process, h.worker_slot_owner(index));
+    h.sidecar_b.disconnect();
+    h.run_server_until(TestHarness.standby_closed);
+    h.sidecar_b.restart_as_new_process();
+    h.connect_standby();
+    try mark_other.expect_not_hit();
+    try std.testing.expectEqual(h.sidecar.process, h.worker_slot_owner(index));
+    try std.testing.expectEqual(
+        request_first,
+        h.server.worker_dispatch.entries[index].request_id,
+    );
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.entries[0].runs);
+
+    // The worker's own process ends: the other one is given the worker.
+    const mark_own = marks.check("It is run again");
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.primary_closed);
+    try mark_own.expect_hit();
+    h.run_until(TestHarness.worker_in_flight);
+    const index_again = h.worker_in_flight_index().?;
+    try std.testing.expectEqual(h.sidecar_b.process, h.worker_slot_owner(index_again));
+    try std.testing.expectEqual(@as(u8, 2), h.server.pending_index.entries[0].runs);
+    // One worker, in one slot, for one process.
+    try std.testing.expectEqual(@as(u8, 1), h.workers_in_flight_count());
+
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar_b.completion_calls_processed);
+}
+
+test "sidecar: a READY with no process id, or another sidecar's, is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+
+    // The second process claims to be the first.
+    h.sidecar_b.process = h.sidecar.process;
+    const mark_same = marks.check("which is none or another sidecar's");
+    h.sidecar_b.connect();
+    h.run_until(TestHarness.standby_accepted);
+    h.sidecar_b.inject_ready();
+    h.run_server_until(TestHarness.standby_closed);
+    try mark_same.expect_hit();
+    try std.testing.expect(!h.server.sidecar_channels[1].ready);
+
+    // And then to be nobody.
+    h.sidecar_b.disconnect();
+    h.sidecar_b.process = 0;
+    const mark_none = marks.check("which is none or another sidecar's");
+    h.sidecar_b.connect();
+    h.run_until(TestHarness.standby_accepted);
+    h.sidecar_b.inject_ready();
+    h.run_server_until(TestHarness.standby_closed);
+    try mark_none.expect_hit();
+    try std.testing.expect(!h.server.sidecar_channels[1].ready);
+
+    // The first is not disturbed.
+    try std.testing.expect(h.server.sidecar_channels[0].ready);
+    try std.testing.expectEqual(h.sidecar.process, h.server.sidecar_channels[0].process);
 }
 
 test "worker: a failed worker still runs its completion handler" {

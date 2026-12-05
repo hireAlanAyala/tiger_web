@@ -101,7 +101,7 @@ fn fuzz_dispatch(
     assert(slot < 8);
     const op: u64 = prng.range_inclusive(u64, 1, 1_000_000);
     const index = prng.range_inclusive(u8, 0, constants.dispatches_per_handle_max - 1);
-    wd.dispatch(slot, "fuzz_worker", "fuzz_args", .{ .op = op, .index = index }, tick);
+    wd.dispatch(slot, "fuzz_worker", "fuzz_args", .{ .op = op, .index = index }, 0xF022, tick);
     slots[slot] = .{ .op = op, .request_id = wd.entries[slot].request_id };
     counters.dispatches_total += 1;
     return 1;

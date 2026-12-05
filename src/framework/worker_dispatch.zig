@@ -23,9 +23,18 @@
 //!     may block on an external API for seconds), no write ordering
 //!     requirement, and the slot is pinned 1:1 to a WAL dispatch entry
 //!     so the server knows which pending dispatch a RESULT completes.
-//!     Lifecycle lives in `Entry.State` on the server side; the wire
-//!     format does not need a `slot_state` byte, so the SlotHeader pads
-//!     it out.
+//!     Lifecycle lives in `Entry.State` on the server side. What the
+//!     slot says is one thing: which sidecar process its CALL is for
+//!     (`SlotHeader.owner`), or that it holds none.
+//!
+//! **The server owns a worker's state; a sidecar process runs what it
+//! is given.** A process runs a CALL only if the slot names it, and the
+//! server takes the name away the moment the worker's run is over
+//! (answered, past its deadline, or its process gone). So a process
+//! that starts later finds nothing left over to run, and two processes
+//! never run one worker. What happens to a worker whose process ended
+//! is the server's decision (`Server.workers_of_ended_process`), not a
+//! consequence of what bytes were left in the slot.
 //!
 //! Multiplexing would force one lifecycle model onto the other — the
 //! HTTP path would pay the cost of Entry.State indirection, or the
@@ -81,10 +90,16 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             response_len: u32 = 0,
             request_crc: u32 = 0,
             response_crc: u32 = 0,
-            _pad: [40]u8 = [_]u8{0} ** 40,
+            /// The sidecar process the CALL in this slot is for: the id
+            /// it gave in READY. 0: there is no CALL to run here.
+            /// Written by the server only, with the CALL and before
+            /// `server_seq`; taken away when the worker's run is over.
+            owner: u64 = 0,
+            _pad: [32]u8 = [_]u8{0} ** 32,
 
             comptime {
                 shm_layout.assert_slot_header_layout(SlotHeader);
+                assert(@offsetOf(SlotHeader, "owner") == protocol.worker_slot_owner_offset);
             }
         };
 
@@ -124,6 +139,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// in the pending index (`dispatch_id`).
             dispatch_op: u64 = 0,
             dispatch_index: u8 = 0,
+            /// The sidecar process the worker was given to
+            /// (`SlotHeader.owner`). Kept after the run is over.
+            owner: u64 = 0,
             dispatched_tick: u32 = 0, // server tick count for deadline
             /// How it ended. `dead`: no answer by the deadline.
             outcome: protocol.WorkerOutcome = .success,
@@ -277,6 +295,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             name: []const u8,
             args: []const u8,
             id: DispatchId,
+            owner: u64,
             tick: u32,
         ) void {
             comptime assert(call_size_max <= slot_data_size);
@@ -290,6 +309,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(name.len <= constants.worker_name_max);
             assert(args.len <= constants.worker_args_max);
             assert(id.valid());
+            assert(owner != 0);
 
             const region = self.region.?;
             var slot = &region.slots[slot_index];
@@ -307,6 +327,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             const len32: u32 = @intCast(payload_len);
             slot.header.request_len = len32;
             slot.header.request_crc = shm_layout.crc_frame(len32, &slot.request);
+            @atomicStore(u64, &slot.header.owner, owner, .release);
 
             // Bump server_seq (release — visible to worker).
             self.server_seqs[slot_index] +%= 1;
@@ -318,6 +339,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 .request_id = self.next_request_id,
                 .dispatch_op = id.op,
                 .dispatch_index = id.index,
+                .owner = owner,
                 .dispatched_tick = tick,
             };
 
@@ -351,7 +373,62 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .query => self.handle_query(entry, slot, frame, @intCast(i), storage),
                     .call, .query_result, .ready => unreachable, // `parse_sidecar_frame`.
                 }
+                if (entry.state != .in_flight) withdraw(slot);
             }
+        }
+
+        /// The worker's run in this slot is over: no process is to run
+        /// what the slot holds. Every way out of `in_flight` passes
+        /// here.
+        ///
+        /// Nothing is asserted of the header here or anywhere: the
+        /// region is memory a sidecar process can write, so what it
+        /// holds is input. What the server gave out is `Entry.owner`.
+        fn withdraw(slot: *SlotPair) void {
+            @atomicStore(u64, &slot.header.owner, 0, .release);
+        }
+
+        /// The first worker that is running in the process `owner`, or
+        /// null. For the server to decide what becomes of each when
+        /// that process has ended: `run_again` or `end_dead`, either of
+        /// which takes it out of this search.
+        pub fn in_flight_owned_by(self: *WorkerDispatch, owner: u64) ?*Entry {
+            assert(owner != 0);
+            for (&self.entries) |*entry| {
+                if (entry.state == .in_flight and entry.owner == owner) return entry;
+            }
+            return null;
+        }
+
+        /// How many workers are running in the process `owner`.
+        pub fn in_flight_count(self: *const WorkerDispatch, owner: u64) u8 {
+            assert(owner != 0);
+            var count: u8 = 0;
+            for (&self.entries) |*entry| {
+                if (entry.state == .in_flight and entry.owner == owner) count += 1;
+            }
+            return count;
+        }
+
+        /// The worker's process ended and the worker is to be run
+        /// again: its slot is given back, and the dispatch is the
+        /// caller's to send out anew.
+        pub fn run_again(self: *WorkerDispatch, entry: *Entry) void {
+            assert(entry.state == .in_flight);
+            withdraw(&self.region.?.slots[self.entry_index(entry)]);
+            self.release(entry);
+        }
+
+        /// The worker's process ended and the worker is not run again:
+        /// it ends as one past its deadline does, with the outcome
+        /// `dead` and no result.
+        pub fn end_dead(self: *WorkerDispatch, entry: *Entry) void {
+            assert(entry.state == .in_flight);
+            assert(entry.deliveries == 0);
+            withdraw(&self.region.?.slots[self.entry_index(entry)]);
+            entry.outcome = .dead;
+            entry.result_len = 0;
+            entry.state = .completed;
         }
 
         /// Validate CRC and bounds on the response area. Returns the frame
@@ -496,10 +573,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             for (&self.entries) |*entry| {
                 if (entry.state != .in_flight) continue;
                 if (current_tick -% entry.dispatched_tick < deadline_ticks) continue;
-                assert(entry.deliveries == 0);
-                entry.outcome = .dead;
-                entry.result_len = 0;
-                entry.state = .completed;
+                self.end_dead(entry);
                 return entry;
             }
             return null;
@@ -550,6 +624,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             var in_flight: u8 = 0;
             var completed: u8 = 0;
             for (&self.entries, 0..) |*entry, i| {
+                if (entry.state == .in_flight) assert(entry.owner != 0);
                 switch (entry.state) {
                     .free => {
                         assert(entry.request_id == 0);
@@ -592,6 +667,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
 const testing = std.testing;
 
+/// The sidecar process these tests give their workers to.
+const test_owner: u64 = 0x51DE;
+
 // Local DummyStorage for tests — can't import fuzz_lib.zig (outside module path).
 const DummyStorage = struct {
     pub const QueryMode = enum { query, query_all };
@@ -632,7 +710,7 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
     defer wd.deinit_test();
 
     const slot: u8 = 0;
-    wd.dispatch(slot, "charge_payment", "test_args", .{ .op = 1, .index = 0 }, 100);
+    wd.dispatch(slot, "charge_payment", "test_args", .{ .op = 1, .index = 0 }, test_owner, 100);
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[slot].state);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].request_id);
@@ -654,7 +732,7 @@ test "WorkerDispatch: poll detects completion" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    wd.dispatch(0, "process_image", "", .{ .op = 5, .index = 0 }, 200);
+    wd.dispatch(0, "process_image", "", .{ .op = 5, .index = 0 }, test_owner, 200);
 
     // Simulate sidecar writing a RESULT.
     simulate_result(&wd, 0, 1, .success, "result_data_123");
@@ -677,7 +755,7 @@ test "WorkerDispatch: take_completed returns entry" {
     // No completed entries yet.
     try testing.expect(wd.take_completed() == null);
 
-    wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, 300);
+    wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, test_owner, 300);
     simulate_result(&wd, 0, 1, .success, "done");
     wd.poll_completions(&DummyStorage{});
 
@@ -695,7 +773,7 @@ test "WorkerDispatch: failure result" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    wd.dispatch(0, "flaky_worker", "", .{ .op = 15, .index = 0 }, 400);
+    wd.dispatch(0, "flaky_worker", "", .{ .op = 15, .index = 0 }, test_owner, 400);
     simulate_result(&wd, 0, 1, .failure, "error: timeout");
     wd.poll_completions(&DummyStorage{});
 
@@ -711,7 +789,7 @@ test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answ
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    wd.dispatch(0, "slow_worker", "", .{ .op = 20, .index = 0 }, 100);
+    wd.dispatch(0, "slow_worker", "", .{ .op = 20, .index = 0 }, test_owner, 100);
 
     // Not past deadline yet.
     try testing.expect(wd.expire_past_deadline(3099, 3000) == null);
@@ -787,7 +865,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     const storage = CountingStorage{ .calls = &calls };
     const slot = &wd.region.?.slots[0];
 
-    wd.dispatch(0, "asks_a_lot", "", .{ .op = 30, .index = 0 }, 100);
+    wd.dispatch(0, "asks_a_lot", "", .{ .op = 30, .index = 0 }, test_owner, 100);
     const request_id = wd.entries[0].request_id;
 
     for (0..constants.worker_queries_max) |query| {
@@ -832,8 +910,8 @@ test "WorkerDispatch: invariants" {
 
     wd.invariants();
 
-    wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, 10);
-    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, 20);
+    wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, test_owner, 10);
+    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, test_owner, 20);
     wd.invariants();
 
     simulate_result(&wd, 0, 1, .success, "");

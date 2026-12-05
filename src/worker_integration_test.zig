@@ -79,6 +79,9 @@ fn build_dispatch(name: []const u8, args: []const u8) struct { data: [256]u8, le
     return .{ .data = buf, .len = pos };
 }
 
+/// The sidecar process these tests give their workers to.
+const test_owner: u64 = 0x51DE;
+
 test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pending resolved" {
     cleanup_wal();
     defer cleanup_wal();
@@ -131,6 +134,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         pd_mut.name[0..pd_mut.name_len],
         pd_mut.args[0..pd_mut.args_len],
         dispatch_id,
+        test_owner,
         100, // tick
     );
     pd_mut.state = .in_flight;
@@ -224,7 +228,8 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
 
     const slot = worker_dispatch.acquire_slot().?;
     const pd_mut = pending.find_mut(dispatch_id).?;
-    worker_dispatch.dispatch(slot, pd_mut.name[0..pd_mut.name_len], "", dispatch_id, 100);
+    const name = pd_mut.name[0..pd_mut.name_len];
+    worker_dispatch.dispatch(slot, name, "", dispatch_id, test_owner, 100);
     pd_mut.state = .in_flight;
 
     // No RESULT: past the deadline the dispatch ends as dead, and

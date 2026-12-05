@@ -821,6 +821,10 @@ const package_files = .{
     .{ "node_modules/tigerweb-node/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
     .{ "node_modules/tigerweb-node/src/worker.ts", @embedFile("packages/ts/src/worker.ts") },
     .{
+        "node_modules/tigerweb-node/src/worker_slot.ts",
+        @embedFile("packages/ts/src/worker_slot.ts"),
+    },
+    .{
         "node_modules/tigerweb-node/src/route_request.ts",
         @embedFile("packages/ts/src/route_request.ts"),
     },

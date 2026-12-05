@@ -48,6 +48,11 @@ const Trace = @import("../trace.zig");
 /// ready channel carries everything and any other is a standby.
 const SidecarChannel = struct {
     ready: bool = false,
+    /// The sidecar process on this connection, by the id it gave in
+    /// READY; 0 while not ready. A worker is given to a process by
+    /// this id, and the id is what tells the server which workers a
+    /// connection that closed took with it.
+    process: u64 = 0,
 };
 
 /// The server orchestrator, parameterized on the App, IO, and Storage types.
@@ -3716,11 +3721,34 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.sidecar_bus.terminate_connection(connection_index);
                 return;
             }
-            server.sidecar_channels[connection_index].ready = true;
+            // The id is how the server tells its sidecar processes
+            // apart. One that is no id, or another's, would have two
+            // processes answer to one name.
+            if (!server.sidecar_process_distinct(ready.process)) {
+                log.mark.warn("sidecar: slot {d} gave the process id 0x{x}, which is none " ++
+                    "or another sidecar's. Refusing to pair", .{
+                    connection_index,
+                    ready.process,
+                });
+                server.sidecar_bus.terminate_connection(connection_index);
+                return;
+            }
+            server.sidecar_channels[connection_index] = .{
+                .ready = true,
+                .process = ready.process,
+            };
             log.info(
-                "sidecar: slot {d} ready (version={d}, registry=0x{x:0>8})",
-                .{ connection_index, ready.version, ready.registry_checksum },
+                "sidecar: slot {d} ready (version={d}, registry=0x{x:0>8}, process=0x{x})",
+                .{ connection_index, ready.version, ready.registry_checksum, ready.process },
             );
+        }
+
+        fn sidecar_process_distinct(server: *const Server, process: u64) bool {
+            if (process == 0) return false;
+            for (&server.sidecar_channels) |*channel| {
+                if (channel.process == process) return false;
+            }
+            return true;
         }
 
         /// Called when the sidecar bus connection closes.
@@ -3753,7 +3781,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .{ connection_index, @tagName(reason) },
             );
 
-            server.sidecar_channels[connection_index].ready = false;
+            const process_ended = server.sidecar_channels[connection_index].process;
+            server.sidecar_channels[connection_index] = .{};
+            // A connection that closed before READY had no work.
+            if (process_ended != 0) server.workers_of_ended_process(process_ended);
 
             // Slot-based recovery. Walks pipeline_slots looking for
             // slots whose acquired channel matches the closing one.
@@ -3780,6 +3811,67 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     => unreachable, // inline stages — never persisted across the close callback
                 }
             }
+        }
+
+        /// The sidecar process `process` is gone. Each worker that was
+        /// running in it was cut off somewhere the server cannot see:
+        /// before its call to another service, after it, or in the
+        /// middle. The decision is made here, for each, and written to
+        /// the log: run it again on another process (a worker has to
+        /// be safe to run twice), or, once it has been run
+        /// `worker_runs_max` times, end it as dead and tell its
+        /// completion handler.
+        ///
+        /// A worker that had answered is not touched: the server holds
+        /// its result, and it is not run again.
+        fn workers_of_ended_process(server: *Server, process: u64) void {
+            assert(server.sidecar_bus_wired);
+            assert(process != 0);
+            while (server.worker_dispatch.in_flight_owned_by(process)) |entry| {
+                const dispatch_id = entry.dispatch_id();
+                // Pair: a worker is sent out from its pending entry,
+                // which stays until its completion commits.
+                const pending = server.pending_index.find_mut(dispatch_id).?;
+                assert(pending.state == .in_flight);
+                assert(pending.runs >= 1);
+                assert(pending.runs <= constants.worker_runs_max);
+
+                if (pending.runs < constants.worker_runs_max) {
+                    log.mark.warn("worker op={d} index={d}: its sidecar process ended while " ++
+                        "it ran (run {d} of {d}). It is run again", .{
+                        dispatch_id.op,
+                        dispatch_id.index,
+                        pending.runs,
+                        constants.worker_runs_max,
+                    });
+                    server.worker_dispatch.run_again(entry);
+                    pending.state = .pending;
+                } else {
+                    log.mark.warn("worker op={d} index={d}: its sidecar process ended while " ++
+                        "it ran, {d} times. It is not run again: its completion handler " ++
+                        "is told", .{ dispatch_id.op, dispatch_id.index, pending.runs });
+                    server.worker_dispatch.end_dead(entry);
+                }
+            }
+        }
+
+        /// The sidecar process to give the next worker to: the ready
+        /// one with the fewest workers running. Null when none is
+        /// ready. How many processes there are decides how much runs at
+        /// once, and nothing else: a worker is given to exactly one.
+        fn worker_channel(server: *const Server) ?*const SidecarChannel {
+            var best: ?*const SidecarChannel = null;
+            var best_count: u8 = std.math.maxInt(u8);
+            for (&server.sidecar_channels) |*channel| {
+                if (!channel.ready) continue;
+                assert(channel.process != 0);
+                const count = server.worker_dispatch.in_flight_count(channel.process);
+                if (count < best_count) {
+                    best = channel;
+                    best_count = count;
+                }
+            }
+            return best;
         }
 
         /// Terminate a specific sidecar bus connection. on_close will
@@ -3826,6 +3918,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Scan pending index for unresolved dispatches and send CALLs.
         /// Stops when no more pending entries or all SHM slots are full (backpressure).
+        /// Each CALL is for one sidecar process; with none ready the
+        /// dispatches wait, pending, for one.
         fn dispatch_pending_workers(server: *Server) void {
             // Reachability: gated by `sidecar_bus_wired` in tick.
             assert(server.sidecar_bus_wired);
@@ -3835,15 +3929,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (pd_entry.state != .pending) continue;
                 assert(pd_entry.id.valid());
 
+                const channel = server.worker_channel() orelse return;
                 const slot = server.worker_dispatch.acquire_slot() orelse return; // backpressure
+                assert(pd_entry.runs < constants.worker_runs_max);
                 server.worker_dispatch.dispatch(
                     slot,
                     pd_entry.name[0..pd_entry.name_len],
                     pd_entry.args[0..pd_entry.args_len],
                     pd_entry.id,
+                    channel.process,
                     server.tick_count,
                 );
                 pd_entry.state = .in_flight;
+                pd_entry.runs += 1;
             }
         }
 

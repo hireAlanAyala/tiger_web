@@ -99,8 +99,13 @@ to the handler.
 
 - **A worker can run more than once.** If the server stops after the
   worker called the payment service and before its result was saved,
-  the worker runs again at the next start. Make the call it makes safe
-  to repeat: pass the id as the idempotency key, as above.
+  the worker runs again at the next start. If the process running your
+  code stops while a worker is running (a crash, or `tiger-web dev`
+  reloading your change), the server gives that worker to the new
+  process: up to three runs in all, then it counts as failed. Make the
+  call it makes safe to repeat: pass the id as the idempotency key, as
+  above. A worker that had finished is never run again because that
+  process restarted.
 - **The handler can run more than once too**, with the same result.
   Write so that the second time changes nothing (`WHERE id = ?1 AND
   payment_status != 'paid'`).

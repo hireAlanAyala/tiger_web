@@ -275,6 +275,16 @@ pub const worker_queries_max: u8 = protocol.worker_queries_max;
 /// is ordinary, a handler that fails three times running is broken.
 pub const worker_completion_deliveries_max: u8 = 3;
 
+/// How many times a worker is run when the sidecar process running it
+/// ends before it answers. The server cannot know how far it got, so
+/// it runs it again on the next process (a worker has to be safe to
+/// run twice: `docs/guide/workers.md`). Bounded, because a worker that
+/// takes its process down with it would do so for ever: after this
+/// many runs the dispatch ends as dead and its completion handler is
+/// told. Three, as `worker_completion_deliveries_max`: one process
+/// that dies is ordinary, three in a row is the worker's doing.
+pub const worker_runs_max: u8 = 3;
+
 /// Worker deadline in milliseconds. Documented in ms; ticks derived.
 pub const worker_deadline_ms: u32 = 30_000;
 pub const worker_deadline_ticks: u32 = worker_deadline_ms / tick_ms;
@@ -282,6 +292,7 @@ pub const worker_deadline_ticks: u32 = worker_deadline_ms / tick_ms;
 comptime {
     assert(in_flight_workers_max >= 1);
     assert(worker_completion_deliveries_max >= 1);
+    assert(worker_runs_max >= 1);
     assert(in_flight_workers_max <= 64); // bounded — static allocation
     assert(worker_name_max >= 1);
     assert(worker_name_max <= 128);

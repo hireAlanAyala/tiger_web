@@ -20,6 +20,7 @@
 // Accepted trade-off for TypeScript language support.
 
 import net from "node:net";
+import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { ShmClient } from "./shm_client.ts";
 import {
@@ -34,6 +35,18 @@ import {
   worker_result_max, worker_queries_max, sql_max,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
+import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
+
+/// This process, to the server: a number no other sidecar process has
+/// had, sent in READY. The server names it in the work it gives this
+/// process (worker_slot.ts), so a process that takes this one's place
+/// is given nothing that was this one's unless the server says so.
+const processId: bigint = (() => {
+  for (;;) {
+    const id = randomBytes(8).readBigUInt64BE();
+    if (id !== 0n) return id;
+  }
+})();
 
 // Native addon must use require (Node.js doesn't support import for .node files).
 // Platform detection follows TB's index.ts pattern — same as shm_client.ts.
@@ -139,12 +152,13 @@ console.log(`[shm] connected to ${shmName}`);
 // control channel (liveness detection, version negotiation).
 if (socketPath) {
   const sock = net.createConnection(socketPath, () => {
-    // READY frame: [tag=0x20][version: u16 BE][registry_checksum: u32 BE].
+    // READY frame: [tag=0x20][version: u16 BE][registry_checksum: u32 BE]
+    // [process: u64 BE].
     // The checksum is computed from the OperationValues this sidecar
     // dispatches with, not copied from a file, so it cannot go stale
     // relative to what actually runs.
     const payload = Buffer.alloc(ready_frame_size);
-    buildReadyFrame(payload, registryChecksum(OperationValues));
+    buildReadyFrame(payload, registryChecksum(OperationValues), processId);
 
     // Wire frame: [len: u32 BE][crc32: u32 LE][payload]
     // Note: the control socket frame uses a BE length prefix, while the
@@ -772,22 +786,14 @@ if (workerFns && Object.keys(workerFns).length > 0) {
         if (serverSeq <= wLastSeqs[i]) continue;
         wLastSeqs[i] = serverSeq;
 
-        // Read request.
-        const reqLen = workerBuf.readUInt32LE(hdr + 8); // request_len
-        if (reqLen === 0 || reqLen > FRAME_MAX) continue;
-        const reqOffset = hdr + WSLOT_HDR;
-        const reqData = workerBuf.subarray(reqOffset, reqOffset + reqLen);
-
-        // Parse CALL: [tag:1][request_id:8 BE][name_len:2 BE][name][args]
-        // The request region's layout: one frame format for both.
-        if (reqData.length < WORKER_CALL_HEADER) continue;
-        if (reqData[0] !== 0x10) continue; // not a CALL tag
-        const requestId = reqData.readBigUInt64BE(1);
-        const nameLen = reqData.readUInt16BE(9);
-        if (WORKER_CALL_HEADER + nameLen > reqData.length) continue;
-        const name = _decoder.decode(
-          reqData.subarray(WORKER_CALL_HEADER, WORKER_CALL_HEADER + nameLen));
-        const argsRaw = reqData.subarray(WORKER_CALL_HEADER + nameLen);
+        // Is the CALL here this process's to run? (worker_slot.ts)
+        const call = workerCallOwned(workerBuf, hdr, workerFrameMax, processId);
+        if (call === null) continue;
+        const requestId = call.requestId;
+        const name = _decoder.decode(call.name);
+        // A copy: the worker runs on after this turn, and the slot's
+        // bytes are the server's to write over.
+        const argsRaw = Buffer.from(call.args);
 
         // Look up worker function.
         const wf = wFns[name];
@@ -890,7 +896,7 @@ function workerSlotHolds(buf: Buffer, slotHdr: number, requestId: bigint): boole
 }
 
 /// Write RESULT to worker SHM slot. Must follow the same write ordering
-/// as the C addon's pollDispatch: data → len → CRC → state → seq.
+/// as the C addon's pollDispatch: data → len → CRC → seq.
 /// INVARIANT: CRC is computed OVER the final data. If this function is
 /// interrupted (process killed), either CRC mismatches (partial write
 /// detected) or sidecar_seq isn't bumped (server never reads it). Safe.
@@ -921,12 +927,8 @@ function writeWorkerResult(buf: Buffer, slot: number, regionHdr: number, slotPai
   const crcVal = crcFrame(pos, buf.subarray(respOffset, respOffset + pos));
   buf.writeUInt32LE(crcVal, hdr + 20); // response_crc
 
-  // Step 4: Set slot_state = result_written.
-  buf[hdr + 24] = 2; // SlotState.result_written
-
-  // Step 5: Bump sidecar_seq (must be LAST — server reads this to detect response).
-  const curSeq = buf.readUInt32LE(hdr + 4);
-  buf.writeUInt32LE(curSeq + 1, hdr + 4);
+  // Step 4: sidecar_seq (must be LAST — server reads this to detect response).
+  workerSlotAnswered(buf, hdr);
   // No futex_wake: server polls sidecar_seq in tick loop.
 }
 
@@ -978,13 +980,13 @@ async function workerQuery(
   buf.writeUInt32LE(queryLen, hdr + 12); // response_len.
   const crcVal = crcFrame(queryLen, buf.subarray(respOffset, respOffset + queryLen));
   buf.writeUInt32LE(crcVal, hdr + 20); // response_crc.
-  const curSeq = buf.readUInt32LE(hdr + 4);
-  buf.writeUInt32LE(curSeq + 1, hdr + 4);
+  // The server answers by raising server_seq, and may have done so
+  // by the time the line after this one runs: read what it is first.
+  const expectedServerSeq = workerSlotAnswered(buf, hdr) + 1;
   // No futex_wake: server polls sidecar_seq in tick loop.
 
   // Poll for QUERY_RESULT in the request area.
   const reqOffset = hdr + 64; // request area starts after slot header.
-  const expectedServerSeq = buf.readUInt32LE(hdr) + 1; // server will bump server_seq.
   return new Promise<any>((resolve, reject) => {
     const poll = () => {
       const serverSeq = buf.readUInt32LE(hdr); // server_seq.

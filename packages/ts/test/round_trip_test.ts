@@ -114,12 +114,16 @@ let passed = 0;
   assert(ready_frame_size === primitives.constants.ready_frame_size, "ready_frame_size");
 
   const buf = new Uint8Array(16);
-  const len = buildReadyFrame(buf, 0xDEADBEEF);
+  const len = buildReadyFrame(buf, 0xDEADBEEF, 0x0102030405060708n);
   assert(len === ready_frame_size, "READY frame length");
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
   assert(dv.getUint16(1, false) === protocol_version, "READY version");
   assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
+  assert(dv.getBigUint64(7, false) === 0x0102030405060708n, "READY process id");
+  let refused = false;
+  try { buildReadyFrame(buf, 1, 0n); } catch { refused = true; }
+  assert(refused, "READY refuses the process id 0");
 
   passed++;
   console.log("  READY frame build: OK");

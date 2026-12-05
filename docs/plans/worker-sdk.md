@@ -23,7 +23,7 @@ test before its fix.
 | I | ✅ fixed (step 3). If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
 | J | ✅ fixed (step 4). Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
-| L | (Fixed in step 7: a worker the server gave up on no longer writes into a slot that has moved on to another worker. A window remains between its check and its write; closing it needs the server to wait for the sidecar before it reuses a slot.) Still open: a restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
+| L | (Fixed in step 7: a worker the server gave up on no longer writes into a slot that has moved on to another worker. A window remains between its check and its write; closing it needs the server to wait for the sidecar before it reuses a slot.) Fixed 2026-12-05: a restarted sidecar ran the last worker of every slot again, and abandoned one that was running. A slot now names the process its CALL is for, and the server decides what happens to a worker whose process ended (`decision-worker-architecture.md`, "The server owns which worker runs where"; `protocol_version` 7). | `worker_dispatch.zig`, `sidecar.ts` worker client |
 
 ## Steps
 
@@ -193,9 +193,9 @@ Carried over from `project-compile.md` when it was closed:
     far the database has committed, written with each commit.
   - A dispatch whose COMMIT failed is in the log and runs for a row
     that does not exist. The same record resolves it.
-  - A restarted sidecar runs the last worker of every slot again (L):
-    the server never withdraws a worker CALL that has ended, as it does
-    a request's.
+  - ✅ done: a restarted sidecar ran the last worker of every slot
+    again (L). The run-again limit (`worker_runs_max`, 3) is a choice
+    the owner has not yet confirmed.
 - **Sixteen dispatches waiting at once** (`in_flight_workers_max`). The
   seventeenth is a 503 for the request that made it. Reasoned, not
   measured; revisit with step 8's example under load.

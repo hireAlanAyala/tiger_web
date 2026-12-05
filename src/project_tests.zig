@@ -162,6 +162,11 @@ const stamp_request_source =
 /// back exactly what a completion handler receives: the id, the
 /// worker's result, and whether the worker failed.
 ///
+/// Every run of the worker leaves a line in `worker-runs.log`, as a
+/// worker that calls another service leaves its call there: what the
+/// test counts to know how often a worker really ran. In the mode
+/// `slow` the worker waits four seconds after its query.
+///
 /// In the mode `types` the worker runs a query that cannot work, which
 /// has to throw, passes a boolean and a fraction as parameters, and
 /// asks for one query more than a worker has; its handler writes a
@@ -170,9 +175,11 @@ const stamp_item_source =
     \\import type {
     \\  CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb,
     \\} from "tigerweb-node";
+    \\import { appendFileSync } from "node:fs";
     \\
     \\// [worker] .stamp_item
     \\export async function stamp_item(ctx: WorkerContext, db: ReadDb) {
+    \\  appendFileSync("worker-runs.log", `${ctx.body.mode || "stamp"}\n`);
     \\  if (ctx.body.mode === "fail") throw new Error("stamp refused");
     \\  if (ctx.body.mode === "types") {
     \\    let threw = "no-error";
@@ -193,6 +200,7 @@ const stamp_item_source =
     \\    return { name: `${threw}:${row.flag}:${row.ratio}:${last}`, types: true };
     \\  }
     \\  const item = await db.query("SELECT name FROM items WHERE id = ?1", ctx.id);
+    \\  if (ctx.body.mode === "slow") await new Promise((resolve) => setTimeout(resolve, 4000));
     \\  return { name: item.name + ctx.body.suffix };
     \\}
     \\
@@ -493,6 +501,127 @@ test "scaffolded project: dev reloads an edited handler and rebuilds for a new o
     try std.testing.expect(std.mem.indexOf(u8, log_text, "server rebuilt") != null);
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
     try std.testing.expect(std.mem.indexOf(u8, log_text, "[server]  exited") == null);
+}
+
+test "scaffolded project: a sidecar restart reruns a running worker, not a finished one" {
+    // The server owns what a worker's state is; a sidecar process only
+    // runs what it is given. So when the process is replaced (here by
+    // `dev`, after a handler was edited):
+    //   - a worker that finished is not run again. Its effect outside
+    //     the database would happen twice, for nothing;
+    //   - a worker that was running is run again by the new process,
+    //     by the server's decision, and completes.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    const created = try dev.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
+    );
+    try std.testing.expectEqual(std.http.Status.ok, created.status);
+
+    // One worker runs and finishes.
+    const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
+    try std.testing.expectEqual(std.http.Status.ok, stamped.status);
+    try dev.wait_until_body(.GET, "/", "-stamped&quot;}");
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
+
+    // A second is started and is still running when the sidecar is
+    // replaced. It stamps the name the first one left, which is JSON
+    // by now: its own stamp follows that JSON's closing brace.
+    const slow_done = "}-stamped&quot;}";
+    const slow = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"slow\"}";
+    const slow_response = try dev.request(.POST, "/stamp", slow);
+    try std.testing.expectEqual(std.http.Status.ok, slow_response.status);
+    try worker_runs_wait(shell, dir, "slow", 1);
+
+    // A third runs beside it and finishes, without a query: its slot
+    // is left holding its CALL, whole, as the process that takes over
+    // finds it.
+    const other_id = "00000000000000000000000000000b0b";
+    const other = try dev.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ other_id ++ "\",\"name\":\"other\"}",
+    );
+    try std.testing.expectEqual(std.http.Status.ok, other.status);
+    const failing = "{\"id\":\"" ++ other_id ++ "\",\"mode\":\"fail\"}";
+    const failing_response = try dev.request(.POST, "/stamp", failing);
+    try std.testing.expectEqual(std.http.Status.ok, failing_response.status);
+    try dev.wait_until_body(.GET, "/", "failed:");
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
+
+    try handler_edit(shell, dir, "src/list_items.ts", "No items yet", "Nothing here yet");
+    try dev.wait_until_log_count("[shm] polling started", 2);
+    try dev.wait_until_body(.GET, "/", slow_done);
+
+    // The finished ones ran once; the interrupted one, twice.
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
+    try std.testing.expectEqual(@as(u32, 2), try worker_runs_count(shell, dir, "slow"));
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
+
+    // And a restart with nothing running reruns nothing.
+    try handler_edit(shell, dir, "src/list_items.ts", "Nothing here yet", "Empty");
+    try dev.wait_until_log_count("[shm] polling started", 3);
+    try dev.wait_until_body(.GET, "/", slow_done);
+    std.time.sleep(sidecar_settle_ms * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
+    try std.testing.expectEqual(@as(u32, 2), try worker_runs_count(shell, dir, "slow"));
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
+}
+
+/// Replace `before` by `after` in a handler file of the project.
+fn handler_edit(
+    shell: *Shell,
+    dir: std.fs.Dir,
+    path: []const u8,
+    before: []const u8,
+    after: []const u8,
+) !void {
+    const arena = shell.arena.allocator();
+    const source = try dir.readFileAlloc(arena, path, 64 * 1024);
+    const edited = try std.mem.replaceOwned(u8, arena, source, before, after);
+    assert(!std.mem.eql(u8, source, edited));
+    try dir.writeFile(.{ .sub_path = path, .data = edited });
+}
+
+/// How many times the fixture's worker ran in `mode`: its lines in
+/// `worker-runs.log`.
+fn worker_runs_count(shell: *Shell, dir: std.fs.Dir, mode: []const u8) !u32 {
+    const arena = shell.arena.allocator();
+    const text = dir.readFileAlloc(arena, "worker-runs.log", 64 * 1024) catch |err|
+        switch (err) {
+            error.FileNotFound => return 0,
+            else => return err,
+        };
+    var count: u32 = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, mode)) count += 1;
+    }
+    return count;
+}
+
+fn worker_runs_wait(shell: *Shell, dir: std.fs.Dir, mode: []const u8, count: u32) !void {
+    for (0..ready_poll_count_max) |_| {
+        if (try worker_runs_count(shell, dir, mode) >= count) return;
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    }
+    return error.WorkerNeverRan;
 }
 
 test "scaffolded project: the CLI passes the server's commands on to the built server" {

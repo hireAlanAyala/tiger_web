@@ -126,19 +126,27 @@ export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: numbe
 
 `;
 
-out += `/** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE] */
-export function buildReadyFrame(buf: Uint8Array, registryChecksumValue: number): number {
+out += `/** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE] */
+export function buildReadyFrame(
+  buf: Uint8Array, registryChecksumValue: number, processId: bigint,
+): number {
   if (buf.length < ready_frame_size) {
     throw new RangeError(\`READY frame requires \${ready_frame_size} bytes\`);
   }
   if ((registryChecksumValue >>> 0) !== registryChecksumValue) {
     throw new RangeError(\`READY registry checksum must be a u32, got \${registryChecksumValue}\`);
   }
+  // The process's own id: the server names it in the work it gives
+  // this process. 0 is no process.
+  if (processId <= 0n || processId > 0xffff_ffff_ffff_ffffn) {
+    throw new RangeError(\`READY process id must be a non-zero u64, got \${processId}\`);
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.ready; pos += 1;
   dv.setUint16(pos, protocol_version, false); pos += 2;
   dv.setUint32(pos, registryChecksumValue, false); pos += 4;
+  dv.setBigUint64(pos, processId, false); pos += 8;
   return pos;
 }
 

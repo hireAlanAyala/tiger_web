@@ -41,6 +41,10 @@ pub const PendingDispatch = struct {
     args_len: u16, // length of args
     dispatched_at: i64, // timestamp from WAL entry
     state: State,
+    /// How many times its worker has been started by this server
+    /// process (`constants.worker_runs_max`). Not in the log: a server
+    /// that restarts counts again.
+    runs: u8 = 0,
 
     pub const State = enum(u8) {
         pending = 0, // dispatch recorded, no completion

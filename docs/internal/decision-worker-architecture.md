@@ -16,15 +16,50 @@ writer — mutable tables can be corrupted with `sqlite3`. Dispatch
 entries are recorded atomically with handler SQL writes. Pending
 index is rebuilt from WAL on recovery.
 
-**A worker is not retried.** Automatic retries add hidden state and
-hide failures. Every dispatch ends once: the worker returned, it threw,
-or it missed its deadline (`worker_deadline_ms`), and in each case its
-completion handler runs and is told which (`ctx.worker_failed`). What
-is tried again is only the delivery of a result the server already
-holds: a completion handler that did not commit is given it again, up
-to `worker_completion_deliveries_max` times, and then the dispatch is
-recorded dead. A restart runs again every worker whose completion is
-not in the log.
+**A worker that answered is not retried.** Automatic retries add
+hidden state and hide failures. Every dispatch ends once: the worker
+returned, it threw, or it missed its deadline (`worker_deadline_ms`),
+and in each case its completion handler runs and is told which
+(`ctx.worker_failed`). What is tried again is the delivery of a result
+the server already holds: a completion handler that did not commit is
+given it again, up to `worker_completion_deliveries_max` times, and
+then the dispatch is recorded dead. A restart of the server runs again
+every worker whose completion is not in the log.
+
+**The server owns which worker runs where.** A sidecar process is
+somewhere to run a worker; it decides nothing. Each process gives
+itself an id (random, 64 bits, never 0) and sends it in READY; the
+server refuses a process whose id is 0 or another's. A slot of the
+worker region names the process its CALL is for (`SlotHeader.owner`),
+written with the CALL and taken away on every way out of `in_flight`:
+answered, past its deadline, its process gone. A process runs the CALL
+of a slot that names it and whose checksum holds, and nothing else
+(`packages/ts/src/worker_slot.ts`). What follows:
+
+| What happens | What the server does |
+|---|---|
+| A sidecar process with nothing running is replaced | Nothing. No slot names the new process |
+| A worker finished, then its process is replaced | Nothing. Its slot names no process |
+| A process ends while a worker runs in it | The server cannot know how far the worker got. It decides: the worker is given to a ready process again, up to `worker_runs_max` (3) runs in all, each with a whole deadline; after that it ends as a failed worker and its completion handler is told |
+| A second sidecar process starts | Nothing changes for any worker. Each is given to one process, the ready one with the fewest running |
+| A worker runs past its deadline | Its slot stops naming its process; its completion handler is told it failed |
+
+So how many sidecar processes there are decides how much runs at once,
+and nothing about what runs or how often. The run count
+(`PendingDispatch.runs`) is the server's memory, not the log's: a
+server restart starts it again, as it starts the worker again.
+
+The slot header is memory a sidecar can write, so the server asserts
+nothing of it; what it gave out is its own (`Entry.owner`). And a
+process answers a frame by setting `sidecar_seq` to that frame's
+`server_seq`, not by adding one: a process that died between a frame
+and its answer would otherwise leave the next one a count behind for
+good (found by `test-project`'s restart test, 2026-12-05).
+
+The request region does not have this yet: two sidecar processes both
+compute the answer to a request's CALL (`todo.md`). A handler has no
+effects of its own and the server applies its writes once, so nothing
+is done twice, but it is the same shape and wants the same fix.
 
 **Separate SHM region.** Request handling (data plane) is bounded
 latency. Worker dispatch (control plane) is unbounded latency. Mixing
