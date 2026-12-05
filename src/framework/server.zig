@@ -336,6 +336,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         connections: []Connection,
         connections_used: u32,
+        /// The limit is a bound, not a fault: clients beyond it wait in
+        /// the kernel's listen queue until a connection closes. It is
+        /// said once so that an operator can know the limit was met.
+        connections_limit_logged: bool = false,
 
         /// TB pattern: suspended connections queue. Connections with
         /// a complete request that couldn't be dispatched (no free
@@ -2056,6 +2060,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 conn.on_accept(accepted_fd);
                 server.connections_used += 1;
                 log.debug("accepted connection fd={d}", .{accepted_fd});
+            }
+            assert(server.connections_used == server.connections.len);
+            if (!server.connections_limit_logged) {
+                server.connections_limit_logged = true;
+                log.warn(
+                    "maybe_accept: connection limit reached: {d} open. " ++
+                        "Further clients wait until one closes (logged once)",
+                    .{server.connections_used},
+                );
             }
         }
 

@@ -161,3 +161,105 @@ test "start: a database that is not a file is refused" {
     try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
     try std.testing.expect(std.mem.indexOf(u8, result.stderr, "write-ahead log") != null);
 }
+
+test "start: at the connection limit the next client waits, and the log says so once" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const arena = shell.arena.allocator();
+
+    // The server's connection limit (`constants.connections_max`). This
+    // binary holds no code of the server, so the number is repeated; if
+    // the limit changes this test fails at "the log never said so".
+    const connections_max = 128;
+
+    var random_bytes: [4]u8 = undefined;
+    std.crypto.random.bytes(&random_bytes);
+    const base = try shell.fmt(
+        "./.zig-cache/tmp/tiger-web-int-limit-{s}",
+        .{&std.fmt.bytesToHex(random_bytes, .lower)},
+    );
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    defer inline for (.{ ".db", ".db-wal", ".db-shm", ".db.wal", ".port", ".log" }) |suffix| {
+        std.fs.cwd().deleteFile(shell.fmt("{s}{s}", .{ base, suffix }) catch "") catch {};
+    };
+
+    const log_path = try shell.fmt("{s}.log", .{base});
+    const port_path = try shell.fmt("{s}.port", .{base});
+
+    // The port is the first line of stdout; the log goes to a file so
+    // that it can be read while the server runs.
+    var child = std.process.Child.init(&.{
+        "sh",                                                                  "-c",
+        "exec \"$0\" start --port=0 --db=\"$1.db\" >\"$1.port\" 2>\"$1.log\"", tiger_web,
+        base,
+    }, arena);
+    child.stdin_behavior = .Ignore;
+    try child.spawn();
+    defer {
+        _ = std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+        _ = child.wait() catch {};
+    }
+
+    const port = for (0..500) |_| {
+        const text = std.fs.cwd().readFileAlloc(arena, port_path, 16) catch "";
+        if (std.mem.indexOfScalar(u8, text, '\n')) |line_end| {
+            break try std.fmt.parseInt(u16, text[0..line_end], 10);
+        }
+        std.time.sleep(10 * std.time.ns_per_ms);
+    } else return error.ServerNeverListened;
+    const address = try std.net.Address.parseIp4("127.0.0.1", port);
+
+    var streams: [connections_max]std.net.Stream = undefined;
+    var streams_open: usize = 0;
+    defer for (streams[0..streams_open]) |stream| stream.close();
+
+    for (&streams) |*stream| {
+        stream.* = try std.net.tcpConnectToAddress(address);
+        streams_open += 1;
+    }
+
+    const limit_text = "connection limit";
+    for (0..500) |_| {
+        if (try log_count(arena, log_path, limit_text) > 0) break;
+        std.time.sleep(10 * std.time.ns_per_ms);
+    } else return error.TheLogNeverSaidSo;
+
+    // One client more. The kernel completes its connection; the server
+    // does not take it, so its request gets no answer.
+    const waiting = try std.net.tcpConnectToAddress(address);
+    defer waiting.close();
+
+    try waiting.writeAll("GET /products HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buffer: [16]u8 = undefined;
+    try std.posix.setsockopt(
+        waiting.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&std.posix.timeval{ .sec = 0, .usec = 300 * std.time.us_per_ms }),
+    );
+    try std.testing.expectError(error.WouldBlock, waiting.read(&buffer));
+
+    // A connection closes: the waiting client is taken and answered.
+    streams_open -= 1;
+    streams[streams_open].close();
+    try std.posix.setsockopt(
+        waiting.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&std.posix.timeval{ .sec = 5, .usec = 0 }),
+    );
+    const read = try waiting.read(&buffer);
+    try std.testing.expect(std.mem.startsWith(u8, buffer[0..read], "HTTP/1.1 200"));
+
+    // The limit was reached a second time. Once is enough: the line is
+    // there to say the limit exists, not to count.
+    try std.testing.expectEqual(@as(u32, 1), try log_count(arena, log_path, limit_text));
+}
+
+fn log_count(arena: std.mem.Allocator, path: []const u8, text: []const u8) !u32 {
+    const log = std.fs.cwd().readFileAlloc(arena, path, 16 * 1024 * 1024) catch "";
+    return @intCast(std.mem.count(u8, log, text));
+}
