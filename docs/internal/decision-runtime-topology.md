@@ -84,6 +84,3 @@ trip is the mutation turn (`decision-mutation-turn.md`).
 - **Handler-to-handler calls across runtimes.** Trigger: demand.
 - **Resource limits per runtime** (memory, CPU). Trigger: a production
   failure they would have contained.
-- **Two sidecars on one region both answer every call**
-  (`docs/plans/todo.md`): only reachable with `-Dsidecar-count` above
-  one.

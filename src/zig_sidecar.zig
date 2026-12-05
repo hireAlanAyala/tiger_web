@@ -20,6 +20,7 @@ const posix = std.posix;
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("framework/protocol.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const message = @import("project").message;
 
 const REGION_HEADER_SIZE = 64;
@@ -30,6 +31,9 @@ const SlotState = enum(u8) {
     call_written = 1,
     result_written = 2,
 };
+
+/// This process, as it tells the server in READY.
+var process_id: u64 = 0;
 
 pub fn main() !void {
     var args = std.process.args();
@@ -124,6 +128,10 @@ pub fn main() !void {
             const server_seq = @atomicLoad(u32, server_seq_ptr, .acquire);
             if (server_seq <= last_seqs[i]) continue;
             last_seqs[i] = server_seq;
+
+            // A CALL is run by the process its slot names.
+            const owner_ptr: *const u64 = @ptrCast(@alignCast(hdr + shm_layout.slot_owner_offset));
+            if (@atomicLoad(u64, owner_ptr, .acquire) != process_id) continue;
 
             // Read request.
             const request_len_ptr: *const u32 = @ptrCast(@alignCast(hdr + 8));
@@ -263,8 +271,8 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
     var ready_payload: [payload_size]u8 = undefined;
     // The id of this process: a number no other sidecar process has
     // had. The server names it in the work it gives this process.
-    var process: u64 = 0;
-    while (process == 0) process = std.crypto.random.int(u64);
+    while (process_id == 0) process_id = std.crypto.random.int(u64);
+    const process = process_id;
     protocol.build_ready_frame(
         &ready_payload,
         comptime protocol.registry_checksum(message.Operation),

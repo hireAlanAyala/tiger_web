@@ -72,21 +72,22 @@ invariants() catches violations. See decision-no-cross-component-state-machine.m
   (cycle repeats)
 ```
 
-## Hot standby failover
+## More than one sidecar process
 
-With -Dsidecar-count=2, two sidecars connect. First becomes active,
-second becomes standby. On crash of active:
+With -Dsidecar-count=2, two sidecar processes connect, and both are
+used. Each gives itself an id in READY; a request goes to the ready
+process with the fewest requests, a worker to the one with the fewest
+workers, and its slot names that process: no other runs it
+(`decision-worker-architecture.md`, "The server owns which worker runs
+where"). When a process ends:
 
-1. Bus connection closes → on_close_fn(ctx, index, reason) fires
-2. Server: connections_ready[index] = false, find_next_ready_slot
-3. Server: bus.set_active(standby_index) — standby is already READY
-4. Next request routes to standby — no 503, no delay (<1ms)
-5. Supervisor reaps dead process, respawns in background
-6. New process connects, READY, becomes standby
-
-The in-flight request on the crashed connection gets 503 (pipeline
-reset). The NEXT request goes to the standby. Stage 3 (concurrent
-pipeline) could re-dispatch to avoid even that one 503.
+1. Bus connection closes → `sidecar_on_close` fires for its channel.
+2. Requests bound to that channel are given up (the client is told);
+   workers that were running in it are given to a ready process again,
+   up to `worker_runs_max` runs.
+3. The next request goes to the process that is left: no 503.
+4. Supervisor reaps the dead process and respawns it; the new process
+   sends READY with a new id and takes its share.
 
 ## Key implementation files
 

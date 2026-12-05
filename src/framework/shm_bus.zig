@@ -82,7 +82,14 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             /// slot is the server's to use is `call_outstanding`, which
             /// only the server can write.
             slot_state: SlotState = .free,
-            _pad: [39]u8 = [_]u8{0} ** 39,
+            _reserved: [7]u8 = [_]u8{0} ** 7,
+            /// The sidecar process the CALL in this slot is for: the id
+            /// it gave in READY. 0: there is no CALL to run here.
+            /// Written by the server only (`shm_layout.slot_owner_offset`).
+            /// Read by no one in the server: the header is memory a
+            /// sidecar can write.
+            owner: u64 = 0,
+            _pad: [24]u8 = [_]u8{0} ** 24,
 
             // Freeze the leading-field offsets against the cross-language
             // contract in packages/vectors/shm_layout.json. Drift here
@@ -120,6 +127,8 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             buffer: [protocol.frame_max]u8,
             references: u32,
             slot_index: u8,
+            /// The sidecar process the CALL is for.
+            owner: u64,
         };
 
         pub const Connection = struct {
@@ -191,6 +200,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             for (pool) |*m| {
                 m.references = 0;
                 m.slot_index = 0;
+                m.owner = 0;
             }
             self.message_pool = pool.ptr;
 
@@ -290,6 +300,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             for (pool) |*m| {
                 m.references = 0;
                 m.slot_index = 0;
+                m.owner = 0;
             }
             self.message_pool = pool.ptr;
 
@@ -353,11 +364,18 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             return &region.slots[slot_index].request;
         }
 
-        /// Finalize a direct-write send: compute CRC, bump seq.
+        /// Finalize a direct-write send: compute CRC, name the process
+        /// the CALL is for, bump seq.
         /// Call after writing payload into the buffer returned by get_slot_request_buf.
-        pub fn finalize_slot_send(self: *SharedMemoryBus, slot_index: u8, payload_len: u32) void {
+        pub fn finalize_slot_send(
+            self: *SharedMemoryBus,
+            slot_index: u8,
+            payload_len: u32,
+            owner: u64,
+        ) void {
             const region = self.region orelse return;
             assert(slot_index < slot_count);
+            assert(owner != 0);
             const slot = &region.slots[slot_index];
 
             // Precondition: slot must be free. If this fires, the server
@@ -376,6 +394,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             slot.header.request_len = payload_len;
             slot.header.request_crc = shm_layout.crc_frame(payload_len, &slot.request);
             slot.header.slot_state = .call_written;
+            @atomicStore(u64, &slot.header.owner, owner, .release);
 
             self.server_seqs[slot_index] += 1;
             const seq_ptr: *u32 = &slot.header.server_seq;
@@ -394,6 +413,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             const region = self.region orelse return;
             const slot_index = message.slot_index;
             assert(slot_index < slot_count);
+            assert(message.owner != 0);
             var slot = &region.slots[slot_index];
 
             // Precondition: slot must be free before writing a new CALL.
@@ -419,6 +439,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             slot.header.request_len = payload_len;
             slot.header.request_crc = shm_layout.crc_frame(payload_len, &slot.request);
             slot.header.slot_state = .call_written;
+            @atomicStore(u64, &slot.header.owner, message.owner, .release);
 
             // Increment seq with release ordering — all payload stores
             // are visible before the seq update.
@@ -551,6 +572,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             assert(slot_index < slot_count);
             assert(self.call_outstanding[slot_index]);
             self.call_outstanding[slot_index] = false;
+            @atomicStore(u64, &slot.header.owner, 0, .release);
             slot.header.request_crc = 0;
             slot.header.slot_state = .free;
         }

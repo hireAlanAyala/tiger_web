@@ -246,11 +246,13 @@ pub fn send_call(
     comptime Bus: type,
     bus: *Bus,
     slot_idx: u8,
+    owner: u64,
     function_name: []const u8,
     args: []const u8,
     request_id: u64,
 ) bool {
     assert(function_name.len > 0);
+    assert(owner != 0);
     if (!bus.is_connection_ready(0)) {
         log.warn("send_call: bus not ready for {s}", .{function_name});
         return false;
@@ -263,6 +265,9 @@ pub fn send_call(
     const msg = bus.get_message();
     if (@hasField(Bus.Message, "slot_index")) {
         msg.slot_index = slot_idx;
+    }
+    if (@hasField(Bus.Message, "owner")) {
+        msg.owner = owner;
     }
     const call_len = protocol.build_call(
         msg.buffer[Bus.frame_header_size..],

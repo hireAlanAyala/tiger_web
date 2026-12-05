@@ -14,7 +14,7 @@
 // says so, by naming a process in its slot anew.
 
 import { crcFrame } from "./shm_layout.ts";
-import { worker_slot_owner_offset } from "./protocol_generated.ts";
+import { SlotHeader } from "./protocol_generated.ts";
 
 /** Slot header: the fields the worker poll reads, by offset. */
 const REQUEST_LEN = 8;
@@ -42,7 +42,7 @@ export function workerCallOwned(
   buf: Buffer, slotHeader: number, frameMax: number, processId: bigint,
 ): WorkerCall | null {
   if (processId === 0n) throw new Error("workerCallOwned: a process id is never 0");
-  const owner = buf.readBigUInt64LE(slotHeader + worker_slot_owner_offset);
+  const owner = buf.readBigUInt64LE(slotHeader + SlotHeader.owner.offset);
   if (owner !== processId) return null;
 
   const length = buf.readUInt32LE(slotHeader + REQUEST_LEN);

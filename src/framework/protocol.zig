@@ -198,12 +198,6 @@ pub const protocol_version: u16 = 7;
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
 
-/// Where a worker slot's header names the sidecar process its CALL is
-/// for (u64, little-endian, as the header's other fields): 0 for none.
-/// The header is `WorkerDispatch.SlotHeader`, which asserts this
-/// offset; the TypeScript sidecar reads it from here.
-pub const worker_slot_owner_offset = 24;
-
 pub const ReadyPayload = struct {
     version: u16,
     registry_checksum: u32,
@@ -966,7 +960,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
         "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
         "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
-        "\"worker_queries_max\":{d},\"worker_slot_owner_offset\":{d}", .{
+        "\"worker_queries_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -980,7 +974,6 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         worker_args_max,
         worker_result_max,
         worker_queries_max,
-        worker_slot_owner_offset,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 

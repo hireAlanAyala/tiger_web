@@ -12,7 +12,7 @@
 
 import { workerCallOwned, workerSlotAnswered } from "../src/worker_slot.ts";
 import { crcFrame } from "../src/shm_layout.ts";
-import { buildCallFrame, worker_slot_owner_offset } from "../src/protocol_generated.ts";
+import { buildCallFrame, SlotHeader } from "../src/protocol_generated.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -36,7 +36,7 @@ function slotWith(owner: bigint, requestId: bigint, name: string, args: Uint8Arr
   buf.set(frame.subarray(0, length), header);
   buf.writeUInt32LE(length, 8);
   buf.writeUInt32LE(crcFrame(length, frame), 16);
-  buf.writeBigUInt64LE(owner, worker_slot_owner_offset);
+  buf.writeBigUInt64LE(owner, SlotHeader.owner.offset);
   buf.writeUInt32LE(1, 0); // server_seq
   return buf;
 }
@@ -68,7 +68,7 @@ const args = new Uint8Array([1, 2, 3, 4]);
 // process finds when it starts after the fact.
 {
   const slot = slotWith(mine, 1n, "a", args);
-  slot.writeBigUInt64LE(0n, worker_slot_owner_offset);
+  slot.writeBigUInt64LE(0n, SlotHeader.owner.offset);
   check("a withdrawn CALL is not run", workerCallOwned(slot, 0, frameMax, mine) === null);
   check("an empty slot is not run",
     workerCallOwned(Buffer.alloc(header + frameMax * 2), 0, frameMax, mine) === null);
@@ -117,12 +117,12 @@ const args = new Uint8Array([1, 2, 3, 4]);
   const behind = slotWith(mine, 1n, "a", args);
   behind.writeUInt32LE(3, 0);
   behind.writeUInt32LE(1, 4);
-  const owner = behind.readBigUInt64LE(worker_slot_owner_offset);
+  const owner = behind.readBigUInt64LE(SlotHeader.owner.offset);
   check("the count answered is the server's", workerSlotAnswered(behind, 0) === 3);
   check("and is what the server now reads", behind.readUInt32LE(4) === 3);
   check("the server's own count is not touched", behind.readUInt32LE(0) === 3);
   check("nor the process the slot names",
-    behind.readBigUInt64LE(worker_slot_owner_offset) === owner);
+    behind.readBigUInt64LE(SlotHeader.owner.offset) === owner);
 }
 
 if (failed > 0) {

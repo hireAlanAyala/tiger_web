@@ -56,10 +56,13 @@ process answers a frame by setting `sidecar_seq` to that frame's
 and its answer would otherwise leave the next one a count behind for
 good (found by `test-project`'s restart test, 2026-12-05).
 
-The request region does not have this yet: two sidecar processes both
-compute the answer to a request's CALL (`todo.md`). A handler has no
-effects of its own and the server applies its writes once, so nothing
-is done twice, but it is the same shape and wants the same fix.
+The request region follows the same rule, at the same place in its
+slot header (`shm_layout.slot_owner_offset`): a request's CALLs name
+the process of the channel its slot is bound to, and name none once
+the server is done with them. A request goes to the ready process with
+the fewest requests (`ready_channel`). When its process ends the
+request is given up (the client is told), not run again: only the
+client knows whether to ask again.
 
 **Separate SHM region.** Request handling (data plane) is bounded
 latency. Worker dispatch (control plane) is unbounded latency. Mixing

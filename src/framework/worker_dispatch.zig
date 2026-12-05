@@ -90,16 +90,17 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             response_len: u32 = 0,
             request_crc: u32 = 0,
             response_crc: u32 = 0,
+            /// Where the request region keeps its state byte.
+            _reserved: [8]u8 = [_]u8{0} ** 8,
             /// The sidecar process the CALL in this slot is for: the id
             /// it gave in READY. 0: there is no CALL to run here.
             /// Written by the server only, with the CALL and before
             /// `server_seq`; taken away when the worker's run is over.
             owner: u64 = 0,
-            _pad: [32]u8 = [_]u8{0} ** 32,
+            _pad: [24]u8 = [_]u8{0} ** 24,
 
             comptime {
                 shm_layout.assert_slot_header_layout(SlotHeader);
-                assert(@offsetOf(SlotHeader, "owner") == protocol.worker_slot_owner_offset);
             }
         };
 

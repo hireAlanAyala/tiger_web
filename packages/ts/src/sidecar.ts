@@ -142,7 +142,7 @@ for (const [name, val] of Object.entries(OperationValues)) {
 // --- SHM setup ---
 // Read slot_count and frame_max from the SHM region header.
 // No hardcoded constants — the server writes these at init.
-const client = ShmClient.open(shmName);
+const client = ShmClient.open(shmName, processId);
 
 console.log(`[shm] connected to ${shmName}`);
 

@@ -314,9 +314,12 @@ const SimSidecar = struct {
             if (server_seq <= last_seq.*) continue;
             last_seq.* = server_seq;
 
+            // A CALL is run by the process its slot names, as the
+            // real sidecar does (shm.c, pollDispatch).
+            if (@atomicLoad(u64, &shm_slot.header.owner, .acquire) != self.process) continue;
+
             // A CRC of zero is the server saying "no CALL here": one
-            // not written yet, or one withdrawn. Skipped, as the real
-            // sidecar does (shm.c, pollDispatch).
+            // not written yet, or one withdrawn. Skipped, likewise.
             if (shm_slot.header.request_crc == 0) continue;
 
             // Validate CRC.
@@ -1115,6 +1118,14 @@ const TestHarness = struct {
     /// what a sidecar process reads to know whether a CALL is its own.
     fn worker_slot_owner(h: *TestHarness, index: u8) u64 {
         return h.server.worker_dispatch.region.?.slots[index].header.owner;
+    }
+
+    /// No request slot names any process: nothing for one to run.
+    fn request_slots_unowned(h: *TestHarness) bool {
+        for (&h.server.shm_bus.region.?.slots) |*slot| {
+            if (slot.header.owner != 0) return false;
+        }
+        return true;
     }
 
     /// No worker slot names any process: nothing for one to run.
@@ -3912,6 +3923,86 @@ test "worker: one whose process ends every time it runs is given up, and its han
     h.run_until(TestHarness.worker_lifecycle_settled);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(protocol.WorkerOutcome.dead, h.sidecar.completion_last.?.outcome);
+}
+
+test "request: with two sidecar processes, a CALL is run by one of them" {
+    // Both processes see every slot. A request is given to one, and
+    // the other leaves it alone: the handler runs once.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_standby();
+    h.connect_http();
+
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    for (0..10) |_| h.tick_all();
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        h.sidecar.calls_processed + h.sidecar_b.calls_processed,
+    );
+    // The request is answered: its slot names no process.
+    try std.testing.expect(h.request_slots_unowned());
+}
+
+test "request: a second sidecar process takes its share of the requests" {
+    // More processes, more handlers running at once. A request goes to
+    // the ready process with the fewest, and to that one only.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_standby();
+    h.connect_http();
+    h.connect_http_b();
+    h.sidecar.enabled = false;
+    h.sidecar_b.enabled = false;
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+    const first = h.server.pipeline_slots[0].channel.?;
+    const second = h.server.pipeline_slots[1].channel.?;
+    try std.testing.expect(first != second);
+
+    h.sidecar.enabled = true;
+    h.sidecar_b.enabled = true;
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar_b.calls_processed);
+    try std.testing.expect(h.request_slots_unowned());
+}
+
+test "request: its slot names its process until the server is done with the CALL" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.request_slots_unowned());
+
+    // Sent, not yet answered: the sidecar does not run this tick.
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+    var named: u32 = 0;
+    for (&h.server.shm_bus.region.?.slots) |*slot| {
+        if (slot.header.owner == 0) continue;
+        try std.testing.expectEqual(h.sidecar.process, slot.header.owner);
+        named += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), named);
+
+    // Its process ends: the request is given up, and so is the CALL.
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    try std.testing.expect(h.request_slots_unowned());
 }
 
 test "worker: a second sidecar process changes how much runs, not what runs" {

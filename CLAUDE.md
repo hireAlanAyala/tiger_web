@@ -183,7 +183,11 @@ back the dispatcher:
   is implicit when `pipeline_reset` sets the slot back to `.idle`.
 - `sidecar_channels: [sidecar_count]SidecarChannel` — per-Unix-socket
   transport state, one channel per sidecar process the supervisor
-  spawned. Each carries a `ready` flag (READY-handshake state).
+  spawned. Each carries a `ready` flag (READY-handshake state) and
+  the `process` id that sidecar gave in READY. A CALL, of a request
+  or of a worker, names the one process it is for in its slot header;
+  a process runs no other. The server decides what happens to work
+  whose process ended (`decision-worker-architecture.md`).
   Occupancy is derived by scanning `pipeline_slots` for matching
   `slot.channel` pointers — no parallel busy bitset.
 

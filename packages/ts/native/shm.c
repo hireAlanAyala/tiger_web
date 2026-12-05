@@ -117,7 +117,12 @@ static napi_value mmap_shm(napi_env env, napi_callback_info info) {
 // happen in C.
 //
 // poll_dispatch(buffer, slotCount, slotPairSize, regionHeaderSize,
-//               slotDataSize, lastSeqs_u32array, callback)
+//               slotDataSize, lastSeqs_u32array, callback, processId)
+//
+// processId: this process, as it told the server in READY (BigInt, not
+//   0). A CALL is run only if its slot names this process: another
+//   sidecar process polls the same slots, and a process that starts
+//   later finds CALLs that were answered long ago.
 //
 // callback(slotIndex, funcIndex, requestId, argsBuffer) → resultBuffer
 //   funcIndex: 0=route, 1=prefetch, 2=handle, 3=render, -1=unknown
@@ -134,6 +139,7 @@ static napi_value mmap_shm(napi_env env, napi_callback_info info) {
 #define SHM_REQUEST_CRC  16
 #define SHM_RESPONSE_CRC 20
 #define SHM_SLOT_STATE   24   // SlotState: 0=free, 1=call_written, 2=result_written
+#define SHM_SLOT_OWNER   32   // u64 LE: the process the CALL is for, 0 for none
 #define SHM_SLOT_HEADER  64
 
 // CRC32 over len_bytes ++ payload_bytes (TB convention).
@@ -158,9 +164,13 @@ static int func_name_index(const uint8_t *name, uint16_t len) {
 }
 
 static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
-  size_t argc = 7;
-  napi_value argv[7];
+  size_t argc = 8;
+  napi_value argv[8];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (argc != 8) {
+    napi_throw_error(env, NULL, "pollDispatch takes 8 arguments");
+    return NULL;
+  }
 
   // arg0: buffer (mmap'd region)
   void *buf_data;
@@ -193,6 +203,15 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
   // arg6: callback(slotIndex, funcIndex, requestId, argsBuffer) → resultBuffer
   napi_value callback = argv[6];
 
+  // arg7: processId (BigInt)
+  uint64_t process_id = 0;
+  bool process_id_lossless = false;
+  if (napi_get_value_bigint_uint64(env, argv[7], &process_id, &process_id_lossless) != napi_ok ||
+      !process_id_lossless || process_id == 0) {
+    napi_throw_error(env, NULL, "processId must be a BigInt of 64 bits, not 0");
+    return NULL;
+  }
+
   // Boundary assertion: JS args must be consistent with buffer size.
   if (region_header_size + slot_count * slot_pair_size > (int64_t)buf_len) {
     napi_throw_error(env, NULL, "buffer too small for slot layout");
@@ -209,6 +228,11 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
 
     if (server_seq <= last_seqs[i]) continue;
     last_seqs[i] = server_seq;
+
+    // Whose CALL? The server names the process before it raises
+    // server_seq, so the load above orders this one after its store.
+    uint64_t owner = __atomic_load_n((uint64_t *)(hdr + SHM_SLOT_OWNER), __ATOMIC_ACQUIRE);
+    if (owner != process_id) continue;
 
     uint32_t request_len;
     memcpy(&request_len, hdr + SHM_REQUEST_LEN, 4);

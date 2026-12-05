@@ -28,6 +28,8 @@ export interface ShmClientOptions {
   shmName: string;
   slotCount: number;
   slotDataSize: number;
+  /** This process, as it tells the server in READY. Never 0. */
+  processId: bigint;
 }
 
 const REGION_HEADER_SIZE = 64;
@@ -39,12 +41,15 @@ export class ShmClient {
   private slotDataSize: number;
   private slotPairSize: number;
   private lastSeenSeqs: Uint32Array;
+  private processId: bigint;
   // Handler receives pre-parsed fields: (slotIndex, funcIndex, requestId, argsBuffer)
   // funcIndex: 0=route, 1=prefetch, 2=handle, 3=render, 4=handle_render
   // Must return Uint8Array with the RESULT frame payload.
   private onDispatch: ((slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) | null = null;
 
   constructor(opts: ShmClientOptions) {
+    if (opts.processId === 0n) throw new Error("ShmClient: a process id is never 0");
+    this.processId = opts.processId;
     this.slotCount = opts.slotCount;
     this.slotDataSize = opts.slotDataSize;
     this.slotPairSize = SLOT_HEADER_SIZE + this.slotDataSize * 2;
@@ -59,7 +64,7 @@ export class ShmClient {
 
   /// Open an SHM region and read slot_count + frame_max from the header.
   /// No hardcoded constants needed — the server writes these at init.
-  static open(shmName: string): ShmClient {
+  static open(shmName: string, processId: bigint): ShmClient {
     // First map just the header to read slot_count and frame_max.
     const shmPath = shmName.startsWith("/") ? shmName : "/" + shmName;
     const headerBuf: Buffer = shmAddon.mmapShm(shmPath, REGION_HEADER_SIZE);
@@ -68,7 +73,7 @@ export class ShmClient {
     // Boundary assertion: external data (mmap'd header) must be sane.
     if (slotCount === 0 || slotCount > 32) throw new Error(`invalid slot_count from SHM header: ${slotCount}`);
     if (frameMax === 0 || frameMax > 32 * 1024 * 1024) throw new Error(`invalid frame_max from SHM header: ${frameMax}`);
-    return new ShmClient({ shmName, slotCount, slotDataSize: frameMax });
+    return new ShmClient({ shmName, slotCount, slotDataSize: frameMax, processId });
   }
 
   setDispatchHandler(handler: (slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) {
@@ -86,6 +91,7 @@ export class ShmClient {
       this.slotDataSize,
       this.lastSeenSeqs,
       this.onDispatch,
+      this.processId,
     );
   }
 

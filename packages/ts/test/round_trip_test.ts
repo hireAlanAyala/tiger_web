@@ -7,6 +7,7 @@
 // Run: npx tsx packages/ts/test/round_trip_test.ts
 
 import { readFileSync } from "node:fs";
+import { HEADER_OFFSETS } from "../src/shm_layout.ts";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -70,6 +71,8 @@ let passed = 0;
   assert(SlotHeader.request_crc.offset === layout.slot_header.fields.request_crc.offset, "request_crc offset");
   assert(SlotHeader.response_crc.offset === layout.slot_header.fields.response_crc.offset, "response_crc offset");
   assert(SlotHeader.slot_state.offset === layout.slot_header.fields.slot_state.offset, "slot_state offset");
+  assert(SlotHeader.owner.offset === layout.slot_header.fields.owner.offset, "owner offset");
+  assert(HEADER_OFFSETS.OWNER === layout.slot_header.fields.owner.offset, "HEADER_OFFSETS.OWNER");
 
   passed++;
   console.log("  SHM layout matches shm_layout.json: OK");

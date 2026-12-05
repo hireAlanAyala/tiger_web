@@ -40,6 +40,7 @@ export const HEADER_OFFSETS = Object.freeze({
   REQUEST_CRC: 16,
   RESPONSE_CRC: 20,
   SLOT_STATE: 24, // shm_bus only; worker_dispatch reserves this byte.
+  OWNER: 32, // u64 LE: the process the slot's CALL is for, 0 for none.
   SLOT_HEADER_SIZE: 64,
 });
 

@@ -310,13 +310,6 @@ and `docs/internal/decision-runtime-topology.md`.
   Needs a failing test, then a fix, before a project whose operations
   always take two trips can be trusted. The scanner could also refuse
   an `async` prefetch outright.
-- **Two sidecars on one region both answer every CALL.** Seen in the
-  simulation (four CALLs counted eight times) and true of the real
-  sidecar by reading: each process polls every slot. The server applies
-  a handler's writes once, so nothing is written twice, but two
-  processes write the same answer bytes at once. A user's build has one
-  sidecar; only `-Dsidecar-count` above one reaches it. Decide with the
-  hot-standby work: slots owned per sidecar, or one region per sidecar.
 - **A new connection is accepted on the next tick,** so a client that
   does not keep its connection open waits 5 ms on average (100 req/s on
   one such connection). A request the handler's `route` declines closes

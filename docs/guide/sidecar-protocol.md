@@ -87,7 +87,11 @@ SlotPair[slot_count] — one per concurrent dispatch slot:
     request_crc:  u32 LE @ 16  — CRC32 of (le_u32(request_len) ++ request[0..request_len]).
     response_crc: u32 LE @ 20  — CRC32 of (le_u32(response_len) ++ response[0..response_len]).
     slot_state:   u8     @ 24  — lifecycle: 0=free, 1=call_written, 2=result_written.
-    _pad:         39 bytes      — zero.
+                                  (Request region only; the worker region leaves it 0.)
+    _reserved:    7 bytes       — zero.
+    owner:        u64 LE @ 32  — the sidecar process the CALL is for (its id
+                                  from READY), or 0. Written by the server only.
+    _pad:         24 bytes      — zero.
 
   request[frame_max]   — server writes CALL frames here.
   response[frame_max]  — sidecar writes RESULT/QUERY frames here.
@@ -109,7 +113,8 @@ than a garbage read).
 
 **Server writes a CALL:**
 1. Write payload to `slot.request[0..len]`.
-2. Set `request_len`, `request_crc`, `slot_state = call_written`.
+2. Set `request_len`, `request_crc`, `slot_state = call_written`, and
+   `owner` to the id of the sidecar process the CALL is for.
 3. Increment `server_seq` with release-store.
 Sidecar busy-polls `server_seq` (setImmediate when active, setTimeout 1ms when idle).
 
@@ -117,12 +122,15 @@ Sidecar busy-polls `server_seq` (setImmediate when active, setTimeout 1ms when i
 1. Acquire-load `server_seq`.
 2. If `server_seq > last_seen_server_seq[slot]`: the slot changed.
    Record the new value as seen.
-3. If `request_crc` is 0: there is no CALL in the slot. Skip it. The
-   server zeroes the CRC of every CALL it is done with (see below), and
-   this is what keeps a sidecar that has just started, and so has seen
-   nothing, from running requests that were answered long ago.
-4. Validate `request_crc`.
-5. Parse frame from `slot.request[0..request_len]`.
+3. If `owner` is not your process id: the CALL is not yours. Skip it.
+   Every sidecar process polls every slot, and the server gives each
+   CALL to one of them. This is the whole rule that keeps two
+   processes from running one request, and a process that has just
+   started from running requests that were answered long ago.
+4. If `request_crc` is 0: there is no CALL in the slot. Skip it. The
+   server zeroes the CRC of every CALL it is done with (see below).
+5. Validate `request_crc`.
+6. Parse frame from `slot.request[0..request_len]`.
 
 **Sidecar writes a RESULT:**
 1. Write payload to `slot.response[0..len]`.
@@ -144,8 +152,8 @@ Server busy-polls `sidecar_seq` via `run_for_ns(0)` when slots are in-flight.
 
 **Server is done with a CALL** (answered, or given up on: its sidecar
 closed, or the response timed out):
-1. Set `request_crc = 0` and `slot_state = free`. A RESULT that still
-   arrives for it is ignored.
+1. Set `owner = 0`, `request_crc = 0` and `slot_state = free`. A
+   RESULT that still arrives for it is ignored.
 
 Memory ordering: the release-store on seq guarantees all prior
 payload writes are visible to the other side's acquire-load.
@@ -403,8 +411,8 @@ Server                          Sidecar (worker slot N)
   │    worker dispatch completed   │
 ```
 
-**Whose CALL**: a worker slot's header holds `owner: u64 LE @ 24`, the
-id of the process its CALL is for, or 0. The server writes it with the
+**Whose CALL**: a worker slot's header holds `owner: u64 LE @ 32`, as a
+request slot's does: the id of the process its CALL is for, or 0. The server writes it with the
 CALL and sets it back to 0 when the worker's run is over (answered,
 past its deadline, or its process gone). The whole rule for an
 adapter:

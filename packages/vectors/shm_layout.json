@@ -19,7 +19,9 @@
       "request_crc":  { "offset": 16, "size": 4, "type": "u32 LE", "description": "CRC32 of (request_len as LE bytes ++ request payload)." },
       "response_crc": { "offset": 20, "size": 4, "type": "u32 LE", "description": "CRC32 of (response_len as LE bytes ++ response payload)." },
       "slot_state":   { "offset": 24, "size": 1, "type": "u8", "description": "Explicit lifecycle state: 0=free, 1=call_written, 2=result_written. Written by both server and sidecar at state transitions." },
-      "_pad":         { "offset": 25, "size": 39 }
+      "_reserved":    { "offset": 25, "size": 7 },
+      "owner":        { "offset": 32, "size": 8, "type": "u64 LE", "description": "The sidecar process the CALL is for: the id it sent in READY. 0 for none. In both regions. Written by the server only, before server_seq, and set to 0 when the server is done with the CALL. A process runs only the CALL of a slot that names it." },
+      "_pad":         { "offset": 40, "size": 24 }
     }
   },
   "slot_pair": {
@@ -39,7 +41,7 @@
     "example": "For a 11-byte payload: crc32([0x0B, 0x00, 0x00, 0x00] ++ payload[0..11])"
   },
   "coordination": {
-    "server_to_sidecar": "Server writes request area + request_len + request_crc + slot_state, then increments server_seq with release ordering. Sidecar busy-polls server_seq.",
+    "server_to_sidecar": "Server writes request area + request_len + request_crc + slot_state + owner, then increments server_seq with release ordering. Sidecar busy-polls server_seq.",
     "sidecar_to_server": "Sidecar writes response area + response_len + response_crc + slot_state, then increments sidecar_seq with release ordering. Server busy-polls sidecar_seq."
   }
 }

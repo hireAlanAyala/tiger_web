@@ -70,8 +70,20 @@ pub fn assert_slot_header_layout(comptime T: type) void {
         assert(@offsetOf(T, "response_len") == 12);
         assert(@offsetOf(T, "request_crc") == 16);
         assert(@offsetOf(T, "response_crc") == 20);
+        assert(@offsetOf(T, "owner") == slot_owner_offset);
+        assert(@FieldType(T, "owner") == u64);
     }
 }
+
+/// Where a slot's header names the sidecar process its CALL is for
+/// (u64, little-endian, as the header's other fields): 0 for none. In
+/// both regions. Written by the server only, with the CALL and before
+/// `server_seq`, and set back to 0 when the server is done with the
+/// CALL. A process runs the CALL of a slot that names it, and no
+/// other: so each CALL is run by one process however many there are,
+/// and a process that starts later runs nothing that was not given to
+/// it.
+pub const slot_owner_offset = 32;
 
 /// Compute the CRC32 of a frame: CRC(u32 LE payload_len ++ payload).
 ///
@@ -125,7 +137,7 @@ test "crc_frame is a deterministic LE-len ++ payload CRC" {
 }
 
 test "assert_slot_header_layout accepts a canonical SlotHeader" {
-    // Transport-shaped: 6 u32s + 1 u8 state + 39 bytes pad = 64 bytes.
+    // Transport-shaped: 6 u32s, the state byte, the owner, padding.
     const Canonical = extern struct {
         server_seq: u32,
         sidecar_seq: u32,
@@ -134,13 +146,15 @@ test "assert_slot_header_layout accepts a canonical SlotHeader" {
         request_crc: u32,
         response_crc: u32,
         slot_state: u8,
-        _pad: [39]u8,
+        _reserved: [7]u8,
+        owner: u64,
+        _pad: [24]u8,
     };
     comptime assert_slot_header_layout(Canonical);
 }
 
-test "assert_slot_header_layout accepts a pad-only SlotHeader" {
-    // worker_dispatch shape: 6 u32s + 40 bytes pad = 64 bytes.
+test "assert_slot_header_layout accepts a SlotHeader with no state byte" {
+    // worker_dispatch shape: 6 u32s, 8 bytes unused, the owner, padding.
     const PadOnly = extern struct {
         server_seq: u32,
         sidecar_seq: u32,
@@ -148,7 +162,9 @@ test "assert_slot_header_layout accepts a pad-only SlotHeader" {
         response_len: u32,
         request_crc: u32,
         response_crc: u32,
-        _pad: [40]u8,
+        _reserved: [8]u8,
+        owner: u64,
+        _pad: [24]u8,
     };
     comptime assert_slot_header_layout(PadOnly);
 }

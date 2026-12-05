@@ -1022,7 +1022,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 rows_data,
                 row_set_count,
             );
-            bus.finalize_slot_send(slot_idx, @intCast(frame_len));
+            bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
 
             slot.msg = msg;
             slot.sidecar.route_requested = route != null;
@@ -1078,7 +1078,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 outcome,
                 body,
             );
-            bus.finalize_slot_send(slot_idx, @intCast(frame_len));
+            bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
 
             slot.msg = msg;
             slot.sidecar.request_id = request_id;
@@ -1141,6 +1141,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 @TypeOf(bus.*),
                 bus,
                 slot_idx,
+                slot.channel.?.process,
                 "route_prefetch",
                 args_buf[0..pos],
                 request_id,
@@ -2181,19 +2182,34 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return null;
         }
 
-        /// The channel a new sidecar request goes to: the first whose
-        /// Unix-socket connection has completed the READY handshake.
-        /// Null when no sidecar is paired.
+        /// The channel a new sidecar request goes to: of those whose
+        /// Unix-socket connection has completed the READY handshake,
+        /// the one with the fewest requests, the first of them on a
+        /// tie. Null when no sidecar is paired. How many sidecar
+        /// processes there are decides how many handlers run at once,
+        /// and nothing else: a request is given to exactly one
+        /// (`SlotHeader.owner`).
         ///
         /// Not an acquire: any number of slots may name the same
         /// channel (see `SidecarChannel`). The binding ends when
         /// `slot.reset()` clears the field.
         fn ready_channel(server: *Server) ?*SidecarChannel {
             comptime assert(App.sidecar_count > 0);
+            var best: ?*SidecarChannel = null;
+            var best_count: u32 = std.math.maxInt(u32);
             for (&server.sidecar_channels) |*channel| {
-                if (channel.ready) return channel;
+                if (!channel.ready) continue;
+                assert(channel.process != 0);
+                var count: u32 = 0;
+                for (&server.pipeline_slots) |*slot| {
+                    if (slot.channel == channel) count += 1;
+                }
+                if (count < best_count) {
+                    best = channel;
+                    best_count = count;
+                }
             }
-            return null;
+            return best;
         }
 
         /// Whether a connection is already assigned to a pipeline slot.
@@ -3429,6 +3445,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 @TypeOf(bus.*),
                 bus,
                 slot_idx,
+                slot.channel.?.process,
                 "handle_render",
                 args_buf[0..pos],
                 request_id,

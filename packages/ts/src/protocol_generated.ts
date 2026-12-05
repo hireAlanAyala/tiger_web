@@ -55,7 +55,6 @@ export const worker_name_max = 64;
 export const worker_args_max = 4096;
 export const worker_result_max = 4096;
 export const worker_queries_max = 64;
-export const worker_slot_owner_offset = 24;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {
@@ -74,6 +73,7 @@ export const SlotHeader = {
   request_crc: { offset: 16, size: 4 },
   response_crc: { offset: 20, size: 4 },
   slot_state: { offset: 24, size: 1 },
+  owner: { offset: 32, size: 8 },
 } as const;
 
 // === Frame Builders ===

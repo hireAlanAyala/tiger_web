@@ -435,7 +435,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
     });
-    build_adapter_tests(b, .{ .test_adapter = steps.test_adapter });
+    build_adapter_tests(b, .{
+        .test_adapter = steps.test_adapter,
+        .native_addon = native_addon_step,
+    });
 
     // --- CI orchestration (must run after scripts_exe is built) ---
     build_ci(b, .{ .ci = steps.ci }, .{
@@ -1148,7 +1151,10 @@ fn build_integration_tests(
 
 /// Cross-language adapter tests (requires `npx tsx`). Protocol vectors
 /// + round-trip tests validate TS serde against committed binary vectors.
-fn build_adapter_tests(b: *std.Build, steps: struct { test_adapter: *std.Build.Step }) void {
+fn build_adapter_tests(
+    b: *std.Build,
+    steps: struct { test_adapter: *std.Build.Step, native_addon: *std.Build.Step },
+) void {
     for ([_][]const u8{
         "src/generated/routing_test.ts",
         "packages/ts/test/protocol_test.ts",
@@ -1161,6 +1167,12 @@ fn build_adapter_tests(b: *std.Build, steps: struct { test_adapter: *std.Build.S
         const cmd = b.addSystemCommand(&.{ "npx", "-y", "tsx", test_file });
         steps.test_adapter.dependOn(&cmd.step);
     }
+
+    // The native poll, built from its source by this build: a prebuilt
+    // one would be testing whatever was compiled last.
+    const poll = b.addSystemCommand(&.{ "npx", "-y", "tsx", "packages/ts/test/shm_poll_test.ts" });
+    poll.step.dependOn(steps.native_addon);
+    steps.test_adapter.dependOn(&poll.step);
 }
 
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.
