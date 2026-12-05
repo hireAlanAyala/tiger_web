@@ -126,8 +126,19 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const listen_fd = try io.open_listener(listen_addr);
     const actual_port = resolve_port(listen_fd, opts.port);
 
+    // The write-ahead log belongs to one database and is kept beside
+    // it, under its name: two servers in one directory each have their
+    // own, and a database moved or mounted elsewhere takes its log
+    // along. (It was one fixed name in the working directory, which
+    // every server started there appended to.)
+    var wal_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal_path = std.fmt.bufPrintZ(&wal_path_buf, "{s}" ++ wal_suffix, .{opts.db}) catch {
+        log.err("--db: the path is too long", .{});
+        return error.InvalidConfig;
+    };
+
     var pending_index = App.Wal.PendingIndex{};
-    var wal = App.Wal.init("tiger_web.wal", &pending_index);
+    var wal = App.Wal.init(wal_path, &pending_index);
     defer wal.deinit();
 
     var time_real = TimeOS{};
@@ -451,7 +462,8 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     log.info("release={}", .{constants.config.process.release});
     log.info("release_client_min={}", .{constants.config.process.release_client_min});
     log.info("git_commit={?s}", .{constants.config.process.git_commit});
-    log.info("storage=sqlite wal=tiger_web.wal tick_interval={d}ms connections={d}", .{
+    log.info("storage=sqlite db={s} wal={s}" ++ wal_suffix, .{ opts.db, opts.db });
+    log.info("tick_interval={d}ms connections={d}", .{
         tick_ns / std.time.ns_per_ms,
         Server.connections_max,
     });
@@ -464,11 +476,26 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     log.info("listening on port {d}", .{actual_port});
 }
 
+/// The write-ahead log's file is the database's path with this added.
+/// SQLite's own files beside a database are `-wal` and `-shm`.
+const wal_suffix = ".wal";
+
 /// Where a sidecar connects when the server is given a sidecar command
 /// and no `--sidecar=<path>`.
 const sidecar_path_default = "/tmp/tiger_web_sidecar.sock";
 
 fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.key_length]u8 {
+    // SQLite takes an empty name and `:memory:` for databases that
+    // are gone when the process is. The log would outlive them and be
+    // replayed against the next, empty one.
+    if (opts.db.len == 0 or opts.db[0] == ':') {
+        log.err(
+            "--db: '{s}' is not a file. The server keeps its write-ahead log beside " ++
+                "its database, so the database has to be one.",
+            .{opts.db},
+        );
+        return error.InvalidConfig;
+    }
     if (opts.sidecar) |path| {
         // The kernel's limit on a socket address, less its final zero.
         const path_max = @typeInfo(std.meta.FieldType(std.posix.sockaddr.un, .path)).array.len - 1;

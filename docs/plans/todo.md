@@ -365,20 +365,6 @@ Low priority:
 - query_all truncation detection (documentation or comptime)
 - Write failure model: panics (TB) vs returned errors (web) — decide
 
-## WAL filename derived from database path
-
-The application-level WAL filename is hardcoded to `tiger_web.wal`.
-Every server instance (dev, load test, perf script) writes to the same
-file, corrupting each other's replay chain.
-
-Fix: derive from `--db` path. `--db=tiger_web.db` → `tiger_web.db.wal`.
-Same convention as SQLite's own WAL (`tiger_web.db-wal`). The WAL
-file lives next to the database, obvious pairing, no conflicts.
-
-Change in `main.zig`: replace `"tiger_web.wal"` with
-`db_path ++ ".wal"`. Load test and perf script cleanup already
-delete the db file — the paired WAL deletes with it.
-
 ## SHM transport: unified wait — EXPLORED, RESOLVED
 
 Busy-poll with adaptive idle is the correct primitive. Explored and

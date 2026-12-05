@@ -373,7 +373,7 @@ fn run_sla_benchmark(shell: *Shell) !SlaMetrics {
                 sla_db_path,
                 sla_db_path ++ "-wal",
                 sla_db_path ++ "-shm",
-                "tiger_web.wal",
+                sla_db_path ++ ".wal",
             },
         ) |path| {
             shell.cwd.deleteFile(path) catch {};

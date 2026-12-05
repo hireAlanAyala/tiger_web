@@ -9,7 +9,7 @@ Three tools, each for a different stage of investigation.
 Validates the WAL file: checksums, hash chain, sequential ops, mutation-only entries. Run this first â€” if verify fails, the file is damaged and the other tools can't trust it.
 
 ```bash
-tiger-replay verify tiger_web.wal
+tiger-replay verify tiger_web.db.wal
 # ok: entries=4 ops=1..4 time=1773760686..1773760686 size=3920
 ```
 
@@ -19,19 +19,19 @@ Prints a filtered timeline of WAL entries. This is the primary debugging tool â€
 
 ```bash
 # Everything
-tiger-replay inspect tiger_web.wal
+tiger-replay inspect tiger_web.db.wal
 
 # What happened to this product?
-tiger-replay inspect --id=00000000000000000000000000000001 tiger_web.wal
+tiger-replay inspect --id=00000000000000000000000000000001 tiger_web.db.wal
 
 # What did this user do?
-tiger-replay inspect --user=aabbccdd11223344aabbccdd11223344 tiger_web.wal
+tiger-replay inspect --user=aabbccdd11223344aabbccdd11223344 tiger_web.db.wal
 
 # Only updates, with body details
-tiger-replay inspect --filter=update_product --verbose tiger_web.wal
+tiger-replay inspect --filter=update_product --verbose tiger_web.db.wal
 
 # Time window (by op number)
-tiger-replay inspect --after=100 --before=200 tiger_web.wal
+tiger-replay inspect --after=100 --before=200 tiger_web.db.wal
 ```
 
 Filters: `--filter` (operation name), `--id` (entity UUID), `--user` (user UUID), `--after`/`--before` (op range). `--verbose` adds key body fields (name, price, version, etc.) to each line.
@@ -51,15 +51,15 @@ Loads the WAL into an in-memory SQLite database and runs your SQL against it. Th
 
 ```bash
 # Timeline for a specific entity
-tiger-replay query tiger_web.wal \
+tiger-replay query tiger_web.db.wal \
   "SELECT op, operation, body FROM entries WHERE id='00000000000000000000000000000001'"
 
 # Count operations by type
-tiger-replay query tiger_web.wal \
+tiger-replay query tiger_web.db.wal \
   "SELECT operation, count(*) as n FROM entries GROUP BY operation ORDER BY n DESC"
 
 # Recent mutations by a specific user
-tiger-replay query tiger_web.wal \
+tiger-replay query tiger_web.db.wal \
   "SELECT op, operation, id FROM entries WHERE user_id='aabb...' ORDER BY op DESC LIMIT 20"
 ```
 
@@ -71,10 +71,10 @@ Replays WAL entries against a database snapshot, recreating the exact state at a
 
 ```bash
 # Replay everything
-tiger-replay replay tiger_web.wal empty_snapshot.db
+tiger-replay replay tiger_web.db.wal empty_snapshot.db
 
 # Replay up to op 47 with per-operation trace logging
-tiger-replay replay --stop-at=47 --trace tiger_web.wal empty_snapshot.db
+tiger-replay replay --stop-at=47 --trace tiger_web.db.wal empty_snapshot.db
 ```
 
 After replay, the work database (`<wal>.replay.db`) has the full schema with typed columns and indexes. Query it with `sqlite3` directly.

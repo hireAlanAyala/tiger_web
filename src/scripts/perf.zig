@@ -120,7 +120,7 @@ fn cleanup(shell: *Shell) void {
         perf_db_path,
         perf_db_path ++ "-wal",
         perf_db_path ++ "-shm",
-        "tiger_web.wal",
+        perf_db_path ++ ".wal",
     };
     for (files) |file| {
         shell.cwd.deleteFile(file) catch {};

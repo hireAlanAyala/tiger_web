@@ -35,7 +35,7 @@ test "start smoke" {
     const random_suffix: [8]u8 = std.fmt.bytesToHex(random_bytes, .lower);
     const db_file = try shell.fmt("./.zig-cache/tmp/tiger-web-int-{s}.db", .{&random_suffix});
     defer {
-        for (&[_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+        for (&[_][]const u8{ "", "-wal", "-shm", ".wal" }) |suffix| {
             const path = shell.fmt("{s}{s}", .{ db_file, suffix }) catch continue;
             std.fs.cwd().deleteFile(path) catch {};
         }
@@ -82,6 +82,9 @@ test "start smoke" {
 
     try std.testing.expectEqual(std.http.Status.ok, response.status);
     try std.testing.expect(response_body.items.len > 0);
+
+    // The write-ahead log is this database's, beside it.
+    try std.fs.cwd().access(try shell.fmt("{s}.wal", .{db_file}), .{});
 }
 
 test "start: a sidecar socket path that is too long is refused, not a crash" {
@@ -94,7 +97,7 @@ test "start: a sidecar socket path that is too long is refused, not a crash" {
     // error that says so. It was an assertion failure.
     const path = "/tmp/" ++ "a" ** 120 ++ ".sock";
     const result = try shell.exec_raw(
-        "{tiger_web} start --port=0 --db=:memory: --sidecar={path}",
+        "{tiger_web} start --port=0 --db=unused.db --sidecar={path}",
         .{ .tiger_web = tiger_web, .path = path },
     );
     try std.testing.expect(result.term == .Exited);
@@ -113,10 +116,16 @@ test "start: a sidecar socket that cannot be made stops the server" {
     // The server went on without it and answered 503 to every request
     // for a sidecar, with one warning in its log. And it must leave no
     // shared memory behind: it never got as far as serving.
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    const db_file = "./.zig-cache/tmp/tiger-web-int-no-socket.db";
+    defer inline for (.{ "", "-wal", "-shm", ".wal" }) |suffix| {
+        std.fs.cwd().deleteFile(db_file ++ suffix) catch {};
+    };
+
     const regions_before = try shared_memory_count();
     const result = try shell.exec_raw(
-        "{tiger_web} start --port=0 --db=:memory: --sidecar=/no-such-directory/sidecar.sock",
-        .{ .tiger_web = tiger_web },
+        "{tiger_web} start --port=0 --db={db} --sidecar=/no-such-directory/sidecar.sock",
+        .{ .tiger_web = tiger_web, .db = db_file },
     );
     try std.testing.expect(result.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
@@ -136,4 +145,19 @@ fn shared_memory_count() !u32 {
         if (std.mem.startsWith(u8, entry.name, "tiger-")) count += 1;
     }
     return count;
+}
+
+test "start: a database that is not a file is refused" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const result = try shell.exec_raw(
+        "{tiger_web} start --port=0 --db=:memory:",
+        .{ .tiger_web = tiger_web },
+    );
+    try std.testing.expect(result.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "write-ahead log") != null);
 }

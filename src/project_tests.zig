@@ -645,7 +645,7 @@ fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u8
 /// How many WAL entries record `operation` with exactly one SQL write.
 fn wal_entries_count(shell: *Shell, project: []const u8, operation: u8) !u32 {
     assert(operation != 0); // 0 is the root entry.
-    const path = try shell.fmt("{s}/tiger_web.wal", .{project});
+    const path = try shell.fmt("{s}/tiger_web.db.wal", .{project});
     const bytes = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, wal_size_max);
 
     var count: u32 = 0;

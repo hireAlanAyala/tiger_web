@@ -204,7 +204,7 @@ bench_wal() {
     local MUTATIONS PRODUCT_ID WAL_FILE
     MUTATIONS="${WAL_MUTATIONS:-1000}"
     PRODUCT_ID=$(printf '%032x' 1001)
-    WAL_FILE="tiger_web.wal"
+    WAL_FILE="tiger_web.db.wal"
 
     echo ""
     echo "=== WAL disk usage: $MUTATIONS mutations ==="
