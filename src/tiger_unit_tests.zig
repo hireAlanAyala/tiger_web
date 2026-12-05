@@ -141,6 +141,7 @@ comptime {
         _ = @import("framework/io/linux.zig");
         _ = @import("framework/worker_dispatch.zig");
         _ = @import("worker_integration_test.zig");
+        _ = @import("zig_sidecar.zig");
     }
 }
 

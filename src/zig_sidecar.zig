@@ -110,7 +110,6 @@ pub fn main() !void {
 
     // --- Connect Unix socket + send READY ---
     const sock_fd = try connect_and_ready(socket_path);
-    _ = sock_fd; // keep alive
     try stdout.print("[zig-sidecar] READY sent to {s}\n", .{socket_path});
 
     // --- Poll loop ---
@@ -119,7 +118,13 @@ pub fn main() !void {
 
     try stdout.print("[zig-sidecar] polling...\n", .{});
 
+    var polls: u32 = 0;
     while (true) {
+        // A sidecar exits when its control socket closes: the server
+        // is gone, and nothing else would stop this loop.
+        polls +%= 1;
+        if (polls % server_gone_check_interval == 0 and server_gone(sock_fd)) return;
+
         for (0..slot_count) |i| {
             const slot_offset = REGION_HEADER_SIZE + i * slot_pair_size;
             const hdr = region + slot_offset;
@@ -149,13 +154,9 @@ pub fn main() !void {
             crc.update(request_area[0..request_len]);
             if (crc.final() != stored_crc) continue;
 
-            // Parse CALL: [tag][request_id: u32 BE][name_len: u16 BE][name][args]
-            const payload = request_area[0..request_len];
-            if (payload.len < 7 or payload[0] != @intFromEnum(protocol.CallTag.call)) continue;
-            const request_id = std.mem.readInt(u32, payload[1..5], .big);
-            const name_len = std.mem.readInt(u16, payload[5..7], .big);
-            if (7 + name_len > payload.len) continue;
-            const name = payload[7..][0..name_len];
+            const call = call_parse(request_area[0..request_len]) orelse continue;
+            const request_id = call.request_id;
+            const name = call.name;
 
             // Build RESULT.
             const response_area = hdr + SLOT_HEADER_SIZE + frame_max;
@@ -163,12 +164,12 @@ pub fn main() !void {
 
             if (std.mem.eql(u8, name, "handle_render") or std.mem.eql(u8, name, "route_prefetch")) {
                 // Build RESULT: [tag][request_id][flag][payload]
-                const result_data = build_minimal_result(name, payload[7 + name_len ..]);
+                const result_data = build_minimal_result(name, call.args);
                 rpos = protocol.build_result(
                     response_area[0..frame_max],
                     request_id,
                     .success,
-                    &result_data.data,
+                    result_data.data[0..result_data.len],
                 ) orelse continue;
             } else {
                 rpos = protocol.build_result(
@@ -205,6 +206,60 @@ pub fn main() !void {
             calls_processed += 1;
         }
     }
+}
+
+/// How many passes over the slots between looks at the control
+/// socket: one look is a system call, a pass is not.
+const server_gone_check_interval = 4096;
+
+/// Whether the server closed the control socket. It sends nothing on
+/// it, so anything but "nothing to read yet" is the end.
+fn server_gone(sock_fd: posix.fd_t) bool {
+    var byte: [1]u8 = undefined;
+    const n = posix.recv(sock_fd, &byte, posix.MSG.DONTWAIT) catch |err| switch (err) {
+        error.WouldBlock => return false,
+        else => return true,
+    };
+    return n == 0;
+}
+
+const Call = struct {
+    request_id: u64,
+    name: []const u8,
+    args: []const u8,
+};
+
+/// A CALL as `protocol.build_call` writes it:
+/// [tag][request_id: u64 BE][name_len: u16 BE][name][args]. Null for
+/// anything else.
+fn call_parse(payload: []const u8) ?Call {
+    const header_size = 1 + 8 + 2;
+    if (payload.len < header_size) return null;
+    if (payload[0] != @intFromEnum(protocol.CallTag.call)) return null;
+    const name_len = std.mem.readInt(u16, payload[9..11], .big);
+    if (header_size + name_len > payload.len) return null;
+    return .{
+        .request_id = std.mem.readInt(u64, payload[1..9], .big),
+        .name = payload[header_size..][0..name_len],
+        .args = payload[header_size + name_len ..],
+    };
+}
+
+test "call_parse reads what the server's build_call writes" {
+    var buf: [128]u8 = undefined;
+    const request_id: u64 = 0x0102_0304_0506_0708;
+    const len = protocol.build_call(&buf, request_id, "handle_render", "args!").?;
+    const call = call_parse(buf[0..len]).?;
+    try std.testing.expectEqual(request_id, call.request_id);
+    try std.testing.expectEqualStrings("handle_render", call.name);
+    try std.testing.expectEqualStrings("args!", call.args);
+
+    // Cut anywhere, it is not a CALL; nor is a frame of another kind.
+    for (0..1 + 8 + 2 + "handle_render".len) |cut| {
+        try std.testing.expect(call_parse(buf[0..cut]) == null);
+    }
+    buf[0] = @intFromEnum(protocol.CallTag.result);
+    try std.testing.expect(call_parse(buf[0..len]) == null);
 }
 
 const MinimalResult = struct {
