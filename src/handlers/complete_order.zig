@@ -14,7 +14,7 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.complete_order),
+    t.OrderCompletion,
     t.Identity,
     Status,
 );

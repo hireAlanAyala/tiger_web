@@ -1,7 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
-const cs = @import("framework/checksum.zig");
+const fw_message = @import("framework/message.zig");
 
 pub const maybe = stdx.maybe;
 
@@ -10,48 +10,20 @@ pub const maybe = stdx.maybe;
 /// status a scanned `[handle]` returns.
 pub const Status = @import("generated/project.generated.zig").Status;
 
-/// Session action — set by handle (verify_login_code, logout).
-pub const SessionAction = enum { none, set_authenticated, clear };
-
-/// Pipeline response — the framework envelope. Handler decision + auth.
-/// No domain data — that flows through handler cache → render.
-pub const PipelineResponse = struct {
-    status: Status,
-    session_action: SessionAction,
-    user_id: u128,
-    is_authenticated: bool,
-    is_new_visitor: bool,
-};
+pub const SessionAction = fw_message.SessionAction;
+pub const PipelineResponse = fw_message.PipelineResponseType(Status);
 
 /// Operation enum — generated from operations.json by the scanner.
 /// Values are stable across builds (WAL compatibility).
 /// Methods (is_mutation, from_string) are on the generated enum.
 pub const Operation = @import("generated/project.generated.zig").Operation;
 
-/// Input event type — what the message body carries for this operation.
-/// Standalone function (not a method on Operation) because it references
-/// body types defined in this file. The Operation enum is dependency-free.
-pub fn EventType(comptime op: Operation) type {
-    return switch (op) {
-        .create_product, .update_product => Product,
-        .create_collection => ProductCollection,
-        .add_collection_member, .remove_collection_member => u128,
-        .transfer_inventory => InventoryTransfer,
-        .create_order => OrderRequest,
-        .complete_order => OrderCompletion,
-        .search_products => SearchQuery,
-        .request_login_code => LoginCodeRequest,
-        .verify_login_code => LoginVerification,
-        .list_products, .list_collections, .list_orders => ListParams,
-        else => void,
-    };
-}
-
-/// Derive event_tag from EventType at runtime.
+/// Which kind of body an operation carries, from the body type its
+/// handler declares. For the fuzzers, which build bodies by kind.
 pub fn event_tag(op: Operation) EventTag {
     return switch (op) {
         inline else => |comptime_op| comptime blk: {
-            const T = EventType(comptime_op);
+            const T = Message.BodyType(comptime_op);
             if (T == void) break :blk EventTag.none;
             break :blk EventTag.from_type(T);
         },
@@ -492,113 +464,17 @@ comptime {
     assert(@sizeOf(LoginVerification) <= body_max);
 }
 
-/// Fixed-size message — extern struct with no padding for WAL serialization.
-/// The operation field determines the body's type; access through body_as().
-///
-/// Fields ordered largest-to-smallest alignment to avoid padding gaps.
-/// WAL fields (checksum, checksum_body, parent, op, timestamp) are populated
-/// by wal.zig at commit time. Zeroed when constructed by codec/fuzz/tests.
-pub const Message = extern struct {
-    checksum: u128,
-    checksum_body: u128,
-    parent: u128,
-    id: u128,
-    user_id: u128,
-    op: u64,
-    timestamp: i64,
-    operation: Operation,
-    credential: [credential_max]u8,
-    credential_len: u8,
-    reserved: [13]u8,
-    body: [body_max]u8,
+/// The request as the pipeline carries it (`framework/message.zig`),
+/// for this app's operations and its largest body.
+pub const Message = fw_message.MessageType(
+    Operation,
+    body_max,
+    @import("generated/project.generated.zig").handler_imports,
+);
 
-    pub const credential_max = 97; // auth.cookie_value_max
-
-    /// Byte offset where the body begins. Header = [16..body_offset], body = [body_offset..].
-    pub const body_offset = @offsetOf(Message, "body");
-
-    comptime {
-        assert(stdx.no_padding(Message));
-        assert(@sizeOf(Message) == 880);
-        assert(body_offset == 208);
-    }
-
-    /// Copy raw credential bytes (e.g. cookie value) onto the message.
-    pub fn set_credential(self: *Message, cookie_val: ?[]const u8) void {
-        if (cookie_val) |cv| {
-            assert(cv.len <= credential_max);
-            stdx.copy_disjoint(.exact, u8, self.credential[0..cv.len], cv);
-            self.credential_len = @intCast(cv.len);
-        } else {
-            self.credential_len = 0;
-        }
-    }
-
-    /// Returns the credential slice, or null if no credential is set.
-    pub fn credential_slice(self: *const Message) ?[]const u8 {
-        if (self.credential_len == 0) return null;
-        assert(self.credential_len <= credential_max);
-        return self.credential[0..self.credential_len];
-    }
-
-    /// Construct a message with a typed event value copied into the body.
-    /// Zeroes all fields first — WAL fields default to 0.
-    pub fn init(operation: Operation, id: u128, user_id: u128, event: anytype) Message {
-        var msg = std.mem.zeroes(Message);
-        msg.operation = operation;
-        msg.id = id;
-        msg.user_id = user_id;
-        const T = @TypeOf(event);
-        if (T != void) {
-            comptime assert(@sizeOf(T) <= body_max);
-            stdx.copy_disjoint(.exact, u8, msg.body[0..@sizeOf(T)], std.mem.asBytes(&event));
-        }
-        return msg;
-    }
-
-    /// Typed read access to the body region. Returns a pointer into the
-    /// message's body — no copy. Runtime assert checks the operation's
-    /// event tag matches T (pair assertion with init).
-    pub fn body_as(self: *const Message, comptime T: type) *const T {
-        comptime {
-            assert(@sizeOf(T) > 0);
-            assert(@sizeOf(T) <= body_max);
-        }
-        assert(event_tag(self.operation) == comptime EventTag.from_type(T));
-        return @ptrCast(@alignCast(&self.body));
-    }
-
-    /// Compute checksum_body over body, then checksum over the header
-    /// region only (bytes [16..body_offset]). Follows TigerBeetle's
-    /// set_checksum_body() then set_checksum() pattern.
-    ///
-    /// checksum covers the header (which includes checksum_body), so it
-    /// transitively covers the body. But the two checksums are independent:
-    /// checksum validates the header, checksum_body validates the body.
-    pub fn set_checksum(self: *Message) void {
-        self.checksum_body = cs.checksum(&self.body);
-        const checksum_size = @sizeOf(@TypeOf(self.checksum));
-        self.checksum = cs.checksum(std.mem.asBytes(self)[checksum_size..body_offset]);
-    }
-
-    /// Validate header checksum only (bytes [16..body_offset]).
-    /// Sufficient for recovery scanning — one Aegis pass over the
-    /// header region, not the full entry.
-    pub fn valid_checksum_header(self: *const Message) bool {
-        const checksum_size = @sizeOf(@TypeOf(self.checksum));
-        return self.checksum == cs.checksum(std.mem.asBytes(self)[checksum_size..body_offset]);
-    }
-
-    /// Validate body checksum independently.
-    pub fn valid_checksum_body(self: *const Message) bool {
-        return self.checksum_body == cs.checksum(&self.body);
-    }
-
-    /// Validate both checksums. Header first (cheap reject), then body.
-    pub fn valid_checksum(self: *const Message) bool {
-        return self.valid_checksum_header() and self.valid_checksum_body();
-    }
-};
+comptime {
+    assert(@sizeOf(Message) == 880);
+}
 
 /// Maximum number of items returned in a single list response.
 /// Constrained by send_buf_max — the rendered HTML for list_max items
@@ -785,19 +661,7 @@ pub const UserWrite = extern struct {
     }
 };
 
-/// Prefetch identity — auth context resolved during the prefetch phase.
-pub const PrefetchIdentity = extern struct {
-    user_id: u128,
-    kind: MessageResponse.SessionKind,
-    is_authenticated: u8,
-    is_new: u8,
-    reserved: [13]u8,
-
-    comptime {
-        assert(stdx.no_padding(PrefetchIdentity));
-        assert(@sizeOf(PrefetchIdentity) == 32);
-    }
-};
+pub const PrefetchIdentity = fw_message.PrefetchIdentity;
 
 /// Result payload — self-describing tagged union for response encoding.
 /// The encoder switches on the variant — no external context needed.
@@ -826,10 +690,7 @@ pub const MessageResponse = struct {
     kind: SessionKind = .anonymous,
     is_new_visitor: bool = false,
 
-    pub const SessionKind = enum(u8) {
-        anonymous = 0,
-        authenticated = 1,
-    };
+    pub const SessionKind = fw_message.SessionKind;
 
     pub const empty_ok = MessageResponse{
         .status = .ok,

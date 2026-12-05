@@ -11,7 +11,7 @@ pub const Prefetch = struct { products: ?t.BoundedListType(t.ProductRow, t.list_
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.search_products),
+    t.SearchQuery,
     t.Identity,
     Status,
 );

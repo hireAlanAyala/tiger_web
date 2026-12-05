@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const message = @import("message.zig");
 const protocol = @import("framework/protocol.zig");
 const state_machine = @import("state_machine.zig");
+const storage = @import("storage.zig");
 const generated = @import("generated/project.generated.zig");
 const shapes = @import("framework/project.zig");
 const HandlerDispatchType = @import("framework/handler_dispatch.zig").HandlerDispatchType;
@@ -29,6 +30,20 @@ pub const handler_dispatch = HandlerDispatchType(
     state_machine.HandleResult,
     generated.handler_imports,
 );
+
+/// The app's database: its tables are created when a fresh database is
+/// opened.
+pub const Storage = storage.SqliteStorageType(schema);
+
+const schema: storage.Schema = .{
+    .sql = @embedFile("storage/schema.sql"),
+    .version = 3,
+    // v3: collections can be deactivated, members removed.
+    .migration =
+    \\ALTER TABLE collections ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+    \\ALTER TABLE collection_members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
+    ,
+};
 
 comptime {
     shapes.routes_check(routes);

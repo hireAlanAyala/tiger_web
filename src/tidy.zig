@@ -97,6 +97,18 @@ const Errors = struct {
         );
     }
 
+    pub fn add_framework_import(
+        errors: *Errors,
+        file: SourceFile,
+        offset: usize,
+        import_path: []const u8,
+    ) void {
+        errors.emit(
+            "{s}:{d}: error: framework imports {s}; take it through App\n",
+            .{ file.path, file.line_number(offset), import_path },
+        );
+    }
+
     pub fn add_banned_reminder(
         errors: *Errors,
         file: SourceFile,
@@ -276,6 +288,7 @@ fn tidy_file(
         tidy_lines(file, errors);
         tidy_type_functions(file, errors);
         tidy_benchmark_discipline(file, errors);
+        tidy_framework_imports(file, errors);
 
         var tree = try std.zig.Ast.parse(gpa, file.text, .zig);
         defer tree.deinit(gpa);
@@ -447,6 +460,83 @@ fn tidy_benchmark_discipline(file: SourceFile, errors: *Errors) void {
     if (std.mem.indexOf(u8, file.text, required_call) == null) {
         errors.add_missing_bench_invariant(file, required_call ++ " call");
     }
+}
+
+/// Tiger-web addition (no TB analog): the framework is compiled for
+/// any project, so a file under `src/framework/` reaches a project's
+/// types only through the `App` parameter, never by importing a file
+/// outside its own directory. The exceptions are named, each with why.
+fn tidy_framework_imports(file: SourceFile, errors: *Errors) void {
+    const directory = "src/framework/";
+    if (!std.mem.startsWith(u8, file.path, directory)) return;
+
+    const exceptions = [_]struct { file: []const u8, import: []const u8 }{
+        // The tracer names operations and statuses in its events (as
+        // TB's trace/event.zig imports tigerbeetle.zig). Ends when the
+        // project is a module the tracer can import (project-compile
+        // step 5).
+        .{ .file = "src/framework/server.zig", .import = "../trace.zig" },
+        // cp of TB's multiversion.zig, which takes Timeout from the
+        // vsr.zig hub; ours is in the hub of the same shape.
+        .{ .file = "src/framework/multiversion.zig", .import = "../tiger_web.zig" },
+    };
+
+    // One "../" per directory below src/framework stays inside it.
+    const depth = std.mem.count(u8, file.path[directory.len..], "/");
+    const needle = "@" ++ "import(\"";
+    var offset: usize = 0;
+    while (std.mem.indexOfPos(u8, file.text, offset, needle)) |found| {
+        const start = found + needle.len;
+        const end = std.mem.indexOfScalarPos(u8, file.text, start, '"') orelse return;
+        offset = end;
+        const import_path = file.text[start..end];
+
+        var ups: usize = 0;
+        while (std.mem.startsWith(u8, import_path[ups * 3 ..], "../")) ups += 1;
+        if (ups <= depth) continue;
+
+        const excepted = for (exceptions) |exception| {
+            if (std.mem.eql(u8, exception.file, file.path) and
+                std.mem.eql(u8, exception.import, import_path)) break true;
+        } else false;
+        if (!excepted) errors.add_framework_import(file, found, import_path);
+    }
+}
+
+test tidy_framework_imports {
+    try check_tidy_file(
+        \\src/framework/example.zig
+    ,
+        \\pub const inside = @import("http.zig");
+        \\pub const outside = @import("../message.zig");
+    ,
+        snap(@src(),
+            \\src/framework/example.zig:2: error: framework imports ../message.zig; take it through App
+            \\
+        ),
+    );
+    // A subdirectory's "../" is still the framework; "../../" is not.
+    try check_tidy_file(
+        \\src/framework/io/example.zig
+    ,
+        \\pub const inside = @import("../constants.zig");
+        \\pub const outside = @import("../../message.zig");
+    ,
+        snap(@src(),
+            \\src/framework/io/example.zig:2: error: framework imports ../../message.zig; take it through App
+            \\
+        ),
+    );
+    // Outside the framework directory the rule does not apply.
+    try check_tidy_file(
+        \\src/example.zig
+    ,
+        \\pub const app = @import("../message.zig");
+    ,
+        snap(@src(),
+            \\
+        ),
+    );
 }
 
 test tidy_banned {
@@ -1384,7 +1474,7 @@ const DeadFilesDetector = struct {
         //     run via `zig build test`, not @import'd)
         //   - tiger_unit_tests.zig (aggregator, run via `zig build unit-test-build`)
         //   - *_benchmark.zig (each is a build.addExecutable root)
-        //   - zig_sidecar.zig / adapters/zig_adapter.zig (separate build targets)
+        //   - zig_sidecar.zig (separate build target)
         //   - scripts.zig (script dispatcher root)
         //   - build.zig (Zig build script convention).
         const entry_points: []const []const u8 = &.{
@@ -1400,7 +1490,6 @@ const DeadFilesDetector = struct {
             "project_tests.zig",
             "scripts.zig",
             "zig_sidecar.zig",
-            "zig_adapter.zig",
             // Benchmark binaries — each is its own build.addExecutable root.
             "aegis_checksum_benchmark.zig",
             "crc_frame_benchmark.zig",

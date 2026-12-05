@@ -8,7 +8,7 @@ pub const Prefetch = struct { existing: ?t.ProductRow };
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.delete_product),
+    void,
     t.Identity,
     Status,
 );

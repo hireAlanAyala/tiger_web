@@ -9,7 +9,7 @@ pub const Prefetch = struct {
     items: ?t.BoundedListType(t.OrderItemRow, t.order_items_max),
 };
 
-pub const Context = t.HandlerContextType(Prefetch, t.EventType(.cancel_order), t.Identity, Status);
+pub const Context = t.HandlerContextType(Prefetch, void, t.Identity, Status);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");

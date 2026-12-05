@@ -708,11 +708,51 @@ ships that a later step is known to replace.
       `sim_force_sidecar_dispatch`. Both end with step 7.
     - The scanner still cannot be built when the project file is
       missing (see 3d). Ends with step 6.
-- [ ] **4. The framework takes the domain through `App` only.** Remove
-  the 29 direct imports from `server.zig`. `Message` becomes a
-  framework type. The schema leaves `SqliteStorage`. Add the tidy rule.
-  Delete the unused `src/framework/app.zig` or make it the binding;
-  not both.
+- [x] **4. The framework takes the domain through `App` only.**
+  - `protocol.zig` and `sidecar_dispatch.zig` are framework files now
+    (`src/framework/`). The protocol's write and query limits were the
+    shop's order size; they are the framework's own numbers (same
+    values), and the shop asserts its requests fit (`src/project.zig`).
+  - `server.zig` imports nothing of the app. `zig build tidy` refuses
+    an import that leaves `src/framework/`, with two named exceptions:
+    the tracer (ends with step 5) and TB's `Timeout` in the module hub.
+  - `Message` is `framework/message.zig`'s `MessageType(Operation,
+    body_max, handler_imports)`. The `EventType` table is gone: each
+    native handler names its body type, and `Message.BodyType(op)`
+    reads it from the handler table.
+  - The schema left storage: `SqliteStorageType(schema)`. The shop's
+    schema and its one migration are data in `src/project.zig`; a
+    project with none gets an empty database (tested).
+  - `src/framework/app.zig` and `adapters/zig_adapter.zig` are
+    deleted. The one part worth keeping, the comptime check of a
+    native handler's four phases, never matched the real handlers; it
+    is corrected and now runs for every native handler, so a wrong
+    signature fails the build naming the operation and the phase.
+  - Found on the way:
+    - [x] A list query run for a sidecar handler returned at most 18
+      rows (the shop's page size), silently; the starter template asks
+      for 50. Now every row the query yields, bounded by the buffer;
+      rows that do not fit fail the query with a warning.
+    - [ ] A prefetch query that fails (bad SQL, rows that do not fit)
+      reaches the handler as "no rows" on both the one-trip and the
+      two-trip path. A handler cannot tell it from an empty table. The
+      request should fail instead. On the one-trip path, when fewer
+      than 6 bytes are left, nothing is written for the query at all
+      and the row-set count is then wrong.
+    - `Message` still carries five write-ahead-log fields (checksums,
+      parent, op, timestamp) and `set_checksum`, which only its own
+      tests use; the log has had its own entry header since it became
+      a log of SQL writes. Moved as they were. To remove or to justify
+      before step 10.
+  - Left for step 5, where the binding for any project is written:
+    - The body limit a project without native handlers gets. The shop
+      keeps the size of its order request (672 bytes); a sidecar
+      project's body is the request's bytes, so its limit should be the
+      HTTP body limit (4096).
+    - `src/storage.zig`, `src/state_machine.zig`, `src/supervisor.zig`,
+      `src/html.zig`, `src/trace*.zig` are framework code still outside
+      `src/framework/`. Storage's tests read the shop's tables, which
+      is what keeps it there.
 - [ ] **5. The `project` module.** `build.zig` takes a project
   directory; the repository's default is the ecommerce app. All
   existing gates now run through the project path.

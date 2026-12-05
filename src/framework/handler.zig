@@ -1,5 +1,6 @@
 const std = @import("std");
 const stdx = @import("stdx");
+const parse = @import("parse.zig");
 
 /// Handler interface types — comptime-generated per operation.
 ///
@@ -76,30 +77,30 @@ pub fn HandlerContextType(
         /// Access body — asserts non-void at comptime.
         pub fn body_val(
             self: @This(),
-        ) if (Body == void) @compileError("no body for void EventType") else *const Body {
+        ) if (Body == void) @compileError("this operation has no body") else *const Body {
             return self.body;
         }
     };
 }
 
-/// Validate that a handler module has the required interface.
+/// Validate that a native handler module has the required interface.
 ///
-/// Called at comptime by App() for each handler in the tuple.
+/// Called at comptime by `HandlerDispatchType` for every module in a
+/// project's handler table, so that a handler with a missing or
+/// mistyped phase fails with a message that names the operation and
+/// the phase, not with an error from inside the dispatch code.
 /// Checks that the handler exports the right types AND full function
 /// signatures (parameter types, return types, parameter count).
 ///
-/// App-level types (Message, HandleResult) are passed as comptime parameters.
+/// The body, identity and status types are the handler's own, read
+/// from its `Context` (`HandlerContextType`).
 /// Render returns []const u8 or a comptime tuple — validated by the framework.
-///
-/// Returns a descriptor struct with resolved types for dispatch generation.
 pub fn ValidateHandlerType(
     comptime handler: type,
     comptime operation: anytype,
-    comptime Identity: type,
-    comptime Status: type,
     comptime Message: type,
     comptime HandleResult: type,
-) type {
+) void {
     const op_name = @tagName(operation);
 
     // Handler must export a Prefetch type that is a struct.
@@ -111,9 +112,20 @@ pub fn ValidateHandlerType(
         @compileError("handler for ." ++ op_name ++ ": Prefetch must be a struct");
     }
 
-    // Resolve the body type from the operation's EventType.
-    const Body = operation.EventType();
-    const Ctx = HandlerContextType(Prefetch, Body, Identity, Status);
+    // Handler must export its Context, built by HandlerContextType
+    // over that Prefetch.
+    if (!@hasDecl(handler, "Context")) {
+        @compileError("handler for ." ++ op_name ++ " must export a Context type");
+    }
+    const Ctx = handler.Context;
+    if (!@hasDecl(Ctx, "PrefetchType") or !@hasDecl(Ctx, "BodyType")) {
+        @compileError("handler for ." ++ op_name ++
+            ": Context must come from HandlerContextType");
+    }
+    if (Ctx.PrefetchType != Prefetch) {
+        @compileError("handler for ." ++ op_name ++
+            ": Context is not built over the handler's Prefetch");
+    }
 
     // --- Validate route ---
     if (!@hasDecl(handler, "route")) {
@@ -121,8 +133,16 @@ pub fn ValidateHandlerType(
     }
     {
         const info = @typeInfo(@TypeOf(handler.route)).@"fn";
-        if (info.params.len < 3) {
-            @compileError("handler for ." ++ op_name ++ ": route must accept (Method, path, body)");
+        if (info.params.len != 2) {
+            @compileError("handler for ." ++ op_name ++ ": route must accept (params, body)");
+        }
+        if (info.params[0].type != parse.RouteParams) {
+            @compileError("handler for ." ++ op_name ++
+                ": route first param must be RouteParams");
+        }
+        if (info.params[1].type != []const u8) {
+            @compileError("handler for ." ++ op_name ++
+                ": route second param must be []const u8");
         }
         const Return = info.return_type orelse
             @compileError("handler for ." ++ op_name ++ ": route must have a return type");
@@ -138,6 +158,14 @@ pub fn ValidateHandlerType(
     }
     {
         const info = @typeInfo(@TypeOf(handler.prefetch)).@"fn";
+        if (info.params.len != 2) {
+            @compileError("handler for ." ++ op_name ++ ": prefetch must accept (storage, msg)");
+        }
+        // First param is the read-only storage (anytype).
+        if (info.params[1].type != *const Message) {
+            @compileError("handler for ." ++ op_name ++
+                ": prefetch second param must be *const " ++ @typeName(Message));
+        }
         const Return = info.return_type orelse
             @compileError("handler for ." ++ op_name ++ ": prefetch must have a return type");
         if (Return != ?Prefetch) {
@@ -194,12 +222,6 @@ pub fn ValidateHandlerType(
             }
         }
     }
-
-    return struct {
-        pub const Context = Ctx;
-        pub const PrefetchType = Prefetch;
-        pub const BodyType = Body;
-    };
 }
 
 // =====================================================================
@@ -288,25 +310,18 @@ const MockOp = enum(u8) {
     root = 0,
     get_thing = 1,
     create_thing = 2,
-
-    pub fn EventType(comptime op: MockOp) type {
-        return switch (op) {
-            .root, .get_thing => void,
-            .create_thing => MockBody,
-        };
-    }
 };
 
-// Forward-declare context types using the handler's own Prefetch type.
-// Must match what ValidateHandlerType computes internally.
+// Each handler builds its Context over its own Prefetch type;
+// ValidateHandlerType reads the body type from it.
 
 const MockReadOnlyHandler = struct {
     pub const Prefetch = struct { product: ?u32 };
     pub const Context = HandlerContextType(Prefetch, void, MockIdentity, MockStatus);
-    pub fn route(_: @import("http.zig").Method, _: []const u8, _: []const u8) ?MockMessage {
+    pub fn route(_: parse.RouteParams, _: []const u8) ?MockMessage {
         return null;
     }
-    pub fn prefetch() ?Prefetch {
+    pub fn prefetch(_: anytype, _: *const MockMessage) ?Prefetch {
         return null;
     }
     pub fn handle(_: Context, _: anytype) MockHandleResult {
@@ -318,15 +333,16 @@ const MockReadOnlyHandler = struct {
     }
 };
 
-// Mutation handler — correct signatures for typed EventType.
+// Mutation handler — correct signatures for a typed body.
 
 const MockMutationHandler = struct {
     pub const Prefetch = struct { existing: ?u32 };
-    const Ctx = HandlerContextType(Prefetch, MockBody, MockIdentity, MockStatus);
-    pub fn route(_: @import("http.zig").Method, _: []const u8, _: []const u8) ?MockMessage {
+    pub const Context = HandlerContextType(Prefetch, MockBody, MockIdentity, MockStatus);
+    const Ctx = Context;
+    pub fn route(_: parse.RouteParams, _: []const u8) ?MockMessage {
         return null;
     }
-    pub fn prefetch() ?Prefetch {
+    pub fn prefetch(_: anytype, _: *const MockMessage) ?Prefetch {
         return null;
     }
     pub fn handle(_: Ctx, _: anytype) MockHandleResult {
@@ -338,27 +354,17 @@ const MockMutationHandler = struct {
     }
 };
 
-test "ValidateHandlerType read-only" {
-    const V = ValidateHandlerType(
+test "ValidateHandlerType: read-only and mutation handlers pass" {
+    comptime ValidateHandlerType(
         MockReadOnlyHandler,
         MockOp.get_thing,
-        MockIdentity,
-        MockStatus,
         MockMessage,
         MockHandleResult,
     );
-    try std.testing.expect(V.PrefetchType == MockReadOnlyHandler.Prefetch);
-    try std.testing.expect(V.BodyType == void);
-}
-
-test "ValidateHandlerType mutation" {
-    const V = ValidateHandlerType(
+    comptime ValidateHandlerType(
         MockMutationHandler,
         MockOp.create_thing,
-        MockIdentity,
-        MockStatus,
         MockMessage,
         MockHandleResult,
     );
-    try std.testing.expect(V.BodyType == MockBody);
 }

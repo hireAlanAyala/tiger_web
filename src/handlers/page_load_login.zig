@@ -8,7 +8,7 @@ pub const Prefetch = struct {};
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.page_load_login),
+    void,
     t.Identity,
     Status,
 );

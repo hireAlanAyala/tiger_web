@@ -12,7 +12,7 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.update_product),
+    t.Product,
     t.Identity,
     Status,
 );

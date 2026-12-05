@@ -10,7 +10,7 @@ pub const Prefetch = struct { existing: ?t.CollectionRow };
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.create_collection),
+    t.ProductCollection,
     t.Identity,
     Status,
 );

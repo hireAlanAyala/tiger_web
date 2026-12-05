@@ -13,7 +13,7 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.add_collection_member),
+    u128,
     t.Identity,
     Status,
 );

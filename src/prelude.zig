@@ -24,7 +24,6 @@ pub const HandlerContextType = fw_handler.HandlerContextType;
 pub const Message = message.Message;
 pub const MessageResponse = message.MessageResponse;
 pub const Operation = message.Operation;
-pub const EventType = message.EventType;
 pub const Status = message.Status;
 pub const Identity = message.PrefetchIdentity;
 pub const Product = message.Product;
@@ -50,7 +49,7 @@ pub const payment_ref_max = message.payment_ref_max;
 pub const OrderStatus = message.OrderStatus;
 
 // --- Storage ---
-pub const Storage = @import("storage.zig").SqliteStorage;
+pub const Storage = @import("project.zig").Storage;
 pub const BoundedListType = stdx.BoundedListType;
 
 // --- Query row types ---

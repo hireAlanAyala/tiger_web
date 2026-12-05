@@ -363,7 +363,7 @@ fn validateHandlersInterface(comptime H: type) void {
 //
 // This is the composition root pattern — one place binds types,
 // everyone else consumes. Same as TigerBeetle's vsr.zig.
-pub const Storage = @import("storage.zig").SqliteStorage;
+pub const Storage = @import("project.zig").Storage;
 
 /// Pre-computed SM type for native-only consumers (tests, fuzz,
 /// benchmarks). SM is handler-agnostic — pure framework services.

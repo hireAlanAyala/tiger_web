@@ -8,7 +8,7 @@ pub const Prefetch = struct { existing: ?t.CollectionRow };
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.delete_collection),
+    void,
     t.Identity,
     Status,
 );

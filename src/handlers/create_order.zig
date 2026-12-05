@@ -12,7 +12,7 @@ pub const Prefetch = struct {
     order_id: u128,
 };
 
-pub const Context = t.HandlerContextType(Prefetch, t.EventType(.create_order), t.Identity, Status);
+pub const Context = t.HandlerContextType(Prefetch, t.OrderRequest, t.Identity, Status);
 
 pub fn gen_fuzz_message(prng: *PRNG, pools: fuzz_lib.IdPools) ?t.Message {
     if (pools.product_ids.len == 0) return null;

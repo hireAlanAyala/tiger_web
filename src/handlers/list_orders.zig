@@ -7,7 +7,7 @@ pub const Status = enum { ok };
 
 pub const Prefetch = struct { orders: ?t.BoundedListType(t.OrderRow, t.list_max) };
 
-pub const Context = t.HandlerContextType(Prefetch, t.EventType(.list_orders), t.Identity, Status);
+pub const Context = t.HandlerContextType(Prefetch, t.ListParams, t.Identity, Status);
 
 pub fn gen_fuzz_message(prng: *PRNG, _: fuzz_lib.IdPools) ?t.Message {
     const fuzz = @import("../fuzz.zig");

@@ -8,7 +8,7 @@ pub const Prefetch = struct { product: ?t.ProductRow };
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.get_product_inventory),
+    void,
     t.Identity,
     Status,
 );

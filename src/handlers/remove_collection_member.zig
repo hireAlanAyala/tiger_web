@@ -8,7 +8,7 @@ pub const Prefetch = struct { collection_id: u128, product_id: u128, collection:
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.remove_collection_member),
+    u128,
     t.Identity,
     Status,
 );

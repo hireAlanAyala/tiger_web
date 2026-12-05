@@ -15,6 +15,7 @@
 //! operation native, none (a TypeScript project), or some.
 
 const std = @import("std");
+const handler = @import("handler.zig");
 
 /// Runtime where each operation's handler executes. Mirrors the
 /// `Runtime` enum in `src/annotation_scanner.zig` (the manifest's
@@ -168,8 +169,9 @@ pub fn HandlerDispatchType(
             };
         }
 
-        // Comptime safety: every native handler must export input_valid and
-        // gen_fuzz_message. Without these, the fuzzer silently falls through
+        // Comptime safety: every native handler has the four phases with
+        // the right signatures (`ValidateHandlerType`), and exports
+        // input_valid and gen_fuzz_message. Without these, the fuzzer silently falls through
         // to the else arm and sends void-body messages to typed handlers.
         // This restores the exhaustive safety that per-operation switches provided.
         comptime {
@@ -177,15 +179,14 @@ pub fn HandlerDispatchType(
                 const op: Operation = @enumFromInt(f.value);
                 if (is_sidecar_operation(op)) continue;
                 const H = HandlerModuleType(op);
+                handler.ValidateHandlerType(H, op, Message, HandleResult);
                 // Handlers with struct body types need input_valid for field validation.
                 // Void and primitive bodies (u128) have nothing to validate.
-                if (@hasDecl(H, "Context")) {
-                    const BT = H.Context.BodyType;
-                    if (BT != void and @typeInfo(BT) == .@"struct") {
-                        if (!@hasDecl(H, "input_valid"))
-                            @compileError("native handler '" ++ f.name ++
-                                "' must export pub fn input_valid");
-                    }
+                const BT = H.Context.BodyType;
+                if (BT != void and @typeInfo(BT) == .@"struct") {
+                    if (!@hasDecl(H, "input_valid"))
+                        @compileError("native handler '" ++ f.name ++
+                            "' must export pub fn input_valid");
                 }
                 if (!@hasDecl(H, "gen_fuzz_message"))
                     @compileError("native handler '" ++ f.name ++

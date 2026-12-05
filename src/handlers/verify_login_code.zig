@@ -11,7 +11,7 @@ pub const Prefetch = struct {};
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.verify_login_code),
+    t.LoginVerification,
     t.Identity,
     Status,
 );

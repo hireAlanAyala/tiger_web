@@ -11,7 +11,7 @@ pub const Prefetch = struct {
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.transfer_inventory),
+    t.InventoryTransfer,
     t.Identity,
     Status,
 );

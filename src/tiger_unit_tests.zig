@@ -36,6 +36,7 @@ comptime {
     _ = @import("app.zig");
     _ = @import("message.zig");
     _ = @import("framework/protocol.zig");
+    _ = @import("framework/message.zig");
     _ = @import("project.zig");
     _ = @import("html.zig");
     _ = @import("wal_test.zig");
@@ -48,7 +49,6 @@ comptime {
     _ = @import("state_machine_test.zig");
 
     // Framework tests.
-    _ = @import("framework/app.zig");
     _ = @import("framework/bench.zig");
     _ = @import("framework/handler.zig");
     _ = @import("framework/http.zig");

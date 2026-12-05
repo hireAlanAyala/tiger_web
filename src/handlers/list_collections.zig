@@ -9,7 +9,7 @@ pub const Prefetch = struct { collections: ?t.BoundedListType(t.CollectionRow, t
 
 pub const Context = t.HandlerContextType(
     Prefetch,
-    t.EventType(.list_collections),
+    t.ListParams,
     t.Identity,
     Status,
 );

@@ -222,7 +222,7 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 
-No framework file imports from the app root except via comptime generics (e.g. `ServerType(App, IO, Storage)`) or `../trace.zig` (trace references domain types — same as TB's `trace/event.zig` importing from `tigerbeetle.zig`).
+No framework file imports from the app root except via comptime generics (e.g. `ServerType(App, IO, Storage)`) or `../trace.zig` (trace references domain types — same as TB's `trace/event.zig` importing from `tigerbeetle.zig`). `zig build tidy` enforces it (`tidy_framework_imports`); the two exceptions are named there.
 
 | File | Role |
 |---|---|
@@ -245,6 +245,8 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
 | `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
+| `src/framework/message.zig` | `MessageType(Operation, body_max, handler_imports)` — the request as the pipeline carries it; a body's type is the one its native handler declares. Also `SessionAction`, `PrefetchIdentity`, `PipelineResponseType` |
+| `src/framework/handler.zig` | `HandlerContextType` (what a native handler's phases receive) and `ValidateHandlerType` (comptime check of a handler's four phases, run by dispatch for every native handler) |
 | `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `src/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, and `routes_check`. The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
@@ -270,9 +272,9 @@ Both handler sets implement the same operations and render the same HTML shapes.
 
 | File | Role |
 |---|---|
-| `src/message.zig` | Types: Product, ProductCollection, flat Operation enum with EventType, Message (extern struct, WAL-writable), MessageResponse |
+| `src/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
-| `src/storage.zig` | `SqliteStorage` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode |
+| `src/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of its own: a project's schema is a parameter (`src/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`) |
 | `src/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
 | `src/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `src/generated/project.generated.zig` |
 | `src/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
