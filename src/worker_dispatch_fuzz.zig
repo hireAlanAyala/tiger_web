@@ -10,6 +10,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
+const constants = @import("framework/constants.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const wire = @import("framework/wire.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
@@ -99,7 +100,8 @@ fn fuzz_dispatch(
     const slot = wd.acquire_slot() orelse return 0;
     assert(slot < 8);
     const op: u64 = prng.range_inclusive(u64, 1, 1_000_000);
-    assert(wd.dispatch(slot, "fuzz_worker", "fuzz_args", op, tick));
+    const index = prng.range_inclusive(u8, 0, constants.dispatches_per_handle_max - 1);
+    assert(wd.dispatch(slot, "fuzz_worker", "fuzz_args", .{ .op = op, .index = index }, tick));
     slots[slot] = .{ .op = op, .request_id = wd.entries[slot].request_id };
     counters.dispatches_total += 1;
     return 1;

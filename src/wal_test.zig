@@ -4,6 +4,7 @@ const testing = std.testing;
 const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const Wal = wal_mod.WalType(Operation);
+const checksum = @import("framework/checksum.zig").checksum;
 
 /// The log and the pending index are the framework's and take any
 /// project's operations. These are this file's own: two that dispatch,
@@ -410,7 +411,7 @@ test "WAL dispatch recovery builds pending index" {
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
-        const found = pending.find_by_op(1);
+        const found = pending.find(.{ .op = 1, .index = 0 });
         try testing.expect(found != null);
         try testing.expectEqualSlices(u8, "process_image", found.?.name_slice());
         try testing.expectEqualSlices(u8, "img_data", found.?.args_slice());
@@ -454,7 +455,8 @@ test "WAL dispatch recovery skips a dispatch that names no worker" {
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
-        try testing.expectEqualSlices(u8, "charge_payment", pending.find_by_op(3).?.name_slice());
+        const found = pending.find(.{ .op = 3, .index = 0 }).?;
+        try testing.expectEqualSlices(u8, "charge_payment", found.name_slice());
     }
 }
 
@@ -487,7 +489,9 @@ test "WAL completion resolves dispatch in pending index" {
             4001,
             writes.data[0..writes.len],
             1,
-            1, // completes_op
+            "",
+            0,
+            .{ .op = 1, .index = 0 },
             &scratch,
         );
         try testing.expectEqual(@as(u64, 3), wal.op);
@@ -500,7 +504,7 @@ test "WAL completion resolves dispatch in pending index" {
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 0), pending.pending_count());
-        try testing.expect(pending.find_by_op(1) == null);
+        try testing.expect(pending.find(.{ .op = 1, .index = 0 }) == null);
     }
 }
 
@@ -531,7 +535,7 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
         wal.append_dead_dispatch(
             .slow_worker,
             5100,
-            1, // completes_op
+            .{ .op = 1, .index = 0 },
             &scratch,
         );
         try testing.expectEqual(@as(u64, 3), wal.op);
@@ -583,7 +587,16 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         );
 
         // Op 3: complete first dispatch.
-        wal.append_completion(.worker_a, 6002, writes.data[0..writes.len], 1, 1, &scratch);
+        wal.append_completion(
+            .worker_a,
+            6002,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            .{ .op = 1, .index = 0 },
+            &scratch,
+        );
     }
 
     // Recover — only the second dispatch should be pending.
@@ -593,9 +606,191 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
-        try testing.expect(pending.find_by_op(1) == null); // resolved
-        const found = pending.find_by_op(2);
+        try testing.expect(pending.find(.{ .op = 1, .index = 0 }) == null); // resolved
+        const found = pending.find(.{ .op = 2, .index = 0 });
         try testing.expect(found != null);
         try testing.expectEqualSlices(u8, "worker_b", found.?.name_slice());
+    }
+}
+
+/// Two dispatch sections, one after the other, as one handler's entry
+/// carries them.
+fn sample_dispatch_pair(
+    first: []const u8,
+    second: []const u8,
+) struct { data: [512]u8, len: usize } {
+    const a = sample_dispatch(first, "first");
+    const b = sample_dispatch(second, "second");
+    var buf: [512]u8 = undefined;
+    stdx.copy_disjoint(.exact, u8, buf[0..a.len], a.data[0..a.len]);
+    stdx.copy_disjoint(.exact, u8, buf[a.len..][0..b.len], b.data[0..b.len]);
+    return .{ .data = buf, .len = a.len + b.len };
+}
+
+test "WAL: the dispatches of one entry are recovered and resolved one by one" {
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    const pair = sample_dispatch_pair("charge_payment", "process_image");
+    var scratch: [4096]u8 = undefined;
+
+    // Op 1 dispatches two workers.
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        wal.append_writes(
+            .create_order,
+            7000,
+            writes.data[0..writes.len],
+            1,
+            pair.data[0..pair.len],
+            2,
+            &scratch,
+        );
+    }
+    {
+        var pending = Wal.PendingIndex{};
+        var wal = try Wal.init(test_path(), &pending);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u8, 2), pending.pending_count());
+        const first = pending.find(.{ .op = 1, .index = 0 }).?;
+        const second = pending.find(.{ .op = 1, .index = 1 }).?;
+        try testing.expectEqualSlices(u8, "charge_payment", first.name_slice());
+        try testing.expectEqualSlices(u8, "first", first.args_slice());
+        try testing.expectEqualSlices(u8, "process_image", second.name_slice());
+        try testing.expectEqualSlices(u8, "second", second.args_slice());
+
+        // The second one completes. The first is still owed.
+        wal.append_completion(
+            .process_image,
+            7001,
+            writes.data[0..writes.len],
+            1,
+            "",
+            0,
+            .{ .op = 1, .index = 1 },
+            &scratch,
+        );
+    }
+    {
+        var pending = Wal.PendingIndex{};
+        var wal = try Wal.init(test_path(), &pending);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u8, 1), pending.pending_count());
+        try testing.expect(pending.find(.{ .op = 1, .index = 1 }) == null);
+        const first = pending.find(.{ .op = 1, .index = 0 }).?;
+        try testing.expectEqualSlices(u8, "charge_payment", first.name_slice());
+
+        // The first one is given up on.
+        wal.append_dead_dispatch(.charge_payment, 7002, .{ .op = 1, .index = 0 }, &scratch);
+    }
+    {
+        var pending = Wal.PendingIndex{};
+        var wal = try Wal.init(test_path(), &pending);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u8, 0), pending.pending_count());
+    }
+}
+
+test "WAL: a dispatch made by a completion is recovered" {
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    const dispatch = sample_dispatch("charge_payment", "pay");
+    const pair = sample_dispatch_pair("process_image", "worker_a");
+    var scratch: [4096]u8 = undefined;
+
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        // Op 1 dispatches a worker.
+        wal.append_writes(
+            .create_order,
+            8000,
+            writes.data[0..writes.len],
+            1,
+            dispatch.data[0..dispatch.len],
+            1,
+            &scratch,
+        );
+        // Op 2 completes it, and its handler dispatches two more.
+        wal.append_completion(
+            .charge_payment,
+            8001,
+            writes.data[0..writes.len],
+            1,
+            pair.data[0..pair.len],
+            2,
+            .{ .op = 1, .index = 0 },
+            &scratch,
+        );
+    }
+    {
+        var pending = Wal.PendingIndex{};
+        var wal = try Wal.init(test_path(), &pending);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u8, 2), pending.pending_count());
+        try testing.expect(pending.find(.{ .op = 1, .index = 0 }) == null);
+        const first = pending.find(.{ .op = 2, .index = 0 }).?;
+        const second = pending.find(.{ .op = 2, .index = 1 }).?;
+        try testing.expectEqualSlices(u8, "process_image", first.name_slice());
+        try testing.expectEqual(@intFromEnum(Operation.process_image), first.operation);
+        try testing.expectEqualSlices(u8, "worker_a", second.name_slice());
+        try testing.expectEqual(@as(i64, 8001), second.dispatched_at);
+    }
+}
+
+test "WAL: an entry whose reserved bytes are not zero ends the log" {
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    var scratch: [4096]u8 = undefined;
+    var second_offset: u64 = 0;
+
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        wal.append_writes(.create_product, 9000, writes.data[0..writes.len], 1, "", 0, &scratch);
+        second_offset = @intCast((try std.posix.fstat(wal.fd)).size);
+        wal.append_writes(.create_product, 9001, writes.data[0..writes.len], 1, "", 0, &scratch);
+        try testing.expectEqual(@as(u64, 3), wal.op);
+    }
+
+    // Set one reserved byte of the second entry and give the entry a
+    // checksum that matches: not damage, but a header this version did
+    // not write and cannot read.
+    {
+        const file = try std.fs.cwd().openFileZ(test_path(), .{ .mode = .read_write });
+        defer file.close();
+
+        var entry: [4096]u8 align(@alignOf(wal_mod.EntryHeader)) = undefined;
+        const size = try file.pread(&entry, second_offset);
+        const hdr: *wal_mod.EntryHeader = @ptrCast(&entry);
+        try testing.expectEqual(@as(usize, hdr.entry_len), size);
+        try testing.expect(hdr.valid_checksum(entry[0..size]));
+
+        hdr.reserved[hdr.reserved.len - 1] = 1;
+        try testing.expect(!hdr.valid_checksum(entry[0..size]));
+        const checksum_offset = @offsetOf(wal_mod.EntryHeader, "checksum") + @sizeOf(u128);
+        hdr.checksum = checksum(entry[checksum_offset..size]);
+        try testing.expect(hdr.valid_checksum(entry[0..size]));
+        try file.pwriteAll(entry[0..size], second_offset);
+    }
+
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u64, 2), wal.op);
     }
 }

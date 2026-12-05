@@ -13,8 +13,25 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
 
+/// Which dispatch: the log entry that recorded it, and its place among
+/// that entry's dispatches. One handler can dispatch several workers
+/// (`dispatches_per_handle_max`), and they share an entry.
+pub const DispatchId = struct {
+    op: u64,
+    index: u8,
+
+    pub fn eql(a: DispatchId, b: DispatchId) bool {
+        return a.op == b.op and a.index == b.index;
+    }
+
+    pub fn valid(id: DispatchId) bool {
+        // Op 0 is the log's root entry, which dispatches nothing.
+        return id.op > 0 and id.index < constants.dispatches_per_handle_max;
+    }
+};
+
 pub const PendingDispatch = struct {
-    op: u64, // WAL op that recorded this dispatch
+    id: DispatchId,
     operation: u8, // Operation enum value that created this dispatch
     name: [constants.worker_name_max]u8, // worker name (ASCII)
     name_len: u8, // length of name
@@ -38,17 +55,17 @@ pub const PendingDispatch = struct {
     /// is not one of the project's workers.
     pub fn init(
         comptime Operation: type,
-        op: u64,
+        id: DispatchId,
         parsed: ParsedDispatch,
         dispatched_at: i64,
     ) ?PendingDispatch {
-        assert(op > 0);
+        assert(id.valid());
         assert(parsed.name.len > 0);
         assert(parsed.name.len <= constants.worker_name_max);
         assert(parsed.args.len <= constants.worker_args_max);
         const operation = completion_operation(Operation, parsed.name) orelse return null;
         var dispatch = PendingDispatch{
-            .op = op,
+            .id = id,
             .operation = @intFromEnum(operation),
             .name = undefined,
             .name_len = @intCast(parsed.name.len),
@@ -84,14 +101,14 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         /// Add a new dispatch to the index. Returns false if full or duplicate
         /// (recovery tolerance — corrupt WAL may produce duplicates).
         pub fn add(self: *PendingIndex, dispatch: PendingDispatch) bool {
-            assert(dispatch.op > 0);
+            assert(dispatch.id.valid());
             assert(dispatch.state == .pending);
             assert(dispatch.name_len > 0); // A dispatch without a name is invalid.
             if (self.len >= max_in_flight) return false;
 
-            // Reject duplicate ops (corrupt WAL recovery or server bug).
+            // Reject a duplicate (corrupt WAL recovery or server bug).
             for (self.entries[0..self.len]) |*e| {
-                if (e.op == dispatch.op) return false;
+                if (e.id.eql(dispatch.id)) return false;
             }
 
             self.entries[self.len] = dispatch;
@@ -99,16 +116,16 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             return true;
         }
 
-        /// Resolve a dispatch by op — transition to completed, failed, or dead.
+        /// Resolve a dispatch — transition to completed, failed, or dead.
         /// Removes the entry from the active set by swapping with the last.
-        pub fn resolve(self: *PendingIndex, op: u64, state: PendingDispatch.State) void {
-            assert(op > 0);
+        pub fn resolve(self: *PendingIndex, id: DispatchId, state: PendingDispatch.State) void {
+            assert(id.valid());
             assert(state == .completed or state == .failed or state == .dead);
             // Note: self.len may be 0 during WAL recovery (resolve for
             // a dispatch that was already resolved in a prior entry).
 
             for (self.entries[0..self.len], 0..) |*e, i| {
-                if (e.op == op) {
+                if (e.id.eql(id)) {
                     // Swap-remove: replace with last entry.
                     self.len -= 1;
                     if (i < self.len) {
@@ -123,22 +140,22 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             // Not an error — skip silently.
         }
 
-        /// Find a dispatch by WAL op. Returns null if not found.
-        pub fn find_by_op(self: *const PendingIndex, op: u64) ?*const PendingDispatch {
-            assert(op > 0);
+        /// Find a dispatch. Returns null if not found.
+        pub fn find(self: *const PendingIndex, id: DispatchId) ?*const PendingDispatch {
+            assert(id.valid());
             assert(self.len <= max_in_flight);
             for (self.entries[0..self.len]) |*e| {
-                if (e.op == op) return e;
+                if (e.id.eql(id)) return e;
             }
             return null;
         }
 
-        /// Find a mutable dispatch by WAL op.
-        pub fn find_by_op_mut(self: *PendingIndex, op: u64) ?*PendingDispatch {
-            assert(op > 0);
+        /// Find a mutable dispatch.
+        pub fn find_mut(self: *PendingIndex, id: DispatchId) ?*PendingDispatch {
+            assert(id.valid());
             assert(self.len <= max_in_flight);
             for (self.entries[0..self.len]) |*e| {
-                if (e.op == op) return e;
+                if (e.id.eql(id)) return e;
             }
             return null;
         }
@@ -168,18 +185,18 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         pub fn invariants(self: *const PendingIndex) void {
             assert(self.len <= max_in_flight);
 
-            // All active entries have valid ops.
+            // All active entries have valid ids.
             for (self.entries[0..self.len]) |*e| {
-                assert(e.op > 0);
+                assert(e.id.valid());
                 assert(e.name_len > 0);
                 assert(e.name_len <= constants.worker_name_max);
                 assert(e.args_len <= constants.worker_args_max);
             }
 
-            // No duplicate ops.
+            // No duplicates.
             for (self.entries[0..self.len], 0..) |*a, i| {
                 for (self.entries[i + 1 .. self.len]) |*b| {
-                    assert(a.op != b.op);
+                    assert(!a.id.eql(b.id));
                 }
             }
         }
@@ -245,11 +262,11 @@ test "PendingIndex: add and find" {
     assert(index.add(d1));
     try std.testing.expectEqual(@as(u8, 1), index.len);
 
-    const found = index.find_by_op(10);
+    const found = index.find(.{ .op = 10, .index = 0 });
     try std.testing.expect(found != null);
     try std.testing.expectEqualSlices(u8, "charge_payment", found.?.name_slice());
 
-    try std.testing.expect(index.find_by_op(99) == null);
+    try std.testing.expect(index.find(.{ .op = 99, .index = 0 }) == null);
 }
 
 test "PendingIndex: resolve removes entry" {
@@ -262,11 +279,11 @@ test "PendingIndex: resolve removes entry" {
     try std.testing.expectEqual(@as(u8, 3), index.len);
 
     // Resolve middle entry.
-    index.resolve(20, .completed);
+    index.resolve(.{ .op = 20, .index = 0 }, .completed);
     try std.testing.expectEqual(@as(u8, 2), index.len);
-    try std.testing.expect(index.find_by_op(20) == null);
-    try std.testing.expect(index.find_by_op(10) != null);
-    try std.testing.expect(index.find_by_op(30) != null);
+    try std.testing.expect(index.find(.{ .op = 20, .index = 0 }) == null);
+    try std.testing.expect(index.find(.{ .op = 10, .index = 0 }) != null);
+    try std.testing.expect(index.find(.{ .op = 30, .index = 0 }) != null);
 
     index.invariants();
 }
@@ -277,8 +294,34 @@ test "PendingIndex: resolve unknown op is silent" {
     assert(index.add(make_test_dispatch(10, "a")));
 
     // Resolving an unknown op should not crash.
-    index.resolve(999, .dead);
+    index.resolve(.{ .op = 999, .index = 0 }, .dead);
     try std.testing.expectEqual(@as(u8, 1), index.len);
+}
+
+test "PendingIndex: the dispatches of one entry are separate" {
+    const PendingIndex = PendingIndexType(4);
+    var index = PendingIndex{};
+
+    var first = make_test_dispatch(10, "charge_payment");
+    var second = make_test_dispatch(10, "send_order_email");
+    second.id.index = 1;
+    assert(index.add(first));
+    assert(index.add(second));
+    // The same dispatch twice is still refused.
+    assert(!index.add(second));
+    first.id.index = 1;
+    assert(!index.add(first));
+    try std.testing.expectEqual(@as(u8, 2), index.len);
+
+    index.resolve(.{ .op = 10, .index = 0 }, .completed);
+    try std.testing.expectEqual(@as(u8, 1), index.len);
+    try std.testing.expect(index.find(.{ .op = 10, .index = 0 }) == null);
+    try std.testing.expectEqualSlices(
+        u8,
+        "send_order_email",
+        index.find(.{ .op = 10, .index = 1 }).?.name_slice(),
+    );
+    index.invariants();
 }
 
 test "PendingIndex: is_full" {
@@ -319,7 +362,7 @@ test "parse_one_dispatch: round trip" {
 
 fn make_test_dispatch(op: u64, name: []const u8) PendingDispatch {
     var d = PendingDispatch{
-        .op = op,
+        .id = .{ .op = op, .index = 0 },
         .operation = 1, // test value
         .name = undefined,
         .name_len = @intCast(name.len),

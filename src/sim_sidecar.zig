@@ -82,6 +82,16 @@ const ShmBus = @import("framework/shm_bus.zig").SharedMemoryBusType(.{
 /// completion CALL by this operation.
 const worker_operation: App.Operation = .charge_payment;
 const worker_name = @tagName(worker_operation);
+/// A second worker, for a handler that dispatches two and for a
+/// completion handler that dispatches another.
+const worker_operation_second: App.Operation = .send_order_email;
+const worker_name_second = @tagName(worker_operation_second);
+
+comptime {
+    assert(worker_operation.is_worker());
+    assert(worker_operation_second.is_worker());
+    assert(worker_operation != worker_operation_second);
+}
 const worker_dispatch_args = "sim-worker-args";
 
 const SimSidecar = struct {
@@ -106,6 +116,15 @@ const SimSidecar = struct {
     /// completion) carries one worker dispatch with this name.
     dispatch_worker_name: ?[]const u8,
 
+    /// When set along with `dispatch_worker_name`, the RESULT carries a
+    /// second dispatch, after the first.
+    dispatch_worker_name_second: ?[]const u8,
+
+    /// When set, the next worker completion's RESULT dispatches this
+    /// worker. Once: cleared when used, or two workers that dispatch
+    /// each other would never end.
+    completion_dispatch_name: ?[]const u8,
+
     /// When set, every handle_render RESULT carries this one SQL write,
     /// whatever the operation.
     write_sql: ?[]const u8,
@@ -122,9 +141,12 @@ const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
-    /// Count of handle_render CALLs for the worker's completion
-    /// operation. Tests use this to prove the completion handler ran.
+    /// Count of handle_render CALLs for a worker's completion: a CALL
+    /// whose operation is a worker. Tests use this to prove the
+    /// completion handler ran.
     completion_calls_processed: u32,
+    /// The operations of those CALLs, in order (the first few).
+    completion_operations: [4]App.Operation,
 
     /// Which CALLs this sidecar answers with `route_declined`, as a
     /// handler whose `route` returned null would.
@@ -183,11 +205,14 @@ const SimSidecar = struct {
             .enabled = false,
             .calls_processed = 0,
             .dispatch_worker_name = null,
+            .dispatch_worker_name_second = null,
+            .completion_dispatch_name = null,
             .write_sql = null,
             .write_sql_second = null,
             .route_query_sql = null,
             .handle_result_cut_short = false,
             .completion_calls_processed = 0,
+            .completion_operations = undefined,
             .route_decline = .never,
             .route_seen = null,
         };
@@ -287,12 +312,17 @@ const SimSidecar = struct {
 
         if (std.mem.eql(u8, name, "handle_render")) {
             // 1-RT combined: [status][session][writes][dispatches][html]
-            // Args start with the operation byte. A completion never
-            // dispatches again, or the lifecycle test would not end.
+            // Args start with the operation byte. A completion is a
+            // CALL for a worker's operation.
             assert(args.len >= 1);
             const operation: App.Operation = @enumFromInt(args[0]);
-            const is_completion = operation == worker_operation;
-            if (is_completion) self.completion_calls_processed += 1;
+            const is_completion = operation.is_worker();
+            if (is_completion) {
+                if (self.completion_calls_processed < self.completion_operations.len) {
+                    self.completion_operations[self.completion_calls_processed] = operation;
+                }
+                self.completion_calls_processed += 1;
+            }
             self.route_seen = route_section(args);
             // A completion has no HTTP request, so no route to run.
             if (is_completion) assert(self.route_seen == null);
@@ -309,11 +339,19 @@ const SimSidecar = struct {
                 const body = handle_render_body(args);
                 data_pos = build_route_result(&data_buf, seen.method, seen.path(), body);
             }
-            const dispatch_name = if (is_completion) null else self.dispatch_worker_name;
+            var dispatch_names = [2]?[]const u8{ null, null };
+            if (is_completion) {
+                dispatch_names[0] = self.completion_dispatch_name;
+                self.completion_dispatch_name = null;
+            } else {
+                dispatch_names[0] = self.dispatch_worker_name;
+                dispatch_names[1] = self.dispatch_worker_name_second;
+            }
+            if (dispatch_names[0] == null) assert(dispatch_names[1] == null);
             if (flag == .success) {
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
-                    dispatch_name,
+                    dispatch_names,
                     self.write_sql,
                     self.write_sql_second,
                 );
@@ -474,7 +512,7 @@ const SimSidecar = struct {
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
     fn build_handle_result(
         buf: []u8,
-        dispatch_name: ?[]const u8,
+        dispatch_names: [2]?[]const u8,
         write_sql: ?[]const u8,
         write_sql_second: ?[]const u8,
     ) usize {
@@ -501,27 +539,27 @@ const SimSidecar = struct {
             buf[pos] = 0; // param_count = 0
             pos += 1;
         }
-        const name = dispatch_name orelse {
-            buf[pos] = 0; // dispatch_count = 0
+        const dispatch_count_pos = pos;
+        buf[dispatch_count_pos] = 0;
+        pos += 1;
+        for (dispatch_names) |dispatch_name| {
+            const name = dispatch_name orelse continue;
+            assert(name.len > 0);
+            buf[dispatch_count_pos] += 1;
+            buf[pos] = @intCast(name.len);
             pos += 1;
-            return pos;
-        };
-        assert(name.len > 0);
-        buf[pos] = 1; // dispatch_count = 1
-        pos += 1;
-        buf[pos] = @intCast(name.len);
-        pos += 1;
-        stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
-        pos += name.len;
-        std.mem.writeInt(u16, buf[pos..][0..2], worker_dispatch_args.len, .big);
-        pos += 2;
-        stdx.copy_disjoint(
-            .exact,
-            u8,
-            buf[pos..][0..worker_dispatch_args.len],
-            worker_dispatch_args,
-        );
-        pos += worker_dispatch_args.len;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
+            pos += name.len;
+            std.mem.writeInt(u16, buf[pos..][0..2], worker_dispatch_args.len, .big);
+            pos += 2;
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                buf[pos..][0..worker_dispatch_args.len],
+                worker_dispatch_args,
+            );
+            pos += worker_dispatch_args.len;
+        }
         return pos;
     }
 };
@@ -886,18 +924,33 @@ const TestHarness = struct {
         return h.worker_in_flight_index() != null;
     }
 
+    /// A worker CALL that is out and that `complete_worker` has not
+    /// answered yet: an answered one stays in flight until the server
+    /// next looks.
+    fn worker_unanswered_index(h: *TestHarness) ?u8 {
+        const dispatch = &h.server.worker_dispatch;
+        for (&dispatch.entries, 0..) |*entry, index| {
+            if (entry.state != .in_flight) continue;
+            const header = &dispatch.region.?.slots[index].header;
+            const answered = @atomicLoad(u32, &header.sidecar_seq, .acquire);
+            if (answered != dispatch.server_seqs[index]) return @intCast(index);
+        }
+        return null;
+    }
+
     /// Play the worker: check the CALL the server wrote names our
     /// worker, then write its RESULT into the worker SHM slot.
     fn complete_worker(h: *TestHarness, flag: ResultFlag, data: []const u8) void {
         const dispatch = &h.server.worker_dispatch;
-        const index = h.worker_in_flight_index().?;
+        const index = h.worker_unanswered_index().?;
         const shm_slot = &dispatch.region.?.slots[index];
 
         // CALL: [tag][request_id: u32 BE][name_len: u16 BE][name][args]
         const call = shm_slot.request[0..shm_slot.header.request_len];
         assert(call[0] == @intFromEnum(protocol.CallTag.call));
         const call_name_len = std.mem.readInt(u16, call[5..7], .big);
-        assert(std.mem.eql(u8, call[7..][0..call_name_len], worker_name));
+        const call_name = call[7..][0..call_name_len];
+        assert(App.Operation.from_string(call_name).?.is_worker());
         assert(std.mem.eql(u8, call[7 + call_name_len ..], worker_dispatch_args));
 
         // RESULT: [tag][request_id: u32 BE][flag][data]
@@ -943,6 +996,27 @@ const TestHarness = struct {
         h.run_until(worker_in_flight);
         try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
         return h.wal.?.op;
+    }
+
+    fn two_workers_in_flight(h: *TestHarness) bool {
+        var count: u8 = 0;
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state == .in_flight) count += 1;
+        }
+        return count == 2;
+    }
+
+    fn one_completion_processed(h: *TestHarness) bool {
+        return h.sidecar.completion_calls_processed == 1 and h.pipeline_idle();
+    }
+
+    /// The first worker's completion has run and the worker it
+    /// dispatched is out.
+    fn first_completed_second_in_flight(h: *TestHarness) bool {
+        return h.sidecar.completion_calls_processed == 1 and
+            h.server.pending_index.len == 1 and
+            h.worker_in_flight() and
+            h.pipeline_idle();
     }
 
     /// A completion CALL is out and not yet answered.
@@ -2952,7 +3026,7 @@ test "worker: a dispatch recovered from the log completes in the worker's own ha
     try h.restart();
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     const recovered = h.server.pending_index.entries[0];
-    try std.testing.expectEqual(live.op, recovered.op);
+    try std.testing.expect(live.id.eql(recovered.id));
     try std.testing.expectEqual(live.operation, recovered.operation);
     try std.testing.expectEqualSlices(u8, live.name_slice(), recovered.name_slice());
     try std.testing.expectEqualSlices(u8, live.args_slice(), recovered.args_slice());
@@ -3050,6 +3124,155 @@ test "worker: a completion that cannot be delivered is given up after a fixed nu
 
     try h.restart();
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: two dispatches from one handler both run and both complete" {
+    // A dispatch was known by the log position of the entry that
+    // recorded it, and one handler's dispatches share an entry: the
+    // second was dropped as a duplicate of the first.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.dispatch_worker_name_second = worker_name_second;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    h.sidecar.dispatch_worker_name = null;
+    h.sidecar.dispatch_worker_name_second = null;
+    const wal_op_dispatched = h.wal.?.op;
+
+    try std.testing.expectEqual(@as(u8, 2), h.server.pending_index.len);
+    h.run_until(TestHarness.two_workers_in_flight);
+
+    h.complete_worker(.success, "{\"n\":1}");
+    h.complete_worker(.success, "{\"n\":2}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    // Each completed in its own handler, each with its own log entry.
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.completion_calls_processed);
+    const seen = h.sidecar.completion_operations[0..2];
+    try std.testing.expect(seen[0] != seen[1]);
+    for (seen) |operation| {
+        try std.testing.expect(operation == worker_operation or
+            operation == worker_operation_second);
+    }
+    try std.testing.expectEqual(wal_op_dispatched + 2, h.wal.?.op);
+
+    // And the log agrees: nothing is pending after a restart.
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: a dispatch made by a completion handler survives a restart" {
+    // A completion handler may dispatch the next worker (charge, then
+    // send the receipt). That dispatch was kept in memory only.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    h.sidecar.completion_dispatch_name = worker_name_second;
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.run_until(TestHarness.first_completed_second_in_flight);
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqualStrings(
+        worker_name_second,
+        h.server.pending_index.entries[0].name_slice(),
+    );
+
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{\"sent\":true}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(worker_operation_second, h.sidecar.completion_operations[0]);
+}
+
+/// Requests whose handlers dispatch two workers each, until the table
+/// of pending dispatches is full.
+fn fill_pending_index(h: *TestHarness) !void {
+    const pending_max = h.server.pending_index.entries.len;
+    comptime assert(constants.in_flight_workers_max % 2 == 0);
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.dispatch_worker_name_second = worker_name_second;
+    for (0..pending_max / 2) |_| {
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.prepare_next_request();
+    }
+    h.sidecar.dispatch_worker_name = null;
+    h.sidecar.dispatch_worker_name_second = null;
+    try std.testing.expectEqual(pending_max, @as(usize, h.server.pending_index.len));
+}
+
+test "worker: a dispatch there is no room for is refused before it is logged" {
+    // It was logged and then dropped from memory: gone until the next
+    // restart, when it came back.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try fill_pending_index(&h);
+    const pending_max = h.server.pending_index.len;
+    const wal_op_full = h.wal.?.op;
+
+    const mark = marks.check("sidecar: handle RESULT refused");
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    h.sidecar.dispatch_worker_name = null;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(wal_op_full, h.wal.?.op);
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+
+    try h.restart();
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+    try std.testing.expectEqual(wal_op_full, h.wal.?.op);
+}
+
+test "worker: a completion that dispatches takes the place it frees" {
+    // Recovery resolves the completed dispatch and then adds the ones
+    // its handler made. The running server did it the other way round,
+    // so with the table full the two disagreed.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try fill_pending_index(&h);
+    const pending_max = h.server.pending_index.len;
+    h.run_until(TestHarness.worker_in_flight);
+
+    h.sidecar.completion_dispatch_name = worker_name_second;
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.run_until(TestHarness.one_completion_processed);
+    const completion_op = h.wal.?.op - 1;
+
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+    try std.testing.expect(
+        h.server.pending_index.find(.{ .op = completion_op, .index = 0 }) != null,
+    );
+
+    try h.restart();
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+    try std.testing.expect(
+        h.server.pending_index.find(.{ .op = completion_op, .index = 0 }) != null,
+    );
 }
 
 test "mutation turn: a worker completion waits for the mutation in flight, then goes first" {

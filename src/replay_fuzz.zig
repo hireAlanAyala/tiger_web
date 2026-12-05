@@ -17,6 +17,8 @@ const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
 
+const DispatchId = @import("framework/pending_dispatch.zig").DispatchId;
+
 const Wal = wal_mod.WalType(Operation);
 
 /// The log takes any project's operations. These are the fuzzer's own:
@@ -69,8 +71,53 @@ const log = std.log.scoped(.fuzz);
 /// running, so we record per-write and replay the model in phase 4.
 const EntryRecord = struct {
     end_offset: u64,
-    pending: [constants.in_flight_workers_max]u64,
-    pending_len: u8,
+    pending: Model,
+};
+
+/// The dispatches that are pending, by identity: the model recovery is
+/// held to. Sized as the index recovery fills, so the two are full at
+/// the same moment.
+const Model = struct {
+    ids: [constants.in_flight_workers_max]DispatchId = undefined,
+    len: u8 = 0,
+
+    fn room(model: *const Model) u8 {
+        assert(model.len <= model.ids.len);
+        return @intCast(model.ids.len - model.len);
+    }
+
+    fn contains(model: *const Model, id: DispatchId) bool {
+        for (model.ids[0..model.len]) |held| {
+            if (held.eql(id)) return true;
+        }
+        return false;
+    }
+
+    fn add(model: *Model, id: DispatchId) void {
+        assert(id.valid());
+        assert(model.room() > 0);
+        assert(!model.contains(id));
+        model.ids[model.len] = id;
+        model.len += 1;
+    }
+
+    /// The dispatches the entry at `op` carries. Recovery skips one
+    /// that names no worker, and its place in the entry is not reused:
+    /// the next one keeps its own index.
+    fn add_entry(model: *Model, op: u64, dispatches: *const Dispatches) void {
+        for (dispatches.names_worker[0..dispatches.count], 0..) |names_worker, index| {
+            if (names_worker) model.add(.{ .op = op, .index = @intCast(index) });
+        }
+    }
+
+    fn remove_random(model: *Model, prng: *PRNG) DispatchId {
+        assert(model.len > 0);
+        const at = prng.range_inclusive(usize, 0, model.len - 1);
+        const id = model.ids[at];
+        model.len -= 1;
+        if (at < model.len) model.ids[at] = model.ids[model.len];
+        return id;
+    }
 };
 
 const Phase1Result = struct {
@@ -123,20 +170,21 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 const Phase2Result = struct { file_size: u64, entries_replayed: u64 };
 
 /// Phase 1: write random WAL entries (60% normal / 15% dispatch /
-/// 15% completion / 10% dead). Records each entry's end_offset and
-/// pending-set snapshot in `entries_log` so phase 4 can derive the
-/// expected pending state at any truncation.
+/// 15% completion / 10% dead). An entry that dispatches carries one to
+/// `dispatches_per_handle_max` dispatches, and so may a completion:
+/// its handler dispatched the next worker. Records each entry's
+/// end_offset and pending-set snapshot in `entries_log` so phase 4 can
+/// derive the expected pending state at any truncation.
 ///
-/// **Dual purpose, load-bearing for phase 4:** the swap-remove
-/// mutations on `pending_ops` + `pending_count` are the **independent
-/// model** that phase 4 asserts WAL recovery matches. Refactoring this
-/// loop weakens phase 4's correctness silently if the model drifts
-/// from the actual append calls.
+/// **Dual purpose, load-bearing for phase 4:** `model` is the
+/// **independent model** that phase 4 asserts WAL recovery matches.
+/// Refactoring this loop weakens phase 4's correctness silently if the
+/// model drifts from the actual append calls.
 ///
 /// Capacity-matched to recovery: `Wal.PendingIndex` is bounded by
 /// `constants.in_flight_workers_max`, and `pending.add()` returns
-/// false once at cap. Sizing model = recovery makes the ceilings
-/// identical by construction.
+/// false once at cap. An entry is only given dispatches the model has
+/// room for, as a server only logs dispatches its index took.
 fn phase_1_write_entries(
     prng: *PRNG,
     wal_path: [:0]const u8,
@@ -146,8 +194,7 @@ fn phase_1_write_entries(
     var wal = wal_open(wal_path, null);
     var scratch: [8192]u8 = undefined;
     var entries_written: u64 = 0;
-    var pending_ops: [constants.in_flight_workers_max]u64 = @splat(0);
-    var pending_count: usize = 0;
+    var model: Model = .{};
 
     for (0..events_max) |i| {
         const op = prng.enum_uniform(Operation);
@@ -156,72 +203,52 @@ fn phase_1_write_entries(
         assert(op.is_mutation());
 
         var write_buf: [256]u8 = undefined;
-        const wpos = build_write_payload(&write_buf, i);
+        const writes = write_buf[0..build_write_payload(&write_buf, i)];
+        const timestamp: i64 = @intCast(i);
 
         const roll = prng.range_inclusive(u32, 0, 99);
-        if (roll < 60) {
-            wal.append_writes(op, @intCast(i), write_buf[0..wpos], 1, "", 0, &scratch);
-        } else if (roll < 75 and pending_count < pending_ops.len) {
-            // Dispatch entry — only if recovery can also represent it
-            // (PendingIndex capped at the same value), or model loses
-            // entries the WAL retains and equivalence breaks.
-            const names_worker = !prng.chance(PRNG.ratio(1, 10));
-            var dispatch_buf: [128]u8 = undefined;
-            const dpos = build_dispatch_payload(
-                prng,
-                &dispatch_buf,
-                if (names_worker) @tagName(Operation.fuzz_worker) else name_no_worker,
-            );
+        if (roll >= 60 and roll < 75 and model.room() > 0) {
+            const dispatches = build_dispatches(prng, dispatch_count_random(prng, model.room()));
             wal.append_writes(
                 op,
-                @intCast(i),
-                write_buf[0..wpos],
+                timestamp,
+                writes,
                 1,
-                dispatch_buf[0..dpos],
-                1,
+                dispatches.slice(),
+                dispatches.count,
                 &scratch,
             );
-            // Recovery skips a dispatch that names no worker, so the
-            // model never holds it.
-            if (names_worker) {
-                pending_ops[pending_count] = wal.op - 1;
-                pending_count += 1;
-            }
-        } else if (roll < 90 and pending_count > 0) {
-            const idx = prng.range_inclusive(usize, 0, pending_count - 1);
+            model.add_entry(wal.op - 1, &dispatches);
+        } else if (roll >= 75 and roll < 90 and model.len > 0) {
+            const completes = model.remove_random(prng);
+            const dispatches = build_dispatches(
+                prng,
+                if (prng.boolean()) 0 else dispatch_count_random(prng, model.room()),
+            );
             wal.append_completion(
                 .fuzz_worker,
-                @intCast(i),
-                write_buf[0..wpos],
+                timestamp,
+                writes,
                 1,
-                pending_ops[idx],
+                dispatches.slice(),
+                dispatches.count,
+                completes,
                 &scratch,
             );
-            swap_remove(&pending_ops, &pending_count, idx);
-        } else if (pending_count > 0) {
-            const idx = prng.range_inclusive(usize, 0, pending_count - 1);
-            wal.append_dead_dispatch(.fuzz_worker, @intCast(i), pending_ops[idx], &scratch);
-            swap_remove(&pending_ops, &pending_count, idx);
+            model.add_entry(wal.op - 1, &dispatches);
+        } else if (roll >= 90 and model.len > 0) {
+            wal.append_dead_dispatch(.fuzz_worker, timestamp, model.remove_random(prng), &scratch);
         } else {
-            wal.append_writes(op, @intCast(i), write_buf[0..wpos], 1, "", 0, &scratch);
+            wal.append_writes(op, timestamp, writes, 1, "", 0, &scratch);
         }
 
         const fstat = std.posix.fstat(wal.fd) catch unreachable;
-        var rec = EntryRecord{
-            .end_offset = @intCast(fstat.size),
-            .pending = @splat(0),
-            .pending_len = @intCast(pending_count),
-        };
-        if (pending_count > 0) {
-            stdx.copy_disjoint(.inexact, u64, &rec.pending, pending_ops[0..pending_count]);
-        }
-        try entries_log.append(rec);
-
+        try entries_log.append(.{ .end_offset = @intCast(fstat.size), .pending = model });
         entries_written += 1;
     }
     wal.deinit();
 
-    return .{ .entries_written = entries_written, .pending_count = pending_count };
+    return .{ .entries_written = entries_written, .pending_count = model.len };
 }
 
 /// Build the deterministic SQL-write payload for a phase-1 entry.
@@ -243,15 +270,55 @@ fn build_write_payload(buf: *[256]u8, i: usize) usize {
     return wpos;
 }
 
+/// The dispatch section of one entry, and which of its dispatches name
+/// a worker.
+const Dispatches = struct {
+    buf: [constants.dispatches_per_handle_max * dispatch_payload_max]u8 = undefined,
+    len: usize = 0,
+    count: u8 = 0,
+    names_worker: [constants.dispatches_per_handle_max]bool = @splat(false),
+
+    fn slice(dispatches: *const Dispatches) []const u8 {
+        return dispatches.buf[0..dispatches.len];
+    }
+};
+
+const dispatch_args_max = 32;
+/// name_len, name, args_len, args.
+const dispatch_payload_max = 1 + @as(usize, constants.worker_name_max) + 2 + dispatch_args_max;
+
+fn dispatch_count_random(prng: *PRNG, room: u8) u8 {
+    assert(room > 0);
+    return prng.range_inclusive(u8, 1, @min(room, constants.dispatches_per_handle_max));
+}
+
+/// `count` dispatches, about one in ten naming no worker.
+fn build_dispatches(prng: *PRNG, count: u8) Dispatches {
+    assert(count <= constants.dispatches_per_handle_max);
+    var dispatches: Dispatches = .{};
+    for (0..count) |index| {
+        const names_worker = !prng.chance(PRNG.ratio(1, 10));
+        dispatches.len += build_dispatch_payload(
+            prng,
+            dispatches.buf[dispatches.len..],
+            if (names_worker) @tagName(Operation.fuzz_worker) else name_no_worker,
+        );
+        dispatches.names_worker[index] = names_worker;
+    }
+    dispatches.count = count;
+    return dispatches;
+}
+
 /// Build a dispatch payload: name_len + name + args_len + args_len
 /// bytes of random data. Returns total bytes written.
-fn build_dispatch_payload(prng: *PRNG, buf: *[128]u8, name: []const u8) usize {
+fn build_dispatch_payload(prng: *PRNG, buf: []u8, name: []const u8) usize {
+    assert(buf.len >= 1 + name.len + 2 + dispatch_args_max);
     var dpos: usize = 0;
     buf[dpos] = @intCast(name.len);
     dpos += 1;
     stdx.copy_disjoint(.exact, u8, buf[dpos..][0..name.len], name);
     dpos += name.len;
-    const args_len: u16 = prng.range_inclusive(u16, 0, 32);
+    const args_len: u16 = prng.range_inclusive(u16, 0, dispatch_args_max);
     std.mem.writeInt(u16, buf[dpos..][0..2], args_len, .big);
     dpos += 2;
     for (0..args_len) |_| {
@@ -259,14 +326,6 @@ fn build_dispatch_payload(prng: *PRNG, buf: *[128]u8, name: []const u8) usize {
         dpos += 1;
     }
     return dpos;
-}
-
-/// Swap-remove from a fixed-capacity array.
-fn swap_remove(ops: []u64, count: *usize, idx: usize) void {
-    count.* -= 1;
-    if (idx < count.*) {
-        ops[idx] = ops[count.*];
-    }
 }
 
 /// Phase 2: replay the WAL against a fresh in-memory SQLite. Returns
@@ -436,49 +495,37 @@ fn crash_restart_equivalence(
     assert(ok_truncations == trunc_offsets);
 }
 
-const ExpectedPending = struct {
-    ops: [constants.in_flight_workers_max]u64,
-    len: u8,
-};
-
 /// Return the model's pending state at the moment `trunc_at` would
 /// land. Walks the entry log forward; the answer is the snapshot from
 /// the largest entry whose `end_offset <= trunc_at`. If no entry fits
 /// (e.g., `trunc_at` truncates inside the root), pending is empty.
-fn expected_pending_at(entries_log: []const EntryRecord, trunc_at: u64) ExpectedPending {
-    var result = ExpectedPending{ .ops = @splat(0), .len = 0 };
+fn expected_pending_at(entries_log: []const EntryRecord, trunc_at: u64) Model {
+    var result: Model = .{};
     for (entries_log) |*rec| {
         if (rec.end_offset > trunc_at) break;
-        result.len = rec.pending_len;
-        if (rec.pending_len > 0) {
-            stdx.copy_disjoint(.inexact, u64, &result.ops, rec.pending[0..rec.pending_len]);
-        }
+        result = rec.pending;
     }
     return result;
 }
 
-/// Compare a recovered PendingIndex to the model snapshot as sets —
-/// order may differ because `recover_dispatches` adds entries in WAL
-/// order and `swap-remove` reorders the model in phase 1.
+/// Compare a recovered PendingIndex to the model snapshot as sets of
+/// identities (the entry and the place in it) — order may differ
+/// because `recover_dispatches` adds entries in WAL order and the
+/// model swap-removes in phase 1. The index holds no identity twice
+/// (`pending.invariants`), so equal counts and every recovered one in
+/// the model make the sets equal.
 ///
 /// Also lightly validates each recovered entry's payload. Phase 1
 /// always writes name = "fuzz_worker" and args_len ∈ [0, 32]. Any
 /// deviation in the recovered state means the binary parser corrupted
-/// the payload — bug shape that op-only set comparison misses.
-/// (A stronger per-op `(name, args_len)` map is a tracked follow-up;
-/// see todo.md.)
-fn assert_pending_matches_model(pending: *const Wal.PendingIndex, expected: ExpectedPending) void {
+/// the payload — bug shape that identity-only set comparison misses.
+/// (A stronger per-dispatch `(name, args_len)` map is a tracked
+/// follow-up; see todo.md.)
+fn assert_pending_matches_model(pending: *const Wal.PendingIndex, expected: Model) void {
     assert(pending.pending_count() == expected.len);
     // Quadratic membership check — n is bounded by max_in_flight (64).
     for (pending.entries[0..pending.len]) |*e| {
-        var found = false;
-        for (expected.ops[0..expected.len]) |op| {
-            if (op == e.op) {
-                found = true;
-                break;
-            }
-        }
-        assert(found);
+        assert(expected.contains(e.id));
 
         // Payload-shape sanity. Phase 1's generator is the only writer,
         // so any drift from these constants is parser corruption.
@@ -486,7 +533,7 @@ fn assert_pending_matches_model(pending: *const Wal.PendingIndex, expected: Expe
         // The operation that completes it is the worker's, whichever
         // operation's entry dispatched it.
         assert(e.operation == @intFromEnum(Operation.fuzz_worker));
-        assert(e.args_len <= 32);
+        assert(e.args_len <= dispatch_args_max);
     }
 }
 

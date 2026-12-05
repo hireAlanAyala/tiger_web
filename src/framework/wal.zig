@@ -15,10 +15,17 @@
 //!
 //! Entry kinds (entry_flags):
 //!   - normal        — mutation: SQL writes + optional dispatches
-//!   - completion    — worker finished an earlier dispatch (completes_op set)
-//!   - dead_dispatch — worker deadline elapsed before completion
+//!   - completion    — a worker's completion handler committed: its SQL
+//!                     writes, the dispatches it made, and which dispatch
+//!                     it ends (completes_op, completes_index)
+//!   - dead_dispatch — a dispatch that will not complete (deadline, or
+//!                     its completion could not commit)
 //!
-//! Entry header: 64 bytes (extern struct, no padding).
+//! A dispatch is known by the entry that recorded it and its place
+//! among that entry's dispatches: (op, index). One handler can dispatch
+//! several workers, and they share an entry.
+//!
+//! Entry header: 80 bytes (extern struct, no padding).
 //!   [u128 checksum]       Aegis128L over everything after checksum
 //!   [u128 parent]         previous entry's checksum (hash chain)
 //!   [u64 op]              sequential counter
@@ -29,6 +36,8 @@
 //!   [u8 write_count]      number of SQL write statements
 //!   [u8 dispatch_count]   number of worker dispatch entries
 //!   [u8 entry_flags]      0=normal, 1=completion, 2=dead_dispatch
+//!   [u8 completes_index]  with completes_op: which of that entry's dispatches
+//!   [15 bytes reserved]   zero
 //!
 //! Body: variable-size, two sections in order.
 //!   [writes...]           write_count × { u16 sql_len, sql, u8 param_count, params }
@@ -91,7 +100,7 @@ pub const EntryFlags = enum(u8) {
 };
 
 /// WAL entry header. Extern struct, largest-alignment-first to avoid padding.
-/// 64 bytes: all fields packed, no tail padding.
+/// 80 bytes: all fields packed, no tail padding.
 pub const EntryHeader = extern struct {
     checksum: u128, // 16 bytes, @0, align 16
     parent: u128, // 16 bytes, @16
@@ -103,10 +112,23 @@ pub const EntryHeader = extern struct {
     write_count: u8, // 1 byte, @61
     dispatch_count: u8 = 0, // 1 byte, @62 — number of worker dispatch entries
     entry_flags: EntryFlags = .normal, // 1 byte, @63
+    /// With `completes_op`: which of that entry's dispatches this
+    /// entry resolves. Zero in a normal entry.
+    completes_index: u8 = 0, // 1 byte, @64
+    /// Zero. Room for the header to grow without moving a field.
+    reserved: [15]u8 = [_]u8{0} ** 15, // 15 bytes, @65
 
     comptime {
-        // Fields: 16+16+8+8+8+4+1+1+1+1 = 64 bytes, no tail padding.
-        assert(@sizeOf(EntryHeader) == 64);
+        // Fields: 16+16+8+8+8+4+1+1+1+1+1+15 = 80 bytes, no tail padding.
+        assert(@sizeOf(EntryHeader) == 80);
+        assert(@offsetOf(EntryHeader, "completes_index") == 64);
+        assert(stdx.no_padding(EntryHeader));
+    }
+
+    /// The dispatch a completion or dead-dispatch entry resolves.
+    pub fn completes(self: *const EntryHeader) pd.DispatchId {
+        assert(self.entry_flags != .normal);
+        return .{ .op = self.completes_op, .index = self.completes_index };
     }
 
     pub fn valid_checksum(self: *const EntryHeader, full_entry: []const u8) bool {
@@ -328,6 +350,9 @@ pub fn WalType(comptime Operation: type) type {
                 const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
                 const computed = cs.checksum(entry_buf[checksum_offset..hdr.entry_len]);
                 if (computed != hdr.checksum) break;
+                // Written as zero by every version that writes this
+                // header; anything else was not written by one.
+                if (!stdx.zeroed(&hdr.reserved)) break;
 
                 // Pair-assertion (read side): every accepted entry has a
                 // non-zero checksum, anchoring the chain. Matches the
@@ -371,65 +396,18 @@ pub fn WalType(comptime Operation: type) type {
             // Exhaustive enum switch would be UB on corrupt values outside 0/1/2.
             switch (@intFromEnum(hdr.entry_flags)) {
                 @intFromEnum(EntryFlags.normal) => {
-                    // Mutation entries with zero dispatches are common
-                    // (most entries are pure SQL writes). Document the
-                    // non-determinism instead of leaving the early-return
-                    // implicit.
-                    stdx.maybe(hdr.dispatch_count == 0);
-                    if (hdr.dispatch_count == 0) return;
-                    // Skip past the writes section to reach dispatches.
-                    const body = entry_data[@sizeOf(EntryHeader)..hdr.entry_len];
-                    const dispatch_start = skip_writes_section(body, hdr.write_count) orelse return;
-                    // Parse each dispatch entry and add to the index.
-                    var pos = dispatch_start;
-                    for (0..hdr.dispatch_count) |_| {
-                        const parsed = pd.parse_one_dispatch(body, &pos) orelse break;
-                        // Read from disk, so not trusted: a server
-                        // refuses such a dispatch before it is logged,
-                        // but this log may be another project's, or
-                        // from before a worker was removed.
-                        const dispatch = pd.PendingDispatch.init(
-                            Operation,
-                            hdr.op,
-                            parsed,
-                            hdr.timestamp,
-                        ) orelse {
-                            log.warn(
-                                "recovery: op={d} dispatches '{s}', which is not a worker " ++
-                                    "of this project. Skipped: it can never complete",
-                                .{ hdr.op, parsed.name },
-                            );
-                            continue;
-                        };
-                        if (!idx.add(dispatch)) {
-                            log.warn(
-                                "recovery: skipping dispatch op={d} (full or duplicate)",
-                                .{hdr.op},
-                            );
-                            break;
-                        }
-                    }
+                    recover_entry_dispatches(idx, hdr, entry_data);
                 },
                 @intFromEnum(EntryFlags.completion) => {
-                    // Validate — recovery reads from disk (untrusted).
-                    if (hdr.completes_op == 0) {
-                        log.warn(
-                            "corrupt completion entry at op={d}: completes_op=0, skipping",
-                            .{hdr.op},
-                        );
-                        return;
-                    }
-                    idx.resolve(hdr.completes_op, .completed);
+                    const completes = recover_completes(hdr) orelse return;
+                    idx.resolve(completes, .completed);
+                    // A completion handler may have dispatched the next
+                    // worker: its entry carries dispatches of its own.
+                    recover_entry_dispatches(idx, hdr, entry_data);
                 },
                 @intFromEnum(EntryFlags.dead_dispatch) => {
-                    if (hdr.completes_op == 0) {
-                        log.warn(
-                            "corrupt dead_dispatch entry at op={d}: completes_op=0, skipping",
-                            .{hdr.op},
-                        );
-                        return;
-                    }
-                    idx.resolve(hdr.completes_op, .dead);
+                    const completes = recover_completes(hdr) orelse return;
+                    idx.resolve(completes, .dead);
                 },
                 else => {
                     log.warn(
@@ -438,6 +416,74 @@ pub fn WalType(comptime Operation: type) type {
                     );
                     return;
                 },
+            }
+        }
+
+        /// The dispatch a completion or dead-dispatch entry resolves, or
+        /// null (with a warning) when the entry names none that can
+        /// exist: read from disk, so checked and not asserted.
+        fn recover_completes(hdr: *const EntryHeader) ?pd.DispatchId {
+            const completes: pd.DispatchId = .{
+                .op = hdr.completes_op,
+                .index = hdr.completes_index,
+            };
+            if (!completes.valid() or completes.op >= hdr.op) {
+                log.warn("corrupt entry at op={d}: it resolves dispatch op={d} index={d}, " ++
+                    "which cannot exist. Skipping", .{ hdr.op, completes.op, completes.index });
+                return null;
+            }
+            return completes;
+        }
+
+        /// Add the dispatches an entry carries to the pending index.
+        fn recover_entry_dispatches(
+            idx: *PendingIndex,
+            hdr: *const EntryHeader,
+            entry_data: []const u8,
+        ) void {
+            // Entries with zero dispatches are common (most are pure
+            // SQL writes). Document the non-determinism instead of
+            // leaving the early-return implicit.
+            stdx.maybe(hdr.dispatch_count == 0);
+            if (hdr.dispatch_count == 0) return;
+            if (hdr.dispatch_count > constants.dispatches_per_handle_max) {
+                log.warn("corrupt entry at op={d}: {d} dispatches, the limit is {d}. Skipping", .{
+                    hdr.op,
+                    hdr.dispatch_count,
+                    constants.dispatches_per_handle_max,
+                });
+                return;
+            }
+            // Skip past the writes section to reach dispatches.
+            const body = entry_data[@sizeOf(EntryHeader)..hdr.entry_len];
+            var pos = skip_writes_section(body, hdr.write_count) orelse return;
+            for (0..hdr.dispatch_count) |index| {
+                const parsed = pd.parse_one_dispatch(body, &pos) orelse break;
+                const id: pd.DispatchId = .{ .op = hdr.op, .index = @intCast(index) };
+                // Read from disk, so not trusted: a server refuses such
+                // a dispatch before it is logged, but this log may be
+                // another project's, or from before a worker was
+                // removed.
+                const dispatch = pd.PendingDispatch.init(
+                    Operation,
+                    id,
+                    parsed,
+                    hdr.timestamp,
+                ) orelse {
+                    log.warn("recovery: op={d} dispatches '{s}', which is not a worker " ++
+                        "of this project. Skipped: it can never complete", .{
+                        hdr.op,
+                        parsed.name,
+                    });
+                    continue;
+                };
+                if (!idx.add(dispatch)) {
+                    log.warn("recovery: skipping dispatch op={d} index={d} (full or duplicate)", .{
+                        id.op,
+                        id.index,
+                    });
+                    break;
+                }
             }
         }
 
@@ -500,6 +546,7 @@ pub fn WalType(comptime Operation: type) type {
         ) void {
             assert(operation.is_mutation());
             assert(wal.op > 0);
+            assert(dispatch_count <= constants.dispatches_per_handle_max);
             // Buffer must hold the full entry — header plus both body sections.
             assert(buf.len >= @sizeOf(EntryHeader) + writes_data.len + dispatches_data.len);
             var hdr = EntryHeader{
@@ -517,32 +564,38 @@ pub fn WalType(comptime Operation: type) type {
             wal.append_entry(&hdr, writes_data, dispatches_data, buf);
         }
 
-        /// Append a completion entry — resolves a dispatch op with handler writes.
+        /// Append a completion entry: a worker's completion handler
+        /// committed. Carries its writes, the dispatches it made, and
+        /// the dispatch it ends.
         pub fn append_completion(
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
             writes_data: []const u8,
             write_count: u8,
-            completes_op: u64,
+            dispatches_data: []const u8,
+            dispatch_count: u8,
+            completes: pd.DispatchId,
             buf: []u8,
         ) void {
             assert(operation.is_mutation());
-            assert(completes_op > 0);
-            assert(completes_op < wal.op);
+            assert(completes.valid());
+            assert(completes.op < wal.op);
+            assert(dispatch_count <= constants.dispatches_per_handle_max);
             var hdr = EntryHeader{
                 .entry_len = undefined,
                 .checksum = 0,
                 .parent = wal.parent,
                 .op = wal.op,
                 .timestamp = timestamp,
-                .completes_op = completes_op,
+                .completes_op = completes.op,
+                .completes_index = completes.index,
                 .operation = @intFromEnum(operation),
                 .write_count = write_count,
-                .dispatch_count = 0,
+                .dispatch_count = dispatch_count,
                 .entry_flags = .completion,
             };
-            wal.append_entry(&hdr, writes_data, "", buf);
+            wal.append_entry(&hdr, writes_data, dispatches_data, buf);
         }
 
         /// Append a dead-dispatch entry — marks a dispatch resolved-dead (deadline).
@@ -550,18 +603,19 @@ pub fn WalType(comptime Operation: type) type {
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
-            completes_op: u64,
+            completes: pd.DispatchId,
             buf: []u8,
         ) void {
-            assert(completes_op > 0);
-            assert(completes_op < wal.op);
+            assert(completes.valid());
+            assert(completes.op < wal.op);
             var hdr = EntryHeader{
                 .entry_len = undefined,
                 .checksum = 0,
                 .parent = wal.parent,
                 .op = wal.op,
                 .timestamp = timestamp,
-                .completes_op = completes_op,
+                .completes_op = completes.op,
+                .completes_index = completes.index,
                 .operation = @intFromEnum(operation),
                 .write_count = 0,
                 .dispatch_count = 0,

@@ -40,6 +40,7 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const posix = std.posix;
 const constants = @import("constants.zig");
+const DispatchId = @import("pending_dispatch.zig").DispatchId;
 const shm_layout = @import("shm_layout.zig");
 
 const wire = @import("wire.zig");
@@ -105,7 +106,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         pub const Entry = struct {
             state: State = .free,
             request_id: u32 = 0,
-            dispatch_op: u64 = 0, // WAL op — links to pending index
+            /// Which dispatch this is: with `dispatch_index`, its entry
+            /// in the pending index (`dispatch_id`).
+            dispatch_op: u64 = 0,
+            dispatch_index: u8 = 0,
             dispatched_tick: u32 = 0, // server tick count for deadline
             result_flag: ResultFlag = .success,
             result_data: [constants.worker_result_max]u8 = undefined,
@@ -113,6 +117,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// How many times the result was handed to the completion
             /// handler (`deliver`).
             deliveries: u8 = 0,
+
+            pub fn dispatch_id(entry: *const Entry) DispatchId {
+                assert(entry.state != .free);
+                return .{ .op = entry.dispatch_op, .index = entry.dispatch_index };
+            }
 
             pub const State = enum(u8) {
                 free = 0,
@@ -249,7 +258,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             slot_index: u8,
             name: []const u8,
             args: []const u8,
-            dispatch_op: u64,
+            id: DispatchId,
             tick: u32,
         ) bool {
             assert(slot_index < max_entries);
@@ -258,7 +267,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // Pair: free state implies no active dispatch.
             assert(self.entries[slot_index].dispatch_op == 0);
             assert(name.len > 0);
-            assert(dispatch_op > 0);
+            assert(id.valid());
 
             const region = self.region.?;
             var slot = &region.slots[slot_index];
@@ -290,7 +299,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.entries[slot_index] = .{
                 .state = .in_flight,
                 .request_id = self.next_request_id,
-                .dispatch_op = dispatch_op,
+                .dispatch_op = id.op,
+                .dispatch_index = id.index,
                 .dispatched_tick = tick,
             };
 
@@ -523,10 +533,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                         assert(entry.request_id > 0);
                         assert(entry.dispatch_op > 0);
                         in_flight += 1;
-                        // No duplicate dispatch_ops among active entries.
+                        // No dispatch twice among active entries.
                         for (self.entries[i + 1 ..]) |*other| {
                             if (other.state == .free) continue;
-                            assert(other.dispatch_op != entry.dispatch_op);
+                            assert(!other.dispatch_id().eql(entry.dispatch_id()));
                         }
                     },
                     .completed => {
@@ -595,7 +605,7 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
     defer wd.deinit_test();
 
     const slot: u8 = 0;
-    assert(wd.dispatch(slot, "charge_payment", "test_args", 1, 100));
+    assert(wd.dispatch(slot, "charge_payment", "test_args", .{ .op = 1, .index = 0 }, 100));
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[slot].state);
     try testing.expectEqual(@as(u32, 1), wd.entries[slot].request_id);
@@ -617,7 +627,7 @@ test "WorkerDispatch: poll detects completion" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    assert(wd.dispatch(0, "process_image", "", 5, 200));
+    assert(wd.dispatch(0, "process_image", "", .{ .op = 5, .index = 0 }, 200));
 
     // Simulate sidecar writing a RESULT.
     simulate_result(&wd, 0, 1, .success, "result_data_123");
@@ -640,7 +650,7 @@ test "WorkerDispatch: take_completed returns entry" {
     // No completed entries yet.
     try testing.expect(wd.take_completed() == null);
 
-    assert(wd.dispatch(0, "worker_a", "", 10, 300));
+    assert(wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, 300));
     simulate_result(&wd, 0, 1, .success, "done");
     wd.poll_completions(&DummyStorage{});
 
@@ -658,7 +668,7 @@ test "WorkerDispatch: failure result" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    assert(wd.dispatch(0, "flaky_worker", "", 15, 400));
+    assert(wd.dispatch(0, "flaky_worker", "", .{ .op = 15, .index = 0 }, 400));
     simulate_result(&wd, 0, 1, .failure, "error: timeout");
     wd.poll_completions(&DummyStorage{});
 
@@ -674,7 +684,7 @@ test "WorkerDispatch: deadline detection" {
     var wd = WorkerDispatchType(4).init_test();
     defer wd.deinit_test();
 
-    assert(wd.dispatch(0, "slow_worker", "", 20, 100));
+    assert(wd.dispatch(0, "slow_worker", "", .{ .op = 20, .index = 0 }, 100));
 
     // Not past deadline yet.
     try testing.expect(wd.check_deadlines(200, 3000) == null);
@@ -691,8 +701,8 @@ test "WorkerDispatch: invariants" {
 
     wd.invariants();
 
-    assert(wd.dispatch(0, "a", "", 1, 10));
-    assert(wd.dispatch(1, "b", "", 2, 20));
+    assert(wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, 10));
+    assert(wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, 20));
     wd.invariants();
 
     simulate_result(&wd, 0, 1, .success, "");

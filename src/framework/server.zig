@@ -240,6 +240,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// completion: `commit_execute_writes` records a WAL
             /// completion entry and resolves the pending index.
             worker_completes_op: u64 = 0,
+            /// With `worker_completes_op`: which of that entry's
+            /// dispatches (`worker_completes`).
+            worker_completes_index: u8 = 0,
             /// Worker completion: the worker entry that holds the result
             /// this slot's handler was given, until that is decided:
             /// released when the completion commits, delivered again or
@@ -2646,7 +2649,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             data: []const u8,
         ) bool {
             assert(slot.stage == .handle_pending);
-            _ = server; // mutation watermark unaffected by parse alone
 
             const header_end = parse_combined_header_into_slot(slot, data) orelse {
                 log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
@@ -2678,8 +2680,39 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return false;
                 }
             }
+            if (!server.dispatches_have_room(slot)) return false;
             copy_html_remainder_into_slot(slot, data[pos..], buf_pos);
             return true;
+        }
+
+        /// Whether the pending index can take every dispatch this
+        /// slot's handler returned (with a warning when it cannot). A
+        /// dispatch is logged with the request's writes, so one the
+        /// index has no place for must be refused here: logged and then
+        /// dropped, it would be lost until the next start and come back
+        /// then. Nothing adds to the index between this check and the
+        /// commit: adding is a mutation's, and this slot has the turn.
+        fn dispatches_have_room(server: *const Server, slot: *const PipelineSlot) bool {
+            assert(slot.stage == .handle_pending);
+            const count = slot.sidecar.handle_dispatch_count;
+            assert(count <= constants.dispatches_per_handle_max);
+            if (count == 0) return true;
+            assert(slot.sidecar.is_mutation);
+
+            const pending_max = server.pending_index.entries.len;
+            // A completion frees the place of the dispatch it ends
+            // before its own are added, as recovery does.
+            const completes: u8 = @intFromBool(slot.sidecar.worker_completes_op != 0);
+            const waiting = server.pending_index.len - completes;
+            if (waiting + count <= pending_max) return true;
+            log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers " ++
+                "and {d} are waiting already. The limit is {d}", .{
+                @tagName(slot.sidecar.operation),
+                count,
+                waiting,
+                pending_max,
+            });
+            return false;
         }
 
         /// Parse the fixed-prefix header of a combined RESULT into the
@@ -3034,19 +3067,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.is_mutation) sm.commit_batch();
 
             // Update pending index AFTER commit — derived state must
-            // not advance before the transaction is durable.
-            if (slot.sidecar.handle_dispatch_count > 0 and wal_op_before > 0) {
-                server.add_slot_dispatches_to_pending(slot, wal_op_before);
-            }
+            // not advance before the transaction is durable. In the
+            // order recovery reads the entry: the dispatch it completes
+            // is resolved, then the ones it carries are added.
             if (slot.sidecar.worker_completes_op != 0) {
-                server.pending_index.resolve(slot.sidecar.worker_completes_op, .completed);
+                const completes = worker_completes(slot);
+                server.pending_index.resolve(completes, .completed);
                 // The result has been used: its completion is in the
                 // database and the log.
                 const entry = &server.worker_dispatch.entries[slot.sidecar.worker_entry.?];
                 assert(entry.state == .delivering);
-                assert(entry.dispatch_op == slot.sidecar.worker_completes_op);
+                assert(entry.dispatch_id().eql(completes));
                 server.worker_dispatch.release(entry);
                 slot.sidecar.worker_entry = null;
+            }
+            if (slot.sidecar.handle_dispatch_count > 0 and wal_op_before > 0) {
+                server.add_slot_dispatches_to_pending(slot, wal_op_before);
             }
             server.handle_lock = null;
 
@@ -3119,13 +3155,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sm = server.state_machine;
 
             if (slot.sidecar.worker_completes_op != 0) {
-                assert(slot.sidecar.worker_completes_op < wal.op);
+                // A completion handler's own dispatches are logged with
+                // it: they are as durable as any handler's.
                 wal.append_completion(
                     slot.sidecar.operation,
                     sm.now,
                     recorded_writes,
                     record_count,
-                    slot.sidecar.worker_completes_op,
+                    slot.sidecar.handle_dispatches(),
+                    slot.sidecar.handle_dispatch_count,
+                    worker_completes(slot),
                     &server.wal_scratch,
                 );
             } else {
@@ -3141,6 +3180,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
+        /// The dispatch a worker-completion slot ends.
+        fn worker_completes(slot: *const PipelineSlot) @import("pending_dispatch.zig").DispatchId {
+            assert(slot.sidecar.worker_completes_op != 0);
+            return .{
+                .op = slot.sidecar.worker_completes_op,
+                .index = slot.sidecar.worker_completes_index,
+            };
+        }
+
         /// Slot-based variant of add_dispatches_to_pending. Iterates
         /// the dispatches encoded in slot.sidecar.handle_dispatches()
         /// and inserts them into the pending index.
@@ -3154,22 +3202,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const pd = @import("pending_dispatch.zig");
             const dispatches = slot.sidecar.handle_dispatches();
             var dpos: usize = 0;
-            for (0..slot.sidecar.handle_dispatch_count) |_| {
+            for (0..slot.sidecar.handle_dispatch_count) |index| {
                 // Pair: every dispatch was parsed and its name checked
                 // when the RESULT arrived
                 // (`parse_dispatches_section_into_slot`).
                 const parsed = pd.parse_one_dispatch(dispatches, &dpos).?;
+                // The same identity recovery gives it: this entry's op
+                // and the dispatch's place in it.
+                const id: pd.DispatchId = .{ .op = wal_op, .index = @intCast(index) };
                 const dispatch = pd.PendingDispatch.init(
                     App.Operation,
-                    wal_op,
+                    id,
                     parsed,
                     server.state_machine.now,
                 ).?;
+                // There is room (`dispatches_have_room`), so only an
+                // identity the index already holds is turned away: the
+                // log stopped taking entries (a write to it failed) and
+                // its position no longer moves.
                 if (!server.pending_index.add(dispatch)) {
-                    log.warn(
-                        "pending index full or duplicate, dropping dispatch op={d}",
-                        .{wal_op},
-                    );
+                    log.warn("dispatch op={d} index={d} dropped: the log is not being " ++
+                        "written, so it has the identity of an earlier one", .{
+                        id.op,
+                        id.index,
+                    });
                     break;
                 }
             }
@@ -3678,17 +3734,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(idx.len <= idx.entries.len);
             for (idx.entries[0..idx.len]) |*pd_entry| {
                 if (pd_entry.state != .pending) continue;
-                assert(pd_entry.op > 0); // 0 is the root entry — never pending
+                assert(pd_entry.id.valid());
 
                 const slot = server.worker_dispatch.acquire_slot() orelse return; // backpressure
                 if (!server.worker_dispatch.dispatch(
                     slot,
                     pd_entry.name[0..pd_entry.name_len],
                     pd_entry.args[0..pd_entry.args_len],
-                    pd_entry.op,
+                    pd_entry.id,
                     server.tick_count,
                 )) {
-                    log.warn("worker dispatch failed (frame too large) for op={d}", .{pd_entry.op});
+                    log.warn("worker dispatch failed (frame too large) for op={d} index={d}", .{
+                        pd_entry.id.op,
+                        pd_entry.id.index,
+                    });
                     continue; // skip this dispatch, try others
                 }
                 pd_entry.state = .in_flight;
@@ -3708,20 +3767,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn process_worker_completions(server: *Server) void {
             assert(server.sidecar_bus_wired);
             while (server.worker_dispatch.take_completed()) |w_entry| {
-                const dispatch_op = w_entry.dispatch_op;
-                assert(dispatch_op > 0); // WAL ops are 1-based; 0 means uninitialized
+                const dispatch_id = w_entry.dispatch_id();
+                assert(dispatch_id.valid());
                 const is_failure = w_entry.result_flag != .success;
 
                 // Look up the completion operation from the pending index.
-                const pd_entry = server.pending_index.find_by_op(dispatch_op);
+                const pd_entry = server.pending_index.find(dispatch_id);
                 if (pd_entry == null) {
                     server.worker_dispatch.release(w_entry);
                     continue;
                 }
                 const completion_op: App.Operation = @enumFromInt(pd_entry.?.operation);
 
-                log.debug("worker completed: op={d} flag={s} → routing .{s}", .{
-                    dispatch_op,
+                log.debug("worker completed: op={d} index={d} flag={s} → routing .{s}", .{
+                    dispatch_id.op,
+                    dispatch_id.index,
                     if (is_failure) @as([]const u8, "failure") else "success",
                     @tagName(completion_op),
                 });
@@ -3764,13 +3824,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.channel = channel;
                 slot.pending_since = server.tick_count;
                 slot.sidecar.body_len = @intCast(result_len);
-                slot.sidecar.worker_completes_op = dispatch_op;
+                slot.sidecar.worker_completes_op = dispatch_id.op;
+                slot.sidecar.worker_completes_index = dispatch_id.index;
                 slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
 
                 if (!server.send_combined_for_slot(slot, msg, null, "", 0)) {
                     log.warn(
                         "worker completion: send failed for op={d}, slot reset",
-                        .{dispatch_op},
+                        .{dispatch_id.op},
                     );
                     server.pipeline_reset(slot);
                 }
@@ -3816,25 +3877,29 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             reason: []const u8,
         ) void {
             assert(entry.state != .free);
-            const dispatch_op = entry.dispatch_op;
-            assert(dispatch_op > 0);
+            const dispatch_id = entry.dispatch_id();
+            assert(dispatch_id.valid());
 
             if (server.wal) |wal| {
                 if (!wal.disabled) {
-                    if (server.pending_index.find_by_op(dispatch_op)) |pd_entry| {
+                    if (server.pending_index.find(dispatch_id)) |pd_entry| {
                         wal.append_dead_dispatch(
                             @enumFromInt(pd_entry.operation),
                             server.state_machine.now,
-                            dispatch_op,
+                            dispatch_id,
                             &server.wal_scratch,
                         );
                     }
                 }
             }
 
-            server.pending_index.resolve(dispatch_op, .dead);
+            server.pending_index.resolve(dispatch_id, .dead);
             server.worker_dispatch.release(entry);
-            log.mark.warn("worker dispatch dead: op={d}: {s}", .{ dispatch_op, reason });
+            log.mark.warn("worker dispatch dead: op={d} index={d}: {s}", .{
+                dispatch_id.op,
+                dispatch_id.index,
+                reason,
+            });
         }
 
         fn log_metrics(server: *Server) void {

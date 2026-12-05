@@ -95,12 +95,13 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         1,
         &scratch,
     );
-    const dispatch_op = wal.op - 1; // op of the entry we just wrote
+    // The entry we just wrote, and the only dispatch in it.
+    const dispatch_id: pd.DispatchId = .{ .op = wal.op - 1, .index = 0 };
 
     // Add to the pending index, the way the server does.
     const d = pd.PendingDispatch.init(
         Operation,
-        dispatch_op,
+        dispatch_id,
         .{ .name = "charge_payment", .args = "test_args" },
         1000,
     ).?;
@@ -109,7 +110,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
 
     // Verify: pending index has one dispatch.
     try testing.expectEqual(@as(u8, 1), pending.pending_count());
-    const pd_entry = pending.find_by_op(dispatch_op);
+    const pd_entry = pending.find(dispatch_id);
     try testing.expect(pd_entry != null);
     try testing.expectEqualSlices(u8, "charge_payment", pd_entry.?.name_slice());
 
@@ -119,12 +120,12 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
 
     // Scan pending index for .pending entries, dispatch via SHM.
     const slot = worker_dispatch.acquire_slot().?;
-    const pd_mut = pending.find_by_op_mut(dispatch_op).?;
+    const pd_mut = pending.find_mut(dispatch_id).?;
     assert(worker_dispatch.dispatch(
         slot,
         pd_mut.name[0..pd_mut.name_len],
         pd_mut.args[0..pd_mut.args_len],
-        dispatch_op,
+        dispatch_id,
         100, // tick
     ));
     pd_mut.state = .in_flight;
@@ -149,7 +150,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
 
     // --- Phase 4: Process completion — WAL entry + pending resolve ---
     const completed = worker_dispatch.take_completed().?;
-    try testing.expectEqual(dispatch_op, completed.dispatch_op);
+    try testing.expect(dispatch_id.eql(completed.dispatch_id()));
 
     // Record WAL completion entry.
     wal.append_completion(
@@ -157,17 +158,19 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         1001, // timestamp
         "", // no writes (completion handler writes come from sidecar)
         0,
-        dispatch_op,
+        "", // and dispatches nothing further
+        0,
+        dispatch_id,
         &scratch,
     );
 
     // Resolve pending index.
-    pending.resolve(dispatch_op, .completed);
+    pending.resolve(dispatch_id, .completed);
     worker_dispatch.release(completed);
 
     // --- Phase 5: Verify final state ---
     try testing.expectEqual(@as(u8, 0), pending.pending_count());
-    try testing.expect(pending.find_by_op(dispatch_op) == null);
+    try testing.expect(pending.find(dispatch_id) == null);
     worker_dispatch.invariants();
 
     // --- Phase 6: Verify WAL recovery rebuilds correctly ---
@@ -200,12 +203,12 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
         1,
         &scratch,
     );
-    const dispatch_op = wal.op - 1;
+    const dispatch_id: pd.DispatchId = .{ .op = wal.op - 1, .index = 0 };
 
     // Add to the pending index, the way the server does.
     const d = pd.PendingDispatch.init(
         Operation,
-        dispatch_op,
+        dispatch_id,
         .{ .name = "slow_worker", .args = "" },
         2000,
     ).?;
@@ -215,8 +218,8 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     defer worker_dispatch.deinit_test();
 
     const slot = worker_dispatch.acquire_slot().?;
-    const pd_mut = pending.find_by_op_mut(dispatch_op).?;
-    assert(worker_dispatch.dispatch(slot, pd_mut.name[0..pd_mut.name_len], "", dispatch_op, 100));
+    const pd_mut = pending.find_mut(dispatch_id).?;
+    assert(worker_dispatch.dispatch(slot, pd_mut.name[0..pd_mut.name_len], "", dispatch_id, 100));
     pd_mut.state = .in_flight;
 
     // No RESULT — check deadline after threshold.
@@ -225,11 +228,11 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
         constants.worker_deadline_ticks,
     );
     try testing.expect(expired != null);
-    try testing.expectEqual(dispatch_op, expired.?.dispatch_op);
+    try testing.expect(dispatch_id.eql(expired.?.dispatch_id()));
 
     // Record WAL dead-dispatch entry.
-    wal.append_dead_dispatch(.create_order, 2100, dispatch_op, &scratch);
-    pending.resolve(dispatch_op, .dead);
+    wal.append_dead_dispatch(.create_order, 2100, dispatch_id, &scratch);
+    pending.resolve(dispatch_id, .dead);
     worker_dispatch.release(expired.?);
 
     try testing.expectEqual(@as(u8, 0), pending.pending_count());

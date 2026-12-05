@@ -15,13 +15,13 @@ test before its fix.
 | A | ✅ fixed. A completion took a pipeline slot without a sidecar channel. Verify builds crashed in `invariants()`. By reading, other builds left the slot in `.render` with nothing to reset it, so a few completions would use up every slot. Regression from substep 2.4-C. | `process_worker_completions` |
 | B | The failure flag is computed and only logged. The sidecar never learns the worker failed, and a failed worker's error text is sent as the body, which the SDK then parses as JSON. | `process_worker_completions`, `sidecar.ts` `dispatchHandleRender` |
 | C | A worker that hits its deadline never runs its completion handler. | `check_worker_deadlines` |
-| D | Only the first dispatch from a handle survives. The pending index keys on WAL op and all dispatches from one handle share an op. | `PendingIndex.add`, `add_slot_dispatches_to_pending` |
+| D | ✅ fixed (step 4). Only the first dispatch from a handle survives. The pending index keys on WAL op and all dispatches from one handle share an op. | `PendingIndex.add`, `add_slot_dispatches_to_pending` |
 | E | ✅ fixed (step 2). After a restart, a recovered dispatch completes into the wrong handler: recovery records the dispatching operation, the live path records the worker's. | `wal.zig` `recover_dispatches` |
 | F | `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
 | G | Handlers cannot dispatch: `worker` is never passed to `handle`. `ctx.worker_failed` is never set. | `sidecar.ts` |
 | H | The dispatch body is dropped. The encoder has no case for an object and writes null, so the worker sees `body = {}`. | `sidecar.ts` dispatch section |
 | I | ✅ fixed (step 3). If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
-| J | Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
+| J | ✅ fixed (step 4). Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
 | L | A restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
 
@@ -79,10 +79,24 @@ the SDK that speaks it.
   - Still true, by design: the result is held in memory. If the server
     itself dies before the completion commits, the dispatch is pending
     in the log and the worker runs again. A worker is at-least-once.
-- [ ] **4. Dispatch identity (op, index)** (D, J). WAL header change;
-  own commit with every fixture and the replay tool. Completion entries
-  carry their own dispatches. Test: two dispatches from one handle both
-  complete; a completion that dispatches survives a restart.
+- [x] **4. Dispatch identity (op, index)** (D, J). A dispatch is known
+  by the log entry that recorded it and its place in that entry
+  (`pending_dispatch.DispatchId`). The log header grew from 64 to 80
+  bytes (`completes_index`, 15 reserved bytes that must be zero).
+  Completion entries carry their own dispatches. Tests: two dispatches
+  from one handle both complete; a completion that dispatches survives
+  a restart; the replay fuzzer's model is by identity, with one to four
+  dispatches an entry.
+  - **A log written before this step is not read.** Its first entry
+    has the old 64-byte header, so the server refuses the file as not
+    its log (it does not delete it). There is no migration: nothing
+    has been deployed.
+  - Found on the way and fixed: with the table of pending dispatches
+    full (`in_flight_workers_max`, 16), a handler's dispatches were
+    logged and then dropped from memory, to come back at the next
+    start. The handle RESULT is now refused (503) before anything is
+    logged. And a completion that dispatches now frees its own place
+    first, as recovery does.
 - [ ] **5. Fixed dispatch args + `worker_completion` CALL** (B, F, H).
   Zig builder and parser, `shm.c` function index, `sidecar.ts`,
   `sim_sidecar.zig`, `worker_dispatch_fuzz.zig`, protocol vectors,
@@ -129,6 +143,15 @@ Carried over from `project-compile.md` when it was closed:
 
 ## Open before the plan is complete
 
+- **A failed write to the log disables the log and the server carries
+  on** (`wal.zig` `append_entry`). After that the log's position no
+  longer moves, so every later dispatch has the identity of an earlier
+  one and is dropped with a warning; before step 4 the same happened by
+  position alone. TigerBeetle's answer is to stop. Owner decision,
+  because it changes what a full disk does to a running shop.
+- **Sixteen dispatches waiting at once** (`in_flight_workers_max`). The
+  seventeenth is a 503 for the request that made it. Reasoned, not
+  measured; revisit with step 8's example under load.
 - **Global `worker` or third argument** (step 7). The decision doc
   reverses a recorded decision; the owner has to pick.
 - **Completion render over SSE.** The reason a completion has a render

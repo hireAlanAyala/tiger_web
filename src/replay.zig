@@ -6,7 +6,7 @@
 //!   replay   Re-execute SQL writes against a database
 //!   query    Run SQL against a database after partial replay
 //!
-//! Each entry is: EntryHeader(64B) + SQL writes (variable size).
+//! Each entry is: EntryHeader(80B) + SQL writes (variable size).
 //! Entries are read sequentially (forward scan, length-prefixed).
 
 const std = @import("std");
@@ -254,12 +254,16 @@ fn inspect(args: InspectArgs) void {
 
         // Summary line — always show flags/dispatch info when present.
         if (hdr.entry_flags == .completion) {
-            stdout.print("op={d} {s} [completion completes_op={d}] writes={d} ts={d} len={d}\n", .{
-                hdr.op, op_name, hdr.completes_op, hdr.write_count, hdr.timestamp, hdr.entry_len,
+            stdout.print("op={d} {s} [completion completes_op={d} index={d}] " ++
+                "writes={d} dispatches={d} ts={d} len={d}\n", .{
+                hdr.op,          op_name,            hdr.completes_op, hdr.completes_index,
+                hdr.write_count, hdr.dispatch_count, hdr.timestamp,    hdr.entry_len,
             }) catch {};
         } else if (hdr.entry_flags == .dead_dispatch) {
-            stdout.print("op={d} {s} [dead_dispatch completes_op={d}] ts={d} len={d}\n", .{
-                hdr.op, op_name, hdr.completes_op, hdr.timestamp, hdr.entry_len,
+            stdout.print("op={d} {s} [dead_dispatch completes_op={d} index={d}] " ++
+                "ts={d} len={d}\n", .{
+                hdr.op,        op_name,       hdr.completes_op, hdr.completes_index,
+                hdr.timestamp, hdr.entry_len,
             }) catch {};
         } else if (hdr.dispatch_count > 0) {
             stdout.print("op={d} {s} writes={d} dispatches={d} ts={d} len={d}\n", .{
@@ -306,8 +310,9 @@ fn inspect(args: InspectArgs) void {
         } else {
             stdout.print("{d} pending dispatch(es):\n", .{pending.pending_count()}) catch {};
             for (pending.entries[0..pending.len]) |*entry| {
-                stdout.print("  op={d} worker={s} state={s}\n", .{
-                    entry.op,
+                stdout.print("  op={d} index={d} worker={s} state={s}\n", .{
+                    entry.id.op,
+                    entry.id.index,
                     entry.name[0..entry.name_len],
                     @tagName(entry.state),
                 }) catch {};
