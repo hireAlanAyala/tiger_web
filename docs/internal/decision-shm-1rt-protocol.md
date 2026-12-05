@@ -122,8 +122,8 @@ Fastify's 38K (+52%).
 
 | File | Role |
 |---|---|
-| `annotation_scanner.zig` | SQL extraction, @param, @dynamic-prefetch, prefetch.generated.zig emitter |
-| `generated/prefetch.generated.zig` | Comptime specs: SQL, mode, params, keys per operation |
+| `annotation_scanner.zig` | SQL extraction, @param, @dynamic-prefetch, prefetch section of project.generated.zig |
+| `generated/project.generated.zig` (`prefetch_specs`) | Comptime specs: SQL, mode, params, keys per operation |
 | `sidecar_dispatch.zig` | 1-RT + 2-RT stage machines, direct SHM write, combined CALL/RESULT |
 | `framework/server.zig` | try_dispatch_1rt, process_route_prefetch_complete, adaptive polling |
 | `framework/shm_bus.zig` | get_slot_request_buf, finalize_slot_send, epoch counter, slot_delivered |

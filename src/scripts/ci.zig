@@ -65,6 +65,15 @@ fn run_tests(shell: *Shell) !void {
 
             try shell.exec("npm install", .{});
             try shell.exec("npm run build", .{});
+
+            // Freshness: the build above rewrote the example's
+            // generated files; the committed ones must be what it
+            // wrote. They went stale unnoticed once (found 2026-12-04).
+            const changed = try shell.exec_stdout("git status --porcelain -- focus", .{});
+            if (changed.len > 0) {
+                std.log.err("{s}: generated files are stale:\n{s}", .{ example, changed });
+                return error.GeneratedFilesStale;
+            }
         }
     }
 
@@ -108,7 +117,7 @@ fn run_tests(shell: *Shell) !void {
         try shell.exec("test -f focus/operations.json", .{});
         try shell.exec("test -f focus/handlers.generated.ts", .{});
         try shell.exec("test -f focus/operations.ts", .{});
-        try shell.exec("test -f focus/routes.generated.zig", .{});
+        try shell.exec("test -f focus/project.generated.zig", .{});
 
         // Dev loop: server + sidecar + watch, exits after 3s timeout.
         // Exercises: embedded server start, SHM region creation, sidecar spawn,

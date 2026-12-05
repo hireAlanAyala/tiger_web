@@ -285,7 +285,7 @@ pub const SqliteStorage = struct {
     stmt_cache: [stmt_cache_size]?*c.sqlite3_stmt,
 
     /// Runtime prepared statement cache for query_raw / execute_raw.
-    /// Keyed by SQL string pointer identity (prefetch.generated.zig
+    /// Keyed by SQL string pointer identity (project.generated.zig
     /// strings are comptime — same pointer every call).
     raw_cache_keys: [raw_stmt_cache_size]?[]const u8 = .{null} ** raw_stmt_cache_size,
     raw_cache_stmts: [raw_stmt_cache_size]?*c.sqlite3_stmt = .{null} ** raw_stmt_cache_size,

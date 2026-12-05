@@ -36,6 +36,7 @@ comptime {
     _ = @import("app.zig");
     _ = @import("message.zig");
     _ = @import("protocol.zig");
+    _ = @import("project.zig");
     _ = @import("html.zig");
     _ = @import("wal_test.zig");
     _ = @import("annotation_scanner.zig");

@@ -748,7 +748,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // SHM dispatch — 1-RT/2-RT pipelined protocol (slot-based)
         // =============================================================
 
-        const prefetch_specs = @import("../generated/prefetch.generated.zig");
+        const project_shapes = @import("project.zig");
 
         /// Acquire a free pipeline slot, parse HTTP, attempt 1-RT
         /// dispatch (native route + prefetch SQL + combined CALL).
@@ -895,8 +895,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const message = @import("../message.zig");
             const route_result = native_route(method, path) orelse return .two_trips;
             const op_idx = @intFromEnum(route_result.operation);
-            if (op_idx >= prefetch_specs.specs.len) return .two_trips;
-            const spec = &(prefetch_specs.specs[op_idx] orelse return .two_trips);
+            if (op_idx >= App.prefetch_specs.len) return .two_trips;
+            const spec = &(App.prefetch_specs[op_idx] orelse return .two_trips);
 
             // The queries below read the rows this mutation's writes
             // will be computed from: not while another mutation's
@@ -1084,8 +1084,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(path.len > 0);
             assert(path[0] == '/');
             const parse = @import("parse.zig");
-            const gen = @import("../generated/routes.generated.zig");
-
             // Focus CLI mode: skip native routing. All dispatch goes through
             // 2-RT to the sidecar which owns route matching for user handlers.
             // The flag is only false for the focus binary (not sim tests which
@@ -1095,7 +1093,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const query_sep = std.mem.indexOfScalar(u8, path, '?');
             const clean_path = if (query_sep) |q| path[0..q] else path;
 
-            inline for (gen.routes) |route| {
+            inline for (App.routes) |route| {
                 if (method == route.method) {
                     if (parse.match_route(clean_path, route.pattern)) |path_params| {
                         var matched_id: u128 = 0;
@@ -1124,10 +1122,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // native or sidecar dispatch from it, so all of them must run
         // in the same place.
         comptime {
-            const gen = @import("../generated/routes.generated.zig");
             const handlers_gen = App.handler_dispatch;
-            @setEvalBranchQuota(1_000 + gen.routes.len * gen.routes.len * 200);
-            for (gen.routes, 0..) |route, route_index| {
+            @setEvalBranchQuota(1_000 + App.routes.len * App.routes.len * 200);
+            for (App.routes, 0..) |route, route_index| {
                 // Pair with the scanner, which refuses a [route] on a
                 // worker: a request never runs a worker's completion
                 // handler, whose input is the worker's result.
@@ -1135,7 +1132,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     @compileError("route " ++ route.pattern ++ " names ." ++
                         @tagName(route.operation) ++ ", a worker operation");
                 }
-                for (gen.routes[route_index + 1 ..]) |other| {
+                for (App.routes[route_index + 1 ..]) |other| {
                     if (other.method != route.method) continue;
                     if (!std.mem.eql(u8, other.pattern, route.pattern)) continue;
                     if (handlers_gen.is_sidecar_operation(other.operation) !=
@@ -1157,7 +1154,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// queries only read.
         fn execute_prefetch_queries(
             storage: *Storage,
-            spec: *const prefetch_specs.PrefetchSpec,
+            spec: *const project_shapes.PrefetchSpec,
             msg: *const @import("../message.zig").Message,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
@@ -1223,7 +1220,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// and total byte length in param_buf, or null if they do not
         /// fit: a path or body value can be as long as the request.
         fn assemble_query_params(
-            params: []const prefetch_specs.ParamSpec,
+            params: []const project_shapes.ParamSpec,
             msg: *const @import("../message.zig").Message,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,

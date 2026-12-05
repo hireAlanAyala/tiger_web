@@ -470,7 +470,7 @@ ships that a later step is known to replace.
     under `focus dev` those two requests are now refused. They work
     again when the example is compiled as its own project.
   - The scanner still imports the demo's `Status` (step 3).
-- [ ] **3. Scanner emits the whole project file.** Status list, routes
+- [x] **3. Scanner emits the whole project file.** Status list, routes
   for every language, query table sized by the registry, worker list,
   native import table, an explicit compile-time budget for the route
   check. Dispatch body moves to `src/framework/handler_dispatch.zig`;
@@ -688,7 +688,26 @@ ships that a later step is known to replace.
     - The dispatch still requires every native handler to export
       `gen_fuzz_message`. Right for the reference app; to be decided
       for a user's native handlers when step 5 lets one exist.
-  - [ ] **3e. One project file; CI freshness for all of it.**
+  - [x] **3e. One project file; CI freshness for all of it.** The
+    scanner writes `project.generated.zig` (one flag,
+    `--project-zig=`): operations, statuses, registry checksum,
+    routes, the server's queries, the native handler table. It
+    imports only `std` and the project's own native handlers; its
+    tables are functions that take the framework's types
+    (`src/framework/project.zig`), so the text is the same wherever
+    the project lives. `src/project.zig` binds it for the reference
+    app, and a test compiles a TypeScript project's file against the
+    same framework types. The four old files and their flags are
+    gone.
+    - CI regenerates and compares: the reference app's file, the
+      sidecar simulation's file, the manifest and the registry (in
+      `build.zig`), and the example's `focus/` after its own build
+      (in `ci.zig`).
+    - `sim_sidecar_project.generated.zig` is the example's scan, kept
+      so the sidecar simulation can use its query table under
+      `sim_force_sidecar_dispatch`. Both end with step 7.
+    - The scanner still cannot be built when the project file is
+      missing (see 3d). Ends with step 6.
 - [ ] **4. The framework takes the domain through `App` only.** Remove
   the 29 direct imports from `server.zig`. `Message` becomes a
   framework type. The schema leaves `SqliteStorage`. Add the tidy rule.

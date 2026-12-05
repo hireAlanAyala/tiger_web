@@ -50,7 +50,7 @@ const Bench = @import("framework/bench.zig");
 const http = @import("framework/http.zig");
 const parse = @import("framework/parse.zig");
 const message = @import("message.zig");
-const gen = @import("generated/routes.generated.zig");
+const gen = @import("project.zig");
 
 const repetitions = 35;
 

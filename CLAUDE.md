@@ -243,12 +243,13 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
 | `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
-| `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's import table (`src/generated/handlers.generated.zig`); `src/handlers.zig` binds it for the reference app |
+| `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `src/project.zig` binds it for the reference app |
+| `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, and `routes_check`. The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
 
 ### Application (`src/`) — domain types, handlers, templates
 
-The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/routes.generated.zig` by the canonical CI scan. It doubles as the reference for benchmarks and simulation tests.
+The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `src/project.zig` gives that file the framework's types. It doubles as the reference for benchmarks and simulation tests.
 
 `examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `src/generated/`.
 
@@ -271,7 +272,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
 | `src/storage.zig` | `SqliteStorage` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode |
 | `src/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
-| `src/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `src/generated/routes.generated.zig` |
+| `src/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `src/generated/project.generated.zig` |
 | `src/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
 
 **Sidecar & process lifecycle**
@@ -282,7 +283,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/protocol.zig` | Sidecar wire protocol — self-describing binary rows over unix socket |
 | `src/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
 | `src/zig_sidecar.zig` | Zig sidecar benchmark — measures pure IPC overhead (separate build target) |
-| `src/annotation_scanner.zig` | Annotation scanner — emits `routes.generated.zig` + `manifest.json` from handler annotations |
+| `src/annotation_scanner.zig` | Annotation scanner — emits `project.generated.zig` + `manifest.json` from handler annotations |
 
 **Tracing & observability**
 

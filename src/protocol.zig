@@ -291,7 +291,7 @@ comptime {
     // operations.json at runtime and wrote the result next to the enum;
     // here the enum itself is hashed at comptime. A registry edited
     // without re-running the scanner fails to compile.
-    const generated = @import("generated/operations.generated.zig");
+    const generated = @import("generated/project.generated.zig");
     assert(generated.registry_checksum == registry_checksum(message.Operation));
     assert(generated.Operation == message.Operation);
 }

@@ -18,19 +18,40 @@ const PRNG = @import("stdx").PRNG;
 
 const log = marks.wrap_log(std.log.scoped(.app));
 
-// All 24 handler modules — used for PrefetchCache type construction
-// Routing uses the generated route table
-// (generated/routes.generated.zig); no top-level handler tuple here.
+// Routing uses the project's route table and handler dispatch its
+// table of native handlers (project.zig); no top-level handler tuple
+// here.
 
 pub const Message = message.Message;
 pub const MessageResponse = message.MessageResponse;
 pub const Operation = message.Operation;
 pub const Status = message.Status;
+const project = @import("project.zig");
+const project_shapes = @import("framework/project.zig");
+
 /// Handler dispatch — PrefetchCache, dispatch functions,
 /// is_sidecar_operation: the framework's, derived from the scanner's
-/// table of this app's native handlers (see `handlers.zig`).
-pub const handler_dispatch = @import("handlers.zig").dispatch;
+/// table of this app's native handlers (see `project.zig`).
+pub const handler_dispatch = project.handler_dispatch;
 pub const PrefetchCache = handler_dispatch.PrefetchCache;
+
+/// The route table: method and pattern to operation, most specific
+/// first.
+pub const routes = project.routes;
+
+/// The queries the server runs itself before a sidecar handler, by
+/// operation value (see `framework/project.zig`).
+///
+/// The sidecar simulation forces this app's operations through the
+/// sidecar and plays the TypeScript example's handlers, so it takes
+/// that example's queries, numbered by this app's registry. Ends with
+/// `sim_force_sidecar_dispatch`, when the simulation gets a project of
+/// its own.
+pub const prefetch_specs = if (sim_force_sidecar_dispatch)
+    @import("generated/sim_sidecar_project.generated.zig")
+        .prefetch_specs(project_shapes.PrefetchSpec)
+else
+    @import("generated/project.generated.zig").prefetch_specs(project_shapes.PrefetchSpec);
 
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
@@ -132,7 +153,6 @@ pub fn HandlersType(comptime StorageParam: type) type {
             body: []const u8,
         ) ?Message {
             const parse = @import("framework/parse.zig");
-            const gen = @import("generated/routes.generated.zig");
 
             const query_sep = std.mem.indexOfScalar(u8, raw_path, '?');
             const path = if (query_sep) |q| raw_path[0..q] else raw_path;
@@ -154,7 +174,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
             // Same comptime-unrolled `inline for` either way; only the
             // post-match control flow differs.
             var result: ?Message = null;
-            inline for (gen.routes) |route| {
+            inline for (routes) |route| {
                 if (method == route.method) {
                     if (parse.match_route(path, route.pattern)) |path_params| {
                         var params = path_params;
@@ -247,8 +267,8 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 //
 // One comptime axis:
 //
-//   * populate_native_routes — is `routes.generated.zig.routes`
-//                              non-empty (1-RT path available)? Alias
+//   * populate_native_routes — is the project's route table used
+//                              (1-RT path available)? Alias
 //                              of `!build_options.skip_native_routes`.
 //                              `focus` opts out (sidecar owns routing);
 //                              `main` and `sidecar-sim` opt in.
@@ -269,7 +289,7 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 
 /// Is the native route table populated (1-RT fast path available)?
 /// Alias of `!build_options.skip_native_routes`; future evolution
-/// could derive from `routes.generated.zig.routes.len > 0`.
+/// could derive from `routes.len > 0`.
 pub const populate_native_routes: bool =
     !@import("build_options").skip_native_routes;
 

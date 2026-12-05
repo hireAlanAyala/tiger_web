@@ -11,7 +11,7 @@ const http = @import("http.zig");
 ///
 /// Usage:
 ///   pub const App = framework.app.AppType(.{
-///       .handlers = @import("generated/handlers.generated.zig").handlers,
+///       .handlers = handlers, // a tuple of handler modules
 ///       .Message = message.Message,
 ///       .Operation = message.Operation,
 ///       .Status = message.Status,

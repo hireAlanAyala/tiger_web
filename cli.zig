@@ -212,8 +212,7 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
         .manifest_path = "focus/manifest.json",
         .registry_path = "focus/operations.json",
         .registry_check = args.check,
-        .operations_zig_path = "focus/operations.generated.zig",
-        .routes_zig_path = "focus/routes.generated.zig",
+        .project_zig_path = "focus/project.generated.zig",
     });
 
     // Step 2: Run the user's build hook (from .focus file).

@@ -4,11 +4,12 @@
 //! A project's native (Zig) handlers reach the framework as one table:
 //! a struct with a declaration per operation, named for the operation,
 //! whose value is the handler's module. The scanner writes that table
-//! (`handlers.generated.zig`; Zig requires string literals for @import,
-//! so it cannot be derived). Everything else is derived from it here
-//! at comptime: an operation with no entry runs in the sidecar, its
-//! slot in the cache union is `void`, and the dispatch functions use
-//! `inline else`, so there are no per-operation switch arms to maintain.
+//! (`handler_imports` in the project file; Zig requires string literals
+//! for an import, so it cannot be derived). Everything else is derived
+//! from it here at comptime: an operation with no entry runs in the
+//! sidecar, its slot in the cache union is `void`, and the dispatch
+//! functions use `inline else`, so there are no per-operation switch
+//! arms to maintain.
 //!
 //! The three kinds of project differ only in the table: every
 //! operation native, none (a TypeScript project), or some.

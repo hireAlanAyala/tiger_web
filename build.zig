@@ -1220,26 +1220,43 @@ fn build_ci(
     }
 
     if (default or mode == .@"test") {
-        // Scan annotations — regenerate routes + manifest.
+        // Scan annotations — regenerate everything the scanner writes:
+        // the reference app's project file and manifest, and the project
+        // file the sidecar simulation takes its queries from (the
+        // TypeScript example's handlers, numbered by the reference
+        // registry; see `App.prefetch_specs`). `--registry-check`: a new
+        // operation must arrive as a committed registry change.
         build_ci_step(b, step_ci, &.{
             "scan",
             "--",
             "src/handlers/",
-            "--routes-zig=src/generated/routes.generated.zig",
+            "--project-zig=src/generated/project.generated.zig",
             "--manifest=src/generated/manifest.json",
+            "--registry=src/generated/operations.json",
+            "--registry-check",
+        });
+        build_ci_step(b, step_ci, &.{
+            "scan",
+            "--",
+            "examples/ecommerce-ts/handlers/",
+            "--project-zig=src/generated/sim_sidecar_project.generated.zig",
+            "--registry=src/generated/operations.json",
+            "--registry-check",
         });
         // Freshness check — committed codegen outputs must match the scanner.
         // The manifest no longer embeds source line numbers (they polluted
         // the diff on every unrelated handler edit), so it is stable under
-        // handler-body edits and can be freshness-checked like the routes.
-        // A manual scan that clobbers `generated/manifest.json` with a
-        // non-canonical source dir will now fail CI loudly.
+        // handler-body edits and can be freshness-checked like the rest.
+        // A manual scan that clobbers a generated file from a
+        // non-canonical source dir fails CI loudly.
         const freshness = b.addSystemCommand(&.{
             "git",
             "diff",
             "--exit-code",
-            "src/generated/routes.generated.zig",
+            "src/generated/project.generated.zig",
+            "src/generated/sim_sidecar_project.generated.zig",
             "src/generated/manifest.json",
+            "src/generated/operations.json",
         });
         freshness.setName("freshness check: generated/");
         step_ci.dependOn(&freshness.step);

@@ -281,7 +281,7 @@ fn tidy_file(
         defer tree.deinit(gpa);
 
         // Generated files: skip dead-declaration check. The handler
-        // imports in src/generated/handlers.generated.zig are accessed
+        // imports in src/generated/project.generated.zig are accessed
         // via @field(handler_imports, @tagName(op)) reflection — the
         // lexer-only heuristic doesn't see those usages and reports
         // every handler as dead. Principled skip — generated files

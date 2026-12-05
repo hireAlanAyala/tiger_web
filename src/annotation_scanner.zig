@@ -106,7 +106,7 @@ comptime {
 }
 
 /// Extracted prefetch query specification — used to generate
-/// prefetch.generated.zig for 1-RT dispatch. The framework
+/// project.generated.zig for 1-RT dispatch. The framework
 /// executes these SQL queries natively instead of calling
 /// the sidecar for the prefetch phase.
 const PrefetchQuery = struct {
@@ -911,10 +911,8 @@ fn scan_file_content(
 pub const ScanOptions = struct {
     scan_dir: []const u8,
     manifest_path: ?[]const u8 = null,
-    routes_zig_path: ?[]const u8 = null,
-    handlers_zig_path: ?[]const u8 = null,
-    prefetch_zig_path: ?[]const u8 = null,
-    operations_zig_path: ?[]const u8 = null,
+    /// The project file (see `emit_project_zig`). Needs the registry.
+    project_zig_path: ?[]const u8 = null,
     registry_path: ?[]const u8 = null,
     /// Fail instead of writing when the scan would add to the registry.
     /// For CI: a registry change must arrive as a reviewed diff.
@@ -939,14 +937,8 @@ pub fn main() !void {
     while (args.next()) |arg| {
         if (std.mem.startsWith(u8, arg, "--manifest=")) {
             opts.manifest_path = arg[11..];
-        } else if (std.mem.startsWith(u8, arg, "--routes-zig=")) {
-            opts.routes_zig_path = arg[13..];
-        } else if (std.mem.startsWith(u8, arg, "--handlers-zig=")) {
-            opts.handlers_zig_path = arg[15..];
-        } else if (std.mem.startsWith(u8, arg, "--prefetch-zig=")) {
-            opts.prefetch_zig_path = arg[15..];
-        } else if (std.mem.startsWith(u8, arg, "--operations-zig=")) {
-            opts.operations_zig_path = arg[17..];
+        } else if (std.mem.startsWith(u8, arg, "--project-zig=")) {
+            opts.project_zig_path = arg["--project-zig=".len..];
         } else if (std.mem.startsWith(u8, arg, "--registry=")) {
             opts.registry_path = arg[11..];
         } else if (std.mem.eql(u8, arg, "--registry-check")) {
@@ -962,10 +954,7 @@ pub fn main() !void {
 pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     const scan_dir = opts.scan_dir;
     const manifest_path = opts.manifest_path;
-    const routes_zig_path = opts.routes_zig_path;
-    const handlers_zig_path = opts.handlers_zig_path;
-    const prefetch_zig_path = opts.prefetch_zig_path;
-    const operations_zig_path = opts.operations_zig_path;
+    const project_zig_path = opts.project_zig_path;
     const registry_path = opts.registry_path;
 
     var annotations = std.ArrayList(Annotation).init(allocator);
@@ -1448,9 +1437,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // byte for byte as it was committed.
         if (added > 0) try registry_write(allocator, path, registry.items);
     }
-    if (operations_zig_path) |out_path| {
+    if (project_zig_path) |out_path| {
         if (registry_path == null) {
-            try stderr.print("error: --operations-zig needs --registry\n", .{});
+            try stderr.print("error: --project-zig needs --registry\n", .{});
             std.process.exit(1);
         }
         var statuses = statuses_collect(allocator, op_statuses.items, stderr) catch |err| {
@@ -1461,40 +1450,20 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         };
         defer statuses.deinit();
 
-        try emit_operations_zig(allocator, out_path, registry.items, statuses.items);
-        try stdout.print("Operations: {s}\n", .{out_path});
+        try emit_project_zig(
+            allocator,
+            out_path,
+            annotations.items,
+            registry.items,
+            statuses.items,
+        );
+        try stdout.print("Project: {s}\n", .{out_path});
     }
 
     // Write manifest if requested.
     if (manifest_path) |out_path| {
         try emit_manifest(allocator, out_path, annotations.items, op_statuses.items);
         try stdout.print("Manifest: {s}\n", .{out_path});
-    }
-
-    // Write Zig route table if requested.
-    if (routes_zig_path) |out_path| {
-        try emit_routes_zig(allocator, out_path, annotations.items);
-        try stdout.print("Routes: {s}\n", .{out_path});
-    }
-
-    // Write Zig handlers dispatch if requested.
-    if (handlers_zig_path) |out_path| {
-        if (registry_path == null) {
-            try stderr.print("error: --handlers-zig needs --registry\n", .{});
-            std.process.exit(1);
-        }
-        try emit_handlers_zig(allocator, out_path, annotations.items, registry.items);
-        try stdout.print("Handlers: {s}\n", .{out_path});
-    }
-
-    // Write Zig prefetch specs for 1-RT dispatch if requested.
-    if (prefetch_zig_path) |out_path| {
-        if (registry_path == null) {
-            try stderr.print("error: --prefetch-zig needs --registry\n", .{});
-            std.process.exit(1);
-        }
-        try emit_prefetch_zig(allocator, out_path, annotations.items, registry.items);
-        try stdout.print("Prefetch: {s}\n", .{out_path});
     }
 }
 
@@ -2858,8 +2827,6 @@ fn registry_checksum(allocator: std.mem.Allocator, registry: []const OperationEn
     return protocol.registry_checksum_entries(entries);
 }
 
-/// operations.generated.zig: the enum, which operations write, and the
-/// registry checksum.
 /// Statuses the framework itself produces, whatever the project.
 /// Every handler can return `ok`; `storage_error` is what a request
 /// gets when its handler's result cannot be used.
@@ -2906,7 +2873,7 @@ fn statuses_collect(
     return statuses;
 }
 
-/// The `Status` enum of operations.generated.zig.
+/// The `Status` enum of the project file.
 fn emit_status_enum(w: anytype, statuses: []const []const u8) !void {
     assert(statuses.len >= statuses_framework.len);
     assert(statuses.len <= std.math.maxInt(u8));
@@ -2965,9 +2932,9 @@ fn emit_is_worker(w: anytype, registry: []const OperationEntry) !void {
     );
 }
 
-fn emit_operations_zig(
+fn emit_operations_section(
     allocator: std.mem.Allocator,
-    out_path: []const u8,
+    w: anytype,
     registry: []const OperationEntry,
     statuses: []const []const u8,
 ) !void {
@@ -2977,20 +2944,11 @@ fn emit_operations_zig(
     assert(registry[0].value == registry_value_root);
     assert(!registry[0].mutation);
 
-    var buf = std.ArrayList(u8).init(allocator);
-    defer buf.deinit();
-
-    const w = buf.writer();
-
     try w.writeAll(
-        \\// Auto-generated from operations.json by annotation scanner — do not edit.
-        \\//
-        \\// The Operation enum is the single set of domain operations. Values are
-        \\// stable across builds (WAL compatibility). New operations are assigned
-        \\// the next available value by the scanner.
-        \\
-        \\const std = @import("std");
-        \\
+        \\/// The project's operations, from operations.json. A value stands for
+        \\/// its operation on the wire and in every WAL entry, so it never
+        \\/// changes and is never given to another name. New operations are
+        \\/// assigned the next value by the scanner.
         \\pub const Operation = enum(u8) {
         \\
     );
@@ -3049,11 +3007,6 @@ fn emit_operations_zig(
         "pub const registry_checksum: u32 = 0x{x:0>8};\n",
         .{try registry_checksum(allocator, registry)},
     );
-
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-
-    try file.writeAll(buf.items);
 }
 
 fn registry_write(
@@ -3238,29 +3191,15 @@ fn emit_manifest_queries(w: anytype, queries: []const PrefetchQuery) !void {
     try w.writeAll("]");
 }
 
-/// Emit generated/routes.generated.zig — comptime route table from annotations.
-/// Sorted by specificity: literal segments before param segments, longer patterns
-/// before shorter. This is the single source of truth for Zig routing — handlers
-/// no longer declare route_method/route_pattern constants.
-fn emit_routes_zig(
+/// The project's route table, from the `// match` directives. Sorted by
+/// specificity: literal segments before parameters, longer patterns
+/// before shorter. It is the single source of truth for routing in
+/// every language.
+fn emit_routes_section(
     allocator: std.mem.Allocator,
-    out_path: []const u8,
+    w: anytype,
     annotations: []const Annotation,
 ) !void {
-    var buf = try render_routes_zig(allocator, annotations);
-    defer buf.deinit();
-
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-
-    try file.writeAll(buf.items);
-}
-
-/// The text of routes.generated.zig.
-fn render_routes_zig(
-    allocator: std.mem.Allocator,
-    annotations: []const Annotation,
-) !std.ArrayList(u8) {
     // Collect route entries from translate-phase annotations.
     const RouteEntry = struct {
         operation: []const u8,
@@ -3313,34 +3252,21 @@ fn render_routes_zig(
     };
     std.mem.sort(RouteEntry, routes.items, {}, SortCtx.less_than);
 
-    var buf = std.ArrayList(u8).init(allocator);
-    errdefer buf.deinit();
-
-    const w = buf.writer();
-
     try w.writeAll(
-        \\// Auto-generated by annotation scanner — do not edit.
-        \\//
-        \\// Comptime route table from // match directives. Single source of truth
-        \\// for Zig routing. Handlers declare routes via annotations only.
-        \\// Sorted by specificity: literal segments before param, longer before shorter.
-        \\
-        \\const message = @import("../message.zig");
-        \\const http = @import("../framework/http.zig");
-        \\
-        \\pub const Route = struct {
-        \\    operation: message.Operation,
-        \\    method: http.Method,
-        \\    pattern: []const u8,
-        \\    query_params: []const []const u8,
-        \\};
-        \\
-        \\pub const routes = [_]Route{
+        \\/// The routes, from the handlers' `// match` directives, most specific
+        \\/// pattern first. `Route` is the framework's route type for this
+        \\/// project's operations. Worker operations have no route.
+        \\pub fn routes(comptime Route: type) []const Route {
         \\
     );
+    if (routes.items.len == 0) {
+        try w.writeAll("    return &.{};\n}\n");
+        return;
+    }
+    try w.writeAll("    return &[_]Route{\n");
 
     for (routes.items) |route| {
-        try w.print("    .{{ .operation = .{s}, .method = .{s}, " ++
+        try w.print("        .{{ .operation = .{s}, .method = .{s}, " ++
             ".pattern = \"{s}\", .query_params = &.{{", .{
             route.operation, route.method, route.pattern,
         });
@@ -3357,49 +3283,7 @@ fn render_routes_zig(
         try w.writeAll("} },\n");
     }
 
-    try w.writeAll(
-        \\};
-        \\
-        \\// Comptime assertions — validate routes that exist.
-        \\// Exhaustiveness (every operation has a route) is NOT checked here:
-        \\// worker operations have none. The scanner validates it.
-        \\comptime {
-        \\    // Each route costs a bounded number of branches below; the default
-        \\    // budget runs out near 120 routes.
-        \\    @setEvalBranchQuota(1_000 + routes.len * 2_000);
-        \\    // Assert: path params + query params fit in RouteParams for every route.
-        \\    const parse = @import("../framework/parse.zig");
-        \\    for (routes) |r| {
-        \\        const path_params = parse.count_params(r.pattern);
-        \\        const total = path_params + r.query_params.len;
-        \\        if (total > parse.max_route_params) {
-        \\            @compileError("route " ++ r.pattern ++ " has too many params (path + query)");
-        \\        }
-        \\    }
-        \\
-        \\    // Assert: Method enum values match the cross-language contract
-        \\    // (method_vectors.json). If someone adds/reorders enum variants,
-        \\    // this fires — update method_vectors.json and re-verify all languages.
-        \\    const assert = @import("std").debug.assert;
-        \\    assert(@intFromEnum(http.Method.get) == 0);
-        \\    assert(@intFromEnum(http.Method.put) == 1);
-        \\    assert(@intFromEnum(http.Method.post) == 2);
-        \\    assert(@intFromEnum(http.Method.delete) == 3);
-        \\    assert(@typeInfo(http.Method).@"enum".fields.len == 4);
-        \\}
-        \\
-        \\// Shared route patterns are allowed — handlers disambiguate at runtime
-        \\// (e.g., GET /products: list vs search based on ?q= query param).
-        \\// Runtime assertion in translate() catches true duplicates (two handlers
-        \\// both claiming the same request). This is correct REST design: filtering
-        \\// a collection by query param is the same endpoint, not a sub-resource.
-        \\
-    );
-
-    // Worker operations have no `// match` — they are triggered by worker
-    // completion, not HTTP requests.
-
-    return buf;
+    try w.writeAll("    };\n}\n");
 }
 
 /// One native handler: the operation and the path of its module as
@@ -3440,15 +3324,17 @@ fn handler_imports_collect(
 /// so this is the one part of dispatch that cannot be derived.
 fn emit_handler_imports(w: anytype, imports: []const HandlerImport) !void {
     try w.writeAll(
-        \\// Auto-generated by annotation scanner — do not edit.
-        \\//
-        \\// The project's native (Zig) handlers, by operation. An operation
-        \\// that is not here runs in the sidecar. Dispatch is derived from
-        \\// this table by framework/handler_dispatch.zig.
-        \\
-        \\pub const handler_imports = struct {
+        \\/// The project's native (Zig) handlers, by operation. An operation
+        \\/// that is not here runs in the sidecar. The framework derives
+        \\/// dispatch from this table.
         \\
     );
+    if (imports.len == 0) {
+        // As `zig fmt` writes an empty struct.
+        try w.writeAll("pub const handler_imports = struct {};\n");
+        return;
+    }
+    try w.writeAll("pub const handler_imports = struct {\n");
     for (imports) |import| {
         try w.print(
             "    pub const {s} = @import(\"{s}\");\n",
@@ -3458,22 +3344,46 @@ fn emit_handler_imports(w: anytype, imports: []const HandlerImport) !void {
     try w.writeAll("};\n");
 }
 
-fn emit_handlers_zig(
+/// Write the project file: everything about a project that is compiled
+/// into its server. It imports only `std` and the project's own native
+/// handlers, so it is the same text wherever the project lives; the
+/// framework supplies the types of its tables (`framework/project.zig`).
+fn emit_project_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
     annotations: []const Annotation,
     registry: []const OperationEntry,
+    statuses: []const []const u8,
 ) !void {
-    assert(registry.len > 0);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    const out_dir = std.fs.path.dirname(out_path) orelse ".";
-    const imports = try handler_imports_collect(arena, annotations, registry, out_dir);
-
     var buf = std.ArrayList(u8).init(arena);
-    try emit_handler_imports(buf.writer(), imports);
+    const w = buf.writer();
+
+    try w.writeAll(
+        \\// Auto-generated by annotation scanner — do not edit.
+        \\//
+        \\// This project as its server is compiled with it: operations,
+        \\// statuses, routes, the queries the server runs itself, and the
+        \\// native handlers. The framework supplies the table types.
+        \\
+        \\const std = @import("std");
+        \\
+        \\
+    );
+    try emit_operations_section(arena, w, registry, statuses);
+    try w.writeAll("\n");
+    try emit_routes_section(arena, w, annotations);
+    try w.writeAll("\n");
+    try emit_prefetch_section(w, annotations, registry);
+    try w.writeAll("\n");
+    const out_dir = std.fs.path.dirname(out_path) orelse ".";
+    try emit_handler_imports(
+        w,
+        try handler_imports_collect(arena, annotations, registry, out_dir),
+    );
 
     const file = try std.fs.cwd().createFile(out_path, .{});
     defer file.close();
@@ -3481,68 +3391,16 @@ fn emit_handlers_zig(
     try file.writeAll(buf.items);
 }
 
-/// Emit prefetch.generated.zig — comptime prefetch specs for 1-RT dispatch.
-/// Each operation maps to either a PrefetchSpec (queries to execute natively)
-/// or null (dynamic prefetch, use 4-RT fallback).
-fn emit_prefetch_zig(
-    allocator: std.mem.Allocator,
-    out_path: []const u8,
+/// The queries the server runs itself before a sidecar handler, so that
+/// the request takes one round trip. One entry per operation value;
+/// null means two round trips (or a native handler, which prefetches
+/// for itself).
+fn emit_prefetch_section(
+    w: anytype,
     annotations: []const Annotation,
     registry: []const OperationEntry,
 ) !void {
     assert(registry.len > 0);
-    var buf = std.ArrayList(u8).init(allocator);
-    defer buf.deinit();
-
-    const w = buf.writer();
-
-    try w.writeAll(
-        \\// Auto-generated by annotation scanner — do not edit.
-        \\//
-        \\// Prefetch SQL specs for 1-RT sidecar dispatch. The framework
-        \\// executes these queries natively instead of calling the sidecar
-        \\// for the prefetch phase. Operations with `null` use 2-RT fallback
-        \\// (SQL not statically extractable, or operations without prefetch).
-        \\
-        \\const protocol = @import("../protocol.zig");
-        \\
-        \\// Where the server takes a query parameter from in the request,
-        \\// before the handler's route function has run. `id` is the path's
-        \\// `:id`; `field` names a path parameter or a body field.
-        \\pub const ParamSource = enum {
-        \\    none,
-        \\    id,
-        \\    path_param,
-        \\    body_field,
-        \\    zero_id,
-        \\    literal_int,
-        \\    body_json_array,
-        \\};
-        \\
-        \\// What a body field that is absent (or not a string) is bound as.
-        \\pub const Absent = enum { null_value, empty, zeros };
-        \\
-        \\pub const ParamSpec = struct {
-        \\    source: ParamSource,
-        \\    field: []const u8,
-        \\    subfield: []const u8 = "",
-        \\    int_val: i64,
-        \\    absent: Absent = .null_value,
-        \\};
-        \\
-        \\pub const QuerySpec = struct {
-        \\    sql: []const u8,
-        \\    mode: protocol.QueryMode,
-        \\    params: []const ParamSpec,
-        \\    key: []const u8,
-        \\};
-        \\
-        \\pub const PrefetchSpec = struct {
-        \\    queries: []const QuerySpec,
-        \\};
-        \\
-        \\
-    );
 
     // Emit specs indexed by operation VALUE. Values may have gaps (a
     // registry never reuses one), so the table is as long as the
@@ -3553,19 +3411,41 @@ fn emit_prefetch_zig(
     for (registry) |entry| enum_names_all[entry.value] = entry.name;
     const enum_names = enum_names_all[0..spec_count];
 
-    try w.print("pub const specs = [{d}]?PrefetchSpec{{\n", .{spec_count});
+    try w.writeAll(
+        \\/// What the server may run itself before a sidecar handler, so that
+        \\/// the request takes one round trip: the SQL of the handler's
+        \\/// [prefetch], and where each parameter is found in the request.
+        \\/// Indexed by operation value. Null: two round trips, or a native
+        \\/// handler. `PrefetchSpec` is the framework's type.
+        \\
+    );
+    try w.print(
+        "pub fn prefetch_specs(comptime PrefetchSpec: type) [{d}]?PrefetchSpec {{\n",
+        .{spec_count},
+    );
+    try w.writeAll("    return .{\n");
 
     for (enum_names, 0..) |maybe_name, val| {
         if (maybe_name == null) {
-            try w.print("    null, // unused value {d}\n", .{val});
+            try w.print("        null, // unused value {d}\n", .{val});
             continue;
         }
         if (std.mem.eql(u8, maybe_name.?, "root")) {
-            try w.print("    null, // .root\n", .{});
+            try w.print("        null, // .root\n", .{});
             continue;
         }
 
         const name = maybe_name.?;
+        const native = for (annotations) |ann| {
+            if (ann.phase != .execute) continue;
+            if (!std.mem.eql(u8, ann.operation, name)) continue;
+            break std.mem.endsWith(u8, ann.file, ".zig");
+        } else false;
+        if (native) {
+            // A native handler prefetches for itself, in process.
+            try w.print("        null, // .{s} — native\n", .{name});
+            continue;
+        }
         const prefetch_ann: ?Annotation = for (annotations) |ann| {
             if (ann.phase == .prefetch and std.mem.eql(u8, ann.operation, name)) break ann;
         } else null;
@@ -3573,49 +3453,43 @@ fn emit_prefetch_zig(
         if (prefetch_ann) |ann| {
             if (ann.extraction_failed) {
                 // Extraction failed — use 2-RT.
-                try w.print("    null, // .{s} — 2-RT\n", .{name});
+                try w.print("        null, // .{s} — 2-RT\n", .{name});
                 continue;
             }
             if (ann.prefetch_queries.len == 0) {
                 // No SQL queries — 1-RT with no prefetch (handle_render only).
-                try w.print("    .{{ .queries = &.{{}} }}, // .{s} — no SQL\n", .{name});
+                try w.print("        .{{ .queries = &.{{}} }}, // .{s} — no SQL\n", .{name});
                 continue;
             }
 
             // Emit the spec.
-            try w.print("    .{{ .queries = &.{{\n", .{});
+            try w.print("        .{{ .queries = &.{{\n", .{});
             assert(ann.prefetch_server_queries.len == ann.prefetch_queries.len);
             for (ann.prefetch_queries, ann.prefetch_server_queries) |q, server_params| {
-                try w.print("        .{{\n", .{});
-                try w.print("            .sql = \"{s}\",\n", .{q.sql});
-                try w.print("            .mode = .{s},\n", .{@tagName(q.mode)});
+                try w.print("            .{{\n", .{});
+                try w.print("                .sql = \"{s}\",\n", .{q.sql});
+                try w.print("                .mode = .{s},\n", .{@tagName(q.mode)});
 
                 // Params, as the server takes them from the request.
-                try w.print("            .params = &.{{", .{});
+                try w.print("                .params = &.{{", .{});
                 for (server_params, 0..) |p, pi| {
                     if (pi > 0) try w.print(", ", .{});
                     try emit_server_param(w, p);
                 }
                 try w.print("}},\n", .{});
 
-                try w.print("            .key = \"{s}\",\n", .{q.key});
-                try w.print("        }},\n", .{});
+                try w.print("                .key = \"{s}\",\n", .{q.key});
+                try w.print("            }},\n", .{});
             }
-            try w.print("    }} }}, // .{s}\n", .{name});
+            try w.print("        }} }}, // .{s}\n", .{name});
         } else {
             // No prefetch annotation — some operations have none (e.g., logout).
             // Emit a spec with no queries (framework skips prefetch).
-            try w.print("    .{{ .queries = &.{{}} }}, // .{s} — no prefetch\n", .{name});
+            try w.print("        .{{ .queries = &.{{}} }}, // .{s} — no prefetch\n", .{name});
         }
     }
 
-    try w.print("}};\n\n", .{});
-    try w.print("pub const operation_count = {d};\n", .{spec_count});
-
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-
-    try file.writeAll(buf.items);
+    try w.writeAll("    };\n}\n");
 }
 
 // =====================================================================
@@ -4919,7 +4793,7 @@ test "handler imports: native handlers only, in registry order, paths from the o
     try std.testing.expect(std.mem.endsWith(
         u8,
         stream.getWritten(),
-        "pub const handler_imports = struct {\n};\n",
+        "pub const handler_imports = struct {};\n",
     ));
 }
 
@@ -5049,8 +4923,10 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
         .line = 1,
     };
 
-    var text = try render_routes_zig(std.testing.allocator, &.{ list_items, get_item });
+    var text = std.ArrayList(u8).init(std.testing.allocator);
     defer text.deinit();
+
+    try emit_routes_section(std.testing.allocator, text.writer(), &.{ list_items, get_item });
 
     const expect = std.testing.expect;
     // Both languages, most specific pattern first.
@@ -5064,6 +4940,13 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
     try expect(std.mem.indexOf(u8, text.items, "@import(\"../handlers") == null);
     try expect(std.mem.indexOf(u8, text.items, ".handler =") == null);
     try expect(std.mem.indexOf(u8, text.items, "handler: type") == null);
+    // And no framework type by name: the framework hands `Route` in.
+    try expect(std.mem.indexOf(u8, text.items, "http") == null);
+
+    // A project with no routes still compiles.
+    text.clearRetainingCapacity();
+    try emit_routes_section(std.testing.allocator, text.writer(), &.{});
+    try expect(std.mem.endsWith(u8, text.items, "    return &.{};\n}\n"));
 }
 
 test "manifest: a sidecar operation's queries list each parameter's source" {

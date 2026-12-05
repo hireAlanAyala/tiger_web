@@ -93,7 +93,7 @@ in-memory body (3 writes + 2 dispatches, ~300 bytes). Fixed input.
 
 ### route_match_benchmark.zig
 
-Kernel: full iteration over `generated/routes.generated.zig` calling
+Kernel: full iteration over the routes of `generated/project.generated.zig` calling
 `framework/parse.zig:match_route` for each row. One sample = one
 pass over the 5-probe fixed set × ~24 routes.
 
