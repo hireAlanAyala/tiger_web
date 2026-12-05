@@ -25,6 +25,7 @@ import { ShmClient } from "./shm_client.ts";
 import { matchRoute } from "./routing.ts";
 import { readRowSet } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
+import { buildReadyFrame, ready_frame_size, registryChecksum } from "./protocol_generated.ts";
 
 // Native addon must use require (Node.js doesn't support import for .node files).
 // Platform detection follows TB's index.ts pattern — same as shm_client.ts.
@@ -129,11 +130,12 @@ console.log(`[shm] connected to ${shmName}`);
 // control channel (liveness detection, version negotiation).
 if (socketPath) {
   const sock = net.createConnection(socketPath, () => {
-    // READY frame: [tag=0x20][version: u16 BE]
-    const PROTOCOL_VERSION = 1;
-    const payload = Buffer.alloc(3);
-    payload[0] = 0x20; // CallTag.ready
-    payload.writeUInt16BE(PROTOCOL_VERSION, 1);
+    // READY frame: [tag=0x20][version: u16 BE][registry_checksum: u32 BE].
+    // The checksum is computed from the OperationValues this sidecar
+    // dispatches with, not copied from a file, so it cannot go stale
+    // relative to what actually runs.
+    const payload = Buffer.alloc(ready_frame_size);
+    buildReadyFrame(payload, registryChecksum(OperationValues));
 
     // Wire frame: [len: u32 BE][crc32: u32 LE][payload]
     // Note: the control socket frame uses a BE length prefix, while the
@@ -148,6 +150,15 @@ if (socketPath) {
 
     sock.write(frame);
     console.log(`[shm] READY sent to ${socketPath}`);
+  });
+  // The server answers a READY it refuses by closing the connection;
+  // the reason is in the server's log, not on this socket.
+  sock.on("close", () => {
+    console.error(
+      "[shm] control connection closed by the server. If this followed READY, " +
+      "the server refused to pair (protocol version or operation registry " +
+      "mismatch): see the server log, then rebuild the project against that binary.",
+    );
   });
   sock.on("error", (e: any) => {
     console.error(`[shm] control socket error: ${e.message}`);

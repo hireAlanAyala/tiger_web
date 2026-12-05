@@ -50,6 +50,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const message = @import("message.zig");
+const protocol = @import("protocol.zig");
 
 const Operation = message.Operation;
 
@@ -1873,11 +1874,9 @@ fn has_name(ss: *const StatusSet, name: []const u8) bool {
 // Operations generation — registry + enum file
 // =====================================================================
 
-/// Registry entry: operation name → u8 value.
-const RegistryEntry = struct {
-    name: []const u8,
-    value: u8,
-};
+/// Registry entry: operation name → u8 value. The protocol's type, so
+/// the checksum below is computed by the protocol's own function.
+const RegistryEntry = protocol.RegistryEntry;
 
 /// Generate operations.generated.zig from the registry + discovered annotations.
 /// 1. Read operations.json (if exists) for stable u8 values.
@@ -2016,6 +2015,15 @@ fn generate_operations(
             \\    }
             \\};
             \\
+            \\/// Checksum of the registry above, as the scanner computed it from
+            \\/// operations.json. A sidecar reports the checksum of its registry
+            \\/// in READY and the server refuses a different one. protocol.zig
+            \\/// asserts at comptime that this equals the enum's own checksum.
+            \\
+        );
+        try w.print(
+            "pub const registry_checksum: u32 = 0x{x:0>8};\n",
+            .{protocol.registry_checksum_entries(registry.items)},
         );
 
         const file = try std.fs.cwd().createFile(path, .{});

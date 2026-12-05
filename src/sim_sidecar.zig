@@ -26,6 +26,10 @@ const auth = @import("framework/auth.zig");
 const SimIO = @import("sim_io.zig").SimIO;
 const shm_layout = @import("framework/shm_layout.zig");
 const ResultFlag = @import("framework/wire.zig").ResultFlag;
+const marks = @import("framework/marks.zig");
+
+/// What the server under test expects in READY.
+const registry_checksum_compiled = protocol.registry_checksum(message.Operation);
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -104,11 +108,15 @@ const SimSidecar = struct {
     /// Inject the READY handshake frame over the Unix socket.
     /// Call after the bus has accepted the connection.
     fn inject_ready(self: *SimSidecar) void {
-        // READY frame: [tag=0x20][version: u16 BE]
-        var ready_payload: [3]u8 = undefined;
-        ready_payload[0] = @intFromEnum(protocol.CallTag.ready);
-        std.mem.writeInt(u16, ready_payload[1..3], protocol.protocol_version, .big);
-        var wire_buf: [11]u8 = undefined; // 8 header + 3 payload
+        self.inject_ready_with_checksum(registry_checksum_compiled);
+    }
+
+    /// READY as sent by a sidecar built from the registry with this
+    /// checksum.
+    fn inject_ready_with_checksum(self: *SimSidecar, registry_checksum: u32) void {
+        var ready_payload: [protocol.ready_frame_size]u8 = undefined;
+        protocol.build_ready_frame(&ready_payload, registry_checksum);
+        var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
         const wire = build_wire_frame(&wire_buf, &ready_payload);
         self.io.inject_bytes(self.slot, wire);
     }
@@ -860,6 +868,31 @@ test "sidecar: connect then disconnect before READY → 503" {
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+}
+
+test "sidecar: READY from a different operation registry is refused → 503" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const mark = marks.check("sidecar: operation registry mismatch");
+
+    h.sidecar.connect();
+    h.run_until(TestHarness.sidecar_accepted);
+    h.sidecar.inject_ready_with_checksum(registry_checksum_compiled ^ 1);
+    h.run_server_until(TestHarness.all_bus_connections_closed);
+
+    try mark.expect_hit();
+    try std.testing.expect(!h.server.sidecar_any_ready());
+    try std.testing.expect(!h.server.sidecar_channels[0].ready);
+
+    // The refused sidecar must not serve: its operation numbers mean
+    // something else to this binary.
+    h.connect_http();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
 }
 
 test "sidecar: response timeout → terminate → 503" {

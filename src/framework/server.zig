@@ -2969,7 +2969,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Called by the sidecar bus when a frame is received.
         /// Two modes:
-        /// - Before handshake: expects READY frame. Validates version.
+        /// - Before handshake: expects READY frame. Validates version
+        ///   and operation registry.
         ///   Marks connection ready.
         /// - After handshake: routes to connection's paired handler.
         pub fn sidecar_on_frame(ctx: *anyopaque, connection_index: u8, frame: []const u8) void {
@@ -2981,35 +2982,63 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.sidecar_bus_wired);
 
             if (!server.sidecar_channels[connection_index].ready) {
-                // Per-connection READY handshake. Each connection
-                // validates independently.
-                const protocol = @import("../protocol.zig");
-                const ready = protocol.parse_ready_frame(frame) orelse {
-                    log.warn(
-                        "sidecar: invalid READY frame on slot {d}, terminating",
-                        .{connection_index},
-                    );
-                    server.sidecar_bus.terminate_connection(connection_index);
-                    return;
-                };
-                const proto = @import("../protocol.zig");
-                if (ready.version != proto.protocol_version) {
-                    log.warn("sidecar: version mismatch: expected {d}, got {d}", .{
-                        proto.protocol_version, ready.version,
-                    });
-                    server.sidecar_bus.terminate_connection(connection_index);
-                    return;
-                }
-                server.sidecar_channels[connection_index].ready = true;
-                log.info(
-                    "sidecar: slot {d} ready (version={d})",
-                    .{ connection_index, ready.version },
-                );
+                server.sidecar_on_ready_frame(connection_index, frame);
                 return;
             }
 
             // SHM dispatch — route frame via slot-based on_frame.
             shm_on_frame(@ptrCast(server), connection_index, frame);
+        }
+
+        /// READY handshake for one connection. Each connection validates
+        /// independently. Every refusal is an operating error (a sidecar
+        /// that does not belong to this binary), so it is handled: the
+        /// channel stays not ready, the connection is terminated, and
+        /// requests get 503 until a matching sidecar pairs.
+        fn sidecar_on_ready_frame(server: *Server, connection_index: u8, frame: []const u8) void {
+            assert(connection_index < App.sidecar_count);
+            assert(!server.sidecar_channels[connection_index].ready);
+            const protocol = @import("../protocol.zig");
+            // Derived from the compiled-in enum: there is no second list
+            // of operations that could disagree with the one dispatched on.
+            const registry_checksum_expected = comptime protocol.registry_checksum(App.Operation);
+
+            const ready = protocol.parse_ready_frame(frame) orelse {
+                log.warn(
+                    "sidecar: invalid READY frame on slot {d}, terminating",
+                    .{connection_index},
+                );
+                server.sidecar_bus.terminate_connection(connection_index);
+                return;
+            };
+            if (ready.version != protocol.protocol_version) {
+                log.warn("sidecar: version mismatch: expected {d}, got {d}", .{
+                    protocol.protocol_version, ready.version,
+                });
+                server.sidecar_bus.terminate_connection(connection_index);
+                return;
+            }
+            // Operations cross the wire as numbers. A sidecar numbered
+            // from another registry would have every one misread, so it
+            // must never be marked ready. Warn, not err: the server keeps
+            // running and recovers as soon as a matching sidecar pairs.
+            if (ready.registry_checksum != registry_checksum_expected) {
+                log.mark.warn("sidecar: operation registry mismatch on slot {d}: " ++
+                    "this binary was built with registry checksum 0x{x:0>8}, " ++
+                    "the sidecar with 0x{x:0>8}. Refusing to pair; requests " ++
+                    "get 503. Rebuild the project against this binary.", .{
+                    connection_index,
+                    registry_checksum_expected,
+                    ready.registry_checksum,
+                });
+                server.sidecar_bus.terminate_connection(connection_index);
+                return;
+            }
+            server.sidecar_channels[connection_index].ready = true;
+            log.info(
+                "sidecar: slot {d} ready (version={d}, registry=0x{x:0>8})",
+                .{ connection_index, ready.version, ready.registry_checksum },
+            );
         }
 
         /// Called when the sidecar bus connection closes.

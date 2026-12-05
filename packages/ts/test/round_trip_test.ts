@@ -13,7 +13,8 @@ import {
   TypeTag, CallTag, ResultFlag, QueryMode,
   frame_max, columns_max, column_name_max, cell_value_max, sql_max, writes_max,
   RegionHeader, SlotHeader,
-  buildCallFrame, buildResultFrame, buildReadyFrame,
+  protocol_version, ready_frame_size,
+  buildCallFrame, buildResultFrame, buildReadyFrame, registryChecksum,
   parseCallFrame, parseResultFrame,
 } from "../src/protocol_generated.ts";
 
@@ -108,15 +109,66 @@ let passed = 0;
 
 // === 5. Round-trip: build READY → verify bytes ===
 {
+  const primitives = JSON.parse(readFileSync(resolve(vectorsDir, "primitives.json"), "utf-8"));
+  assert(protocol_version === primitives.constants.protocol_version, "protocol_version");
+  assert(ready_frame_size === primitives.constants.ready_frame_size, "ready_frame_size");
+
   const buf = new Uint8Array(16);
-  const len = buildReadyFrame(buf, 1);
-  assert(len === 3, "READY frame length");
+  const len = buildReadyFrame(buf, 0xDEADBEEF);
+  assert(len === ready_frame_size, "READY frame length");
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
-  assert(dv.getUint16(1, false) === 1, "READY version");
+  assert(dv.getUint16(1, false) === protocol_version, "READY version");
+  assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
 
   passed++;
   console.log("  READY frame build: OK");
+}
+
+// === 5b. Registry checksum: cross-language vector ===
+// registry_checksum.json is written by a protocol.zig test from the
+// Operation enum compiled into the server, with the value the server
+// expects in READY. The sidecar's own function must reproduce it.
+{
+  const vector = JSON.parse(readFileSync(resolve(vectorsDir, "registry_checksum.json"), "utf-8"));
+  assert(vector.entries.length > 0, "registry vector has entries");
+  const fromVector: Record<string, number> = {};
+  for (const entry of vector.entries) fromVector[entry.name] = entry.value;
+  const actual = registryChecksum(fromVector);
+  assert(actual === vector.checksum,
+    `registry checksum: TS 0x${actual.toString(16)} != Zig ${vector.checksum_hex}`);
+
+  // Order of keys must not matter: the canonical order is by value.
+  const reversed: Record<string, number> = {};
+  for (const entry of [...vector.entries].reverse()) reversed[entry.name] = entry.value;
+  assert(registryChecksum(reversed) === vector.checksum, "registry checksum ignores key order");
+
+  // Pair check on the real file: the registry the native build and the
+  // ecommerce example are generated from hashes to the server's value.
+  const registryPath = resolve(__dirname, "../../../src/generated/operations.json");
+  const registry = JSON.parse(readFileSync(registryPath, "utf-8"));
+  assert(registryChecksum(registry) === vector.checksum, "src/generated/operations.json checksum");
+
+  // Negative space: a renumbered or renamed operation changes the value.
+  const first = vector.entries[0];
+  const last = vector.entries[vector.entries.length - 1];
+  const renumbered = { ...fromVector, [last.name]: last.value + 1 };
+  assert(registryChecksum(renumbered) !== vector.checksum, "renumbering changes the checksum");
+  const renamed = { ...fromVector };
+  delete renamed[first.name];
+  renamed[first.name + "x"] = first.value;
+  assert(registryChecksum(renamed) !== vector.checksum, "renaming changes the checksum");
+
+  // A registry the server could never have is a build error.
+  let threw = false;
+  try { registryChecksum({ a: 1, b: 1 }); } catch { threw = true; }
+  assert(threw, "duplicate value throws");
+  threw = false;
+  try { registryChecksum({ a: 256 }); } catch { threw = true; }
+  assert(threw, "value past u8 throws");
+
+  passed++;
+  console.log("  Registry checksum vector: OK");
 }
 
 // === 6. Parse committed frames.bin with generated parsers ===

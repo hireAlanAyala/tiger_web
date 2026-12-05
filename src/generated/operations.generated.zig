@@ -64,3 +64,9 @@ pub const Operation = enum(u8) {
         return null;
     }
 };
+
+/// Checksum of the registry above, as the scanner computed it from
+/// operations.json. A sidecar reports the checksum of its registry
+/// in READY and the server refuses a different one. protocol.zig
+/// asserts at comptime that this equals the enum's own checksum.
+pub const registry_checksum: u32 = 0xb3720915;

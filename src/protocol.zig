@@ -166,9 +166,15 @@ pub const CallTag = enum(u8) {
 // validate this before marking the sidecar as connected. Until then,
 // all HTTP requests get 503.
 //
-// Layout: [tag: 0x20][version: u16 BE]
+// Layout: [tag: 0x20][version: u16 BE][registry_checksum: u32 BE]
 //
-// version: protocol version (currently 1). Server rejects mismatches.
+// version: protocol version. Server rejects mismatches.
+//
+// registry_checksum: checksum of the operation registry the sidecar was
+// built from (see `registry_checksum`). Operations cross the wire as u8
+// values, so a sidecar built from a different registry than the server
+// binary would have every operation misread, silently. The server
+// refuses to pair with it instead.
 //
 // No pid — the supervisor owns the process and already has the pid
 // from std.process.Child.id. The server owns the connection, not
@@ -176,17 +182,116 @@ pub const CallTag = enum(u8) {
 // for correlating which process connected to which bus.
 // =====================================================================
 
-pub const protocol_version: u16 = 1;
+/// Version 2 added `registry_checksum` to READY.
+pub const protocol_version: u16 = 2;
+
+/// tag(1) + version(2) + registry_checksum(4).
+pub const ready_frame_size = 7;
 
 pub const ReadyPayload = struct {
     version: u16,
+    registry_checksum: u32,
 };
+
+pub fn build_ready_frame(buf: *[ready_frame_size]u8, checksum: u32) void {
+    buf[0] = @intFromEnum(CallTag.ready);
+    std.mem.writeInt(u16, buf[1..3], protocol_version, .big);
+    std.mem.writeInt(u32, buf[3..7], checksum, .big);
+}
 
 pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
     if (frame.len < 3) return null; // tag(1) + version(2)
     if (frame[0] != @intFromEnum(CallTag.ready)) return null;
     const version = std.mem.readInt(u16, frame[1..3], .big);
-    return .{ .version = version };
+    // Another version's frame has another layout. Return the version
+    // alone so the server reports the real problem, a version mismatch,
+    // rather than an invalid frame.
+    if (version != protocol_version) return .{ .version = version, .registry_checksum = 0 };
+    if (frame.len != ready_frame_size) return null;
+    return .{
+        .version = version,
+        .registry_checksum = std.mem.readInt(u32, frame[3..7], .big),
+    };
+}
+
+// =====================================================================
+// Operation registry checksum
+//
+// CRC32 (IEEE, the checksum Zig, C and TS already share for frames)
+// over the registry in canonical form: for each operation, in ascending
+// value order,
+//
+//     [value: u8][name_len: u8][name]
+//
+// It detects a mismatched deployment, not an attacker, so 32 bits is
+// enough. The name length is included so that no two registries
+// produce the same bytes.
+//
+// Statuses are not covered: a status crosses the wire as its name, so
+// an unknown one is rejected by name on the request that carries it.
+// Operations are the only identifiers sent as bare numbers.
+//
+// The server derives its value at comptime from the compiled-in
+// Operation enum. The scanner and the sidecar compute theirs from the
+// registry file with the same canonical form.
+// =====================================================================
+
+pub const RegistryEntry = struct {
+    name: []const u8,
+    value: u8,
+};
+
+fn registry_checksum_update(crc: *std.hash.Crc32, name: []const u8, value: u8) void {
+    assert(name.len > 0);
+    assert(name.len <= std.math.maxInt(u8));
+    crc.update(&.{ value, @intCast(name.len) });
+    crc.update(name);
+}
+
+/// Checksum of a compiled-in Operation enum. Comptime only.
+pub fn registry_checksum(comptime Operation: type) u32 {
+    comptime {
+        assert(@typeInfo(Operation).@"enum".tag_type == u8);
+        const fields = @typeInfo(Operation).@"enum".fields;
+        assert(fields.len > 0);
+        @setEvalBranchQuota(fields.len * 256 * 16 + 100_000);
+        var crc = std.hash.Crc32.init();
+        var fields_hashed: u32 = 0;
+        // Walk values, not fields: the canonical order is by value, and
+        // an enum may declare its fields in any order.
+        for (0..256) |value| {
+            for (fields) |field| {
+                if (field.value == value) {
+                    registry_checksum_update(&crc, field.name, value);
+                    fields_hashed += 1;
+                }
+            }
+        }
+        assert(fields_hashed == fields.len);
+        return crc.final();
+    }
+}
+
+/// Checksum of a registry read at runtime (the scanner's path).
+/// Entries must be in ascending value order, each value once.
+pub fn registry_checksum_entries(entries: []const RegistryEntry) u32 {
+    assert(entries.len > 0);
+    var crc = std.hash.Crc32.init();
+    for (entries, 0..) |entry, index| {
+        if (index > 0) assert(entry.value > entries[index - 1].value);
+        registry_checksum_update(&crc, entry.name, entry.value);
+    }
+    return crc.final();
+}
+
+comptime {
+    // Pair assertion across the two paths: the scanner hashed
+    // operations.json at runtime and wrote the result next to the enum;
+    // here the enum itself is hashed at comptime. A registry edited
+    // without re-running the scanner fails to compile.
+    const generated = @import("generated/operations.generated.zig");
+    assert(generated.registry_checksum == registry_checksum(message.Operation));
+    assert(generated.Operation == message.Operation);
 }
 
 /// Maximum function name length (e.g., "handle_create_product").
@@ -858,14 +963,82 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     // Constants.
     w.writeAll("  \"constants\": {") catch unreachable;
     w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
-        "\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}", .{
-        frame_max, columns_max, column_name_max, cell_value_max, sql_max, writes_max,
+        "\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}," ++
+        "\"protocol_version\":{d},\"ready_frame_size\":{d}", .{
+        frame_max,        columns_max,      column_name_max, cell_value_max, sql_max, writes_max,
+        protocol_version, ready_frame_size,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
     w.writeAll("}\n") catch unreachable;
 
     const file = std.fs.cwd().createFile("packages/vectors/primitives.json", .{}) catch unreachable;
+    defer file.close();
+
+    file.writeAll(fbs.getWritten()) catch unreachable;
+}
+
+test "registry checksum: comptime and runtime paths agree, order is by value" {
+    // Declared out of value order on purpose.
+    const Shuffled = enum(u8) { charlie = 7, alpha = 0, bravo = 3 };
+    const entries = [_]RegistryEntry{
+        .{ .name = "alpha", .value = 0 },
+        .{ .name = "bravo", .value = 3 },
+        .{ .name = "charlie", .value = 7 },
+    };
+    const expected = comptime registry_checksum(Shuffled);
+    try std.testing.expectEqual(expected, registry_checksum_entries(&entries));
+
+    // A renumbered or renamed operation changes the checksum.
+    const Renumbered = enum(u8) { charlie = 7, alpha = 0, bravo = 4 };
+    const Renamed = enum(u8) { charlie = 7, alpha = 0, brave = 3 };
+    const Shorter = enum(u8) { alpha = 0, bravo = 3 };
+    try std.testing.expect(expected != comptime registry_checksum(Renumbered));
+    try std.testing.expect(expected != comptime registry_checksum(Renamed));
+    try std.testing.expect(expected != comptime registry_checksum(Shorter));
+}
+
+test "cross-language registry checksum vector — write the compiled-in registry" {
+    // The entries are the compiled-in Operation enum and the checksum is
+    // the value the server expects in READY. The TS tests recompute it
+    // from these entries with the sidecar's own function.
+    const fields = @typeInfo(message.Operation).@"enum".fields;
+    var entries: [fields.len]RegistryEntry = undefined;
+    inline for (fields, 0..) |field, index| {
+        entries[index] = .{ .name = field.name, .value = field.value };
+    }
+    std.mem.sort(RegistryEntry, &entries, {}, struct {
+        fn less(_: void, a: RegistryEntry, b: RegistryEntry) bool {
+            return a.value < b.value;
+        }
+    }.less);
+
+    const checksum = comptime registry_checksum(message.Operation);
+    try std.testing.expectEqual(checksum, registry_checksum_entries(&entries));
+
+    var buf: [8192]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    const w = fbs.writer();
+    w.writeAll("{\n") catch unreachable;
+    w.writeAll(
+        "  \"canonical_form\": \"CRC32 over [value: u8][name_len: u8][name] " ++
+            "per operation, ascending value\",\n",
+    ) catch unreachable;
+    w.writeAll("  \"entries\": [\n") catch unreachable;
+    for (entries, 0..) |entry, index| {
+        const separator = if (index + 1 < entries.len) "," else "";
+        w.print(
+            "    {{\"name\": \"{s}\", \"value\": {d}}}{s}\n",
+            .{ entry.name, entry.value, separator },
+        ) catch unreachable;
+    }
+    w.writeAll("  ],\n") catch unreachable;
+    w.print("  \"checksum\": {d},\n", .{checksum}) catch unreachable;
+    w.print("  \"checksum_hex\": \"0x{x:0>8}\"\n", .{checksum}) catch unreachable;
+    w.writeAll("}\n") catch unreachable;
+
+    const path = "packages/vectors/registry_checksum.json";
+    const file = std.fs.cwd().createFile(path, .{}) catch unreachable;
     defer file.close();
 
     file.writeAll(fbs.getWritten()) catch unreachable;
@@ -957,10 +1130,13 @@ test "parse rejects truncated frame" {
     try std.testing.expect(parse_sidecar_frame(&buf) == null);
 }
 
-test "READY frame parse" {
-    const frame = [_]u8{ @intFromEnum(CallTag.ready), 0x00, 0x01 }; // version=1
+test "READY frame round-trip" {
+    var frame: [ready_frame_size]u8 = undefined;
+    build_ready_frame(&frame, 0xDEADBEEF);
+    try std.testing.expectEqual(@intFromEnum(CallTag.ready), frame[0]);
     const ready = parse_ready_frame(&frame).?;
-    try std.testing.expectEqual(@as(u16, 1), ready.version);
+    try std.testing.expectEqual(protocol_version, ready.version);
+    try std.testing.expectEqual(@as(u32, 0xDEADBEEF), ready.registry_checksum);
 }
 
 test "READY frame rejects truncated version" {
@@ -968,8 +1144,26 @@ test "READY frame rejects truncated version" {
     try std.testing.expect(parse_ready_frame(&frame) == null);
 }
 
+test "READY frame rejects wrong length for the current version" {
+    var frame: [ready_frame_size + 1]u8 = undefined;
+    build_ready_frame(frame[0..ready_frame_size], 1);
+    frame[ready_frame_size] = 0;
+    try std.testing.expect(parse_ready_frame(frame[0 .. ready_frame_size - 1]) == null);
+    try std.testing.expect(parse_ready_frame(&frame) == null);
+}
+
+test "READY frame from another version reports that version" {
+    // Version 1's frame: three bytes, no checksum.
+    const frame = [_]u8{ @intFromEnum(CallTag.ready), 0x00, 0x01 };
+    const ready = parse_ready_frame(&frame).?;
+    try std.testing.expectEqual(@as(u16, 1), ready.version);
+    try std.testing.expect(ready.version != protocol_version);
+}
+
 test "READY frame rejects wrong tag" {
-    const frame = [_]u8{ @intFromEnum(CallTag.call), 0x00, 0x01 };
+    var frame: [ready_frame_size]u8 = undefined;
+    build_ready_frame(&frame, 1);
+    frame[0] = @intFromEnum(CallTag.call);
     try std.testing.expect(parse_ready_frame(&frame) == null);
 }
 

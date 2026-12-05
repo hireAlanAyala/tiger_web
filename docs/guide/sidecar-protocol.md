@@ -17,6 +17,42 @@ The sidecar receives the request SHM name as CLI arg 1. The worker
 SHM name is `{request_name}-workers`. Both regions are POSIX shared
 memory (POSIX `shm_open` — `/dev/shm/` on Linux, kernel-managed on macOS).
 
+## READY handshake
+
+The sidecar receives the control socket path as CLI arg 2. After
+connecting to it, the sidecar sends one READY frame. The server sends
+no requests (clients get 503) until it has accepted a READY.
+
+Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
+[CRC Convention](#crc-convention). READY payload (7 bytes):
+
+```
+[tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE]
+```
+
+- `version` is `protocol_version` (2).
+- `registry_checksum` identifies the operation registry
+  (`focus/operations.json`) the sidecar was built from. Operations
+  cross the wire as `u8` values, so a sidecar built from a different
+  registry than the server binary would have every operation misread.
+
+`registry_checksum` is CRC32 (the same CRC as frames, no length
+prefix) over these bytes for each operation, in ascending value order:
+
+```
+[value: u8][name_len: u8][name: UTF-8]
+```
+
+Compute it from the registry the adapter actually dispatches with.
+`packages/vectors/registry_checksum.json` holds a registry and its
+expected checksum for testing an implementation.
+
+The server answers a READY it refuses by closing the connection and
+logging the reason. For a registry mismatch the log names both
+checksums; the fix is to rebuild the project against that server
+binary. Statuses are not part of the checksum: they cross the wire as
+names.
+
 ## SHM Region Layout
 
 ```
@@ -291,6 +327,7 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
+| `protocol_version` | 2 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `queries_max` | 64 | Max QUERY round-trips per worker |
@@ -312,5 +349,6 @@ An adapter must:
 4. **Optionally poll worker slots**: same protocol, different region.
    Worker CALLs name the worker function. QUERY sub-protocol for
    database reads during worker execution.
-5. **Signal readiness**: begin responding to CALLs. The server detects
-   the sidecar is alive when it receives the first RESULT.
+5. **Signal readiness**: connect to the control socket and send READY
+   (see [READY handshake](#ready-handshake)). Keep the socket open:
+   the server treats its close as the sidecar dying.

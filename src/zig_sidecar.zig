@@ -16,6 +16,7 @@ const posix = std.posix;
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("protocol.zig");
+const message = @import("message.zig");
 
 const REGION_HEADER_SIZE = 64;
 const SLOT_HEADER_SIZE = 64;
@@ -251,23 +252,26 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
     addr.path[path.len] = 0;
     try posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
 
-    // Build READY frame: [len: u32 BE][crc: u32 LE][tag=0x20][version: u16 BE]
-    var ready_payload: [3]u8 = undefined;
-    ready_payload[0] = @intFromEnum(protocol.CallTag.ready);
-    std.mem.writeInt(u16, ready_payload[1..3], protocol.protocol_version, .big);
+    // Build READY frame: [len: u32 BE][crc: u32 LE][READY payload].
+    // This sidecar is compiled with the server, from the same Operation
+    // enum, so it reports the compiled-in registry.
+    const payload_size = protocol.ready_frame_size;
+    var ready_payload: [payload_size]u8 = undefined;
+    protocol.build_ready_frame(
+        &ready_payload,
+        comptime protocol.registry_checksum(message.Operation),
+    );
 
-    var wire_buf: [11]u8 = undefined;
-    std.mem.writeInt(u32, wire_buf[0..4], 3, .big); // payload len
+    var wire_buf: [8 + payload_size]u8 = undefined;
+    std.mem.writeInt(u32, wire_buf[0..4], payload_size, .big); // payload len
     var crc = Crc32.init();
     var len_le: [4]u8 = undefined;
     // CRC pre-image: LE matches shm_layout.crc_frame convention
-    std.mem.writeInt(u32, &len_le, 3, .little);
+    std.mem.writeInt(u32, &len_le, payload_size, .little);
     crc.update(&len_le);
     crc.update(&ready_payload);
     std.mem.writeInt(u32, wire_buf[4..8], crc.final(), .little);
-    wire_buf[8] = ready_payload[0];
-    wire_buf[9] = ready_payload[1];
-    wire_buf[10] = ready_payload[2];
+    stdx.copy_disjoint(.exact, u8, wire_buf[8..], &ready_payload);
 
     _ = try posix.write(fd, &wire_buf);
     return fd;

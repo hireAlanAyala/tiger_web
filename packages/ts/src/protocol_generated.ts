@@ -4,6 +4,8 @@
 // Source of truth: primitives.json, shm_layout.json, crc_vectors.json
 // Any mismatch between this file and the vectors is a bug.
 
+import { crc32 } from "node:zlib";
+
 // === Type Tags ===
 export const TypeTag = {
   integer: 1,
@@ -44,6 +46,8 @@ export const column_name_max = 128;
 export const cell_value_max = 4096;
 export const sql_max = 4096;
 export const writes_max = 21;
+export const protocol_version = 2;
+export const ready_frame_size = 7;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {
@@ -97,14 +101,52 @@ export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: numbe
   return pos;
 }
 
-/** Build a READY frame: [tag:0x20][version: u16 BE] */
-export function buildReadyFrame(buf: Uint8Array, version: number): number {
-  if (buf.length < 3) throw new RangeError("READY frame requires at least 3 bytes");
+/** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE] */
+export function buildReadyFrame(buf: Uint8Array, registryChecksumValue: number): number {
+  if (buf.length < ready_frame_size) {
+    throw new RangeError(`READY frame requires ${ready_frame_size} bytes`);
+  }
+  if ((registryChecksumValue >>> 0) !== registryChecksumValue) {
+    throw new RangeError(`READY registry checksum must be a u32, got ${registryChecksumValue}`);
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.ready; pos += 1;
-  dv.setUint16(pos, version, false); pos += 2;
+  dv.setUint16(pos, protocol_version, false); pos += 2;
+  dv.setUint32(pos, registryChecksumValue, false); pos += 4;
   return pos;
+}
+
+/**
+ * Checksum of an operation registry (name → u8 value), sent in READY.
+ * The server refuses a sidecar whose registry differs from the one it
+ * was compiled with, because operations cross the wire as bare numbers.
+ *
+ * Canonical form, matching protocol.zig registry_checksum: CRC32 over
+ * [value: u8][name_len: u8][name] per operation, in ascending value
+ * order. Throws on a registry the server could not have: these are
+ * build errors, not something to send and be refused for.
+ */
+export function registryChecksum(operationValues: Record<string, number>): number {
+  const entries = Object.entries(operationValues).sort((a, b) => a[1] - b[1]);
+  if (entries.length === 0) throw new RangeError("operation registry is empty");
+  const parts: Uint8Array[] = [];
+  let valuePrevious = -1;
+  for (const [name, value] of entries) {
+    if (!Number.isInteger(value) || value < 0 || value > 255) {
+      throw new RangeError(`operation '${name}' has value ${value}, not a u8`);
+    }
+    if (value === valuePrevious) {
+      throw new RangeError(`operation value ${value} is assigned twice`);
+    }
+    valuePrevious = value;
+    const nameBytes = _encoder.encode(name);
+    if (nameBytes.length === 0 || nameBytes.length > 255) {
+      throw new RangeError(`operation name '${name}' must be 1..255 bytes`);
+    }
+    parts.push(Uint8Array.of(value, nameBytes.length), nameBytes);
+  }
+  return crc32(Buffer.concat(parts)) >>> 0;
 }
 
 // === Frame Parsers ===
