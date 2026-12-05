@@ -15,12 +15,12 @@ const ServerType = @import("framework/server.zig").ServerType;
 const Time = @import("framework/time.zig").Time;
 const TimeOS = @import("framework/time.zig").TimeOS;
 const Trace = @import("trace.zig");
-const TraceWriter = @import("trace_writer.zig").TraceWriter;
+const TraceWriter = @import("framework/trace_writer.zig").TraceWriter;
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
 
 const Server = ServerType(App, IO, App.Storage);
-const Supervisor = @import("supervisor.zig").Supervisor;
+const Supervisor = @import("framework/supervisor.zig").Supervisor;
 const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.main));
 

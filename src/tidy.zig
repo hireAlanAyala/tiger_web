@@ -471,10 +471,10 @@ fn tidy_framework_imports(file: SourceFile, errors: *Errors) void {
     if (!std.mem.startsWith(u8, file.path, directory)) return;
 
     const exceptions = [_]struct { file: []const u8, import: []const u8 }{
-        // The tracer names operations and statuses in its events (as
-        // TB's trace/event.zig imports tigerbeetle.zig). Ends when the
-        // project is a module the tracer can import (project-compile
-        // step 5).
+        // The tracer names the project's operations and statuses in
+        // its events (as TB's trace/event.zig imports tigerbeetle.zig),
+        // so it sits beside the binding (src/app.zig), not in the
+        // framework directory. A standing exception.
         .{ .file = "src/framework/server.zig", .import = "../trace.zig" },
         // cp of TB's multiversion.zig, which takes Timeout from the
         // vsr.zig hub; ours is in the hub of the same shape.

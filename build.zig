@@ -753,7 +753,7 @@ const cli_install_dir: std.Build.InstallDir = .{ .custom = "dist" };
 /// The `tiger-web` CLI + populates the `cli` step. It holds no server:
 /// it carries the source a project's server is built from, packed by
 /// `src/source_archive.zig`, and drives the compiler
-/// (docs/plans/project-compile.md, step 6). That is why it is a
+/// (docs/internal/decision-project-compile.md). That is why it is a
 /// program of its own and not three more subcommands of `src/main.zig`.
 /// It lives at the repository root because it embeds files from
 /// packages/ and templates/, and a file can only embed what is at or
@@ -930,7 +930,7 @@ fn build_unit_tests(
         "src/framework/message_pool.zig",
         "src/framework/multiversion.zig",
         "src/annotation_scanner.zig",
-        "src/supervisor.zig",
+        "src/framework/supervisor.zig",
     });
 
     // Framework modules — no sqlite, no libc.
@@ -964,7 +964,7 @@ fn build_unit_tests(
     // shop's own files) is tested in the aggregated binary
     // (`build_unit_test_binary`), once, not as a root of its own: a
     // project is one module and those files are compiled against it
-    // (docs/plans/project-compile.md, step 5).
+    // (docs/internal/decision-project-compile.md).
 
     // Shell + scripts tests (pure — no libc, no sqlite).
     add_module_tests(b, steps.unit_test, options, .pure, &.{

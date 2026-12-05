@@ -142,7 +142,7 @@ Three directories, two audiences:
 
 ## Architecture
 
-Single-threaded event loop using epoll. No allocations after startup. Request pipeline with prefetch/execute split:
+Single-threaded event loop on TigerBeetle's IO (io_uring on Linux, kqueue on macOS). No allocations after startup. Request pipeline with prefetch/execute split:
 
 ```
 http.zig → codec.zig → message.zig → state_machine.zig → storage
@@ -227,14 +227,14 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 
-No framework file imports from the app root except via comptime generics (e.g. `ServerType(App, IO, Storage)`) or `../trace.zig` (trace references domain types — same as TB's `trace/event.zig` importing from `tigerbeetle.zig`). `zig build tidy` enforces it (`tidy_framework_imports`); the two exceptions are named there.
+No framework file imports from the app root except via comptime generics (e.g. `ServerType(App, IO, Storage)`) or `../trace.zig` (the tracer names the project's operations and statuses, as TB's `trace/event.zig` imports `tigerbeetle.zig`, so it sits beside the binding in `src/`). `zig build tidy` enforces it (`tidy_framework_imports`); the two exceptions are named there.
 
 | File | Role |
 |---|---|
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
 | `src/framework/connection.zig` | `ConnectionType(IO, FollowupState)` — per-connection state machine (accepting → receiving → ready → sending) |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
-| `src/framework/io.zig` | epoll IO layer (real syscalls), `try_accept` for synchronous non-blocking accept |
+| `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL + worker dispatch queue, completion/dead entries, pending index recovery |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`src/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
@@ -255,6 +255,10 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `src/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, and `routes_check`. The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
+| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of its own: a project's schema is a parameter (`src/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`) |
+| `src/framework/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
+| `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
+| `src/framework/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
 
 ### Application (`src/`) — domain types, handlers, templates
 
@@ -280,16 +284,13 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
-| `src/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of its own: a project's schema is a parameter (`src/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`) |
 | `src/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
 | `src/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `src/generated/project.generated.zig` |
-| `src/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
 
 **Sidecar & process lifecycle**
 
 | File | Role |
 |---|---|
-| `src/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
 | `src/zig_sidecar.zig` | Zig sidecar benchmark — measures pure IPC overhead (separate build target) |
 | `src/annotation_scanner.zig` | Annotation scanner — emits `project.generated.zig` + `manifest.json` from handler annotations |
 
@@ -299,14 +300,13 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/trace.zig` | Trace engine — start/stop/cancel spans, gauge/count metrics, Chrome Tracing JSON output. Copied from TB's `src/trace.zig` with surgical edits |
 | `src/trace_event.zig` | Trace event definitions — 7 boundary events, EventTracing/EventTiming/EventMetric. Imports domain types directly |
-| `src/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
 
 **Tests, sim, fuzz**
 
 | File | Role |
 |---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
-| `src/sim_io.zig` | Simulated IO — deterministic replacement for the real epoll-based IO, shared with sim_sidecar |
+| `src/sim_io.zig` | Simulated IO — deterministic replacement for the real IO, shared with sim_sidecar |
 | `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: no native handlers, so every request goes to the simulated sidecar |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
@@ -467,7 +467,7 @@ Levels: ~70% debug (invisible by default), ~20% warn (recoverable operational is
 | `main.zig` | `.main` | Startup, shutdown, signal handling |
 | `server.zig` | `.server` | Accept/close/timeout lifecycle |
 | `connection.zig` | `.connection` | State transitions, errors |
-| `io.zig` | `.io` | Listener bind, epoll errors |
+| `io.zig` | `.io` | Listener bind, IO errors |
 | `tracer.zig` | `.tracer` | Gauges, counters, timing metrics, per-request trace logs |
 | `state_machine.zig` | `.state_machine` | Storage fault marks |
 | `storage.zig` | `.storage` | SQLite init/errors |

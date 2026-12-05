@@ -777,21 +777,6 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
             self.context = context;
         }
 
-        /// Full init — init pool + start listening. Convenience for
-        /// cases where the callback context is available at init time.
-        pub fn init_listener(
-            self: *MessageBus,
-            allocator: std.mem.Allocator,
-            io: *IO,
-            path: []const u8,
-            context: *anyopaque,
-            on_frame_fn: *const fn (*anyopaque, u8, []const u8) void,
-            on_close_fn: ?*const fn (*anyopaque, u8, Connection.CloseReason) void,
-        ) !void {
-            try self.init_pool(allocator, io, context, on_frame_fn, on_close_fn);
-            try self.start_listener(path);
-        }
-
         /// Start listening on the given unix socket path.
         /// Called after init_pool when the callback context wasn't
         /// available at init time (two-phase init).

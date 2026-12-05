@@ -24,7 +24,7 @@ const log = marks.wrap_log(std.log.scoped(.app));
 const project = @import("project");
 const project_shapes = @import("framework/project.zig");
 const fw_message = @import("framework/message.zig");
-const SqliteStorageType = @import("storage.zig").SqliteStorageType;
+const SqliteStorageType = @import("framework/storage.zig").SqliteStorageType;
 const HandlerDispatchType = @import("framework/handler_dispatch.zig").HandlerDispatchType;
 
 pub const Operation = project.Operation;
@@ -298,7 +298,7 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 //
 // There is no build without the project's route table: every server is
 // built for one project and has that project's routes
-// (docs/plans/project-compile.md).
+// (docs/internal/decision-project-compile.md).
 // =====================================================================
 
 comptime {

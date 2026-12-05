@@ -68,13 +68,13 @@ comptime {
     _ = @import("framework/protocol.zig");
     _ = @import("framework/message.zig");
     _ = @import("project.zig");
-    _ = @import("html.zig");
+    _ = @import("framework/html.zig");
     _ = @import("wal_test.zig");
     _ = @import("annotation_scanner.zig");
-    _ = @import("supervisor.zig");
+    _ = @import("framework/supervisor.zig");
 
     // SQLite-backed modules.
-    _ = @import("storage.zig");
+    _ = @import("framework/storage.zig");
     _ = @import("replay.zig");
     _ = @import("state_machine_test.zig");
 

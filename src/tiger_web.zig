@@ -16,12 +16,12 @@ pub const scanner = @import("annotation_scanner.zig");
 // the types the framework binds for the project (`app`), and the
 // pieces a handler or a project's own tests name directly. A project
 // reaches this file through the binary it is compiled into, never by
-// path (docs/plans/project-compile.md, step 5).
+// path (docs/internal/decision-project-compile.md).
 pub const app = @import("app.zig");
 pub const state_machine = @import("state_machine.zig");
-pub const storage = @import("storage.zig");
+pub const storage = @import("framework/storage.zig");
 pub const handler = @import("framework/handler.zig");
-pub const html = @import("html.zig");
+pub const html = @import("framework/html.zig");
 pub const http = @import("framework/http.zig");
 pub const io = @import("framework/io.zig");
 pub const http_response = @import("framework/http_response.zig");

@@ -11,7 +11,7 @@
 //! server for it, which is also the proof that the source it carries is
 //! all a server needs. Every other test in the repo runs the ecommerce
 //! operation set, which is how a server that only knew that set went
-//! unnoticed (`docs/plans/project-compile.md`).
+//! unnoticed (`docs/internal/decision-project-compile.md`).
 //!
 //! The test drives processes and reads files. The one framework type it
 //! shares is the WAL entry header, so that the on-disk layout has a

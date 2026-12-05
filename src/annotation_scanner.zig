@@ -494,8 +494,8 @@ const LanguageAdapter = struct {
     render_patterns: []const StatusPattern,
     sql_quote: u8 = '"', // quote character for SQL string literals
     /// Runtime where handlers in this language execute. Recorded in the
-    /// manifest per operation; consumed by `runtime-topology.md` Phase 2's
-    /// dispatcher table to route each request to the right runtime.
+    /// manifest per operation; used by the server's
+    /// per-operation fork to route each request to the right runtime.
     runtime: Runtime,
 };
 

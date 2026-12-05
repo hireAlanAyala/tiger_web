@@ -80,7 +80,7 @@ pub fn batch_profile_init() void {
 /// `vsr/replica.zig:84`.
 ///
 /// Stages progress forward: idle → route → prefetch → handle → render →
-/// idle. Sidecar additions per substep 2.3 (`runtime-topology.md`):
+/// idle. Sidecar additions (`docs/internal/decision-runtime-topology.md`):
 /// - `route_prefetch_pending`: 2-RT slot awaiting sidecar's
 ///   route+prefetch RESULT
 /// - `handle_pending`: slot awaiting sidecar's handle RESULT
@@ -372,7 +372,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// process) rather than per-slot — prevents cross-slot
         /// recursion when a callback fires
         /// `commit_dispatch_resume(slot_b)` mid-`commit_dispatch(slot_a)`.
-        /// Per Decision A in `docs/plans/runtime-topology.md`.
+        /// Per Decision A in
+        /// `docs/internal/decision-runtime-topology.md`.
         ///
         /// Stack-frame guard ONLY: set on dispatch entry, cleared on
         /// every exit (including early return into a callback-pending
@@ -2173,7 +2174,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// crash (`unreachable`).
         ///
         /// **Server-level re-entrancy guard** per Decision A
-        /// (`docs/plans/runtime-topology.md`):
+        /// (`docs/internal/decision-runtime-topology.md`):
         /// `server.commit_dispatch_entered` is asserted false at
         /// entry, set true for the body, cleared on exit. Mirrors TB
         /// at `vsr/replica.zig:448, 4371-4372`.
@@ -2893,12 +2894,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         // =============================================================
-        // Slot-based stage helpers (substep 2.3b-2)
+        // Slot-based stage helpers
         //
-        // Translations of execute_shm_writes, process_route_prefetch_complete,
-        // and encode_shm_response onto *PipelineSlot. These are dead code
-        // until 2.3b-3 wires them into the commit_dispatch loop and
-        // shm_on_frame; self-refs at the bottom satisfy tidy.
+        // What the sidecar's stages do to a *PipelineSlot. Called from
+        // the commit_dispatch loop and from shm_on_frame.
         // =============================================================
 
         /// Find a pipeline slot whose sidecar request_id matches.
@@ -3363,10 +3362,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.pipeline_reset(slot);
             return false;
         }
-
-        // All slot-based sidecar helpers are now reachable through
-        // commit_dispatch's switch, commit_render's arm, shm_on_frame's
-        // RESULT routing, and try_dispatch_sidecar — no self-refs needed.
 
         /// Reset the pipeline to idle. Called on completion, busy, or failure.
         /// NOTE: callers are responsible for stopping/cancelling their own

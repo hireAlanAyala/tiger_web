@@ -8,7 +8,7 @@
 //!   together by the same code as the one CI tests.
 //! - The CLI carries this file with the framework source and runs it as
 //!   the build file (`zig build --build-file`) when a user builds their
-//!   project (docs/plans/project-compile.md, step 6). On that path
+//!   project (docs/internal/decision-project-compile.md). On that path
 //!   `build` below is the entry point; in the repository it is not
 //!   called.
 //!
@@ -102,7 +102,7 @@ pub fn options_add(b: *std.Build, options: Options) *std.Build.Step.Options {
 /// Give a binary its project: the module the framework's files import
 /// as `project`. The project's Zig files find the framework through
 /// `host`, the root file of the binary they are compiled into
-/// (docs/plans/project-compile.md, step 5).
+/// (docs/internal/decision-project-compile.md).
 pub fn project_add(
     b: *std.Build,
     compile: *std.Build.Step.Compile,

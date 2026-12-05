@@ -15,7 +15,7 @@
 //!
 //! The CLI holds no server. Every project gets its own, compiled from
 //! the framework source this binary carries plus the file the scanner
-//! writes for the project (docs/plans/project-compile.md). `build`
+//! writes for the project (docs/internal/decision-project-compile.md). `build`
 //! leaves it at `tigerweb/bin/tiger-web`; `dev` builds a second one with
 //! every check on and runs it as a child process.
 //!

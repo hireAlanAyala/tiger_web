@@ -23,8 +23,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
-const proto = @import("framework/protocol.zig");
-const marks = @import("framework/marks.zig");
+const proto = @import("protocol.zig");
+const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
 const c = @cImport({

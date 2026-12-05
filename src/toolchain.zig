@@ -1,7 +1,7 @@
 //! What the CLI needs on a user's machine to build a project's server:
 //! the pinned Zig compiler and the framework source, both in the user's
 //! cache directory, and the build that puts them together with the
-//! project file (docs/plans/project-compile.md, sections 3 and 6).
+//! project file (docs/internal/decision-project-compile.md).
 //!
 //!   <cache>/zig-<version>/        the compiler, downloaded once
 //!   <cache>/source-<id>/          the framework source, unpacked from

@@ -50,10 +50,9 @@ comptime {
 /// Number of concurrent pipeline slots. Decoupled from sidecar_count
 /// to allow N slots sharing M connections (N >= M). With async
 /// multiplexing, one TS process handles many concurrent requests.
-/// Native handlers also benefit: substep 2.2 of
-/// `docs/plans/runtime-topology.md` unlocked native pipelining
-/// (was hardcoded at 1; the staged commit_dispatch loop already
-/// supports N).
+/// Native handlers use every slot too: one staged commit_dispatch
+/// loop serves both (`docs/internal/decision-runtime-topology.md`).
+/// The default of 4 is reasoned, not measured: see todo.md.
 pub const pipeline_slots_max: u8 = build_options.pipeline_slots;
 
 comptime {

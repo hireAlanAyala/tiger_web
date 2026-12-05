@@ -2,7 +2,7 @@
 //!
 //! The CLI carries the archive and unpacks it on a user's machine,
 //! where the pinned compiler builds it together with the user's project
-//! file (docs/plans/project-compile.md, steps 3 and 6). Run by the
+//! file (docs/internal/decision-project-compile.md). Run by the
 //! build, not by hand:
 //!
 //!     source_archive <archive.tar.gz> <archive.id> <archive.d>
