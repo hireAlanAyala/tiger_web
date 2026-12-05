@@ -1377,6 +1377,7 @@ const DeadFilesDetector = struct {
             "sim_sidecar.zig",
             "fuzz_tests.zig",
             "integration_tests.zig",
+            "project_tests.zig",
             "scripts.zig",
             "zig_sidecar.zig",
             "zig_adapter.zig",

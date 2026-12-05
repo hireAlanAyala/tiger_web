@@ -398,6 +398,10 @@ pub fn build(b: *std.Build) void {
             "test-integration",
             "Run binary-spawn integration tests",
         ),
+        .test_project = b.step(
+            "test-project",
+            "Scaffold a project with the CLI and run it end to end",
+        ),
         .test_adapter = b.step("test-adapter", "Run TypeScript cross-language tests"),
         .bench = b.step("bench", "Run micro-benchmarks (real mode)"),
         .ci = b.step("ci", "Run the full CI pipeline"),
@@ -540,6 +544,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
         .exe = exe,
+    });
+    build_project_tests(b, .{
+        .install = steps.install,
+        .test_project = steps.test_project,
+    }, .{
+        .target = target,
+        .optimize = optimize,
+        .stdx_module = stdx_module,
     });
     build_adapter_tests(b, .{ .test_adapter = steps.test_adapter });
 
@@ -742,6 +754,42 @@ fn build_fuzz(
     steps.fuzz.dependOn(&fuzz_cmd.step);
 
     steps.fuzz_build.dependOn(print_or_install(b, fuzz_exe, options.print_exe));
+}
+
+/// Project tests scaffold a project with the installed `focus` CLI and
+/// run it with the real sidecar. Same shape as
+/// `build_integration_tests`, but the binary under test is the CLI a
+/// user runs, so the step depends on `install` and uses the installed
+/// path rather than one executable's emitted bin.
+fn build_project_tests(
+    b: *std.Build,
+    steps: struct {
+        install: *std.Build.Step,
+        test_project: *std.Build.Step,
+    },
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        stdx_module: *std.Build.Module,
+    },
+) void {
+    const project_tests_options = b.addOptions();
+    project_tests_options.addOption([]const u8, "focus_exe", b.getInstallPath(.bin, "focus"));
+
+    const project_tests = b.addTest(.{
+        .name = "test-project",
+        .root_source_file = b.path("src/project_tests.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    project_tests.root_module.addImport("stdx", options.stdx_module);
+    project_tests.root_module.addOptions("test_options", project_tests_options);
+
+    const run_project_tests = b.addRunArtifact(project_tests);
+    run_project_tests.has_side_effects = true;
+    run_project_tests.step.dependOn(steps.install);
+
+    steps.test_project.dependOn(&run_project_tests.step);
 }
 
 /// `focus` CLI binary + populates `focus` step. Always sidecar-mode,

@@ -1,0 +1,519 @@
+# The CLI compiles each project's server
+
+**Status:** design, 2026-12-04. Nothing here is implemented.
+**Supersedes:** Phase 3 and Phase 4 of `runtime-topology.md`, which are
+folded into the steps below.
+
+## Conclusion
+
+Every project should get its own server binary, compiled from that
+project's handlers. `tiger-web build` scans the handlers, writes a
+generated Zig file, and runs the pinned Zig compiler on the framework
+source plus that file. Today the CLI ships one prebuilt server with the
+ecommerce demo's tables compiled in, and that server is wrong for every
+other project: it files their writes under the wrong operation, drops
+the write-ahead log entry, maps their status names to `storage_error`,
+and creates the demo's tables in their database.
+
+This is the direction the project already took and then lost. It is
+also the only option under which a mistake in a handler is a build
+error and never a runtime error.
+
+## What it costs
+
+Measured on this machine (i7-14700K, 28 threads, load 3 to 6, no
+fuzzers running). Pinning the build to 4 cores gave the same times, so
+core count is not what limits it.
+
+| | Debug | ReleaseSafe |
+|---|---|---|
+| First build on a machine, empty caches | 11.7 s | 47.1 s |
+| First build of a second project | 9.7 s | not measured |
+| Rebuild after the generated file changes | 2.7 s | 16.1 s |
+| Rebuild when nothing changed | 0.02 s | 0.02 s |
+
+About 9 s of the first Debug build is the SQLite C file, compiled once
+per project and then cached.
+
+The user's machine needs the pinned Zig compiler: a 49 MB download,
+340 MB unpacked, once per machine. Each project keeps about 70 MB of
+build cache. The machine that runs the built server needs neither.
+
+Rebuild time grows slowly with project size (measured with synthetic
+operations added to the ecommerce app):
+
+| Operations | Debug rebuild | ReleaseSafe rebuild |
+|---|---|---|
+| 30 (today's ecommerce app) | 2.7 s | 16.1 s |
+| 130, extra ones TypeScript | 3.1 s | 17.0 s |
+| 250, extra ones TypeScript | 3.5 s | 18.3 s |
+| 130, extra ones native Zig | 3.6 s | 20.6 s |
+| 250, extra ones native Zig | 4.8 s | 25.9 s |
+
+That is about 4 ms per TypeScript operation and 10 ms per native one in
+Debug; 10 ms and 45 ms in ReleaseSafe. A TypeScript-only project does
+not compile the 24 ecommerce handlers, so its rebuild should be at or
+under the 2.7 s baseline. That last figure is an estimate; the rest are
+measured.
+
+The larger cost is the work to get there. It is not "add a compile
+step". The server is not yet generic: six separate things in it are
+still the ecommerce demo. Section 1 lists them.
+
+## What this changes about earlier statements
+
+- **"The per-project compile was lost in April."** True, with a
+  correction to how. The shell script `tiger-web` and the container
+  script `focus-internal` both scanned a project's handlers into the
+  framework checkout and ran `zig build` (`git show 1856a77^:tiger-web`,
+  `git show 5ba5f5b:focus-internal`). Both were deleted on 2026-04-20,
+  and commit `ff70def` ("Embed server + schema in focus binary") put a
+  prebuilt server inside the CLI the same day. What existed was a
+  compile inside a framework checkout, never a compiler delivered to a
+  user's machine.
+- **"It restores the fast path for scaffolded projects."** It does not
+  restore it; they never had it. The April compile gave a TypeScript
+  project an empty route table on purpose (`focus-internal`: "TS-only
+  projects get an empty route table"), so every request took two round
+  trips to the sidecar. The one-round-trip path for TypeScript handlers
+  has only ever run inside the simulation build. The compile step makes
+  it possible for real projects for the first time, and needs the
+  scanner changes in step 3 to do so.
+
+---
+
+## 1. What is compiled into the server today
+
+References are to commit `b1e1451`. Another change set is in progress
+in `src/annotation_scanner.zig` and `src/protocol.zig`, so line numbers
+there will move.
+
+### The six things that are still the ecommerce demo
+
+1. **The operation list.** `src/generated/operations.generated.zig`
+   holds the demo's 30 operations. A scaffolded project numbers its own
+   operations from 1, and the prebuilt server reads those numbers with
+   the demo's list. Verified by running it: a `create_item` POST wrote
+   its row and left the write-ahead log at 64 bytes.
+2. **Which operations are writes.** The scanner writes `is_mutation` as
+   a fixed list of demo names (`src/annotation_scanner.zig:1998-2008`).
+   The file it emits for any other project does not compile. Verified:
+   compiling the scaffolded project's `focus/operations.generated.zig`
+   fails with "no field named 'page_load_dashboard'".
+3. **The status list.** `Status` is written by hand in
+   `src/message.zig:11`. A status name a project invents is turned into
+   `storage_error` (`src/framework/server.zig:2249`).
+4. **The scanner itself.** It is compiled against the demo's operation
+   list (`src/annotation_scanner.zig:54`, `:408`). It rejects a
+   body-less `[handle]` for any name not in that list (`:825`), and its
+   query-table emitter loops over the demo's operations (`:2648`).
+   Verified: scanning the two-handler scaffold produced a 30-entry
+   table of demo operations and dropped the project's third handler.
+5. **The database schema.** Opening a database runs the demo's embedded
+   `schema.sql` (`src/storage.zig:319`, `:1059-1061`). Verified: the
+   scaffolded project's database contains `products`, `orders`,
+   `collections`, `users` and four more demo tables beside its own
+   `items`.
+6. **The request body limit and message layout.** `body_max` is the
+   size of the demo's order request (`src/message.zig:503`), and
+   `Message`, `EventType` and the root log entry are built from demo
+   types (`:57`, `:524`, `:886`). A sidecar request body larger than
+   that limit is not copied (`src/framework/server.zig:865`). Its effect
+   on the handler was read, not run.
+
+### Framework code that only lives outside `src/framework/`
+
+`CLAUDE.md` says the framework imports nothing from the app except
+through `App`. That is not the case: `src/framework/server.zig` imports
+`message.zig`, `protocol.zig`, `sidecar_dispatch.zig` and three
+generated files directly, 29 times (first at `:129`; the route table at
+`:1012`, the query table at `:727`).
+
+| File | Really is |
+|---|---|
+| `src/protocol.zig`, `src/sidecar_dispatch.zig`, `src/supervisor.zig`, `src/trace*.zig`, `src/main.zig`, `src/html.zig` | Framework |
+| `src/state_machine.zig` | Framework, plus one fuzz helper tied to the handler table (`:35`) |
+| `src/storage.zig` | Framework, plus the demo schema (item 5) |
+| `src/app.zig` | Framework glue; domain only through what it imports |
+| `src/message.zig` | Mixed: `Message`, `Status`, `PipelineResponse` are framework shapes filled with demo types |
+| `src/sql.zig`, `src/handlers/*.zig`, `src/storage/schema.sql` | The ecommerce demo |
+| `src/generated/operations.generated.zig`, `routes.generated.zig`, `prefetch.generated.zig`, `manifest.json`, `operations.json` | Scanner output for the demo |
+| `src/generated/handlers.generated.zig` | Maintained by hand despite its name (its own note at `:13`) |
+
+`src/framework/app.zig` holds an `AppType(config)` generic binding from
+an earlier attempt. Nothing uses it except the unit-test file list
+(`src/tiger_unit_tests.zig:50`).
+
+### What a TypeScript-only project needs compiled in
+
+- Its operation list with stable numbers, and which of them are writes.
+- Its status list.
+- Its routes, so the server can match a URL itself.
+- The SQL of each `[prefetch]`, so the server can run it before the one
+  round trip to the sidecar.
+- Which operations are workers (a `[worker]` phase).
+- Handler timeouts, once they exist. `decision-handler-timeout-contract.md`
+  describes them; the scanner has no code for them yet.
+
+### What `focus build` writes today, and why it is not enough
+
+`cmd_build` (`cli.zig:177-216`) writes `manifest.json`,
+`operations.json`, `operations.generated.zig` and `routes.generated.zig`
+into the project's `focus/` directory, then runs the TypeScript
+generator. Nothing compiles the two Zig files. If something did:
+
+- `operations.generated.zig` would fail (item 2).
+- `routes.generated.zig` is empty for TypeScript handlers: the emitter
+  skips every file that is not `.zig` (`src/annotation_scanner.zig:2165`),
+  because each route carries a Zig module (`handler: type`,
+  `src/generated/routes.generated.zig:15`).
+- No query table is requested (`cli.zig:205-211`), and the emitter
+  could not produce a correct one (item 4).
+- There is no status list.
+
+Query extraction from TypeScript does work. Run against the TypeScript
+example, the scanner extracted the SQL of 22 of its 23 `[prefetch]`
+functions and marked the one dynamic query as needing two round trips.
+It also extracted the scaffold's `list_items` query.
+
+### Two more limits found while measuring
+
+- A project with more than about 120 routes does not compile: the route
+  table's own check exceeds Zig's default compile-time loop budget
+  (`src/generated/routes.generated.zig:53`). Verified with 124 routes.
+- The checked-in `prefetch.generated.zig` has 25 entries for 30
+  operations (`:30`). CI regenerates and checks only the route table
+  and the manifest (`build.zig:1167-1186`), so the other generated
+  files go stale unnoticed.
+
+---
+
+## 2. The generic binding
+
+### One generated file per project
+
+The scanner writes one file, `tigerweb/project.generated.zig`, holding
+everything in the list above: `Operation` (with `is_mutation` derived
+from the handlers and `from_string`), `Status`, `routes`,
+`prefetch_specs`, `workers`, and a `handler_imports` table naming the
+project's native Zig handlers. It replaces the four generated Zig files.
+
+The framework reaches it as a module named `project`. The build wires
+it in; the framework never names a path inside a project.
+
+### `App` is the same type for every project
+
+The three cases differ only in data:
+
+| Project | `handler_imports` | Routes | Dispatch |
+|---|---|---|---|
+| No native handlers | empty | all operations | every operation goes to the sidecar; one round trip where the query table has an entry, two where it does not |
+| Native only (ecommerce) | all 24 | all operations | as today |
+| Mixed | some | all operations | per operation, as `try_dispatch` already forks (`src/framework/server.zig:673-685`) |
+
+The dispatch code in `src/generated/handlers.generated.zig` already
+handles all three: an operation with no entry in `handler_imports` is a
+sidecar operation (`:46`), and its slot in the cache union is `void`
+(`:117`). Only the import table (`:83-108`) is per project.
+
+So:
+
+- The body of that file moves to `src/framework/handler_dispatch.zig`,
+  parameterised on the import table. The scanner emits the table only.
+- The scanner's `emit_handlers_zig` (`src/annotation_scanner.zig:2306`)
+  is deleted. The divergence note above it closes by removal, not by
+  teaching the emitter a second shape.
+- A route becomes `{operation, method, pattern, query_params}` for
+  every language. The server's matcher already uses only those fields
+  (`src/framework/server.zig:1022-1038`). The native `route` function is
+  found through `handler_imports`.
+- `Message` becomes a framework type taking the operation list and a
+  body limit. Each native handler already declares its own body type
+  (`Context.BodyType`), so the `EventType` table in `message.zig` is
+  derivable and the demo's types leave the framework.
+- The schema leaves `SqliteStorage`. The CLI already applies a
+  project's `schema.sql` (`cli.zig:760`).
+- `server.zig` takes every domain type through `App`. A tidy rule then
+  enforces what `CLAUDE.md` already claims.
+
+### The build flags
+
+- **`skip_native_routes`** is deleted, with `App.populate_native_routes`
+  and both branches that read it (`src/framework/server.zig:687`,
+  `:1018`). Its whole meaning was "this binary's route table belongs to
+  some other app". A project's binary always has its own table.
+- **`sim_force_sidecar_dispatch`** is deleted by giving the sidecar
+  simulation its own project: the TypeScript example's handlers, which
+  have no native side, so the ordinary per-operation fork sends
+  everything to the sidecar. `build.zig:139-146` already names this as
+  the flag's end condition.
+- **`sidecar_count`, `pipeline_slots`, `config_verify`** stay. They are
+  sizes, not mode switches.
+
+### Where the ecommerce app lives
+
+It stays the reference for simulation, fuzzing and benchmarks, and it
+is built through the same project path as a user's project, so every
+gate exercises that path. Whether its files move out of `src/` is an
+owner question (section 8).
+
+### TigerBeetle precedent, and where it stops
+
+- **Pinned compiler.** `tigerbeetle/build.zig:44-61` refuses any Zig
+  but 0.14.1 at compile time. This repo copied it (`build.zig:8-24`).
+  The download script with a checksum per platform is also a copy
+  (`zig/download.sh:5-13`, `:82-83`).
+- **Options as a module.** `tigerbeetle/build.zig:388-414` builds one
+  options module and hands it to every artifact. `build_options_for`
+  (`build.zig:132`) follows it. The `project` module is the same move.
+- **One composition root.** `tigerbeetle/src/tigerbeetle/main.zig:27-31`
+  binds `StateMachine`, then `Replica`, once.
+- **A second state machine chosen at build time.**
+  `tigerbeetle/build.zig:131-135` and `tigerbeetle/src/vopr.zig:23-29`
+  pick the accounting or the testing state machine by build option.
+  This is the closest TigerBeetle comes to a swappable domain.
+
+Precedent stops there. TigerBeetle has no user code: both state
+machines are in its own tree, its users never run its compiler, and its
+operation numbers are fixed by its own source. Delivering a compiler,
+compiling source the framework did not write, and keeping an operation
+list stable across a user's edits have no TigerBeetle answer. Those
+parts are ours and are marked as such below.
+
+---
+
+## 3. Getting the compiler and the framework source to the user
+
+**Compiler.** The CLI carries the table already in `zig/download.sh`
+(version, mirror, one SHA-256 per platform). On first build it
+downloads the archive, checks the hash before unpacking, unpacks into a
+temporary directory, and renames it into place, so a half-finished
+download is never used.
+
+- Location: the user's cache directory, under `tigerweb/zig-0.14.1/`.
+  Zig's own global cache goes beside it so nothing is shared with a Zig
+  the user installed themselves.
+- Offline: after the first download nothing needs the network. A first
+  build with no network fails with one message naming the override.
+- Override: an environment variable pointing at an existing Zig. The
+  version check in the build file rejects a wrong one.
+- Platforms: Linux and macOS on x86_64 and aarch64, the same four the
+  native addon is built for (`build.zig:47-52`). The table already has
+  the two Windows entries; Windows stays with its draft plan.
+- Recommended: do the download, hash and unpack inside the CLI with the
+  Zig standard library, so a user's machine needs no `curl`, `tar` or
+  `xz`. Unpacking speed that way is not measured.
+
+**Framework source.** Embedded in the CLI, the way the TypeScript
+package already is (`cli.zig:532-565`), and written to the cache under
+the CLI's own version. The source is 2.3 MB of Zig and 9.9 MB of
+SQLite; compressed, 0.4 MB and 1.7 MB. The CLI binary is 19 MB today.
+Embedding means the source always matches the CLI that scanned the
+project, and there is no second thing to download.
+
+**Shipping.** `tiger-web build --release` leaves one server binary in
+the project. Deploying is copying that file. The `Dockerfile` copies a
+project's binary where it copies a prebuilt `focus` today.
+
+---
+
+## 4. Measurements
+
+Method: `git archive HEAD src` into the session scratchpad, a minimal
+build file that builds only the server executable (the same inputs as
+`build_tiger_web`, `build.zig:577-604`), and separate cache, global
+cache and output directories. Nothing was written into the repository.
+No server or build process was left running afterwards.
+
+The tables are in "What it costs" above. Notes:
+
+- "First build on a machine" includes compiling Zig's build runner and
+  runtime support. "Second project" reuses those and recompiles SQLite
+  (9.7 s Debug).
+- Synthetic TypeScript operations were an enum member, a route and a
+  one-query table entry each. Synthetic native operations were also a
+  copy of `get_product.zig` each.
+- One number is machine-specific in a way worth knowing: SQLite is one
+  C file and Zig analyses a module on one thread, so a slower single
+  core lengthens every figure and more cores shorten none.
+- Not measured: ReleaseSafe for a second project, a real
+  TypeScript-only server (it cannot be built until step 5), macOS.
+- Possible later saving, not proposed now: shipping SQLite precompiled
+  per platform would take about 9 s off a project's first build.
+
+---
+
+## 5. The dev loop
+
+Today `dev` runs the server on a thread inside the CLI
+(`cli.zig:737-743`) and restarts the sidecar on any source change
+(`dev_watch_loop`, `cli.zig:382`). With a compiled server, the server
+becomes a child process, and each change is sorted by what it touched:
+
+| Change | What happens | Cost |
+|---|---|---|
+| Handler body only | Rescan; generated file is byte-identical; restart the sidecar only | as today |
+| New or changed operation, status, route, or prefetch SQL | Rescan; generated file differs; compile; restart server and sidecar | 2.7 s measured, plus restart |
+| `schema.sql` | Today prints "restart to apply" (`cli.zig:435`). Unchanged by this plan |  |
+| Scan or compile error | Print it; keep the old server running |  |
+
+"Byte-identical" is the whole test: the scanner is deterministic, so
+there is no second notion of "did the annotations change".
+
+Across a server restart:
+
+- **The database** is a file and survives.
+- **The write-ahead log** is reopened and recovered, including workers
+  that were dispatched and not finished. This is safe only because the
+  new binary's operation numbers agree with the old one's, which is
+  what section 6 guarantees.
+- **Shared memory** is named after the server's process id
+  (`cli.zig:310-318`), so the new server makes a new region and the
+  sidecar, restarted anyway, attaches to it. The old region is removed
+  by the CLI.
+- **Logged-in sessions** survive if `SECRET_KEY` is set
+  (`src/main.zig:466`); they are signed cookies, not server state.
+- **Requests in flight** are lost. In development that is acceptable.
+  The port is unavailable for the moment between the two servers.
+
+---
+
+## 6. The operation list is a saved format
+
+The number of an operation is written into every log entry
+(`src/framework/wal.zig:102`) and read back as an operation on recovery
+(`src/framework/server.zig:3166`). If numbers move, an old log is
+replayed against the wrong handlers. So `tigerweb/operations.json` is
+checked in, only ever grows, and is never renumbered.
+
+What the scanner does today (`generate_operations`,
+`src/annotation_scanner.zig:1888`): keeps existing numbers and gives a
+new name the next free one. That part is right. What is missing:
+
+- A registry file that cannot be read is treated as empty, and
+  everything is renumbered from 1 without a word (`:1918`). It must be
+  an error. Only a file that does not exist means "new project".
+- No check that numbers are unique or that `root` is 0.
+- The 256th operation overflows a `u8` (`:1965`) instead of reporting
+  that the list is full.
+- The template's `.gitignore` ignores `*.wal` and `*.db` and says
+  nothing about the registry, so it is checked in only by luck. The
+  generated Zig and TypeScript files should be ignored and the registry
+  named as kept.
+
+Rules:
+
+- An operation whose handlers are deleted stays in the registry and in
+  the enum forever. It has no route and no handler, so it can never be
+  dispatched. Its number is never reused.
+- A rename is a new operation with a new number.
+- `tiger-web build --check` fails if a build would change the registry.
+  CI runs it, so a registry change is always a reviewed diff.
+
+**Existing logs.** The ecommerce registry does not change, so logs made
+by this repository's own binaries stay valid. Scaffolded projects' logs
+contain only the root entry (the bug in section 1), so there is nothing
+to migrate. `decision-worker-api.md` item 8 records that the log has no
+users yet.
+
+**What the registry file cannot prove** is that the log on disk was
+written under an earlier version of the same list. The root entry
+identifies nothing (`src/framework/wal.zig:132-150`). Storing the
+operation count and a checksum of the list as it was when the log was
+created would let a new binary check that its list still starts the
+same way. That changes the log format, which is under review
+separately, so it is an open item (section 8), not a step.
+
+---
+
+## 7. Steps
+
+Each step is one commit with every gate green, test first. Nothing
+ships that a later step is known to replace.
+
+- [x] **1. The failing test.** `zig build test-project`
+  (`src/project_tests.zig`): scaffold a project, add a handler with a
+  status of its own, run it under `focus dev` with the real sidecar,
+  create and archive an item, and assert the log holds one entry for
+  each under the number the project's registry gave it. It fails today
+  at the first request: the server refuses to pair with the project's
+  sidecar (registry checksum mismatch) and answers 503. It is not yet
+  part of `ci`; step 6 adds it. The existing smoke test
+  (`src/scripts/ci.zig:96-125`) only checks that files exist, which is
+  how this went unnoticed.
+  - The "one sidecar round trip" assertion is added in step 3, with the
+    counter that step needs anyway; nothing observable distinguishes
+    the two paths from outside the process today.
+  - Found while writing it: `focus dev` leaves `/tmp/focus-dev-<pid>.sock`
+    and `/dev/shm/tiger-<pid>*` behind on a clean SIGTERM. Fix in step 6
+    and assert it here.
+- [ ] **2. Scanner stops knowing the demo.** Valid operations come from
+  the scan and the registry. `is_mutation` is derived from each
+  `[handle]`; a test asserts the derived answer for `src/handlers/`
+  equals today's hand-written list before that list is deleted.
+  Registry hardening from section 6.
+- [ ] **3. Scanner emits the whole project file.** Status list, routes
+  for every language, query table sized by the registry, worker list,
+  native import table, an explicit compile-time budget for the route
+  check. Dispatch body moves to `src/framework/handler_dispatch.zig`;
+  `emit_handlers_zig` and both divergence notes are deleted. CI's
+  freshness check covers every generated file.
+- [ ] **4. The framework takes the domain through `App` only.** Remove
+  the 29 direct imports from `server.zig`. `Message` becomes a
+  framework type. The schema leaves `SqliteStorage`. Add the tidy rule.
+  Delete the unused `src/framework/app.zig` or make it the binding;
+  not both.
+- [ ] **5. The `project` module.** `build.zig` takes a project
+  directory; the repository's default is the ecommerce app. All
+  existing gates now run through the project path.
+- [ ] **6. The CLI drives the compiler.** Compiler download and cache,
+  embedded framework source, `build` = scan + compile, `dev` runs the
+  built server as a child. **Deletes:** the server thread inside the
+  CLI (`run_server`), `focus_options`, `skip_native_routes`,
+  `populate_native_routes` and its two branches. Step 1's test turns
+  green and joins `ci`.
+- [ ] **7. Sidecar simulation gets its own project.** **Deletes**
+  `sim_force_sidecar_dispatch`.
+- [ ] **8. Names (Phase 3 of `runtime-topology.md`).** One distributed
+  binary, `tiger-web`, with `new`, `build`, `dev` beside `start`,
+  `trace`, `schema`, `benchmark`. `.focus` becomes `.tigerweb`,
+  `focus/` becomes `tigerweb/`, `templates/ts/dot-focus` becomes
+  `dot-tigerweb`; the example, `src/tidy.zig:1573-1577`,
+  `src/scripts/ci.zig`, `CLAUDE.md`, and item 18 of `todo.md` follow.
+  **Deletes** the `focus` build target. Note the goal's wording
+  changes: one binary is *distributed*; each project also has the
+  server it built.
+- [ ] **9. Dev rebuilds on a changed project file** (section 5).
+- [ ] **10. Close out (Phase 4).** Simulation and integration tests
+  aligned; `CLAUDE.md` architecture section; a guide page for `build`
+  and `dev`; a decision record for this design in `docs/internal/`;
+  delete `runtime-topology.md` and this plan.
+
+Steps 2 to 4 are where the effort is. Steps 6 and 8 are where things
+are deleted.
+
+---
+
+## 8. Open questions for the owner
+
+1. **Requiring a compiler download on first use.** 49 MB once per
+   machine, 12 s on a project's first build. The alternative is a
+   prebuilt server that loads tables at startup, which gives up
+   build-time errors. *Recommendation: accept it.*
+2. **255 operations for the life of a project, deleted ones included.**
+   The number is one byte in the log header, the message and the wire
+   frames. The demo already uses 29. Widening it is a format change in
+   three languages, and costs least before the first release.
+   *Recommendation: widen to two bytes now, as its own commit.*
+3. **Should a log remember which operation list wrote it?** (end of
+   section 6.) *Recommendation: yes, decided together with the review
+   of the log that is already under way, not before it.*
+4. **Where the ecommerce app lives.** In `src/` as now, or moved to
+   `examples/` once step 5 makes it an ordinary project.
+   *Recommendation: leave it in `src/` through step 10 and move it
+   afterwards as one mechanical commit. Moving it earlier mixes a
+   24-file move into the commits that change behaviour.*
+5. **Debug or ReleaseSafe for `dev`.** Debug rebuilds in 2.7 s and
+   turns the expensive checks on; ReleaseSafe takes 16 s.
+   *Recommendation: `dev` builds Debug, `build --release` builds
+   ReleaseSafe.*
