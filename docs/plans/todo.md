@@ -322,6 +322,12 @@ and `docs/internal/decision-runtime-topology.md`.
   one such connection). A request the handler's `route` declines closes
   the connection, so it shows there too. TB accepts from an IO
   completion, not from the tick.
+- **`zig build fuzz -- smoke` failed twice in about 150 runs on
+  2026-12-04, and the output was not kept.** Not reproduced since: 120
+  runs of the fuzz binary in a row on 2026-12-05 all passed. The smoke
+  seed is fixed (123), so the cause is not an input; what is left is
+  the machine (timing under load, or a file two runs share). Whoever
+  sees it next: keep the log.
 - **A native handler must export `gen_fuzz_message`.** Right for the
   shop. To decide when a user's project first has a native handler.
 - **`pipeline_slots_max` is 4 by reasoning.** Measure with the
