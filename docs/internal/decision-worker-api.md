@@ -8,8 +8,8 @@ in `decision-worker-architecture.md` and is unchanged.
 ever being specified. `decision-multi-language-sidecar.md` has no worker
 section, so the TS runtime grew a `worker` proxy no handler can reach, a
 `worker_failed` flag nobody sets, and a dispatch encoding that drops the
-body. This document is the missing section. Implementation is tracked in
-`docs/plans/worker-sdk.md`.
+body. This document is the missing section. It is implemented; what was
+left open is in `docs/plans/todo.md` ("Worker system").
 
 Each decision below is derived from the six principles in `CLAUDE.md`,
 not from taste. Where an earlier doc disagrees, this one wins.

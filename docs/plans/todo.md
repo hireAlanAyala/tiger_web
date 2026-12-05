@@ -6,30 +6,41 @@
    Phase 2 (pending): scanner `[sim:*]` annotations — `docs/plans/simulation-testing.md`
    Phase 3 (pending): TS sidecar sim — same plan file.
 
-2. **Worker system** — NOT DONE (corrected 2026-12-04)
-   The server-side pieces exist (WAL dispatch, SHM transport, tick
-   loop, scanner chain, QUERY sub-protocol) but no worker runs end to
-   end: the SDK cannot dispatch one and the completion path has open
-   defects. Active plan: `docs/plans/worker-sdk.md`. API:
-   `docs/internal/decision-worker-api.md`. Mechanism:
-   `docs/internal/decision-worker-architecture.md`.
+2. **Worker system** — DONE (2026-12-05)
+   A worker runs end to end through the SDK, the real sidecar and a
+   restart (`zig build test-project`, "example shop"). The plan
+   (`worker-sdk.md`) is closed. For users: `docs/guide/workers.md`.
+   API: `docs/internal/decision-worker-api.md`. Mechanism:
+   `docs/internal/decision-worker-architecture.md`. What a start checks:
+   `docs/internal/decision-wal-dispatch-crash.md`.
 
-   **Remaining items:**
+   **Left open when the plan was closed:**
+   - **Completion render over SSE.** A completion has a render so that
+     its result can be pushed to the client. Nothing delivers it today.
+     Needs its own design (which client, which connection).
+   - **Dispatch from native Zig handlers.** A dispatch exists only in
+     the sidecar's RESULT frame; a native `handle` cannot record one.
+     Zig and TypeScript handlers differ here.
+   - **Sixteen dispatches waiting at once** (`in_flight_workers_max`).
+     The seventeenth is a 503 for the request that made it. Reasoned,
+     not measured: measure with the example under load.
+   - **A worker the server gave up on can still write into its slot**
+     in the window between its check and its write. Closing it needs
+     the server to wait for the sidecar before it reuses a slot.
+   - **The scanner proves a completion handler reads
+     `ctx.worker_failed`,** not that it branches on it.
+   - **A plain mutation lost from the log leaves no trace.** Only
+     worker transactions write the marker (owner's decision: no cost on
+     every mutation).
+   - **The recovery fuzzer does not generate divergent histories** (a
+     restored database beside a newer log that disagree at the marker).
+     One unit test covers the refusal.
+   - Not planned (owner, 2026-04-09): fire-and-forget workers. Crons
+     (`cron.md`) dispatch workers and come after.
    - TIGER_STYLE naming pass: `slot_idx` → `slot_index`, `shm_fd` →
      `shm_file_descriptor`, `buf` → `buffer`, `len` → `length` throughout
      worker files. Comment punctuation (capital, period).
-   - `wal.init` is 127 lines (TB limit: 70). Split into init + recover +
-     verify_root + scan_entries. Pre-existing — not worker-specific.
-   - `wal.init` heap allocation (page_allocator.alignedAlloc). TB wants
-     static allocation. Pre-existing.
    - Consolidate RESULT-frame builder across test files (3 copies).
-   - Sidecar sim test for full worker lifecycle — landed 2026-12-04 in
-     `sim_sidecar.zig` (step 1 of `worker-sdk.md`).
-
-   **Completed:**
-   - TS worker SHM client wired: `(ctx, db)`, QUERY frame exchange.
-   - `worker.xxx(id, body)` dispatch format.
-   - Fuzzer decomposed to 10 action functions, struct array.
    - Protocol spec: `docs/guide/sidecar-protocol.md`.
    - SHM discovery: slot_count + frame_max in RegionHeader.
    - prefetchKeyMap codegen (no runtime fn.toString() hack).

@@ -265,8 +265,8 @@ that used a path no server serves.
 
 ## Limits and open questions
 
-Open work is in `docs/plans/todo.md` ("After the per-project compile")
-and `docs/plans/worker-sdk.md`. The ones that are properties of this
+Open work is in `docs/plans/todo.md` ("After the per-project compile"
+and "Worker system"). The ones that are properties of this
 design:
 
 - **A server is built for the machine that builds it**: that CPU, and
