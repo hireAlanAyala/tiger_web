@@ -195,6 +195,99 @@ log from another machine), and equal numbers alone would call that
 consistent. And it settles nothing about work done outside: a worker
 whose entry the database lost may already have charged the card.
 
+## Investigated, not implemented: the selective marker (2026-12-05)
+
+Option 2 above, looked at closely. The guarantee asked of it is narrow:
+worker execution agrees with committed transactions. Not a complete
+log, and not recovery of lost writes.
+
+**The marker alone is not enough.** After a COMMIT fails, the marker
+says rightly that the logged dispatch did not commit. But the entry is
+still in the log, and once a later worker transaction moves the marker
+past its number, the next start reads it as committed. The decision
+has to be made permanent at the start that makes it.
+
+The recovery that was checked, before the server accepts work:
+
+1. Scan the log (its hash chain, as now). L is its last entry.
+2. Read the marker: the number and checksum of the last entry that
+   dispatched or completed a worker and whose transaction committed.
+3. If the log holds an entry at the marker's number with another
+   checksum: these are not one history. Refuse to start.
+4. If the log does not hold the marker's entry (it is past L, or in a
+   gap): the database committed worker work the log does not have.
+   Report it. Nothing can be rebuilt: what the dispatch was is only in
+   the entry that is missing.
+5. The first entry after the marker that dispatches or completes a
+   worker did not commit, and neither did anything after it (the
+   database keeps a prefix of its commits). That tail is copied to a
+   file beside the log and cut from the log. After a process crash it
+   is one entry, the last.
+6. Numbering goes on after the larger of L and the marker, so a gap
+   stays visible in the file as a jump.
+
+Nothing is written to the database during recovery, and step 5 is a
+copy and a truncation, so a crash at any point of it is followed by
+the same recovery.
+
+What this rests on, none of it verified at startup: transactions are
+serial, an entry is logged only after its SQL succeeded, a failed
+COMMIT stops the process, and SQLite and the log each keep a prefix of
+what they were given. What is verified is one thing: that the marker's
+entry is in this log with this checksum. That shows the two files
+agree on that entry and, by the chain, on the entries the log holds
+before it. It does not show the database holds every plain mutation
+before it, and it cannot recognise another deployment's log that has
+no entry at the marker's number (then it reports a hole).
+
+Checked with a model (`selective-marker-model.py`, beside this file):
+the log, the database, workers and this recovery, under process
+crashes at each point of a mutation, failed commits, a log that stops
+being written, machine failures that cut both files, a restored older
+database, another deployment's log, and crashes inside recovery.
+100,000 schedules each:
+
+| | A worker runs for a transaction not in the database | A completion held as done whose writes are not in the database |
+|---|---|---|
+| As the server is | 70,824 schedules | 26,590 |
+| Marker, entries past it skipped, log left alone | 55,573 | 23,086 |
+| Marker, tail set aside at startup | 0 | 0 |
+
+In the last, a committed worker transaction missing from the log was
+reported at the next start every time, and no start on files of one
+history was refused. Not prevented, and not preventable here: 444,721
+workers had already run for a transaction a machine failure then took
+from the database, and 3,876 schedules ended with a foreign log not
+recognised.
+
+Cost, measured with a prototype that was then removed. A share of the
+create_product requests also write an order row and the marker, and a
+second transaction (the completion) updates that row and writes the
+marker; the baseline does the same without the marker. 64 connections,
+200,000 requests, ReleaseSafe, ext4 on NVMe, a machine with other load
+(runs differ by 5 to 10%):
+
+| Requests that dispatch a worker | req/s without | with the selective marker | pages journalled per request |
+|---|---|---|---|
+| 0% | 21,400 | 21,800 | 1.29, 1.29 |
+| 1% | 20,600 | 21,100 | 1.30, 1.32 |
+| 5% | 19,700 | 19,200 (-2.5%) | 1.33, 1.43 |
+| 10% | 18,900 and 18,300 | 18,800 and 18,900 (within noise) | 1.38, 1.58 |
+| 25% | 17,200 and 17,500 | 13,700 and 15,300 (-20% and -13%) | 1.53, 2.04 |
+| 100% | 12,300 | 8,700 (-29%) | 2.28, 4.28 |
+
+p99 was 18 to 22 ms in every row but one (47 ms in the first 25% run)
+and the slowest request 70 to 110 ms, with and without. Checkpoints
+come once per thousand pages, so their frequency follows the last
+column. Not measured: a real sidecar's dispatch and completion, whose
+own cost (two trips to the sidecar, the worker's run) is far larger
+than a page and is paid today.
+
+Open, the owner's: whether to build it; whether a start on mismatched
+files refuses or warns; whether the tail is set aside or only cut; and
+that the framework would keep a one-row table of its own in the
+project's database.
+
 **Replay at startup is a separate decision, and not taken.** Applying
 a logged entry whose commit failed would make the log the record of
 what was accepted, where today it is a record of what ran: an order
