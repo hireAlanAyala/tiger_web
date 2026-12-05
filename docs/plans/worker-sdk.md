@@ -23,7 +23,7 @@ test before its fix.
 | I | ✅ fixed (step 3). If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
 | J | ✅ fixed (step 4). Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
-| L | Also: a worker the server gave up on (deadline) keeps running in the sidecar, and when it returns it writes its RESULT, or a QUERY, into a slot that may hold another worker by then. The server ignores the frame by its request id, but the write lands on the other worker's response. The worker client must not write for a request its slot no longer holds. — A restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
+| L | (Fixed in step 7: a worker the server gave up on no longer writes into a slot that has moved on to another worker. A window remains between its check and its write; closing it needs the server to wait for the sidecar before it reuses a slot.) Still open: a restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
 
 ## Steps
 
@@ -126,13 +126,24 @@ the SDK that speaks it.
   - Not tested against the real sidecar: the deadline is 30 seconds
     and a constant. The sidecar's code for `dead` is the code for
     `failure` (`outcome !== 0`), which `test-project` runs.
-- [ ] **7. SDK.** `Workers`, `WorkerContext`, `ReadDb` types exported
-  from `tigerweb-node`; a completion handler's context type has
-  `worker_failed: boolean`. Scanner rejects `worker.<name>(` with no
-  matching `[worker]`. A worker's `db.query` that fails must throw: it
-  resolves as "no rows" today (`workerQuery` in `sidecar.ts`), and its
-  parameters are encoded by a hand-written copy of the write encoder
-  with no case for a boolean or a blob.
+- [x] **7. SDK.** `Workers`, `WorkerContext`, `ReadDb` and
+  `CompletionContext` (`worker_failed: boolean`) are exported from
+  `tigerweb-node`. The scanner rejects `worker.<name>(` with no
+  `[worker] .<name>`. A worker's `db.query` that fails rejects; it
+  resolved as "no rows". `test-project` runs all of it against the
+  real sidecar.
+  - One parameter encoder (`writeTypedParam` in `serde.ts`) for a
+    handler's writes, its prefetch and a worker's queries. The three
+    hand-written copies cut a fraction to a whole number (`2.5` was
+    written as `2`), and wrote a boolean, or anything else they did
+    not know, as NULL. A value SQL has no type for now throws.
+  - A worker's result over the limit is refused in the sidecar, with
+    the worker's name, and is not written to the slot.
+  - A worker the server gave up on no longer writes into its old slot
+    (the second half of L).
+  - Found on the way and fixed in its own commit: the server's cache
+    of statements prepared from sidecar SQL could answer one query
+    with another's statement (`storage.zig`).
 - [ ] **8. Example** (K). Schema columns; `create_order` dispatches
   `charge_payment`; `complete_order` dispatches `send_order_email`. An
   integration test boots the real binary with the real TS sidecar and

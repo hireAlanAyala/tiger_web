@@ -208,6 +208,19 @@ Sent during worker execution when the worker calls `db.query()`.
 [row_set: remaining bytes]    — serialized rows (see Row Set Format)
 ```
 
+A query the server could not run (SQL the database refuses, a
+statement that writes, parameters that do not match) is answered with
+no row set at all: the frame ends after `query_id`. An answer with no
+rows still has its columns, so the two cannot be confused. The adapter
+must give the worker an error for the first and "no rows" for the
+second.
+
+A worker that the server gave up on (deadline) may still be running in
+the adapter. Its slot can hold another worker's exchange by then.
+Before writing a QUERY or a RESULT, check that the server's last frame
+in the slot (the CALL or a QUERY_RESULT) carries this worker's
+`request_id`, and drop the write if it does not.
+
 ## Type Tags
 
 Used in SQL parameters and row set values.

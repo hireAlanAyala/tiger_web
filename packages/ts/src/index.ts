@@ -12,6 +12,10 @@ export type {
   PrefetchDb,
   HandleContext,
   WriteDb,
+  Workers,
+  WorkerContext,
+  ReadDb,
+  CompletionContext,
   RenderContext,
 } from "./types.js";
 

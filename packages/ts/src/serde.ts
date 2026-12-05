@@ -175,7 +175,7 @@ const I64_MIN = -(2n ** 63n);
  *   null/undefined → null
  *   bigint → integer (must fit i64)
  */
-function writeTypedParam(buf: DataView, pos: number, val: unknown): number {
+export function writeTypedParam(buf: DataView, pos: number, val: unknown): number {
   if (val === null || val === undefined) {
     buf.setUint8(pos, TypeTag.null);
     return pos + 1;

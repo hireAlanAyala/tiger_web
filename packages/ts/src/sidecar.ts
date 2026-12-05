@@ -25,13 +25,13 @@ import { ShmClient } from "./shm_client.ts";
 import {
   methodNames, routedBody, routedBodyJson, routedId, runRoute,
   type RouteEntry, type RouteOutcome,
-  prefetchParamsMatch, writeParam, type PrefetchQuerySpec,
+  prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
-import { readRowSet } from "./serde.ts";
+import { readRowSet, writeParams } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
-  dispatches_per_handle_max, worker_name_max, worker_args_max,
+  dispatches_per_handle_max, worker_name_max, worker_args_max, worker_result_max, sql_max,
 } from "./protocol_generated.ts";
 
 // Native addon must use require (Node.js doesn't support import for .node files).
@@ -427,7 +427,7 @@ function prefetchResult(
     bufDv.setUint16(rpos, sqlBytes.length, false); rpos += 2;
     buf.set(sqlBytes, rpos); rpos += sqlBytes.length;
     buf[rpos] = q.params.length; rpos += 1;
-    for (const p of q.params) rpos = writeParam(buf, bufDv, rpos, p);
+    rpos += writeParams(bufDv, rpos, q.params);
   }
 
   // Key names + modes
@@ -712,15 +712,9 @@ function handleRender(
     _resultDv.setUint16(rpos, sqlB.length, false); rpos += 2;
     _resultBuf.set(sqlB, rpos); rpos += sqlB.length;
     _resultBuf[rpos] = wParams.length; rpos += 1;
-    for (const p of wParams) {
-      if (p === null || p === undefined) { _resultBuf[rpos] = 0x05; rpos += 1; }
-      else if (typeof p === "number") { _resultBuf[rpos] = 0x01; rpos += 1; _resultDv.setBigInt64(rpos, BigInt(Math.trunc(p)), true); rpos += 8; }
-      else if (typeof p === "boolean") { _resultBuf[rpos] = 0x01; rpos += 1; _resultDv.setBigInt64(rpos, BigInt(p ? 1 : 0), true); rpos += 8; }
-      else if (typeof p === "string") { _resultBuf[rpos] = 0x03; rpos += 1; const s = _encoder.encode(String(p)); _resultDv.setUint16(rpos, s.length, false); rpos += 2; _resultBuf.set(s, rpos); rpos += s.length; }
-      else if (typeof p === "bigint") { _resultBuf[rpos] = 0x01; rpos += 1; _resultDv.setBigInt64(rpos, p, true); rpos += 8; }
-      else if (p instanceof Uint8Array) { _resultBuf[rpos] = 0x04; rpos += 1; _resultDv.setUint16(rpos, p.length, false); rpos += 2; _resultBuf.set(p, rpos); rpos += p.length; }
-      else { _resultBuf[rpos] = 0x05; rpos += 1; }
-    }
+    // The one encoder (serde.ts): a fraction stays a fraction, and a
+    // value SQL has no type for throws instead of being written NULL.
+    rpos += writeParams(_resultDv, rpos, wParams);
   }
   // Dispatch section: [dispatch_count:1][dispatches...]
   // Each dispatch: [name_len:1][name][args_len:2 BE][args],
@@ -884,10 +878,20 @@ if (workerFns && Object.keys(workerFns).length > 0) {
           try {
             const result = await wf.fn(workerCtx, workerDb);
             const resultJson = _encoder.encode(JSON.stringify(result ?? {}));
+            // The server takes a longer one as a failure. Say so
+            // here, where the worker's name is known, and do not
+            // write it: the slot has room for a frame, not for
+            // whatever a worker returns.
+            if (resultJson.length > worker_result_max) {
+              throw new Error(
+                `returned ${resultJson.length} bytes of JSON; the most is ${worker_result_max}`);
+            }
             writeWorkerResult(workerBuf, slot, WHDR, WSLOT_PAIR, workerFrameMax, rid, 0x00, resultJson);
           } catch (e: any) {
-            console.error(`[shm] worker ${name} error:`, e.message);
-            const errMsg = _encoder.encode(e.message || "worker error");
+            console.error(`[shm] worker ${name} error:`, e?.message);
+            // For the server's log. Cut to what a RESULT may carry.
+            const errMsg = _encoder.encode(String(e?.message || "worker error"))
+              .subarray(0, worker_result_max);
             writeWorkerResult(workerBuf, slot, WHDR, WSLOT_PAIR, workerFrameMax, rid, 0x01, errMsg);
           }
         })();
@@ -905,6 +909,19 @@ if (workerFns && Object.keys(workerFns).length > 0) {
 const WORKER_CALL_HEADER = 1 + 8 + 2;
 const WORKER_QUERY_RESULT_HEADER = 1 + 8 + 2;
 
+/// True while the slot is still on the exchange `requestId` began: the
+/// server's last frame in it (the CALL, or a QUERY_RESULT) carries
+/// that id. A worker the server gave up on keeps running here, and by
+/// the time it returns or queries, its slot may be another worker's.
+/// It must not write there. (The server would ignore the frame by its
+/// id, but the write would land on the other worker's answer.)
+function workerSlotHolds(buf: Buffer, slotHdr: number, requestId: bigint): boolean {
+  const reqOffset = slotHdr + 64;
+  const reqLen = buf.readUInt32LE(slotHdr + 8);
+  if (reqLen < 1 + 8) return false;
+  return buf.readBigUInt64BE(reqOffset + 1) === requestId;
+}
+
 /// Write RESULT to worker SHM slot. Must follow the same write ordering
 /// as the C addon's pollDispatch: data → len → CRC → state → seq.
 /// INVARIANT: CRC is computed OVER the final data. If this function is
@@ -914,6 +931,11 @@ function writeWorkerResult(buf: Buffer, slot: number, regionHdr: number, slotPai
   frameMax: number, requestId: bigint, flag: number, data: Uint8Array) {
   const hdr = regionHdr + slot * slotPairSize;
   const respOffset = hdr + 64 + frameMax; // slot header + request area.
+  if (!workerSlotHolds(buf, hdr, requestId)) {
+    console.error(`[shm] worker result for request ${requestId} dropped: ` +
+      `the server gave up on it (deadline) and its slot has moved on`);
+    return;
+  }
 
   // Step 1: Write RESULT payload to response area.
   let pos = 0;
@@ -941,9 +963,16 @@ function writeWorkerResult(buf: Buffer, slot: number, regionHdr: number, slotPai
   // No futex_wake: server polls sidecar_seq in tick loop.
 }
 
+// A QUERY is built here first: writing past this buffer throws, and
+// writing past a slot would land in the next worker's.
+const _queryBuf = new Uint8Array(FRAME_MAX);
+const _queryDv = new DataView(_queryBuf.buffer);
+
 /// Send a QUERY frame over the worker SHM and poll for QUERY_RESULT.
-/// Returns a Promise that resolves with the first result row (query mode)
-/// or all rows (queryAll mode).
+/// Resolves with the first row or null (query), or every row
+/// (queryAll). Rejects when the query failed: SQL the database
+/// refuses, a statement that writes, a parameter SQL has no type for.
+/// "No rows" and "could not run" are different answers.
 async function workerQuery(
   buf: Buffer, slot: number, regionHdr: number, slotPairSize: number,
   frameMax: number, requestId: bigint, queryId: number,
@@ -952,22 +981,30 @@ async function workerQuery(
   const hdr = regionHdr + slot * slotPairSize;
   const respOffset = hdr + 64 + frameMax; // response area.
 
+  const sqlBytes = _encoder.encode(String(sql));
+  if (sqlBytes.length === 0 || sqlBytes.length > sql_max) {
+    throw new Error(`db.${mode}: the SQL is ${sqlBytes.length} bytes; it is 1 to ${sql_max}`);
+  }
+  if (params.length > 255) {
+    throw new Error(`db.${mode}: ${params.length} parameters; the most is 255`);
+  }
+
   // Build QUERY frame: [tag:0x12][request_id:8 BE][query_id:2 BE][sql_len:2 BE][sql][mode:1][param_count:1][params...]
   let pos = 0;
-  buf[respOffset + pos] = 0x12; pos += 1;
-  buf.writeBigUInt64BE(requestId, respOffset + pos); pos += 8;
-  buf.writeUInt16BE(queryId, respOffset + pos); pos += 2;
-  const sqlBytes = _encoder.encode(sql);
-  buf.writeUInt16BE(sqlBytes.length, respOffset + pos); pos += 2;
-  buf.set(sqlBytes, respOffset + pos); pos += sqlBytes.length;
-  buf[respOffset + pos] = mode === "queryAll" ? 0x01 : 0x00; pos += 1;
-  buf[respOffset + pos] = params.length; pos += 1;
-  for (const p of params) {
-    if (p === null || p === undefined) { buf[respOffset + pos] = 0x05; pos += 1; }
-    else if (typeof p === "number") { buf[respOffset + pos] = 0x01; pos += 1; buf.writeBigInt64LE(BigInt(Math.trunc(p)), respOffset + pos); pos += 8; }
-    else if (typeof p === "string") { buf[respOffset + pos] = 0x03; pos += 1; const s = _encoder.encode(p); buf.writeUInt16BE(s.length, respOffset + pos); pos += 2; buf.set(s, respOffset + pos); pos += s.length; }
-    else { buf[respOffset + pos] = 0x05; pos += 1; }
+  _queryBuf[pos] = 0x12; pos += 1;
+  _queryDv.setBigUint64(pos, requestId, false); pos += 8;
+  _queryDv.setUint16(pos, queryId, false); pos += 2;
+  _queryDv.setUint16(pos, sqlBytes.length, false); pos += 2;
+  _queryBuf.set(sqlBytes, pos); pos += sqlBytes.length;
+  _queryBuf[pos] = mode === "queryAll" ? 0x01 : 0x00; pos += 1;
+  _queryBuf[pos] = params.length; pos += 1;
+  pos += writeParams(_queryDv, pos, params);
+  if (pos > frameMax) throw new Error(`db.${mode}: the query is ${pos} bytes; the most is ${frameMax}`);
+
+  if (!workerSlotHolds(buf, hdr, requestId)) {
+    throw new Error(`db.${mode}: the server gave up on this worker (deadline)`);
   }
+  buf.set(_queryBuf.subarray(0, pos), respOffset);
 
   // Set response_len + CRC + bump sidecar_seq.
   const queryLen = pos;
@@ -981,7 +1018,7 @@ async function workerQuery(
   // Poll for QUERY_RESULT in the request area.
   const reqOffset = hdr + 64; // request area starts after slot header.
   const expectedServerSeq = buf.readUInt32LE(hdr) + 1; // server will bump server_seq.
-  return new Promise<any>((resolve) => {
+  return new Promise<any>((resolve, reject) => {
     const poll = () => {
       const serverSeq = buf.readUInt32LE(hdr); // server_seq.
       if (serverSeq < expectedServerSeq) {
@@ -989,19 +1026,32 @@ async function workerQuery(
         return;
       }
       // Read QUERY_RESULT: [tag:0x13][request_id:8 BE][query_id:2 BE][row_set...]
+      // Anything else in the slot is not for this query: the server
+      // gave up on this worker and the slot is another's.
       const reqLen = buf.readUInt32LE(hdr + 8); // request_len.
-      if (reqLen < WORKER_QUERY_RESULT_HEADER) { resolve(mode === "queryAll" ? [] : null); return; }
+      if (reqLen < WORKER_QUERY_RESULT_HEADER || reqLen > frameMax ||
+        buf[reqOffset] !== 0x13 ||
+        buf.readBigUInt64BE(reqOffset + 1) !== requestId ||
+        buf.readUInt16BE(reqOffset + 9) !== queryId) {
+        reject(new Error(`db.${mode}: the server gave up on this worker (deadline)`));
+        return;
+      }
+      // No row set at all: the server could not run the query. An
+      // answer with no rows still has its columns.
+      if (reqLen === WORKER_QUERY_RESULT_HEADER) {
+        reject(new Error(`db.${mode} failed (the server's log says why): ${sql}`));
+        return;
+      }
       const rowSetData = buf.subarray(
         reqOffset + WORKER_QUERY_RESULT_HEADER, reqOffset + reqLen);
       // Parse row set using the same readRowSet as prefetch.
       try {
-        // readRowSet imported at top of file (from ./serde.ts).
         const dv = new DataView(rowSetData.buffer, rowSetData.byteOffset, rowSetData.byteLength);
         const rsResult = readRowSet(dv, 0);
         const rows = rsResult.result?.rows || [];
         resolve(mode === "queryAll" ? rows : (rows.length > 0 ? rows[0] : null));
-      } catch {
-        resolve(mode === "queryAll" ? [] : null);
+      } catch (e: any) {
+        reject(new Error(`db.${mode}: the server's answer could not be read: ${e?.message}`));
       }
     };
     setImmediate(poll);

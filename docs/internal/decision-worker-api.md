@@ -34,7 +34,7 @@ export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
 }
 
 // [handle] .charge_payment
-export function handle(ctx: HandleContext, db: WriteDb): string {
+export function handle(ctx: CompletionContext, db: WriteDb): string {
   if (ctx.worker_failed) {
     db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?", ctx.id);
     return "failed";
@@ -95,6 +95,13 @@ what a handle may dispatch.
 - **Single source of truth.** A declaration line would be a second list
   to keep in step with the calls. See
   `feedback_collapse_paired_lists_to_single_source` in memory.
+
+What the scanner sees is the call as written: the argument named
+`worker`, a dot, a name, a parenthesis (`WorkerCallIterator`). A
+dispatch made another way (the argument renamed or handed to a helper,
+a name worked out at run time) passes the build. The server refuses
+that one when it arrives, with the whole request: the build check is
+the early answer, the server's is the one that cannot be got around.
 
 ## 4. Dispatch arguments have a fixed layout
 

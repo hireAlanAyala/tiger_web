@@ -52,8 +52,66 @@ export interface HandleContext<P = any> {
   id: string;
   prefetched: P;
   body: Record<string, any>;
-  /** True when a worker dispatch failed or timed out. */
-  worker_failed?: boolean;
+}
+
+// --- Workers ---
+//
+//   // [handle] .create_order
+//   export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+//     db.execute("INSERT INTO orders ...", ctx.id);
+//     worker.charge_payment(ctx.id, { amount: 500 });
+//     return "ok";
+//   }
+//
+//   // [worker] .charge_payment — runs afterwards; may await, may call out
+//   export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
+//     return { charge_id: "..." };
+//   }
+//
+//   // [handle] .charge_payment — runs when the worker has ended
+//   export function handle(ctx: CompletionContext, db: WriteDb): string {
+//     if (ctx.worker_failed) { ...; return "failed"; }
+//     db.execute("UPDATE orders SET charge_id = ?1 WHERE id = ?2", ctx.body.charge_id, ctx.id);
+//     return "ok";
+//   }
+
+/** The third argument of `handle`: `worker.<name>(id, body)` asks for
+ *  the worker `<name>` to run after this handler's writes are
+ *  committed. It records the request and returns nothing: the worker
+ *  runs later, and the `[handle]` of the same name is given its
+ *  result. `id` is the 32 hex characters of the entity the work is
+ *  about. At most 4 calls per handle, and 4080 bytes of body as JSON;
+ *  past either the call throws. */
+export type Workers = Record<string, (id: string, body?: Record<string, unknown>) => void>;
+
+/** What a `[worker]` function is given: the id and body of the
+ *  `worker.<name>(id, body)` call that asked for it. */
+export interface WorkerContext<B = Record<string, any>> {
+  id: string;
+  body: B;
+}
+
+/** Read-only database of a `[worker]` function. A query that fails
+ *  (SQL that does not compile, a write) rejects. */
+export interface ReadDb {
+  /** The first row, or null. */
+  query(sql: string, ...params: unknown[]): Promise<any | null>;
+  /** Every row. */
+  queryAll(sql: string, ...params: unknown[]): Promise<any[]>;
+}
+
+/** The context of the `[handle]` that completes a worker. */
+export interface CompletionContext<R = Record<string, any>> {
+  operation: string;
+  /** The id the worker was dispatched with. */
+  id: string;
+  /** True when the worker threw, returned more than fits, or did not
+   *  answer in time. `body` is then `{}`. The scanner requires this
+   *  handler to read it. */
+  worker_failed: boolean;
+  /** What the worker returned. */
+  body: R;
+  prefetched: Record<string, never>;
 }
 
 /** Write-only database — handle calls db.execute() to queue SQL writes. */

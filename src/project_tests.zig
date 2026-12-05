@@ -126,7 +126,9 @@ const find_item_source =
 /// A handler that hands work to a worker: `worker` is the third
 /// argument of `handle`, and the call names the item the work is about.
 const stamp_request_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type {
+    \\  RouteRequest, RouteResult, HandleContext, WriteDb, Workers,
+    \\} from "tigerweb-node";
     \\
     \\// [route] .request_stamp
     \\// match POST /stamp
@@ -134,15 +136,15 @@ const stamp_request_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, fail: parsed.fail === true } };
+    \\  return { id, body: { id, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .request_stamp
     \\export async function prefetch() { return {}; }
     \\
     \\// [handle] .request_stamp
-    \\export function handle(ctx: HandleContext, _db: WriteDb, worker: any): string {
-    \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", fail: ctx.body.fail });
+    \\export function handle(ctx: HandleContext, _db: WriteDb, worker: Workers): string {
+    \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", mode: ctx.body.mode });
     \\  return "ok";
     \\}
     \\
@@ -158,22 +160,44 @@ const stamp_request_source =
 /// writes what it was told into the item, so that the test can read
 /// back exactly what a completion handler receives: the id, the
 /// worker's result, and whether the worker failed.
+///
+/// In the mode `types` the worker runs a query that cannot work, which
+/// has to throw, and passes a boolean and a fraction as parameters;
+/// its handler writes a fraction and a boolean.
 const stamp_item_source =
-    \\import type { HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+    \\import type {
+    \\  CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb,
+    \\} from "tigerweb-node";
     \\
     \\// [worker] .stamp_item
-    \\export async function stamp_item(ctx: any, db: any) {
-    \\  if (ctx.body.fail) throw new Error("stamp refused");
+    \\export async function stamp_item(ctx: WorkerContext, db: ReadDb) {
+    \\  if (ctx.body.mode === "fail") throw new Error("stamp refused");
+    \\  if (ctx.body.mode === "types") {
+    \\    let threw = "no-error";
+    \\    try {
+    \\      await db.query("SELECT name FROM no_such_table WHERE id = ?1", ctx.id);
+    \\    } catch {
+    \\      threw = "query-threw";
+    \\    }
+    \\    const row = await db.query("SELECT ?1 AS flag, ?2 AS ratio", true, 1.5);
+    \\    return { name: `${threw}:${row.flag}:${row.ratio}`, types: true };
+    \\  }
     \\  const item = await db.query("SELECT name FROM items WHERE id = ?1", ctx.id);
     \\  return { name: item.name + ctx.body.suffix };
     \\}
     \\
     \\// [handle] .stamp_item
-    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\export function handle(ctx: CompletionContext, db: WriteDb): string {
     \\  const seen = `${typeof ctx.worker_failed}:${JSON.stringify(ctx.body)}`;
     \\  if (ctx.worker_failed) {
     \\    db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `failed:${seen}`, ctx.id);
     \\    return "failed";
+    \\  }
+    \\  if (ctx.body.types) {
+    \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
+    \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
+    \\    db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
+    \\    return "ok";
     \\  }
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `done:${seen}`, ctx.id);
     \\  return "ok";
@@ -276,8 +300,16 @@ test "scaffolded project: its own operations are executed and recorded" {
         "done:boolean:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
     );
 
+    // What a worker and a handler pass to SQL arrives as it was given
+    // (a fraction, a boolean), and a worker's query that fails throws:
+    // it read as "no rows".
+    const stamp_types = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"types\"}";
+    const typed = try dev.request(.POST, "/stamp", stamp_types);
+    try std.testing.expectEqual(std.http.Status.ok, typed.status);
+    try dev.wait_until_body(.GET, "/", "types:2.5:1:query-threw:1:1.5");
+
     // A worker that throws: its handler is told so, with no body.
-    const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"fail\":true}";
+    const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}";
     const refused = try dev.request(.POST, "/stamp", stamp_fail);
     try std.testing.expectEqual(std.http.Status.ok, refused.status);
     try dev.wait_until_body(.GET, "/", "failed:boolean:{}");

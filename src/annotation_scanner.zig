@@ -1216,6 +1216,34 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
+    // --- Dispatch validation ---
+    //
+    // A [handle] that calls `worker.<name>(` names a worker: there has
+    // to be a `[worker] .<name>`. The call is the declaration; there is
+    // no second list to keep in step with it.
+    for (annotations.items) |ann| {
+        if (ann.phase != .execute) continue;
+        if (!ann.has_body) continue;
+
+        const content = for (files.items) |f| {
+            if (std.mem.eql(u8, f.path, ann.file)) break f.content;
+        } else continue;
+
+        const line_comment = comment_prefix(ann.file) orelse continue;
+        const body = SqlStringIterator.init(content, ann.line, '`').body;
+        var calls = WorkerCallIterator{
+            .tokens = .{ .body = body, .line_comment = line_comment },
+        };
+        while (calls.next()) |name| {
+            if (worker_declared(annotations.items, name)) continue;
+            try stderr.print(
+                "error: {s}:{d}: [handle] .{s} calls worker.{s}, and no [worker] .{s} exists\n",
+                .{ ann.file, ann.line, ann.operation, name, name },
+            );
+            errors += 1;
+        }
+    }
+
     // --- SQL validation ---
     //
     // Extract SQL string literals from prefetch/handle/render bodies.
@@ -1575,6 +1603,52 @@ const CodeTokenIterator = struct {
             } else {
                 self.pos += 1;
             }
+        }
+        return null;
+    }
+};
+
+fn worker_declared(annotations: []const Annotation, name: []const u8) bool {
+    assert(name.len > 0);
+    for (annotations) |ann| {
+        if (ann.phase == .worker and std.mem.eql(u8, ann.operation, name)) return true;
+    }
+    return false;
+}
+
+/// The workers a `[handle]` body dispatches: each `worker.<name>(`
+/// that is code, in order.
+///
+/// What this finds is the call as it is written in every handler: the
+/// argument named `worker`, a dot, a name, a parenthesis. A dispatch
+/// made another way (the argument renamed or handed to a helper, a
+/// name worked out at run time, the dot on the next line) is not seen
+/// here. That one the server refuses when it arrives, with the whole
+/// request, so this check errs towards passing and nothing unchecked
+/// runs.
+const WorkerCallIterator = struct {
+    tokens: CodeTokenIterator,
+
+    fn next(self: *WorkerCallIterator) ?[]const u8 {
+        const body = self.tokens.body;
+        while (self.tokens.next()) |token| {
+            assert(token.end <= body.len);
+            if (!std.mem.eql(u8, body[token.start..token.end], "worker")) continue;
+            // `ctx.worker`: a field of something else.
+            if (token.start > 0 and body[token.start - 1] == '.') continue;
+            if (token.end == body.len or body[token.end] != '.') continue;
+
+            const name_start = token.end + 1;
+            var name_end = name_start;
+            while (name_end < body.len and is_identifier_char(body[name_end])) name_end += 1;
+            if (name_end == name_start) continue;
+
+            var after = name_end;
+            while (after < body.len and (body[after] == ' ' or body[after] == '\t')) after += 1;
+            if (after == body.len or body[after] != '(') continue;
+
+            self.tokens.pos = name_end;
+            return body[name_start..name_end];
         }
         return null;
     }
@@ -3918,6 +3992,82 @@ test "worker_failed: an unclosed quote does not hide the rest of the body" {
         "function handle(ctx) {\n  const re = /\"/;\n" ++
             "  if (ctx.worker_failed) return \"failed\";\n}",
     ));
+}
+
+// --- worker call check ---
+
+/// The workers the first function of `content` dispatches, joined by
+/// commas.
+fn test_worker_calls(content: []const u8, buffer: []u8) []const u8 {
+    const body = SqlStringIterator.init(content, 1, '`').body;
+    assert(body.len > 0);
+    var calls = WorkerCallIterator{ .tokens = .{ .body = body, .line_comment = "//" } };
+    var stream = std.io.fixedBufferStream(buffer);
+    while (calls.next()) |name| {
+        if (stream.pos > 0) stream.writer().writeByte(',') catch unreachable;
+        stream.writer().writeAll(name) catch unreachable;
+    }
+    return stream.getWritten();
+}
+
+test "worker calls: each call in a handle body is found, in order" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("charge_payment,send_order_email", test_worker_calls(
+        \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+        \\  db.execute("INSERT INTO orders (id) VALUES (?1)", ctx.id);
+        \\  worker.charge_payment(ctx.id, { amount: 5 });
+        \\  if (ctx.body.email) worker.send_order_email (ctx.id, { email: ctx.body.email });
+        \\  return "ok";
+        \\}
+    , &buffer));
+    // The same worker twice is two dispatches.
+    try std.testing.expectEqualStrings("a,a", test_worker_calls(
+        "function handle(ctx, db, worker) { worker.a(ctx.id); worker.a(ctx.id); return \"ok\"; }",
+        &buffer,
+    ));
+}
+
+test "worker calls: what is not a call of the worker argument is not one" {
+    var buffer: [256]u8 = undefined;
+    // A comment, a string, a template literal.
+    try std.testing.expectEqualStrings("", test_worker_calls(
+        \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+        \\  // worker.charge_payment(ctx.id) once payments exist
+        \\  const note = "worker.send_order_email(id)";
+        \\  /* worker.process_image(ctx.id) */
+        \\  return "ok";
+        \\}
+    , &buffer));
+    // A field of something else, a longer name, a property that is not
+    // called, the argument on its own.
+    try std.testing.expectEqualStrings("", test_worker_calls(
+        "function handle(ctx, db, worker) { ctx.worker.a(1); my_worker.b(1); workers.c(1);" ++
+            " const f = worker.d; helper(worker); return \"ok\"; }",
+        &buffer,
+    ));
+}
+
+test "worker calls: a call names a declared worker or it does not" {
+    const annotations = [_]Annotation{
+        .{
+            .phase = .worker,
+            .operation = "charge_payment",
+            .file = "a.ts",
+            .line = 1,
+            .has_body = true,
+        },
+        .{
+            .phase = .execute,
+            .operation = "create_order",
+            .file = "b.ts",
+            .line = 1,
+            .has_body = true,
+        },
+    };
+    try std.testing.expect(worker_declared(&annotations, "charge_payment"));
+    // An operation that is not a worker.
+    try std.testing.expect(!worker_declared(&annotations, "create_order"));
+    try std.testing.expect(!worker_declared(&annotations, "charge"));
 }
 
 // --- scan_file_content tests ---

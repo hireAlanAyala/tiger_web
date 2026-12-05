@@ -8,6 +8,7 @@
 // same handler input whichever way it arrived.
 
 import { matchRoute } from "./routing.ts";
+import { writeTypedParam } from "./serde.ts";
 
 export interface RouteEntry {
   method: string;
@@ -116,27 +117,19 @@ export interface PrefetchQuerySpec { params: PrefetchParamSpec[] }
 const encoder = new TextEncoder();
 
 /**
- * Write one query parameter in the row format's encoding
- * (protocol.TypeTag). Returns the position after it.
+ * Write one of the parameters the server's own queries would be given,
+ * for comparing with what the server sent. Encoded by the one encoder
+ * (`writeTypedParam`). A value SQL has no type for (an object, an
+ * array) is written as NULL here and not refused: the comparison then
+ * fails or not, and the handler's own `prefetch`, which is where such
+ * a value would be an error, is what refuses it.
  */
 export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: unknown): number {
-  if (typeof value === "number") {
-    buf[pos] = 0x01;
-    dv.setBigInt64(pos + 1, BigInt(Math.trunc(value)), true);
-    return pos + 9;
+  switch (typeof value) {
+    case "number": case "bigint": case "string": case "boolean":
+      return writeTypedParam(dv, pos, value);
   }
-  if (typeof value === "bigint") {
-    buf[pos] = 0x01;
-    dv.setBigInt64(pos + 1, value, true);
-    return pos + 9;
-  }
-  if (typeof value === "string") {
-    const text = encoder.encode(value);
-    buf[pos] = 0x03;
-    dv.setUint16(pos + 1, text.length, false);
-    buf.set(text, pos + 3);
-    return pos + 3 + text.length;
-  }
+  if (value instanceof Uint8Array) return writeTypedParam(dv, pos, value);
   buf[pos] = 0x05;
   return pos + 1;
 }
@@ -169,7 +162,8 @@ export function expectedParams(
 ): number {
   const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
   // A string parameter is at most 3 bytes per UTF-16 unit, plus its header.
-  const room = (value: unknown) => typeof value === "string" ? 3 + value.length * 3 : 9;
+  const room = (value: unknown) => typeof value === "string" ? 3 + value.length * 3
+    : value instanceof Uint8Array ? 3 + value.length : 9;
   let pos = 0;
   if (pos + 1 > out.length) return -1;
   out[pos] = queries.length; pos += 1;
