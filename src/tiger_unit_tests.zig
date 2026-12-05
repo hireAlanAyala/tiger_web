@@ -50,6 +50,7 @@ pub const schema = project.schema;
 pub const message = project.message;
 pub const sql = project.sql;
 pub const fuzz_messages = project.fuzz_messages;
+pub const benchmark_load = project.benchmark_load;
 
 comptime {
     // Everything the shop's root gives is passed on.

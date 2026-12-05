@@ -16,12 +16,16 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const BenchmarkArgs = @import("main.zig").BenchmarkArgs;
-const benchmark_load = @import("benchmark_load.zig");
+const project = @import("project");
 
 pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
     assert(cli.port > 0);
     assert(cli.connections > 0);
     assert(cli.requests > 0);
 
-    try benchmark_load.run(gpa, cli);
+    // The load is the project's: which requests to send is about its
+    // routes. The reference app has one; a project without one has
+    // nothing for this command to drive.
+    if (!@hasDecl(project, "benchmark_load")) return error.ProjectHasNoBenchmarkLoad;
+    try project.benchmark_load.run(gpa, cli);
 }

@@ -23,6 +23,7 @@ pub const storage = @import("storage.zig");
 pub const handler = @import("framework/handler.zig");
 pub const html = @import("html.zig");
 pub const http = @import("framework/http.zig");
+pub const io = @import("framework/io.zig");
 pub const http_response = @import("framework/http_response.zig");
 pub const message = @import("framework/message.zig");
 pub const parse = @import("framework/parse.zig");

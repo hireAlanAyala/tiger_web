@@ -594,10 +594,36 @@ fn project_add(
     compile: *std.Build.Step.Compile,
     stdx_module: *std.Build.Module,
 ) void {
-    const project = b.createModule(.{ .root_source_file = b.path("src/project.zig") });
+    const project = b.createModule(.{ .root_source_file = b.path(project_root(b)) });
     project.addImport("stdx", stdx_module);
     project.addImport("host", compile.root_module);
     compile.root_module.addImport("project", project);
+}
+
+/// The simulations, fuzzers, benchmarks, unit tests and the replay tool
+/// are written against the shop's types. With another project compiled
+/// in, they are not built: what is built is that project's server.
+fn project_is_reference(b: *std.Build) bool {
+    return std.mem.eql(u8, project_root(b), project_reference);
+}
+
+const project_reference = "src/project.zig";
+
+/// The root file of the project to compile in: `-Dproject=`, or the
+/// shop. For a project with no Zig code it is the file the scanner
+/// wrote; for one with Zig code, its hand-written root.
+fn project_root(b: *std.Build) []const u8 {
+    const State = struct {
+        var path: ?[]const u8 = null;
+    };
+    if (State.path == null) {
+        State.path = b.option(
+            []const u8,
+            "project",
+            "Root file of the project to compile in (default: src/project.zig, the shop)",
+        ) orelse project_reference;
+    }
+    return State.path.?;
 }
 
 /// Main tiger-web binary + populates `install` and `run` steps.
@@ -668,6 +694,8 @@ fn build_replay(
         build_options: *std.Build.Step.Options,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const replay_exe = b.addExecutable(.{
         .name = "tiger-replay",
         .root_source_file = b.path("src/replay.zig"),
@@ -697,6 +725,8 @@ fn build_sim(
         build_options: *std.Build.Step.Options,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const sim_tests = b.addTest(.{
         .root_source_file = b.path("src/sim.zig"),
         .target = options.target,
@@ -724,6 +754,8 @@ fn build_sidecar_sim(
         build_options: *std.Build.Step.Options,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const sidecar_sim = b.addTest(.{
         .root_source_file = b.path("src/sim_sidecar.zig"),
         .target = options.target,
@@ -757,6 +789,8 @@ fn build_fuzz(
         print_exe: bool,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const fuzz_exe = b.addExecutable(.{
         .name = "tiger-fuzz",
         .root_source_file = b.path("src/fuzz_tests.zig"),
@@ -843,7 +877,7 @@ fn build_focus(
     // The framework's files are in the tiger_web module here, so that
     // module is the one that imports the project.
     {
-        const project = b.createModule(.{ .root_source_file = b.path("src/project.zig") });
+        const project = b.createModule(.{ .root_source_file = b.path(project_root(b)) });
         project.addImport("stdx", options.stdx_module);
         project.addImport("host", focus_exe.root_module);
         options.tiger_web_module.addImport("project", project);
@@ -872,6 +906,8 @@ fn build_zig_sidecar(
         stdx_module: *std.Build.Module,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const exe = b.addExecutable(.{
         .name = "zig-sidecar",
         .root_source_file = b.path("src/zig_sidecar.zig"),
@@ -1060,6 +1096,8 @@ fn build_unit_test_binary(
         build_options: *std.Build.Step.Options,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const unit_test_binary = b.addTest(.{
         .name = "tiger-unit-test",
         .root_source_file = b.path("src/tiger_unit_tests.zig"),
@@ -1244,6 +1282,13 @@ fn build_ci(
         fmt_check.setName("zig fmt --check");
         step_ci.dependOn(&fmt_check.step);
         build_ci_step(b, step_ci, &.{"check"});
+        // The same server compiled for a project with no Zig code: the
+        // TypeScript example's own project file. Proves the framework
+        // knows no particular project.
+        build_ci_step(b, step_ci, &.{
+            "check",
+            "-Dproject=examples/ecommerce-ts/focus/project.generated.zig",
+        });
         build_ci_step(b, step_ci, &.{"tidy"});
         build_ci_script(b, step_ci, options.scripts, &.{"--help"}, options.zig_exe);
     }
@@ -1360,6 +1405,8 @@ fn build_bench(
         build_options: *std.Build.Step.Options,
     },
 ) void {
+    if (!project_is_reference(b)) return;
+
     const bench_sources = [_][]const u8{
         "src/state_machine_benchmark.zig",
         "src/aegis_checksum_benchmark.zig",

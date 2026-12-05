@@ -753,7 +753,7 @@ ships that a later step is known to replace.
       `src/html.zig`, `src/trace*.zig` are framework code still outside
       `src/framework/`. Storage's tests read the shop's tables, which
       is what keeps it there.
-- [ ] **5. The `project` module.** `build.zig` takes a project
+- [x] **5. The `project` module.** `build.zig` takes a project
   directory; the repository's default is the ecommerce app. All
   existing gates now run through the project path.
 
@@ -836,11 +836,41 @@ ships that a later step is known to replace.
       the shop still sit on the framework's side and name the shop
       through `project`. They compile only with the shop as the
       project, which is all there is until 5c.
-  - [ ] **5b. The binding for a project with no Zig code.** Body limit
-    (see step 4's note), storage with no schema, an empty handler
-    table. The TypeScript example compiles as a project; the sidecar
-    simulation's copy of its project file can then go (step 7).
-  - [ ] **5c. `build.zig` takes `-Dproject=`.** Default: the shop.
+  - [x] **5b. The binding for a project with no Zig code.** Nothing
+    more was needed in the framework: with the TypeScript example's
+    project file as the project, the server compiled once the shop's
+    load generator moved to the shop (`benchmark_load.zig`; `tiger-web
+    benchmark` says so when a project has none). Body limit: the HTTP
+    body limit. Storage: no schema. Handler table: empty.
+    - Run for real on 2026-12-04, the example's server with its own
+      sidecar, 64 connections: 19,968 transfers of 1 answered and
+      19,968 applied; transfers 30k req/s, creates 53k, reads 60k
+      (list) and 71k (one product). The same as the shop binary with
+      every request forced through the sidecar, which is what was
+      measured before.
+    - CI compiles it: `zig build check -Dproject=...` in the fast
+      layer.
+  - [x] **5c. `build.zig` takes `-Dproject=`.** The root file of the
+    project to compile in; default the shop. With another project the
+    simulations, fuzzers, benchmarks, unit tests and replay tool are
+    not built (they are written against the shop's types): what is
+    built is that project's server.
+  - Found on the way, each to be fixed test-first:
+    - [ ] **A handler's write that fails is answered 200.** The server
+      logs a warning, applies the request's other writes, commits, and
+      sends the page the handler rendered for success. Seen with a
+      missing table: 19,968 transfers "succeeded" and nothing was
+      written. A constraint violation takes the same path. The request
+      must roll back whole and fail.
+    - The example has no `schema.sql`; it has lived on the shop's
+      tables being created by the server. It needs its own for step 6.
+      It cannot be added before: `focus dev` applies a project's
+      `schema.sql` and then starts a server that still holds the
+      shop's schema, which treats that database as fresh (its
+      `user_version` is 0) and creates the same tables again.
+    - `tiger-web schema apply <file> --db=<path>` (the order the help
+      text gives) is refused; only `schema --db=<path> apply <file>`
+      works.
 - [ ] **6. The CLI drives the compiler.** Compiler download and cache,
   embedded framework source, `build` = scan + compile, `dev` runs the
   built server as a child. **Deletes:** the server thread inside the

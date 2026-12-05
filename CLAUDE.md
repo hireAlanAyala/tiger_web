@@ -99,6 +99,7 @@ npm run dev                 # start sidecar + server on port 3000
 #
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
+./zig/zig build check -Dproject=examples/ecommerce-ts/focus/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
 ./zig/zig build fuzz -- state_machine              # random seed
 ./zig/zig build fuzz -- state_machine 12345        # specific seed
@@ -333,7 +334,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/wal_parse_benchmark.zig` | Primitive-tier — WAL body parse (skip_writes_section + parse_one_dispatch) throughput |
 | `src/route_match_benchmark.zig` | Primitive-tier — full route-table iteration + `parse.match_route` throughput |
 | `src/benchmark_driver.zig` | `tiger-web benchmark` CLI — closed-loop HTTP load generator (SLA-tier) |
-| `src/benchmark_load.zig` | SLA-tier HTTP load generator (closed-loop) — used by `benchmark_driver.zig` |
+| `src/benchmark_load.zig` | SLA-tier HTTP load generator (closed-loop) for the shop's requests — part of the shop's project; `benchmark_driver.zig` takes it from the project |
 
 **Tooling**
 

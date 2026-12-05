@@ -39,6 +39,10 @@ pub const message = @import("message.zig");
 pub const sql = @import("sql.zig");
 pub const fuzz_messages = @import("fuzz_messages.zig");
 
+/// The load `tiger-web benchmark` drives: this app's requests. A
+/// project without one has no benchmark subcommand to run.
+pub const benchmark_load = @import("benchmark_load.zig");
+
 comptime {
     // The framework's wire limits hold this app's largest requests.
     // One write per order item plus the order itself; one prefetch
