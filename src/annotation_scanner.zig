@@ -1482,36 +1482,11 @@ const SqlStringIterator = struct {
         while (pos < content.len and line < start_line) : (pos += 1) {
             if (content[pos] == '\n') line += 1;
         }
-        // Find opening brace and extract body by depth.
-        // Skip braces inside string literals to avoid misreading
-        // strings like "json_col = '{}'" as brace boundaries.
-        const brace_start = std.mem.indexOfScalar(u8, content[pos..], '{') orelse
-            return .{ .body = "", .pos = 0, .quote = quote };
-        const body_start = pos + brace_start + 1;
-        var depth: u32 = 1;
-        var bpos = body_start;
-        var in_string = false;
-        var escape_next = false;
-        while (bpos < content.len and depth > 0) : (bpos += 1) {
-            if (escape_next) {
-                escape_next = false;
-                continue;
-            }
-            if (content[bpos] == '\\') {
-                escape_next = true;
-                continue;
-            }
-            if (content[bpos] == '"' or content[bpos] == '\'') {
-                // Toggle string state. Handles both " and ' quotes.
-                // Doesn't track which quote opened — acceptable for
-                // brace scanning where we just need to skip string content.
-                in_string = !in_string;
-                continue;
-            }
-            if (in_string) continue;
-            if (content[bpos] == '{') depth += 1;
-            if (content[bpos] == '}') depth -= 1;
-        }
+        const empty: SqlStringIterator = .{ .body = "", .pos = 0, .quote = quote };
+        const brace_start = function_body_open(content, pos) orelse return empty;
+        const body_start = brace_start + 1;
+        // An unclosed body runs to the end of the file.
+        const bpos = skip_balanced(content, brace_start, '{', '}') orelse content.len;
         return .{ .body = content[body_start..bpos], .pos = 0, .quote = quote };
     }
 
@@ -1662,6 +1637,80 @@ const WorkerCallIterator = struct {
         return null;
     }
 };
+
+/// Where the body of the function that follows `start` opens: the
+/// position of its `{`.
+///
+/// Not the first brace. A signature has braces of its own (an object
+/// type among the parameters, a destructured parameter, an object as
+/// the return type), and so can a comment between the annotation and
+/// the function. So: past the comment lines, past the parameter list,
+/// and past each brace that opens a type, which is one that follows
+/// `:`, `<`, `,`, `|`, `&`, `(` or `[`.
+///
+/// One pass over text, for every handler language, so it has limits: a
+/// generic parameter list with a brace in it before the parameters, or
+/// a Zig return type written out as a struct, is read as the body, as
+/// every signature brace was before. What follows from a misread is a
+/// build error that names the handler (a check finds nothing where it
+/// requires something), not a check that passes.
+fn function_body_open(content: []const u8, start: usize) ?usize {
+    assert(start <= content.len);
+    var pos = start;
+    while (pos < content.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
+        const line = std.mem.trim(u8, content[pos..line_end], " \t\r");
+        const skip = line.len == 0 or std.mem.startsWith(u8, line, "//") or line[0] == '#';
+        if (!skip) break;
+        pos = @min(line_end + 1, content.len);
+    }
+
+    const brace_first = std.mem.indexOfScalarPos(u8, content, pos, '{') orelse return null;
+    const paren = std.mem.indexOfScalarPos(u8, content, pos, '(') orelse return brace_first;
+    // No parameter list before the brace: not a function as we know
+    // one. The first brace, as before.
+    if (paren > brace_first) return brace_first;
+    pos = skip_balanced(content, paren, '(', ')') orelse return null;
+
+    while (std.mem.indexOfScalarPos(u8, content, pos, '{')) |brace| {
+        const before = std.mem.trimRight(u8, content[pos..brace], " \t\r\n");
+        const opens_type = before.len > 0 and
+            std.mem.indexOfScalar(u8, ":<,|&([", before[before.len - 1]) != null;
+        if (!opens_type) return brace;
+        pos = skip_balanced(content, brace, '{', '}') orelse return null;
+    }
+    return null;
+}
+
+/// `start` is at `open`. Returns the position after the `close` that
+/// matches it, or null if there is none. Brackets in string literals
+/// and comments (`//` to the end of the line, `/* */`, and a Zig
+/// multiline string line) are text, not brackets.
+fn skip_balanced(content: []const u8, start: usize, open: u8, close: u8) ?usize {
+    assert(start < content.len);
+    assert(content[start] == open);
+    assert(open != close);
+
+    var depth: u32 = 0;
+    var pos = start;
+    while (pos < content.len) {
+        const rest = content[pos..];
+        if (std.mem.startsWith(u8, rest, "//") or std.mem.startsWith(u8, rest, "\\\\")) {
+            pos = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
+        } else if (std.mem.startsWith(u8, rest, "/*")) {
+            const end = std.mem.indexOfPos(u8, content, pos + 2, "*/") orelse return null;
+            pos = end + 2;
+        } else if (content[pos] == '"' or content[pos] == '\'' or content[pos] == '`') {
+            pos = skip_string_literal(content, pos);
+        } else {
+            if (content[pos] == open) depth += 1;
+            if (content[pos] == close) depth -= 1;
+            pos += 1;
+            if (depth == 0) return pos;
+        }
+    }
+    return null;
+}
 
 /// True unless a `[handle]` body provably cannot write.
 ///
@@ -4001,6 +4050,94 @@ test "worker_failed: an unclosed quote does not hide the rest of the body" {
         "function handle(ctx) {\n  const re = /\"/;\n" ++
             "  if (ctx.worker_failed) return \"failed\";\n}",
     ));
+}
+
+// --- function body ---
+
+fn test_body(content: []const u8) []const u8 {
+    return SqlStringIterator.init(content, 1, '`').body;
+}
+
+test "function body: braces in the signature are not the body" {
+    // An object type among the parameters. The body was taken to be
+    // the type, so every check of the code checked nothing.
+    const parameter = test_body(
+        \\// [handle] .charge_payment
+        \\export function handle(ctx: Completion<{ charge_id: string }>, db: WriteDb): string {
+        \\  if (ctx.worker_failed) return "failed";
+        \\  return "ok";
+        \\}
+    );
+    try std.testing.expect(std.mem.startsWith(u8, parameter, "\n  if (ctx.worker_failed)"));
+    try std.testing.expect(std.mem.indexOf(u8, parameter, "charge_id") == null);
+
+    // A destructured parameter, and an object as the return type.
+    const returned = test_body(
+        \\// [handle] .a
+        \\export function handle({ id, body }: HandleContext, db: WriteDb): { status: string } {
+        \\  db.execute("UPDATE t SET a = 1 WHERE id = ?1", id);
+        \\  return { status: "ok" };
+        \\}
+    );
+    try std.testing.expect(std.mem.startsWith(u8, returned, "\n  db.execute("));
+
+    // A promise of an object, and an arrow function.
+    const promised = test_body(
+        \\// [prefetch] .a
+        \\export const prefetch = async (msg: Message, db: Db): Promise<{ a: number }> => {
+        \\  return { a: 1 };
+        \\};
+    );
+    try std.testing.expect(std.mem.startsWith(u8, promised, "\n  return { a: 1 };"));
+
+    // Zig: nothing to skip.
+    const zig = test_body(
+        \\// [handle] .a
+        \\pub fn handle(ctx: Context, db: anytype) t.ExecuteResult {
+        \\    _ = db;
+        \\}
+    );
+    try std.testing.expect(std.mem.startsWith(u8, zig, "\n    _ = db;"));
+}
+
+test "function body: comments around and inside it do not move its ends" {
+    // Between the annotation and the function.
+    const before = test_body(
+        \\// [handle] .a
+        \\// Runs (later) when { the worker } has ended.
+        \\export function handle(ctx) {
+        \\  return "ok";
+        \\}
+    );
+    try std.testing.expect(std.mem.startsWith(u8, before, "\n  return \"ok\";"));
+
+    // An apostrophe or a brace in a comment inside the body: the body
+    // ran on to the end of the file, into the next function.
+    const inside = test_body(
+        \\// [handle] .a
+        \\export function handle(ctx) {
+        \\  // don't count this { brace
+        \\  /* nor this one: { */
+        \\  return "ok";
+        \\}
+        \\
+        \\// [render] .a
+        \\export function render(ctx) { return "SELECT 1"; }
+    );
+    try std.testing.expect(std.mem.indexOf(u8, inside, "return \"ok\";") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inside, "render") == null);
+
+    // A brace in a string.
+    const string = test_body(
+        \\// [handle] .a
+        \\export function handle(ctx, db) {
+        \\  db.execute("UPDATE t SET doc = '{' WHERE id = ?1", ctx.id);
+        \\  return "ok";
+        \\}
+        \\function after() {}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, string, "return \"ok\";") != null);
+    try std.testing.expect(std.mem.indexOf(u8, string, "after") == null);
 }
 
 // --- worker call check ---
