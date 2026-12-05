@@ -182,6 +182,13 @@ back the dispatcher:
   Occupancy is derived by scanning `pipeline_slots` for matching
   `slot.channel` pointers — no parallel busy bitset.
 
+**One mutation at a time.** `Server.mutation_turn` names the slot whose
+mutation is between reading its rows and committing its writes; a
+second mutation waits (a connection in `mutation_waiting`, or its slot
+in `.execute_route_prefetch`). Reads take no turn. Without it two
+requests in flight overwrite each other's writes. See
+`docs/internal/decision-mutation-turn.md`.
+
 `try_dispatch` forks by per-op kind (`switch (runtime_for_op(op))`):
 
 - `.native` → `dispatch_native(conn)` acquires only a slot; channel

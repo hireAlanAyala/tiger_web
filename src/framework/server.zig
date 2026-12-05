@@ -401,7 +401,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         commit_dispatch_completed: bool = false,
 
         // --- Sidecar dispatch state (substep 2.3b migration) ---
-        // Server-owned identifiers + mutation-ordering watermark for
+        // Server-owned identifiers + the mutation turn for
         // the unified pipeline. Currently coexist with sidecar_dispatch's
         // copies during the migration window; the deletion checklist
         // removes the dispatcher's copies once on_frame is fully rewired.
@@ -412,19 +412,31 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `pipeline_slots`. Substep 2.3c widens to u64.
         sidecar_next_request_id: u64 = 1,
 
-        /// Monotonic sequence counter for mutation-order tracking.
-        /// Was on `sidecar_dispatch.next_sequence`.
+        /// Monotonic sequence counter: the order in which requests
+        /// reached the sidecar. Orders the slots that wait for the
+        /// mutation turn.
         sidecar_next_sequence: u32 = 1,
 
-        /// Write-boundary watermark — highest sequence number whose
-        /// writes have committed. Prefetch for sequence S can proceed
-        /// once `last_committed_mutation_seq >= prior mutations` (i.e.,
-        /// `pending_mutation_count == 0` or `lowest_pending_mutation_seq > S`).
-        /// Was on `sidecar_dispatch`; moves to server because mutation
-        /// ordering is server-wide, not per-dispatcher.
-        sidecar_last_committed_mutation_seq: u32 = 0,
-        sidecar_pending_mutation_count: u32 = 0,
-        sidecar_lowest_pending_mutation_seq: u32 = std.math.maxInt(u32),
+        /// The mutation turn: the slot whose mutation is between
+        /// reading its rows and committing its writes (null = free).
+        ///
+        /// A handler computes its writes from the rows prefetched for
+        /// it. A second mutation that read its rows before the first
+        /// one's writes were committed would overwrite them with
+        /// values computed from the old rows (measured 2026-12-04:
+        /// 2,000 concurrent transfers of 1, all answered ok, 500
+        /// applied, four slots). So one mutation at a time, as
+        /// TigerBeetle commits one prepare at a time. Reads take no
+        /// turn and use every free slot.
+        ///
+        /// Taken before the rows are read, given back when the slot is
+        /// reset or its guess at the operation is dropped. A mutation
+        /// that finds the turn taken waits its turn: a connection in
+        /// `mutation_waiting`, or, once it holds a slot and the route
+        /// result, the slot in `.execute_route_prefetch`.
+        mutation_turn: ?u8 = null,
+        mutation_waiting_head: ?*Connection = null,
+        mutation_waiting_tail: ?*Connection = null,
 
         /// Per-slot handlers — domain dispatch (native or sidecar).
         /// Each handler instance owns its per-request state and, for
@@ -804,8 +816,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.pending_since = server.tick_count;
 
             // 1-RT path: native route + prefetch SQL + combined CALL.
-            if (server.try_dispatch_1rt_slot(slot, parsed.method, parsed.path, parsed.body)) {
-                return;
+            switch (server.try_dispatch_1rt_slot(slot, parsed.method, parsed.path, parsed.body)) {
+                .sent => return,
+                .mutation_turn_taken => {
+                    // Nothing was read or sent. Give the slot to a
+                    // read; this request is re-dispatched when the
+                    // turn is free.
+                    slot.reset();
+                    server.mutation_wait(conn);
+                    return;
+                },
+                .two_trips => {},
             }
 
             // 2-RT fallback: send route_prefetch CALL to sidecar.
@@ -844,17 +865,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
+        const OneTrip = enum {
+            /// The CALL went out; slot.stage is .handle_pending.
+            sent,
+            /// The operation is a mutation and another mutation has
+            /// the turn. The slot is untouched.
+            mutation_turn_taken,
+            /// Not predictable (no native route, no query table entry,
+            /// parameters too long): the caller falls back to 2-RT.
+            two_trips,
+        };
+
         /// 1-RT slot dispatch: native route, execute prefetch SQL,
-        /// send combined handle_render CALL. Returns true if the CALL
-        /// went out and slot.stage was set to .handle_pending. Returns
-        /// false if no native route (caller falls back to 2-RT).
+        /// send combined handle_render CALL.
         fn try_dispatch_1rt_slot(
             server: *Server,
             slot: *PipelineSlot,
             method: http.Method,
             path: []const u8,
             body: []const u8,
-        ) bool {
+        ) OneTrip {
             // Reachability invariant: only called from `dispatch_sidecar`
             // after `ready_channel` returned one, which requires
             // `sidecar_bus_wired`. Documents the structural gate.
@@ -863,7 +893,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .idle);
 
             const message = @import("../message.zig");
-            const route_result = native_route(method, path) orelse return false;
+            const route_result = native_route(method, path) orelse return .two_trips;
+            const op_idx = @intFromEnum(route_result.operation);
+            if (op_idx >= prefetch_specs.specs.len) return .two_trips;
+            const spec = &(prefetch_specs.specs[op_idx] orelse return .two_trips);
+
+            // The queries below read the rows this mutation's writes
+            // will be computed from: not while another mutation's
+            // writes are still to come.
+            if (route_result.operation.is_mutation() and server.mutation_turn != null) {
+                return .mutation_turn_taken;
+            }
+
             var msg = std.mem.zeroes(message.Message);
             msg.operation = route_result.operation;
             msg.id = route_result.id;
@@ -871,10 +912,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
                 slot.sidecar.body_len = @intCast(body.len);
             }
-
-            const op_idx = @intFromEnum(msg.operation);
-            if (op_idx >= prefetch_specs.specs.len) return false;
-            const spec = &(prefetch_specs.specs[op_idx] orelse return false);
 
             const sd = @import("../sidecar_dispatch.zig");
             var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
@@ -887,7 +924,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 body,
                 &rows_buf,
                 &params_buf,
-            ) orelse return false; // Too many parameters to send along: two round trips.
+            ) orelse {
+                // Too many parameters to send along: two round trips.
+                slot.sidecar.body_len = 0;
+                return .two_trips;
+            };
 
             // The server matched the pattern; the handler's `route`
             // has not run. Send the request along so the sidecar runs
@@ -895,7 +936,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // parameters the queries above were given: `route` decides
             // the id and body, and the sidecar refuses these rows if
             // the queries would have been given anything else.
-            return server.send_combined_for_slot(
+            if (!server.send_combined_for_slot(
                 slot,
                 msg,
                 .{
@@ -905,14 +946,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 },
                 rows_buf[0..prefetch_result.rows_len],
                 prefetch_result.row_set_count,
-            );
+            )) {
+                slot.sidecar.body_len = 0;
+                return .two_trips;
+            }
+            return .sent;
         }
 
         /// Build a combined handle_render CALL directly into the SHM
         /// slot buffer (zero-copy fast path) and finalize. Sets
         /// slot.sidecar.{request_id, sequence, operation, is_mutation}
         /// and slot.msg, transitions to .handle_pending. Updates
-        /// server-level mutation watermark when appropriate.
+        /// Takes the mutation turn for a mutation: the caller has
+        /// checked that it is free.
         fn send_combined_for_slot(
             server: *Server,
             slot: *PipelineSlot,
@@ -926,6 +972,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!slot.sidecar.route_requested);
             // A worker completion has no request to route.
             if (slot.connection == null) assert(route == null);
+            // Whatever rows the caller read for a mutation, it read
+            // them with the turn free.
+            if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
 
             const sd = @import("../sidecar_dispatch.zig");
             if (!server.shm_bus.ready) return false;
@@ -956,12 +1005,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;
             slot.sidecar.is_mutation = msg.operation.is_mutation();
-            if (slot.sidecar.is_mutation) {
-                server.sidecar_pending_mutation_count += 1;
-                if (slot.sidecar.sequence < server.sidecar_lowest_pending_mutation_seq) {
-                    server.sidecar_lowest_pending_mutation_seq = slot.sidecar.sequence;
-                }
-            }
+            if (slot.sidecar.is_mutation) server.mutation_turn = slot_idx;
             slot.stage = .handle_pending;
             server.tracer.start(.{ .pipeline_stage = .{
                 .stage = .handle_pending,
@@ -1641,12 +1685,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .op = @intFromEnum(slot.sidecar.operation),
             } });
             // Give back what the guessed operation took: its place in
-            // the mutation order, and the request state built for it.
+            // the mutation turn, and the request state built for it.
             if (slot.sidecar.is_mutation) {
-                assert(server.sidecar_pending_mutation_count > 0);
-                server.sidecar_pending_mutation_count -= 1;
+                assert(server.mutation_turn.? == server.slot_index(slot));
+                server.mutation_turn = null;
                 slot.sidecar.is_mutation = false;
-                server.recompute_sidecar_lowest_pending_mutation();
             }
             slot.sidecar.route_requested = false;
             slot.sidecar.operation = .root;
@@ -1701,6 +1744,86 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: head and tail are either both set or both null.
             assert(server.suspended_head != null);
             assert(server.suspended_tail != null);
+        }
+
+        /// Queue a connection whose request is a mutation behind the
+        /// mutation in flight. It holds no slot while it waits;
+        /// `resume_mutation_waiter` re-dispatches it, oldest first.
+        fn mutation_wait(server: *Server, conn: *Connection) void {
+            assert(conn.state == .ready);
+            assert(server.mutation_turn != null);
+            // Dispatched from one queue or the other, or fresh: never
+            // while still linked.
+            assert(conn.active_next == null);
+            assert(server.mutation_waiting_tail != conn);
+            assert(server.suspended_tail != conn);
+            log.mark.debug("mutation turn: connection waits fd={d}", .{conn.fd});
+
+            if (server.mutation_waiting_tail) |tail| {
+                tail.active_next = conn;
+            } else {
+                server.mutation_waiting_head = conn;
+            }
+            server.mutation_waiting_tail = conn;
+        }
+
+        /// The slot that has waited longest for the mutation turn, if
+        /// any. Between dispatches a slot is in `.execute_route_prefetch`
+        /// only while it waits: the stage otherwise ends in the
+        /// dispatch that began it.
+        fn mutation_waiting_slot(server: *Server) ?*PipelineSlot {
+            assert(!server.commit_dispatch_entered);
+            var oldest: ?*PipelineSlot = null;
+            for (&server.pipeline_slots) |*slot| {
+                if (slot.stage != .execute_route_prefetch) continue;
+                assert(slot.sidecar.is_mutation);
+                if (oldest == null or slot.sidecar.sequence < oldest.?.sidecar.sequence) {
+                    oldest = slot;
+                }
+            }
+            return oldest;
+        }
+
+        /// If the mutation turn is free, give it to the next mutation:
+        /// a worker completion, then a slot that already has its
+        /// route result (it reached the sidecar before any connection
+        /// still queued), then the queue, in order.
+        ///
+        /// A completion is only looked for on a poll, and here the
+        /// turn passes from one waiter to the next without ever being
+        /// seen free on a poll, so completions go first or they would
+        /// wait for as long as requests keep coming. They cannot hold
+        /// requests up for long in turn: each completes a dispatch
+        /// that an earlier committed request made.
+        fn resume_mutation_waiter(server: *Server) void {
+            assert(!server.commit_dispatch_entered);
+            assert((server.mutation_waiting_head == null) ==
+                (server.mutation_waiting_tail == null));
+            if (server.mutation_turn != null) return;
+
+            if (server.sidecar_bus_wired) {
+                server.process_worker_completions();
+                if (server.mutation_turn != null) return;
+            }
+
+            if (server.mutation_waiting_slot()) |slot| {
+                server.commit_dispatch_resume(slot);
+                return;
+            }
+            // Bounded by the queue: each pass takes one connection
+            // off it, and a connection is only put back with the turn
+            // taken. A re-dispatched request may leave the turn free
+            // (no slot for it, or its route no longer says mutation).
+            while (server.mutation_turn == null) {
+                const conn = server.mutation_waiting_head orelse return;
+                server.mutation_waiting_head = conn.active_next;
+                if (server.mutation_waiting_head == null) server.mutation_waiting_tail = null;
+                conn.active_next = null;
+                // Nothing closes a connection that waits with a
+                // complete request: it is neither reading nor sending.
+                assert(conn.state == .ready);
+                server.try_dispatch(conn);
+            }
         }
 
         /// Drain suspended connections — called when a pipeline slot
@@ -1854,6 +1977,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // suspend connections after pipeline_reset, so they need a tick-
             // driven retry. Cost is O(pipeline_slots_max) per tick, not O(N
             // connections) — bounded by the slot array scan in try_dispatch.
+            // A slot reset outside a dispatch (its connection closed)
+            // gives the mutation turn back with no drain following.
+            server.resume_mutation_waiter();
             if (server.suspended_head != null) server.resume_suspended();
             if (server.sidecar_bus_wired) {
                 server.timeout_sidecar_response();
@@ -2061,6 +2187,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (0..12) |_| {
                 const advance = switch (slot.stage) {
                     // Cross-tick stall states — exit, await resume.
+                    // (`.execute_route_prefetch` stalls too, when it
+                    // finds the mutation turn taken: its helper
+                    // returns false with the stage unchanged.)
                     .idle,
                     .handle_pending,
                     .route_prefetch_pending,
@@ -2103,7 +2232,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// across successive top-level dispatches, not via recursion.
         fn drain_suspended_after_dispatch(server: *Server) void {
             assert(!server.commit_dispatch_entered);
+            // The dispatch that just ended may have given the mutation
+            // turn back.
+            server.resume_mutation_waiter();
             const conn = server.suspended_head orelse return;
+            // The mutation woken above may have taken the freed slot.
+            // Popping without one would send this connection to the
+            // back of the queue.
+            if (server.acquire_idle_slot() == null) return;
             server.suspended_head = conn.active_next;
             if (server.suspended_head == null) server.suspended_tail = null;
             conn.active_next = null;
@@ -2177,6 +2313,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const handler = &server.handlers[idx];
             const msg = slot.msg.?;
 
+            if (msg.operation.is_mutation()) {
+                if (server.mutation_turn) |holder| {
+                    if (holder != idx) {
+                        // A sidecar mutation or a worker completion is
+                        // between its rows and its writes. Nothing has
+                        // been read for this one yet: give the slot
+                        // back and wait.
+                        server.tracer.cancel_slot(idx);
+                        const waiting_conn = slot.connection.?;
+                        server.pipeline_reset(slot);
+                        server.mutation_wait(waiting_conn);
+                        return false;
+                    }
+                } else {
+                    server.mutation_turn = idx;
+                }
+            }
+
             if (slot.identity == null) {
                 slot.identity = sm.resolve_credential(msg);
             }
@@ -2234,6 +2388,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.pipeline_resp == null);
 
             const is_mutation = msg.operation.is_mutation();
+            // Pair: `commit_prefetch` took the turn before reading.
+            if (is_mutation) assert(server.mutation_turn.? == idx);
             if (is_mutation) {
                 // Lock is always free here. Acquire/release are
                 // bracketed within commit_handle and
@@ -2712,36 +2868,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;
             slot.sidecar.is_mutation = op.is_mutation();
-            if (slot.sidecar.is_mutation) {
-                server.sidecar_pending_mutation_count += 1;
-                if (slot.sidecar.sequence < server.sidecar_lowest_pending_mutation_seq) {
-                    server.sidecar_lowest_pending_mutation_seq = slot.sidecar.sequence;
-                }
-            }
             return true;
-        }
-
-        /// Recompute server.sidecar_lowest_pending_mutation_seq across
-        /// all pipeline slots in mutation-pending stages. Called after
-        /// a mutation slot's stage transitions out of pending or
-        /// after slot reset on error/disconnect. Mirrors today's
-        /// SidecarDispatch.recompute_lowest_pending_mutation but
-        /// iterates pipeline_slots.
-        fn recompute_sidecar_lowest_pending_mutation(server: *Server) void {
-            var lowest: u32 = std.math.maxInt(u32);
-            for (&server.pipeline_slots) |*s| {
-                switch (s.stage) {
-                    .handle_pending,
-                    .route_prefetch_pending,
-                    .execute_route_prefetch,
-                    .execute_writes,
-                    => {},
-                    else => continue,
-                }
-                if (!s.sidecar.is_mutation) continue;
-                if (s.sidecar.sequence < lowest) lowest = s.sidecar.sequence;
-            }
-            server.sidecar_lowest_pending_mutation_seq = lowest;
         }
 
         // =============================================================
@@ -2781,6 +2908,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.handle_lock == null);
 
             const idx = server.slot_index(slot);
+            // Pair: the rows these writes were computed from were read
+            // with the turn held, and it has been held since.
+            if (slot.sidecar.is_mutation) assert(server.mutation_turn.? == idx);
             server.handle_lock = idx;
 
             const sm = server.state_machine;
@@ -2809,18 +2939,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pending_index.resolve(slot.sidecar.worker_completes_op, .completed);
             }
             server.handle_lock = null;
-
-            // Mirror SidecarDispatch.write_committed: bump committed seq
-            // + decrement pending count + recompute watermark.
-            if (slot.sidecar.is_mutation) {
-                server.sidecar_last_committed_mutation_seq = @max(
-                    server.sidecar_last_committed_mutation_seq,
-                    slot.sidecar.sequence,
-                );
-                assert(server.sidecar_pending_mutation_count > 0);
-                server.sidecar_pending_mutation_count -= 1;
-                server.recompute_sidecar_lowest_pending_mutation();
-            }
 
             // Transition .execute_writes → .render.
             server.tracer.stop(.{ .pipeline_stage = .{
@@ -2960,6 +3078,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.sidecar_bus_wired);
             assert(slot.stage == .execute_route_prefetch);
             assert(slot.msg != null);
+            if (slot.sidecar.is_mutation) {
+                const idx = server.slot_index(slot);
+                if (server.mutation_turn) |holder| {
+                    // Another mutation is between its rows and its
+                    // writes. Stay in this stage with the slot;
+                    // `resume_mutation_waiter` re-enters when the turn
+                    // is free.
+                    assert(holder != idx);
+                    log.mark.debug(
+                        "mutation turn: slot waits, slot={d} holder={d}",
+                        .{ idx, holder },
+                    );
+                    return false;
+                }
+                server.mutation_turn = idx;
+            }
             const data = slot.sidecar.route_buf[0..slot.sidecar.route_len];
 
             const sd = @import("../sidecar_dispatch.zig");
@@ -3078,7 +3212,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         };
 
         /// Give up on a slot's request: answer the client, release the
-        /// slot's place in the mutation order, reset the slot.
+        /// slot's mutation turn if it has it, reset the slot.
         fn cancel_slot(
             server: *Server,
             slot: *PipelineSlot,
@@ -3097,21 +3231,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // an idle slot has no work to cancel, so a call here is
             // either a double-cancel or a logic error in the caller.
             assert(slot.stage != .idle);
-            // Mutation watermark cleanup if slot was a mutation.
-            if (slot.sidecar.is_mutation) {
-                switch (slot.stage) {
-                    .handle_pending,
-                    .route_prefetch_pending,
-                    .execute_route_prefetch,
-                    .execute_writes,
-                    => {
-                        assert(server.sidecar_pending_mutation_count > 0);
-                        server.sidecar_pending_mutation_count -= 1;
-                        server.recompute_sidecar_lowest_pending_mutation();
-                    },
-                    else => {},
-                }
-            }
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     conn.keep_alive = false;
@@ -3217,6 +3336,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Lock is always free at reset time (acquire/release are
             // bracketed within commit_handle / commit_execute_writes).
             assert(server.handle_lock == null);
+            // The one place the turn is given back, but for a dropped
+            // guess (`shm_on_rerouted`): written or abandoned, this
+            // slot's mutation is over. Whoever reset the slot wakes
+            // the next (`drain_suspended_after_dispatch`, or `tick`).
+            if (server.mutation_turn == idx) server.mutation_turn = null;
             server.handlers[idx].reset_handler_state();
             // slot.reset() clears slot.channel, which ends the slot's
             // binding to its sidecar — see `ready_channel` and
@@ -3489,6 +3613,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const channel = server.ready_channel() orelse return;
                 assert(slot.stage == .idle);
                 assert(slot.channel == null);
+                // A completion writes, so it takes the mutation turn
+                // like any mutation, and is likewise retried.
+                if (completion_op.is_mutation() and server.mutation_turn != null) return;
 
                 // Build synthetic message with worker result as body.
                 var msg = std.mem.zeroes(msg_mod.Message);
@@ -3661,6 +3788,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             // Concurrent pipeline: active_slots can be up to pipeline_slots_max.
             assert(active_slots <= pipeline_slots_max);
+
+            // The mutation turn is held by a slot with a request in it,
+            // and a sidecar mutation past its prefetch holds it.
+            if (server.mutation_turn) |holder| {
+                assert(holder < pipeline_slots_max);
+                assert(server.pipeline_slots[holder].stage != .idle);
+            }
+            for (&server.pipeline_slots, 0..) |*slot, slot_idx| {
+                if (!slot.sidecar.is_mutation) continue;
+                switch (slot.stage) {
+                    .handle_pending, .execute_writes => {
+                        assert(server.mutation_turn.? == slot_idx);
+                    },
+                    else => {},
+                }
+            }
+            assert((server.mutation_waiting_head == null) ==
+                (server.mutation_waiting_tail == null));
 
             // handle_lock must be null after tick — .handle is synchronous,
             // acquired and released within the same tick. If the lock is

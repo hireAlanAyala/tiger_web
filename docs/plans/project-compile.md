@@ -611,16 +611,20 @@ ships that a later step is known to replace.
         never accepted. 127 connections: no timeouts, 41k–52k req/s.
         What a client beyond the limit should see (wait, or be
         refused) is an open question for the owner, below.
-      - [ ] **Two requests in flight lose each other's writes.**
+      - [x] **Two requests in flight lost each other's writes.**
         2,000 concurrent `transfer_inventory` requests of 1 were all
         answered "Transferred"; the target gained 500 (four slots).
         Each request's rows are read before the sidecar is called and
         its writes are computed from them, so a second request that
-        read before the first one wrote overwrites it. Reachable with
+        read before the first one wrote overwrote it. Reachable with
         one sidecar since "A sidecar serves every pipeline slot at
-        once" above; with several sidecars before that. Zig handlers
-        are not affected: they read and write in one step. Next, test
-        first.
+        once" above; with several sidecars before that. Now one
+        mutation at a time is between its rows and its writes; reads
+        still use every slot (`docs/internal/decision-mutation-turn.md`).
+        142,000 transfers over the measuring runs, all applied.
+        64 connections, req/s: transfers 41k → 30k, a create 72k →
+        52k, reads unchanged (58k–70k). The numbers before were for
+        wrong answers.
       - A new connection is accepted on the next tick, so a client
         that does not keep its connection open waits 5 ms on average
         (100 req/s on one such connection). Same before and after the

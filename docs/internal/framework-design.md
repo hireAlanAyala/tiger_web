@@ -254,19 +254,14 @@ field references (`product.name`) resolve to the Zig memory representation
 
 ## Deterministic ordering
 
-The framework assigns a monotonic sequence number to each operation. The sidecar
-returns the sequence number with its result. The framework applies results in
-sequence order, regardless of the order the sidecar returns them.
+Reads run in every free pipeline slot at once. Mutations go one at a
+time: a mutation's rows are not read until the one before it has
+committed its writes, because the handler computes its writes from
+those rows. See `decision-mutation-turn.md`.
 
-```
-Framework sends:    seq=1 create_product, seq=2 update_order, seq=3 delete_product
-Sidecar returns:    seq=3 result, seq=1 result, seq=2 result
-Framework applies:  seq=1 apply, seq=2 apply, seq=3 apply
-```
-
-The sidecar can process requests concurrently, in parallel, in any order. The
-determinism lives in the framework's applier, not the sidecar's compute. This
-is the same pattern as TigerBeetle's client protocol.
+So the order writes are applied in is the order the framework gave out
+the turn, whatever the sidecar does in between. The determinism lives
+in the framework's dispatch, not in the sidecar's compute.
 
 ## Error handling split
 

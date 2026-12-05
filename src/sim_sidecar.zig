@@ -369,6 +369,8 @@ const SimSidecar = struct {
         const op: message.Operation =
             if (method == .post and std.mem.eql(u8, path_only, "/products"))
                 .create_product
+            else if (std.mem.eql(u8, path_only, "/path-forcing-2rt-mutation"))
+                .create_product
             else
                 .list_products;
 
@@ -1251,7 +1253,7 @@ test "1-RT: the named operation's route declines, another's accepts → rerouted
 
     // The guess gave back its place in the mutation order, while the
     // request is still in flight as a read.
-    try std.testing.expectEqual(@as(u32, 0), h.server.sidecar_pending_mutation_count);
+    try std.testing.expect(h.server.mutation_turn == null);
 
     const refused = marks.check("sidecar: read operation");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -1262,7 +1264,7 @@ test "1-RT: the named operation's route declines, another's accepts → rerouted
     // route section, as after route_prefetch.
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expect(h.sidecar.route_seen == null);
-    try std.testing.expectEqual(@as(u32, 0), h.server.sidecar_pending_mutation_count);
+    try std.testing.expect(h.server.mutation_turn == null);
     for (&h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
     }
@@ -1347,7 +1349,7 @@ test "1-RT: a request the handler's route declines is answered as unmapped" {
     try std.testing.expectEqualStrings("invalid request\n", resp.body);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
 
-    try std.testing.expectEqual(@as(u32, 0), h.server.sidecar_pending_mutation_count);
+    try std.testing.expect(h.server.mutation_turn == null);
     for (&h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
     }
@@ -1608,6 +1610,172 @@ fn two_slots_handle_pending(h: *TestHarness) bool {
         if (slot.stage != .handle_pending) return false;
     }
     return true;
+}
+
+fn slots_in_stage(h: *TestHarness, stage: anytype) u32 {
+    var count: u32 = 0;
+    for (&h.server.pipeline_slots) |*slot| {
+        if (slot.stage == stage) count += 1;
+    }
+    return count;
+}
+
+fn one_slot_handle_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .handle_pending) == 1;
+}
+
+/// Tick the server alone: the sidecar answers nothing meanwhile.
+fn run_server_ticks(h: *TestHarness, ticks: u32) void {
+    for (0..ticks) |_| {
+        h.server.tick();
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+    }
+}
+
+test "mutation turn: a second mutation's rows are not read while the first is in flight" {
+    // A handler computes its writes from the rows prefetched for it.
+    // Two mutations in flight at once both read the rows as they were,
+    // and the second to commit overwrites the first: 2,000 concurrent
+    // transfers of 1 were all answered ok and 500 were applied
+    // (four slots, measured 2026-12-04).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    assert(message.Operation.update_product.is_mutation());
+    const mark = marks.check("mutation turn: connection waits");
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.io.inject_put(
+        TestHarness.http_slot_b,
+        "/products/bbccddee22334455bbccddee22334455",
+        "{\"name\":\"B\"}",
+    );
+
+    // The sidecar is not ticked. One mutation goes out; the other
+    // waits without a slot, however long the first takes.
+    h.run_server_until(one_slot_handle_pending);
+    run_server_ticks(&h, 20);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .handle_pending));
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
+    try std.testing.expect(h.server.mutation_turn != null);
+
+    // The first one's answer is what lets the second go.
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.server.mutation_turn == null);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
+}
+
+test "mutation turn: a read does not wait for a mutation in flight" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.run_server_until(one_slot_handle_pending);
+    try std.testing.expect(h.server.mutation_turn != null);
+
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
+fn two_slots_route_prefetch_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .route_prefetch_pending) == 2;
+}
+
+fn one_slot_waits_for_the_turn(h: *TestHarness) bool {
+    return slots_in_stage(h, .handle_pending) == 1 and
+        slots_in_stage(h, .execute_route_prefetch) == 1;
+}
+
+test "mutation turn: on two round trips the second mutation waits in its slot" {
+    // The operation is only known once the sidecar has run `route`, so
+    // both requests hold a slot by then. The one that finds the turn
+    // taken keeps its slot and runs its queries when the turn is free.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    const mark = marks.check("mutation turn: slot waits");
+    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt-mutation", "{\"name\":\"A\"}");
+    h.io.inject_post(TestHarness.http_slot_b, "/path-forcing-2rt-mutation", "{\"name\":\"B\"}");
+    h.run_server_until(two_slots_route_prefetch_pending);
+    try std.testing.expect(h.server.mutation_turn == null);
+
+    // The sidecar answers both route CALLs, then nothing more.
+    h.sidecar.tick();
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    h.run_server_until(one_slot_waits_for_the_turn);
+    run_server_ticks(&h, 20);
+    try mark.expect_hit();
+    try std.testing.expect(one_slot_waits_for_the_turn(&h));
+
+    // The request that reached the sidecar first has the turn.
+    const holder = &h.server.pipeline_slots[h.server.mutation_turn.?];
+    try std.testing.expect(holder.stage == .handle_pending);
+    for (&h.server.pipeline_slots) |*slot| {
+        if (slot != holder) try std.testing.expect(holder.sidecar.sequence < slot.sidecar.sequence);
+    }
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 4), h.sidecar.calls_processed);
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
+test "mutation turn: the sidecar closing answers the mutation in flight and the one waiting" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.io.inject_put(
+        TestHarness.http_slot_b,
+        "/products/bbccddee22334455bbccddee22334455",
+        "{\"name\":\"B\"}",
+    );
+    h.run_server_until(one_slot_handle_pending);
+    run_server_ticks(&h, 2);
+
+    h.sidecar.disconnect();
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try std.testing.expect(h.server.mutation_turn == null);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
 }
 
 test "concurrent: the sidecar closing cancels every request in flight to it" {
@@ -2237,6 +2405,69 @@ test "worker: dispatch → worker RESULT → completion commits and releases the
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "mutation turn: a worker completion waits for the mutation in flight, then goes first" {
+    // A completion handler writes, so it must not land between another
+    // mutation's rows and its writes. And it must not wait for ever
+    // behind requests: when the turn is free it is next.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+
+    // A request whose handler dispatches the worker.
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.inject_post();
+    const dispatched = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), dispatched.status_code);
+    h.sidecar.dispatch_worker_name = null;
+    h.run_until(TestHarness.worker_in_flight);
+    h.prepare_next_request();
+    const completions_before = h.sidecar.completion_calls_processed;
+
+    // A mutation goes out and is not answered; meanwhile the worker
+    // finishes and a second mutation arrives.
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.run_server_until(one_slot_handle_pending);
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.io.inject_put(
+        TestHarness.http_slot_b,
+        "/products/bbccddee22334455bbccddee22334455",
+        "{\"name\":\"B\"}",
+    );
+    run_server_ticks(&h, 20);
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .handle_pending));
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
+    const first = &h.server.pipeline_slots[h.server.mutation_turn.?];
+    try std.testing.expectEqual(@as(u64, 0), first.sidecar.worker_completes_op);
+
+    // The sidecar answers the first mutation and nothing more. The
+    // turn goes to the completion, ahead of the queued request.
+    h.sidecar.tick();
+    h.run_server_until(completion_has_the_turn);
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .handle_pending));
+    try std.testing.expectEqual(completions_before, h.sidecar.completion_calls_processed);
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(completions_before + 1, h.sidecar.completion_calls_processed);
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
+fn completion_has_the_turn(h: *TestHarness) bool {
+    const holder = h.server.mutation_turn orelse return false;
+    const slot = &h.server.pipeline_slots[holder];
+    return slot.stage == .handle_pending and slot.sidecar.worker_completes_op != 0;
 }
 
 test "worker: a failed worker still runs its completion handler" {
