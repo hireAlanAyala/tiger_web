@@ -1161,6 +1161,7 @@ fn build_adapter_tests(
         "packages/ts/test/route_request_test.ts",
         "packages/ts/test/worker_test.ts",
         "packages/ts/test/worker_slot_test.ts",
+        "packages/ts/test/serde_params_test.ts",
         "packages/ts/test/round_trip_test.ts",
         "packages/ts/test/fuzz_test.ts",
     }) |test_file| {
