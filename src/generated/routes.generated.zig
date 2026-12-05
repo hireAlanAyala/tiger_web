@@ -12,41 +12,42 @@ pub const Route = struct {
     method: http.Method,
     pattern: []const u8,
     query_params: []const []const u8,
-    handler: type,
 };
 
 pub const routes = [_]Route{
-    .{ .operation = .add_collection_member, .method = .post, .pattern = "/collections/:id/products/:sub_id", .query_params = &.{}, .handler = @import("../handlers/add_collection_member.zig") },
-    .{ .operation = .remove_collection_member, .method = .delete, .pattern = "/collections/:id/products/:sub_id", .query_params = &.{}, .handler = @import("../handlers/remove_collection_member.zig") },
-    .{ .operation = .transfer_inventory, .method = .post, .pattern = "/products/:id/transfer-inventory/:sub_id", .query_params = &.{}, .handler = @import("../handlers/transfer_inventory.zig") },
-    .{ .operation = .cancel_order, .method = .post, .pattern = "/orders/:id/cancel", .query_params = &.{}, .handler = @import("../handlers/cancel_order.zig") },
-    .{ .operation = .complete_order, .method = .post, .pattern = "/orders/:id/complete", .query_params = &.{}, .handler = @import("../handlers/complete_order.zig") },
-    .{ .operation = .get_product_inventory, .method = .get, .pattern = "/products/:id/inventory", .query_params = &.{}, .handler = @import("../handlers/get_product_inventory.zig") },
-    .{ .operation = .request_login_code, .method = .post, .pattern = "/login/code", .query_params = &.{}, .handler = @import("../handlers/request_login_code.zig") },
-    .{ .operation = .verify_login_code, .method = .post, .pattern = "/login/verify", .query_params = &.{}, .handler = @import("../handlers/verify_login_code.zig") },
-    .{ .operation = .delete_collection, .method = .delete, .pattern = "/collections/:id", .query_params = &.{}, .handler = @import("../handlers/delete_collection.zig") },
-    .{ .operation = .delete_product, .method = .delete, .pattern = "/products/:id", .query_params = &.{}, .handler = @import("../handlers/delete_product.zig") },
-    .{ .operation = .get_collection, .method = .get, .pattern = "/collections/:id", .query_params = &.{}, .handler = @import("../handlers/get_collection.zig") },
-    .{ .operation = .get_order, .method = .get, .pattern = "/orders/:id", .query_params = &.{}, .handler = @import("../handlers/get_order.zig") },
-    .{ .operation = .get_product, .method = .get, .pattern = "/products/:id", .query_params = &.{}, .handler = @import("../handlers/get_product.zig") },
-    .{ .operation = .update_product, .method = .put, .pattern = "/products/:id", .query_params = &.{}, .handler = @import("../handlers/update_product.zig") },
-    .{ .operation = .create_collection, .method = .post, .pattern = "/collections", .query_params = &.{}, .handler = @import("../handlers/create_collection.zig") },
-    .{ .operation = .create_order, .method = .post, .pattern = "/orders", .query_params = &.{}, .handler = @import("../handlers/create_order.zig") },
-    .{ .operation = .create_product, .method = .post, .pattern = "/products", .query_params = &.{}, .handler = @import("../handlers/create_product.zig") },
-    .{ .operation = .list_collections, .method = .get, .pattern = "/collections", .query_params = &.{"cursor"}, .handler = @import("../handlers/list_collections.zig") },
-    .{ .operation = .list_orders, .method = .get, .pattern = "/orders", .query_params = &.{"cursor"}, .handler = @import("../handlers/list_orders.zig") },
-    .{ .operation = .list_products, .method = .get, .pattern = "/products", .query_params = &.{ "q", "cursor" }, .handler = @import("../handlers/list_products.zig") },
-    .{ .operation = .logout, .method = .post, .pattern = "/logout", .query_params = &.{}, .handler = @import("../handlers/logout.zig") },
-    .{ .operation = .page_load_login, .method = .get, .pattern = "/login", .query_params = &.{}, .handler = @import("../handlers/page_load_login.zig") },
-    .{ .operation = .search_products, .method = .get, .pattern = "/products", .query_params = &.{"q"}, .handler = @import("../handlers/search_products.zig") },
-    .{ .operation = .page_load_dashboard, .method = .get, .pattern = "/", .query_params = &.{}, .handler = @import("../handlers/page_load_dashboard.zig") },
+    .{ .operation = .add_collection_member, .method = .post, .pattern = "/collections/:id/products/:sub_id", .query_params = &.{} },
+    .{ .operation = .remove_collection_member, .method = .delete, .pattern = "/collections/:id/products/:sub_id", .query_params = &.{} },
+    .{ .operation = .transfer_inventory, .method = .post, .pattern = "/products/:id/transfer-inventory/:sub_id", .query_params = &.{} },
+    .{ .operation = .cancel_order, .method = .post, .pattern = "/orders/:id/cancel", .query_params = &.{} },
+    .{ .operation = .complete_order, .method = .post, .pattern = "/orders/:id/complete", .query_params = &.{} },
+    .{ .operation = .get_product_inventory, .method = .get, .pattern = "/products/:id/inventory", .query_params = &.{} },
+    .{ .operation = .request_login_code, .method = .post, .pattern = "/login/code", .query_params = &.{} },
+    .{ .operation = .verify_login_code, .method = .post, .pattern = "/login/verify", .query_params = &.{} },
+    .{ .operation = .delete_collection, .method = .delete, .pattern = "/collections/:id", .query_params = &.{} },
+    .{ .operation = .delete_product, .method = .delete, .pattern = "/products/:id", .query_params = &.{} },
+    .{ .operation = .get_collection, .method = .get, .pattern = "/collections/:id", .query_params = &.{} },
+    .{ .operation = .get_order, .method = .get, .pattern = "/orders/:id", .query_params = &.{} },
+    .{ .operation = .get_product, .method = .get, .pattern = "/products/:id", .query_params = &.{} },
+    .{ .operation = .update_product, .method = .put, .pattern = "/products/:id", .query_params = &.{} },
+    .{ .operation = .create_collection, .method = .post, .pattern = "/collections", .query_params = &.{} },
+    .{ .operation = .create_order, .method = .post, .pattern = "/orders", .query_params = &.{} },
+    .{ .operation = .create_product, .method = .post, .pattern = "/products", .query_params = &.{} },
+    .{ .operation = .list_collections, .method = .get, .pattern = "/collections", .query_params = &.{"cursor"} },
+    .{ .operation = .list_orders, .method = .get, .pattern = "/orders", .query_params = &.{"cursor"} },
+    .{ .operation = .list_products, .method = .get, .pattern = "/products", .query_params = &.{ "q", "cursor" } },
+    .{ .operation = .logout, .method = .post, .pattern = "/logout", .query_params = &.{} },
+    .{ .operation = .page_load_login, .method = .get, .pattern = "/login", .query_params = &.{} },
+    .{ .operation = .search_products, .method = .get, .pattern = "/products", .query_params = &.{"q"} },
+    .{ .operation = .page_load_dashboard, .method = .get, .pattern = "/", .query_params = &.{} },
 };
 
 // Comptime assertions — validate routes that exist.
-// Exhaustiveness (every operation has a route) is NOT checked here —
-// sidecar operations have no native routes and go through 2-RT.
-// The scanner validates exhaustiveness at build time.
+// Exhaustiveness (every operation has a route) is NOT checked here:
+// worker operations have none. The scanner validates it.
 comptime {
+    // Each route costs a bounded number of branches below; the default
+    // budget runs out near 120 routes.
+    @setEvalBranchQuota(1_000 + routes.len * 2_000);
     // Assert: path params + query params fit in RouteParams for every route.
     const parse = @import("../framework/parse.zig");
     for (routes) |r| {

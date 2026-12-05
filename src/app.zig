@@ -166,10 +166,17 @@ pub fn HandlersType(comptime StorageParam: type) type {
                             }
                         }
 
-                        if (route.handler.route(params, body)) |msg| {
-                            if (!constants.verify) return msg;
-                            assert(result == null);
-                            result = msg;
+                        // A route is data; the native handler, if the
+                        // operation has one, is found through the
+                        // dispatch table. A sidecar operation's route
+                        // function runs in the sidecar, not here.
+                        const Handler = gen_handlers.HandlerModuleType(route.operation);
+                        if (Handler != void) {
+                            if (Handler.route(params, body)) |msg| {
+                                if (!constants.verify) return msg;
+                                assert(result == null);
+                                result = msg;
+                            }
                         }
                     }
                 }

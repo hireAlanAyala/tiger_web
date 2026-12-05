@@ -2569,26 +2569,40 @@ fn emit_routes_zig(
     out_path: []const u8,
     annotations: []const Annotation,
 ) !void {
+    var buf = try render_routes_zig(allocator, annotations);
+    defer buf.deinit();
+
+    const file = try std.fs.cwd().createFile(out_path, .{});
+    defer file.close();
+
+    try file.writeAll(buf.items);
+}
+
+/// The text of routes.generated.zig.
+fn render_routes_zig(
+    allocator: std.mem.Allocator,
+    annotations: []const Annotation,
+) !std.ArrayList(u8) {
     // Collect route entries from translate-phase annotations.
     const RouteEntry = struct {
         operation: []const u8,
         method: []const u8,
         pattern: []const u8,
-        file: []const u8,
         query_params: RouteMatch.QueryParams,
     };
     var routes = std.ArrayList(RouteEntry).init(allocator);
+    defer routes.deinit();
+
     for (annotations) |ann| {
         if (ann.phase != .translate) continue;
         const rm = ann.route_match orelse continue;
-        // Only generate native Zig routes. TypeScript handlers go
-        // through the sidecar's 2-RT route_prefetch path.
-        if (!std.mem.endsWith(u8, ann.file, ".zig")) continue;
+        // A route is data for every language: the method and pattern
+        // that select an operation. Which runtime then serves the
+        // operation is the dispatch table's business, not the route's.
         try routes.append(.{
             .operation = ann.operation,
             .method = @tagName(rm.method),
             .pattern = rm.pattern,
-            .file = ann.file,
             .query_params = rm.query_params,
         });
     }
@@ -2622,6 +2636,8 @@ fn emit_routes_zig(
     std.mem.sort(RouteEntry, routes.items, {}, SortCtx.less_than);
 
     var buf = std.ArrayList(u8).init(allocator);
+    errdefer buf.deinit();
+
     const w = buf.writer();
 
     try w.writeAll(
@@ -2639,7 +2655,6 @@ fn emit_routes_zig(
         \\    method: http.Method,
         \\    pattern: []const u8,
         \\    query_params: []const []const u8,
-        \\    handler: type,
         \\};
         \\
         \\pub const routes = [_]Route{
@@ -2655,24 +2670,19 @@ fn emit_routes_zig(
             if (qi > 0) try w.writeAll(", ");
             try w.print("\"{s}\"", .{name});
         }
-        // Handler module import — relative to src/generated/ directory.
-        // route.file is repo-root-relative (e.g. "src/handlers/X.zig");
-        // strip the leading "src/" so the import resolves as "../handlers/X.zig".
-        const handler_rel = if (std.mem.startsWith(u8, route.file, "src/"))
-            route.file["src/".len..]
-        else
-            route.file;
-        try w.print("}}, .handler = @import(\"../{s}\") }},\n", .{handler_rel});
+        try w.writeAll("} },\n");
     }
 
     try w.writeAll(
         \\};
         \\
         \\// Comptime assertions — validate routes that exist.
-        \\// Exhaustiveness (every operation has a route) is NOT checked here —
-        \\// sidecar operations have no native routes and go through 2-RT.
-        \\// The scanner validates exhaustiveness at build time.
+        \\// Exhaustiveness (every operation has a route) is NOT checked here:
+        \\// worker operations have none. The scanner validates it.
         \\comptime {
+        \\    // Each route costs a bounded number of branches below; the default
+        \\    // budget runs out near 120 routes.
+        \\    @setEvalBranchQuota(1_000 + routes.len * 2_000);
         \\    // Assert: path params + query params fit in RouteParams for every route.
         \\    const parse = @import("../framework/parse.zig");
         \\    for (routes) |r| {
@@ -2706,10 +2716,7 @@ fn emit_routes_zig(
     // completion, not HTTP requests. The routes.zig comptime check uses
     // handlers.generated.zig:is_sidecar_operation to skip them automatically.
 
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-
-    try file.writeAll(buf.items);
+    return buf;
 }
 
 // DIVERGENCE NOTE (2026-05-09, substep 2.4-prep):
@@ -4459,4 +4466,41 @@ test "statuses_collect: a status that cannot be an enum field is an error" {
         error.StatusInvalid,
         statuses_collect(std.testing.allocator, &op_statuses, std.io.null_writer),
     );
+}
+
+// --- Route table ---
+
+test "routes: a TypeScript handler's route is in the table, with no handler module" {
+    var list_items = test_annotation(.translate, "list_items");
+    list_items.file = "src/list_items.ts";
+    list_items.route_match = .{
+        .method = .get,
+        .pattern = "/items",
+        .query_params = .{},
+        .line = 1,
+    };
+    var get_item = test_annotation(.translate, "get_item");
+    get_item.file = "src/handlers/get_item.zig";
+    get_item.route_match = .{
+        .method = .get,
+        .pattern = "/items/:id",
+        .query_params = .{},
+        .line = 1,
+    };
+
+    var text = try render_routes_zig(std.testing.allocator, &.{ list_items, get_item });
+    defer text.deinit();
+
+    const expect = std.testing.expect;
+    // Both languages, most specific pattern first.
+    const zig_route = std.mem.indexOf(u8, text.items, ".operation = .get_item, .method = .get, " ++
+        ".pattern = \"/items/:id\", .query_params = &.{} },") orelse return error.RouteMissing;
+    const ts_route = std.mem.indexOf(u8, text.items, ".operation = .list_items, .method = .get, " ++
+        ".pattern = \"/items\", .query_params = &.{} },") orelse return error.RouteMissing;
+    try expect(zig_route < ts_route);
+    // A route names no source file: the table is the same shape for
+    // every language.
+    try expect(std.mem.indexOf(u8, text.items, "@import(\"../handlers") == null);
+    try expect(std.mem.indexOf(u8, text.items, ".handler =") == null);
+    try expect(std.mem.indexOf(u8, text.items, "handler: type") == null);
 }

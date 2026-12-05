@@ -487,7 +487,26 @@ ships that a later step is known to replace.
     name `ok`; fixed. The reference app's list lost `invalid_code` and
     `code_expired`: nothing in `src/handlers/` returns them (the login
     stubs again).
-  - [ ] **3b. Routes for every language.**
+  - [x] **3b-1. A route is data for every language.** The table no
+    longer carries a Zig module; TypeScript handlers get entries; the
+    app finds a native handler through the dispatch table. The route
+    check has an explicit compile-time budget. No behaviour change: no
+    binary yet compiles a TypeScript project's table.
+  - [ ] **3b-2. One round trip must not skip the route function.**
+    Blocks any binary from using a TypeScript project's table. Today,
+    when the server matches a URL itself, it sends the sidecar the path
+    `:id` and the raw request body, and the handler's `route` never
+    runs. So on that path its validation (`return null`), defaults and
+    reshaping (`target_id` from `:sub_id`, `id` from the body) are
+    skipped, and `handle` sees a different `ctx` than on the
+    two-round-trip path. Most write routes in the TypeScript example
+    do one of these. Rule to implement: the sidecar runs `route` in
+    process at the start of the combined call (no extra round trip);
+    the server runs the queries itself only when the scanner can prove
+    their parameters do not depend on what `route` changed, and
+    otherwise uses two round trips. A declined route (`null`) must
+    reach the client as unmapped. Test first: one request, both paths,
+    same `ctx`.
   - [ ] **3c. Query table sized by the registry, worker list.**
   - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
     `emit_handlers_zig`.**
