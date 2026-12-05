@@ -31,6 +31,37 @@ pub const PendingDispatch = struct {
         dead = 4, // dead-dispatch entry committed
     };
 
+    /// The entry for one dispatch read from a handler's RESULT or from
+    /// the log. The only place one is made, so that a dispatch means
+    /// the same before and after a restart: `operation` is the one
+    /// that completes it (`completion_operation`). Null when the name
+    /// is not one of the project's workers.
+    pub fn init(
+        comptime Operation: type,
+        op: u64,
+        parsed: ParsedDispatch,
+        dispatched_at: i64,
+    ) ?PendingDispatch {
+        assert(op > 0);
+        assert(parsed.name.len > 0);
+        assert(parsed.name.len <= constants.worker_name_max);
+        assert(parsed.args.len <= constants.worker_args_max);
+        const operation = completion_operation(Operation, parsed.name) orelse return null;
+        var dispatch = PendingDispatch{
+            .op = op,
+            .operation = @intFromEnum(operation),
+            .name = undefined,
+            .name_len = @intCast(parsed.name.len),
+            .args = undefined,
+            .args_len = @intCast(parsed.args.len),
+            .dispatched_at = dispatched_at,
+            .state = .pending,
+        };
+        stdx.copy_disjoint(.exact, u8, dispatch.name[0..parsed.name.len], parsed.name);
+        stdx.copy_disjoint(.exact, u8, dispatch.args[0..parsed.args.len], parsed.args);
+        return dispatch;
+    }
+
     pub fn name_slice(self: *const PendingDispatch) []const u8 {
         assert(self.name_len > 0);
         assert(self.name_len <= constants.worker_name_max);
@@ -159,13 +190,27 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
 // Dispatch section parser — shared by WAL recovery and replay tool.
 // =========================================================================
 
+/// Which operation completes a dispatch: the worker's own. A worker is
+/// an operation of the project (its `[worker]` phase runs outside the
+/// server, its `[handle]` and `[render]` run when it has answered), and
+/// a dispatch names it. Null when the name is no operation, or an
+/// operation that is not a worker.
+pub fn completion_operation(comptime Operation: type, name: []const u8) ?Operation {
+    assert(name.len > 0);
+    const operation = Operation.from_string(name) orelse return null;
+    if (!operation.is_worker()) return null;
+    return operation;
+}
+
+pub const ParsedDispatch = struct {
+    name: []const u8,
+    args: []const u8,
+};
+
 /// Parse a single dispatch entry from the binary dispatch section.
 /// Returns the dispatch data and advances `pos` past it.
 /// Format: [u8 name_len][name][u16 BE args_len][args]
-pub fn parse_one_dispatch(data: []const u8, pos: *usize) ?struct {
-    name: []const u8,
-    args: []const u8,
-} {
+pub fn parse_one_dispatch(data: []const u8, pos: *usize) ?ParsedDispatch {
     if (pos.* >= data.len) return null;
 
     // name_len

@@ -354,28 +354,23 @@ pub fn WalType(comptime Operation: type) type {
                     var pos = dispatch_start;
                     for (0..hdr.dispatch_count) |_| {
                         const parsed = pd.parse_one_dispatch(body, &pos) orelse break;
-                        var dispatch = pd.PendingDispatch{
-                            .op = hdr.op,
-                            .operation = hdr.operation,
-                            .name = undefined,
-                            .name_len = @intCast(parsed.name.len),
-                            .args = undefined,
-                            .args_len = @intCast(parsed.args.len),
-                            .dispatched_at = hdr.timestamp,
-                            .state = .pending,
+                        // Read from disk, so not trusted: a server
+                        // refuses such a dispatch before it is logged,
+                        // but this log may be another project's, or
+                        // from before a worker was removed.
+                        const dispatch = pd.PendingDispatch.init(
+                            Operation,
+                            hdr.op,
+                            parsed,
+                            hdr.timestamp,
+                        ) orelse {
+                            log.warn(
+                                "recovery: op={d} dispatches '{s}', which is not a worker " ++
+                                    "of this project. Skipped: it can never complete",
+                                .{ hdr.op, parsed.name },
+                            );
+                            continue;
                         };
-                        stdx.copy_disjoint(
-                            .exact,
-                            u8,
-                            dispatch.name[0..parsed.name.len],
-                            parsed.name,
-                        );
-                        stdx.copy_disjoint(
-                            .exact,
-                            u8,
-                            dispatch.args[0..parsed.args.len],
-                            parsed.args,
-                        );
                         if (!idx.add(dispatch)) {
                             log.warn(
                                 "recovery: skipping dispatch op={d} (full or duplicate)",

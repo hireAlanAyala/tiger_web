@@ -2652,7 +2652,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var pos = header_end;
             var buf_pos: u16 = 0;
             pos += copy_writes_section_into_slot(slot, data[pos..], &buf_pos);
-            pos += copy_dispatches_section_into_slot(slot, data[pos..], &buf_pos);
+            pos += parse_dispatches_section_into_slot(slot, data[pos..], &buf_pos) orelse
+                return false;
 
             // A read operation took no write lock, opened no transaction
             // and gets no WAL entry. Writes or dispatches from one would
@@ -2759,12 +2760,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return writes_len;
         }
 
-        /// Copy dispatch section. Returns bytes consumed; advances *buf_pos.
-        fn copy_dispatches_section_into_slot(
+        /// Check and copy the dispatch section. Returns bytes consumed and
+        /// advances *buf_pos, or null (with a warning) when the section
+        /// is refused: a dispatch is logged with the request's writes
+        /// and replayed at every start until it completes, so one that
+        /// cannot be read in full or names no worker must not get that
+        /// far.
+        fn parse_dispatches_section_into_slot(
             slot: *PipelineSlot,
             dispatch_data: []const u8,
             buf_pos: *u16,
-        ) usize {
+        ) ?usize {
             if (dispatch_data.len == 0) {
                 slot.sidecar.handle_dispatch_count = 0;
                 slot.sidecar.handle_dispatches_offset = 0;
@@ -2779,18 +2785,59 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return 1;
             }
 
+            const operation = slot.sidecar.operation;
+            const count = slot.sidecar.handle_dispatch_count;
+            if (count > constants.dispatches_per_handle_max) {
+                log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers, " ++
+                    "the limit is {d}", .{
+                    @tagName(operation),
+                    count,
+                    constants.dispatches_per_handle_max,
+                });
+                return null;
+            }
+
             const pd = @import("pending_dispatch.zig");
             const body = dispatch_data[1..];
             var dpos: usize = 0;
-            for (0..slot.sidecar.handle_dispatch_count) |_| {
-                _ = pd.parse_one_dispatch(body, &dpos) orelse break;
+            for (0..count) |index| {
+                const parsed = pd.parse_one_dispatch(body, &dpos) orelse {
+                    log.mark.warn("sidecar: handle RESULT refused: dispatch {d} of {d} " ++
+                        "from .{s} is cut short or over the size limits", .{
+                        index + 1,
+                        count,
+                        @tagName(operation),
+                    });
+                    return null;
+                };
+                if (pd.completion_operation(App.Operation, parsed.name) == null) {
+                    log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++
+                        "which names no worker of this project", .{
+                        @tagName(operation),
+                        parsed.name,
+                    });
+                    return null;
+                }
             }
 
             const handle_buf = &slot.sidecar.handle_buf;
             const buf_start: usize = buf_pos.*;
             assert(buf_start <= handle_buf.len);
             const dispatches_len = dpos;
-            const dcopy_len = @min(dispatches_len, handle_buf.len - buf_start);
+            // The buffer holds the largest write section and the largest
+            // dispatch section together (`handle_result_max`), but what
+            // came before this section is the sidecar's too, and may
+            // have been over its limit.
+            if (dispatches_len > handle_buf.len - buf_start) {
+                log.mark.warn("sidecar: handle RESULT refused: the dispatches from .{s} " ++
+                    "do not fit after its writes ({d} bytes left, {d} needed)", .{
+                    @tagName(operation),
+                    handle_buf.len - buf_start,
+                    dispatches_len,
+                });
+                return null;
+            }
+            const dcopy_len = dispatches_len;
             stdx.copy_disjoint(
                 .exact,
                 u8,
@@ -3087,27 +3134,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const dispatches = slot.sidecar.handle_dispatches();
             var dpos: usize = 0;
             for (0..slot.sidecar.handle_dispatch_count) |_| {
-                const parsed = pd.parse_one_dispatch(dispatches, &dpos) orelse break;
-                const Operation = App.Operation;
-                const worker_op = Operation.from_string(parsed.name) orelse {
-                    log.warn(
-                        "unknown worker operation '{s}', dropping dispatch",
-                        .{parsed.name},
-                    );
-                    continue;
-                };
-                var dispatch = pd.PendingDispatch{
-                    .op = wal_op,
-                    .operation = @intFromEnum(worker_op),
-                    .name = undefined,
-                    .name_len = @intCast(parsed.name.len),
-                    .args = undefined,
-                    .args_len = @intCast(parsed.args.len),
-                    .dispatched_at = server.state_machine.now,
-                    .state = .pending,
-                };
-                stdx.copy_disjoint(.exact, u8, dispatch.name[0..parsed.name.len], parsed.name);
-                stdx.copy_disjoint(.exact, u8, dispatch.args[0..parsed.args.len], parsed.args);
+                // Pair: every dispatch was parsed and its name checked
+                // when the RESULT arrived
+                // (`parse_dispatches_section_into_slot`).
+                const parsed = pd.parse_one_dispatch(dispatches, &dpos).?;
+                const dispatch = pd.PendingDispatch.init(
+                    App.Operation,
+                    wal_op,
+                    parsed,
+                    server.state_machine.now,
+                ).?;
                 if (!server.pending_index.add(dispatch)) {
                     log.warn(
                         "pending index full or duplicate, dropping dispatch op={d}",

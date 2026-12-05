@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const message = @import("project").message;
 const constants = @import("framework/constants.zig");
 const wal_mod = @import("framework/wal.zig");
 const Storage = @import("app.zig").Storage;
@@ -18,7 +17,39 @@ const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
 
-const Wal = wal_mod.WalType(message.Operation);
+const Wal = wal_mod.WalType(Operation);
+
+/// The log takes any project's operations. These are the fuzzer's own:
+/// operations that write (and may dispatch), and the one worker their
+/// dispatches name.
+const Operation = enum(u8) {
+    root = 0,
+    write_a = 1,
+    write_b = 2,
+    write_c = 3,
+    fuzz_worker = 4,
+
+    pub fn from_string(name: []const u8) ?Operation {
+        return std.meta.stringToEnum(Operation, name);
+    }
+
+    pub fn is_mutation(operation: Operation) bool {
+        return operation != .root;
+    }
+
+    pub fn is_worker(operation: Operation) bool {
+        return operation == .fuzz_worker;
+    }
+};
+
+/// A dispatch that names no worker. A server refuses one before it is
+/// logged, but recovery reads from disk and must skip it.
+const name_no_worker = "write_a";
+
+comptime {
+    assert(Operation.from_string(name_no_worker).? == .write_a);
+    assert(!Operation.write_a.is_worker());
+}
 
 const log = std.log.scoped(.fuzz);
 
@@ -111,9 +142,10 @@ fn phase_1_write_entries(
     var pending_count: usize = 0;
 
     for (0..events_max) |i| {
-        const op = prng.enum_uniform(message.Operation);
+        const op = prng.enum_uniform(Operation);
         if (op == .root) continue;
-        if (!op.is_mutation()) continue;
+        if (op.is_worker()) continue;
+        assert(op.is_mutation());
 
         var write_buf: [256]u8 = undefined;
         const wpos = build_write_payload(&write_buf, i);
@@ -125,8 +157,13 @@ fn phase_1_write_entries(
             // Dispatch entry — only if recovery can also represent it
             // (PendingIndex capped at the same value), or model loses
             // entries the WAL retains and equivalence breaks.
+            const names_worker = !prng.chance(PRNG.ratio(1, 10));
             var dispatch_buf: [128]u8 = undefined;
-            const dpos = build_dispatch_payload(prng, &dispatch_buf);
+            const dpos = build_dispatch_payload(
+                prng,
+                &dispatch_buf,
+                if (names_worker) @tagName(Operation.fuzz_worker) else name_no_worker,
+            );
             wal.append_writes(
                 op,
                 @intCast(i),
@@ -136,12 +173,16 @@ fn phase_1_write_entries(
                 1,
                 &scratch,
             );
-            pending_ops[pending_count] = wal.op - 1;
-            pending_count += 1;
+            // Recovery skips a dispatch that names no worker, so the
+            // model never holds it.
+            if (names_worker) {
+                pending_ops[pending_count] = wal.op - 1;
+                pending_count += 1;
+            }
         } else if (roll < 90 and pending_count > 0) {
             const idx = prng.range_inclusive(usize, 0, pending_count - 1);
             wal.append_completion(
-                op,
+                .fuzz_worker,
                 @intCast(i),
                 write_buf[0..wpos],
                 1,
@@ -151,7 +192,7 @@ fn phase_1_write_entries(
             swap_remove(&pending_ops, &pending_count, idx);
         } else if (pending_count > 0) {
             const idx = prng.range_inclusive(usize, 0, pending_count - 1);
-            wal.append_dead_dispatch(op, @intCast(i), pending_ops[idx], &scratch);
+            wal.append_dead_dispatch(.fuzz_worker, @intCast(i), pending_ops[idx], &scratch);
             swap_remove(&pending_ops, &pending_count, idx);
         } else {
             wal.append_writes(op, @intCast(i), write_buf[0..wpos], 1, "", 0, &scratch);
@@ -194,11 +235,10 @@ fn build_write_payload(buf: *[256]u8, i: usize) usize {
     return wpos;
 }
 
-/// Build a dispatch payload: name_len + "fuzz_worker" + args_len +
-/// args_len bytes of random data. Returns total bytes written.
-fn build_dispatch_payload(prng: *PRNG, buf: *[128]u8) usize {
+/// Build a dispatch payload: name_len + name + args_len + args_len
+/// bytes of random data. Returns total bytes written.
+fn build_dispatch_payload(prng: *PRNG, buf: *[128]u8, name: []const u8) usize {
     var dpos: usize = 0;
-    const name = "fuzz_worker";
     buf[dpos] = @intCast(name.len);
     dpos += 1;
     stdx.copy_disjoint(.exact, u8, buf[dpos..][0..name.len], name);
@@ -435,6 +475,9 @@ fn assert_pending_matches_model(pending: *const Wal.PendingIndex, expected: Expe
         // Payload-shape sanity. Phase 1's generator is the only writer,
         // so any drift from these constants is parser corruption.
         assert(std.mem.eql(u8, e.name_slice(), "fuzz_worker"));
+        // The operation that completes it is the worker's, whichever
+        // operation's entry dispatched it.
+        assert(e.operation == @intFromEnum(Operation.fuzz_worker));
         assert(e.args_len <= 32);
     }
 }

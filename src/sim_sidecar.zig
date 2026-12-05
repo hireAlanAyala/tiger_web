@@ -637,23 +637,30 @@ const TestHarness = struct {
 
     fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
         h.allocator = std.testing.allocator;
-        var seed_prng = PRNG.from_seed_testing();
-        h.io = SimIO.init(seed_prng.int(u64));
         h.storage = try Storage.init(":memory:");
         h.storage.script_execute(project_schema);
+        h.post_count = 0;
+        h.wal = null;
+        // A stale file from a crashed run would be recovered as state.
+        if (options.wal) std.posix.unlink(wal_path) catch {};
+        try h.server_start(options.wal);
+        assert(h.server.pending_index.len == 0);
+    }
+
+    /// Start a server on the harness's database, and on its log when
+    /// `wal` is set: whatever the log holds is recovered, as at any
+    /// start.
+    fn server_start(h: *TestHarness, wal: bool) !void {
+        var seed_prng = PRNG.from_seed_testing();
+        h.io = SimIO.init(seed_prng.int(u64));
 
         h.time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
         h.tracer = try Trace.Tracer.init(h.allocator, h.time_sim.time(), .{});
 
         var pending_index = App.Wal.PendingIndex{};
-        h.wal = null;
-        if (options.wal) {
-            // A stale file from a crashed run would be recovered as state.
-            std.posix.unlink(wal_path) catch {};
-            h.wal = App.Wal.init(wal_path, &pending_index);
-            assert(pending_index.len == 0);
-        }
+        assert(h.wal == null);
+        if (wal) h.wal = App.Wal.init(wal_path, &pending_index);
 
         h.server = try Server.init(
             h.allocator,
@@ -662,7 +669,7 @@ const TestHarness = struct {
             &h.tracer,
             http_listen_fd,
             h.time_sim.time(),
-            if (h.wal) |*wal| wal else null,
+            if (h.wal) |*log_file| log_file else null,
             pending_index,
         );
         h.server.wire_connections();
@@ -671,10 +678,11 @@ const TestHarness = struct {
 
         h.sidecar = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot, sidecar_listen_fd);
         h.sidecar_b = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot_b, sidecar_listen_fd);
-        h.post_count = 0;
     }
 
-    fn deinit(h: *TestHarness) void {
+    /// Everything of the running server but its database and the log
+    /// file on disk.
+    fn server_stop(h: *TestHarness) void {
         // Disconnect both sidecars and drain until bus connections close.
         if (h.io.clients[sidecar_slot].connected) {
             h.sidecar.disconnect();
@@ -687,11 +695,25 @@ const TestHarness = struct {
         }
         h.server.deinit(h.allocator);
         h.tracer.deinit(h.allocator);
+        if (h.wal) |*wal| wal.deinit();
+        h.wal = null;
+    }
+
+    /// The server process ends and another starts on the same database
+    /// and log. Nothing in memory survives: the pending index is
+    /// whatever recovery reads from the log, and the sidecar and the
+    /// clients are new too.
+    fn restart(h: *TestHarness) !void {
+        assert(h.wal != null);
+        h.server_stop();
+        try h.server_start(true);
+    }
+
+    fn deinit(h: *TestHarness) void {
+        const wal = h.wal != null;
+        h.server_stop();
         h.storage.deinit();
-        if (h.wal) |*wal| {
-            wal.deinit();
-            std.posix.unlink(wal_path) catch {};
-        }
+        if (wal) std.posix.unlink(wal_path) catch {};
     }
 
     fn all_bus_connections_closed(h: *TestHarness) bool {
@@ -2821,6 +2843,87 @@ test "worker: dispatch → worker RESULT → completion commits and releases the
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+}
+
+test "worker: a dispatch that names no worker is refused with the whole request" {
+    // A handler dispatches by name. A name that is not one of the
+    // project's workers (an ordinary operation, or nothing at all)
+    // could never be completed, and after a restart it would be read
+    // back from the log as a pending dispatch for ever. So the RESULT
+    // is refused before anything of it is applied.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    comptime assert(!App.Operation.create_product.is_worker());
+    for ([_][]const u8{ "create_product", "no_such_worker" }) |name| {
+        const row = "INSERT INTO login_codes (email, code, expires_at) VALUES ('w', 'x', 1);";
+        h.sidecar.write_sql = row;
+        h.sidecar.dispatch_worker_name = name;
+        const wal_op_before = h.wal.?.op;
+
+        const mark = marks.check("names no worker");
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+
+        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+        try std.testing.expectEqual(wal_op_before, h.wal.?.op);
+        try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+        // The write was not applied: its row can still be inserted.
+        try std.testing.expect(h.storage.execute(row, .{}));
+        try std.testing.expect(h.storage.execute("DELETE FROM login_codes;", .{}));
+
+        h.sidecar.write_sql = null;
+        h.sidecar.dispatch_worker_name = null;
+        h.prepare_next_request();
+    }
+
+    // The turn was given back: the next mutation is served.
+    h.inject_post();
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+}
+
+test "worker: a dispatch recovered from the log completes in the worker's own handler" {
+    // The pending index is rebuilt from the log at every start. What
+    // it holds for a dispatch must not depend on whether the server
+    // has restarted since: the completion belongs to the worker's
+    // operation, not to the operation whose handler dispatched it.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    h.run_until(TestHarness.worker_in_flight);
+    const live = h.server.pending_index.entries[0];
+    try std.testing.expectEqual(@intFromEnum(worker_operation), live.operation);
+
+    // The server dies before the worker answers.
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    const recovered = h.server.pending_index.entries[0];
+    try std.testing.expectEqual(live.op, recovered.op);
+    try std.testing.expectEqual(live.operation, recovered.operation);
+    try std.testing.expectEqualSlices(u8, live.name_slice(), recovered.name_slice());
+    try std.testing.expectEqualSlices(u8, live.args_slice(), recovered.args_slice());
+
+    // The worker runs again and answers; the completion handler that
+    // runs is the worker's.
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
 }
 
 test "mutation turn: a worker completion waits for the mutation in flight, then goes first" {

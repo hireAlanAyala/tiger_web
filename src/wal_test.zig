@@ -1,9 +1,39 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const testing = std.testing;
-const message = @import("project").message;
 const wal_mod = @import("framework/wal.zig");
-const Wal = wal_mod.WalType(message.Operation);
+const Wal = wal_mod.WalType(Operation);
+
+/// The log and the pending index are the framework's and take any
+/// project's operations. These are this file's own: two that dispatch,
+/// and the workers they name.
+const Operation = enum(u8) {
+    root = 0,
+    create_product = 1,
+    create_order = 2,
+    charge_payment = 3,
+    process_image = 4,
+    slow_worker = 5,
+    worker_a = 6,
+    worker_b = 7,
+
+    pub fn from_string(name: []const u8) ?Operation {
+        return std.meta.stringToEnum(Operation, name);
+    }
+
+    /// Everything here writes: a handler that dispatches, and a
+    /// worker's completion.
+    pub fn is_mutation(operation: Operation) bool {
+        return operation != .root;
+    }
+
+    pub fn is_worker(operation: Operation) bool {
+        return switch (operation) {
+            .charge_payment, .process_image, .slow_worker, .worker_a, .worker_b => true,
+            .root, .create_product, .create_order => false,
+        };
+    }
+};
 
 fn test_path() [:0]const u8 {
     return "/tmp/tiger_web_wal_test.wal";
@@ -327,6 +357,47 @@ test "WAL dispatch recovery builds pending index" {
         try testing.expect(found != null);
         try testing.expectEqualSlices(u8, "process_image", found.?.name_slice());
         try testing.expectEqualSlices(u8, "img_data", found.?.args_slice());
+        // The operation that completes it is the worker's, not the
+        // operation that dispatched it.
+        try testing.expectEqual(@intFromEnum(Operation.process_image), found.?.operation);
+    }
+}
+
+test "WAL dispatch recovery skips a dispatch that names no worker" {
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    var scratch: [4096]u8 = undefined;
+
+    // A server refuses these before they are logged. A log can still
+    // hold one: written by another project's server, or before a
+    // worker was removed from this one.
+    {
+        var wal = Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        inline for (.{ "create_product", "no_such_worker", "charge_payment" }) |name| {
+            const dispatch = sample_dispatch(name, "");
+            wal.append_writes(
+                .create_order,
+                3000,
+                writes.data[0..writes.len],
+                1,
+                dispatch.data[0..dispatch.len],
+                1,
+                &scratch,
+            );
+        }
+    }
+
+    {
+        var pending = Wal.PendingIndex{};
+        var wal = Wal.init(test_path(), &pending);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u8, 1), pending.pending_count());
+        try testing.expectEqualSlices(u8, "charge_payment", pending.find_by_op(3).?.name_slice());
     }
 }
 
@@ -355,7 +426,7 @@ test "WAL completion resolves dispatch in pending index" {
 
         // Op 2: completion entry referencing dispatch at op 1.
         wal.append_completion(
-            .complete_order,
+            .charge_payment,
             4001,
             writes.data[0..writes.len],
             1,
@@ -401,7 +472,7 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
 
         // Op 2: dead-dispatch entry referencing dispatch at op 1.
         wal.append_dead_dispatch(
-            .complete_order,
+            .slow_worker,
             5100,
             1, // completes_op
             &scratch,
@@ -455,7 +526,7 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
         );
 
         // Op 3: complete first dispatch.
-        wal.append_completion(.complete_order, 6002, writes.data[0..writes.len], 1, 1, &scratch);
+        wal.append_completion(.worker_a, 6002, writes.data[0..writes.len], 1, 1, &scratch);
     }
 
     // Recover — only the second dispatch should be pending.

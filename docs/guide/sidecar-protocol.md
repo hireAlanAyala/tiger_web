@@ -392,6 +392,17 @@ serialized in the handle_render RESULT's dispatch section:
 }]
 ```
 
+The server refuses the whole RESULT (the client gets 503, no write is
+applied, nothing is logged) when the section is not exactly this:
+
+- more than 4 dispatches;
+- a name that is empty or longer than 64 bytes, or args longer than
+  4096 bytes;
+- an entry that is cut short;
+- a name that is not one of the project's workers (an operation with a
+  `[worker]` phase). The worker's own operation is the one whose
+  `handle` and `render` run when the worker has answered.
+
 ## Row Set Format
 
 Returned in QUERY_RESULT and in handle_render CALL row sets.

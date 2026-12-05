@@ -16,7 +16,7 @@ test before its fix.
 | B | The failure flag is computed and only logged. The sidecar never learns the worker failed, and a failed worker's error text is sent as the body, which the SDK then parses as JSON. | `process_worker_completions`, `sidecar.ts` `dispatchHandleRender` |
 | C | A worker that hits its deadline never runs its completion handler. | `check_worker_deadlines` |
 | D | Only the first dispatch from a handle survives. The pending index keys on WAL op and all dispatches from one handle share an op. | `PendingIndex.add`, `add_slot_dispatches_to_pending` |
-| E | After a restart, a recovered dispatch completes into the wrong handler: recovery records the dispatching operation, the live path records the worker's. | `wal.zig` `recover_dispatches` |
+| E | ✅ fixed (step 2). After a restart, a recovered dispatch completes into the wrong handler: recovery records the dispatching operation, the live path records the worker's. | `wal.zig` `recover_dispatches` |
 | F | `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
 | G | Handlers cannot dispatch: `worker` is never passed to `handle`. `ctx.worker_failed` is never set. | `sidecar.ts` |
 | H | The dispatch body is dropped. The encoder has no case for an object and writes null, so the worker sees `body = {}`. | `sidecar.ts` dispatch section |
@@ -35,9 +35,27 @@ the SDK that speaks it.
   sidecar and the worker: dispatch, worker RESULT, completion, WAL
   entry, slot released. Three tests (success, failure, more lifecycles
   than slots).
-- [ ] **2. One function for "which operation completes this dispatch"**
-  (E). Recovery and the live path both call it. Test: dispatch, restart
-  from the WAL, complete, assert the completion operation.
+- [x] **2. One function for "which operation completes this dispatch"**
+  (E). `pending_dispatch.completion_operation`: the worker's own
+  operation. `PendingDispatch.init` is the only place an entry is made;
+  the live path and recovery both call it. Test: dispatch, restart from
+  the WAL, complete, assert the completion operation
+  (`sim_sidecar.zig`; the harness can now restart its server).
+  - A dispatch that names no worker is refused with the whole RESULT
+    (503, nothing applied or logged), as is one that is cut short or
+    over a limit; the section used to be cut silently at the first bad
+    entry. Recovery skips such a dispatch with a warning: the log is
+    read from disk and may be another project's.
+  - A completion or dead-dispatch entry in the log carries the worker's
+    operation. The tests wrote `complete_order` there, an operation of
+    the shop, and the integration test built its pending entries by
+    hand with the dispatching operation: the defect, copied.
+  - The log tests, the worker integration tests and the replay fuzzer
+    have operation lists of their own. They used the shop's, in which
+    nothing is a worker. The replay fuzzer now also logs dispatches
+    that name no worker and asserts recovery skips them.
+  - Found on the way: the sidecar simulation's clock was a pointer into
+    a returned function's stack (fixed in its own commit).
 - [ ] **3. Hold the worker result until the completion commits** (I).
   Release the worker entry in `commit_execute_writes`, not on send. On
   slot cancel the entry returns to completed and is redelivered. Test:
@@ -90,9 +108,6 @@ Carried over from `project-compile.md` when it was closed:
 - A worker dispatch whose frame is too large stays pending for ever and
   logs a warning on every poll (`dispatch_pending_workers`). It must
   resolve as dead, once, with a log entry. Goes with step 6.
-- A dispatch that names an operation that is not a worker is not
-  refused at run time (the scanner and the route table are checked;
-  the RESULT frame is not). Goes with step 2.
 - The worker region's `request_id` is 32 bits and wraps; the request
   region's was widened to 64 so that a late frame can never match a
   reused slot (`decision-runtime-topology.md`, decision B). Same

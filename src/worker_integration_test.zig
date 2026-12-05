@@ -10,13 +10,40 @@ const std = @import("std");
 const stdx = @import("stdx");
 const testing = std.testing;
 const assert = std.debug.assert;
-const message = @import("project").message;
 const wal_mod = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const constants = @import("framework/constants.zig");
 
-const Wal = wal_mod.WalType(message.Operation);
+const Wal = wal_mod.WalType(Operation);
+
+/// The log and the pending index are the framework's and take any
+/// project's operations. These are this file's own: two that dispatch,
+/// and the workers they name.
+const Operation = enum(u8) {
+    root = 0,
+    create_product = 1,
+    create_order = 2,
+    charge_payment = 3,
+    slow_worker = 4,
+
+    pub fn from_string(name: []const u8) ?Operation {
+        return std.meta.stringToEnum(Operation, name);
+    }
+
+    /// Everything here writes: a handler that dispatches, and a
+    /// worker's completion.
+    pub fn is_mutation(operation: Operation) bool {
+        return operation != .root;
+    }
+
+    pub fn is_worker(operation: Operation) bool {
+        return switch (operation) {
+            .charge_payment, .slow_worker => true,
+            .root, .create_product, .create_order => false,
+        };
+    }
+};
 const WorkerDispatch = wd_mod.WorkerDispatchType(constants.in_flight_workers_max);
 const PendingIndex = Wal.PendingIndex;
 
@@ -70,19 +97,14 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     );
     const dispatch_op = wal.op - 1; // op of the entry we just wrote
 
-    // Add to pending index (same as server.add_dispatches_to_pending).
-    var d = pd.PendingDispatch{
-        .op = dispatch_op,
-        .operation = @intFromEnum(message.Operation.create_order),
-        .name = undefined,
-        .name_len = "charge_payment".len,
-        .args = undefined,
-        .args_len = "test_args".len,
-        .dispatched_at = 1000,
-        .state = .pending,
-    };
-    stdx.copy_disjoint(.exact, u8, d.name[0.."charge_payment".len], "charge_payment");
-    stdx.copy_disjoint(.exact, u8, d.args[0.."test_args".len], "test_args");
+    // Add to the pending index, the way the server does.
+    const d = pd.PendingDispatch.init(
+        Operation,
+        dispatch_op,
+        .{ .name = "charge_payment", .args = "test_args" },
+        1000,
+    ).?;
+    assert(d.operation == @intFromEnum(Operation.charge_payment));
     assert(pending.add(d));
 
     // Verify: pending index has one dispatch.
@@ -180,18 +202,13 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     );
     const dispatch_op = wal.op - 1;
 
-    // Add to pending index.
-    var d = pd.PendingDispatch{
-        .op = dispatch_op,
-        .operation = @intFromEnum(message.Operation.create_order),
-        .name = undefined,
-        .name_len = "slow_worker".len,
-        .args = undefined,
-        .args_len = 0,
-        .dispatched_at = 2000,
-        .state = .pending,
-    };
-    stdx.copy_disjoint(.exact, u8, d.name[0.."slow_worker".len], "slow_worker");
+    // Add to the pending index, the way the server does.
+    const d = pd.PendingDispatch.init(
+        Operation,
+        dispatch_op,
+        .{ .name = "slow_worker", .args = "" },
+        2000,
+    ).?;
     assert(pending.add(d));
 
     var worker_dispatch = WorkerDispatch.init_test();
