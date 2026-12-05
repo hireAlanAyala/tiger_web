@@ -250,6 +250,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
+| `packages/ts/src/prefetch_capture.ts` | What a `prefetch` declares, learned by running it (two round trips): queries matched to their names by identity; promises and anything that is not a query refused |
 | `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 

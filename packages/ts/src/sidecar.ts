@@ -28,6 +28,7 @@ import {
   type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
+import { capturePrefetch, prefetchIsAsync, type PrefetchCapture } from "./prefetch_capture.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
@@ -79,6 +80,18 @@ export interface SidecarRegistry {
 export function createSidecar(shmName: string, socketPath: string, registry: SidecarRegistry): void {
 
 const { modules, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
+
+// A prefetch declares; it does not wait. The build refuses an `async`
+// one; a sidecar handed handlers by any other road refuses it here,
+// before it serves a request.
+for (const [operation, mod] of Object.entries(modules)) {
+  if (prefetchIsAsync(mod?.prefetch)) {
+    throw new Error(
+      `${operation}: prefetch must not be async. It declares what to read and returns ` +
+      "it by name (`return { order: db.query(...) }`); the server reads it.",
+    );
+  }
+}
 
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
@@ -312,25 +325,10 @@ function prefetchResult(
   requestId: bigint, matchedOp: string, routeResult: RouteOutcome, body: string,
   acceptedFlag: number,
 ): Uint8Array {
-  // --- Prefetch phase (multi-capture) ---
+  // What `prefetch` declares for this id and body. A prefetch that
+  // breaks its contract throws, and the request fails with the reason
+  // in this process's log.
   const mod = modules[matchedOp];
-  interface CapturedQuery { sql: string; params: unknown[]; mode: "query" | "queryAll"; }
-  const capturedQueries: CapturedQuery[] = [];
-  const SENTINEL = Symbol("capture");
-
-  const captureDb = {
-    query: (sql: string, ...params: unknown[]) => {
-      capturedQueries.push({ sql, params, mode: "query" });
-      return SENTINEL;
-    },
-    queryAll: (sql: string, ...params: unknown[]) => {
-      capturedQueries.push({ sql, params, mode: "queryAll" });
-      return SENTINEL;
-    },
-  };
-
-  // Extract return keys from handler source (same as dispatchPrefetch).
-  const capturedKeys: string[] = [];
   const idHex = routedId(routeResult);
   const bodyJsonText = routedBodyJson(routeResult, body);
   const msg = {
@@ -339,28 +337,16 @@ function prefetchResult(
     body: JSON.parse(bodyJsonText),
     ...(routeResult.params || {}),
   };
-
-  let queryDecl: any = null;
+  let captured: PrefetchCapture = { queries: [], keys: [] };
   if (mod?.prefetch) {
-    queryDecl = mod.prefetch(msg, captureDb);
-  }
-
-  // Extract key names from return value or source.
-  if (queryDecl && typeof queryDecl === "object" && !(queryDecl instanceof Promise)) {
-    for (const [k, v] of Object.entries(queryDecl)) {
-      if (v === SENTINEL) capturedKeys.push(k);
-    }
-  } else if (queryDecl instanceof Promise && mod?.prefetch) {
-    // Async handler — extract keys from source.
-    const src = mod.prefetch.toString();
-    const m = src.match(/return\s*(?:\{|\(\s*\{)\s*([^}]+)\}/);
-    if (m) {
-      for (const part of m[1].split(",")) {
-        const key = part.split(":")[0].trim();
-        if (key) capturedKeys.push(key);
-      }
+    try {
+      captured = capturePrefetch(mod.prefetch, msg, prefetchKeyMap[matchedOp] || []);
+    } catch (e: any) {
+      throw new Error(`[prefetch] .${matchedOp}: ${e?.message ?? e}`);
     }
   }
+  const capturedQueries = captured.queries;
+  const capturedKeys = captured.keys;
 
   // Build result: [operation:2 BE][id:16 LE][body_len:2 BE][body_json]
   //   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
@@ -402,7 +388,7 @@ function prefetchResult(
     const keyBytes = _encoder.encode(capturedKeys[i]);
     buf[rpos] = keyBytes.length; rpos += 1;
     buf.set(keyBytes, rpos); rpos += keyBytes.length;
-    buf[rpos] = (capturedQueries[i]?.mode === "query") ? 0x00 : 0x01; rpos += 1;
+    buf[rpos] = (capturedQueries[i].mode === "query") ? 0x00 : 0x01; rpos += 1;
   }
 
   return buildResult(requestId, acceptedFlag, buf.subarray(0, rpos));

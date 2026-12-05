@@ -40,16 +40,12 @@
 
 ## Phase 3 — Prefetch capture refactor (drop source-text regex)
 
-**Touches:** `packages/ts/src/sidecar.ts`, `src/annotation_scanner.zig`, every TS handler currently using async prefetch.
-
-**Steps:**
-
-1. Drop `mod.prefetch.toString()` regex from sidecar.ts.
-2. Define the contract: prefetch is sync, returns object whose keys identify the row sets the handler will read. `db.query_all` returns a typed sentinel that gets resolved by the framework.
-3. Update annotation scanner: detect TS prefetch functions that use `async` / `await` and reject at build time with a clear error pointing to this spec.
-4. Update all TS handlers in `examples/ecommerce-ts/handlers/` to drop `async` from prefetch and return literal objects.
-
-**Done when:** all TS handlers pass the new build-time check; sidecar pipeline works end-to-end; a regression test exists that asserts an async-prefetch handler fails to scan.
+**Done 2026-12-05.** A prefetch is sync and returns its queries by
+name; the build refuses `async`, `await` and promises, and the adapter
+refuses what the build cannot see. Both regexes over handler source
+(adapter and codegen) are gone: the names come from the manifest. How
+it is held and tested: `decision-multi-language-sidecar.md`, "Prefetch
+declaration". For users: `docs/guide/prefetch.md`.
 
 ---
 

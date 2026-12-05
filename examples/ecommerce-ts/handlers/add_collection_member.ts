@@ -10,9 +10,10 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .add_collection_member
-export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const collection = await db.query("SELECT id, name, active FROM collections WHERE id = ?1", msg.id);
-  return { collection };
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", msg.id),
+  };
 }
 
 // [handle] .add_collection_member

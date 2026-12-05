@@ -11,15 +11,10 @@ export function route(req: RouteRequest): RouteResult | null {
   return { id, body: { id, items } };
 }
 
-// 2-RT capture requires a synchronous prefetch returning an object literal —
-// the sidecar's runtime extraction reads `Object.entries(returnedValue)` to
-// know what keys to ship rows back as. Async + dynamic keys (the previous
-// shape, `queries[`product_${i}`] = await db.query(...)`) silently captured
-// nothing because (a) the awaited query body wasn't observed before the
-// Promise resolved and (b) the source-text regex doesn't match a bare
-// `return queries;`. Rewriting as a single `IN (?, ?, …)` lookup gives the
-// capture path one statically-named key (`products`), one SQL string, and
-// one set of params — matching the 2-RT contract exactly.
+// The products of an order are one query with a list of ids, not one
+// query per item: a prefetch declares the same queries on every
+// request. The SQL is built here, so the server cannot read it from
+// the source and this prefetch is run to learn it (two round trips).
 
 // [prefetch] .create_order
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {

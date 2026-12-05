@@ -140,6 +140,9 @@ const Annotation = struct {
     /// The same queries' parameters as the server takes them from the
     /// request, one list per query. See "Following `route`".
     prefetch_server_queries: []const []const ServerParam = &.{},
+    /// The names a sidecar handler's prefetch returns its queries
+    /// under, in the order it makes them. One or two round trips alike.
+    prefetch_keys: []const PrefetchKey = &.{},
     param_hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_hint_count: u8 = 0,
 };
@@ -1272,6 +1275,27 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         switch (ann.phase) {
             .prefetch => {
+                // A sidecar handler's prefetch declares; it does not
+                // read or wait.
+                var declared_keys: []const PrefetchKey = &.{};
+                var declared_ok = adapter.runtime == .sidecar;
+                if (adapter.runtime == .sidecar) {
+                    const header = function_header(content, ann.line);
+                    if (prefetch_declared(header, body, adapter.comment_prefix)) |declared| {
+                        declared_keys = try allocator.dupe(
+                            PrefetchKey,
+                            declared.keys[0..declared.count],
+                        );
+                    } else |err| {
+                        try stderr.print("error: {s}:{d}: [prefetch] .{s} {s}\n", .{
+                            ann.file,      ann.line,
+                            ann.operation, prefetch_contract_message(err),
+                        });
+                        errors += 1;
+                        declared_ok = false;
+                    }
+                }
+
                 var sql_iter = SqlStringIterator.init(content, ann.line, quote);
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
@@ -1330,9 +1354,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                         });
                     }
                 }
+                // The queries the server runs are named as the
+                // sidecar will name their rows, or the server does not
+                // run them.
+                if (plan == .one_trip and declared_ok) {
+                    if (!prefetch_keys_agree(plan.one_trip, declared_keys)) plan = .two_trips;
+                }
                 for (annotations.items) |*a| {
                     const same_op = std.mem.eql(u8, a.operation, ann.operation);
                     if (a.phase == .prefetch and same_op) {
+                        a.prefetch_keys = declared_keys;
                         switch (plan) {
                             .one_trip => |queries| {
                                 a.prefetch_queries = queries;
@@ -2808,6 +2839,256 @@ fn extract_return_keys(body: []const u8, expected_count: usize) ?[max_prefetch_q
     return keys;
 }
 
+// =====================================================================
+// What a sidecar handler's `prefetch` may be
+//
+// A `prefetch` declares what to read; it reads nothing. `db.query`
+// returns no rows there: the server runs the queries, and the rows are
+// in `ctx.prefetched` when `handle` runs. So a prefetch is a plain
+// function that returns its queries by name:
+//
+//     return { order: db.query("SELECT ...", msg.id) };
+//
+// It is not `async` and waits for nothing: an `await` on a query reads
+// as "run this, then go on with its rows", which is not what happens
+// (docs/internal/decision-multi-language-sidecar.md, "Prefetch
+// declaration"). The names are returned in the order the queries are
+// made, each once, so that the i-th name is the i-th query for the
+// build, the server and the sidecar alike.
+// =====================================================================
+
+const prefetch_declared_max = 16;
+
+const PrefetchMode = @TypeOf(@as(PrefetchQuery, undefined).mode);
+
+/// The name a prefetch returns a query under, and how the query reads.
+const PrefetchKey = struct { key: []const u8, mode: PrefetchMode };
+
+const PrefetchDeclared = struct {
+    keys: [prefetch_declared_max]PrefetchKey = undefined,
+    count: u8 = 0,
+};
+
+const PrefetchCallSite = struct { pos: usize, mode: PrefetchMode };
+
+const PrefetchContractError = error{
+    Async,
+    Waits,
+    ReturnsNoLiteral,
+    ReturnsMore,
+    ValueNotAQuery,
+    QueryNotReturned,
+    OrderDiffers,
+    TooManyQueries,
+};
+
+fn prefetch_contract_message(err: PrefetchContractError) []const u8 {
+    return switch (err) {
+        error.Async => "must not be async and returns no promise. It declares what to " ++
+            "read (`return { order: db.query(...) }`) and the server reads it: remove `async`",
+        error.Waits => "must not wait (`await`, `async`, a promise, `.then`). db.query " ++
+            "returns no rows here: it declares a query, and the rows are in " ++
+            "ctx.prefetched when `handle` runs. Work that waits belongs in a worker",
+        error.ReturnsNoLiteral => "must return its queries in an object literal: " ++
+            "`return { order: db.query(...) }`",
+        error.ReturnsMore => "must have one `return`",
+        error.ValueNotAQuery => "returns something that is not one of its queries. Each " ++
+            "value is `db.query(...)`, `db.queryAll(...)` or a name that was assigned one",
+        error.QueryNotReturned => "makes a query it does not return. Every query is " ++
+            "returned under a name",
+        error.OrderDiffers => "must return its queries in the order it makes them, each once",
+        error.TooManyQueries => "declares more queries than one prefetch may (16)",
+    };
+}
+
+/// The names a prefetch returns its queries under, or how it departs
+/// from what a prefetch may be. `header` is the source from the
+/// annotation to the body's opening brace.
+fn prefetch_declared(
+    header: []const u8,
+    body: []const u8,
+    line_comment: []const u8,
+) PrefetchContractError!PrefetchDeclared {
+    if (body_uses_identifier(header, "async", line_comment)) return error.Async;
+    if (body_uses_identifier(header, "Promise", line_comment)) return error.Async;
+    for ([_][]const u8{ "await", "async", "Promise", "then" }) |waits| {
+        if (body_uses_identifier(body, waits, line_comment)) return error.Waits;
+    }
+
+    var sites: [prefetch_declared_max]PrefetchCallSite = undefined;
+    var sites_count: u8 = 0;
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    while (tokens.next()) |token| {
+        const site = prefetch_call_site(body, token.start) orelse continue;
+        if (sites_count == prefetch_declared_max) return error.TooManyQueries;
+        sites[sites_count] = site;
+        sites_count += 1;
+    }
+    // Nothing to read: whatever it returns names no query.
+    if (sites_count == 0) return .{};
+
+    var declared: PrefetchDeclared = .{};
+    var pos = try prefetch_return_open(body, line_comment) + 1;
+    while (true) {
+        pos = skip_space_and_comments(body, pos, line_comment);
+        if (pos >= body.len) return error.ReturnsNoLiteral;
+        if (body[pos] == '}') break;
+
+        const entry = try prefetch_return_entry(body, pos, line_comment);
+        pos = entry.end;
+        if (declared.count == sites_count) return error.OrderDiffers;
+        const site = sites[declared.count];
+        if (site.pos != entry.site_pos) return error.OrderDiffers;
+        declared.keys[declared.count] = .{ .key = entry.key, .mode = site.mode };
+        declared.count += 1;
+    }
+    if (declared.count < sites_count) return error.QueryNotReturned;
+    assert(declared.count == sites_count);
+    return declared;
+}
+
+/// The queries read for the server carry the names read for the
+/// sidecar, in the same order.
+fn prefetch_keys_agree(queries: []const PrefetchQuery, keys: []const PrefetchKey) bool {
+    if (queries.len != keys.len) return false;
+    for (queries, keys) |query, key| {
+        if (query.mode != key.mode) return false;
+        if (!std.mem.eql(u8, query.key, key.key)) return false;
+    }
+    return true;
+}
+
+/// A `db.query(` or `db.queryAll(` that starts at `pos`.
+fn prefetch_call_site(body: []const u8, pos: usize) ?PrefetchCallSite {
+    assert(pos <= body.len);
+    const rest = body[pos..];
+    if (pos > 0 and (is_identifier_char(body[pos - 1]) or body[pos - 1] == '.')) return null;
+    if (std.mem.startsWith(u8, rest, "db.queryAll(")) return .{ .pos = pos, .mode = .query_all };
+    if (std.mem.startsWith(u8, rest, "db.query(")) return .{ .pos = pos, .mode = .query };
+    return null;
+}
+
+/// The opening brace of the object literal a prefetch returns.
+fn prefetch_return_open(
+    body: []const u8,
+    line_comment: []const u8,
+) error{ ReturnsNoLiteral, ReturnsMore }!usize {
+    var return_end: ?usize = null;
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    while (tokens.next()) |token| {
+        if (!std.mem.eql(u8, body[token.start..token.end], "return")) continue;
+        if (return_end != null) return error.ReturnsMore;
+        return_end = token.end;
+    }
+    var pos = return_end orelse return error.ReturnsNoLiteral;
+    while (true) {
+        pos = skip_space_and_comments(body, pos, line_comment);
+        if (pos < body.len and body[pos] == '(') pos += 1 else break;
+    }
+    if (pos >= body.len or body[pos] != '{') return error.ReturnsNoLiteral;
+    return pos;
+}
+
+const PrefetchReturnEntry = struct {
+    key: []const u8,
+    /// Where the query it names is made.
+    site_pos: usize,
+    /// Past the entry and its comma.
+    end: usize,
+};
+
+/// One `key: db.query(...)`, `key: name` or `key` of a returned literal,
+/// at `start`.
+fn prefetch_return_entry(
+    body: []const u8,
+    start: usize,
+    line_comment: []const u8,
+) error{ ReturnsNoLiteral, ValueNotAQuery }!PrefetchReturnEntry {
+    assert(start < body.len);
+    var pos = start;
+    while (pos < body.len and is_identifier_char(body[pos])) pos += 1;
+    if (pos == start) return error.ValueNotAQuery;
+    const key = body[start..pos];
+
+    var site_pos: usize = undefined;
+    pos = skip_space_and_comments(body, pos, line_comment);
+    if (pos < body.len and body[pos] == ':') {
+        pos = skip_space_and_comments(body, pos + 1, line_comment);
+        if (pos >= body.len) return error.ReturnsNoLiteral;
+        if (prefetch_call_site(body, pos)) |site| {
+            site_pos = site.pos;
+            const paren = std.mem.indexOfScalarPos(u8, body, pos, '(').?;
+            pos = skip_balanced(body, paren, '(', ')') orelse return error.ReturnsNoLiteral;
+        } else {
+            const name_start = pos;
+            while (pos < body.len and is_identifier_char(body[pos])) pos += 1;
+            if (pos == name_start) return error.ValueNotAQuery;
+            site_pos = prefetch_assigned_site(body, body[name_start..pos], line_comment) orelse
+                return error.ValueNotAQuery;
+        }
+    } else {
+        site_pos = prefetch_assigned_site(body, key, line_comment) orelse
+            return error.ValueNotAQuery;
+    }
+
+    pos = skip_space_and_comments(body, pos, line_comment);
+    if (pos >= body.len) return error.ReturnsNoLiteral;
+    if (body[pos] == ',') return .{ .key = key, .site_pos = site_pos, .end = pos + 1 };
+    if (body[pos] == '}') return .{ .key = key, .site_pos = site_pos, .end = pos };
+    return error.ValueNotAQuery;
+}
+
+/// Where `name = db.query(...)` makes the query a prefetch returns as
+/// `name`.
+fn prefetch_assigned_site(body: []const u8, name: []const u8, line_comment: []const u8) ?usize {
+    assert(name.len > 0);
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    while (tokens.next()) |token| {
+        if (!std.mem.eql(u8, body[token.start..token.end], name)) continue;
+        var pos = skip_space_and_comments(body, token.end, line_comment);
+        if (pos + 1 >= body.len or body[pos] != '=' or body[pos + 1] == '=') continue;
+        pos = skip_space_and_comments(body, pos + 1, line_comment);
+        if (pos >= body.len) continue;
+        if (prefetch_call_site(body, pos)) |site| return site.pos;
+    }
+    return null;
+}
+
+/// The first position at or after `start` that is neither whitespace
+/// nor in a comment.
+fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const u8) usize {
+    assert(start <= body.len);
+    assert(line_comment.len > 0);
+    var pos = start;
+    while (pos < body.len) {
+        const rest = body[pos..];
+        if (std.ascii.isWhitespace(body[pos])) {
+            pos += 1;
+        } else if (std.mem.startsWith(u8, rest, line_comment)) {
+            pos = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse body.len;
+        } else if (std.mem.startsWith(u8, rest, "/*")) {
+            const close = std.mem.indexOfPos(u8, body, pos + 2, "*/") orelse return body.len;
+            pos = close + 2;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+/// The source of a function from its annotation's line to the opening
+/// brace of its body: its name, parameters and return type.
+fn function_header(content: []const u8, start_line: u32) []const u8 {
+    var pos: usize = 0;
+    var line: u32 = 1;
+    while (pos < content.len and line < start_line) : (pos += 1) {
+        if (content[pos] == '\n') line += 1;
+    }
+    const brace = function_body_open(content, pos) orelse return content[pos..];
+    assert(brace >= pos);
+    return content[pos..brace];
+}
+
 fn has_name(ss: *const StatusSet, name: []const u8) bool {
     for (ss.slice()) |s| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -3373,6 +3654,24 @@ fn emit_manifest(
         // operation takes two round trips.
         if (ann.phase == .prefetch and adapter.runtime == .sidecar and !ann.extraction_failed) {
             try emit_manifest_queries(w, ann.prefetch_queries);
+        }
+
+        // The names a sidecar handler's prefetch returns its queries
+        // under, in the order it makes them: how the sidecar names the
+        // row sets it is given, whoever ran the queries.
+        if (ann.phase == .prefetch and adapter.runtime == .sidecar) {
+            try w.writeAll(", \"keys\": [");
+            for (ann.prefetch_keys, 0..) |key, key_index| {
+                if (key_index > 0) try w.writeAll(", ");
+                try w.print("{{ \"key\": \"{s}\", \"mode\": \"{s}\" }}", .{
+                    key.key,
+                    switch (key.mode) {
+                        .query => "query",
+                        .query_all => "queryAll",
+                    },
+                });
+            }
+            try w.writeAll("]");
         }
 
         // Include statuses for execute (handle) phase annotations.
@@ -5601,7 +5900,7 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
     // A literal with parameters the scanner knows: one trip.
     const literal =
         \\{
-        \\  const product = await db.query("SELECT id FROM products WHERE id = ?1", msg.id);
+        \\  const product = db.query("SELECT id FROM products WHERE id = ?1", msg.id);
         \\  return { product };
         \\}
     ;
@@ -5612,7 +5911,7 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
     // A literal with a parameter it does not know: two trips.
     const computed =
         \\{
-        \\  const rows = await db.queryAll("SELECT id FROM products WHERE name LIKE ?1", q);
+        \\  const rows = db.queryAll("SELECT id FROM products WHERE name LIKE ?1", q);
         \\  return { rows };
         \\}
     ;
@@ -5792,4 +6091,167 @@ test "route_request_name: the route function's own name for the request" {
     ;
     try std.testing.expectEqualStrings("_request", route_request_name(source, 1).?);
     try std.testing.expect(route_request_name("export function route() {}", 1) == null);
+}
+
+// --- What a sidecar handler's prefetch may be ---
+
+const test_prefetch_header = "export function prefetch(msg: PrefetchMessage, db: PrefetchDb) ";
+
+var test_prefetch_keys_buffer: [512]u8 = undefined;
+
+fn test_prefetch_keys(body: []const u8) PrefetchContractError![]const u8 {
+    const declared = try prefetch_declared(test_prefetch_header, body, "//");
+    var stream = std.io.fixedBufferStream(&test_prefetch_keys_buffer);
+    for (declared.keys[0..declared.count]) |key| {
+        stream.writer().print("{s}:{s} ", .{ key.key, @tagName(key.mode) }) catch unreachable;
+    }
+    return stream.getWritten();
+}
+
+test "prefetch_declared: queries are named in the order they are made" {
+    try std.testing.expectEqualStrings("order:query ", try test_prefetch_keys(
+        \\  return { order: db.query("SELECT id, total FROM orders WHERE id = ?1", msg.id) };
+    ));
+    const three = "source:query target:query all:query_all ";
+    try std.testing.expectEqualStrings(three, try test_prefetch_keys(
+        \\  const like = `%${msg.body.q}%`; // db.query( in a comment is no query
+        \\  return {
+        \\    source: db.query("SELECT a, b FROM t WHERE x IN (?1, ?2)", msg.id, like),
+        \\    /* target: the other one */
+        \\    target: db.query("SELECT ')' FROM t"),
+        \\    all: db.queryAll("SELECT id FROM t LIMIT ?1", 50),
+        \\  };
+    ));
+    // Held in a name first, returned by that name or another.
+    try std.testing.expectEqualStrings("first:query rest:query_all ", try test_prefetch_keys(
+        \\  const first = db.query("SELECT 1");
+        \\  const rows = db.queryAll("SELECT 2");
+        \\  return { first, rest: rows };
+    ));
+    try std.testing.expectEqualStrings("a:query b:query ", try test_prefetch_keys(
+        \\  const a = db.query("SELECT 1");
+        \\  return ({ a, b: db.query("SELECT 2") });
+    ));
+    // Nothing to read.
+    try std.testing.expectEqualStrings("", try test_prefetch_keys("  return {};"));
+    try std.testing.expectEqualStrings("", try test_prefetch_keys(""));
+}
+
+test "prefetch_declared: async, and every other way to wait, is refused" {
+    const body = "  return { a: db.query(\"SELECT 1\") };";
+    try std.testing.expectError(error.Async, prefetch_declared(
+        "export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) ",
+        body,
+        "//",
+    ));
+    try std.testing.expectError(error.Async, prefetch_declared(
+        "export const prefetch = async (msg: PrefetchMessage, db: PrefetchDb) => ",
+        body,
+        "//",
+    ));
+    try std.testing.expectError(error.Async, prefetch_declared(
+        "export function prefetch(msg: Msg, db: Db): Promise<unknown> ",
+        body,
+        "//",
+    ));
+    // The word in a comment above the function is not the keyword.
+    _ = try prefetch_declared("// not async\nexport function prefetch(msg, db) ", body, "//");
+
+    try std.testing.expectError(error.Waits, test_prefetch_keys(
+        \\  const a = await db.query("SELECT 1");
+        \\  return { a };
+    ));
+    try std.testing.expectError(error.Waits, test_prefetch_keys(
+        \\  const load = async () => db.query("SELECT 1");
+        \\  return { a: load() };
+    ));
+    try std.testing.expectError(error.Waits, test_prefetch_keys(
+        "  return Promise.resolve({ a: db.query(\"SELECT 1\") });",
+    ));
+    try std.testing.expectError(error.Waits, test_prefetch_keys(
+        "  return helper(db).then((rows) => ({ rows }));",
+    ));
+    // Said in a comment or a string, it is not done.
+    try std.testing.expectEqualStrings("a:query ", try test_prefetch_keys(
+        \\  // no await here: the server reads it
+        \\  return { a: db.query("SELECT 'await', 'then' FROM t") };
+    ));
+}
+
+test "prefetch_declared: what is returned is the queries, each once, in order" {
+    try std.testing.expectError(error.OrderDiffers, test_prefetch_keys(
+        \\  const target = db.query("SELECT 2");
+        \\  const source = db.query("SELECT 1");
+        \\  return { source, target };
+    ));
+    try std.testing.expectError(error.OrderDiffers, test_prefetch_keys(
+        \\  const a = db.query("SELECT 1");
+        \\  return { b: db.query("SELECT 2"), a };
+    ));
+    try std.testing.expectError(error.OrderDiffers, test_prefetch_keys(
+        \\  const a = db.query("SELECT 1");
+        \\  return { a, again: a };
+    ));
+    try std.testing.expectError(error.QueryNotReturned, test_prefetch_keys(
+        \\  const a = db.query("SELECT 1");
+        \\  const unused = db.query("SELECT 2");
+        \\  return { a };
+    ));
+    try std.testing.expectError(error.ValueNotAQuery, test_prefetch_keys(
+        "  return { a: db.query(\"SELECT 1\"), limit: 50 };",
+    ));
+    try std.testing.expectError(error.ValueNotAQuery, test_prefetch_keys(
+        \\  const rest = { limit: 50 };
+        \\  return { a: db.query("SELECT 1"), ...rest };
+    ));
+    try std.testing.expectError(error.ValueNotAQuery, test_prefetch_keys(
+        "  return { a: other.query(\"SELECT 1\"), b: db.query(\"SELECT 2\") };",
+    ));
+    try std.testing.expectError(error.ReturnsNoLiteral, test_prefetch_keys(
+        \\  const queries = {};
+        \\  queries.a = db.query("SELECT 1");
+        \\  return queries;
+    ));
+    try std.testing.expectError(error.ReturnsNoLiteral, test_prefetch_keys(
+        "  db.query(\"SELECT 1\");",
+    ));
+    try std.testing.expectError(error.ReturnsMore, test_prefetch_keys(
+        \\  if (!msg.id) return {};
+        \\  return { a: db.query("SELECT 1") };
+    ));
+
+    var many = std.ArrayList(u8).init(std.testing.allocator);
+    defer many.deinit();
+
+    try many.appendSlice("  return {");
+    for (0..prefetch_declared_max) |index| {
+        try many.writer().print(" k{d}: db.query(\"SELECT 1\"),", .{index});
+    }
+    const length_at_limit = many.items.len;
+    try many.appendSlice(" };");
+    const declared = try prefetch_declared(test_prefetch_header, many.items, "//");
+    try std.testing.expectEqual(@as(u8, prefetch_declared_max), declared.count);
+    many.shrinkRetainingCapacity(length_at_limit);
+    try many.appendSlice(" one_more: db.query(\"SELECT 1\"), };");
+    try std.testing.expectError(
+        error.TooManyQueries,
+        prefetch_declared(test_prefetch_header, many.items, "//"),
+    );
+}
+
+test "function_header: from the annotation to the body, types and all" {
+    const content =
+        \\// [route] .get_thing
+        \\export function route(req: Req): Result | null { return {}; }
+        \\
+        \\// [prefetch] .get_thing
+        \\export async function prefetch(msg: { id: string }, db: Db): Promise<{ a: number }> {
+        \\  return {};
+        \\}
+    ;
+    const header = function_header(content, 4);
+    try std.testing.expect(std.mem.indexOf(u8, header, "async function prefetch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "Promise<{ a: number }>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "route") == null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "return") == null);
 }

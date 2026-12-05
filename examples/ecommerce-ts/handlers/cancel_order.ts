@@ -8,9 +8,10 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .cancel_order
-export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const order = await db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1", msg.id);
-  return { order };
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1", msg.id),
+  };
 }
 
 // [handle] .cancel_order

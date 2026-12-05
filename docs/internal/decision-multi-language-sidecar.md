@@ -74,6 +74,57 @@ Wire format unchanged:
 [query_count: u8] [queries...] [key_count: u8] [keys...]
 ```
 
+**Implemented 2026-12-05** (owner confirmed: "Prefetch declares work;
+it does not execute it. Async/await communicates sequential execution
+semantics that we do not intend to support."). Until then every
+TypeScript prefetch was `async`, and on two round trips an `async`
+prefetch lost every query after its first `await`: the function
+returns there, and the adapter read what had been recorded so far.
+
+How the contract is held:
+
+- **The build** (`annotation_scanner.zig`, "What a sidecar handler's
+  `prefetch` may be") refuses a prefetch that is `async`, declares a
+  promise as its return type, or names `await`, `async`, `Promise` or
+  `then` in its body. It also requires one `return` of an object
+  literal whose values are the function's queries, each once, **in the
+  order they are made**. That order is what makes "the i-th name is
+  the i-th query" true for the build, the server and the adapter
+  without anything having to carry the pairing.
+- **The manifest** carries those names (`keys`, per prefetch). The
+  TypeScript codegen takes them from there; its own regex over the
+  handler source is gone, and so is the adapter's.
+- **The adapter** (`packages/ts/src/prefetch_capture.ts`) runs a
+  prefetch only on two round trips. `db.query` returns a mark with an
+  identity; what comes back is matched to its query by that identity,
+  not by position. It refuses a returned promise (so a plain function
+  that returns a helper's promise is caught, which the build cannot
+  see), a value that is not a query, a query not returned, a query
+  returned twice, and names or kinds that differ from the manifest's.
+  At startup it refuses any prefetch written `async`, including those
+  it would never run.
+- **Tests**: scanner unit tests per refusal; `prefetch_capture_test.ts`;
+  and through the real sidecar (`project_tests.zig`, "a prefetch's
+  queries are read by name"): three queries on two trips, two on one,
+  two operations on one URL, six clients at once. Reversing the order
+  the adapter declares its queries in fails that test.
+
+One trip or two is unchanged by this: a prefetch the server can read
+is not run by the adapter at all. Checked on the example shop: the
+server's generated table of queries per operation is byte for byte
+what it was before, and through the real sidecar (64 connections,
+100,000 requests, medians of five alternating rounds, before → after):
+
+| Request | Trips | req/s | p99 ms |
+|---|---|---|---|
+| `GET /products` (list) | 1 | 41,400 → 41,300 | 1.7 → 1.8 |
+| `GET /products/:id` | 1 | 84,200 → 83,900 | 1.0 → 1.0 |
+| `GET /products?q=` (search) | 2 | 21,100 → 21,000 | 3.3 → 3.4 |
+| `GET /` (dashboard, three queries) | 1 | 28,700 → 28,800 | 2.5 → 2.5 |
+
+Every difference is inside the spread of the five rounds; every answer
+was the right one.
+
 ---
 
 ## Layer 2: Lifecycle (uniform concept, native expression)

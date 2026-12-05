@@ -11,9 +11,10 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .create_collection
-export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const existing = await db.query("SELECT id FROM collections WHERE id = ?1", msg.id);
-  return { existing };
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    existing: db.query("SELECT id FROM collections WHERE id = ?1", msg.id),
+  };
 }
 
 // [handle] .create_collection

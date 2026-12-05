@@ -1,0 +1,97 @@
+# Prefetch: saying what to read
+
+A request passes through four functions you write, in this order:
+
+| | |
+|---|---|
+| `route` | Says which operation the request is, and its id and body |
+| `prefetch` | Says what the operation needs from the database |
+| `handle` | Decides, from those rows: writes, asks for workers, returns a status |
+| `render` | Makes the response |
+
+The server runs the steps between them. `prefetch` does not read the
+database: it **declares** queries, and the server runs them. The rows
+are there when `handle` and `render` run, under the names `prefetch`
+gave them.
+
+```ts
+// [prefetch] .transfer_inventory
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    source: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.id),
+    target: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.body.target_id),
+  };
+}
+
+// [handle] .transfer_inventory
+export function handle(ctx: HandleContext, db: WriteDb): string {
+  const source = ctx.prefetched.source;   // a row, or null
+  const target = ctx.prefetched.target;
+  if (!source || !target) return "not_found";
+  ...
+}
+```
+
+`db.query` declares a query for one row (or null). `db.queryAll`
+declares one for an array of rows. Neither returns rows.
+
+## Rules
+
+- **Not `async`, no `await`.** There is nothing to wait for: the
+  queries have not run when `prefetch` returns. Because of that, one
+  query cannot use another's rows. If the second read depends on the
+  first, write it as one SQL statement (a join, a subquery, `IN`).
+- **Return every query, by name, in the order you make them.** A query
+  may be held in a name first:
+
+  ```ts
+  const order = db.query("SELECT ... WHERE id = ?1", msg.id);
+  return { order };
+  ```
+
+- **One `return`, of an object written out.** Not an object built up
+  key by key, not a spread, and nothing in it that is not a query.
+- **The same queries on every request.** Parameters may differ; which
+  queries there are may not. No query inside an `if` or a loop. For a
+  list of ids, pass them to one `IN (?1, ?2, ...)`.
+- **`SELECT` only.** Writes belong to `handle`.
+- **At most 16 queries.**
+
+Nothing to read is `return {};`.
+
+## What you see when a rule is broken
+
+The build refuses what it can read from the source:
+
+```
+error: src/get_order.ts:10: [prefetch] .get_order must not be async and
+returns no promise. It declares what to read (`return { order:
+db.query(...) }`) and the server reads it: remove `async`
+```
+
+What it cannot read (a helper that returns a promise, a query made on
+some requests and not others) is refused when it runs: the request
+fails, and the reason is in the log of the process that runs your code,
+beginning `[prefetch] .<operation>:`.
+
+## One round trip or two
+
+When the build can read a query's SQL and tell where its parameters
+come from (the id, a field of the body, a number), the server runs it
+before your code is called at all: one exchange per request. When it
+cannot (SQL or a parameter built in the function), your `prefetch` is
+run to learn them: two exchanges. The build says which, per operation:
+
+```
+note: src/find_item.ts:14: [prefetch] .find_item uses 2-RT dispatch
+(SQL not statically extractable)
+```
+
+Both give the same rows under the same names. One trip is faster, so
+prefer a parameter that is `msg.id` or `msg.body.<field>` as it stands,
+and let `route` put the finished value in the body.
+
+## Work that waits
+
+Calling another service, or anything else that takes time, is not for
+`prefetch` or `handle`. It is a [worker](workers.md).

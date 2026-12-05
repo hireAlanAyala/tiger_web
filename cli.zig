@@ -828,6 +828,10 @@ const package_files = .{
         "node_modules/tigerweb-node/src/route_request.ts",
         @embedFile("packages/ts/src/route_request.ts"),
     },
+    .{
+        "node_modules/tigerweb-node/src/prefetch_capture.ts",
+        @embedFile("packages/ts/src/prefetch_capture.ts"),
+    },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{
         "node_modules/tigerweb-node/src/shm_client.ts",

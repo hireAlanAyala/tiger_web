@@ -1159,6 +1159,7 @@ fn build_adapter_tests(
         "src/generated/routing_test.ts",
         "packages/ts/test/protocol_test.ts",
         "packages/ts/test/route_request_test.ts",
+        "packages/ts/test/prefetch_capture_test.ts",
         "packages/ts/test/worker_test.ts",
         "packages/ts/test/worker_slot_test.ts",
         "packages/ts/test/serde_params_test.ts",

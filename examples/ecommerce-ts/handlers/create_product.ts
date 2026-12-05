@@ -19,9 +19,10 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .create_product
-export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const existing = await db.query("SELECT id FROM products WHERE id = ?1", msg.id);
-  return { existing };
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    existing: db.query("SELECT id FROM products WHERE id = ?1", msg.id),
+  };
 }
 
 // [handle] .create_product

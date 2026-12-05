@@ -8,9 +8,10 @@ export function route(_req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .list_collections
-export async function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
-  const collections = await db.queryAll("SELECT id, name, active FROM collections WHERE active = 1 ORDER BY id LIMIT ?1", 50);
-  return { collections };
+export function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    collections: db.queryAll("SELECT id, name, active FROM collections WHERE active = 1 ORDER BY id LIMIT ?1", 50),
+  };
 }
 
 // [handle] .list_collections

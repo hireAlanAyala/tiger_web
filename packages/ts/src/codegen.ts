@@ -28,6 +28,8 @@ interface ManifestAnnotation {
   returns?: string;
   /** Prefetch only: the queries the server runs itself (one round trip). */
   queries?: Array<{ params: unknown[] }>;
+  /** Prefetch only: the names its queries are returned under, in order. */
+  keys?: Array<{ key: string; mode: "query" | "queryAll" }>;
 }
 
 // Read manifest.
@@ -132,37 +134,14 @@ for (const r of routeTable) {
 }
 out += `];\n`;
 
-// Prefetch key map — extracted from handler source at build time.
-// Replaces the runtime fn.toString() hack in call_runtime_shm.ts.
-//
-// The annotation marker `// [prefetch] .<operation>` is stable under
-// unrelated edits in the file, unlike a line number. We locate the
-// function body by searching for the marker and slicing from there.
+// The names each prefetch returns its queries under, in the order it
+// makes them, as the scanner read them (annotation_scanner.zig, "What a
+// sidecar handler's `prefetch` may be"). The sidecar names the row sets
+// of a request by this list.
 interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }
 const prefetchKeyMapData: Record<string, PrefetchKeyInfo[]> = {};
 for (const ann of manifest.annotations) {
-  if (ann.phase !== "prefetch" || !ann.has_body) continue;
-  try {
-    const src = readFileSync(ann.file, "utf-8");
-    const marker = `// [prefetch] .${ann.operation}`;
-    const markerIdx = src.indexOf(marker);
-    if (markerIdx < 0) continue;
-    const bodyLines = src.slice(markerIdx);
-    const infos: PrefetchKeyInfo[] = [];
-    const callRe = /db\.(query|queryAll)\s*\(/g;
-    let cm;
-    while ((cm = callRe.exec(bodyLines)) !== null) {
-      infos.push({ key: "", mode: cm[1] === "query" ? "query" : "queryAll" });
-    }
-    const m = bodyLines.match(/return\s*(?:\{|\(\s*\{)\s*([^}]+)\}/);
-    if (m) {
-      const parts = m[1].split(",").map((p: string) => p.split(":")[0].trim()).filter(Boolean);
-      for (let i = 0; i < Math.min(parts.length, infos.length); i++) {
-        infos[i].key = parts[i];
-      }
-    }
-    if (infos.length > 0 && infos[0].key) prefetchKeyMapData[ann.operation] = infos;
-  } catch { /* Skip files that can't be read. */ }
+  if (ann.phase === "prefetch" && ann.keys) prefetchKeyMapData[ann.operation] = ann.keys;
 }
 
 // The queries the server runs itself, per operation, as the scanner

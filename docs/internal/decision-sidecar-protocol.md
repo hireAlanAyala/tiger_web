@@ -66,6 +66,11 @@ prefetch_cache.
 
 ## Async prefetch + render, sync handle + route
 
+> **Superseded for prefetch** (2026-05-04, implemented 2026-12-05): a
+> prefetch declares its queries and is not async. See
+> `decision-multi-language-sidecar.md`, "Prefetch declaration". The
+> QUERY sub-protocol below is a worker's, not a prefetch's.
+
 Prefetch and render are async (QUERY sub-protocol, multiple round
 trips, epoll-driven). Handle is intentionally sync — one round trip,
 no QUERY sub-protocol, microseconds on unix socket. Making handle

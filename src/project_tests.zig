@@ -64,7 +64,7 @@ const archive_item_source =
     \\}
     \\
     \\// [prefetch] .archive_item
-    \\export async function prefetch() { return {}; }
+    \\export function prefetch() { return {}; }
     \\
     \\// [handle] .archive_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
@@ -103,11 +103,13 @@ const find_item_source =
     \\}
     \\
     \\// [prefetch] .find_item
-    \\export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const q = String(msg.body.query || "");
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  const like = `%${String(msg.body.query || "")}%`;
     \\  const sql = "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10";
-    \\  const found = await db.queryAll(sql, `%${q}%`);
-    \\  return { found };
+    \\  return {
+    \\    found: db.queryAll(sql, like),
+    \\    total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like),
+    \\  };
     \\}
     \\
     \\// [handle] .find_item
@@ -118,7 +120,90 @@ const find_item_source =
     \\// [render] .find_item
     \\export function render(ctx: RenderContext): string {
     \\  const found = (ctx.prefetched.found as { name: string }[] | null) || [];
-    \\  return `<p>found=${found.map((item) => item.name).join(",")}</p>`;
+    \\  const total = ctx.prefetched.total as { n: number } | null;
+    \\  const names = found.map((item) => item.name).join(",");
+    \\  return `<p>found=${names} total=${total ? total.n : "not read"}</p>`;
+    \\}
+    \\
+;
+
+/// Two queries the server reads from the source and runs itself (one
+/// round trip), each held in a name before it is returned. Its `route`
+/// declines a request that says `by`: `count_named` has the same
+/// pattern and takes those.
+const count_items_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\
+    \\// [route] .count_items
+    \\// match GET /count
+    \\// query by
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  if (req.params.by) return null;
+    \\  return {};
+    \\}
+    \\
+    \\// [prefetch] .count_items
+    \\export function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
+    \\  const first = db.query("SELECT name FROM items ORDER BY name LIMIT ?1", 1);
+    \\  const names = db.queryAll("SELECT name FROM items ORDER BY name LIMIT ?1", 50);
+    \\  return { first, names };
+    \\}
+    \\
+    \\// [handle] .count_items
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .count_items
+    \\export function render(ctx: RenderContext): string {
+    \\  const first = ctx.prefetched.first as { name: string } | null;
+    \\  const names = ctx.prefetched.names as { name: string }[];
+    \\  return `<p>all first=${first ? first.name : "none"} count=${names.length}</p>`;
+    \\}
+    \\
+;
+
+/// Three queries whose parameter is built in the handler, so the
+/// sidecar declares them (two round trips): two for one row and one
+/// for many, which read differently if they are given each other's
+/// rows.
+const count_named_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\
+    \\// [route] .count_named
+    \\// match GET /count
+    \\// query by
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const by = req.params.by || "";
+    \\  if (by.length === 0) return null;
+    \\  return { id: "0".repeat(32), body: { by } };
+    \\}
+    \\
+    \\// [prefetch] .count_named
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  const like = `%${String(msg.body.by)}%`;
+    \\  const one = "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name";
+    \\  return {
+    \\    lowest: db.query(one + " LIMIT 1", like),
+    \\    names: db.queryAll(one + " LIMIT 50", like),
+    \\    total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like),
+    \\  };
+    \\}
+    \\
+    \\// [handle] .count_named
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .count_named
+    \\export function render(ctx: RenderContext): string {
+    \\  const lowest = ctx.prefetched.lowest as { name: string } | null;
+    \\  const names = ctx.prefetched.names as { name: string }[];
+    \\  const total = ctx.prefetched.total as { n: number };
+    \\  const list = names.map((item) => item.name).join(",");
+    \\  return `<p>named lowest=${lowest ? lowest.name : "none"} names=${list} n=${total.n}</p>`;
     \\}
     \\
 ;
@@ -140,7 +225,7 @@ const stamp_request_source =
     \\}
     \\
     \\// [prefetch] .request_stamp
-    \\export async function prefetch() { return {}; }
+    \\export function prefetch() { return {}; }
     \\
     \\// [handle] .request_stamp
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
@@ -245,7 +330,7 @@ const ping_source =
     \\}
     \\
     \\// [prefetch] .ping
-    \\export async function prefetch() { return {}; }
+    \\export function prefetch() { return {}; }
     \\
     \\// [handle] .ping
     \\export function handle(): string {
@@ -305,6 +390,9 @@ test "scaffolded project: its own operations are executed and recorded" {
     const found = try dev.request(.GET, "/find?q=test-it", null);
     try std.testing.expectEqual(std.http.Status.ok, found.status);
     try std.testing.expect(std.mem.indexOf(u8, found.body, "found=" ++ item_name) != null);
+    // Its prefetch declares two queries. Both are read, each under
+    // its name.
+    try std.testing.expect(std.mem.indexOf(u8, found.body, " total=1<") != null);
 
     // A handler dispatches a worker. The worker is given the item's id
     // and the body, reads the item, and returns; its handler is given
@@ -366,6 +454,124 @@ test "scaffolded project: its own operations are executed and recorded" {
     const completions = try wal_entries_count(shell, project, stamp_item, 1);
     try std.testing.expectEqual(@as(u32, 3), requests);
     try std.testing.expectEqual(@as(u32, 3), completions);
+}
+
+test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    const names = [_][]const u8{ "pear", "plum", "peach", "apple", "apricot", "fig" };
+    for (names, 0..) |name, index| {
+        const created = try dev.request(.POST, "/", try shell.fmt(
+            "{{\"id\":\"{x:0>32}\",\"name\":\"{s}\"}}",
+            .{ index + 1, name },
+        ));
+        try std.testing.expectEqual(std.http.Status.ok, created.status);
+    }
+
+    // One trip: the server reads both queries from the source and runs
+    // them before the sidecar is called.
+    const generated = try std.fs.cwd().readFileAlloc(
+        shell.arena.allocator(),
+        try shell.fmt("{s}/tigerweb/project.generated.zig", .{project}),
+        1024 * 1024,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_items") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_named") != null);
+    const all = try dev.request(.GET, "/count", null);
+    try std.testing.expectEqual(std.http.Status.ok, all.status);
+    try std.testing.expect(std.mem.indexOf(u8, all.body, "all first=apple count=6<") != null);
+
+    // The same pattern with `by`: the first operation's `route`
+    // declines, the sidecar names the other and declares its three
+    // queries, and the server runs them (two trips). One row, many
+    // rows, one row: each under its own name.
+    const named = try dev.request(.GET, "/count?by=ap", null);
+    try std.testing.expectEqual(std.http.Status.ok, named.status);
+    try std.testing.expect(
+        std.mem.indexOf(u8, named.body, "named lowest=apple names=apple,apricot n=2<") != null,
+    );
+    const none = try dev.request(.GET, "/count?by=zzz", null);
+    try std.testing.expect(std.mem.indexOf(u8, none.body, "named lowest=none names= n=0<") != null);
+
+    // At once, on every pipeline slot: each request is answered from
+    // its own queries, whichever trips the others are in.
+    var failures = std.atomic.Value(u32).init(0);
+    var threads: [names.len]std.Thread = undefined;
+    for (&threads, names) |*thread, name| {
+        thread.* = try std.Thread.spawn(.{}, prefetch_requests_run, .{ dev.port, name, &failures });
+    }
+    for (&threads) |*thread| thread.join();
+    if (failures.load(.monotonic) != 0) dev.log_print();
+    try std.testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+}
+
+/// One client of several: asks for the items named `name` both ways,
+/// and for all of them, and counts every answer that is not its own.
+fn prefetch_requests_run(port: u16, name: []const u8, failures: *std.atomic.Value(u32)) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+
+    const allocator = arena.allocator();
+    const named = std.fmt.allocPrint(
+        allocator,
+        "named lowest={s} names={s} n=1<",
+        .{ name, name },
+    ) catch unreachable;
+    const found = std.fmt.allocPrint(allocator, "found={s} total=1<", .{name}) catch unreachable;
+    const requests = [_]struct { path: []const u8, expected: []const u8 }{
+        .{
+            .path = std.fmt.allocPrint(allocator, "/count?by={s}", .{name}) catch unreachable,
+            .expected = named,
+        },
+        .{
+            .path = std.fmt.allocPrint(allocator, "/find?q={s}", .{name}) catch unreachable,
+            .expected = found,
+        },
+        .{ .path = "/count", .expected = "all first=apple count=6<" },
+    };
+    for (0..30) |round| {
+        const request = requests[round % requests.len];
+        const body = prefetch_request(allocator, port, request.path) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        if (std.mem.indexOf(u8, body, request.expected) == null) {
+            std.debug.print(
+                "{s}: expected {s}, got {s}\n",
+                .{ request.path, request.expected, body },
+            );
+            _ = failures.fetchAdd(1, .monotonic);
+        }
+    }
+}
+
+fn prefetch_request(allocator: std.mem.Allocator, port: u16, path: []const u8) ![]const u8 {
+    var client = std.http.Client{ .allocator = allocator };
+    defer client.deinit();
+
+    var body = std.ArrayList(u8).init(allocator);
+    const result = try client.fetch(.{
+        .location = .{ .url = try std.fmt.allocPrint(
+            allocator,
+            "http://127.0.0.1:{d}{s}",
+            .{ port, path },
+        ) },
+        .method = .GET,
+        .response_storage = .{ .dynamic = &body },
+    });
+    if (result.status != .ok) return error.NotOk;
+    return body.items;
 }
 
 test "example shop: workers charge an order, send its email and make a product's thumbnail" {
@@ -787,6 +993,8 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
 
     try dir.writeFile(.{ .sub_path = "src/archive_item.ts", .data = archive_item_source });
     try dir.writeFile(.{ .sub_path = "src/find_item.ts", .data = find_item_source });
+    try dir.writeFile(.{ .sub_path = "src/count_items.ts", .data = count_items_source });
+    try dir.writeFile(.{ .sub_path = "src/count_named.ts", .data = count_named_source });
     try dir.writeFile(.{ .sub_path = "src/request_stamp.ts", .data = stamp_request_source });
     try dir.writeFile(.{ .sub_path = "src/stamp_item.ts", .data = stamp_item_source });
 

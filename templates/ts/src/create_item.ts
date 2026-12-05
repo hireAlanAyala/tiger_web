@@ -11,7 +11,7 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .create_item
-export async function prefetch() { return {}; }
+export function prefetch() { return {}; }
 
 // [handle] .create_item
 export function handle(ctx: HandleContext, db: WriteDb): string {

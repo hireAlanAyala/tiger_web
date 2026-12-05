@@ -312,15 +312,6 @@ and `docs/internal/decision-runtime-topology.md`.
 
 ### Defects and gaps
 
-- **An `async` prefetch is not captured in full on the two-trip path.**
-  That path learns a handler's queries by calling its `prefetch` with a
-  recording database; the call returns at the first `await`, so queries
-  after it are missed. Read from the code, not yet reproduced (the
-  example's `create_order` was rewritten around it). One-trip
-  operations are not affected: the scanner extracts their queries.
-  Needs a failing test, then a fix, before a project whose operations
-  always take two trips can be trusted. The scanner could also refuse
-  an `async` prefetch outright.
 - **A new connection is accepted on the next tick,** so a client that
   does not keep its connection open waits 5 ms on average (100 req/s on
   one such connection). A request the handler's `route` declines closes

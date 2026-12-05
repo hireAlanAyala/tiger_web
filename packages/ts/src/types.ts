@@ -29,21 +29,26 @@ export interface PrefetchMessage {
   body: Record<string, unknown>;
 }
 
-/** Prefetch query — a single SQL query declaration. */
+/** A query a prefetch has declared. It holds no rows: return it under
+ *  the name `handle` and `render` will find its rows by. */
 export interface PrefetchQuery {
-  sql: string;
-  params: unknown[];
-  mode: "query" | "queryAll";
+  readonly index: number;
 }
 
-/** Read-only database for prefetch.
- *  db.query() returns a single row or null.
- *  db.queryAll() returns an array of rows. */
+/** What a prefetch is given to declare its queries with. Nothing is read
+ *  here: the server runs the queries after `prefetch` returns.
+ *
+ *      export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+ *        return { order: db.query("SELECT ... WHERE id = ?1", msg.id) };
+ *      }
+ *
+ *  A prefetch is not `async`, and returns its queries in the order it
+ *  makes them. */
 export interface PrefetchDb {
-  /** Single row or null. */
-  query(sql: string, ...params: unknown[]): PrefetchQuery | Promise<any>;
-  /** Array of rows. */
-  queryAll(sql: string, ...params: unknown[]): PrefetchQuery | Promise<any>;
+  /** Declare a query for one row, or null when there is none. */
+  query(sql: string, ...params: unknown[]): PrefetchQuery;
+  /** Declare a query for an array of rows. */
+  queryAll(sql: string, ...params: unknown[]): PrefetchQuery;
 }
 
 /** Handle context — prefetched data + request body for the handle phase. */

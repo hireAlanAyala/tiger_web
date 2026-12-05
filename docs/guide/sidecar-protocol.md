@@ -365,6 +365,15 @@ html is ignored.
 [keys: ...]                   — key_count × { key_len:1, key_bytes, mode:1 }
 ```
 
+The queries are in the order the handler's `prefetch` made them, and
+`keys[i]` is the name it returned `queries[i]` under: one key per
+query. The server runs the queries in that order and sends the row
+sets back in it. A prefetch declares the same queries, under the same
+names, on every request (the build's manifest lists them, `keys` on
+the prefetch annotation); an adapter refuses a prefetch that returns a
+promise or anything that is not one of its queries, and answers
+`failure`.
+
 ## Worker Dispatch
 
 The worker SHM uses the same slot layout and frame format as the
