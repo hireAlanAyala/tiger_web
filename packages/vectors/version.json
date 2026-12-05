@@ -1,5 +1,0 @@
-{
-  "protocol_version": 2,
-  "description": "Tiger Web binary protocol — CALL/RESULT over shared memory",
-  "generated_by": "protocol.zig unit tests"
-}

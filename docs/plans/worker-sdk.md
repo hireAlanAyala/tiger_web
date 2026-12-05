@@ -152,11 +152,11 @@ the SDK that speaks it.
   the real TS sidecar and drives an order to `paid`, its email to
   `sent` and a product to its thumbnail (`project_tests.zig`, "example
   shop").
-- [ ] **9. Docs.** Worker section in `docs/guide/`; correct
-  `decision-worker-architecture.md` where steps 3-6 changed it (it
-  still describes a global `worker` object and type-tagged args);
-  `packages/vectors/version.json` says protocol 2 and nothing reads
-  it: delete it or generate it; delete this plan.
+- [ ] **9. Docs.** Done: the worker guide (`docs/guide/workers.md`);
+  `decision-worker-architecture.md` corrected;
+  `packages/vectors/version.json` deleted (it said protocol 2 and
+  nothing read it). Left: delete this plan, once the open item below
+  (a failed log write) is settled and L has gone to `todo.md`.
 
 Landed alongside step 1 (2026-12-04, not plan steps):
 
