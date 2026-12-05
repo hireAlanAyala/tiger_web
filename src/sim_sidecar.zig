@@ -16,6 +16,7 @@ const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const message = @import("message.zig");
 const protocol = @import("protocol.zig");
+const sidecar_dispatch = @import("sidecar_dispatch.zig");
 const App = @import("app.zig");
 const Storage = App.Storage;
 const ServerType = @import("framework/server.zig").ServerType;
@@ -224,7 +225,7 @@ const SimSidecar = struct {
         const args = payload[11 + name_len ..];
 
         // Build RESULT data based on function name.
-        var data_buf: [1024]u8 = undefined;
+        var data_buf: [4096]u8 = undefined;
         var data_pos: usize = 0;
         var flag: protocol.ResultFlag = .success;
 
@@ -1105,6 +1106,106 @@ test "1-RT: the combined CALL carries the request's method and path" {
     const params_expected = [_]u8{ 1, 1, @intFromEnum(protocol.TypeTag.text), 0, 32 } ++
         "aabbccdd11223344aabbccdd11223344";
     try std.testing.expectEqualSlices(u8, params_expected, seen.params());
+}
+
+/// One 1-RT request; returns the params section the sidecar was given.
+fn test_params_seen(
+    h: *TestHarness,
+    path: []const u8,
+    body: []const u8,
+    params_buf: *[256]u8,
+) ![]const u8 {
+    h.io.inject_post(TestHarness.http_slot, path, body);
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    const seen = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
+    const params = seen.params();
+    stdx.copy_disjoint(.exact, u8, params_buf[0..params.len], params);
+    return params_buf[0..params.len];
+}
+
+test "1-RT: an id the handler's route takes from the body is predicted from the body" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const text = @intFromEnum(protocol.TypeTag.text);
+    var params_buf: [256]u8 = undefined;
+    const params = try test_params_seen(
+        &h,
+        "/products",
+        "{\"id\":\"aabbccdd11223344aabbccdd11223344\",\"name\":\"Widget\"}",
+        &params_buf,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        [_]u8{ 1, 1, text, 0, 32 } ++ "aabbccdd11223344aabbccdd11223344",
+        params,
+    );
+}
+
+test "1-RT: a body without the id predicts what the handler's route falls back to" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const text = @intFromEnum(protocol.TypeTag.text);
+    var params_buf: [256]u8 = undefined;
+    const params = try test_params_seen(&h, "/products", "{\"name\":\"Widget\"}", &params_buf);
+    try std.testing.expectEqualSlices(u8, [_]u8{ 1, 1, text, 0, 32 } ++ "0" ** 32, params);
+}
+
+test "1-RT: a parameter the handler's route takes from the path is predicted from the path" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const text = @intFromEnum(protocol.TypeTag.text);
+    var params_buf: [256]u8 = undefined;
+    const params = try test_params_seen(
+        &h,
+        "/products/aabbccdd11223344aabbccdd11223344/transfer-inventory/" ++
+            "11112222333344445555666677778888",
+        "{\"quantity\":1}",
+        &params_buf,
+    );
+    // Two queries: the source by the request's id, the target by the
+    // path's second parameter.
+    try std.testing.expectEqualSlices(
+        u8,
+        [_]u8{ 2, 1, text, 0, 32 } ++ "aabbccdd11223344aabbccdd11223344" ++
+            [_]u8{ 1, text, 0, 32 } ++ "11112222333344445555666677778888",
+        params,
+    );
+}
+
+test "1-RT: a predicted parameter too long to send falls back to two round trips" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The path's second parameter is a query's parameter; the params
+    // section holds `handle_render_params_max` bytes.
+    const path = "/products/aabbccdd11223344aabbccdd11223344/transfer-inventory/" ++
+        "a" ** (sidecar_dispatch.handle_render_params_max + 1);
+    h.io.inject_post(TestHarness.http_slot, path, "{\"quantity\":1}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
 }
 
 test "2-RT: the second CALL carries no route, it was already run" {

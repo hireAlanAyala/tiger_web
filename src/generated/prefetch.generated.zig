@@ -7,13 +7,28 @@
 
 const protocol = @import("../protocol.zig");
 
-pub const ParamSource = enum { none, id, body_field, literal_int, body_json_array };
+// Where the server takes a query parameter from in the request,
+// before the handler's route function has run. `id` is the path's
+// `:id`; `field` names a path parameter or a body field.
+pub const ParamSource = enum {
+    none,
+    id,
+    path_param,
+    body_field,
+    zero_id,
+    literal_int,
+    body_json_array,
+};
+
+// What a body field that is absent (or not a string) is bound as.
+pub const Absent = enum { null_value, empty, zeros };
 
 pub const ParamSpec = struct {
     source: ParamSource,
     field: []const u8,
     subfield: []const u8 = "",
     int_val: i64,
+    absent: Absent = .null_value,
 };
 
 pub const QuerySpec = struct {
@@ -33,7 +48,7 @@ pub const specs = [30]?PrefetchSpec{
         .{
             .sql = "SELECT id FROM products WHERE id = ?1",
             .mode = .query,
-            .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+            .params = &.{.{ .source = .body_field, .field = "id", .int_val = 0, .absent = .zeros }},
             .key = "existing",
         },
     } }, // .create_product
@@ -81,7 +96,7 @@ pub const specs = [30]?PrefetchSpec{
         .{
             .sql = "SELECT id FROM collections WHERE id = ?1",
             .mode = .query,
-            .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+            .params = &.{.{ .source = .body_field, .field = "id", .int_val = 0, .absent = .zeros }},
             .key = "existing",
         },
     } }, // .create_collection
@@ -135,7 +150,7 @@ pub const specs = [30]?PrefetchSpec{
         .{
             .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1",
             .mode = .query,
-            .params = &.{.{ .source = .body_field, .field = "target_id", .int_val = 0 }},
+            .params = &.{.{ .source = .path_param, .field = "sub_id", .int_val = 0 }},
             .key = "target",
         },
     } }, // .transfer_inventory
@@ -198,7 +213,7 @@ pub const specs = [30]?PrefetchSpec{
         .{
             .sql = "SELECT email, code, expires_at FROM login_codes WHERE email = ?1",
             .mode = .query,
-            .params = &.{.{ .source = .body_field, .field = "email", .int_val = 0 }},
+            .params = &.{.{ .source = .body_field, .field = "email", .int_val = 0, .absent = .empty }},
             .key = "login_code",
         },
     } }, // .verify_login_code

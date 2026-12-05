@@ -883,6 +883,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.state_machine.storage,
                 spec,
                 &msg,
+                &route_result.path_params,
                 body,
                 &rows_buf,
                 &params_buf,
@@ -1030,7 +1031,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn native_route(
             method: http.Method,
             path: []const u8,
-        ) ?struct { operation: @import("../message.zig").Operation, id: u128 } {
+        ) ?struct {
+            operation: @import("../message.zig").Operation,
+            id: u128,
+            /// Slices of `path`.
+            path_params: @import("parse.zig").RouteParams,
+        } {
             assert(path.len > 0);
             assert(path[0] == '/');
             const parse = @import("parse.zig");
@@ -1057,7 +1063,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                                 matched_id = stdx.parse_uuid(v) orelse 0;
                             }
                         }
-                        return .{ .operation = route.operation, .id = matched_id };
+                        return .{
+                            .operation = route.operation,
+                            .id = matched_id,
+                            .path_params = path_params,
+                        };
                     }
                 }
             }
@@ -1092,11 +1102,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Execute prefetch SQL queries and serialize row sets into
         /// rows_buf, and the parameters each query was given into
         /// params_buf (layout: `sidecar_dispatch.Route.params`). Null
-        /// if the parameters do not fit.
+        /// if the parameters do not fit; nothing has been changed, the
+        /// queries only read.
         fn execute_prefetch_queries(
             storage: *Storage,
             spec: *const prefetch_specs.PrefetchSpec,
             msg: *const @import("../message.zig").Message,
+            path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
             rows_buf: *[@import("../sidecar_dispatch.zig").handle_render_rows_max]u8,
             params_buf: *[@import("../sidecar_dispatch.zig").handle_render_params_max]u8,
@@ -1109,7 +1121,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             for (spec.queries) |query| {
                 var param_buf: [4096]u8 = undefined;
-                const params = assemble_query_params(query.params, msg, body, &param_buf);
+                const params = assemble_query_params(
+                    query.params,
+                    msg,
+                    path_params,
+                    body,
+                    &param_buf,
+                ) orelse return null;
                 if (params_pos + 1 + params.len > params_buf.len) return null;
                 params_buf[params_pos] = params.count;
                 params_pos += 1;
@@ -1148,16 +1166,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
         }
 
-        /// Assemble binary wire-format params for a prefetch query.
-        /// Returns the param count and total byte length in param_buf.
+        /// Assemble binary wire-format params for a prefetch query, from
+        /// where the scanner says `route` takes each (see "Following
+        /// `route`" in annotation_scanner.zig). Returns the param count
+        /// and total byte length in param_buf, or null if they do not
+        /// fit: a path or body value can be as long as the request.
         fn assemble_query_params(
             params: []const prefetch_specs.ParamSpec,
             msg: *const @import("../message.zig").Message,
+            path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
             param_buf: *[4096]u8,
-        ) struct { len: usize, count: u8 } {
+        ) ?struct { len: usize, count: u8 } {
             assert(msg.operation != .root);
             const proto = @import("../protocol.zig");
+            const id_zero = "0" ** 32;
             var pos: usize = 0;
             var count: u8 = 0;
 
@@ -1168,57 +1191,93 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         // stdx.write_uuid_to_buf has a comptime roundtrip
                         // self-test against parse_uuid; ~100x faster than
                         // std.fmt.bufPrint("{x:0>32}", ...) on ReleaseFast.
-                        const id_buf = param_buf[pos + 3 ..][0..32];
-                        stdx.write_uuid_to_buf(id_buf, msg.id);
-                        const id_hex: []u8 = id_buf;
-                        param_buf[pos] = @intFromEnum(proto.TypeTag.text);
-                        std.mem.writeInt(
-                            u16,
-                            param_buf[pos + 1 ..][0..2],
-                            @intCast(id_hex.len),
-                            .big,
-                        );
-                        pos += 3 + id_hex.len;
-                        count += 1;
+                        var id_hex: [32]u8 = undefined;
+                        stdx.write_uuid_to_buf(&id_hex, msg.id);
+                        pos = param_write_text(param_buf, pos, &id_hex) orelse return null;
+                    },
+                    .zero_id => {
+                        pos = param_write_text(param_buf, pos, id_zero) orelse return null;
+                    },
+                    .path_param => {
+                        // The route table and this one are generated
+                        // separately; a name the pattern lacks is NULL,
+                        // which the sidecar then refuses.
+                        pos = if (path_params.get(p.field)) |value|
+                            param_write_text(param_buf, pos, value) orelse return null
+                        else
+                            param_write_null(param_buf, pos) orelse return null;
                     },
                     .body_field => {
-                        const val = json_extract_string(body, p.field) orelse break;
-                        param_buf[pos] = @intFromEnum(proto.TypeTag.text);
-                        std.mem.writeInt(u16, param_buf[pos + 1 ..][0..2], @intCast(val.len), .big);
-                        pos += 3;
-                        stdx.copy_disjoint(.exact, u8, param_buf[pos..][0..val.len], val);
-                        pos += val.len;
-                        count += 1;
+                        const found = json_extract_string(body, p.field);
+                        const value: ?[]const u8 = switch (p.absent) {
+                            .null_value => found,
+                            // `String(parsed.field || fallback)`: an
+                            // empty string takes the fallback too.
+                            .empty => found orelse "",
+                            .zeros => if (found) |text|
+                                (if (text.len == 0) id_zero else text)
+                            else
+                                id_zero,
+                        };
+                        pos = if (value) |text|
+                            param_write_text(param_buf, pos, text) orelse return null
+                        else
+                            param_write_null(param_buf, pos) orelse return null;
                     },
                     .literal_int => {
+                        if (pos + 9 > param_buf.len) return null;
                         param_buf[pos] = @intFromEnum(proto.TypeTag.integer);
                         std.mem.writeInt(i64, param_buf[pos + 1 ..][0..8], p.int_val, .little);
                         pos += 9;
-                        count += 1;
                     },
                     .body_json_array => {
+                        // Room for the header and at least "[".
+                        if (pos + 3 >= param_buf.len) return null;
                         param_buf[pos] = @intFromEnum(proto.TypeTag.text);
-                        pos += 3;
-                        const json_val = build_json_array_param(
+                        if (build_json_array_param(
                             body,
                             p.field,
                             p.subfield,
-                            param_buf[pos..],
-                        ) orelse break;
-                        std.mem.writeInt(
-                            u16,
-                            param_buf[pos - 2 ..][0..2],
-                            @intCast(json_val.len),
-                            .big,
-                        );
-                        pos += json_val.len;
-                        count += 1;
+                            param_buf[pos + 3 ..],
+                        )) |json_val| {
+                            std.mem.writeInt(
+                                u16,
+                                param_buf[pos + 1 ..][0..2],
+                                @intCast(json_val.len),
+                                .big,
+                            );
+                            pos += 3 + json_val.len;
+                        } else {
+                            // Not an array of objects: NULL, as the
+                            // handler's own prefetch would not pass.
+                            pos = param_write_null(param_buf, pos) orelse return null;
+                        }
                     },
-                    .none => {},
+                    .none => continue,
                 }
+                count += 1;
             }
 
             return .{ .len = pos, .count = count };
+        }
+
+        /// Append a text param. Returns the new position, or null if it
+        /// does not fit.
+        fn param_write_text(param_buf: *[4096]u8, pos: usize, text: []const u8) ?usize {
+            assert(pos <= param_buf.len);
+            if (text.len > std.math.maxInt(u16)) return null;
+            if (pos + 3 + text.len > param_buf.len) return null;
+            param_buf[pos] = @intFromEnum(@import("../protocol.zig").TypeTag.text);
+            std.mem.writeInt(u16, param_buf[pos + 1 ..][0..2], @intCast(text.len), .big);
+            stdx.copy_disjoint(.exact, u8, param_buf[pos + 3 ..][0..text.len], text);
+            return pos + 3 + text.len;
+        }
+
+        fn param_write_null(param_buf: *[4096]u8, pos: usize) ?usize {
+            assert(pos <= param_buf.len);
+            if (pos + 1 > param_buf.len) return null;
+            param_buf[pos] = @intFromEnum(@import("../protocol.zig").TypeTag.null);
+            return pos + 1;
         }
 
         /// Build a JSON array from a body field's array of objects.

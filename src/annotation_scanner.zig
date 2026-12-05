@@ -137,6 +137,9 @@ const Annotation = struct {
     route_match: ?RouteMatch = null,
     extraction_failed: bool = false, // SQL extraction attempted but failed
     prefetch_queries: []const PrefetchQuery = &.{},
+    /// The same queries' parameters as the server takes them from the
+    /// request, one list per query. See "Following `route`".
+    prefetch_server_queries: []const []const ServerParam = &.{},
     param_hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_hint_count: u8 = 0,
     id_field: ?[]const u8 = null, // [worker] only: field name in worker result for entity id
@@ -1299,7 +1302,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
                 // No error, no annotation needed — automatic detection.
-                const plan = prefetch_plan(
+                var plan = prefetch_plan(
                     allocator,
                     body,
                     quote,
@@ -1313,11 +1316,36 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                         ann.file, ann.line, ann.operation,
                     });
                 }
+                // The server runs the queries before `route`: it must
+                // be able to tell where `route` takes their parameters
+                // from.
+                var for_server: []const []const ServerParam = &.{};
+                if (plan == .one_trip) {
+                    const trace = route_trace_for(
+                        allocator,
+                        annotations.items,
+                        files.items,
+                        ann.operation,
+                    );
+                    if (server_queries(allocator, plan.one_trip, &trace)) |predicted| {
+                        for_server = predicted;
+                    } else {
+                        plan = .two_trips;
+                        try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch " ++
+                            "(a query parameter comes from the route function in a way " ++
+                            "the build does not follow)\n", .{
+                            ann.file, ann.line, ann.operation,
+                        });
+                    }
+                }
                 for (annotations.items) |*a| {
                     const same_op = std.mem.eql(u8, a.operation, ann.operation);
                     if (a.phase == .prefetch and same_op) {
                         switch (plan) {
-                            .one_trip => |queries| a.prefetch_queries = queries,
+                            .one_trip => |queries| {
+                                a.prefetch_queries = queries;
+                                a.prefetch_server_queries = for_server;
+                            },
                             // The emitter writes null for it (2-RT).
                             .two_trips => a.extraction_failed = true,
                         }
@@ -1737,6 +1765,500 @@ fn body_references_sql(body: []const u8, phase: Phase) bool {
 
 fn sql_preview(sql: []const u8) []const u8 {
     return sql[0..@min(sql.len, 40)];
+}
+
+// =====================================================================
+// Following `route` — what the server may predict
+// =====================================================================
+//
+// To answer in one round trip the server runs a sidecar operation's
+// prefetch queries before the handler's `route` has run. The queries'
+// parameters are written in terms of what `route` returns (`msg.id`,
+// `msg.body.field`), so the server needs to know where `route` takes
+// those from in the request. The scanner reads that off the route
+// function's source, for the shapes below and no others.
+//
+// This is a prediction. The sidecar checks every one against what
+// `route` actually returned and refuses the server's rows on a miss,
+// so a shape read wrongly here costs a round trip, not a wrong row.
+// A shape not read at all makes the operation take two round trips.
+
+/// What the server does when a body field is not in the request (or is
+/// not a JSON string), mirroring what `route` does with it.
+const Absent = enum {
+    /// `parsed.field`: the handler sees undefined, the query gets NULL.
+    null_value,
+    /// `String(parsed.field || "")`.
+    empty,
+    /// `String(parsed.field || "0".repeat(32))`: the zero id.
+    zeros,
+};
+
+/// Where one value in `route`'s result comes from in the request.
+const RouteValue = union(enum) {
+    /// Not a shape the scanner follows.
+    unknown,
+    /// `req.params.name`, where `name` is in the route pattern.
+    path_param: []const u8,
+    /// A field of the JSON request body.
+    body_field: struct { field: []const u8, absent: Absent },
+    /// `"0".repeat(32)`, or no value at all where an id is expected.
+    zero_id,
+};
+
+const RouteTrace = struct {
+    id: RouteValue,
+    body: Body,
+
+    const Body = union(enum) {
+        unknown,
+        /// `route` returned no body: the handler sees the request's own.
+        request,
+        /// `route` built the body, field by field.
+        fields: []const Field,
+    };
+    const Field = struct { name: []const u8, value: RouteValue };
+
+    const unknown: RouteTrace = .{ .id = .unknown, .body = .unknown };
+
+    /// What the server assumed before the scanner followed `route`:
+    /// the id is the path's, the body is the request's. Still right for
+    /// a handler language the scanner does not follow.
+    const request_shaped: RouteTrace = .{ .id = .{ .path_param = "id" }, .body = .request };
+
+    fn field(trace: *const RouteTrace, name: []const u8) RouteValue {
+        return switch (trace.body) {
+            .unknown => .unknown,
+            .request => .{ .body_field = .{ .field = name, .absent = .null_value } },
+            .fields => |fields| for (fields) |entry| {
+                if (std.mem.eql(u8, entry.name, name)) break entry.value;
+            } else .unknown,
+        };
+    }
+};
+
+/// Where the server takes a query parameter from. `ParamSpec` says the
+/// same thing in terms of `route`'s result; this is in terms of the
+/// request, which is all the server has.
+const ServerParam = union(enum) {
+    /// The path's `:id`, as 32 hex digits (zero when absent or not one).
+    path_id,
+    path_param: []const u8,
+    body_field: struct { field: []const u8, absent: Absent },
+    zero_id,
+    literal_int: i64,
+    body_json_array: struct { field: []const u8, subfield: []const u8 },
+};
+
+/// Null when the server cannot predict the parameter.
+fn server_param(spec: ParamSpec, trace: *const RouteTrace) ?ServerParam {
+    const value: RouteValue = switch (spec.source) {
+        .literal_int => return .{ .literal_int = spec.int_val },
+        .id => trace.id,
+        .body_field, .body_json_array => trace.field(spec.field),
+    };
+    if (spec.source == .body_json_array) {
+        // The array must be the request's own, untouched.
+        if (value != .body_field) return null;
+        if (value.body_field.absent != .null_value) return null;
+        return .{ .body_json_array = .{
+            .field = value.body_field.field,
+            .subfield = spec.subfield,
+        } };
+    }
+    return switch (value) {
+        .unknown => null,
+        .zero_id => .zero_id,
+        .body_field => |body_field| .{ .body_field = .{
+            .field = body_field.field,
+            .absent = body_field.absent,
+        } },
+        .path_param => |name| if (spec.source == .id and std.mem.eql(u8, name, "id"))
+            .path_id
+        else
+            .{ .path_param = name },
+    };
+}
+
+/// Every query's parameters as the server takes them, or null if any
+/// one cannot be predicted.
+fn server_queries(
+    allocator: std.mem.Allocator,
+    queries: []const PrefetchQuery,
+    trace: *const RouteTrace,
+) ?[]const []const ServerParam {
+    const result = allocator.alloc([]const ServerParam, queries.len) catch return null;
+    for (queries, result) |query, *server_query| {
+        const params = allocator.alloc(ServerParam, query.params.len) catch return null;
+        for (query.params, params) |spec, *param| {
+            param.* = server_param(spec, trace) orelse return null;
+        }
+        server_query.* = params;
+    }
+    return result;
+}
+
+/// Read a TypeScript `route` function. `body` is the text between its
+/// braces, `request_name` its parameter, `path_params` the names in
+/// its pattern.
+///
+/// Followed: one `return { id, body: { ... } }` (any other return must
+/// be `null`), whose values are `req.params.name`, `"0".repeat(32)`,
+/// `parsed.field`, `String(parsed.field || "")`,
+/// `String(parsed.field || "0".repeat(32))`, or a `const` bound to one
+/// of those, where `parsed` is a `const` bound to
+/// `JSON.parse(req.body || "{}")`.
+fn route_trace_ts(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    request_name: []const u8,
+    path_params: []const []const u8,
+) RouteTrace {
+    assert(request_name.len > 0);
+    const follow: RouteFollow = .{
+        .body = body,
+        .request_name = request_name,
+        .path_params = path_params,
+    };
+    const object = follow.returned_object() orelse return RouteTrace.unknown;
+
+    var trace: RouteTrace = .{ .id = .zero_id, .body = .request };
+    var entries = JsEntryIterator{ .text = object };
+    while (entries.next()) |entry| {
+        const property = js_property(entry) orelse return RouteTrace.unknown;
+        if (std.mem.eql(u8, property.key, "id")) {
+            trace.id = follow.value(property.value, 0);
+        } else if (std.mem.eql(u8, property.key, "body")) {
+            trace.body = follow.body_fields(allocator, property.value);
+        }
+        // `params` and anything else do not reach a query parameter.
+    }
+    return trace;
+}
+
+const RouteFollow = struct {
+    body: []const u8,
+    request_name: []const u8,
+    path_params: []const []const u8,
+
+    const depth_max = 4;
+
+    /// The text between the braces of the function's one returned
+    /// object. Null if there is none, more than one, or a return that
+    /// is neither an object literal nor `null`.
+    fn returned_object(follow: *const RouteFollow) ?[]const u8 {
+        const body = follow.body;
+        var object: ?[]const u8 = null;
+        var tokens = CodeTokenIterator{ .body = body, .line_comment = "//" };
+        while (tokens.next()) |token| {
+            if (!std.mem.eql(u8, body[token.start..token.end], "return")) continue;
+            const rest = std.mem.trimLeft(u8, body[token.end..], " \t\r\n");
+            if (std.mem.startsWith(u8, rest, "null")) continue;
+            if (!std.mem.startsWith(u8, rest, "{")) return null;
+            if (object != null) return null;
+            const open = body.len - rest.len;
+            const close = js_bracket_end(body, open) orelse return null;
+            object = body[open + 1 .. close];
+        }
+        return object;
+    }
+
+    fn body_fields(
+        follow: *const RouteFollow,
+        allocator: std.mem.Allocator,
+        expression: []const u8,
+    ) RouteTrace.Body {
+        const text = std.mem.trim(u8, expression, " \t\r\n");
+        if (text.len < 2 or text[0] != '{') return .unknown;
+        const close = js_bracket_end(text, 0) orelse return .unknown;
+        if (close != text.len - 1) return .unknown;
+
+        var fields = std.ArrayList(RouteTrace.Field).init(allocator);
+        var entries = JsEntryIterator{ .text = text[1..close] };
+        while (entries.next()) |entry| {
+            const property = js_property(entry) orelse return .unknown;
+            fields.append(.{
+                .name = property.key,
+                .value = follow.value(property.value, 0),
+            }) catch return .unknown;
+        }
+        return .{ .fields = fields.toOwnedSlice() catch return .unknown };
+    }
+
+    fn value(follow: *const RouteFollow, expression: []const u8, depth: u32) RouteValue {
+        if (depth >= depth_max) return .unknown;
+        var text = std.mem.trim(u8, expression, " \t\r\n");
+        if (js_squeezed_equal(text, "\"0\".repeat(32)")) return .zero_id;
+
+        // String( ... ) around the whole expression.
+        var stringified = false;
+        if (std.mem.startsWith(u8, text, "String(") and text[text.len - 1] == ')') {
+            const close = js_bracket_end(text, "String".len) orelse return .unknown;
+            if (close != text.len - 1) return .unknown;
+            text = std.mem.trim(u8, text["String(".len..close], " \t\r\n");
+            stringified = true;
+        }
+
+        // `|| ""` or `|| "0".repeat(32)` after the source.
+        var absent: ?Absent = null;
+        if (js_index_top_level(text, "||")) |index| {
+            const fallback = text[index + 2 ..];
+            if (js_squeezed_equal(fallback, "\"\"")) {
+                absent = .empty;
+            } else if (js_squeezed_equal(fallback, "\"0\".repeat(32)")) {
+                absent = .zeros;
+            } else return .unknown;
+            text = std.mem.trim(u8, text[0..index], " \t\r\n");
+        }
+        // String(undefined) is the text "undefined": not followed.
+        if (stringified and absent == null) return .unknown;
+
+        if (js_member(text)) |member| {
+            if (follow.is_request_member(member.object, "params")) {
+                for (follow.path_params) |name| {
+                    if (std.mem.eql(u8, name, member.property)) return .{ .path_param = name };
+                }
+                return .unknown; // A query parameter.
+            }
+            if (!follow.is_parsed_body(member.object)) return .unknown;
+            return .{ .body_field = .{
+                .field = member.property,
+                .absent = absent orelse .null_value,
+            } };
+        }
+
+        // A const bound to one of the above. A fallback applied to the
+        // name would stack on the binding's own: not followed.
+        if (absent != null or stringified) return .unknown;
+        if (!js_is_identifier(text)) return .unknown;
+        const initializer = follow.const_initializer(text) orelse return .unknown;
+        return follow.value(initializer, depth + 1);
+    }
+
+    /// True if `text` is `req.<property>`, for the function's own name
+    /// for the request.
+    fn is_request_member(follow: *const RouteFollow, text: []const u8, property: []const u8) bool {
+        const member = js_member(text) orelse return false;
+        return std.mem.eql(u8, member.object, follow.request_name) and
+            std.mem.eql(u8, member.property, property);
+    }
+
+    /// True if `name` is a const bound to the parsed request body:
+    /// `JSON.parse(req.body || "{}")` or `JSON.parse(req.body)`.
+    fn is_parsed_body(follow: *const RouteFollow, name: []const u8) bool {
+        if (!js_is_identifier(name)) return false;
+        const initializer = std.mem.trim(
+            u8,
+            follow.const_initializer(name) orelse return false,
+            " \t\r\n",
+        );
+        if (!std.mem.startsWith(u8, initializer, "JSON.parse(")) return false;
+        const close = js_bracket_end(initializer, "JSON.parse".len) orelse return false;
+        if (close != initializer.len - 1) return false;
+        var argument = std.mem.trim(u8, initializer["JSON.parse(".len..close], " \t\r\n");
+        if (js_index_top_level(argument, "||")) |index| {
+            if (!js_squeezed_equal(argument[index + 2 ..], "\"{}\"")) return false;
+            argument = std.mem.trim(u8, argument[0..index], " \t\r\n");
+        }
+        return follow.is_request_member(argument, "body");
+    }
+
+    /// The expression a `const name = ...;` in the function binds. Null
+    /// if there is not exactly one such binding.
+    fn const_initializer(follow: *const RouteFollow, name: []const u8) ?[]const u8 {
+        const body = follow.body;
+        var found: ?[]const u8 = null;
+        var tokens = CodeTokenIterator{ .body = body, .line_comment = "//" };
+        while (tokens.next()) |token| {
+            if (!std.mem.eql(u8, body[token.start..token.end], "const")) continue;
+            const declared = tokens.next() orelse return null;
+            if (!std.mem.eql(u8, body[declared.start..declared.end], name)) continue;
+            const after = std.mem.trimLeft(u8, body[declared.end..], " \t");
+            if (!std.mem.startsWith(u8, after, "=")) return null;
+            if (found != null) return null;
+            const start = body.len - after.len + 1;
+            const end = js_index_top_level(body[start..], ";") orelse return null;
+            found = body[start..][0..end];
+        }
+        return found;
+    }
+};
+
+/// True if `text`, with its whitespace removed, is `expected`.
+fn js_squeezed_equal(text: []const u8, expected: []const u8) bool {
+    assert(expected.len > 0);
+    var matched: usize = 0;
+    for (text) |char| {
+        if (std.ascii.isWhitespace(char)) continue;
+        if (matched == expected.len) return false;
+        if (char != expected[matched]) return false;
+        matched += 1;
+    }
+    return matched == expected.len;
+}
+
+fn js_is_identifier(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (std.ascii.isDigit(text[0])) return false;
+    for (text) |char| {
+        if (!is_identifier_char(char)) return false;
+    }
+    return true;
+}
+
+/// `object.property`, split at the last dot, the property an
+/// identifier and the object a dotted chain of identifiers.
+fn js_member(text: []const u8) ?struct { object: []const u8, property: []const u8 } {
+    const dot = std.mem.lastIndexOfScalar(u8, text, '.') orelse return null;
+    const object = text[0..dot];
+    const property = text[dot + 1 ..];
+    if (!js_is_identifier(property)) return null;
+    var parts = std.mem.splitScalar(u8, object, '.');
+    while (parts.next()) |part| {
+        if (!js_is_identifier(part)) return null;
+    }
+    return .{ .object = object, .property = property };
+}
+
+/// The index of the bracket that closes the one at `text[open]`.
+fn js_bracket_end(text: []const u8, open: usize) ?usize {
+    assert(open < text.len);
+    assert(text[open] == '(' or text[open] == '{' or text[open] == '[');
+    var depth: u32 = 0;
+    var pos = open;
+    while (pos < text.len) {
+        switch (text[pos]) {
+            '"', '\'', '`' => {
+                pos = skip_string_literal(text, pos);
+                continue;
+            },
+            '(', '{', '[' => depth += 1,
+            ')', '}', ']' => {
+                depth -= 1;
+                if (depth == 0) return pos;
+            },
+            else => {},
+        }
+        pos += 1;
+    }
+    return null;
+}
+
+/// The first index of `needle` that is outside every bracket and
+/// string. Null if there is none, or the brackets do not balance.
+fn js_index_top_level(text: []const u8, needle: []const u8) ?usize {
+    assert(needle.len > 0);
+    var depth: u32 = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        switch (text[pos]) {
+            '"', '\'', '`' => {
+                pos = skip_string_literal(text, pos);
+                continue;
+            },
+            '(', '{', '[' => depth += 1,
+            ')', '}', ']' => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            else => {},
+        }
+        if (depth == 0 and std.mem.startsWith(u8, text[pos..], needle)) return pos;
+        pos += 1;
+    }
+    return null;
+}
+
+/// The comma-separated entries of an object literal's inside.
+const JsEntryIterator = struct {
+    text: []const u8,
+
+    fn next(entries: *JsEntryIterator) ?[]const u8 {
+        while (true) {
+            if (std.mem.trim(u8, entries.text, " \t\r\n").len == 0) return null;
+            const comma = js_index_top_level(entries.text, ",") orelse entries.text.len;
+            const entry = std.mem.trim(u8, entries.text[0..comma], " \t\r\n");
+            entries.text = entries.text[@min(comma + 1, entries.text.len)..];
+            if (entry.len > 0) return entry;
+        }
+    }
+};
+
+/// `key: value`, or the shorthand `key`. Null for anything else (a
+/// spread, a computed or quoted key, a method).
+fn js_property(entry: []const u8) ?struct { key: []const u8, value: []const u8 } {
+    assert(entry.len > 0);
+    if (js_is_identifier(entry)) return .{ .key = entry, .value = entry };
+    const colon = js_index_top_level(entry, ":") orelse return null;
+    const key = std.mem.trim(u8, entry[0..colon], " \t\r\n");
+    if (!js_is_identifier(key)) return null;
+    return .{ .key = key, .value = entry[colon + 1 ..] };
+}
+
+/// The name a route function gives its request parameter: the first
+/// identifier after the `(` that follows the annotation at `line`.
+fn route_request_name(content: []const u8, line: u32) ?[]const u8 {
+    var pos: usize = 0;
+    var line_now: u32 = 1;
+    while (pos < content.len and line_now < line) : (pos += 1) {
+        if (content[pos] == '\n') line_now += 1;
+    }
+    const brace = std.mem.indexOfScalarPos(u8, content, pos, '{') orelse return null;
+    const paren = std.mem.indexOfScalarPos(u8, content, pos, '(') orelse return null;
+    if (paren > brace) return null;
+    var start = paren + 1;
+    while (start < brace and std.ascii.isWhitespace(content[start])) start += 1;
+    var end = start;
+    while (end < brace and is_identifier_char(content[end])) end += 1;
+    if (end == start) return null;
+    return content[start..end];
+}
+
+/// The `:name` segments of a route pattern.
+fn pattern_path_params(allocator: std.mem.Allocator, pattern: []const u8) []const []const u8 {
+    var names = std.ArrayList([]const u8).init(allocator);
+    var segments = std.mem.splitScalar(u8, pattern, '/');
+    while (segments.next()) |segment| {
+        if (segment.len > 1 and segment[0] == ':') {
+            names.append(segment[1..]) catch return &.{};
+        }
+    }
+    return names.toOwnedSlice() catch &.{};
+}
+
+/// Follow the route function of `operation`. A language the scanner
+/// does not follow gets the old assumption; a sidecar operation with
+/// anything but one route function is not followed.
+fn route_trace_for(
+    allocator: std.mem.Allocator,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+    operation: []const u8,
+) RouteTrace {
+    var route: ?Annotation = null;
+    for (annotations) |ann| {
+        if (ann.phase != .translate) continue;
+        if (!std.mem.eql(u8, ann.operation, operation)) continue;
+        if (route != null) return RouteTrace.unknown;
+        route = ann;
+    }
+    const ann = route orelse return RouteTrace.unknown;
+    const adapter = find_adapter(ann.file) orelse unreachable;
+    if (adapter.runtime != .sidecar) return RouteTrace.request_shaped;
+    if (!ann.has_body) return RouteTrace.unknown;
+    const match = ann.route_match orelse return RouteTrace.unknown;
+
+    const content = for (files) |file| {
+        if (std.mem.eql(u8, file.path, ann.file)) break file.content;
+    } else return RouteTrace.unknown;
+    const request_name = route_request_name(content, ann.line) orelse return RouteTrace.unknown;
+    const body = SqlStringIterator.init(content, ann.line, adapter.sql_quote).body;
+    return route_trace_ts(
+        allocator,
+        body,
+        request_name,
+        pattern_path_params(allocator, match.pattern),
+    );
 }
 
 // =====================================================================
@@ -2597,6 +3119,30 @@ fn emit_manifest(
     try file.writeAll(buf.items);
 }
 
+fn emit_server_param(w: anytype, param: ServerParam) !void {
+    switch (param) {
+        .path_id => try w.writeAll(".{ .source = .id, .field = \"\", .int_val = 0 }"),
+        .zero_id => try w.writeAll(".{ .source = .zero_id, .field = \"\", .int_val = 0 }"),
+        .path_param => |name| try w.print(
+            ".{{ .source = .path_param, .field = \"{s}\", .int_val = 0 }}",
+            .{name},
+        ),
+        .body_field => |body_field| try w.print(
+            ".{{ .source = .body_field, .field = \"{s}\", .int_val = 0, .absent = .{s} }}",
+            .{ body_field.field, @tagName(body_field.absent) },
+        ),
+        .literal_int => |value| try w.print(
+            ".{{ .source = .literal_int, .field = \"\", .int_val = {d} }}",
+            .{value},
+        ),
+        .body_json_array => |array| try w.print(
+            ".{{ .source = .body_json_array, " ++
+                ".field = \"{s}\", .subfield = \"{s}\", .int_val = 0 }}",
+            .{ array.field, array.subfield },
+        ),
+    }
+}
+
 fn emit_manifest_queries(w: anytype, queries: []const PrefetchQuery) !void {
     try w.writeAll(", \"queries\": [");
     for (queries, 0..) |query, query_index| {
@@ -3128,13 +3674,28 @@ fn emit_prefetch_zig(
         \\
         \\const protocol = @import("../protocol.zig");
         \\
-        \\pub const ParamSource = enum { none, id, body_field, literal_int, body_json_array };
+        \\// Where the server takes a query parameter from in the request,
+        \\// before the handler's route function has run. `id` is the path's
+        \\// `:id`; `field` names a path parameter or a body field.
+        \\pub const ParamSource = enum {
+        \\    none,
+        \\    id,
+        \\    path_param,
+        \\    body_field,
+        \\    zero_id,
+        \\    literal_int,
+        \\    body_json_array,
+        \\};
+        \\
+        \\// What a body field that is absent (or not a string) is bound as.
+        \\pub const Absent = enum { null_value, empty, zeros };
         \\
         \\pub const ParamSpec = struct {
         \\    source: ParamSource,
         \\    field: []const u8,
         \\    subfield: []const u8 = "",
         \\    int_val: i64,
+        \\    absent: Absent = .null_value,
         \\};
         \\
         \\pub const QuerySpec = struct {
@@ -3191,34 +3752,17 @@ fn emit_prefetch_zig(
 
             // Emit the spec.
             try w.print("    .{{ .queries = &.{{\n", .{});
-            for (ann.prefetch_queries) |q| {
+            assert(ann.prefetch_server_queries.len == ann.prefetch_queries.len);
+            for (ann.prefetch_queries, ann.prefetch_server_queries) |q, server_params| {
                 try w.print("        .{{\n", .{});
                 try w.print("            .sql = \"{s}\",\n", .{q.sql});
                 try w.print("            .mode = .{s},\n", .{@tagName(q.mode)});
 
-                // Params.
+                // Params, as the server takes them from the request.
                 try w.print("            .params = &.{{", .{});
-                for (q.params, 0..) |p, pi| {
+                for (server_params, 0..) |p, pi| {
                     if (pi > 0) try w.print(", ", .{});
-                    switch (p.source) {
-                        .id => try w.print(
-                            ".{{ .source = .id, .field = \"\", .int_val = 0 }}",
-                            .{},
-                        ),
-                        .body_field => try w.print(
-                            ".{{ .source = .body_field, .field = \"{s}\", .int_val = 0 }}",
-                            .{p.field},
-                        ),
-                        .literal_int => try w.print(
-                            ".{{ .source = .literal_int, .field = \"\", .int_val = {d} }}",
-                            .{p.int_val},
-                        ),
-                        .body_json_array => try w.print(
-                            ".{{ .source = .body_json_array, " ++
-                                ".field = \"{s}\", .subfield = \"{s}\", .int_val = 0 }}",
-                            .{ p.field, p.subfield },
-                        ),
-                    }
+                    try emit_server_param(w, p);
                 }
                 try w.print("}},\n", .{});
 
@@ -4667,4 +5211,178 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
     ;
     try std.testing.expect(prefetch_plan(arena.allocator(), computed, '"', true, hints, 0) ==
         .two_trips);
+}
+
+// --- Following `route` ---
+
+fn test_route_trace(arena: std.mem.Allocator, body: []const u8, pattern: []const u8) RouteTrace {
+    return route_trace_ts(arena, body, "req", pattern_path_params(arena, pattern));
+}
+
+test "route trace: the shapes the example app's routes take" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const expectEqualStrings = std.testing.expectEqualStrings;
+    const expect = std.testing.expect;
+
+    // The id is the path's; no body returned.
+    const by_path = test_route_trace(arena,
+        \\  return { id: req.params.id };
+    , "/products/:id");
+    try expectEqualStrings("id", by_path.id.path_param);
+    try expect(by_path.body == .request);
+
+    // Nothing returned: the zero id, the request's own body.
+    const nothing = test_route_trace(arena, "  return {};", "/products");
+    try expect(nothing.id == .zero_id);
+    try expect(nothing.body == .request);
+    try expectEqualStrings("name", nothing.field("name").body_field.field);
+    try expect(nothing.field("name").body_field.absent == .null_value);
+
+    // The id is in the body, zero when absent; a guard returns null.
+    const by_body = test_route_trace(arena,
+        \\  const parsed = JSON.parse(req.body || "{}");
+        \\  const name = String(parsed.name || "");
+        \\  if (name.length === 0) return null;
+        \\  const id = String(parsed.id || "0".repeat(32));
+        \\  return {
+        \\    id,
+        \\    body: {
+        \\      id, name,
+        \\      price_cents: Number(parsed.price_cents ?? 0),
+        \\    },
+        \\  };
+    , "/products");
+    try expectEqualStrings("id", by_body.id.body_field.field);
+    try expect(by_body.id.body_field.absent == .zeros);
+    try expectEqualStrings("name", by_body.field("name").body_field.field);
+    try expect(by_body.field("name").body_field.absent == .empty);
+    // Number(...) is not followed, and a field `route` did not return
+    // is not guessed at.
+    try expect(by_body.field("price_cents") == .unknown);
+    try expect(by_body.field("description") == .unknown);
+
+    // A body field that is another path parameter, and a constant id.
+    const by_sub = test_route_trace(arena,
+        \\  return { id: "0".repeat(32), body: { target_id: req.params.sub_id, quantity } };
+    , "/products/:id/transfer-inventory/:sub_id");
+    try expect(by_sub.id == .zero_id);
+    try expectEqualStrings("sub_id", by_sub.field("target_id").path_param);
+    try expect(by_sub.field("quantity") == .unknown);
+}
+
+test "route trace: a shape that is not followed is unknown, never guessed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const expect = std.testing.expect;
+
+    // Two object returns: which one applies depends on the request.
+    const two = test_route_trace(arena,
+        \\  if (req.params.id) return { id: req.params.id };
+        \\  return { id: "0".repeat(32) };
+    , "/products/:id");
+    try expect(two.id == .unknown);
+    try expect(two.body == .unknown);
+
+    // The result is built elsewhere.
+    try expect(test_route_trace(arena, "  return build(req);", "/products").id == .unknown);
+
+    // A spread could carry an id.
+    try expect(test_route_trace(arena, "  return { ...base };", "/products").id == .unknown);
+
+    // A query parameter is not a path parameter.
+    const query = test_route_trace(arena,
+        \\  const q = req.params.q || "";
+        \\  return { id: "0".repeat(32), body: { query: q } };
+    , "/products");
+    try expect(query.field("query") == .unknown);
+
+    // `parsed` is not the request body.
+    const other = test_route_trace(arena,
+        \\  const parsed = decode(req.body);
+        \\  return { id: String(parsed.id || "") };
+    , "/products");
+    try expect(other.id == .unknown);
+
+    // String(undefined) is the text "undefined", which the server
+    // would not produce.
+    const stringified = test_route_trace(arena,
+        \\  const parsed = JSON.parse(req.body || "{}");
+        \\  return { id: String(parsed.id) };
+    , "/products");
+    try expect(stringified.id == .unknown);
+
+    // The body is not an object literal.
+    const opaque_body = test_route_trace(arena,
+        \\  const parsed = JSON.parse(req.body || "{}");
+        \\  return { id: req.params.id, body: parsed };
+    , "/products/:id");
+    try expect(opaque_body.body == .unknown);
+
+    // A name bound twice.
+    const rebound = test_route_trace(arena,
+        \\  const parsed = JSON.parse(req.body || "{}");
+        \\  if (x) { const id = "a"; use(id); }
+        \\  const id = String(parsed.id || "");
+        \\  return { id };
+    , "/products");
+    try expect(rebound.id == .unknown);
+}
+
+test "server_queries: predicted from the trace, or not at all" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const expect = std.testing.expect;
+
+    const queries = [_]PrefetchQuery{.{
+        .sql = "SELECT 1",
+        .mode = .query,
+        .params = &.{
+            .{ .source = .id, .field = "", .int_val = 0 },
+            .{ .source = .body_field, .field = "target_id", .int_val = 0 },
+            .{ .source = .literal_int, .field = "", .int_val = 50 },
+        },
+        .key = "a",
+    }};
+
+    const trace: RouteTrace = .{
+        .id = .{ .path_param = "id" },
+        .body = .{ .fields = &.{
+            .{ .name = "target_id", .value = .{ .path_param = "sub_id" } },
+        } },
+    };
+    const predicted = server_queries(arena, &queries, &trace) orelse return error.NotPredicted;
+    try expect(predicted[0][0] == .path_id);
+    try std.testing.expectEqualStrings("sub_id", predicted[0][1].path_param);
+    try std.testing.expectEqual(@as(i64, 50), predicted[0][2].literal_int);
+
+    // One parameter that cannot be predicted: no prediction at all.
+    const partial: RouteTrace = .{ .id = .{ .path_param = "id" }, .body = .{ .fields = &.{} } };
+    try expect(server_queries(arena, &queries, &partial) == null);
+    try expect(server_queries(arena, &queries, &RouteTrace.unknown) == null);
+
+    // A handler language the scanner does not follow keeps the old
+    // assumption.
+    const assumed = server_queries(arena, &queries, &RouteTrace.request_shaped) orelse
+        return error.NotPredicted;
+    try expect(assumed[0][0] == .path_id);
+    try std.testing.expectEqualStrings("target_id", assumed[0][1].body_field.field);
+}
+
+test "route_request_name: the route function's own name for the request" {
+    const source =
+        \\// [route] .get_product
+        \\// match GET /products/:id
+        \\export function route(_request: RouteRequest): RouteResult | null {
+        \\  return { id: _request.params.id };
+        \\}
+    ;
+    try std.testing.expectEqualStrings("_request", route_request_name(source, 1).?);
+    try std.testing.expect(route_request_name("export function route() {}", 1) == null);
 }

@@ -557,13 +557,25 @@ ships that a later step is known to replace.
         "Product already exists". Measured, 64 connections, req/s:
         `get_product` 68k and a create whose id is predicted 72k (one
         trip); a create whose id is in the body 44k (two trips).
-      - [ ] **(ii-b) Predict more, so those stay one trip.** The
-        scanner reads what `route` returns the way it already reads
+      - [x] **(ii-b) Predict more, so those stay one trip.** The
+        scanner now reads what `route` returns the way it already reads
         `prefetch`: where `id` and each `body` field come from (a path
-        parameter, a query parameter, a body field, a constant). The
-        server then predicts an id taken from the body
-        (`create_product`, `create_order`) and a renamed field. Purely
-        a speed step now: (ii-a) catches every miss.
+        parameter, a field of the request's JSON body with the
+        fallback `route` gives it, the zero id). The server predicts
+        from that: `create_product` and `create_collection` take the
+        id from the body, `transfer_inventory` the target from the
+        path's second parameter, `verify_login_code` the email from
+        the body. A shape the scanner does not follow (two object
+        returns, a spread, `Number(...)`, a query parameter, a name
+        bound twice) is not guessed at: the operation takes two trips
+        and the build says so. A predicted value too long to send
+        falls back to two trips for that request. Measured,
+        64 connections, req/s: a create whose id is in the body
+        44k → 72k; `verify_login_code` 70k; `transfer_inventory`
+        (two writes) 41k. No refusals by the sidecar in any run.
+        Not done here: `create_order` stays two trips (its SQL is
+        built at run time), and a query-string parameter is not
+        predicted.
     - **Found while measuring. All of it predates this step.**
       - [x] **A tick is 10 ms again, and the loop no longer waits out
         the tick with a request in flight.** The main loop ticked on
@@ -599,6 +611,21 @@ ships that a later step is known to replace.
         never accepted. 127 connections: no timeouts, 41k–52k req/s.
         What a client beyond the limit should see (wait, or be
         refused) is an open question for the owner, below.
+      - [ ] **Two requests in flight lose each other's writes.**
+        2,000 concurrent `transfer_inventory` requests of 1 were all
+        answered "Transferred"; the target gained 500 (four slots).
+        Each request's rows are read before the sidecar is called and
+        its writes are computed from them, so a second request that
+        read before the first one wrote overwrites it. Reachable with
+        one sidecar since "A sidecar serves every pipeline slot at
+        once" above; with several sidecars before that. Zig handlers
+        are not affected: they read and write in one step. Next, test
+        first.
+      - A new connection is accepted on the next tick, so a client
+        that does not keep its connection open waits 5 ms on average
+        (100 req/s on one such connection). Same before and after the
+        pacing change. A request the handler's `route` declines closes
+        the connection, so it shows there too.
       - [ ] A worker dispatch whose frame is too large stays pending
         for ever and logs a warning on every poll
         (`dispatch_pending_workers`). Goes with `worker-sdk.md`.
