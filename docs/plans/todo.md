@@ -6,10 +6,13 @@
    Phase 2 (pending): scanner `[sim:*]` annotations — `docs/plans/simulation-testing.md`
    Phase 3 (pending): TS sidecar sim — same plan file.
 
-2. **Worker system** — DONE
-   Full worker implementation: WAL dispatch, SHM transport, tick loop,
-   scanner [worker]+[handle]+[render] chain, QUERY sub-protocol.
-   See `docs/internal/decision-worker-architecture.md`.
+2. **Worker system** — NOT DONE (corrected 2026-12-04)
+   The server-side pieces exist (WAL dispatch, SHM transport, tick
+   loop, scanner chain, QUERY sub-protocol) but no worker runs end to
+   end: the SDK cannot dispatch one and the completion path has open
+   defects. Active plan: `docs/plans/worker-sdk.md`. API:
+   `docs/internal/decision-worker-api.md`. Mechanism:
+   `docs/internal/decision-worker-architecture.md`.
 
    **Remaining items:**
    - Fire-and-forget workers: `[worker]` without `[handle]`/`[render]`.
@@ -22,9 +25,8 @@
    - `wal.init` heap allocation (page_allocator.alignedAlloc). TB wants
      static allocation. Pre-existing.
    - Consolidate RESULT-frame builder across test files (3 copies).
-   - Sidecar sim test for full worker lifecycle (handler dispatches worker
-     → sidecar processes → completion fires). Currently only unit/integration
-     tests exercise the worker path.
+   - Sidecar sim test for full worker lifecycle — landed 2026-12-04 in
+     `sim_sidecar.zig` (step 1 of `worker-sdk.md`).
 
    **Completed:**
    - TS worker SHM client wired: `(ctx, db)`, QUERY frame exchange.

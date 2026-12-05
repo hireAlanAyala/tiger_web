@@ -1,0 +1,99 @@
+# Workers that work end to end
+
+`todo.md` marked the worker system DONE. The server-side pieces exist
+and are fuzzed in isolation, but no worker can run end to end. This plan
+closes the gap. Design: `docs/internal/decision-worker-api.md`.
+
+## Defects found 2026-12-04
+
+Found by reading the dispatch path from the SDK to the WAL. A is
+confirmed by a failing test; the rest by code reading and each needs a
+test before its fix.
+
+| | Defect | Where |
+|---|---|---|
+| A | ✅ fixed. A completion took a pipeline slot without a sidecar channel. Verify builds crashed in `invariants()`. By reading, other builds left the slot in `.render` with nothing to reset it, so a few completions would use up every slot. Regression from substep 2.4-C. | `process_worker_completions` |
+| B | The failure flag is computed and only logged. The sidecar never learns the worker failed, and a failed worker's error text is sent as the body, which the SDK then parses as JSON. | `process_worker_completions`, `sidecar.ts` `dispatchHandleRender` |
+| C | A worker that hits its deadline never runs its completion handler. | `check_worker_deadlines` |
+| D | Only the first dispatch from a handle survives. The pending index keys on WAL op and all dispatches from one handle share an op. | `PendingIndex.add`, `add_slot_dispatches_to_pending` |
+| E | After a restart, a recovered dispatch completes into the wrong handler: recovery records the dispatching operation, the live path records the worker's. | `wal.zig` `recover_dispatches` |
+| F | `ctx.id` is all zeros in every completion handler. The `// id field` directive reaches the manifest and nothing reads it. | `process_worker_completions` |
+| G | Handlers cannot dispatch: `worker` is never passed to `handle`. `ctx.worker_failed` is never set. | `sidecar.ts` |
+| H | The dispatch body is dropped. The encoder has no case for an object and writes null, so the worker sees `body = {}`. | `sidecar.ts` dispatch section |
+| I | If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
+| J | Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
+| K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
+
+## Steps
+
+Each step is one commit, gates green, test first. Order is by
+dependency: the harness, then server correctness, then the wire, then
+the SDK that speaks it.
+
+- [x] **1. Lifecycle sim test + fix A.** `sim_sidecar.zig` plays the
+  sidecar and the worker: dispatch, worker RESULT, completion, WAL
+  entry, slot released. Three tests (success, failure, more lifecycles
+  than slots).
+- [ ] **2. One function for "which operation completes this dispatch"**
+  (E). Recovery and the live path both call it. Test: dispatch, restart
+  from the WAL, complete, assert the completion operation.
+- [ ] **3. Hold the worker result until the completion commits** (I).
+  Release the worker entry in `commit_execute_writes`, not on send. On
+  slot cancel the entry returns to completed and is redelivered. Test:
+  kill the sidecar between the completion CALL and its RESULT.
+- [ ] **4. Dispatch identity (op, index)** (D, J). WAL header change;
+  own commit with every fixture and the replay tool. Completion entries
+  carry their own dispatches. Test: two dispatches from one handle both
+  complete; a completion that dispatches survives a restart.
+- [ ] **5. Fixed dispatch args + `worker_completion` CALL** (B, F, H).
+  Zig builder and parser, `shm.c` function index, `sidecar.ts`,
+  `sim_sidecar.zig`, `worker_dispatch_fuzz.zig`, protocol vectors,
+  `docs/guide/sidecar-protocol.md`. Delete the `// id field` directive.
+  Test: a live Zig↔TS exchange of the new frame, the category whose
+  absence hid the CRC mismatch for 14 days.
+- [ ] **6. Dead dispatches complete** (C). `check_worker_deadlines`
+  queues a completion with `outcome = dead`. Test: advance past the
+  deadline, assert the completion handler ran with the dead outcome and
+  a late RESULT is ignored.
+- [ ] **7. SDK** (G). `handle(ctx, db, worker)`; `Workers`,
+  `WorkerContext`, `ReadDb` types exported from `tigerweb-node`;
+  `worker_failed` always a boolean; throw past
+  `dispatches_per_handle_max`. Scanner rejects `worker.<name>(` with no
+  matching `[worker]`.
+- [ ] **8. Example** (K). Schema columns; `create_order` dispatches
+  `charge_payment`; `complete_order` dispatches `send_order_email`. An
+  integration test boots the real binary with the real TS sidecar and
+  drives one order to `paid`.
+- [ ] **9. Docs.** Worker section in `docs/guide/`; correct
+  `decision-worker-architecture.md` where steps 3-6 changed it; delete
+  this plan.
+
+Landed alongside step 1 (2026-12-04, not plan steps):
+
+- READY carries the operation-registry checksum; a sidecar built from
+  a different registry than the server binary is refused at pairing
+  (`sidecar: operation registry mismatch`, sim test in
+  `sim_sidecar.zig`). Steps 5 and 8 build on `protocol_version` 2.
+- The scanner's `worker_failed` check matches the identifier as a code
+  token (not in a comment, a string, or a longer name). It still only
+  proves the completion handler reads the flag, not that it branches
+  on it.
+
+## Open before the plan is complete
+
+- **Global `worker` or third argument** (step 7). The decision doc
+  reverses a recorded decision; the owner has to pick.
+- **Completion render over SSE.** The reason a completion has a render
+  is to push the result to the client. Nothing delivers it today. Needs
+  its own design (which client, which connection) before step 8 can
+  show a user-visible result.
+- **Dispatch from native Zig handlers.** Worker dispatch exists only in
+  the sidecar RESULT frame. The native `handle` path has no way to
+  record one, which breaks Zig/TS parity and the mixed-runtime story.
+
+## Not in this plan
+
+- Fire-and-forget workers: not planned (owner, 2026-04-09). Remove the
+  item from `todo.md`.
+- Crons (`cron.md`), which dispatch workers and so come after.
+- Build-time rejection of external IO outside workers.

@@ -42,7 +42,7 @@ annotation is `[cron]` with `every`. No new concepts.
 - [ ] Cron goes through the standard prefetch → handle path.
 - [ ] No route (not triggered by HTTP).
 - [ ] No render (no client to respond to).
-- [ ] Workers dispatched from a cron go into `_worker_queue` same as
+- [ ] Workers dispatched from a cron are recorded in the WAL same as
   workers dispatched from a route. Failure chain intact —
   `ctx.worker_failed` enforced on the completion handler regardless of
   dispatch source.

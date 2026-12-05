@@ -1,64 +1,96 @@
 # Decision: WAL dispatch crash semantics
 
+**Status:** accepted 2026-04-09; facts corrected and decision reconfirmed
+by the owner on 2026-12-04. The earlier version said SQLite is fsynced and
+that the WAL is written after the commit. Both were wrong.
+
 ## Context
 
-The WAL records worker dispatch entries atomically with SQL writes.
-The WAL has no fsync — the kernel flushes on its own schedule. SQLite
-is fsynced. On crash, SQLite wins.
+Worker dispatches are recorded in the WAL, in the same entry as the
+handler's SQL writes. The WAL is the only record of an unfinished
+dispatch: the pending index is rebuilt from it at startup.
 
-## The gap
+Neither file is synced per commit:
 
-If the process crashes after SQLite commits but before the WAL entry
-reaches disk, the SQL writes survive but the dispatch entry is lost.
-The order exists in the database but no worker runs. The payment is
-never charged.
+- The WAL has no fsync. The kernel writes it back on its own schedule
+  (up to about 30 s).
+- SQLite runs with `journal_mode=WAL` and `synchronous=NORMAL`
+  (`src/storage.zig`), so it syncs at its checkpoints, not at each
+  commit. This was measured at +21% throughput over `FULL`
+  (`load-findings.md`).
+
+The commit order is BEGIN → SQL → WAL write → COMMIT → update the
+in-memory pending index (`commit_execute_writes` in
+`src/framework/server.zig`).
+
+## What a crash can do
+
+**The process dies and the machine stays up** (panic, `kill -9`, OOM):
+
+- No dispatch is lost. Once COMMIT returns, the WAL entry is already in
+  the kernel's page cache and survives the process.
+- A phantom dispatch is possible: a crash between the WAL write and
+  COMMIT leaves a dispatch for an order that rolled back. The window is
+  one syscall. The worker must tolerate a missing row.
+- Every dispatch in flight (at most `in_flight_workers_max`) runs again
+  after restart.
+
+**The machine dies** (power, kernel, VM host):
+
+- The two files reach disk on separate schedules, so any combination is
+  possible: the order without its dispatch, the dispatch without its
+  order, or both lost after the client was told success.
+- A lost completion entry means a finished worker runs again.
 
 ## Decision: accept the gap
 
-The framework does not guarantee that every dispatch survives a crash.
-The WAL remains a diagnostic notebook with operational dispatch
-tracking as a best-effort addition. No fsync.
+The framework does not guarantee that every dispatch survives a machine
+failure. No fsync, and no dispatch table in SQLite.
 
-**Why not fsync?** Fsync per commit kills throughput. The WAL is not
-a replication log — SQLite handles durability. Adding fsync to the
-WAL for dispatch reliability changes the WAL's contract for one
-feature.
+**Why not fsync?** With SQLite at `NORMAL`, syncing the WAL alone does
+not make an order and its dispatch agree, and it costs a sync per
+dispatching mutation. Hardening the whole WAL means owning its
+integrity, replaying all of history and handling schema changes, which
+is the job we chose not to take on (owner, 2026-03-17).
 
-**Why not a SQLite table?** A `_pending_dispatches` table would be
-atomic with handler writes (same transaction). But it's mutable
-derived state that can diverge from the log, and a user can corrupt
-it with `sqlite3`. The WAL's single-writer property is worth keeping.
+**Why not a SQLite table?** A dispatch row written in the handler's own
+transaction is the one option that makes a dispatch exactly as durable
+as its order, and it would return the WAL to a pure diagnostic log. It
+was rejected on 2026-03-30 because a table is mutable state a user can
+edit with `sqlite3`. That is a tamper argument, not a durability one,
+and the WAL file is just as deletable. It stays rejected (owner, 2026-12-04);
+revisit it when dispatch reliability is the thing blocking a user, or
+when the input log in `roadmap_v1.md` is designed, whichever comes
+first.
 
-**Why this is OK:** Completion handlers are already idempotent by
-design. The developer's schema should make stuck states detectable.
-An order in `processing` with no completion after N minutes is an
-orphan — the application can find and re-dispatch it. This is the
-same recovery model as any system where the queue is less durable
-than the database.
+**Why this is acceptable now:** a process crash, the common failure,
+loses nothing. Workers and completion handlers must already be
+idempotent, because a restart re-runs anything in flight.
 
-## Application-level recovery pattern
+## What the developer must do
 
-```sql
--- Find orders stuck in processing (no worker completed them).
-SELECT id FROM orders
-WHERE status = 'processing'
-  AND updated_at < datetime('now', '-5 minutes');
-```
+- Make workers safe to run twice, and safe to run for a row that does
+  not exist.
+- Make completion handlers idempotent
+  (`WHERE payment_status != 'paid'`).
+- Give stuck states a column that makes them findable, for example an
+  order in `processing` with an old `updated_at`.
 
-The framework provides the mechanism (dispatch + completion +
-deadline). The application provides the policy (what "stuck" means
-and how to recover). This is explicit — the developer knows the
-failure mode and designs for it.
+The framework does not yet give the developer a way to act on a stuck
+row: there is no scheduler (`docs/plans/cron.md` is unbuilt) and no way
+to tell a lost dispatch from one still running. Until then, recovery
+after a machine failure is manual.
 
 ## What the framework guarantees
 
-1. If the WAL entry survives, the dispatch eventually resolves
-   (success, failure, or dead).
-2. The pending index is rebuilt from the WAL on startup — no lost
-   in-flight state from a clean restart.
-3. Completion handlers always run for resolved dispatches.
-4. The scanner proves `ctx.worker_failed` is handled at build time.
+1. If the WAL entry survives, the dispatch resolves: success, failure
+   or dead.
+2. The pending index is rebuilt from the WAL at startup.
+3. A completion handler runs for every resolved dispatch.
+4. The scanner checks at build time that a completion handler reads
+   `ctx.worker_failed`.
 
-What it does NOT guarantee: that every `worker.xxx()` call survives
-a crash. The crash window is small (between SQLite commit and kernel
-WAL flush), but it exists.
+Guarantees 1 and 3 are not yet true without any crash at all: a
+dispatch past its deadline never runs its completion handler, and only
+the first dispatch from a handle is tracked. Those are defects, not
+accepted gaps, and are fixed under `docs/plans/worker-sdk.md`.

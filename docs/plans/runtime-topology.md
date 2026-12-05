@@ -1702,6 +1702,94 @@ requires; don't restate build-time facts.
 
 ## Update log
 
+- **2026-12-04 (Phase 3 is not a rename — blocker found by running a
+  scaffolded project)** — Picked the plan back up. State since the last
+  log entry: `40217d2` removed `App.wire_shm_machinery` entirely (the
+  "70 sites remain" note below is stale) and `ca8b3a8` renamed
+  `focus.zig` → `cli.zig`. Nothing else of Phase 3 has landed.
+
+  Two findings block Phase 3 as written:
+
+  1. **`skip_native_routes` is a third build-flag mode switch inside
+     dispatch.** `focus` is built with it true, `tiger-web` with it
+     false, and `server.zig` forks on `App.populate_native_routes` in
+     two per-request paths. Folding `focus` into `tiger-web` means one
+     binary has to behave both ways, which is the pattern that broke
+     `find_free_slot` and `commit_render`
+     (`feedback_find_free_slot_dispatch_kind_is_a_missing_axis`).
+
+  2. **The binary's `Operation` enum is the ecommerce app's, and a
+     user project's operations ride on it by ordinal.** Verified by
+     scaffolding a project (`focus new --ts`), adding an operation and
+     running `focus dev`. The project's registry numbers its operations
+     from 1 (`list_items` = 1, `create_item` = 2, `list_todos` = 3); the
+     binary reads those bytes as `create_product`, `get_product`,
+     `list_products`. Requests are served, because the byte round-trips
+     to the sidecar, but everything the server derives from the
+     operation is wrong: `create_item` (a write) lands on `get_product`
+     (not a mutation), so its write ran with no batch and **no WAL
+     entry** (the WAL held only the root entry after a successful
+     POST). A worker named anything outside the ecommerce set is
+     dropped (`Operation.from_string` returns null). More than 29
+     operations are rejected.
+
+  So `skip_native_routes` and the baked-in enum are the same problem:
+  the distributable binary is the ecommerce reference app with its
+  routes hidden. The generated `operations.generated.zig` and
+  `routes.generated.zig` in a user's project are never compiled into
+  anything. It also means a scaffolded project always takes the 2-RT
+  path; the 1-RT numbers come from routes compiled into the binary.
+
+  **What Phase 3 has to decide first:** where a project's operations
+  come from. Either (A) every project compiles its own binary from its
+  generated files (comptime everything, 1-RT, needs the Zig toolchain
+  on the user's machine), or (B) the framework loads operations,
+  routes, mutation flags and prefetch SQL from the project's
+  `manifest.json` at startup into fixed-size tables (one downloadable
+  binary; native Zig handlers still need a compile). The rename and
+  binary merge follow from that choice and should not land before it.
+
+  **The project's own history points at (A).** The owner's stated
+  direction, repeatedly, is that the framework is the application's
+  compiler: "anything is game, a compilation step" (2026-03-18);
+  "scanner generates enum from handle status. zig framework throws a
+  compiler error ... this is the only way that things work ... for all
+  languages" and "never do we need a runtime error" (03-24);
+  "everything should be caught at compile" (03-25); "owning the compile
+  step is gold" (04-22); "we sit higher up in the stack and control the
+  app's compiler" (04-23). This plan's own mechanism is a comptime
+  `inline else` switch over operations. (B) would move operations,
+  statuses and routes to runtime data and give all of that up for
+  sidecar projects. Under (A) the per-project compile is what was lost
+  when the Docker dev layer was replaced by a prebuilt `focus` binary
+  in April: `focus build` still writes the generated Zig files, and
+  nothing compiles them. Phase 3 is then "the CLI is the compiler
+  driver": `tiger-web build` scans, generates and compiles the
+  project's binary; `skip_native_routes` disappears because a project
+  with no `.zig` handlers simply has no native routes; the ecommerce
+  app becomes one project among others. Cost: the CLI must fetch or
+  bundle the Zig toolchain, and build time grows with project size.
+
+  Also open from the last session: the scanner's `emit_handlers_zig`
+  still produces a different shape from the hand-maintained
+  `src/generated/handlers.generated.zig` (see the DIVERGENCE NOTE in
+  `annotation_scanner.zig`), so the per-op runtime table cannot yet be
+  regenerated.
+
+  Separately landed today: worker completions did not hold a sidecar
+  channel after 2.4-C and crashed `invariants()`; fixed with a
+  lifecycle sim test. See `docs/plans/worker-sdk.md`.
+
+  Stopgap for finding 2, landed (uncommitted) the same day: READY
+  carries a CRC32 of the sidecar's operation registry
+  (`protocol_version` 2) and the server refuses a sidecar whose
+  registry differs from its compiled-in enum. A scaffolded project is
+  now refused at pairing with a log naming both checksums, and its
+  requests get 503, instead of being served with misread operations.
+  `focus dev` on a new project therefore serves nothing until (A)
+  lands; the CI scaffold section still passes only because it stubs
+  the sidecar with `sleep`.
+
 - **2026-05-12 (substep 2.4-C complete: slot/channel split + flag drop)** —
   All four sub-commits landed:
   - C-a (7eba93d + 98198d4): `SidecarChannel` struct + channel array

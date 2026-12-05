@@ -28,7 +28,7 @@ Two new annotations complete the set:
 
 - `[worker]` — async function dispatched from handle via `worker.<name>(args)`.
   Takes args in, returns data, framework delivers result to a completion
-  route. `_worker_queue` table is the queue — no Redis, no SQS.
+  route. The WAL is the queue — no table, no Redis, no SQS.
 - `[cron]` — handle triggered by schedule instead of HTTP request.
   Replaces `db.after()`/delayed dispatch with a simpler, more powerful
   primitive: the developer writes the query that defines "what's due,"

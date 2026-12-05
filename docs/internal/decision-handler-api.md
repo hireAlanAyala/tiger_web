@@ -29,12 +29,14 @@ Why:
 
 The tick model eliminates async/await:
 - Storage busy → prefetch returns null, retry next tick
-- Worker pending → prefetch returns null, retry next tick
-- Post-commit external calls → worker polls, posts result as new request
+- External calls (Stripe, Auth0) → handle dispatches a worker with
+  `worker.<name>(id, body)`; the worker's result arrives later as its
+  own operation, through the same pipeline
 
-Same mechanism for all three. The single-threaded event loop does the
-scheduling. External API calls (Stripe, Auth0) are handled by the
-worker process, not by callbacks in handle.
+The single-threaded event loop does the scheduling. Handle never waits
+on anything. See `decision-worker-api.md`. (An earlier version of this
+section described workers polling over HTTP; that prototype was
+deleted.)
 
 ## Handle is not pure
 
