@@ -243,6 +243,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
 | `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
+| `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's import table (`src/generated/handlers.generated.zig`); `src/handlers.zig` binds it for the reference app |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
 
 ### Application (`src/`) — domain types, handlers, templates

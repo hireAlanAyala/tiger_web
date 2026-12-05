@@ -32,7 +32,7 @@ pub const HandleResult = struct {
 /// handler's `input_valid` function if it exports one, otherwise returns true.
 /// Used by the fuzzer to filter random messages before calling prefetch/commit.
 pub fn input_valid(msg: message.Message) bool {
-    const handlers = @import("generated/handlers.generated.zig");
+    const handlers = @import("handlers.zig").dispatch;
     return switch (msg.operation) {
         .root => false,
         inline else => |comptime_op| {

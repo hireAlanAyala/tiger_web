@@ -26,11 +26,11 @@ pub const Message = message.Message;
 pub const MessageResponse = message.MessageResponse;
 pub const Operation = message.Operation;
 pub const Status = message.Status;
-/// Generated handler dispatch — PrefetchCache, dispatch functions,
-/// is_sidecar_operation. Scanner-generated from handler annotations.
-/// Fields emitted in Operation enum declaration order (Zig union requirement).
-const gen_handlers = @import("generated/handlers.generated.zig");
-pub const PrefetchCache = gen_handlers.PrefetchCache;
+/// Handler dispatch — PrefetchCache, dispatch functions,
+/// is_sidecar_operation: the framework's, derived from the scanner's
+/// table of this app's native handlers (see `handlers.zig`).
+pub const handler_dispatch = @import("handlers.zig").dispatch;
+pub const PrefetchCache = handler_dispatch.PrefetchCache;
 
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
@@ -40,9 +40,9 @@ pub const PrefetchCache = gen_handlers.PrefetchCache;
 /// The runtime `if (sidecar)` checks in handler_prefetch/execute/render
 /// are intentional. The sidecar decision is a framework orchestration
 /// concern (CALL/RESULT protocol, async epoll, state management), not
-/// a dispatch concern. The generated dispatch (handlers.generated.zig)
+/// a dispatch concern. The dispatch (framework/handler_dispatch.zig)
 /// is pure: handler module → function call. Moving the sidecar logic
-/// into generated code would couple the scanner to the protocol layer.
+/// into it would couple it to the protocol layer.
 ///
 /// Fault injection configuration — module-level because single-threaded,
 /// one message at a time. Set by sim/fuzz tests before running operations.
@@ -99,7 +99,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
                 }
             }
             const ro = StorageParam.ReadView.init(storage);
-            return gen_handlers.dispatch_prefetch(ro, msg);
+            return handler_dispatch.dispatch_prefetch(ro, msg);
         }
 
         pub fn query_dispatch_fn(
@@ -122,7 +122,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
             fw: FwCtx,
             db: anytype,
         ) state_machine.HandleResult {
-            return gen_handlers.dispatch_execute(cache, msg, fw, db);
+            return handler_dispatch.dispatch_execute(cache, msg, fw, db);
         }
 
         pub fn handler_route(
@@ -170,7 +170,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
                         // operation has one, is found through the
                         // dispatch table. A sidecar operation's route
                         // function runs in the sidecar, not here.
-                        const Handler = gen_handlers.HandlerModuleType(route.operation);
+                        const Handler = handler_dispatch.HandlerModuleType(route.operation);
                         if (Handler != void) {
                             if (Handler.route(params, body)) |msg| {
                                 if (!constants.verify) return msg;
@@ -193,7 +193,14 @@ pub fn HandlersType(comptime StorageParam: type) type {
             render_buf: []u8,
             storage: anytype,
         ) ?[]const u8 {
-            return gen_handlers.dispatch_render(cache, operation, status, fw, render_buf, storage);
+            return handler_dispatch.dispatch_render(
+                cache,
+                operation,
+                status,
+                fw,
+                render_buf,
+                storage,
+            );
         }
 
         /// Native handlers have no state — invariants is a no-op.
@@ -287,7 +294,7 @@ comptime {
     // Keep `has_sidecar_handlers` reachable so a future binary with no
     // sidecar handlers AND no workers can reintroduce a comptime gate
     // and dead-strip the SHM machinery.
-    _ = @import("generated/handlers.generated.zig").has_sidecar_handlers;
+    _ = handler_dispatch.has_sidecar_handlers;
 }
 /// Resolve the Handlers type. Always returns the native
 /// `HandlersType(StorageParam)`. Sidecar deployments (focus,

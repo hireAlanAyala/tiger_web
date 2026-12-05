@@ -108,7 +108,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     op_weights.root = 0; // .root is a WAL sentinel, not an application operation.
 
     // Exclude sidecar-only operations — void bodies, no native handler.
-    const handlers = @import("generated/handlers.generated.zig");
+    const handlers = @import("handlers.zig").dispatch;
     inline for (@typeInfo(message.Operation).@"enum".fields) |f| {
         const op: message.Operation = @enumFromInt(f.value);
         if (comptime handlers.is_sidecar_operation(op)) {
@@ -468,7 +468,7 @@ pub fn gen_message(prng: *PRNG, operation: message.Operation, pools: IdPools) ?m
         return gen_random_message(prng, operation);
     }
 
-    const handlers = @import("generated/handlers.generated.zig");
+    const handlers = @import("handlers.zig").dispatch;
     return switch (operation) {
         .root => unreachable,
         inline else => |comptime_op| {

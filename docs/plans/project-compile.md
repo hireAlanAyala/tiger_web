@@ -668,8 +668,26 @@ ships that a later step is known to replace.
       names the wrong kind of operation. The first needs the sidecar
       simulation to have real workers (step 7); the second is step 2
       of `worker-sdk.md`.
-  - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
-    `emit_handlers_zig`.**
+  - [x] **3d. Dispatch body to `handler_dispatch.zig`; delete
+    `emit_handlers_zig`.** `src/framework/handler_dispatch.zig` is the
+    old hand-kept file's body, as a function of the project's types
+    and its table of native handlers. `handlers.generated.zig` is now
+    really generated and holds only that table (24 imports for the
+    reference app; empty for a TypeScript project). The old emitter
+    and both divergence notes are gone. `src/handlers.zig` binds the
+    two for the reference app; the server reaches it through `App`
+    (two fewer direct imports).
+    - The scanner cannot be built when a generated file is missing or
+      broken, because it imports `protocol.zig`, which reaches the
+      generated files. Met here: the table had to be written by hand
+      once (and matched the generator's output). Ends with step 6,
+      when the CLI carries a built scanner.
+    - `adapters/zig_adapter.zig` also says it generates this file. It
+      belongs to the unused `src/framework/app.zig` binding and goes
+      with it in step 4.
+    - The dispatch still requires every native handler to export
+      `gen_fuzz_message`. Right for the reference app; to be decided
+      for a user's native handlers when step 5 lets one exist.
   - [ ] **3e. One project file; CI freshness for all of it.**
 - [ ] **4. The framework takes the domain through `App` only.** Remove
   the 29 direct imports from `server.zig`. `Message` becomes a

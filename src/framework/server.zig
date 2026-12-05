@@ -695,7 +695,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
 
             if (native_route(parsed.method, parsed.path)) |route_result| {
-                const handlers_gen = @import("../generated/handlers.generated.zig");
+                const handlers_gen = App.handler_dispatch;
                 const op = route_result.operation;
                 const is_sidecar_op = switch (op) {
                     inline else => |comptime_op| handlers_gen.is_sidecar_operation(comptime_op),
@@ -1125,7 +1125,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // in the same place.
         comptime {
             const gen = @import("../generated/routes.generated.zig");
-            const handlers_gen = @import("../generated/handlers.generated.zig");
+            const handlers_gen = App.handler_dispatch;
             @setEvalBranchQuota(1_000 + gen.routes.len * gen.routes.len * 200);
             for (gen.routes, 0..) |route, route_index| {
                 // Pair with the scanner, which refuses a [route] on a
