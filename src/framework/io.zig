@@ -370,4 +370,27 @@ pub const IO = struct {
             log.err("io_uring run_for_ns error: {}", .{err});
         };
     }
+
+    /// Submit what is queued and run the completions that are ready,
+    /// without waiting.
+    pub fn run(self: *IO) void {
+        self.inner.run() catch |err| {
+            log.err("io_uring run error: {}", .{err});
+        };
+    }
+
+    /// Wait until completions have run, or for `ns`, whichever is first.
+    pub fn run_once_for_ns(self: *IO, ns: u64) void {
+        assert(ns > 0);
+        self.inner.run_once_for_ns(@intCast(@min(ns, std.math.maxInt(u63)))) catch |err| {
+            log.err("io_uring run_once_for_ns error: {}", .{err});
+        };
+    }
 };
+
+// The per-OS implementations are TigerBeetle's, and so are their tests.
+// They are reached from here because a test binary cannot be rooted in
+// `io/`: its files import their siblings of this file.
+test {
+    _ = @import("io/test.zig");
+}

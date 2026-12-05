@@ -323,14 +323,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         };
 
         /// Log metrics every 10,000 ticks (~100s at 10ms/tick).
-        const metrics_interval_ticks = 10_000;
+        const metrics_interval_ticks = constants.metrics_interval_ticks;
 
-        /// Sidecar response deadline: 5 seconds at 10ms/tick.
-        /// If the pipeline has been pending (waiting for sidecar
-        /// RESULT) for this many ticks, terminate the connection.
-        /// A stuck handler (infinite loop, deadlocked await, long GC)
-        /// blocks the serial pipeline — all requests stall.
-        const sidecar_response_timeout_ticks: u32 = 500;
+        /// If a slot has waited for the sidecar's RESULT for this many
+        /// ticks, the sidecar's connection is terminated: a stuck
+        /// handler (infinite loop, deadlocked await, long GC) would
+        /// otherwise hold its slot for good.
+        const sidecar_response_timeout_ticks = constants.sidecar_response_timeout_ticks;
 
         // --- Fields ---
 
@@ -523,27 +522,39 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
-        /// Compute the IO wait budget for the next tick.
-        ///
-        /// Sidecar responses arrive over shared memory with no kernel
-        /// notification, so when any SHM slot is in-flight we must poll
-        /// continuously. Returning 0 turns the next `run_for_ns` into a
-        /// non-blocking drain — this is the same mechanism that achieved
-        /// 57K req/s before it was accidentally removed (see commit
-        /// 98c0b88). When no slot is pending, or when the sidecar is
-        /// disabled at compile time, fall through to `base_ns` to save CPU.
-        ///
-        /// Keeping this decision inside the server prevents `main.zig` from
-        /// needing to reason about SHM pipeline state.
-        pub fn tick_wait_ns(server: *const Server, base_ns: u64) u64 {
-            // A zero base_ns combined with no pending SHM would produce a
-            // zero wait and spin the tick loop — the caller's bug.
-            assert(base_ns > 0);
+        /// What the event loop does next, between two ticks.
+        pub const Wait = union(enum) {
+            /// The tick period is over: call `tick`.
+            tick,
+            /// A request is with the sidecar. Its answer arrives in
+            /// shared memory, which wakes nothing: run the IO that is
+            /// ready and call `poll`, without waiting.
+            poll,
+            /// Nothing is in flight: wait for IO, for at most this long.
+            /// The wait must end at the first completion, because that
+            /// completion may have sent the sidecar a request.
+            block_ns: u64,
+        };
 
-            for (&server.pipeline_slots) |*slot| {
-                if (slot.stage != .idle) return 0;
-            }
-            return base_ns;
+        /// Decide what the event loop does next, `elapsed_ns` after the
+        /// last tick began.
+        ///
+        /// A tick is a unit of time: `tick_count` is what the sidecar
+        /// response timeout, the overload check and the worker deadline
+        /// count in. The loop polls for the sidecar's answers between
+        /// ticks and never ticks early. It used to tick on every pass
+        /// while a request was in flight, so a 5 s timeout ran out
+        /// within a millisecond of polling (measured 2026-12-04: a
+        /// 17 ms request cut off by "response timeout (500 ticks)").
+        ///
+        /// Polling only while a request is in flight is the mechanism
+        /// of 98c0b88 (362 to 45k req/s). Keeping the decision here
+        /// keeps `main.zig` from reasoning about pipeline state.
+        pub fn wait_next(server: *const Server, tick_ns: u64, elapsed_ns: u64) Wait {
+            assert(tick_ns > 0);
+            if (elapsed_ns >= tick_ns) return .tick;
+            if (server.any_slot_active()) return .poll;
+            return .{ .block_ns = tick_ns - elapsed_ns };
         }
 
         /// Initialize the server. Allocates the connection pool on the heap.
@@ -1412,7 +1423,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Poll SHM for new sidecar responses and worker completions.
-        /// Called every tick — cost is slot_count atomic loads + worker
+        /// Called on every pass of the event loop while a request is
+        /// in flight — cost is slot_count atomic loads + worker
         /// slot_count atomic loads. Bounded, no syscalls.
         fn poll_shm(server: *Server) void {
             if (!server.sidecar_bus_wired) return;
@@ -1736,15 +1748,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.* = undefined;
         }
 
-        /// One tick of the server. Periodic work only — no connection
-        /// scanning. TB pattern: callbacks drive request processing
-        /// (recv_callback → dispatch → send). The tick handles:
+        /// One tick of the server: `constants.tick_ms` of time, however
+        /// busy the server is (see `wait_next`). Periodic work only — no
+        /// connection scanning. TB pattern: callbacks drive request
+        /// processing (recv_callback → dispatch → send). The tick handles:
         ///
         /// 1. Accept new connections (drain pending)
         /// 2. Update wall-clock time
         /// 3. Resume suspended connections (no-slot retry)
         /// 4. Sidecar response timeout (scans pipeline_slots_max only)
-        /// 5. Metrics emission
+        /// 5. What `poll` does
+        /// 6. Worker deadlines
+        /// 7. Metrics emission
         pub fn tick(server: *Server) void {
             assert(server.listen_fd > 0);
             server.tick_count +%= 1;
@@ -1765,13 +1780,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.sidecar_bus_wired) {
                 server.timeout_sidecar_response();
             }
+            server.poll_sidecar();
+            if (server.sidecar_bus_wired) {
+                server.check_worker_deadlines();
+            }
+            server.log_metrics();
+        }
+
+        /// Take the sidecar's answers and move worker dispatches along.
+        /// Everything here is driven by what has arrived, not by time,
+        /// so the event loop calls it as often as it likes between
+        /// ticks (`Wait.poll`); `tick` calls it once as well. It does
+        /// not advance `tick_count`.
+        pub fn poll(server: *Server) void {
+            defer if (constants.verify) server.invariants();
+
+            server.poll_sidecar();
+        }
+
+        fn poll_sidecar(server: *Server) void {
             server.poll_shm();
             if (server.sidecar_bus_wired) {
                 server.dispatch_pending_workers();
                 server.process_worker_completions();
-                server.check_worker_deadlines();
             }
-            server.log_metrics();
         }
 
         // --- Accept ---
@@ -3386,15 +3418,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // is a sidecar dispatch like any other: it holds a slot
                 // AND a channel until the RESULT is committed. Both
                 // acquires are read-only scans, so on either miss the
-                // worker entry is left completed and retried next tick.
-                const slot = server.acquire_idle_slot() orelse {
-                    log.warn(
-                        "worker completion: no free slot for .{s}, retry next tick",
-                        .{@tagName(completion_op)},
-                    );
-                    return;
-                };
-                // No log: a sidecar that is down misses here every tick.
+                // worker entry is left completed and retried on the
+                // next poll. No log on either: every slot busy is
+                // ordinary load, a sidecar that is down misses every
+                // time, and this runs on each pass of the event loop.
+                const slot = server.acquire_idle_slot() orelse return;
                 const channel = server.acquire_ready_channel() orelse return;
                 assert(slot.stage == .idle);
                 assert(slot.channel == null);

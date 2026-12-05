@@ -965,6 +965,12 @@ fn build_unit_tests(
         });
     }
 
+    // The IO layer and TigerBeetle's tests of the per-OS implementation
+    // under it (`io/test.zig`), on every platform we run on.
+    add_module_tests(b, steps.unit_test, options, .libc, &.{
+        "src/framework/io.zig",
+    });
+
     // Trace engine + event tests (libc-only, all platforms).
     add_module_tests(b, steps.unit_test, options, .libc, &.{
         "src/trace_event.zig",

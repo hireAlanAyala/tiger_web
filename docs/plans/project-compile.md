@@ -548,25 +548,37 @@ ships that a later step is known to replace.
       scanner cannot trace through `route`. Then the sidecar checks
       the id the server used against the id `route` returned, so a
       wrong trace is a loud failure and not a wrong row.
-    - **Found while measuring; both predate this step and are next.**
-      - **A tick is not 10 ms while a request is in flight.** The main
-        loop stops waiting whenever a pipeline slot is busy
-        (`tick_wait_ns` returns 0) and every pass counts a tick. The
-        sidecar response timeout (500 ticks, meant as 5 s) and the
-        worker deadline are counted in those ticks, so they run out in
-        well under a millisecond of spinning. Seen: a first-time code
-        path in the sidecar answered in 17 ms and was cut off with
-        "response timeout (500 ticks)" and a 503.
-      - **Throughput through the sidecar is paced by the tick.** Same
-        binary, same sidecar, `list_products`: 1 connection 99 req/s
-        (p50 10 ms), 4 connections 23k, 64 connections 7k (p50 9 ms),
-        128 connections 3.8k (p50 33 ms). April's record is 45k–57k at
-        64–128 connections. A request that arrives while the loop is
-        in its 10 ms wait is sent to the sidecar and its answer is not
-        looked at until the wait ends. `acquire_ready_channel` also
-        gives the one sidecar channel to one slot at a time, so the
-        four pipeline slots never run together. Bisect before
-        changing anything (`98c0b88` fixed this once, 362 → 45k).
+    - **Found while measuring. All of it predates this step.**
+      - [x] **A tick is 10 ms again, and the loop no longer waits out
+        the tick with a request in flight.** The main loop ticked on
+        every pass while a pipeline slot was busy, and the sidecar
+        response timeout (500 ticks, meant as 5 s), the overload check
+        and the worker deadline are counted in ticks: they ran out
+        within a millisecond of polling. Seen: a 17 ms answer cut off
+        with "response timeout (500 ticks)" and a 503. And a request
+        that arrived during the 10 ms wait was sent to the sidecar and
+        its answer not looked at until the wait ended (99 req/s on one
+        connection, since April). Now `tick` is time, `poll` takes the
+        sidecar's answers between ticks, and the idle wait ends at the
+        first completion (`run_once_for_ns`, our one addition to
+        TigerBeetle's IO; its tests are ported with ours added).
+        `list_products` through the real sidecar, req/s before → after:
+        1 connection 99 → 18k, 4 connections 8k–12k → 41k,
+        16 connections 17k–19k → 50k, 64 connections 7k → 52k. Idle
+        CPU is unchanged at zero.
+      - [ ] **A sidecar is given one request at a time**
+        (`acquire_ready_channel`, since 57c5b82; found by bisect:
+        35k → 6k req/s at 64 connections that day). The pipeline
+        slots never run together, so one slow handler holds up every
+        request. Fixed next.
+      - [ ] **At 128 connections a few requests are never answered**
+        (the client gives up after 20 s; the rest are served at full
+        speed). Present before and after the two fixes above.
+      - [ ] A worker dispatch whose frame is too large stays pending
+        for ever and logs a warning on every poll
+        (`dispatch_pending_workers`). Goes with `worker-sdk.md`.
+      - [ ] `zig build fuzz -- smoke` failed twice in about 150 runs
+        with the output lost; the gate script now keeps every log.
       - The server panics on a `--sidecar` socket path longer than a
         `sockaddr_un` (unreachable in `posix.bind`).
       - The protocol guide gives `request_id` as u32 for every frame;

@@ -7,6 +7,7 @@ const App = @import("app.zig");
 // SM is handler-agnostic — pure framework services.
 const StateMachine = App.StateMachineWithType(App.Storage);
 const ServerType = @import("framework/server.zig").ServerType;
+const Time = @import("framework/time.zig").Time;
 const TimeOS = @import("framework/time.zig").TimeOS;
 const Trace = @import("trace.zig");
 const TraceWriter = @import("trace_writer.zig").TraceWriter;
@@ -19,7 +20,7 @@ const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.main));
 
 /// Tick interval in nanoseconds (10ms).
-const tick_ns: u64 = 10 * std.time.ns_per_ms;
+const tick_ns: u64 = constants.tick_ms * std.time.ns_per_ms;
 
 /// Runtime log level — compile at .debug so nothing is stripped,
 /// filter at runtime. Same pattern as TigerBeetle's main.zig.
@@ -169,6 +170,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         var state = RunState{
             .server = &server,
             .io = &io,
+            .time = time_real.time(),
             .supervisor = sup,
             .tracer = &tracer,
             .admin = AdminSocket.init(actual_port),
@@ -183,6 +185,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         var state = RunState{
             .server = &server,
             .io = &io,
+            .time = time_real.time(),
             .supervisor = null,
             .tracer = &tracer,
             .admin = AdminSocket.init(actual_port),
@@ -608,6 +611,9 @@ const AdminSocket = struct {
 const RunState = struct {
     server: *Server,
     io: *IO,
+    /// Paces the ticks. Monotonic: a wall-clock step must not stretch
+    /// or skip one.
+    time: Time,
     supervisor: ?Supervisor,
     tracer: *Trace.Tracer,
     admin: AdminSocket,
@@ -639,6 +645,7 @@ const RunState = struct {
 
 fn run_loop(state: *RunState) void {
     while (true) {
+        const tick_start = state.time.monotonic();
         state.server.tick();
 
         // Stop tracing when size limit reached.
@@ -719,7 +726,19 @@ fn run_loop(state: *RunState) void {
             sup.tick(state.server.tick_count);
         }
 
-        state.io.run_for_ns(state.server.tick_wait_ns(tick_ns));
+        // Run IO until the next tick is due. Ticks stay `tick_ns`
+        // apart however busy the server is: see `Server.wait_next`.
+        while (true) {
+            const elapsed = state.time.monotonic().duration_since(tick_start);
+            switch (state.server.wait_next(tick_ns, elapsed.ns)) {
+                .tick => break,
+                .poll => {
+                    state.io.run();
+                    state.server.poll();
+                },
+                .block_ns => |wait_ns| state.io.run_once_for_ns(wait_ns),
+            }
+        }
     }
 }
 

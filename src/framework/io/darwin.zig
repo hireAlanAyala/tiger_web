@@ -79,6 +79,41 @@ pub const IO = struct {
         }
     }
 
+    /// Ours, not TigerBeetle's: one pass of `run_for_ns()`'s loop. Returns once
+    /// completions have run, or after `nanoseconds`, whichever is first. See
+    /// the Linux implementation for why Tiger Web needs it.
+    pub fn run_once_for_ns(self: *IO, nanoseconds: u63) !void {
+        assert(nanoseconds > 0);
+
+        var timed_out = false;
+        var completion: Completion = undefined;
+        const on_timeout = struct {
+            fn callback(
+                timed_out_ptr: *bool,
+                _completion: *Completion,
+                result: TimeoutError!void,
+            ) void {
+                _ = _completion;
+                _ = result catch unreachable;
+
+                timed_out_ptr.* = true;
+            }
+        }.callback;
+
+        self.timeout(
+            *bool,
+            &timed_out,
+            on_timeout,
+            &completion,
+            nanoseconds,
+        );
+
+        try self.flush(true);
+
+        // The timeout lives in this stack frame: it must not stay queued after we return.
+        if (!timed_out) self.timeouts.remove(&completion);
+    }
+
     fn flush(self: *IO, wait_for_completions: bool) !void {
         var events: [256]posix.Kevent = undefined;
 

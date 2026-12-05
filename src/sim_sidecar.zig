@@ -37,6 +37,7 @@ pub const std_options: std.Options = .{
 };
 
 const Server = ServerType(App, SimIO, Storage);
+const constants = @import("framework/constants.zig");
 const StateMachine = App.StateMachineWithType(Storage);
 const Trace = @import("trace.zig");
 
@@ -1367,6 +1368,71 @@ test "sidecar: bad CRC in SHM → response ignored, request times out" {
 
 test "sidecar: hot standby — kill active, standby takes over" {
     return error.SkipZigTest;
+}
+
+// =====================================================================
+// Event loop pacing: a tick is time, polling is not
+// =====================================================================
+
+test "pacing: polling for the sidecar's answer does not count ticks" {
+    // The event loop polls for the answer as fast as it can. The
+    // response timeout is counted in ticks, so if a poll counted as a
+    // tick a healthy sidecar would be cut off within a millisecond.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.run_server_until(TestHarness.handler_pending);
+
+    const tick_count = h.server.tick_count;
+    const polls = 10 * @as(u32, constants.sidecar_response_timeout_ticks);
+    for (0..polls) |_| h.server.poll();
+    try std.testing.expectEqual(tick_count, h.server.tick_count);
+    try std.testing.expect(h.server.sidecar_any_ready());
+    try std.testing.expect(TestHarness.handler_pending(&h));
+
+    // The answer is taken by a poll: no tick is needed to finish the
+    // request.
+    var response: ?SimIO.HttpResponse = null;
+    for (0..8) |_| {
+        h.sidecar.tick();
+        h.server.poll();
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        response = h.io.read_response(TestHarness.http_slot);
+        if (response != null) break;
+    }
+    try std.testing.expectEqual(@as(u16, 200), (response orelse
+        return error.TestUnexpectedResult).status_code);
+    try std.testing.expectEqual(tick_count, h.server.tick_count);
+}
+
+test "pacing: the loop polls only while a request is with the sidecar" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // Idle: wait for IO, for what is left of the tick and no longer.
+    try std.testing.expectEqual(Server.Wait{ .block_ns = 10 }, h.server.wait_next(10, 0));
+    try std.testing.expectEqual(Server.Wait{ .block_ns = 1 }, h.server.wait_next(10, 9));
+    try std.testing.expectEqual(Server.Wait.tick, h.server.wait_next(10, 10));
+    try std.testing.expectEqual(Server.Wait.tick, h.server.wait_next(10, 99));
+
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.run_server_until(TestHarness.handler_pending);
+
+    // In flight: poll, but never past the tick.
+    try std.testing.expectEqual(Server.Wait.poll, h.server.wait_next(10, 0));
+    try std.testing.expectEqual(Server.Wait.poll, h.server.wait_next(10, 9));
+    try std.testing.expectEqual(Server.Wait.tick, h.server.wait_next(10, 10));
+
+    _ = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Server.Wait{ .block_ns = 10 }, h.server.wait_next(10, 0));
 }
 
 // =====================================================================

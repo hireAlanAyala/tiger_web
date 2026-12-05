@@ -154,6 +154,61 @@ pub const IO = struct {
         while (timeouts > 0) _ = try self.flush_completions(0, &timeouts, &etime);
     }
 
+    /// Ours, not TigerBeetle's: one pass of `run_for_ns()`'s loop. Returns once
+    /// completions have run, or after `nanoseconds`, whichever is first.
+    ///
+    /// `run_for_ns()` holds the caller for the whole duration. Tiger Web's
+    /// sidecar answers over shared memory, with no completion to wake on, so
+    /// the event loop must get control back as soon as a completion has sent
+    /// the sidecar a request (`run_loop` in main.zig). Without this, a request
+    /// that arrives during the wait is answered only when the wait ends.
+    pub fn run_once_for_ns(self: *IO, nanoseconds: u63) !void {
+        assert(self.cancel_all_status != .done);
+        assert(nanoseconds > 0);
+
+        // As in `run_for_ns()`: the clock io_uring uses, and an absolute time.
+        const current_ts = posix.clock_gettime(posix.CLOCK.MONOTONIC) catch unreachable;
+        const timeout_ts: os.linux.kernel_timespec = .{
+            .sec = current_ts.sec,
+            .nsec = current_ts.nsec + nanoseconds,
+        };
+        var timeouts: usize = 0;
+        var etime = false;
+
+        const timeout_sqe = self.ring.get_sqe() catch blk: {
+            try self.flush_submissions(0, &timeouts, &etime);
+            break :blk self.ring.get_sqe() catch unreachable;
+        };
+        // An absolute timeout that the kernel completes early when any other SQE completes.
+        timeout_sqe.prep_timeout(&timeout_ts, 1, os.linux.IORING_TIMEOUT_ABS);
+        timeout_sqe.user_data = 0;
+        timeouts += 1;
+        self.ios_queued += 1;
+
+        try self.flush(1, &timeouts, &etime);
+
+        if (timeouts > 0) {
+            // The wait ended on completions that were ready before the timeout was armed, which
+            // the kernel does not count towards it. `run_for_ns()` would go round again; we take
+            // the timeout back instead, so that it cannot complete inside a later call, where
+            // nothing accounts for it. The removal completes with `user_data` zero as well, and is
+            // counted with the timeout it removes (-ENOENT if that completed in the meantime).
+            assert(!etime);
+            const remove_sqe = self.ring.get_sqe() catch blk: {
+                try self.flush_submissions(0, &timeouts, &etime);
+                break :blk self.ring.get_sqe() catch unreachable;
+            };
+            remove_sqe.prep_timeout_remove(0, 0);
+            remove_sqe.user_data = 0;
+            timeouts += 1;
+            self.ios_queued += 1;
+        }
+        // Both complete during submission, so this does not wait. `flush()` and not
+        // `flush_completions()`: the removal has to be submitted, and a completion reaped here
+        // must run now. Nothing would wake the next call for it.
+        while (timeouts > 0) try self.flush(0, &timeouts, &etime);
+    }
+
     fn flush(self: *IO, wait_nr: u32, timeouts: *usize, etime: *bool) !void {
         // Flush any queued SQEs and reuse the same syscall to wait for completions if required:
         try self.flush_submissions(wait_nr, timeouts, etime);
