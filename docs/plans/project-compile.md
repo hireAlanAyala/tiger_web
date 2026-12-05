@@ -575,9 +575,14 @@ ships that a later step is known to replace.
         under it: 4 connections 41k → 48k, 64 connections 52k →
         54k–63k. The gain is small here because `list_products`
         answers in microseconds; the point is the slow handler.
-      - [ ] **At 128 connections a few requests are never answered**
-        (the client gives up after 20 s; the rest are served at full
-        speed). Present before and after the two fixes above.
+      - **At 128 connections a few requests time out, and that is the
+        connection limit, not a defect.** `connections_max` is 128. The
+        load generator dials a few connections more than it was asked
+        for; with all 128 held open by keep-alive those wait in the
+        listen queue (8 left there after the run, 8 timeouts) and are
+        never accepted. 127 connections: no timeouts, 41k–52k req/s.
+        What a client beyond the limit should see (wait, or be
+        refused) is an open question for the owner, below.
       - [ ] A worker dispatch whose frame is too large stays pending
         for ever and logs a warning on every poll
         (`dispatch_pending_workers`). Goes with `worker-sdk.md`.
@@ -650,3 +655,9 @@ are deleted.
    turns the expensive checks on; ReleaseSafe takes 16 s.
    *Recommendation: `dev` builds Debug, `build --release` builds
    ReleaseSafe.*
+6. **What a client beyond the connection limit sees.** The server
+   holds 128 connections. The 129th waits in the kernel's listen queue
+   until one closes, with no answer and no log line. The alternative
+   is to accept it, answer 503 and close. *Recommendation: keep the
+   wait, which is what a bounded server does, and log once when the
+   limit is first reached so that it is not silent.*
