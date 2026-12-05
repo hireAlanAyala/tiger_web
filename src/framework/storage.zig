@@ -309,6 +309,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// be kept.
         raw_cache_stmts: [raw_stmt_cache_size]?*c.sqlite3_stmt = .{null} ** raw_stmt_cache_size,
 
+        /// The length of that kept text, per slot, measured once when
+        /// the statement is cached: a lookup then compares bytes
+        /// without first walking the text for its end.
+        raw_cache_lens: [raw_stmt_cache_size]u32 = .{0} ** raw_stmt_cache_size,
+
         pub fn init(path: [*:0]const u8) !Storage {
             var db: ?*c.sqlite3 = null;
             const rc = c.sqlite3_open(path, &db);
@@ -660,9 +665,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// The cached statement that was prepared from exactly this
         /// text, or null.
         fn raw_cache_get(self: *Storage, sql: []const u8) ?*c.sqlite3_stmt {
-            const stmt = self.raw_cache_stmts[sql_hash(sql)] orelse return null;
+            const slot = sql_hash(sql);
+            const stmt = self.raw_cache_stmts[slot] orelse return null;
+            if (self.raw_cache_lens[slot] != sql.len) return null;
             const prepared_from: [*:0]const u8 = c.sqlite3_sql(stmt) orelse return null;
-            if (!std.mem.eql(u8, std.mem.span(prepared_from), sql)) return null;
+            if (!std.mem.eql(u8, prepared_from[0..sql.len], sql)) return null;
             return stmt;
         }
 
@@ -676,7 +683,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 assert(old != stmt);
                 _ = c.sqlite3_finalize(old);
             }
+            const prepared_from: [*:0]const u8 = c.sqlite3_sql(stmt) orelse "";
             self.raw_cache_stmts[slot] = stmt;
+            self.raw_cache_lens[slot] = @intCast(std.mem.len(prepared_from));
         }
 
         /// Bind parameters from the binary wire format to a prepared statement.
