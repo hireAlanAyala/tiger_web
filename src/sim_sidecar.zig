@@ -97,6 +97,10 @@ const SimSidecar = struct {
     /// query (mode `query_all`, no parameters).
     route_query_sql: ?[]const u8,
 
+    /// When set, a handle_render RESULT is one byte long: too short to
+    /// hold a status. No correct sidecar does this.
+    handle_result_cut_short: bool,
+
     /// Count of handle_render CALLs for the worker's completion
     /// operation. Tests use this to prove the completion handler ran.
     completion_calls_processed: u32,
@@ -161,6 +165,7 @@ const SimSidecar = struct {
             .write_sql = null,
             .write_sql_second = null,
             .route_query_sql = null,
+            .handle_result_cut_short = false,
             .completion_calls_processed = 0,
             .route_decline = .never,
             .route_seen = null,
@@ -278,6 +283,7 @@ const SimSidecar = struct {
                 const html = "<div>sim</div>";
                 stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
                 data_pos += html.len;
+                if (self.handle_result_cut_short) data_pos = 1;
             }
         } else if (std.mem.eql(u8, name, "route_prefetch")) {
             // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
@@ -1104,7 +1110,9 @@ test "sidecar: a read operation that returns a write is refused" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 
-    // The handler's page is not served as if the write had happened.
+    // The handler's page is not served as if the write had happened,
+    // and no page is made up in its place.
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
 
     // The write was not applied: the row is still there, so inserting
@@ -2047,9 +2055,14 @@ test "2-RT: a prefetch query that fails fails the request" {
 
 test "1-RT: a prefetch query that fails is not sent as an empty table" {
     // The server runs the handler's queries itself before the one
-    // CALL. When one fails, that CALL does not go out with rows the
-    // handler would read as "nothing there": the request takes two
-    // round trips, where the handler's own declaration decides.
+    // CALL, with parameters it predicted. That run is a guess: the
+    // handler's `route` has not run, and a query can fail on a wrong
+    // guess (a parameter that is not the JSON the query parses) and
+    // succeed on what `route` really gives. So a failure here decides
+    // nothing. The CALL does not go out with rows the handler would
+    // read as "nothing there"; the request takes two round trips,
+    // where the handler's own declaration runs and a failure is final
+    // (the test above).
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -2059,14 +2072,42 @@ test "1-RT: a prefetch query that fails is not sent as an empty table" {
 
     try std.testing.expect(h.storage.execute("DROP TABLE products;", .{}));
     const mark = marks.check("1-RT: prefetch query failed");
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_post(TestHarness.http_slot, "/products", "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 
-    // route_prefetch, then handle_render with no route section.
+    // route_prefetch, then handle_render with no route section. The
+    // sim sidecar declares no queries of its own, so it is served.
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expect(h.sidecar.route_seen == null);
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+}
+
+test "sidecar: a handle RESULT cut short is refused → 503" {
+    // Too short to hold a status: nothing in it can be trusted, so no
+    // page is made up for it.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.handle_result_cut_short = true;
+    const mark = marks.check("sidecar: handle RESULT refused");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.handle_result_cut_short = false;
+    h.prepare_next_request();
+    h.inject_post();
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
 }
 
 test "2-RT concurrent: two requests via non-native path succeed" {

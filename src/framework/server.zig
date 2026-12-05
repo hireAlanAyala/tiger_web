@@ -924,8 +924,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             ) orelse {
                 // Too many parameters to send along, or a query
                 // failed: two round trips. Rows of a failed query are
-                // never sent; there the handler's own declaration is
-                // run, and the request fails if that fails too.
+                // never sent. The failure is not final here because
+                // this run was a guess: the parameters are predicted,
+                // the handler's `route` has not run, and a query can
+                // fail on a wrong guess (a parameter that is not the
+                // JSON it parses) and succeed on the real one. Over
+                // two trips the handler's own declaration is run with
+                // what `route` gave, and a failure there fails the
+                // request (`commit_execute_route_prefetch`).
                 slot.sidecar.body_len = 0;
                 return .two_trips;
             };
@@ -1623,7 +1629,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .slot = slot_idx,
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
-                    server.parse_combined_result_into_slot(slot, data);
+                    if (!server.parse_combined_result_into_slot(slot, data)) {
+                        server.cancel_slot_with_503(slot, .out_of_dispatch);
+                        return;
+                    }
                     slot.stage = .execute_writes;
                     server.tracer.start(.{ .pipeline_stage = .{
                         .stage = .execute_writes,
@@ -2597,9 +2606,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // html_offset/_len) per A/A/A audit Q1's revised design.
         //
         // Stage transitions are NOT performed here — the caller
-        // (shm_on_frame, post-flip) decides. Parse-failure mode: set
-        // handle_status = .storage_error so the .execute_writes stage
-        // becomes a no-op write that still renders the error.
+        // (shm_on_frame, post-flip) decides. A RESULT that is refused
+        // returns false and the caller cancels the slot (503): nothing
+        // of it is applied and no page is made up for it.
         //
         // Self-refs at the bottom of this section satisfy tidy's dead-
         // code detector during the 2.3b-1 → 2.3b-3 migration window.
@@ -2610,13 +2619,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server: *Server,
             slot: *PipelineSlot,
             data: []const u8,
-        ) void {
+        ) bool {
             assert(slot.stage == .handle_pending);
             _ = server; // mutation watermark unaffected by parse alone
 
             const header_end = parse_combined_header_into_slot(slot, data) orelse {
-                slot.sidecar.handle_status = .storage_error;
-                return;
+                log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
+                    "a status, session action and write count", .{data.len});
+                return false;
             };
 
             var pos = header_end;
@@ -2626,9 +2636,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // A read operation took no write lock, opened no transaction
             // and gets no WAL entry. Writes or dispatches from one would
-            // be applied outside all three, so they are refused, the
-            // same way a malformed header is: nothing is applied and
-            // the handler's page is not served.
+            // be applied outside all three, so the RESULT is refused,
+            // the same way a malformed header is.
             if (!slot.sidecar.is_mutation) {
                 const write_count = slot.sidecar.handle_write_count;
                 const dispatch_count = slot.sidecar.handle_dispatch_count;
@@ -2640,16 +2649,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         write_count,
                         dispatch_count,
                     });
-                    slot.sidecar.handle_write_count = 0;
-                    slot.sidecar.handle_writes_len = 0;
-                    slot.sidecar.handle_dispatch_count = 0;
-                    slot.sidecar.handle_dispatches_len = 0;
-                    slot.sidecar.html_len = 0;
-                    slot.sidecar.handle_status = .storage_error;
-                    return;
+                    return false;
                 }
             }
             copy_html_remainder_into_slot(slot, data[pos..], buf_pos);
+            return true;
         }
 
         /// Parse the fixed-prefix header of a combined RESULT into the

@@ -156,7 +156,9 @@ is the transport-level fact a status code is for. Both close the
 connection and carry a plain-text body, never a handler's page.
 
 - **503** when the sidecar could not answer (down, timed out, sent a
-  frame the server refused). Nothing was applied. Retrying can work.
+  frame the server refused: one cut short, or writes from an operation
+  that is not marked as a write). Nothing was applied. Retrying can
+  work.
 - **500** when a query the handler's prefetch declared, or a write the
   handler returned, failed (added 2026-12-04). Nothing of the request
   is applied: no write, no log entry, no worker dispatch. On a failed

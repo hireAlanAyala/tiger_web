@@ -41,6 +41,11 @@ the SDK that speaks it.
   Release the worker entry in `commit_execute_writes`, not on send. On
   slot cancel the entry returns to completed and is redelivered. Test:
   kill the sidecar between the completion CALL and its RESULT.
+  A completion whose write fails is the other way into the same hole
+  (since 2026-12-04 the request is rolled back and the slot cancelled).
+  Redelivering that one would fail the same way for ever, so it must
+  resolve the dispatch as dead, with a log entry, and not redeliver.
+  Test: a completion handler returns a write that breaks a constraint.
 - [ ] **4. Dispatch identity (op, index)** (D, J). WAL header change;
   own commit with every fixture and the replay tool. Completion entries
   carry their own dispatches. Test: two dispatches from one handle both

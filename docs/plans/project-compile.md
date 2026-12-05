@@ -739,7 +739,9 @@ ships that a later step is known to replace.
       the request fails with a fixed 500 and the handler is not
       called. On the one-trip path the server's own run of the query
       failing only drops the request to two trips, where the handler's
-      declaration decides (one failure path, not two); this also ends
+      declaration decides. That is deliberate: the one-trip run uses
+      predicted parameters before `route` has run, so its failure can
+      be a wrong guess and decides nothing. This also ends
       the wrong row-set count when fewer than 6 bytes were left. A
       query that fails part-way through its rows used to return the
       rows so far; it is a failure now. A query list cut short used to
@@ -869,9 +871,12 @@ ships that a later step is known to replace.
       Now the request is rolled back whole (no write, no log entry, no
       worker dispatch) and answered with a fixed 500. A write list cut
       short, which used to drop the rest silently, fails the same way.
-      Still open, for the worker plan: a worker's completion handler
-      whose write fails is cancelled like any slot, so the worker's
-      result is dropped and the dispatch ends "dead" at its deadline.
+      A handle RESULT the server refuses (cut short, or writes from a
+      read operation) was answered 200 with an empty page; it is a 503
+      now, like every other refused frame. Still open, in the worker
+      plan (step 3): a completion handler whose write fails is
+      cancelled like any slot, the worker's result is dropped and the
+      dispatch stays in flight until restart.
     - The example has no `schema.sql`; it has lived on the shop's
       tables being created by the server. It needs its own for step 6.
       It cannot be added before: `focus dev` applies a project's
