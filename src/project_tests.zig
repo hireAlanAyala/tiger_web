@@ -124,7 +124,8 @@ const find_item_source =
 ;
 
 /// A handler that hands work to a worker: `worker` is the SDK's, and
-/// the call names the item the work is about.
+/// the call names the item the work is about. In the mode `throw` it
+/// fails after the call: the dispatch must go with it.
 const stamp_request_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
@@ -144,6 +145,7 @@ const stamp_request_source =
     \\// [handle] .request_stamp
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
     \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", mode: ctx.body.mode });
+    \\  if (ctx.body.mode === "throw") throw new Error("handle failed after its dispatch");
     \\  return "ok";
     \\}
     \\
@@ -322,6 +324,13 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expectEqual(std.http.Status.ok, refused.status);
     try dev.wait_until_body(.GET, "/", "failed:boolean:{}");
 
+    // A handle that throws after it dispatched: the request fails and
+    // its dispatch is discarded. The worker is not run (the log, read
+    // below, holds neither the request nor a completion for it).
+    const stamp_throw = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}";
+    const thrown = try dev.request(.POST, "/stamp", stamp_throw);
+    try std.testing.expectEqual(std.http.Status.service_unavailable, thrown.status);
+
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
     try std.testing.expectEqual(std.http.Status.ok, archived.status);
@@ -334,8 +343,21 @@ test "scaffolded project: its own operations are executed and recorded" {
     const create_item = try registry_value(shell, project, "create_item");
     const archive_item = try registry_value(shell, project, "archive_item");
     assert(create_item != archive_item);
-    try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, create_item));
-    try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, archive_item));
+    const created_count = try wal_entries_count(shell, project, create_item, 1);
+    const archived_count = try wal_entries_count(shell, project, archive_item, 1);
+    try std.testing.expectEqual(@as(u32, 1), created_count);
+    try std.testing.expectEqual(@as(u32, 1), archived_count);
+
+    // Three requests dispatched and were answered; each has its entry
+    // and its worker's completion. The fourth threw: nothing.
+    // (A request's entry holds its dispatch and no write; a completion
+    // holds its handler's one write.)
+    const request_stamp = try registry_value(shell, project, "request_stamp");
+    const stamp_item = try registry_value(shell, project, "stamp_item");
+    const requests = try wal_entries_count(shell, project, request_stamp, 0);
+    const completions = try wal_entries_count(shell, project, stamp_item, 1);
+    try std.testing.expectEqual(@as(u32, 3), requests);
+    try std.testing.expectEqual(@as(u32, 3), completions);
 }
 
 test "scaffolded project: dev reloads an edited handler and rebuilds for a new operation" {
@@ -822,8 +844,14 @@ fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u1
     return std.math.cast(u16, value.integer) orelse error.OperationValueOutOfRange;
 }
 
-/// How many WAL entries record `operation` with exactly one SQL write.
-fn wal_entries_count(shell: *Shell, project: []const u8, operation: u16) !u32 {
+/// How many WAL entries record `operation` with exactly `write_count`
+/// SQL writes.
+fn wal_entries_count(
+    shell: *Shell,
+    project: []const u8,
+    operation: u16,
+    write_count: u8,
+) !u32 {
     assert(operation != 0); // 0 is the root entry.
     const path = try shell.fmt("{s}/tiger_web.db.wal", .{project});
     const bytes = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, wal_size_max);
@@ -837,7 +865,7 @@ fn wal_entries_count(shell: *Shell, project: []const u8, operation: u16) !u32 {
         );
         if (header.entry_len < @sizeOf(EntryHeader)) return error.WalEntryCorrupt;
         if (offset + header.entry_len > bytes.len) return error.WalEntryTruncated;
-        if (header.operation == operation and header.write_count == 1) count += 1;
+        if (header.operation == operation and header.write_count == write_count) count += 1;
         offset += header.entry_len;
     }
     if (offset != bytes.len) return error.WalTrailingBytes;

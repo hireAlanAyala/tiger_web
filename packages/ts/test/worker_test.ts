@@ -149,6 +149,90 @@ check("nothing can be assigned to worker",
   check("and is not recorded", names(late) === "on_time");
 }
 
+// --- A call returns nothing: not a promise, not the worker's result,
+// not a handle on the dispatch.
+{
+  const scope = new DispatchScope("returns");
+  let returned: unknown = "not run";
+  runHandle(scope, () => { returned = (worker as any).a(id_a, { n: 1 }); }, null, null);
+  check("a call returns undefined", returned === undefined, String(returned));
+}
+
+// --- What a call was given is taken then. The handle may go on to
+// change the object it passed; the dispatch does not change with it.
+{
+  const scope = new DispatchScope("by_value");
+  runHandle(scope, () => {
+    const body = { amount: 5, items: [{ sku: "a" }] };
+    worker.a(id_a, body);
+    body.amount = 6;
+    body.items[0].sku = "changed";
+    body.items.push({ sku: "added" });
+    worker.b(id_a, body);
+  }, null, null);
+  check("a later change does not reach an earlier call",
+    decoder.decode(scope.dispatches[0].body) === '{"amount":5,"items":[{"sku":"a"}]}',
+    decoder.decode(scope.dispatches[0].body));
+  check("and the next call sees the object as it is by then",
+    decoder.decode(scope.dispatches[1].body) ===
+      '{"amount":6,"items":[{"sku":"changed"},{"sku":"added"}]}');
+  // The recorded bytes are the scope's own: no two dispatches share
+  // a buffer.
+  scope.dispatches[1].body.fill(0);
+  scope.dispatches[1].id.fill(0);
+  check("each dispatch holds its own bytes",
+    decoder.decode(scope.dispatches[0].body) === '{"amount":5,"items":[{"sku":"a"}]}' &&
+    scope.dispatches[0].id[0] === 0xef);
+}
+
+// --- The same handle on the same input records the same dispatches,
+// byte for byte: nothing of a dispatch comes from the clock, a counter
+// or an earlier run.
+{
+  const handle = (ctx: { id: string; total: number }, _db: null) => {
+    worker.charge_payment(ctx.id, { amount: ctx.total, lines: [1, 2] });
+    worker.send_order_email(ctx.id);
+    return "ok";
+  };
+  const bytes = (scope: DispatchScope) => scope.dispatches.map((d) =>
+    [Array.from(d.name), Array.from(d.id), Array.from(d.body)].join("|")).join(";");
+  const first = new DispatchScope("create_order");
+  const second = new DispatchScope("create_order");
+  runHandle(first, handle, { id: id_a, total: 7 }, null);
+  runHandle(second, handle, { id: id_a, total: 7 }, null);
+  check("two runs record identical dispatches",
+    first.dispatches.length === 2 && bytes(first) === bytes(second));
+}
+
+// --- Handles whose leftovers interleave. Each of three handles leaves
+// a promise behind; the promises run later, in turn, while no handle
+// is running. None of their calls lands anywhere, and each handle
+// keeps exactly what it dispatched itself.
+{
+  const scopes = [0, 1, 2].map((i) => new DispatchScope(`interleaved_${i}`));
+  const outcomes: string[] = [];
+  scopes.forEach((scope, i) => {
+    runHandle(scope, () => {
+      (worker as any)[`own_${i}`](id_a);
+      Promise.resolve().then(() => {
+        try {
+          (worker as any)[`late_${i}`](id_b);
+          outcomes.push("dispatched");
+        } catch (e: any) {
+          outcomes.push(String(e?.message));
+        }
+      });
+    }, null, null);
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  check("every late call was refused, naming its own handle",
+    outcomes.length === 3 &&
+    outcomes.every((text, i) => text.includes(`.interleaved_${i} has already returned`)),
+    outcomes.join(" / "));
+  check("each handle holds its own dispatch and no other",
+    scopes.every((scope, i) => names(scope) === `own_${i}`));
+}
+
 if (failed > 0) {
   console.error(`\n${failed} worker test(s) failed.`);
   process.exit(1);

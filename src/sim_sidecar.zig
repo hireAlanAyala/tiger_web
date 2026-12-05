@@ -159,6 +159,12 @@ const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
+    /// When set, a handle_render RESULT is flagged a failure, as when
+    /// the handler threw, and still carries everything a success
+    /// would: the writes and the dispatches. A correct sidecar sends
+    /// none of that with a failure; the server must not read it.
+    handle_fails: bool,
+
     /// When set, a dispatch carries these bytes as its args in place
     /// of `worker_dispatch_args`. No correct sidecar sends args
     /// without an id.
@@ -235,6 +241,7 @@ const SimSidecar = struct {
             .write_sql_second = null,
             .route_query_sql = null,
             .handle_result_cut_short = false,
+            .handle_fails = false,
             .dispatch_args_override = null,
             .completion_calls_processed = 0,
             .completion_last = null,
@@ -363,7 +370,11 @@ const SimSidecar = struct {
                 self.dispatch_worker_name_second,
             };
             if (dispatch_names[0] == null) assert(dispatch_names[1] == null);
-            if (flag == .success) {
+            if (self.handle_fails) {
+                assert(flag == .success);
+                flag = .failure;
+            }
+            if (flag == .success or self.handle_fails) {
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
                     dispatch_names,
@@ -1598,6 +1609,11 @@ test "sidecar: a write that fails rolls the request back and fails it" {
     try std.testing.expect(h.storage.execute("DELETE FROM login_codes WHERE email = 'c';", .{}));
     try std.testing.expectEqual(wal_op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    // And the worker is never called, however long the server runs.
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
 
     // The request gave its turn back: the next mutation is served and
     // its write is applied.
@@ -1609,6 +1625,11 @@ test "sidecar: a write that fails rolls the request back and fails it" {
     try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
     try std.testing.expect(!h.storage.execute(row_new, .{}));
     try std.testing.expectEqual(wal_op_before + 1, h.wal.?.op);
+
+    // Nothing of the failed request is in the log either: a restart
+    // finds no dispatch to run.
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
 test "1-RT: the combined CALL carries the request's method and path" {
@@ -3075,6 +3096,50 @@ test "worker: a dispatch that names no worker is refused with the whole request"
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+}
+
+test "worker: a handle that fails dispatches nothing, whatever its RESULT carries" {
+    // A handler dispatched a worker and then failed. What it had asked
+    // for goes with it: no write, no log entry, no pending dispatch,
+    // no worker CALL, now or after a restart. The RESULT here still
+    // carries the write and the dispatch, as a sidecar with a bug
+    // might send them: the failure flag alone decides.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const row = "INSERT INTO login_codes (email, code, expires_at) VALUES ('f', 'g', 1);";
+    h.sidecar.write_sql = row;
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.handle_fails = true;
+    const wal_op_before = h.wal.?.op;
+
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(wal_op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+    // The write was not applied: its row can still be inserted.
+    try std.testing.expect(h.storage.execute(row, .{}));
+    try std.testing.expect(h.storage.execute("DELETE FROM login_codes;", .{}));
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+
+    // The same handler, not failing this time: its dispatch runs.
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.handle_fails = false;
+    h.sidecar.write_sql = null;
+    try h.run_worker_lifecycle(.success, "{}");
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
 }
 
 test "worker: a dispatch recovered from the log completes in the worker's own handler" {
