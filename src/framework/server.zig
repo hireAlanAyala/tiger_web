@@ -1128,6 +1128,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const handlers_gen = @import("../generated/handlers.generated.zig");
             @setEvalBranchQuota(1_000 + gen.routes.len * gen.routes.len * 200);
             for (gen.routes, 0..) |route, route_index| {
+                // Pair with the scanner, which refuses a [route] on a
+                // worker: a request never runs a worker's completion
+                // handler, whose input is the worker's result.
+                if (route.operation.is_worker()) {
+                    @compileError("route " ++ route.pattern ++ " names ." ++
+                        @tagName(route.operation) ++ ", a worker operation");
+                }
                 for (gen.routes[route_index + 1 ..]) |other| {
                     if (other.method != route.method) continue;
                     if (!std.mem.eql(u8, other.pattern, route.pattern)) continue;

@@ -78,6 +78,45 @@ pub const Operation = enum(u8) {
         };
     }
 
+    /// The operation completes a worker dispatch: it has a [worker]
+    /// phase, and no route. A request never runs it. An operation
+    /// with no handler in the scan is not known to be one.
+    pub fn is_worker(op: Operation) bool {
+        return switch (op) {
+            .root,
+            .create_product,
+            .get_product,
+            .list_products,
+            .update_product,
+            .delete_product,
+            .get_product_inventory,
+            .create_collection,
+            .get_collection,
+            .list_collections,
+            .delete_collection,
+            .add_collection_member,
+            .remove_collection_member,
+            .transfer_inventory,
+            .create_order,
+            .get_order,
+            .list_orders,
+            .complete_order,
+            .cancel_order,
+            .search_products,
+            .page_load_dashboard,
+            .request_login_code,
+            .verify_login_code,
+            .logout,
+            .page_load_login,
+            .charge_payment,
+            .process_image,
+            .send_order_email,
+            .list_items,
+            .create_item,
+            => false,
+        };
+    }
+
     pub fn from_string(name: []const u8) ?Operation {
         inline for (@typeInfo(Operation).@"enum".fields) |f| {
             if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);

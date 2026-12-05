@@ -1107,6 +1107,17 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
+    // A worker completion is not reached by a request: a route or a
+    // prefetch on it would never run.
+    for (annotations.items) |ann| {
+        if (!worker_phase_misplaced(annotations.items, ann)) continue;
+        try stderr.print(
+            "error: {s}:{d}: .{s} is a worker, it cannot have a [{s}] phase\n",
+            .{ ann.file, ann.line, ann.operation, user_phase_name(ann.phase) },
+        );
+        errors += 1;
+    }
+
     var op_iter = all_ops.iterator();
     while (op_iter.next()) |entry| {
         const op = entry.key_ptr.*;
@@ -2598,6 +2609,9 @@ const OperationEntry = struct {
     /// operation with no scanned handler (deleted, or served by another
     /// handler set) has nothing to prove it, so it stays a write.
     mutation: bool = true,
+    /// The scan holds a `[worker]` phase for it: it is run to complete
+    /// a worker dispatch, never by a request.
+    worker: bool = false,
 };
 
 const registry_file_size_max = 64 * 1024;
@@ -2783,7 +2797,21 @@ fn registry_assign(
     return added;
 }
 
-/// Mark as reads the operations whose scanned `[handle]` cannot write.
+/// Whether `ann` is a [route] or [prefetch] of an operation that the
+/// scan also gives a [worker] phase. The server only ever runs a
+/// worker operation to complete a dispatch, with the worker's result
+/// as its input.
+fn worker_phase_misplaced(annotations: []const Annotation, ann: Annotation) bool {
+    if (ann.phase != .translate and ann.phase != .prefetch) return false;
+    for (annotations) |other| {
+        if (other.phase != .worker) continue;
+        if (std.mem.eql(u8, other.operation, ann.operation)) return true;
+    }
+    return false;
+}
+
+/// Mark as reads the operations whose scanned `[handle]` cannot write,
+/// and as workers those with a `[worker]` phase.
 fn registry_derive_mutations(
     registry: []OperationEntry,
     annotations: []const Annotation,
@@ -2791,6 +2819,7 @@ fn registry_derive_mutations(
 ) void {
     for (registry) |*entry| {
         assert(entry.mutation);
+        assert(!entry.worker);
         if (entry.value == registry_value_root) {
             entry.mutation = false;
             continue;
@@ -2802,6 +2831,7 @@ fn registry_derive_mutations(
             if (ann.phase == .execute) handle = ann;
             if (ann.phase == .worker) is_worker = true;
         }
+        entry.worker = is_worker;
         // A worker completion is recorded in the WAL whatever it writes.
         if (is_worker) continue;
         const ann = handle orelse continue;
@@ -2904,6 +2934,37 @@ fn emit_status_enum(w: anytype, statuses: []const []const u8) !void {
     );
 }
 
+/// `Operation.is_worker`, as a method body inside the enum.
+fn emit_is_worker(w: anytype, registry: []const OperationEntry) !void {
+    assert(registry.len > 0);
+    assert(!registry[0].worker);
+    try w.writeAll(
+        \\    /// The operation completes a worker dispatch: it has a [worker]
+        \\    /// phase, and no route. A request never runs it. An operation
+        \\    /// with no handler in the scan is not known to be one.
+        \\    pub fn is_worker(op: Operation) bool {
+        \\        return switch (op) {
+        \\
+    );
+    for ([_]bool{ true, false }) |worker| {
+        var count: u32 = 0;
+        for (registry) |entry| {
+            if (entry.worker != worker) continue;
+            try w.print("            .{s},\n", .{entry.name});
+            count += 1;
+        }
+        // An arm with no operations is not valid Zig. Root is never a
+        // worker, so only the worker arm can be empty.
+        if (count > 0) try w.print("            => {},\n", .{worker});
+        if (count == 0) assert(worker);
+    }
+    try w.writeAll(
+        \\        };
+        \\    }
+        \\
+    );
+}
+
 fn emit_operations_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
@@ -2960,6 +3021,11 @@ fn emit_operations_zig(
     try w.writeAll(
         \\        };
         \\    }
+        \\
+        \\
+    );
+    try emit_is_worker(w, registry);
+    try w.writeAll(
         \\
         \\    pub fn from_string(name: []const u8) ?Operation {
         \\        inline for (@typeInfo(Operation).@"enum".fields) |f| {
@@ -5024,6 +5090,60 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
     try std.testing.expect(!registry[3].mutation); // [handle] with no body
     try std.testing.expect(registry[4].mutation); // worker completion
     try std.testing.expect(registry[5].mutation); // no handler scanned
+
+    // A worker is an operation with a [worker] phase in this scan. One
+    // with no handler scanned is not known to be one.
+    for (registry, 0..) |entry, index| {
+        try std.testing.expectEqual(index == 4, entry.worker);
+    }
+}
+
+test "emit_is_worker: one arm per answer, and no empty arm" {
+    var buf: [1024]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try emit_is_worker(stream.writer(), &.{
+        .{ .name = "root", .value = 0, .mutation = false },
+        .{ .name = "create_item", .value = 1 },
+        .{ .name = "send_email", .value = 2, .worker = true },
+    });
+    try std.testing.expectEqualStrings(
+        \\    /// The operation completes a worker dispatch: it has a [worker]
+        \\    /// phase, and no route. A request never runs it. An operation
+        \\    /// with no handler in the scan is not known to be one.
+        \\    pub fn is_worker(op: Operation) bool {
+        \\        return switch (op) {
+        \\            .send_email,
+        \\            => true,
+        \\            .root,
+        \\            .create_item,
+        \\            => false,
+        \\        };
+        \\    }
+        \\
+    , stream.getWritten());
+
+    // A project with no workers: a `=> true` arm with nothing before it
+    // would not compile.
+    stream.reset();
+    try emit_is_worker(stream.writer(), &.{.{ .name = "root", .value = 0, .mutation = false }});
+    try std.testing.expect(std.mem.indexOf(u8, stream.getWritten(), "=> true") == null);
+    try std.testing.expect(std.mem.indexOf(u8, stream.getWritten(), "=> false") != null);
+}
+
+test "worker_phase_misplaced: a worker has no route and no prefetch" {
+    const annotations = [_]Annotation{
+        test_annotation(.worker, "send_email"),
+        test_annotation(.execute, "send_email"),
+        test_annotation(.render, "send_email"),
+        test_annotation(.translate, "send_email"),
+        test_annotation(.prefetch, "send_email"),
+        test_annotation(.translate, "create_item"),
+        test_annotation(.prefetch, "create_item"),
+    };
+    const expected = [_]bool{ false, false, false, true, true, false, false };
+    for (annotations, expected) |ann, misplaced| {
+        try std.testing.expectEqual(misplaced, worker_phase_misplaced(&annotations, ann));
+    }
 }
 
 // --- Status list ---

@@ -492,7 +492,7 @@ ships that a later step is known to replace.
     app finds a native handler through the dispatch table. The route
     check has an explicit compile-time budget. No behaviour change: no
     binary yet compiles a TypeScript project's table.
-  - [ ] **3b-2. One round trip must not skip the route function, and
+  - [x] **3b-2. One round trip must not skip the route function, and
     must stay one round trip.** Blocks any binary from using a
     TypeScript project's table.
     - **The defect.** The 1-RT plan (2026-04-07) said the framework
@@ -653,7 +653,21 @@ ships that a later step is known to replace.
       - The example's generated files are regenerated and committed
         (they had gone stale); CI does not check their freshness yet
         (3e).
-  - [ ] **3c. Query table sized by the registry, worker list.**
+  - [x] **3c. Query table sized by the registry, worker list.** The
+    query table has had one entry per registry value since step 2
+    (unused values and two-trip operations are null). The worker list
+    is `Operation.is_worker`, generated beside `is_mutation`: an
+    operation is a worker when the scan holds a `[worker]` phase for
+    it. The scanner now refuses a `[route]` or `[prefetch]` on a
+    worker, and the server refuses at compile time a route table that
+    names one.
+    - In the reference app's list every answer is still `false`: its
+      three worker operations have handlers only in the TypeScript
+      example, which is not scanned for that list. True from step 5.
+    - Not yet checked at run time: a route result or a dispatch that
+      names the wrong kind of operation. The first needs the sidecar
+      simulation to have real workers (step 7); the second is step 2
+      of `worker-sdk.md`.
   - [ ] **3d. Dispatch body to `handler_dispatch.zig`; delete
     `emit_handlers_zig`.**
   - [ ] **3e. One project file; CI freshness for all of it.**
