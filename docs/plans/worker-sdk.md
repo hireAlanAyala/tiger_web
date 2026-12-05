@@ -23,6 +23,7 @@ test before its fix.
 | I | If the sidecar dies while a completion is in flight, the worker's result is lost, the dispatch stays `in_flight` until restart, and the worker runs again after restart. | `process_worker_completions`, `cancel_slot_with_503` |
 | J | Dispatches made by a completion handler go into the in-memory index but not the WAL, so they vanish on restart. | `slot_append_wal` |
 | K | The example cannot run: worker handlers write `payment_status`, `image_status`, `email_status`, which are in no schema, and no handler calls a worker. | `examples/ecommerce-ts` |
+| L | A restarted sidecar runs the last worker of every slot again: a new process has seen nothing, and the worker region keeps each slot's last CALL. The request region had the same defect and was fixed by zeroing the checksum of a slot the server is done with (`ShmBus.slot_free`); the worker region needs the same, with a test where the simulated worker side starts as a new process. | `worker_dispatch.zig`, `sidecar.ts` worker client |
 
 ## Steps
 

@@ -202,6 +202,17 @@ const SimSidecar = struct {
         self.enabled = false;
     }
 
+    /// The process died and another was started in its place. Unlike a
+    /// connection that drops, a new process remembers nothing: it has
+    /// seen no CALL, so whatever CALL the shared memory still holds
+    /// looks new to it. The real sidecar keeps what it has seen in
+    /// process memory (`lastSeenSeqs`, shm_client.ts).
+    fn restart_as_new_process(self: *SimSidecar) void {
+        assert(!self.enabled);
+        assert(!self.io.clients[self.slot].connected);
+        self.last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count;
+    }
+
     /// Process one tick. Scans SHM slots for new CALLs (server_seq
     /// changed), parses them, builds RESULTs, writes back to SHM.
     /// Same model as the real TS sidecar: poll SHM, not Unix socket.
@@ -213,6 +224,11 @@ const SimSidecar = struct {
             const server_seq = @atomicLoad(u32, &shm_slot.header.server_seq, .acquire);
             if (server_seq <= last_seq.*) continue;
             last_seq.* = server_seq;
+
+            // A CRC of zero is the server saying "no CALL here": one
+            // not written yet, or one withdrawn. Skipped, as the real
+            // sidecar does (shm.c, pollDispatch).
+            if (shm_slot.header.request_crc == 0) continue;
 
             // Validate CRC.
             const request_len = shm_slot.header.request_len;
@@ -1023,6 +1039,159 @@ test "sidecar: reconnect after disconnect → 200" {
     h.inject_post();
     const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
+}
+
+test "sidecar restart: a new process does not run a request that was already answered" {
+    // The CALL of an answered request stays in shared memory. A new
+    // sidecar process has seen nothing, so unless the server withdrew
+    // the CALL it runs the handler again, for nobody, and leaves a
+    // RESULT in a slot the server believes is free.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    h.sidecar.restart_as_new_process();
+    h.connect_sidecar();
+    for (0..10) |_| h.tick_all();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    // Every slot serves again.
+    for (0..constants.pipeline_slots_max + 1) |_| {
+        h.prepare_next_request();
+        h.inject_post();
+        const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    }
+    try std.testing.expectEqual(
+        @as(u32, 1 + constants.pipeline_slots_max + 1),
+        h.sidecar.calls_processed,
+    );
+}
+
+test "sidecar restart: a request cancelled when its sidecar died is withdrawn" {
+    // The sidecar dies with a CALL unanswered. The client gets its
+    // 503. The CALL must not be left for the next process to run, and
+    // the slot must be usable again.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The process is hung: connected, not answering.
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+
+    h.sidecar.restart_as_new_process();
+    h.connect_sidecar();
+    for (0..10) |_| h.tick_all();
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+
+    for (0..constants.pipeline_slots_max + 1) |_| {
+        h.prepare_next_request();
+        h.inject_post();
+        const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    }
+}
+
+test "sidecar: a RESULT written into a free slot does not stop the slot being used" {
+    // Shared memory is written by the sidecar too, and the sidecar is
+    // the user's code: what it writes there is input, not an invariant.
+    // A RESULT nobody asked for (a late one, or one from a sidecar
+    // that does not follow the protocol) is ignored.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+
+    const region = h.server.shm_bus.region.?;
+    for (&region.slots) |*shm_slot| {
+        shm_slot.header.slot_state = .result_written;
+        const seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, seq + 1, .release);
+    }
+    for (0..10) |_| h.tick_all();
+
+    for (0..constants.pipeline_slots_max + 1) |_| {
+        h.prepare_next_request();
+        h.inject_post();
+        const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    }
+}
+
+test "sidecar: a RESULT for another request is ignored and the right one still served" {
+    // A RESULT whose request id is not the one the slot's CALL carries
+    // (a late answer to a request the server gave up on) is not this
+    // request's answer. It is skipped; the slot goes on waiting.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+
+    const region = h.server.shm_bus.region.?;
+    var slot_index: ?usize = null;
+    for (&h.server.pipeline_slots, 0..) |*slot, index| {
+        if (slot.stage == .handle_pending) slot_index = index;
+    }
+    const shm_slot = &region.slots[slot_index.?];
+    const request_id_other = h.server.shm_bus.sent_request_ids[slot_index.?] + 1000;
+    const response_len: u32 = @intCast(protocol.build_result(
+        &shm_slot.response,
+        request_id_other,
+        .success,
+        "stale",
+    ).?);
+    shm_slot.header.response_len = response_len;
+    var crc = Crc32.init();
+    crc.update(std.mem.asBytes(&response_len));
+    crc.update(shm_slot.response[0..response_len]);
+    shm_slot.header.response_crc = crc.final();
+    shm_slot.header.slot_state = .result_written;
+    const seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, seq + 1, .release);
+
+    const mark = marks.check("shm: request_id mismatch");
+    for (0..10) |_| h.tick_all();
+    try mark.expect_hit();
+    try std.testing.expectEqual(.handle_pending, h.server.pipeline_slots[slot_index.?].stage);
+
+    // The sidecar now answers the CALL itself.
+    h.sidecar.enabled = true;
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
 }
 
 test "sidecar: multiple requests during disconnect → all 503" {
@@ -2547,12 +2716,14 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
 // filter at shm_bus.zig:504) and `dispatch: no slot for request_id`
 // (backstop at server.zig:1290). Both are defense-in-depth. Writing
 // a sim test that exercises *only* the dispatch backstop turns out to
-// require bypassing three earlier shm_bus filters (slot_delivered,
+// require bypassing three earlier shm_bus filters (call_outstanding,
 // slot_state, sent_request_ids); those filters by construction make
 // the dispatch backstop unreachable from any frame the SHM layer
 // would deliver. We keep the marks for production observability if a
 // future bug ever opens that path, but skip the synthetic sim
 // scenario rather than ship a test that asserts on a fragile bypass.
+// The first layer has its test since 2026-12-05 ("a RESULT for
+// another request is ignored and the right one still served").
 //
 // The lock-contention scenario suggested by the audit (multi-slot
 // .execute_writes coordination) needs new harness machinery

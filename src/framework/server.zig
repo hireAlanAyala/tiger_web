@@ -3369,6 +3369,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // slot's mutation is over. Whoever reset the slot wakes
             // the next (`drain_suspended_after_dispatch`, or `tick`).
             if (server.mutation_turn == idx) server.mutation_turn = null;
+            // A CALL still out for this request is withdrawn: nobody
+            // waits for its RESULT, and the next sidecar process must
+            // not find it and run it.
+            if (server.sidecar_bus_wired) server.shm_bus.release(idx);
             server.handlers[idx].reset_handler_state();
             // slot.reset() clears slot.channel, which ends the slot's
             // binding to its sidecar — see `ready_channel` and

@@ -70,9 +70,17 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             ///   server: free → call_written (after CALL write)
             ///   sidecar: call_written → result_written (after RESULT write)
             ///   server: result_written → free (after RESULT read)
+            ///   server: call_written → free (CALL withdrawn)
             /// Crash safety: if sidecar crashes in call_written, server
-            /// times out. If server crashes in result_written, sidecar's
-            /// RESULT is lost (acceptable — client retries).
+            /// times out and withdraws the CALL. If server crashes in
+            /// result_written, sidecar's RESULT is lost (acceptable —
+            /// client retries).
+            ///
+            /// The sidecar writes this byte too, and the sidecar is the
+            /// user's code. The server reads it as input (is a RESULT
+            /// there to look at?) and never as an invariant: whether a
+            /// slot is the server's to use is `call_outstanding`, which
+            /// only the server can write.
             slot_state: SlotState = .free,
             _pad: [39]u8 = [_]u8{0} ** 39,
 
@@ -126,7 +134,17 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         shm_fd: posix.fd_t = -1,
 
         server_seqs: [slot_count]u32 = [_]u32{0} ** slot_count,
-        slot_delivered: [slot_count]bool = [_]bool{false} ** slot_count,
+        /// A CALL was sent on the slot and its RESULT has not been
+        /// taken, nor the CALL withdrawn. The server's own record of
+        /// which slots are in use, kept out of shared memory.
+        call_outstanding: [slot_count]bool = [_]bool{false} ** slot_count,
+        /// The slot's `sidecar_seq` as last looked at: when the CALL was
+        /// sent, or at a RESULT that was examined and skipped. A RESULT
+        /// is new when the counter has moved from this. Not compared
+        /// with `server_seqs`: the sidecar counts its answers, and a
+        /// CALL that was never answered (its sidecar died) leaves that
+        /// count behind the server's for good.
+        sidecar_seqs_seen: [slot_count]u32 = [_]u32{0} ** slot_count,
         /// Tracks the request_id sent in each slot's CALL. Verified against
         /// the RESULT's request_id on response — catches sidecar bugs that
         /// respond to the wrong request (silent data corruption).
@@ -331,8 +349,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             const region = self.region orelse return null;
             // The slot must be free — dispatching a CALL to a slot that
             // already carries one would overwrite the pending request.
-            assert(region.slots[slot_index].header.slot_state == .free);
-            self.slot_delivered[slot_index] = false;
+            assert(!self.call_outstanding[slot_index]);
             return &region.slots[slot_index].request;
         }
 
@@ -346,7 +363,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Precondition: slot must be free. If this fires, the server
             // dispatched two CALLs to the same slot — a logic bug that would
             // silently overwrite the first request.
-            assert(slot.header.slot_state == .free);
+            assert(!self.call_outstanding[slot_index]);
+            self.call_outstanding[slot_index] = true;
+            self.sidecar_seqs_seen[slot_index] =
+                @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
 
             // Extract request_id from CALL frame (offset 1, u64 BE) for
             // verification when the RESULT comes back.
@@ -377,11 +397,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             var slot = &region.slots[slot_index];
 
             // Precondition: slot must be free before writing a new CALL.
-            assert(slot.header.slot_state == .free);
-
-            // New CALL on this slot — clear delivery flag so
-            // check_response will deliver the next response.
-            self.slot_delivered[slot_index] = false;
+            assert(!self.call_outstanding[slot_index]);
+            self.call_outstanding[slot_index] = true;
+            self.sidecar_seqs_seen[slot_index] =
+                @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
 
             // Write payload to request area.
             stdx.copy_disjoint(
@@ -418,15 +437,14 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             const response_len = self.validate_pending_response(slot, slot_index) orelse return;
             if (!self.verify_response_request_id(slot, slot_index, response_len)) return;
 
-            // Mark as consumed BEFORE the callback — the callback may send
-            // a new CALL on this same slot (which clears the flag). Setting
-            // after would overwrite the cleared flag.
+            // Free the slot BEFORE the callback — the callback may send
+            // a new CALL on this same slot. Freeing after would undo
+            // that send.
             //
             // If the callback panics, the slot is left free but with
             // unfinished work — acceptable because a callback panic means
             // the server is crashing anyway (assert failure).
-            self.slot_delivered[slot_index] = true;
-            slot.header.slot_state = .free;
+            self.slot_free(slot, slot_index);
 
             if (self.on_frame_fn) |cb| {
                 cb(self.context.?, slot_index, slot.response[0..response_len]);
@@ -437,10 +455,13 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// Returns `response_len` if a new valid response is ready for
         /// delivery, null otherwise. Pure — no state mutation.
         ///
-        /// The gate has two complementary layers:
-        ///   Seq check (ORDERING) — `sidecar_seq >= server_seq` means a
-        ///     new response was written since our last CALL. Low-cost
-        ///     atomic load, primary detection mechanism.
+        /// The gate has three layers:
+        ///   Ownership — the server has a CALL out on this slot
+        ///     (`call_outstanding`, server memory). Without one there
+        ///     is nothing to answer, whatever shared memory says.
+        ///   Seq check (ORDERING) — `sidecar_seq` has moved since it
+        ///     was last looked at, so a response was written since our
+        ///     CALL. Low-cost atomic load, primary detection mechanism.
         ///   State check (SAFETY) — `slot_state == result_written`
         ///     confirms the sidecar completed the full write sequence
         ///     (data → len → CRC → state → seq). Seq bumped but state
@@ -454,10 +475,11 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             assert(slot_index < slot_count);
             assert(self.server_seqs.len == slot_count);
 
+            // Nothing was asked on this slot: whatever is in it is a
+            // RESULT that came late or was never asked for.
+            if (!self.call_outstanding[slot_index]) return null;
             const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
-            if (self.server_seqs[slot_index] == 0) return null;
-            if (sidecar_seq < self.server_seqs[slot_index]) return null;
-            if (self.slot_delivered[slot_index]) return null;
+            if (sidecar_seq == self.sidecar_seqs_seen[slot_index]) return null;
             if (slot.header.slot_state != .result_written) return null;
 
             const response_len = slot.header.response_len;
@@ -483,11 +505,11 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         }
 
         /// Verify the RESULT's request_id matches what this slot sent.
-        /// On mismatch, reset the slot (the original request is lost —
-        /// its HTTP client will be closed via sidecar_on_close or
-        /// dispatch timeout). Returns true on match.
+        /// On mismatch the RESULT is skipped and the slot goes on
+        /// waiting for its own (which a dispatch timeout bounds).
+        /// Returns true on match.
         ///
-        /// RESULT frame layout: [tag:1][request_id:4 BE][flag:1][payload].
+        /// RESULT frame layout: [tag:1][request_id:8 BE][flag:1][payload].
         fn verify_response_request_id(
             self: *SharedMemoryBus,
             slot: *SlotPair,
@@ -502,12 +524,47 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             const resp_request_id = std.mem.readInt(u64, slot.response[1..9], .big);
             if (resp_request_id == self.sent_request_ids[slot_index]) return true;
 
-            log.mark.warn("shm: request_id mismatch on slot {d}: sent {d}, got {d}", .{
-                slot_index, self.sent_request_ids[slot_index], resp_request_id,
-            });
-            self.slot_delivered[slot_index] = true;
-            slot.header.slot_state = .free;
+            // Not this CALL's answer: a late RESULT for a CALL that was
+            // withdrawn. Skip it and go on waiting; the answer, if it
+            // comes, moves the counter again. Remembering the counter
+            // keeps this from being looked at, and logged, on every
+            // poll.
+            log.mark.warn("shm: request_id mismatch on slot {d}: sent {d}, got {d}. " ++
+                "Skipped.", .{ slot_index, self.sent_request_ids[slot_index], resp_request_id });
+            self.sidecar_seqs_seen[slot_index] =
+                @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
+            // The sidecar marked the slot as holding a RESULT; it holds
+            // a CALL again.
+            slot.header.slot_state = .call_written;
             return false;
+        }
+
+        /// The slot's CALL is over: answered, refused or withdrawn.
+        ///
+        /// The CALL is also taken out of shared memory, by zeroing its
+        /// CRC, which every sidecar reads as "no CALL here". A sidecar
+        /// process that starts later has seen nothing and would
+        /// otherwise find the CALL still lying there, take it for new,
+        /// and run the handler again for a request that was answered
+        /// long ago.
+        fn slot_free(self: *SharedMemoryBus, slot: *SlotPair, slot_index: u8) void {
+            assert(slot_index < slot_count);
+            assert(self.call_outstanding[slot_index]);
+            self.call_outstanding[slot_index] = false;
+            slot.header.request_crc = 0;
+            slot.header.slot_state = .free;
+        }
+
+        /// Withdraw the slot's CALL, if one is outstanding: the server
+        /// has given up on the request (its sidecar closed or timed
+        /// out). A RESULT that still arrives for it is ignored. A slot
+        /// with nothing outstanding is left alone, so this can be
+        /// called for every request that ends.
+        pub fn release(self: *SharedMemoryBus, slot_index: u8) void {
+            assert(slot_index < slot_count);
+            const region = self.region orelse return;
+            if (!self.call_outstanding[slot_index]) return;
+            self.slot_free(&region.slots[slot_index], slot_index);
         }
 
         /// Poll all slots for new responses. Called from the server

@@ -37,6 +37,10 @@ const zig_exe: []const u8 = @import("test_options").zig_exe;
 /// each up to this long (two minutes).
 const ready_poll_interval_ms = 100;
 const ready_poll_count_max = 1200;
+/// How long a newly started sidecar is left alone before it is asked
+/// anything: time for it to read every slot of the shared memory once
+/// and act on what it finds there. It polls many times a millisecond.
+const sidecar_settle_ms = 500;
 
 const wal_size_max = 1024 * 1024;
 const dev_log_size_max = 1024 * 1024;
@@ -76,6 +80,32 @@ const archive_item_source =
     \\      return `<p>status=${ctx.status}</p>`;
     \\  }
     \\  return "";
+    \\}
+    \\
+;
+
+/// A handler added while `dev` runs: a new operation and route, which
+/// are compiled into the server.
+const ping_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\
+    \\// [route] .ping
+    \\// match GET /ping
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  return { id: "", body: {} };
+    \\}
+    \\
+    \\// [prefetch] .ping
+    \\export async function prefetch() { return {}; }
+    \\
+    \\// [handle] .ping
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .ping
+    \\export function render(ctx: RenderContext): string {
+    \\  return "<p>pong</p>";
     \\}
     \\
 ;
@@ -129,6 +159,66 @@ test "scaffolded project: its own operations are executed and recorded" {
     assert(create_item != archive_item);
     try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, create_item));
     try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, archive_item));
+}
+
+test "scaffolded project: dev reloads an edited handler and rebuilds for a new operation" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try DevServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    const list_before = try dev.request(.GET, "/", null);
+    try std.testing.expect(std.mem.indexOf(u8, list_before.body, "No items yet") != null);
+
+    // A handler's body lives in the sidecar: the sidecar is restarted
+    // and the same server goes on serving. A request served between
+    // the two sidecar processes is also what once crashed the server.
+    const list_source = try dir.readFileAlloc(
+        shell.arena.allocator(),
+        "src/list_items.ts",
+        64 * 1024,
+    );
+    const list_edited = try std.mem.replaceOwned(
+        u8,
+        shell.arena.allocator(),
+        list_source,
+        "No items yet",
+        "Nothing here yet",
+    );
+    assert(!std.mem.eql(u8, list_source, list_edited));
+    try dir.writeFile(.{ .sub_path = "src/list_items.ts", .data = list_edited });
+    // Ask nothing until the new sidecar process has been reading the
+    // shared memory for a while. That is what a person does (edit,
+    // then reload the page), and it is the order that crashed the
+    // server: the new process found the last request still in its
+    // slot and answered it a second time.
+    try dev.wait_until_log_count("[shm] polling started", 2);
+    std.time.sleep(sidecar_settle_ms * std.time.ns_per_ms);
+    try dev.wait_until_body(.GET, "/", "Nothing here yet");
+
+    // A new operation is compiled into the server: the server is
+    // rebuilt and both are restarted, on the same port.
+    try dir.writeFile(.{ .sub_path = "src/ping.ts", .data = ping_source });
+    try dev.wait_until_body(.GET, "/ping", "pong");
+    try dev.wait_until_body(.GET, "/", "Nothing here yet");
+
+    // The server that is running is the rebuilt one, and nothing in
+    // the log says a server died on the way.
+    const log_text = try dev.log_read();
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "server rebuilt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "[server]  exited") == null);
 }
 
 /// Scaffold a project in a fresh directory and install its
@@ -223,6 +313,20 @@ const DevServer = struct {
         std.debug.print("\n--- dev.log ---\n{s}\n--- end dev.log ---\n", .{text});
     }
 
+    /// Wait until the log holds `text` at least `count` times.
+    fn wait_until_log_count(dev: *const DevServer, text: []const u8, count: u32) !void {
+        assert(text.len > 0);
+        assert(count > 0);
+        for (0..ready_poll_count_max) |_| {
+            const log_text = dev.log_read() catch "";
+            if (std.mem.count(u8, log_text, text) >= count) return;
+            std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+        }
+        std.debug.print("\nthe log never held \"{s}\" {d} times\n", .{ text, count });
+        dev.log_print();
+        return error.DevLogNeverHeld;
+    }
+
     /// The CLI prints `http://localhost:<port>` once the server
     /// listens.
     fn read_port(dev: *const DevServer) !u16 {
@@ -260,6 +364,34 @@ const DevServer = struct {
         std.debug.print("\nlast status from GET /: {?}\n", .{status_last});
         dev.log_print();
         return error.ProjectNeverServed;
+    }
+
+    /// A reload takes the sidecar away for a moment (503) and a rebuild
+    /// takes the server away (connection refused): poll until the
+    /// request is answered 200 with `expected` in its body.
+    fn wait_until_body(
+        dev: *const DevServer,
+        method: std.http.Method,
+        path: []const u8,
+        expected: []const u8,
+    ) !void {
+        assert(expected.len > 0);
+        var status_last: ?std.http.Status = null;
+        for (0..ready_poll_count_max) |_| {
+            if (dev.request(method, path, null)) |response| {
+                status_last = response.status;
+                if (response.status == .ok and
+                    std.mem.indexOf(u8, response.body, expected) != null) return;
+            } else |_| {}
+            std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+        }
+        std.debug.print("\nlast status from {s}: {?}, never held \"{s}\"\n", .{
+            path,
+            status_last,
+            expected,
+        });
+        dev.log_print();
+        return error.ProjectNeverServedExpected;
     }
 
     fn request(

@@ -936,18 +936,28 @@ ships that a later step is known to replace.
   - The example has its own `schema.sql`, a copy of the shop's that CI
     compares.
   - Found on the way:
-    - [ ] **A sidecar restart can crash the server.** Found by the dev
-      loop, which restarts the sidecar on every save. Two defects.
-      A new sidecar process starts with "nothing seen" and re-runs the
-      last request left in every shared-memory slot. And when a request
-      is cancelled because its sidecar died, the server never frees the
-      shared-memory slot, and asserts on a state byte the sidecar also
-      writes; the next request on that slot panics. The simulation
-      missed both: its sidecar keeps its memory across a "disconnect"
-      and keeps answering after it. To fix test-first, by making the
-      simulated sidecar able to die and start like a process. The
-      worker region has the first defect too (a restarted sidecar
-      would run the last worker of each slot again).
+    - [x] **A sidecar restart could crash the server.** Found by the
+      dev loop, which restarts the sidecar on every save. Three defects
+      in how the two sides share a slot, all fixed on the server side:
+      - A new sidecar process starts with "nothing seen" and ran the
+        last request left in every slot again. A slot the server is
+        done with now carries a zero checksum, which a sidecar skips.
+      - A request cancelled because its sidecar died never gave its
+        slot back, and the server asserted on a state byte the sidecar
+        also writes. The server now keeps its own record of which
+        slots it is waiting on, and gives the slot back whenever the
+        request ends.
+      - One answer nobody was waiting for made a slot unusable for
+        good: "has the sidecar answered" compared two counters that
+        only agree while every call is answered exactly once. The
+        server now asks whether the sidecar's counter moved since the
+        call was written, and skips an answer to a different request.
+      The simulation missed all three because its sidecar kept its
+      memory across a "disconnect". It can now start as a new process,
+      and four tests hold the cases; the dev-reload test in
+      `zig build test-project` holds the crash end to end (it fails
+      with the old server). The worker region has the first defect
+      too: recorded as defect L in `worker-sdk.md`.
     - [x] One save caused two rebuilds: changes arriving during the
       watcher's 200 ms pause were left queued.
     - The `Dockerfile` runs `focus start`, a command that never
@@ -967,13 +977,15 @@ ships that a later step is known to replace.
   **Deletes** the `focus` build target. Note the goal's wording
   changes: one binary is *distributed*; each project also has the
   server it built.
-- [ ] **9. Dev rebuilds on a changed project file** (section 5).
+- [x] **9. Dev rebuilds on a changed project file** (section 5).
   Implemented with step 6 (`dev_reload` in `cli.zig`): after a rescan
   the project file is compared byte for byte; the same means restart
   the sidecar, different means compile and restart both, a failed scan
   or compile means restart nothing. Tried by hand (edit a handler body;
-  add an operation and request it on the same port). Its end-to-end
-  test waits on the sidecar-restart crash above, which it runs into.
+  add an operation and request it on the same port), and held by a
+  test in `zig build test-project`: a scaffolded project under `dev`
+  has a handler edited (sidecar restarted, same server) and an
+  operation added (server rebuilt, same port).
 - [ ] **10. Close out (Phase 4).** Simulation and integration tests
   aligned; `CLAUDE.md` architecture section; a guide page for `build`
   and `dev`; a decision record for this design in `docs/internal/`;
