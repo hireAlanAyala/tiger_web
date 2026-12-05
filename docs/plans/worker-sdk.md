@@ -181,23 +181,26 @@ Carried over from `project-compile.md` when it was closed:
 
 ## Open before the plan is complete
 
-- **A failed write to the log disables the log and the server carries
-  on** (`wal.zig` `append_entry`). After that the log's position no
-  longer moves, so every later dispatch has the identity of an earlier
-  one and is dropped with a warning; before step 4 the same happened by
-  position alone. TigerBeetle's answer is to stop.
-  **Decided by the owner, 2026-12-05: keep running and warn.** A
-  TigerBeetle replica that stops has others to take over; this server
-  is the only one, and a shop that is down is worse than a shop without
-  its log. Still to do under that decision: say what a dispatch does
-  when there is no log to record it in (today it is dropped with a
-  warning, by accident of its identity), and make the warning one that
-  is seen.
+- **A failed write to the log** (`wal.zig` `append_entry`). Decided by
+  the owner, 2026-12-05: keep running and warn, and do not hold workers
+  back. Done: every entry takes its place in the numbering whether or
+  not it is written, so no dispatch is dropped; the server warns once
+  and then at every metrics interval, with counts
+  (`decision-wal-dispatch-crash.md`, "When the log cannot be written").
+  Open, and the owner's to decide (review of 2026-12-05):
+  - The log has a hole and does not say so, after this and after a
+    machine failure. Detecting it after a crash needs a record of how
+    far the database has committed, written with each commit.
+  - A dispatch whose COMMIT failed is in the log and runs for a row
+    that does not exist. The same record resolves it.
+  - A restarted sidecar runs the last worker of every slot again (L):
+    the server never withdraws a worker CALL that has ended, as it does
+    a request's.
 - **Sixteen dispatches waiting at once** (`in_flight_workers_max`). The
   seventeenth is a 503 for the request that made it. Reasoned, not
   measured; revisit with step 8's example under load.
-- **Global `worker` or third argument** (step 7). The decision doc
-  reverses a recorded decision; the owner has to pick.
+- ✅ decided (owner, 2026-12-05): `worker` is the SDK's primitive,
+  imported; `handle` takes `(ctx, db)`. `decision-worker-api.md` §2.
 - **Completion render over SSE.** The reason a completion has a render
   is to push the result to the client. Nothing delivers it today. Needs
   its own design (which client, which connection) before step 8 can

@@ -14,6 +14,7 @@
 //! example's `schema.sql`, applied to each test's database.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Where the project compiled into this binary finds the framework
 /// (it imports this file as `host`).
@@ -1082,6 +1083,27 @@ const TestHarness = struct {
         h.run_until(worker_in_flight);
         try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
         return h.wal.?.op;
+    }
+
+    /// From here on every write to the log fails, as on a full disk:
+    /// its descriptor is made to name `/dev/full`.
+    fn wal_break(h: *TestHarness) !void {
+        const full = try std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0);
+        defer std.posix.close(full);
+
+        try std.posix.dup2(full, h.wal.?.fd);
+    }
+
+    fn workers_in_flight_count(h: *TestHarness) u8 {
+        var count: u8 = 0;
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state == .in_flight) count += 1;
+        }
+        return count;
+    }
+
+    fn three_workers_in_flight(h: *TestHarness) bool {
+        return h.workers_in_flight_count() == 3;
     }
 
     fn two_workers_in_flight(h: *TestHarness) bool {
@@ -3140,6 +3162,82 @@ test "worker: a handle that fails dispatches nothing, whatever its RESULT carrie
     h.sidecar.write_sql = null;
     try h.run_worker_lifecycle(.success, "{}");
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+}
+
+test "worker: when the log cannot be written, every dispatch still runs, under its own identity" {
+    // The server keeps running when a write to its log fails (owner,
+    // 2026-12-05). What it may not do then is drop a worker: a
+    // dispatch is known by its entry's place in the log, and a log
+    // that takes no entries must still give each entry a place of its
+    // own. Three dispatches are in flight at once here: one logged
+    // before the failure and two after it.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const op_logged = (try h.dispatch_worker()) - 1;
+    try h.wal_break();
+    const op_before = h.wal.?.op;
+    try std.testing.expect(!h.wal.?.disabled);
+
+    const mark = marks.check("the server keeps running without its log");
+    for (0..2) |_| {
+        h.prepare_next_request();
+        h.sidecar.dispatch_worker_name = worker_name;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.sidecar.dispatch_worker_name = null;
+    }
+    try mark.expect_hit();
+    try std.testing.expect(h.wal.?.disabled);
+
+    // Neither was dropped, and each has the place of its own entry.
+    h.run_until(TestHarness.three_workers_in_flight);
+    try std.testing.expectEqual(@as(u8, 3), h.server.pending_index.len);
+    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
+    var ops_seen = [3]bool{ false, false, false };
+    for (h.server.pending_index.entries[0..3]) |*pending| {
+        try std.testing.expectEqual(@as(u8, 0), pending.id.index);
+        const nth: usize = if (pending.id.op == op_logged)
+            0
+        else
+            @intCast(pending.id.op - op_before + 1);
+        try std.testing.expect(!ops_seen[nth]);
+        ops_seen[nth] = true;
+    }
+
+    // All three workers answer and all three completion handlers run.
+    for (0..3) |_| h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.completion_calls_processed);
+    // The completions took places too: three more entries.
+    try std.testing.expectEqual(op_before + 5, h.wal.?.op);
+    try std.testing.expectEqual(@as(u64, 5), h.wal.?.entries_unwritten);
+
+    // While it runs like this the server says so, again and again,
+    // with what it has cost: two dispatches that were never recorded,
+    // and one recorded dispatch whose end was not.
+    const report = marks.check("running without the log since");
+    for (0..constants.metrics_interval_ticks) |_| h.tick_all();
+    try report.expect_hit();
+    try std.testing.expectEqual(@as(u64, 2), h.server.log_off_dispatches);
+    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_completions);
+
+    // What is lost, and is not hidden: the log on disk ends where the
+    // failure began. A restart knows nothing of the two dispatches
+    // made after it, and takes the one made before it for unfinished,
+    // because its completion could not be recorded: that worker runs
+    // again.
+    try h.restart();
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(op_logged, h.server.pending_index.entries[0].id.op);
 }
 
 test "worker: a dispatch recovered from the log completes in the worker's own handler" {

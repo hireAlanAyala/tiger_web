@@ -124,6 +124,23 @@ to the handler.
   afterwards does not change what the worker receives.
 - **A worker's handler can dispatch the next worker**, the same way.
 
+## When the server cannot write its log
+
+The server records every dispatch in its log (`<db>.wal`), which is how
+a worker that had not finished runs again after a restart. If a write
+to that file fails (a full disk is the usual reason) the server keeps
+serving and your workers keep running, but until you restart it:
+
+- a worker that has not finished when the server stops is not run
+  again, and its row stays as the first handler left it (`'charging'`);
+- a worker that was dispatched before the failure and finished after
+  it runs once more after the restart.
+
+The server's log output says so when it happens (`write failed ... the
+server keeps running without its log`) and repeats `running without
+the log since op ...` with counts for as long as it lasts. Watch for
+those two lines; free the disk and restart the server.
+
 ## Limits
 
 | | |

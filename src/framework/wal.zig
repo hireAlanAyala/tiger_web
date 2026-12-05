@@ -85,7 +85,8 @@ const pd = @import("pending_dispatch.zig");
 const protocol = @import("protocol.zig");
 const constants = @import("constants.zig");
 
-const log = std.log.scoped(.wal);
+const marks = @import("marks.zig");
+const log = marks.wrap_log(std.log.scoped(.wal));
 
 /// Maximum WAL entry size: header + worst-case SQL writes.
 /// Exported so the server can size its scratch buffer.
@@ -165,9 +166,27 @@ pub fn WalType(comptime Operation: type) type {
     return struct {
         const Wal = @This();
         fd: std.posix.fd_t,
+        /// The place the next entry takes. It advances with every
+        /// entry, written or not: see `disabled`.
         op: u64,
         parent: u128,
+        /// A write to the file failed, and from then on nothing is
+        /// written to it by this process: the server runs on without
+        /// its log (owner, 2026-12-05; TigerBeetle stops here, and a
+        /// cluster carries on without the replica, which one server
+        /// cannot). Every entry still takes its place: `op` goes on
+        /// counting, because a dispatch is known by the place of its
+        /// entry, and two entries with one place would be two
+        /// dispatches with one identity.
+        ///
+        /// The file ends before `op_unwritten_first`. What that costs
+        /// is in `decision-wal-dispatch-crash.md`.
         disabled: bool,
+        /// The place of the first entry that was not written; 0 while
+        /// the log is being written.
+        op_unwritten_first: u64,
+        /// How many entries took a place and were not written.
+        entries_unwritten: u64,
 
         // Root entry — deterministic sentinel at op 0.
         // Operation .root, zero writes. Checksum anchors the chain.
@@ -243,6 +262,8 @@ pub fn WalType(comptime Operation: type) type {
                 .op = result.op,
                 .parent = result.parent,
                 .disabled = false,
+                .op_unwritten_first = 0,
+                .entries_unwritten = 0,
             };
             wal.invariants();
             return wal;
@@ -252,10 +273,10 @@ pub fn WalType(comptime Operation: type) type {
         fn create_new(fd: std.posix.fd_t) RecoveryResult {
             assert(fd > 0);
             const root_hdr = root_entry();
-            if (!write_all(fd, std.mem.asBytes(&root_hdr))) {
-                log.err("root write failed", .{});
+            write_all(fd, std.mem.asBytes(&root_hdr)) catch |err| {
+                log.err("root write failed: {}", .{err});
                 @panic("wal: failed to write root entry");
-            }
+            };
             log.info("created new WAL", .{});
             // First user op is 1; op 0 is the root sentinel.
             return .{ .op = 1, .parent = root_hdr.checksum };
@@ -658,8 +679,12 @@ pub fn WalType(comptime Operation: type) type {
             buf: []u8,
         ) void {
             assert(wal.op > 0);
-            assert(!wal.disabled);
             defer if (constants.verify) wal.invariants();
+
+            if (wal.disabled) {
+                wal.entry_unwritten();
+                return;
+            }
 
             const body_len = section_a.len + section_b.len;
             const entry_len: u32 = @intCast(@sizeOf(EntryHeader) + body_len);
@@ -707,33 +732,59 @@ pub fn WalType(comptime Operation: type) type {
             );
 
             // Write entry to file.
-            if (!write_all(wal.fd, buf[0..entry_len])) {
-                log.warn("write failed, disabling WAL", .{});
+            write_all(wal.fd, buf[0..entry_len]) catch |err| {
+                log.mark.warn("write failed ({}) at op {d}: the server keeps running without " ++
+                    "its log, and nothing more is written to it until the server is " ++
+                    "started again. Until then: a worker dispatched from now on runs, but " ++
+                    "is lost if the server stops before it has finished; a worker that " ++
+                    "finishes is not recorded as finished, so one dispatched before now " ++
+                    "runs again after a restart; and the log holds no write from op {d} " ++
+                    "on, without saying so", .{ err, wal.op, wal.op });
                 wal.disabled = true;
+                wal.op_unwritten_first = wal.op;
+                wal.entry_unwritten();
                 return;
-            }
+            };
 
             wal.parent = hdr.checksum;
+            wal.op += 1;
+        }
+
+        /// An entry that is not written takes its place all the same.
+        fn entry_unwritten(wal: *Wal) void {
+            assert(wal.disabled);
+            assert(wal.op_unwritten_first > 0);
+            assert(wal.op == wal.op_unwritten_first + wal.entries_unwritten);
+            wal.entries_unwritten += 1;
             wal.op += 1;
         }
 
         pub fn invariants(wal: *const Wal) void {
             assert(wal.fd > 0);
             assert(wal.op > 0);
-            if (wal.disabled) return;
             assert(wal.parent != 0);
+            if (wal.disabled) {
+                assert(wal.op_unwritten_first > 0);
+                assert(wal.entries_unwritten > 0);
+                assert(wal.op == wal.op_unwritten_first + wal.entries_unwritten);
+            } else {
+                assert(wal.op_unwritten_first == 0);
+                assert(wal.entries_unwritten == 0);
+            }
         }
 
-        fn write_all(fd: std.posix.fd_t, bytes: []const u8) bool {
+        fn write_all(
+            fd: std.posix.fd_t,
+            bytes: []const u8,
+        ) (std.posix.WriteError || error{WroteNothing})!void {
             assert(fd > 0);
             assert(bytes.len > 0);
             var written: usize = 0;
             while (written < bytes.len) {
-                const n = std.posix.write(fd, bytes[written..]) catch return false;
-                if (n == 0) return false;
+                const n = try std.posix.write(fd, bytes[written..]);
+                if (n == 0) return error.WroteNothing;
                 written += n;
             }
-            return true;
         }
     };
 }

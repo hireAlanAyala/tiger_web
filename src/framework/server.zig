@@ -357,6 +357,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         suspended_tail: ?*Connection = null,
 
         wal: ?*Wal,
+        /// Since the log stopped taking writes (`Wal.disabled`): the
+        /// dispatches made, which exist in memory only, and the
+        /// dispatches of before that ended, which the log still holds
+        /// as unfinished. Reported by `log_off_report`.
+        log_off_dispatches: u64,
+        log_off_completions: u64,
         /// Assembly scratch — used by wal.append_writes to build the entry
         /// (header + writes) before writing to disk.
         wal_scratch: [@import("wal.zig").entry_max]u8 = undefined,
@@ -621,6 +627,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .connections = connections,
                 .connections_used = 0,
                 .wal = wal,
+                .log_off_dispatches = 0,
+                .log_off_completions = 0,
                 .pending_index = pending_index,
                 .tick_count = 0,
             };
@@ -2562,7 +2570,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Append recorded SQL writes from a mutation handler into the
-        /// WAL. No-op if the WAL is absent or disabled (sim tests).
+        /// WAL. No-op if there is no WAL (sim tests). A WAL that has
+        /// stopped taking writes still counts the entry.
         fn append_writes_to_wal(
             server: *Server,
             operation: App.Operation,
@@ -2572,7 +2581,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(operation.is_mutation());
             assert(now >= 0);
             const wal = server.wal orelse return;
-            if (wal.disabled) return;
             wal.append_writes(
                 operation,
                 now,
@@ -3133,6 +3141,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // is resolved, then the ones it carries are added.
             if (slot.sidecar.worker_completes_op != 0) {
                 const completes = worker_completes(slot);
+                server.log_off_count_completion(completes);
                 server.pending_index.resolve(completes, .completed);
                 // The result has been used: its completion is in the
                 // database and the log.
@@ -3212,7 +3221,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) void {
             assert(slot.sidecar.is_mutation);
             const wal = server.wal orelse return;
-            if (wal.disabled) return;
             const sm = server.state_machine;
 
             if (slot.sidecar.worker_completes_op != 0) {
@@ -3277,19 +3285,49 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     parsed,
                     server.state_machine.now,
                 ).?;
-                // There is room (`dispatches_have_room`), so only an
-                // identity the index already holds is turned away: the
-                // log stopped taking entries (a write to it failed) and
-                // its position no longer moves.
-                if (!server.pending_index.add(dispatch)) {
-                    log.warn("dispatch op={d} index={d} dropped: the log is not being " ++
-                        "written, so it has the identity of an earlier one", .{
-                        id.op,
-                        id.index,
-                    });
-                    break;
-                }
+                // There is room (`dispatches_have_room`), and no other
+                // dispatch has this identity: every entry has a place
+                // of its own in the log, also one the log could not
+                // write (`Wal.disabled`).
+                const added = server.pending_index.add(dispatch);
+                assert(added);
             }
+            if (server.wal.?.disabled) {
+                server.log_off_dispatches += slot.sidecar.handle_dispatch_count;
+            }
+        }
+
+        /// A dispatch ended (completed or dead) while the log takes no
+        /// writes. If the dispatch itself is in the log, the log now
+        /// says it is unfinished, and a restart runs its worker again:
+        /// counted, to be reported (`log_off_report`).
+        fn log_off_count_completion(
+            server: *Server,
+            completes: @import("pending_dispatch.zig").DispatchId,
+        ) void {
+            assert(completes.valid());
+            const wal = server.wal orelse return;
+            if (!wal.disabled) return;
+            assert(wal.op_unwritten_first > 0);
+            if (completes.op < wal.op_unwritten_first) server.log_off_completions += 1;
+        }
+
+        /// While the log takes no writes, say so at every metrics
+        /// interval, with what it has cost so far. A server in this
+        /// state looks healthy from outside; its log line is the only
+        /// place it shows.
+        fn log_off_report(server: *const Server) void {
+            const wal = server.wal orelse return;
+            if (!wal.disabled) return;
+            log.mark.warn("running without the log since op {d}: {d} entries not written. " ++
+                "{d} worker dispatches are not recorded (lost if the server stops before " ++
+                "they finish); {d} workers dispatched earlier finished unrecorded (they " ++
+                "run again after a restart)", .{
+                wal.op_unwritten_first,
+                wal.entries_unwritten,
+                server.log_off_dispatches,
+                server.log_off_completions,
+            });
         }
 
         /// 2-RT: execute SQL declarations from route_prefetch result,
@@ -3956,15 +3994,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(dispatch_id.valid());
 
             if (server.wal) |wal| {
-                if (!wal.disabled) {
-                    if (server.pending_index.find(dispatch_id)) |pd_entry| {
-                        wal.append_dead_dispatch(
-                            @enumFromInt(pd_entry.operation),
-                            server.state_machine.now,
-                            dispatch_id,
-                            &server.wal_scratch,
-                        );
-                    }
+                if (server.pending_index.find(dispatch_id)) |pd_entry| {
+                    wal.append_dead_dispatch(
+                        @enumFromInt(pd_entry.operation),
+                        server.state_machine.now,
+                        dispatch_id,
+                        &server.wal_scratch,
+                    );
+                    server.log_off_count_completion(dispatch_id);
                 }
             }
 
@@ -3980,6 +4017,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn log_metrics(server: *Server) void {
             comptime assert(metrics_interval_ticks > 0);
             if (server.tick_count % metrics_interval_ticks != 0) return;
+            server.log_off_report();
 
             // Push connection pool gauges into tracer.
             var connections_active: u32 = 0;

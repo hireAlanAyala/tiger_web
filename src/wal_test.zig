@@ -331,6 +331,57 @@ test "WAL seeded corruption recovery" {
 // =========================================================================
 
 // Build a sample dispatch section: [name_len:1][name][args_len:2 BE][args]
+test "WAL: a write that fails stops the writing, not the counting" {
+    // The server runs on when its log cannot be written. Every entry
+    // still takes a place (a dispatch is known by its entry's place),
+    // and the file holds exactly what was written before the failure:
+    // nothing torn, nothing after.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    var scratch: [4096]u8 = undefined;
+    var size_written: u64 = 0;
+    {
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        wal.append_writes(.create_product, 1000, writes.data[0..writes.len], 1, "", 0, &scratch);
+        try testing.expectEqual(@as(u64, 2), wal.op);
+        size_written = @intCast((try std.posix.fstat(wal.fd)).size);
+        const parent_written = wal.parent;
+
+        // Every write fails from here, as on a full disk.
+        const full = try std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0);
+        try std.posix.dup2(full, wal.fd);
+        std.posix.close(full);
+
+        wal.append_writes(.create_product, 1001, writes.data[0..writes.len], 1, "", 0, &scratch);
+        try testing.expect(wal.disabled);
+        try testing.expectEqual(@as(u64, 2), wal.op_unwritten_first);
+        wal.append_dead_dispatch(.charge_payment, 1002, .{ .op = 1, .index = 0 }, &scratch);
+        wal.append_writes(.create_product, 1003, writes.data[0..writes.len], 1, "", 0, &scratch);
+        wal.invariants();
+
+        try testing.expectEqual(@as(u64, 5), wal.op);
+        try testing.expectEqual(@as(u64, 3), wal.entries_unwritten);
+        // The chain stays where the file ends.
+        try testing.expectEqual(parent_written, wal.parent);
+    }
+
+    const stat = try std.fs.cwd().statFile(test_path());
+    try testing.expectEqual(size_written, stat.size);
+
+    // The next start reads what the file holds, and nothing says that
+    // three entries are missing: `decision-wal-dispatch-crash.md`.
+    var wal = try Wal.init(test_path(), null);
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u64, 2), wal.op);
+    try testing.expect(!wal.disabled);
+}
+
 /// The id every sample dispatch names.
 const sample_id: u128 = 0x0123456789abcdef0123456789abcdef;
 const sample_id_size = pd.dispatch_args_id_size;

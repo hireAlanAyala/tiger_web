@@ -81,6 +81,48 @@ row: there is no scheduler (`docs/plans/cron.md` is unbuilt) and no way
 to tell a lost dispatch from one still running. Until then, recovery
 after a machine failure is manual.
 
+## When the log cannot be written
+
+A write to the log can fail (the disk is full, the device returns an
+error). TigerBeetle stops there: a replica that cannot write its
+journal is not a replica, and the cluster carries on without it. This
+server is the only one, so it keeps running (owner, 2026-12-05) and
+writes nothing more to the log until it is started again
+(`Wal.disabled`).
+
+Workers are not held back by that. Every entry still takes its place
+in the log's numbering, written or not, because a dispatch is known by
+the place of its entry: before 2026-12-05 the numbering stopped with
+the writing, every later dispatch had the identity of an earlier one,
+and whether a worker ran depended on whether that earlier one had
+finished.
+
+What running without the log costs, until the next start:
+
+| | With the log | Without it |
+|---|---|---|
+| A dispatch runs and its completion handler commits | yes | yes |
+| A result is delivered to its handler again when the handler did not commit | yes | yes (it is kept in memory) |
+| A dispatch that is unfinished when the server stops runs after the restart | yes | **no**: it was never recorded, and its row stays as its first handler left it |
+| A worker that finished does not run again after a restart | yes | **no**, for a dispatch that was logged before the failure: its end could not be recorded |
+| The log holds every committed write | yes | **no**: everything from the failure on is missing |
+
+The server says so when it happens (one warning with all of the above)
+and at every metrics interval while it lasts, with counts: entries not
+written, dispatches not recorded, recorded dispatches that ended
+unrecorded.
+
+**Still open: the log does not say that it has a hole.** After the
+restart the log continues at the place where the writing stopped, and
+the places the unwritten entries took are given out again. Nothing in
+memory outlives the process, so no dispatch can meet another with its
+identity; but the file reads as a complete history and is not one.
+`replay verify` would notice a jump in the numbering, and there is
+none. The same is true, and always was, of a machine failure that
+loses the log's tail. Telling a log with a hole from a whole one after
+a crash needs something that was written while the log could not be:
+see the owner's review of 2026-12-05 in `docs/plans/worker-sdk.md`.
+
 ## What the framework guarantees
 
 1. If the WAL entry survives, the dispatch resolves: success, failure
