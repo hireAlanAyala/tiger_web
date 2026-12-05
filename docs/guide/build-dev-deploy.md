@@ -113,7 +113,7 @@ What the server keeps, and where:
 | | |
 |---|---|
 | `app.db` | The database (with SQLite's own `app.db-wal`, `app.db-shm`) |
-| `app.db.wal` | The server's write-ahead log, beside its database. Move them together |
+| `app.db.wal` | The server's write-ahead log, beside its database. Move them together. If a file of that name is not the server's log, the server refuses to start and leaves the file alone |
 | `/dev/shm/tiger-<port>`, `tiger-<port>-workers` | Memory shared with the sidecar, about 11 MB. One pair per port: the next server on the port replaces them |
 
 **Stopping it.** The server has no shutdown procedure. Kill it. What it

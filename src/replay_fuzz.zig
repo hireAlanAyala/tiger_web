@@ -42,6 +42,14 @@ const Operation = enum(u8) {
     }
 };
 
+/// Every log opened here was written by this fuzzer, whole or cut
+/// short at a random byte. Recovery must take all of them.
+fn wal_open(path: [:0]const u8, pending: ?*Wal.PendingIndex) Wal {
+    return Wal.init(path, pending) catch |err| switch (err) {
+        error.NotALog => @panic("replay fuzz: recovery refused the fuzzer's own log"),
+    };
+}
+
 /// A dispatch that names no worker. A server refuses one before it is
 /// logged, but recovery reads from disk and must skip it.
 const name_no_worker = "write_a";
@@ -135,7 +143,7 @@ fn phase_1_write_entries(
     events_max: usize,
     entries_log: *std.ArrayList(EntryRecord),
 ) !Phase1Result {
-    var wal = Wal.init(wal_path, null);
+    var wal = wal_open(wal_path, null);
     var scratch: [8192]u8 = undefined;
     var entries_written: u64 = 0;
     var pending_ops: [constants.in_flight_workers_max]u64 = @splat(0);
@@ -324,7 +332,7 @@ fn phase_2_replay_writes(wal_path: [:0]const u8) !Phase2Result {
 /// assert the count matches phase 1's manual tracking.
 fn phase_3_verify_pending_index(wal_path: [:0]const u8, expected_pending_count: usize) void {
     var pending = Wal.PendingIndex{};
-    var wal2 = Wal.init(wal_path, &pending);
+    var wal2 = wal_open(wal_path, &pending);
     defer wal2.deinit();
 
     assert(pending.pending_count() == @as(u8, @intCast(expected_pending_count)));
@@ -402,7 +410,7 @@ fn crash_restart_equivalence(
         // validity transitively via the model), so no separate
         // invariants call is needed here.
         var pending_a = Wal.PendingIndex{};
-        var wal_a = Wal.init(trunc_a_path, &pending_a);
+        var wal_a = wal_open(trunc_a_path, &pending_a);
         assert_pending_matches_model(&pending_a, expected);
         const op_a = wal_a.op;
         wal_a.deinit();
@@ -412,7 +420,7 @@ fn crash_restart_equivalence(
         // recoveries reach `expected`; transitive equality on op is
         // also asserted explicitly below.
         var pending_b = Wal.PendingIndex{};
-        var wal_b = Wal.init(trunc_b_path, &pending_b);
+        var wal_b = wal_open(trunc_b_path, &pending_b);
         defer wal_b.deinit();
 
         assert_pending_matches_model(&pending_b, expected);

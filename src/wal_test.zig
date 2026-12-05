@@ -1,6 +1,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const testing = std.testing;
+const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const Wal = wal_mod.WalType(Operation);
 
@@ -68,7 +69,7 @@ test "WAL create and recover" {
 
     // Create a new WAL, write some entries.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 1), wal.op);
@@ -88,7 +89,7 @@ test "WAL create and recover" {
 
     // Reopen — should recover op=3.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 3), wal.op);
@@ -103,6 +104,45 @@ test "WAL create and recover" {
     }
 }
 
+test "WAL: a file that is not a log is refused and left as it is" {
+    cleanup();
+    defer cleanup();
+
+    // As long as a root entry, so it is not mistaken for an unfinished one.
+    const contents = "somebody else's file, or a log of another version. " ** 4;
+    comptime assert(contents.len >= @sizeOf(wal_mod.EntryHeader));
+    try std.fs.cwd().writeFile(.{ .sub_path = test_path(), .data = contents });
+
+    try testing.expectError(error.NotALog, Wal.init(test_path(), null));
+
+    var buffer: [512]u8 = undefined;
+    const kept = try std.fs.cwd().readFile(test_path(), &buffer);
+    try testing.expectEqualStrings(contents, kept);
+
+    // Shorter than a root entry and not the beginning of one: refused too.
+    try std.fs.cwd().writeFile(.{ .sub_path = test_path(), .data = "short" });
+    try testing.expectError(error.NotALog, Wal.init(test_path(), null));
+    try testing.expectEqualStrings("short", try std.fs.cwd().readFile(test_path(), &buffer));
+}
+
+test "WAL: a root entry cut short is a log whose creation did not finish" {
+    cleanup();
+    defer cleanup();
+
+    const root = Wal.root_entry();
+    const root_bytes = std.mem.asBytes(&root);
+    for ([_]usize{ 1, 16, root_bytes.len - 1 }) |length| {
+        try std.fs.cwd().writeFile(.{ .sub_path = test_path(), .data = root_bytes[0..length] });
+
+        var wal = try Wal.init(test_path(), null);
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u64, 1), wal.op);
+        const stat = try std.fs.cwd().statFile(test_path());
+        try testing.expectEqual(@as(u64, root_bytes.len), stat.size);
+    }
+}
+
 test "WAL root deterministic" {
     const a = Wal.root_entry();
     const b = Wal.root_entry();
@@ -114,7 +154,7 @@ test "WAL hash chain" {
     cleanup();
     defer cleanup();
 
-    var wal = Wal.init(test_path(), null);
+    var wal = try Wal.init(test_path(), null);
     defer wal.deinit();
 
     const root_checksum = Wal.root_entry().checksum;
@@ -142,7 +182,7 @@ test "WAL truncation recovery" {
 
     // Write some entries.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         const writes = sample_writes();
@@ -176,7 +216,7 @@ test "WAL truncation recovery" {
 
     // Recover — should ignore the garbage and resume from the last valid entry.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         try testing.expectEqual(wal.op, expected_op);
@@ -188,7 +228,7 @@ test "WAL empty writes (read-only mutation)" {
     cleanup();
     defer cleanup();
 
-    var wal = Wal.init(test_path(), null);
+    var wal = try Wal.init(test_path(), null);
     defer wal.deinit();
 
     // Append entry with zero writes — technically a mutation that decided
@@ -202,10 +242,14 @@ test "WAL empty writes (read-only mutation)" {
 
 test "WAL seeded corruption recovery" {
     // Write entries, corrupt random bytes, verify recovery doesn't crash
-    // and resumes from the last valid entry before corruption.
+    // and resumes from the last valid entry before corruption. A log
+    // whose root entry was hit is refused: it is no longer known to be
+    // a log, and it is not deleted.
     const PRNG = @import("stdx").PRNG;
     const iterations = 100;
     var prng = PRNG.from_seed(42);
+    var recovered: u32 = 0;
+    var refused: u32 = 0;
 
     for (0..iterations) |_| {
         cleanup();
@@ -217,7 +261,7 @@ test "WAL seeded corruption recovery" {
 
         // Write entries.
         {
-            var wal = Wal.init(test_path(), null);
+            var wal = try Wal.init(test_path(), null);
             for (0..num_entries) |i| {
                 wal.append_writes(
                     .create_product,
@@ -253,7 +297,15 @@ test "WAL seeded corruption recovery" {
         // Recovery must not crash. Op may be anything from 1 (only root
         // survived) to last_op (corruption missed all entries).
         {
-            var wal = Wal.init(test_path(), null);
+            const size_before = (try std.fs.cwd().statFile(test_path())).size;
+            var wal = Wal.init(test_path(), null) catch |err| switch (err) {
+                error.NotALog => {
+                    const size_after = (try std.fs.cwd().statFile(test_path())).size;
+                    try testing.expectEqual(size_before, size_after);
+                    refused += 1;
+                    continue;
+                },
+            };
             defer wal.deinit();
 
             wal.invariants();
@@ -261,9 +313,14 @@ test "WAL seeded corruption recovery" {
             // May differ from last_op — corruption can shorten or (rarely)
             // misalign entries making recovery see different boundaries.
             try testing.expect(wal.op >= 1);
+            try testing.expect(wal.op <= last_op);
+            recovered += 1;
         }
     }
     cleanup();
+    // The seed is fixed: both outcomes are exercised.
+    try testing.expect(recovered > 0);
+    try testing.expect(refused > 0);
 }
 
 // =========================================================================
@@ -296,7 +353,7 @@ test "WAL dispatch entry: writes + dispatches" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         wal.append_writes(
@@ -313,7 +370,7 @@ test "WAL dispatch entry: writes + dispatches" {
 
     // Recover and verify dispatch section is preserved in the hash chain.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u64, 2), wal.op);
@@ -330,7 +387,7 @@ test "WAL dispatch recovery builds pending index" {
 
     // Write a dispatch entry.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         wal.append_writes(
@@ -349,7 +406,7 @@ test "WAL dispatch recovery builds pending index" {
     // Recover with pending index — should find the dispatch.
     {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
@@ -374,7 +431,7 @@ test "WAL dispatch recovery skips a dispatch that names no worker" {
     // hold one: written by another project's server, or before a
     // worker was removed from this one.
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         inline for (.{ "create_product", "no_such_worker", "charge_payment" }) |name| {
@@ -393,7 +450,7 @@ test "WAL dispatch recovery skips a dispatch that names no worker" {
 
     {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());
@@ -410,7 +467,7 @@ test "WAL completion resolves dispatch in pending index" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         // Op 1: dispatch entry.
@@ -439,7 +496,7 @@ test "WAL completion resolves dispatch in pending index" {
     // Recover — dispatch should be resolved, pending index empty.
     {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 0), pending.pending_count());
@@ -456,7 +513,7 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         // Op 1: dispatch entry.
@@ -483,7 +540,7 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
     // Recover — dispatch should be resolved dead, pending index empty.
     {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 0), pending.pending_count());
@@ -500,7 +557,7 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
     var scratch: [4096]u8 = undefined;
 
     {
-        var wal = Wal.init(test_path(), null);
+        var wal = try Wal.init(test_path(), null);
         defer wal.deinit();
 
         // Op 1: first dispatch.
@@ -532,7 +589,7 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
     // Recover — only the second dispatch should be pending.
     {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(test_path(), &pending);
+        var wal = try Wal.init(test_path(), &pending);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u8, 1), pending.pending_count());

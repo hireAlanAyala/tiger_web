@@ -138,7 +138,14 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     };
 
     var pending_index = App.Wal.PendingIndex{};
-    var wal = App.Wal.init(wal_path, &pending_index);
+    var wal = App.Wal.init(wal_path, &pending_index) catch |err| switch (err) {
+        error.NotALog => {
+            log.err("{s} is not this server's write-ahead log. It is where the log of " ++
+                "--db={s} is kept. Nothing was changed: move the file away to begin a " ++
+                "new log, or give the database it belongs to", .{ wal_path, opts.db });
+            return error.InvalidConfig;
+        },
+    };
     defer wal.deinit();
 
     var time_real = TimeOS{};

@@ -80,7 +80,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
 
     // --- Phase 1: Record a dispatch in the WAL ---
     var pending = PendingIndex{};
-    var wal = Wal.init(test_wal_path(), &pending);
+    var wal = try Wal.init(test_wal_path(), &pending);
     defer wal.deinit();
 
     // Simulate a handler committing SQL writes + a worker dispatch.
@@ -173,7 +173,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     // --- Phase 6: Verify WAL recovery rebuilds correctly ---
     {
         var recovered_pending = PendingIndex{};
-        var wal2 = Wal.init(test_wal_path(), &recovered_pending);
+        var wal2 = try Wal.init(test_wal_path(), &recovered_pending);
         defer wal2.deinit();
 
         // The dispatch was completed — recovery should find zero pending.
@@ -186,7 +186,7 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     defer cleanup_wal();
 
     var pending = PendingIndex{};
-    var wal = Wal.init(test_wal_path(), &pending);
+    var wal = try Wal.init(test_wal_path(), &pending);
     defer wal.deinit();
 
     const dispatch_section = build_dispatch("slow_worker", "");
@@ -237,7 +237,7 @@ test "worker lifecycle: dispatch → deadline → WAL dead → pending resolved"
     // Verify recovery.
     {
         var recovered = PendingIndex{};
-        var wal2 = Wal.init(test_wal_path(), &recovered);
+        var wal2 = try Wal.init(test_wal_path(), &recovered);
         defer wal2.deinit();
 
         try testing.expectEqual(@as(u8, 0), recovered.pending_count());

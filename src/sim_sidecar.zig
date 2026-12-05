@@ -660,7 +660,7 @@ const TestHarness = struct {
 
         var pending_index = App.Wal.PendingIndex{};
         assert(h.wal == null);
-        if (wal) h.wal = App.Wal.init(wal_path, &pending_index);
+        if (wal) h.wal = try App.Wal.init(wal_path, &pending_index);
 
         h.server = try Server.init(
             h.allocator,

@@ -292,7 +292,12 @@ fn inspect(args: InspectArgs) void {
     // Worker summary — rebuild pending index from the WAL and display.
     if (args.workers) {
         var pending = Wal.PendingIndex{};
-        var wal = Wal.init(to_sentinel(args.path), &pending);
+        var wal = Wal.init(to_sentinel(args.path), &pending) catch |err| switch (err) {
+            error.NotALog => {
+                stdout.print("{s}: not a write-ahead log\n", .{args.path}) catch {};
+                return;
+            },
+        };
         wal.deinit();
 
         stdout.print("\n--- Worker dispatches ---\n", .{}) catch {};

@@ -263,3 +263,35 @@ fn log_count(arena: std.mem.Allocator, path: []const u8, text: []const u8) !u32 
     const log = std.fs.cwd().readFileAlloc(arena, path, 16 * 1024 * 1024) catch "";
     return @intCast(std.mem.count(u8, log, text));
 }
+
+test "start: a file at the log's path that is not this server's log is refused, and kept" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    // The log is beside the database, so its path is not typed: it is
+    // whatever `<db>.wal` already is. The server deleted a file there
+    // that did not start with its root entry and began a new log.
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    const db_file = "./.zig-cache/tmp/tiger-web-int-not-a-log.db";
+    const wal_file = db_file ++ ".wal";
+    defer inline for (.{ "", "-wal", "-shm", ".wal" }) |suffix| {
+        std.fs.cwd().deleteFile(db_file ++ suffix) catch {};
+    };
+
+    const contents = "not a write-ahead log: somebody's notes, or a log of another version\n" ** 4;
+    try std.fs.cwd().writeFile(.{ .sub_path = wal_file, .data = contents });
+
+    const result = try shell.exec_raw(
+        "{tiger_web} start --port=0 --db={db}",
+        .{ .tiger_web = tiger_web, .db = db_file },
+    );
+    try std.testing.expect(result.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, wal_file) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "panic") == null);
+
+    const kept = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), wal_file, 4096);
+    try std.testing.expectEqualStrings(contents, kept);
+}

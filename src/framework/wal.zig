@@ -163,7 +163,11 @@ pub fn WalType(comptime Operation: type) type {
 
         /// Initialize a WAL from the given path. If `pending` is non-null,
         /// the recovery scan populates the pending dispatch index.
-        pub fn init(path: [:0]const u8, pending: ?*PendingIndex) Wal {
+        ///
+        /// `error.NotALog`: the file exists and does not begin with the
+        /// root entry. It is left as it is. (It used to be deleted and a
+        /// new log begun: whatever was at the path was destroyed.)
+        pub fn init(path: [:0]const u8, pending: ?*PendingIndex) error{NotALog}!Wal {
             assert(path.len > 0);
             const fd = std.posix.open(
                 path,
@@ -181,7 +185,10 @@ pub fn WalType(comptime Operation: type) type {
             const file_size: u64 = @intCast(stat.size);
 
             const result = if (file_size > 0)
-                recover(path, fd, file_size, pending)
+                recover(path, fd, file_size, pending) catch |err| {
+                    std.posix.close(fd);
+                    return err;
+                }
             else
                 create_new(fd);
 
@@ -214,7 +221,7 @@ pub fn WalType(comptime Operation: type) type {
             fd: std.posix.fd_t,
             file_size: u64,
             pending: ?*PendingIndex,
-        ) RecoveryResult {
+        ) error{NotALog}!RecoveryResult {
             assert(fd > 0);
             assert(file_size > 0);
             const read_fd = std.posix.open(
@@ -227,14 +234,41 @@ pub fn WalType(comptime Operation: type) type {
             };
             defer std.posix.close(read_fd);
 
+            if (root_unfinished(read_fd, file_size)) {
+                // The server died while it wrote the first entry of a
+                // new log. Nothing was in it: begin it again.
+                log.warn("{s}: holds {d} bytes of an unfinished root entry, starting it again", .{
+                    path,
+                    file_size,
+                });
+                std.posix.ftruncate(fd, 0) catch |err| {
+                    log.err("ftruncate failed: {}", .{err});
+                    @panic("wal: failed to truncate an unfinished log");
+                };
+                return create_new(fd);
+            }
+
             if (!verify_root(read_fd)) {
-                log.warn("stale WAL — root invalid, deleting", .{});
-                std.posix.close(fd);
-                std.fs.cwd().deleteFile(path) catch {};
-                return init(path, pending).to_result();
+                log.warn("{s}: not a write-ahead log of this server: it does not begin " ++
+                    "with the root entry. The file is left as it is", .{path});
+                return error.NotALog;
             }
 
             return scan_entries(read_fd, fd, file_size, pending);
+        }
+
+        /// The file is shorter than a root entry and is the beginning of
+        /// one: a log whose creation was cut short. Any other short file
+        /// is not ours.
+        fn root_unfinished(read_fd: std.posix.fd_t, file_size: u64) bool {
+            assert(read_fd > 0);
+            assert(file_size > 0);
+            if (file_size >= @sizeOf(EntryHeader)) return false;
+            var prefix: [@sizeOf(EntryHeader)]u8 = undefined;
+            const read = std.posix.pread(read_fd, prefix[0..file_size], 0) catch return false;
+            if (read != file_size) return false;
+            const expected = root_entry();
+            return std.mem.eql(u8, prefix[0..read], std.mem.asBytes(&expected)[0..read]);
         }
 
         /// Verify the root entry matches the expected deterministic sentinel.
@@ -244,10 +278,11 @@ pub fn WalType(comptime Operation: type) type {
             const root_n = std.posix.pread(read_fd, &root_buf, 0) catch 0;
             if (root_n < @sizeOf(EntryHeader)) return false;
 
-            const root_hdr: *const EntryHeader = @ptrCast(@alignCast(&root_buf));
+            // Every byte: the root entry is a constant, so anything else
+            // at the start of the file is not it.
             const expected = root_entry();
             assert(expected.checksum != 0);
-            return root_hdr.checksum == expected.checksum;
+            return std.mem.eql(u8, &root_buf, std.mem.asBytes(&expected));
         }
 
         /// Forward-scan all entries, verify checksums + parent chain,
@@ -321,11 +356,6 @@ pub fn WalType(comptime Operation: type) type {
             log.info("recovered: entries={d} next_op={d}", .{ entries_read, last_valid_op + 1 });
 
             return .{ .op = last_valid_op + 1, .parent = last_valid_checksum };
-        }
-
-        /// Convert a Wal to RecoveryResult (for recursive init after delete).
-        fn to_result(wal: Wal) RecoveryResult {
-            return .{ .op = wal.op, .parent = wal.parent };
         }
 
         /// Parse dispatch/completion/dead entries and update the pending index.
