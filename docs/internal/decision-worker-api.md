@@ -117,15 +117,31 @@ what a handle may dispatch.
   to keep in step with the calls. See
   `feedback_collapse_paired_lists_to_single_source` in memory.
 
-What the scanner sees is the call as written: `worker`, a dot, a name,
-a parenthesis (`WorkerCallIterator`). In a `[handle]` the name has to
-be a `[worker]`; in any other phase the call is an error, because only
-a handle can dispatch. A dispatch made another way (`worker` imported
-under another name or handed to a helper, a name worked out at run
-time) passes the build. The server refuses a name that is no worker
-when it arrives, with the whole request, and the SDK refuses a call
-outside a handle: the build check is the early answer, those two are
-the ones that cannot be got around.
+The only way to write a dispatch is `worker.<name>(...)` in the body of
+the `[handle]` that makes it (owner, 2026-12-05: the compiler rejects
+unauthorized calls, "including indirect calls through helper
+functions"). In every file under the scanned directory the name
+`worker` may appear in two places: the SDK import, and that call
+(`worker_uses_check`). Everything else is a build error:
+
+- a helper function that dispatches, and a handle that hands `worker`
+  to one or stores it: the dispatch would have no `[handle]` and no
+  checked target;
+- a call in any other phase;
+- the import under another name, `worker[name](...)`, `x.worker.a(...)`;
+- a call inside a template literal, which no check reads.
+
+The price is that `worker` is a taken name in handler files: a
+variable, a parameter or a field called `worker` is refused too. That
+is the same rule for every use, so there is nothing to explain case by
+case.
+
+What the build cannot see is a module outside the scanned directory
+that imports the SDK itself, and a name reached through a string
+(`sdk["worker"]`). For those the two checks that cannot be got around
+remain: the SDK refuses a call that is not inside a running handle, and
+the server refuses a target that is not a worker, with the whole
+request.
 
 ## 4. Dispatch arguments have a fixed layout
 

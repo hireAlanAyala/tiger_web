@@ -1222,9 +1222,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // to be a `[worker] .<name>`. The call is the declaration; there is
     // no second list to keep in step with it. Only a [handle] can
     // dispatch: what it dispatches is committed with its writes, and no
-    // other phase has writes.
+    // other phase has writes. Where else the name `worker` appears in
+    // a file is `worker_uses_check`'s.
+    for (files.items) |file| {
+        errors += try worker_uses_check(file, annotations.items, stderr);
+    }
     for (annotations.items) |ann| {
         if (!ann.has_body) continue;
+        if (ann.phase != .execute) continue;
 
         const content = for (files.items) |f| {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
@@ -1236,14 +1241,6 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             .tokens = .{ .body = body, .line_comment = line_comment },
         };
         while (calls.next()) |name| {
-            if (ann.phase != .execute) {
-                try stderr.print(
-                    "error: {s}:{d}: [{s}] .{s} calls worker.{s}: only a [handle] can dispatch\n",
-                    .{ ann.file, ann.line, user_phase_name(ann.phase), ann.operation, name },
-                );
-                errors += 1;
-                continue;
-            }
             if (worker_declared(annotations.items, name)) continue;
             try stderr.print(
                 "error: {s}:{d}: [handle] .{s} calls worker.{s}, and no [worker] .{s} exists\n",
@@ -1555,6 +1552,10 @@ const CodeTokenIterator = struct {
     body: []const u8,
     line_comment: []const u8,
     pos: usize = 0,
+    /// A template literal is skipped like any string, unless this is
+    /// set: then it is returned whole, quotes included, for the one
+    /// check that has to look inside (`worker_uses_check`).
+    templates: bool = false,
 
     const Token = struct { start: usize, end: usize };
 
@@ -1581,6 +1582,9 @@ const CodeTokenIterator = struct {
                 self.pos = close + 2;
             } else if (body[self.pos] == '"' or body[self.pos] == '\'' or body[self.pos] == '`') {
                 self.pos = skip_string_literal(body, self.pos);
+                if (self.templates and body[pos_before] == '`') {
+                    return .{ .start = pos_before, .end = self.pos };
+                }
             } else if (is_identifier_char(body[self.pos])) {
                 while (self.pos < body.len and is_identifier_char(body[self.pos])) self.pos += 1;
                 return .{ .start = pos_before, .end = self.pos };
@@ -1604,12 +1608,10 @@ fn worker_declared(annotations: []const Annotation, name: []const u8) bool {
 /// that is code, in order.
 ///
 /// What this finds is the call as it is written in every handler: the
-/// argument named `worker`, a dot, a name, a parenthesis. A dispatch
-/// made another way (the argument renamed or handed to a helper, a
-/// name worked out at run time, the dot on the next line) is not seen
-/// here. That one the server refuses when it arrives, with the whole
-/// request, so this check errs towards passing and nothing unchecked
-/// runs.
+/// SDK's `worker`, a dot, a name, a parenthesis. That is the only form
+/// a dispatch can take: `worker_uses_check` refuses every other use of
+/// the name in a sidecar's files, so what this iterator does not see
+/// does not build.
 const WorkerCallIterator = struct {
     tokens: CodeTokenIterator,
 
@@ -1637,6 +1639,174 @@ const WorkerCallIterator = struct {
         return null;
     }
 };
+
+/// What one appearance of the name `worker` in a handler file is.
+const WorkerUse = enum {
+    /// `import { worker } from ...`: the SDK's primitive, by its name.
+    import,
+    /// `worker.<name>(` in the body of a `[handle]`.
+    dispatch,
+    /// Anywhere else: a helper, another phase, the top of the file.
+    outside_handle,
+    /// In a `[handle]`, but not as a call: given another name, passed
+    /// on, stored, reached through something else.
+    not_a_call,
+    /// `worker.<name>(` inside a template literal, which no check
+    /// reads.
+    in_template,
+};
+
+/// Classifies every appearance of `worker` in a file of a sidecar
+/// language, and reports each one that is not the SDK import or a
+/// dispatch written in a `[handle]`. Returns the number reported.
+///
+/// This is what makes a dispatch something the build can see: the only
+/// way to write one is `worker.<name>(...)` in the body of the
+/// `[handle]` that makes it. A helper cannot dispatch, and neither can
+/// a handle hand `worker` to one, because either would be a dispatch
+/// with no `[handle]` and no checked target. The price is that the
+/// name `worker` is taken in these files: a variable, a parameter or a
+/// field of that name is refused too.
+///
+/// The files are the ones under the scanned directory. A module
+/// outside it is not read; a dispatch from there is still only
+/// possible while a handle runs (the SDK refuses any other), and the
+/// server refuses a target that is not a worker.
+fn worker_uses_check(file: FileRecord, annotations: []const Annotation, writer: anytype) !u32 {
+    const adapter = find_adapter(file.path) orelse return 0;
+    if (adapter.runtime != .sidecar) return 0;
+
+    var errors: u32 = 0;
+    var tokens = CodeTokenIterator{
+        .body = file.content,
+        .line_comment = adapter.comment_prefix,
+        .templates = true,
+    };
+    var previous: []const u8 = "";
+    while (tokens.next()) |token| {
+        const text = file.content[token.start..token.end];
+        defer previous = text;
+
+        const use: WorkerUse = if (text[0] == '`') use: {
+            if (!template_calls_worker(text)) continue;
+            break :use .in_template;
+        } else use: {
+            if (!std.mem.eql(u8, text, "worker")) continue;
+            break :use worker_use(file, annotations, token, previous);
+        };
+        const reason = switch (use) {
+            .import, .dispatch => continue,
+            .outside_handle => "is used outside the body of a [handle]: only a [handle] can " ++
+                "dispatch, and it does so itself, as worker.<name>(id, body). A helper cannot",
+            .not_a_call => "can only be called, as worker.<name>(id, body): it cannot be " ++
+                "renamed, passed on, stored or reached through something else",
+            .in_template => "is called inside a template literal, where the build does not " ++
+                "read it: make the call a statement of its own",
+        };
+        try writer.print("error: {s}:{d}: `worker` {s}\n", .{
+            file.path,
+            line_of(file.content, token.start),
+            reason,
+        });
+        errors += 1;
+    }
+    return errors;
+}
+
+fn worker_use(
+    file: FileRecord,
+    annotations: []const Annotation,
+    token: CodeTokenIterator.Token,
+    previous: []const u8,
+) WorkerUse {
+    const content = file.content;
+    assert(std.mem.eql(u8, content[token.start..token.end], "worker"));
+
+    if (in_named_import(content, token.start)) {
+        // `worker as w`, `w as worker`: the name stands for the SDK's
+        // primitive and for nothing else.
+        if (std.mem.eql(u8, previous, "as")) return .not_a_call;
+        var rest = CodeTokenIterator{ .body = content, .line_comment = "//", .pos = token.end };
+        const next = rest.next() orelse return .import;
+        if (std.mem.eql(u8, content[next.start..next.end], "as")) return .not_a_call;
+        return .import;
+    }
+    if (!in_handle_body(file, annotations, token.start)) return .outside_handle;
+
+    if (token.start > 0 and content[token.start - 1] == '.') return .not_a_call;
+    if (token.end == content.len or content[token.end] != '.') return .not_a_call;
+    var pos = token.end + 1;
+    const name_start = pos;
+    while (pos < content.len and is_identifier_char(content[pos])) pos += 1;
+    if (pos == name_start) return .not_a_call;
+    while (pos < content.len and (content[pos] == ' ' or content[pos] == '\t')) pos += 1;
+    if (pos == content.len or content[pos] != '(') return .not_a_call;
+    return .dispatch;
+}
+
+/// Whether `at` is among the names of an `import { ... }`: nothing
+/// stands between the last `import` and it but names, commas and the
+/// opening brace.
+fn in_named_import(content: []const u8, at: usize) bool {
+    assert(at <= content.len);
+    const before = content[0..at];
+    const import_at = std.mem.lastIndexOf(u8, before, "import") orelse return false;
+    if (import_at > 0 and is_identifier_char(before[import_at - 1])) return false;
+    var braces: u32 = 0;
+    for (before[import_at + "import".len ..]) |char| {
+        if (char == '{') {
+            braces += 1;
+        } else if (!is_identifier_char(char) and
+            char != ',' and char != ' ' and char != '\t' and char != '\n' and char != '\r')
+        {
+            return false;
+        }
+    }
+    return braces == 1;
+}
+
+/// Whether `at` is in the body of one of this file's `[handle]`s.
+fn in_handle_body(file: FileRecord, annotations: []const Annotation, at: usize) bool {
+    assert(at < file.content.len);
+    for (annotations) |ann| {
+        if (ann.phase != .execute) continue;
+        if (!ann.has_body) continue;
+        if (!std.mem.eql(u8, ann.file, file.path)) continue;
+        const body = SqlStringIterator.init(file.content, ann.line, '`').body;
+        if (body.len == 0) continue;
+        // The body is a part of the content: its place in it.
+        const start = @intFromPtr(body.ptr) - @intFromPtr(file.content.ptr);
+        assert(start + body.len <= file.content.len);
+        if (at >= start and at < start + body.len) return true;
+    }
+    return false;
+}
+
+/// Whether a template literal holds `worker.<name>(`: text, so one
+/// pass over it, with the same shape `WorkerCallIterator` finds in
+/// code.
+fn template_calls_worker(literal: []const u8) bool {
+    assert(literal.len > 0);
+    assert(literal[0] == '`');
+    const needle = "worker.";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, literal, from, needle)) |at| {
+        from = at + needle.len;
+        if (is_identifier_char(literal[at - 1])) continue;
+        var pos = from;
+        while (pos < literal.len and is_identifier_char(literal[pos])) pos += 1;
+        if (pos == from) continue;
+        while (pos < literal.len and (literal[pos] == ' ' or literal[pos] == '\t')) pos += 1;
+        if (pos < literal.len and literal[pos] == '(') return true;
+    }
+    return false;
+}
+
+/// The line `offset` is on, counted from 1.
+fn line_of(content: []const u8, offset: usize) u32 {
+    assert(offset <= content.len);
+    return @intCast(1 + std.mem.count(u8, content[0..offset], "\n"));
+}
 
 /// Where the body of the function that follows `start` opens: the
 /// position of its `{`.
@@ -4214,6 +4384,154 @@ test "worker calls: a call names a declared worker or it does not" {
     // An operation that is not a worker.
     try std.testing.expect(!worker_declared(&annotations, "create_order"));
     try std.testing.expect(!worker_declared(&annotations, "charge"));
+}
+
+/// The lines `worker_uses_check` reports for one TypeScript file, each
+/// as `<line>:<first word of the reason>`, joined by commas.
+fn test_worker_uses(content: []const u8, buffer: []u8) ![]const u8 {
+    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
+    defer free_test_scan(&annotations);
+
+    const scan_errors = try scan_file_content(
+        std.testing.allocator,
+        content,
+        "//",
+        "file.ts",
+        &annotations,
+    );
+    try std.testing.expectEqual(@as(u32, 0), scan_errors);
+
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const file: FileRecord = .{ .path = "file.ts", .content = content };
+    const errors = try worker_uses_check(file, annotations.items, report.writer());
+
+    var stream = std.io.fixedBufferStream(buffer);
+    var lines = std.mem.splitScalar(u8, report.items, '\n');
+    var count: u32 = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var parts = std.mem.splitScalar(u8, line, ':');
+        try std.testing.expectEqualStrings("error", parts.next().?);
+        try std.testing.expectEqualStrings(" file.ts", parts.next().?);
+        const number = parts.next().?;
+        var words = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        try std.testing.expectEqualStrings("`worker`", words.next().?);
+        _ = words.next().?;
+        if (stream.pos > 0) try stream.writer().writeByte(',');
+        try stream.writer().print("{s}:{s}", .{ number, words.next().? });
+        count += 1;
+    }
+    try std.testing.expectEqual(errors, count);
+    return stream.getWritten();
+}
+
+test "worker uses: the import and a call in a handle are what is allowed" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("", try test_worker_uses(
+        \\import type { HandleContext, WriteDb } from "tigerweb-node";
+        \\import {
+        \\  worker,
+        \\} from "tigerweb-node";
+        \\
+        \\// [handle] .create_order
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  // worker is not code here, and "worker" is not either.
+        \\  if (ctx.worker_failed) return "failed";
+        \\  worker.charge_payment(ctx.id, { amount: 5 });
+        \\  worker.send_order_email (ctx.id);
+        \\  return `<p>the worker.charge_payment is on its way</p>`;
+        \\}
+    , &buffer));
+}
+
+test "worker uses: a helper cannot dispatch, in any of the ways it could be written" {
+    var buffer: [256]u8 = undefined;
+    // A helper that dispatches, called from the handle: the indirect
+    // call. Refused where the helper names `worker`.
+    try std.testing.expectEqualStrings("4:used", try test_worker_uses(
+        \\import { worker } from "tigerweb-node";
+        \\
+        \\function charge(id: string) {
+        \\  worker.charge_payment(id);
+        \\}
+        \\
+        \\// [handle] .create_order
+        \\export function handle(ctx: HandleContext): string {
+        \\  charge(ctx.id);
+        \\  return "ok";
+        \\}
+    , &buffer));
+    // The handle hands `worker` to a helper, stores it, picks the name
+    // at run time, or reaches it through something else.
+    try std.testing.expectEqualStrings("5:only,6:only,7:only,8:only", try test_worker_uses(
+        \\import { worker } from "tigerweb-node";
+        \\
+        \\// [handle] .create_order
+        \\export function handle(ctx: HandleContext): string {
+        \\  helper(worker, ctx.id);
+        \\  const dispatch = worker;
+        \\  worker[ctx.body.name](ctx.id);
+        \\  sdk.worker.charge_payment(ctx.id);
+        \\  return "ok";
+        \\}
+    , &buffer));
+    // Another phase, and a file with no handler in it at all.
+    try std.testing.expectEqualStrings("5:used", try test_worker_uses(
+        \\import { worker } from "tigerweb-node";
+        \\
+        \\// [render] .create_order
+        \\export function render(ctx: RenderContext): string {
+        \\  worker.charge_payment(ctx.id);
+        \\  return "";
+        \\}
+    , &buffer));
+    try std.testing.expectEqualStrings("2:used", try test_worker_uses(
+        \\import { worker } from "tigerweb-node";
+        \\export const charge = (id: string) => worker.charge_payment(id);
+    , &buffer));
+}
+
+test "worker uses: the name cannot be given to anything else" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("1:only", try test_worker_uses(
+        \\import { worker as jobs } from "tigerweb-node";
+    , &buffer));
+    try std.testing.expectEqualStrings("1:only", try test_worker_uses(
+        \\import { jobs as worker } from "./jobs.ts";
+    , &buffer));
+    // The old form: `worker` as a parameter of handle.
+    try std.testing.expectEqualStrings("2:used", try test_worker_uses(
+        \\// [handle] .create_order
+        \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+        \\  return "ok";
+        \\}
+    , &buffer));
+}
+
+test "worker uses: a call inside a template literal is refused, not missed" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("5:called", try test_worker_uses(
+        \\import { worker } from "tigerweb-node";
+        \\
+        \\// [handle] .create_order
+        \\export function handle(ctx: HandleContext): string {
+        \\  const note = `it's ${worker.charge_payment(ctx.id)}`;
+        \\  return "ok";
+        \\}
+    , &buffer));
+}
+
+test "worker uses: a Zig file is not a sidecar's" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const file: FileRecord = .{ .path = "a.zig", .content = "const worker = 1;" };
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        try worker_uses_check(file, &.{}, report.writer()),
+    );
 }
 
 // --- scan_file_content tests ---
