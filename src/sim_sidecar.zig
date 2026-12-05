@@ -601,6 +601,9 @@ test "project: the server under test is a TypeScript project's" {
 
 const TestHarness = struct {
     io: SimIO,
+    /// The clock the server and the tracer read. A field, because both
+    /// keep a pointer to it for as long as they live.
+    time_sim: time_mod.TimeSim,
     storage: Storage,
     sm: StateMachine,
     tracer: Trace.Tracer,
@@ -639,9 +642,9 @@ const TestHarness = struct {
         h.storage = try Storage.init(":memory:");
         h.storage.script_execute(project_schema);
 
-        var time_sim = init_time(.{});
+        h.time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
-        h.tracer = try Trace.Tracer.init(h.allocator, time_sim.time(), .{});
+        h.tracer = try Trace.Tracer.init(h.allocator, h.time_sim.time(), .{});
 
         var pending_index = App.Wal.PendingIndex{};
         h.wal = null;
@@ -658,7 +661,7 @@ const TestHarness = struct {
             &h.sm,
             &h.tracer,
             http_listen_fd,
-            time_sim.time(),
+            h.time_sim.time(),
             if (h.wal) |*wal| wal else null,
             pending_index,
         );
