@@ -15,7 +15,7 @@ const stdx = @import("stdx");
 const posix = std.posix;
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
-const protocol = @import("protocol.zig");
+const protocol = @import("framework/protocol.zig");
 const message = @import("message.zig");
 
 const REGION_HEADER_SIZE = 64;

@@ -16,7 +16,7 @@ const wal_mod = @import("framework/wal.zig");
 const cs = @import("framework/checksum.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const message = @import("message.zig");
-const protocol = @import("protocol.zig");
+const protocol = @import("framework/protocol.zig");
 const Storage = @import("storage.zig").SqliteStorage;
 
 const EntryHeader = wal_mod.EntryHeader;

@@ -8,7 +8,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const message = @import("message.zig");
-const protocol = @import("protocol.zig");
+const protocol = @import("framework/protocol.zig");
 const state_machine = @import("state_machine.zig");
 const http = @import("framework/http.zig");
 const auth = @import("framework/auth.zig");
@@ -26,6 +26,11 @@ pub const Message = message.Message;
 pub const MessageResponse = message.MessageResponse;
 pub const Operation = message.Operation;
 pub const Status = message.Status;
+pub const SessionAction = message.SessionAction;
+pub const PrefetchIdentity = message.PrefetchIdentity;
+pub const PipelineResponse = message.PipelineResponse;
+/// The largest request body a `Message` carries.
+pub const body_max = message.body_max;
 const project = @import("project.zig");
 const project_shapes = @import("framework/project.zig");
 

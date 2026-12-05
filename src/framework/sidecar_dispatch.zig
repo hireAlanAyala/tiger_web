@@ -12,9 +12,8 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const log = std.log.scoped(.sidecar_dispatch);
-const message = @import("message.zig");
 const protocol = @import("protocol.zig");
-const http = @import("framework/http.zig");
+const http = @import("http.zig");
 
 /// The request a handler's `route` runs on. Sent with a handle_render
 /// CALL when the server matched the route pattern itself and has not
@@ -89,19 +88,19 @@ comptime {
 /// `Route`).
 pub fn build_handle_render_args(
     buffer: []u8,
-    operation: message.Operation,
+    operation: u8,
     id: u128,
     route: ?Route,
     body: []const u8,
     rows_data: []const u8,
     row_set_count: u8,
 ) usize {
-    assert(operation != .root);
+    assert(operation != 0); // root (0 in every project) is never dispatched.
     assert(body.len <= http.body_max);
     assert(rows_data.len <= handle_render_rows_max);
     var pos: usize = 0;
 
-    buffer[pos] = @intFromEnum(operation);
+    buffer[pos] = operation;
     pos += 1;
     std.mem.writeInt(u128, buffer[pos..][0..16], id, .little);
     pos += 16;
@@ -150,7 +149,7 @@ pub fn build_handle_render_args(
 pub fn build_handle_render_frame(
     buffer: []u8,
     request_id: u64,
-    operation: message.Operation,
+    operation: u8,
     id: u128,
     route: ?Route,
     body: []const u8,

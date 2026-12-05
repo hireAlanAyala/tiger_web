@@ -124,7 +124,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     }
 
     const Connection = ConnectionType(IO);
-    const msg_types = @import("../message.zig");
     // Resolved Handlers — native or sidecar, selected at comptime.
     // Handlers are per-slot on the server. The SM doesn't see handlers.
     const Handlers = App.HandlersForType(Storage, IO);
@@ -133,8 +132,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     // Socket bus — control plane for sidecar READY handshake and
     // lifecycle detection. No data frames — all traffic is SHM.
     const SidecarBus = blk: {
-        const mbus = @import("../framework/message_bus.zig");
-        const proto = @import("../protocol.zig");
+        const mbus = @import("message_bus.zig");
+        const proto = @import("protocol.zig");
         const slots_per_conn: u16 =
             (@as(u16, constants.pipeline_slots_max) + App.sidecar_count - 1) /
             App.sidecar_count;
@@ -192,7 +191,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // CommitStage lives at file scope (above `pub fn ServerType`)
         // so trace_event.zig imports it directly. See top of this file.
 
-        const PipelineResponse = msg_types.PipelineResponse;
+        const PipelineResponse = App.PipelineResponse;
 
         /// Per-slot sidecar state — comptime-empty in pure-native deployments.
         /// Validity is encoded in `slot.stage` (per Decision Q1 revised:
@@ -210,9 +209,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// tagged-union storage model).
         const SidecarSlot = struct {
             const sidecar_consts = struct {
-                const msg_mod = @import("../message.zig");
-                const proto = @import("../protocol.zig");
-                pub const route_result_max = 1 + 16 + msg_mod.body_max;
+                const proto = @import("protocol.zig");
+                pub const route_result_max = 1 + 16 + App.body_max;
                 pub const status_max = 64;
                 pub const write_params_max = 16 * (1 + 8);
                 pub const status_section = 2 + status_max;
@@ -228,7 +226,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             request_id: u64 = 0,
             sequence: u32 = 0,
-            operation: msg_types.Operation = .root,
+            operation: App.Operation = .root,
             is_mutation: bool = false,
 
             /// The handle_render CALL in flight carried the request's
@@ -251,8 +249,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             handle_len: u16 = 0,
 
             /// Parsed handle-result scalars.
-            handle_status: msg_types.Status = .ok,
-            handle_session_action: msg_types.SessionAction = .none,
+            handle_status: App.Status = .ok,
+            handle_session_action: App.SessionAction = .none,
             handle_write_count: u8 = 0,
             handle_dispatch_count: u8 = 0,
             body_len: u16 = 0,
@@ -295,7 +293,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// native ops; sidecar ops use `slot.sidecar` instead.
             cache: ?Handlers.Cache = null,
             /// Auth identity — persists from prefetch to render.
-            identity: ?msg_types.PrefetchIdentity = null,
+            identity: ?App.PrefetchIdentity = null,
             /// Tick when the pipeline started waiting for sidecar response.
             /// Used for response timeout — SIGKILL if exceeded.
             pending_since: u32 = 0,
@@ -892,7 +890,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(path.len > 0);
             assert(slot.stage == .idle);
 
-            const message = @import("../message.zig");
             const route_result = native_route(method, path) orelse return .two_trips;
             const op_idx = @intFromEnum(route_result.operation);
             if (op_idx >= App.prefetch_specs.len) return .two_trips;
@@ -905,15 +902,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return .mutation_turn_taken;
             }
 
-            var msg = std.mem.zeroes(message.Message);
+            var msg = std.mem.zeroes(App.Message);
             msg.operation = route_result.operation;
             msg.id = route_result.id;
-            if (body.len > 0 and body.len <= message.body_max) {
+            if (body.len > 0 and body.len <= App.body_max) {
                 stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
                 slot.sidecar.body_len = @intCast(body.len);
             }
 
-            const sd = @import("../sidecar_dispatch.zig");
+            const sd = @import("sidecar_dispatch.zig");
             var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
             const prefetch_result = execute_prefetch_queries(
@@ -963,7 +960,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server: *Server,
             slot: *PipelineSlot,
             msg: App.Message,
-            route: ?@import("../sidecar_dispatch.zig").Route,
+            route: ?@import("sidecar_dispatch.zig").Route,
             rows_data: []const u8,
             row_set_count: u8,
         ) bool {
@@ -976,7 +973,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // them with the turn free.
             if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
 
-            const sd = @import("../sidecar_dispatch.zig");
+            const sd = @import("sidecar_dispatch.zig");
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
             const slot_idx = server.slot_index(slot);
@@ -989,7 +986,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const frame_len = sd.build_handle_render_frame(
                 slot_buf,
                 request_id,
-                msg.operation,
+                @intFromEnum(msg.operation),
                 msg.id,
                 route,
                 body,
@@ -1055,7 +1052,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_next_request_id +%= 1;
             const slot_idx = server.slot_index(slot);
 
-            const sd = @import("../sidecar_dispatch.zig");
+            const sd = @import("sidecar_dispatch.zig");
             if (!sd.send_call(
                 @TypeOf(bus.*),
                 bus,
@@ -1076,7 +1073,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             method: http.Method,
             path: []const u8,
         ) ?struct {
-            operation: @import("../message.zig").Operation,
+            operation: App.Operation,
             id: u128,
             /// Slices of `path`.
             path_params: @import("parse.zig").RouteParams,
@@ -1155,11 +1152,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn execute_prefetch_queries(
             storage: *Storage,
             spec: *const project_shapes.PrefetchSpec,
-            msg: *const @import("../message.zig").Message,
+            msg: *const App.Message,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
-            rows_buf: *[@import("../sidecar_dispatch.zig").handle_render_rows_max]u8,
-            params_buf: *[@import("../sidecar_dispatch.zig").handle_render_params_max]u8,
+            rows_buf: *[@import("sidecar_dispatch.zig").handle_render_rows_max]u8,
+            params_buf: *[@import("sidecar_dispatch.zig").handle_render_params_max]u8,
         ) ?struct { rows_len: usize, row_set_count: u8, params_len: usize } {
             assert(spec.queries.len <= std.math.maxInt(u8));
             var rows_pos: usize = 0;
@@ -1221,13 +1218,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// fit: a path or body value can be as long as the request.
         fn assemble_query_params(
             params: []const project_shapes.ParamSpec,
-            msg: *const @import("../message.zig").Message,
+            msg: *const App.Message,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
             param_buf: *[4096]u8,
         ) ?struct { len: usize, count: u8 } {
             assert(msg.operation != .root);
-            const proto = @import("../protocol.zig");
+            const proto = @import("protocol.zig");
             const id_zero = "0" ** 32;
             var pos: usize = 0;
             var count: u8 = 0;
@@ -1315,7 +1312,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(pos <= param_buf.len);
             if (text.len > std.math.maxInt(u16)) return null;
             if (pos + 3 + text.len > param_buf.len) return null;
-            param_buf[pos] = @intFromEnum(@import("../protocol.zig").TypeTag.text);
+            param_buf[pos] = @intFromEnum(@import("protocol.zig").TypeTag.text);
             std.mem.writeInt(u16, param_buf[pos + 1 ..][0..2], @intCast(text.len), .big);
             stdx.copy_disjoint(.exact, u8, param_buf[pos + 3 ..][0..text.len], text);
             return pos + 3 + text.len;
@@ -1324,7 +1321,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn param_write_null(param_buf: *[4096]u8, pos: usize) ?usize {
             assert(pos <= param_buf.len);
             if (pos + 1 > param_buf.len) return null;
-            param_buf[pos] = @intFromEnum(@import("../protocol.zig").TypeTag.null);
+            param_buf[pos] = @intFromEnum(@import("protocol.zig").TypeTag.null);
             return pos + 1;
         }
 
@@ -1429,7 +1426,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) bool {
             assert(pos.* <= data.len);
             assert(rows_pos.* <= rows_buf.len);
-            const proto = @import("../protocol.zig");
+            const proto = @import("protocol.zig");
 
             if (pos.* >= data.len) return false;
             const mode_byte = data[pos.*];
@@ -1524,7 +1521,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             write_count: u8,
         ) void {
             if (write_count > 0) assert(data.len > 0);
-            const proto = @import("../protocol.zig");
+            const proto = @import("protocol.zig");
             var dpos: usize = 0;
             for (0..write_count) |_| {
                 if (dpos + 2 > data.len) break;
@@ -1577,7 +1574,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             }
 
-            const proto = @import("../protocol.zig");
+            const proto = @import("protocol.zig");
             const parsed = proto.parse_sidecar_frame(frame) orelse {
                 log.warn("dispatch: invalid frame", .{});
                 return;
@@ -2649,7 +2646,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// slot: status, session_action, write_count. Returns the byte
         /// offset past the header, or null if the frame is malformed.
         fn parse_combined_header_into_slot(slot: *PipelineSlot, data: []const u8) ?usize {
-            const protocol = @import("../protocol.zig");
+            const protocol = @import("protocol.zig");
             if (data.len < protocol.handle_result_min_size) return null;
 
             var pos: usize = 0;
@@ -2660,7 +2657,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(pos + status_len <= data.len);
 
             const status_slice = data[pos..][0..status_len];
-            slot.sidecar.handle_status = msg_types.Status.from_string(status_slice) orelse blk: {
+            slot.sidecar.handle_status = App.Status.from_string(status_slice) orelse blk: {
                 log.warn(
                     "sidecar: unknown status '{s}' — treating as storage_error",
                     .{status_slice},
@@ -2691,7 +2688,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             write_data: []const u8,
             buf_pos: *u16,
         ) usize {
-            const protocol = @import("../protocol.zig");
+            const protocol = @import("protocol.zig");
             if (slot.sidecar.handle_write_count == 0) {
                 slot.sidecar.handle_writes_offset = 0;
                 slot.sidecar.handle_writes_len = 0;
@@ -2815,7 +2812,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (data.len < 20) return false;
 
             var pos: usize = 0;
-            const op = std.meta.intToEnum(msg_types.Operation, data[pos]) catch {
+            const op = std.meta.intToEnum(App.Operation, data[pos]) catch {
                 return false;
             };
             pos += 1;
@@ -2833,7 +2830,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (pos + body_len > data.len) return false;
             assert(pos + body_len <= data.len);
 
-            const body_max = @import("../message.zig").body_max;
+            const body_max = App.body_max;
             // A body `route` built that does not fit cannot be handed
             // to `handle`; an empty one in its place would be a lie.
             if (body_len > body_max) {
@@ -3043,7 +3040,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var dpos: usize = 0;
             for (0..slot.sidecar.handle_dispatch_count) |_| {
                 const parsed = pd.parse_one_dispatch(dispatches, &dpos) orelse break;
-                const Operation = @import("../message.zig").Operation;
+                const Operation = App.Operation;
                 const worker_op = Operation.from_string(parsed.name) orelse {
                     log.warn(
                         "unknown worker operation '{s}', dropping dispatch",
@@ -3100,7 +3097,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             const data = slot.sidecar.route_buf[0..slot.sidecar.route_len];
 
-            const sd = @import("../sidecar_dispatch.zig");
+            const sd = @import("sidecar_dispatch.zig");
             var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
             var rows_pos: usize = 0;
             var query_count: u8 = 0;
@@ -3137,11 +3134,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // No route section: the first CALL ran the handler's
             // `route`, and msg.id and body are its results.
-            const sd = @import("../sidecar_dispatch.zig");
+            const sd = @import("sidecar_dispatch.zig");
             var args_buf: [sd.handle_render_args_max]u8 = undefined;
             const pos = sd.build_handle_render_args(
                 &args_buf,
-                msg.operation,
+                @intFromEnum(msg.operation),
                 msg.id,
                 null,
                 body,
@@ -3403,7 +3400,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn sidecar_on_ready_frame(server: *Server, connection_index: u8, frame: []const u8) void {
             assert(connection_index < App.sidecar_count);
             assert(!server.sidecar_channels[connection_index].ready);
-            const protocol = @import("../protocol.zig");
+            const protocol = @import("protocol.zig");
             // Derived from the compiled-in enum: there is no second list
             // of operations that could disagree with the one dispatched on.
             const registry_checksum_expected = comptime protocol.registry_checksum(App.Operation);
@@ -3596,8 +3593,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     server.worker_dispatch.release(w_entry);
                     continue;
                 }
-                const msg_mod = @import("../message.zig");
-                const completion_op: msg_mod.Operation = @enumFromInt(pd_entry.?.operation);
+                const completion_op: App.Operation = @enumFromInt(pd_entry.?.operation);
 
                 log.debug("worker completed: op={d} flag={s} → routing .{s}", .{
                     dispatch_op,
@@ -3622,9 +3618,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (completion_op.is_mutation() and server.mutation_turn != null) return;
 
                 // Build synthetic message with worker result as body.
-                var msg = std.mem.zeroes(msg_mod.Message);
+                var msg = std.mem.zeroes(App.Message);
                 msg.operation = completion_op;
-                const result_len = @min(w_entry.result_len, msg_mod.body_max);
+                const result_len = @min(w_entry.result_len, App.body_max);
                 stdx.copy_disjoint(
                     .exact,
                     u8,

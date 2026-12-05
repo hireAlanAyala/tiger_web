@@ -35,7 +35,7 @@ comptime {
     // Root-level app modules.
     _ = @import("app.zig");
     _ = @import("message.zig");
-    _ = @import("protocol.zig");
+    _ = @import("framework/protocol.zig");
     _ = @import("project.zig");
     _ = @import("html.zig");
     _ = @import("wal_test.zig");

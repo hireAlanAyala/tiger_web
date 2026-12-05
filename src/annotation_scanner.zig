@@ -49,7 +49,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const protocol = @import("protocol.zig");
+const protocol = @import("framework/protocol.zig");
 
 /// Phases the scanner recognizes.
 const Phase = enum {

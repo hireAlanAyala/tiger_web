@@ -13,7 +13,7 @@
 const std = @import("std");
 const http = @import("http.zig");
 const parse = @import("parse.zig");
-const protocol = @import("../protocol.zig");
+const protocol = @import("protocol.zig");
 
 /// A route is data for every language: the method and pattern that
 /// select an operation. Which runtime then serves the operation is the

@@ -30,24 +30,25 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
-const message = @import("message.zig");
 
 // =====================================================================
 // Constants
 // =====================================================================
 
 /// Maximum number of write SQL statements from a single handle() call.
-/// Derived from the domain constant — sidecar cannot exceed what the SM accepts.
-pub const writes_max = message.writes_max;
+/// A framework limit: it sizes the write section of a RESULT frame and
+/// of a WAL entry for every project. A project whose handler needs
+/// more is a design problem for the handler, not a cap to raise per
+/// project (the value is in the cross-language vectors).
+pub const writes_max = 21;
 
 /// Maximum SQL string length in a single query/write.
 pub const sql_max = 4096;
 
 /// Maximum number of queries in a prefetch or render declaration.
-/// Derived: create_order prefetches one product per order item (order_items_max).
-/// page_load_dashboard prefetches 3 lists. The max is the larger of the two.
-/// No headroom — if a handler exceeds this, it's a design problem, not a cap problem.
-pub const queries_max = @max(message.order_items_max, 3);
+/// A framework limit, like `writes_max`. If a handler exceeds this,
+/// it's a design problem, not a cap problem.
+pub const queries_max = 20;
 
 /// Maximum column name length.
 pub const column_name_max = 128;
@@ -72,15 +73,10 @@ pub const frame_max = 256 * 1024;
 
 comptime {
     assert(writes_max > 0);
-    assert(writes_max == message.writes_max);
     assert(sql_max > 0);
     assert(queries_max > 0);
-    assert(queries_max >= message.order_items_max);
     assert(columns_max > 0);
 
-    // Frame size: must hold worst-case prefetch results.
-    // 3 queries × 50 rows × 1KB/row = 150KB, well under 256KB.
-    assert(frame_max >= 3 * message.list_max * 1024);
     assert(frame_max <= 1024 * 1024); // stay under 1MB
 
     // Route request worst case: tag(1) + method(1) + path(2+64K) + body(2+64K) < 131KB.
@@ -97,17 +93,9 @@ comptime {
 
     // WAL entry worst case: header(64) + writes(writes_max × max_write_entry).
     // Must fit in wal.entry_max (the server's scratch buffer).
-    const wal = @import("framework/wal.zig");
+    const wal = @import("wal.zig");
     const max_wal_entry = @sizeOf(wal.EntryHeader) + writes_max * max_write_entry;
     assert(wal.entry_max >= max_wal_entry);
-
-    // cell_value_max must hold every domain string field.
-    assert(cell_value_max >= message.product_description_max);
-    assert(cell_value_max >= message.product_name_max);
-    assert(cell_value_max >= message.collection_name_max);
-    assert(cell_value_max >= message.search_query_max);
-    assert(cell_value_max >= message.email_max);
-    assert(cell_value_max >= message.payment_ref_max);
 }
 
 // =====================================================================
@@ -284,16 +272,6 @@ pub fn registry_checksum_entries(entries: []const RegistryEntry) u32 {
         registry_checksum_update(&crc, entry.name, entry.value);
     }
     return crc.final();
-}
-
-comptime {
-    // Pair assertion across the two paths: the scanner hashed
-    // operations.json at runtime and wrote the result next to the enum;
-    // here the enum itself is hashed at comptime. A registry edited
-    // without re-running the scanner fails to compile.
-    const generated = @import("generated/project.generated.zig");
-    assert(generated.registry_checksum == registry_checksum(message.Operation));
-    assert(generated.Operation == message.Operation);
 }
 
 /// Maximum function name length (e.g., "handle_create_product").
@@ -859,45 +837,6 @@ test "cross-language test vector — write to /tmp for TS reader" {
     file.writeAll(buf[0..pos]) catch unreachable;
 }
 
-test "cross-language enum vector — write operation/status mappings" {
-    // Write operation and status enum mappings as JSON. The TS test reads
-    // this file and verifies its OperationValues/StatusValues match.
-    var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const w = fbs.writer();
-
-    w.writeAll("{\"operations\":{") catch unreachable;
-    {
-        var first = true;
-        inline for (@typeInfo(message.Operation).@"enum".fields) |f| {
-            if (!first) w.writeAll(",") catch unreachable;
-            first = false;
-            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
-        }
-    }
-    w.writeAll("},\"statuses\":{") catch unreachable;
-    {
-        var first = true;
-        inline for (@typeInfo(message.Status).@"enum".fields) |f| {
-            if (!first) w.writeAll(",") catch unreachable;
-            first = false;
-            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
-        }
-    }
-    w.writeAll("},\"constants\":{") catch unreachable;
-    w.print("\"frame_max\":{d},\"writes_max\":{d},\"queries_max\":{d}," ++
-        "\"columns_max\":{d},\"cell_value_max\":{d}," ++
-        "\"column_name_max\":{d},\"sql_max\":{d}", .{
-        frame_max, writes_max, queries_max, columns_max, cell_value_max, column_name_max, sql_max,
-    }) catch unreachable;
-    w.writeAll("}}") catch unreachable;
-
-    const file = std.fs.cwd().createFile("packages/vectors/enums.json", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
-}
-
 test "cross-language primitives vector — write type tags, constants, CRC spec" {
     // Generate primitives.json from Zig definitions. This is the source
     // of truth — not hand-written. CI asserts committed == generated.
@@ -1008,52 +947,6 @@ test "registry checksum: comptime and runtime paths agree, order is by value" {
     try std.testing.expect(expected != comptime registry_checksum(Renumbered));
     try std.testing.expect(expected != comptime registry_checksum(Renamed));
     try std.testing.expect(expected != comptime registry_checksum(Shorter));
-}
-
-test "cross-language registry checksum vector — write the compiled-in registry" {
-    // The entries are the compiled-in Operation enum and the checksum is
-    // the value the server expects in READY. The TS tests recompute it
-    // from these entries with the sidecar's own function.
-    const fields = @typeInfo(message.Operation).@"enum".fields;
-    var entries: [fields.len]RegistryEntry = undefined;
-    inline for (fields, 0..) |field, index| {
-        entries[index] = .{ .name = field.name, .value = field.value };
-    }
-    std.mem.sort(RegistryEntry, &entries, {}, struct {
-        fn less(_: void, a: RegistryEntry, b: RegistryEntry) bool {
-            return a.value < b.value;
-        }
-    }.less);
-
-    const checksum = comptime registry_checksum(message.Operation);
-    try std.testing.expectEqual(checksum, registry_checksum_entries(&entries));
-
-    var buf: [8192]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const w = fbs.writer();
-    w.writeAll("{\n") catch unreachable;
-    w.writeAll(
-        "  \"canonical_form\": \"CRC32 over [value: u8][name_len: u8][name] " ++
-            "per operation, ascending value\",\n",
-    ) catch unreachable;
-    w.writeAll("  \"entries\": [\n") catch unreachable;
-    for (entries, 0..) |entry, index| {
-        const separator = if (index + 1 < entries.len) "," else "";
-        w.print(
-            "    {{\"name\": \"{s}\", \"value\": {d}}}{s}\n",
-            .{ entry.name, entry.value, separator },
-        ) catch unreachable;
-    }
-    w.writeAll("  ],\n") catch unreachable;
-    w.print("  \"checksum\": {d},\n", .{checksum}) catch unreachable;
-    w.print("  \"checksum_hex\": \"0x{x:0>8}\"\n", .{checksum}) catch unreachable;
-    w.writeAll("}\n") catch unreachable;
-
-    const path = "packages/vectors/registry_checksum.json";
-    const file = std.fs.cwd().createFile(path, .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
 }
 
 test "CALL frame build and parse round trip" {

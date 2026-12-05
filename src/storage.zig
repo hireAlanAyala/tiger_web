@@ -24,7 +24,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const message = @import("message.zig");
 const stdx = @import("stdx");
-const proto = @import("protocol.zig");
+const proto = @import("framework/protocol.zig");
 const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 

@@ -211,8 +211,8 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 | File | Role |
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations, validates status exhaustiveness + SQL read/write |
-| `src/sidecar_dispatch.zig` | Wire-format helpers — `build_handle_render_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/protocol.zig` | Self-describing binary row format, frame IO, type tags |
+| `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `build_handle_render_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
+| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.focus` start hook |
@@ -231,6 +231,8 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
 | `src/framework/io.zig` | epoll IO layer (real syscalls), `try_accept` for synchronous non-blocking accept |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL + worker dispatch queue, completion/dead entries, pending index recovery |
+| `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`src/project.zig`) |
+| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
 | `src/framework/wire.zig` | CALL/RESULT binary frame primitives — shared between ShmBus and WorkerDispatch |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
@@ -279,8 +281,6 @@ Both handler sets implement the same operations and render the same HTML shapes.
 
 | File | Role |
 |---|---|
-| `src/sidecar_dispatch.zig` | Wire-format helpers — `build_handle_render_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/protocol.zig` | Sidecar wire protocol — self-describing binary rows over unix socket |
 | `src/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
 | `src/zig_sidecar.zig` | Zig sidecar benchmark — measures pure IPC overhead (separate build target) |
 | `src/annotation_scanner.zig` | Annotation scanner — emits `project.generated.zig` + `manifest.json` from handler annotations |
