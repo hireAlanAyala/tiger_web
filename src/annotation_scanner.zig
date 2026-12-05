@@ -1296,39 +1296,32 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     });
                 }
 
-                // Extract prefetch SQL for 1-RT dispatch.
-                // If extraction succeeds → 1-RT (framework executes SQL natively).
-                // If extraction fails → 2-RT fallback (sidecar declares SQL at runtime).
+                // One round trip if the server can run this prefetch's
+                // queries itself, two if the sidecar has to declare them.
                 // No error, no annotation needed — automatic detection.
-                if (found_sql) {
-                    const pqs_opt = extract_prefetch_queries(
-                        allocator,
-                        body,
-                        quote,
-                        ann.param_hints,
-                        ann.param_hint_count,
-                    );
-                    if (pqs_opt) |pqs| {
-                        for (annotations.items) |*a| {
-                            const same_op = std.mem.eql(u8, a.operation, ann.operation);
-                            if (a.phase == .prefetch and same_op) {
-                                a.prefetch_queries = pqs;
-                                break;
-                            }
+                const plan = prefetch_plan(
+                    allocator,
+                    body,
+                    quote,
+                    found_sql,
+                    ann.param_hints,
+                    ann.param_hint_count,
+                );
+                if (plan == .two_trips) {
+                    try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch " ++
+                        "(SQL not statically extractable)\n", .{
+                        ann.file, ann.line, ann.operation,
+                    });
+                }
+                for (annotations.items) |*a| {
+                    const same_op = std.mem.eql(u8, a.operation, ann.operation);
+                    if (a.phase == .prefetch and same_op) {
+                        switch (plan) {
+                            .one_trip => |queries| a.prefetch_queries = queries,
+                            // The emitter writes null for it (2-RT).
+                            .two_trips => a.extraction_failed = true,
                         }
-                    } else {
-                        try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch " ++
-                            "(SQL not statically extractable)\n", .{
-                            ann.file, ann.line, ann.operation,
-                        });
-                        // Mark extraction as failed so emitter uses null (2-RT).
-                        for (annotations.items) |*a| {
-                            const same_op = std.mem.eql(u8, a.operation, ann.operation);
-                            if (a.phase == .prefetch and same_op) {
-                                a.extraction_failed = true;
-                                break;
-                            }
-                        }
+                        break;
                     }
                 }
             },
@@ -1752,6 +1745,39 @@ fn sql_preview(sql: []const u8) []const u8 {
 
 const max_prefetch_queries = 4;
 const max_prefetch_params = 8;
+
+/// How the server gets the rows an operation's prefetch asks for.
+const PrefetchPlan = union(enum) {
+    /// The server runs these queries itself, before it calls the
+    /// sidecar. Empty for a prefetch that asks for nothing.
+    one_trip: []const PrefetchQuery,
+    /// The scanner cannot tell what the queries are; the sidecar
+    /// declares them at run time.
+    two_trips,
+};
+
+/// Decide between them from a prefetch function's body. `found_sql` is
+/// whether the body has an SQL string literal.
+///
+/// A body that calls the database with no SQL literal (the SQL is a
+/// template, or built up in a variable) is two trips. It used to be
+/// taken for a prefetch with no queries: the server ran none and the
+/// handler was given no rows.
+fn prefetch_plan(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    quote: u8,
+    found_sql: bool,
+    param_hints: [max_annotation_param_hints]?ParamHint,
+    hint_count: u8,
+) PrefetchPlan {
+    if (found_sql) {
+        const queries = extract_prefetch_queries(allocator, body, quote, param_hints, hint_count);
+        return if (queries) |extracted| .{ .one_trip = extracted } else .two_trips;
+    }
+    if (find_db_query_call(body, 0) != null) return .two_trips;
+    return .{ .one_trip = &.{} };
+}
 
 /// Extract prefetch queries from a function body.
 /// Scans for `db.query(` and `db.queryAll(` calls, extracts the SQL
@@ -4598,4 +4624,47 @@ test "manifest: a sidecar operation's queries list each parameter's source" {
     buf.clearRetainingCapacity();
     try emit_manifest_queries(buf.writer(), &.{});
     try std.testing.expectEqualStrings(", \"queries\": []", buf.items);
+}
+
+test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints;
+
+    // The SQL is a template literal: no string literal to extract.
+    const templated =
+        \\{
+        \\  const ids = msg.body.items.map(it => it.product_id);
+        \\  return { products: db.queryAll(`SELECT id FROM products WHERE id IN (${ids})`, ...ids) };
+        \\}
+    ;
+    try std.testing.expect(prefetch_plan(arena.allocator(), templated, '"', false, hints, 0) ==
+        .two_trips);
+
+    // Asks for nothing: one trip, no queries.
+    const nothing = "{ return {}; }";
+    const plan_nothing = prefetch_plan(arena.allocator(), nothing, '"', false, hints, 0);
+    try std.testing.expectEqual(@as(usize, 0), plan_nothing.one_trip.len);
+
+    // A literal with parameters the scanner knows: one trip.
+    const literal =
+        \\{
+        \\  const product = await db.query("SELECT id FROM products WHERE id = ?1", msg.id);
+        \\  return { product };
+        \\}
+    ;
+    const plan_literal = prefetch_plan(arena.allocator(), literal, '"', true, hints, 0);
+    try std.testing.expectEqual(@as(usize, 1), plan_literal.one_trip.len);
+    try std.testing.expect(plan_literal.one_trip[0].params[0].source == .id);
+
+    // A literal with a parameter it does not know: two trips.
+    const computed =
+        \\{
+        \\  const rows = await db.queryAll("SELECT id FROM products WHERE name LIKE ?1", q);
+        \\  return { rows };
+        \\}
+    ;
+    try std.testing.expect(prefetch_plan(arena.allocator(), computed, '"', true, hints, 0) ==
+        .two_trips);
 }

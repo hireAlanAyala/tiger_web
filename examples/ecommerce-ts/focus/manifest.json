@@ -16,7 +16,7 @@
     { "phase": "execute", "operation": "complete_order", "file": "handlers/complete_order.ts", "runtime": "sidecar", "has_body": true, "statuses": ["not_found", "order_not_pending", "ok"] },
     { "phase": "render", "operation": "complete_order", "file": "handlers/complete_order.ts", "runtime": "sidecar", "has_body": true },
     { "phase": "translate", "operation": "create_order", "file": "handlers/create_order.ts", "runtime": "sidecar", "has_body": true, "route_match": { "method": "post", "pattern": "/orders" } },
-    { "phase": "prefetch", "operation": "create_order", "file": "handlers/create_order.ts", "runtime": "sidecar", "has_body": true, "queries": [] },
+    { "phase": "prefetch", "operation": "create_order", "file": "handlers/create_order.ts", "runtime": "sidecar", "has_body": true },
     { "phase": "execute", "operation": "create_order", "file": "handlers/create_order.ts", "runtime": "sidecar", "has_body": true, "statuses": ["not_found", "insufficient_inventory", "ok"] },
     { "phase": "render", "operation": "create_order", "file": "handlers/create_order.ts", "runtime": "sidecar", "has_body": true },
     { "phase": "translate", "operation": "create_product", "file": "handlers/create_product.ts", "runtime": "sidecar", "has_body": true, "route_match": { "method": "post", "pattern": "/products" } },
