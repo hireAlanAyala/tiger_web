@@ -343,6 +343,15 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             };
         }
 
+        /// Run a script of statements: what `tiger-web schema apply`
+        /// does to a database file, for a database only this process
+        /// can reach. The sidecar simulation's project gives no
+        /// schema, as no project without Zig code does, and its
+        /// databases are in memory.
+        pub fn script_execute(self: *Storage, script: [*:0]const u8) void {
+            exec(self.db, script);
+        }
+
         pub fn begin(self: *Storage) void {
             exec(self.db, "BEGIN;");
         }
@@ -1143,8 +1152,24 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 // Tests
 // =====================================================================
 
-// The tests run on the reference app's storage: some read its tables.
-const SqliteStorage = @import("app.zig").Storage;
+// The tests bring their own table. This file holds none, and it is
+// compiled into the test binaries of more than one project.
+const SqliteStorage = SqliteStorageType(.{
+    .sql =
+    \\CREATE TABLE products (
+    \\    id BLOB(16) PRIMARY KEY,
+    \\    name TEXT NOT NULL,
+    \\    description TEXT NOT NULL DEFAULT '',
+    \\    price_cents INTEGER NOT NULL DEFAULT 0,
+    \\    inventory INTEGER NOT NULL DEFAULT 0,
+    \\    version INTEGER NOT NULL DEFAULT 1,
+    \\    active INTEGER NOT NULL DEFAULT 1,
+    \\    weight_grams INTEGER NOT NULL DEFAULT 0
+    \\);
+    ,
+    .version = 1,
+    .migration = null,
+});
 
 const ProductRow = struct {
     id: u128,

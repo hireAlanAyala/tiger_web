@@ -304,7 +304,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
 | `src/sim_io.zig` | Simulated IO — deterministic replacement for the real epoll-based IO, shared with sim_sidecar |
-| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests |
+| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/focus/project.generated.zig`), not the shop: no native handlers, so every request goes to the simulated sidecar |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 | `src/worker_integration_test.zig` | Worker integration — exercises full dispatch → completion lifecycle |

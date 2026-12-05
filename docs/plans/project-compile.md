@@ -966,8 +966,45 @@ ships that a later step is known to replace.
       (`start -- <command>`), but the sidecar has to be told the shared
       memory's name, which contains the server's process id. For
       step 10's guide page.
-- [ ] **7. Sidecar simulation gets its own project.** **Deletes**
-  `sim_force_sidecar_dispatch`.
+- [x] **7. Sidecar simulation gets its own project.** **Deleted**
+  `sim_force_sidecar_dispatch` and
+  `src/generated/sim_sidecar_project.generated.zig`.
+  - `zig build test-sidecar` is compiled with the TypeScript example's
+    project file, the one `focus build` writes and CI compares
+    (`examples/ecommerce-ts/focus/project.generated.zig`). The server
+    under test is the one a TypeScript user gets: no native handlers,
+    so the ordinary per-operation fork sends everything to the
+    sidecar, and no schema compiled in (the simulation applies the
+    example's `schema.sql` to each in-memory database, through
+    `Storage.script_execute`). A test pins this, so the example
+    gaining a Zig handler cannot quietly take requests away from the
+    sidecar under test.
+  - Found on the way:
+    - [x] Eleven uses of a made-up path in the two-trip tests. The
+      switch sent any path to the sidecar; a real server answers a
+      path its route table does not hold as unmapped, before any
+      sidecar. So the tests covered a request no server serves, and
+      with the switch gone some would have passed on the unmapped
+      answer (also a 200). They now use the example's real two-trip
+      route, `POST /orders`, and assert the handler's page.
+    - [x] Sidecar dispatch matched the route table twice per request
+      (once to learn the operation is the sidecar's, again for the
+      one-trip prediction), and kept a fallback for "no route" that
+      nothing could reach. The match is passed down.
+    - [x] `src/app.zig`, which binds any project, held four tests of
+      the shop (a products insert, the shop's handlers, the two
+      cross-language vector files). Moved to `src/project.zig`.
+      `src/storage.zig`'s tests took the shop's tables through the
+      binding; they have their own table now.
+    - [ ] **Two sidecars on one region both answer every CALL.** Seen
+      in the simulation (four CALLs counted eight times) and true of
+      the real sidecar by reading: each process polls every slot.
+      Handlers return their writes and the server applies them once,
+      so nothing is written twice, but two processes write the same
+      answer bytes at once. A user's build has one sidecar
+      (`sidecar_count_default`), so only `-Dsidecar-count` above one
+      in the repository reaches it. To decide with the hot-standby
+      work: slots owned per sidecar, or one region per sidecar.
 - [ ] **8. Names (Phase 3 of `runtime-topology.md`).** One distributed
   binary, `tiger-web`, with `new`, `build`, `dev` beside `start`,
   `trace`, `schema`, `benchmark`. `.focus` becomes `.tigerweb`,

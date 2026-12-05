@@ -666,16 +666,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Already dispatched to a slot — don't double-dispatch.
             if (server.connection_dispatched(conn)) return;
 
-            // Sidecar-sim test mode: route every HTTP request through
-            // SHM to exercise the sidecar transport path. Production
-            // binaries (main, focus) never set this flag — they fall
-            // through to the per-op fork below. See
-            // `App.sim_force_sidecar_dispatch` doc block for context.
-            if (App.sim_force_sidecar_dispatch) {
-                server.dispatch_sidecar(conn);
-                return;
-            }
-
             // Per-op routing: parse HTTP + native_route to determine the
             // op, then fork on whether the op has a Zig handler (native)
             // or routes to a sidecar runtime.
@@ -699,7 +689,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     inline else => |comptime_op| handlers_gen.is_sidecar_operation(comptime_op),
                 };
                 if (is_sidecar_op) {
-                    server.dispatch_sidecar(conn);
+                    server.dispatch_sidecar(conn, &route_result);
                     return;
                 }
                 server.dispatch_native(conn);
@@ -752,7 +742,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// On slot+channel acquisition failure, suspends or 503s per
         /// `all_sidecar_slots_stuck` heuristic. The channel is held
         /// in `slot.channel` until `pipeline_reset` releases it.
-        fn dispatch_sidecar(server: *Server, conn: *Connection) void {
+        ///
+        /// `route` is the entry of the project's route table the
+        /// request matched: `try_dispatch` matched it to learn that
+        /// the operation is the sidecar's, and it is not matched again.
+        fn dispatch_sidecar(server: *Server, conn: *Connection, route: *const RouteMatch) void {
             assert(conn.state == .ready);
 
             // Sidecar-readiness gate. Three cases:
@@ -804,7 +798,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.pending_since = server.tick_count;
 
             // 1-RT path: native route + prefetch SQL + combined CALL.
-            switch (server.try_dispatch_1rt_slot(slot, parsed.method, parsed.path, parsed.body)) {
+            switch (server.try_dispatch_1rt_slot(
+                slot,
+                route,
+                parsed.method,
+                parsed.path,
+                parsed.body,
+            )) {
                 .sent => return,
                 .mutation_turn_taken => {
                     // Nothing was read or sent. Give the slot to a
@@ -859,16 +859,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The operation is a mutation and another mutation has
             /// the turn. The slot is untouched.
             mutation_turn_taken,
-            /// Not predictable (no native route, no query table entry,
-            /// parameters too long): the caller falls back to 2-RT.
+            /// Not predictable (no query table entry, parameters too
+            /// long, a query that failed on predicted parameters): the
+            /// caller falls back to 2-RT.
             two_trips,
         };
 
-        /// 1-RT slot dispatch: native route, execute prefetch SQL,
-        /// send combined handle_render CALL.
+        /// 1-RT slot dispatch: execute the matched route's prefetch
+        /// SQL, send combined handle_render CALL.
         fn try_dispatch_1rt_slot(
             server: *Server,
             slot: *PipelineSlot,
+            route_result: *const RouteMatch,
             method: http.Method,
             path: []const u8,
             body: []const u8,
@@ -880,7 +882,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(path.len > 0);
             assert(slot.stage == .idle);
 
-            const route_result = native_route(method, path) orelse return .two_trips;
             const op_idx = @intFromEnum(route_result.operation);
             if (op_idx >= App.prefetch_specs.len) return .two_trips;
             const spec = &(App.prefetch_specs[op_idx] orelse return .two_trips);
@@ -1066,17 +1067,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
-        /// Match HTTP method + path → operation using the compiled route
-        /// table. Pure pattern matching — no handler logic.
-        fn native_route(
-            method: http.Method,
-            path: []const u8,
-        ) ?struct {
+        /// What a request matched in the project's route table.
+        const RouteMatch = struct {
             operation: App.Operation,
             id: u128,
-            /// Slices of `path`.
+            /// Slices of the request's path.
             path_params: @import("parse.zig").RouteParams,
-        } {
+        };
+
+        /// Match HTTP method + path → operation using the compiled route
+        /// table. Pure pattern matching — no handler logic.
+        fn native_route(method: http.Method, path: []const u8) ?RouteMatch {
             assert(path.len > 0);
             assert(path[0] == '/');
             const parse = @import("parse.zig");

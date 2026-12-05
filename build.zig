@@ -261,14 +261,9 @@ pub fn build(b: *std.Build) void {
         .git_commit = git_commit,
         .release = config_release orelse "65535.0.0",
         .release_client_min = config_release_client_min orelse "0.0.0",
-        .sim_force_sidecar_dispatch = false,
     });
 
     // Sidecar-sim always opts into config_verify regardless of the build flag.
-    // sim_force_sidecar_dispatch=true: the framework short-circuits the per-op
-    // dispatch fork to send every request through `try_dispatch_sidecar`,
-    // exercising the SHM transport path even though native handlers are
-    // available. Only sidecar-sim sets this — main and focus never do.
     const sidecar_sim_options = build_options_for(b, .{
         .sidecar_count = 2,
         .pipeline_slots = 2,
@@ -276,7 +271,6 @@ pub fn build(b: *std.Build) void {
         .git_commit = git_commit,
         .release = "65535.0.0",
         .release_client_min = "0.0.0",
-        .sim_force_sidecar_dispatch = true,
     });
 
     // --- Top-level steps declared up-front ---
@@ -622,7 +616,14 @@ fn build_sim(
 
 /// Sidecar simulation tests + populates `test-sidecar` step. Uses
 /// caller-provided `build_options` because sidecar-sim has its own
-/// shape (config_verify always on, sim_force_sidecar_dispatch=true).
+/// shape (config_verify always on, two sidecars, two slots).
+///
+/// Its project is the TypeScript example's: the file `focus build`
+/// wrote for it, as a user's server gets it. That project has no
+/// native handlers, so the server's ordinary per-operation fork sends
+/// every request to the simulated sidecar. Its schema comes from
+/// outside the server, as for any such project: the simulation embeds
+/// the example's `schema.sql` and applies it to each database.
 fn build_sidecar_sim(
     b: *std.Build,
     steps: struct { test_sidecar: *std.Build.Step },
@@ -641,7 +642,15 @@ fn build_sidecar_sim(
         .optimize = options.optimize,
     });
     sidecar_sim.root_module.addImport("stdx", options.stdx_module);
-    project_add(b, sidecar_sim, options.stdx_module);
+    build_project.project_add(
+        b,
+        sidecar_sim,
+        options.stdx_module,
+        b.path("examples/ecommerce-ts/focus/project.generated.zig"),
+    );
+    sidecar_sim.root_module.addAnonymousImport("project_schema", .{
+        .root_source_file = b.path("examples/ecommerce-ts/schema.sql"),
+    });
     sidecar_sim.root_module.addOptions("build_options", options.build_options);
     link_sqlite(sidecar_sim);
     const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
@@ -1194,26 +1203,18 @@ fn build_ci(
     }
 
     if (default or mode == .@"test") {
-        // Scan annotations — regenerate everything the scanner writes:
-        // the reference app's project file and manifest, and the project
-        // file the sidecar simulation takes its queries from (the
-        // TypeScript example's handlers, numbered by the reference
-        // registry; see `App.prefetch_specs`). `--registry-check`: a new
-        // operation must arrive as a committed registry change.
+        // Scan annotations — regenerate what the scanner writes for the
+        // reference app: its project file and manifest. `--registry-check`:
+        // a new operation must arrive as a committed registry change.
+        // (The TypeScript example's files, which the sidecar simulation
+        // is built from, are regenerated and compared by `ci.zig` after
+        // the example's own build.)
         build_ci_step(b, step_ci, &.{
             "scan",
             "--",
             "src/handlers/",
             "--project-zig=src/generated/project.generated.zig",
             "--manifest=src/generated/manifest.json",
-            "--registry=src/generated/operations.json",
-            "--registry-check",
-        });
-        build_ci_step(b, step_ci, &.{
-            "scan",
-            "--",
-            "examples/ecommerce-ts/handlers/",
-            "--project-zig=src/generated/sim_sidecar_project.generated.zig",
             "--registry=src/generated/operations.json",
             "--registry-check",
         });
@@ -1228,7 +1229,6 @@ fn build_ci(
             "diff",
             "--exit-code",
             "src/generated/project.generated.zig",
-            "src/generated/sim_sidecar_project.generated.zig",
             "src/generated/manifest.json",
             "src/generated/operations.json",
         });

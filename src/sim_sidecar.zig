@@ -6,9 +6,12 @@
 //! RESULT frames (operation + status + writes + html), injects via SimIO.
 //! Hardcoded responses — tests the framework pipeline, not handler logic.
 //!
-//! This binary is compiled with sim_force_sidecar_dispatch = true (via
-//! build_options), so every HTTP request routes through dispatch_sidecar
-//! regardless of `is_sidecar_op(op)`.
+//! This binary's project is the TypeScript example's, as `focus build`
+//! wrote it (`examples/ecommerce-ts/focus/project.generated.zig`): the
+//! server under test is the one a TypeScript user gets. The project
+//! has no native handlers, so the server's ordinary per-operation fork
+//! sends every request to the sidecar. Its tables come from the
+//! example's `schema.sql`, applied to each test's database.
 
 const std = @import("std");
 
@@ -18,7 +21,6 @@ pub const tiger_web = @import("tiger_web.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
-const message = @import("project").message;
 const protocol = @import("framework/protocol.zig");
 const sidecar_dispatch = @import("framework/sidecar_dispatch.zig");
 const App = @import("app.zig");
@@ -34,8 +36,27 @@ const ResultFlag = @import("framework/wire.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
 
+/// The example's tables. A project without Zig code gives the server
+/// no schema: `tiger-web schema apply` creates its tables in the
+/// database file. These databases are in memory, so each test applies
+/// the same file itself.
+const project_schema: [:0]const u8 = @embedFile("project_schema");
+
+/// A request that takes two round trips: `POST /orders`, whose handler
+/// builds its queries from the request (the order's items), so the
+/// project file has no queries the server could run ahead of it. A
+/// mutation. A path the route table does not hold never reaches a
+/// sidecar: the server answers it as unmapped.
+const two_trips_path = "/orders";
+
+comptime {
+    const operation = App.Operation.create_order;
+    assert(App.prefetch_specs[@intFromEnum(operation)] == null);
+    assert(operation.is_mutation());
+}
+
 /// What the server under test expects in READY.
-const registry_checksum_compiled = protocol.registry_checksum(message.Operation);
+const registry_checksum_compiled = protocol.registry_checksum(App.Operation);
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -59,7 +80,7 @@ const ShmBus = @import("framework/shm_bus.zig").SharedMemoryBusType(.{
 /// The worker the lifecycle tests dispatch. Its completion runs as the
 /// operation of the same name, so the SimSidecar recognises a
 /// completion CALL by this operation.
-const worker_operation: message.Operation = .charge_payment;
+const worker_operation: App.Operation = .charge_payment;
 const worker_name = @tagName(worker_operation);
 const worker_dispatch_args = "sim-worker-args";
 
@@ -269,7 +290,7 @@ const SimSidecar = struct {
             // Args start with the operation byte. A completion never
             // dispatches again, or the lifecycle test would not end.
             assert(args.len >= 1);
-            const operation: message.Operation = @enumFromInt(args[0]);
+            const operation: App.Operation = @enumFromInt(args[0]);
             const is_completion = operation == worker_operation;
             if (is_completion) self.completion_calls_processed += 1;
             self.route_seen = route_section(args);
@@ -418,11 +439,11 @@ const SimSidecar = struct {
         const query_start = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
         const path_only = path[0..query_start];
 
-        const op: message.Operation =
+        const op: App.Operation =
             if (method == .post and std.mem.eql(u8, path_only, "/products"))
                 .create_product
-            else if (std.mem.eql(u8, path_only, "/path-forcing-2rt-mutation"))
-                .create_product
+            else if (method == .post and std.mem.eql(u8, path_only, "/orders"))
+                .create_order
             else
                 .list_products;
 
@@ -535,6 +556,45 @@ fn build_wire_frame(buf: []u8, payload: []const u8) []const u8 {
     return buf[0..total];
 }
 
+test "project: the server under test is a TypeScript project's" {
+    // Nothing forces a request to the sidecar: the project has no
+    // native handler, so the per-operation fork has only one way to
+    // go. If the example ever gained a Zig handler, the tests below
+    // would go on passing while some of them stopped touching the
+    // sidecar.
+    const dispatch = App.handler_dispatch;
+    try std.testing.expect(dispatch.has_sidecar_handlers);
+    try std.testing.expect(App.routes.len > 0);
+    inline for (@typeInfo(App.Operation).@"enum".fields) |field| {
+        const operation: App.Operation = @enumFromInt(field.value);
+        try std.testing.expect(comptime dispatch.is_sidecar_operation(operation));
+        try std.testing.expect(dispatch.HandlerModuleType(operation) == void);
+        // Its workers are known, and have no route.
+        if (operation.is_worker()) {
+            for (App.routes) |route| try std.testing.expect(route.operation != operation);
+        }
+    }
+    try std.testing.expect(worker_operation.is_worker());
+    try std.testing.expect(!App.Operation.get_product.is_worker());
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(std.meta.FieldType(
+        dispatch.PrefetchCache,
+        .get_product,
+    )));
+
+    // One query table entry per operation value; the server runs
+    // queries ahead of the handler where the scan found them.
+    var value_max: usize = 0;
+    inline for (@typeInfo(App.Operation).@"enum".fields) |field| {
+        value_max = @max(value_max, field.value);
+    }
+    try std.testing.expectEqual(value_max + 1, App.prefetch_specs.len);
+    try std.testing.expect(App.prefetch_specs[@intFromEnum(App.Operation.root)] == null);
+    try std.testing.expect(App.prefetch_specs[@intFromEnum(App.Operation.get_product)] != null);
+
+    // No schema compiled in: the tables come from the example's file.
+    try std.testing.expect(!@hasDecl(@import("project"), "schema"));
+}
+
 // =====================================================================
 // Test harness — shared setup/teardown for all sidecar sim tests
 // =====================================================================
@@ -577,6 +637,7 @@ const TestHarness = struct {
         var seed_prng = PRNG.from_seed_testing();
         h.io = SimIO.init(seed_prng.int(u64));
         h.storage = try Storage.init(":memory:");
+        h.storage.script_execute(project_schema);
 
         var time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
@@ -1269,7 +1330,7 @@ test "sidecar: a read operation that returns a write is refused" {
 
     // list_products is a read: the server took no write lock, opened no
     // transaction and will append no WAL entry for it.
-    assert(!message.Operation.list_products.is_mutation());
+    assert(!App.Operation.list_products.is_mutation());
     const row_insert = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'b', 1);";
     try std.testing.expect(h.storage.execute(row_insert, .{}));
     h.sidecar.write_sql = "DELETE FROM login_codes";
@@ -1474,7 +1535,7 @@ test "2-RT: the second CALL carries no route, it was already run" {
     h.connect_sidecar();
     h.connect_http();
 
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
 
@@ -1493,8 +1554,8 @@ test "1-RT: the named operation's route declines, another's accepts → rerouted
     // The server guesses update_product from PUT /products/:id, a
     // mutation, and prefetches for it. The sidecar answers that
     // list_products' route is the one that accepted: a read.
-    assert(message.Operation.update_product.is_mutation());
-    assert(!message.Operation.list_products.is_mutation());
+    assert(App.Operation.update_product.is_mutation());
+    assert(!App.Operation.list_products.is_mutation());
     h.sidecar.route_decline = .reroute;
     // A write returned for the rerouted operation must be judged
     // against that operation, not the guess: list_products is a read.
@@ -1562,7 +1623,7 @@ test "sidecar: rerouting a CALL that carried no route is a failure → 503" {
     h.sidecar.route_decline = .reroute_unrouted;
 
     const mark = marks.check("sidecar: rerouted from");
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_not_hit();
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
@@ -1590,7 +1651,7 @@ test "1-RT: a request the handler's route declines is answered as unmapped" {
 
     // A mutation, so the declined CALL also has to give back its place
     // in the mutation order.
-    assert(message.Operation.update_product.is_mutation());
+    assert(App.Operation.update_product.is_mutation());
     h.sidecar.route_decline = .routed;
 
     const mark = marks.check("sidecar: route declined");
@@ -1629,7 +1690,7 @@ test "2-RT: a request no handler's route accepts is answered as unmapped" {
     h.sidecar.route_decline = .routed;
 
     const mark = marks.check("sidecar: route declined");
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 
@@ -1653,7 +1714,7 @@ test "sidecar: declining a route it was never given is a failure → 503" {
     // 2-RT: the route already ran and accepted. A second CALL answered
     // with `route_declined` is a sidecar defect, not a bad request.
     const mark = marks.check("sidecar: route declined");
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", "{\"q\":\"anything\"}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_not_hit();
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
@@ -1901,7 +1962,7 @@ test "mutation turn: a second mutation's rows are not read while the first is in
     h.connect_sidecar();
     h.connect_http();
     h.connect_http_b();
-    assert(message.Operation.update_product.is_mutation());
+    assert(App.Operation.update_product.is_mutation());
     const mark = marks.check("mutation turn: connection waits");
     h.io.inject_put(
         TestHarness.http_slot,
@@ -1978,8 +2039,8 @@ test "mutation turn: on two round trips the second mutation waits in its slot" {
     h.connect_http();
     h.connect_http_b();
     const mark = marks.check("mutation turn: slot waits");
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt-mutation", "{\"name\":\"A\"}");
-    h.io.inject_post(TestHarness.http_slot_b, "/path-forcing-2rt-mutation", "{\"name\":\"B\"}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
     h.run_server_until(two_slots_route_prefetch_pending);
     try std.testing.expect(h.server.mutation_turn == null);
 
@@ -2166,13 +2227,11 @@ test "concurrent: two-slot mutations both succeed" {
     try std.testing.expectEqual(@as(?u8, null), h.server.handle_lock);
 }
 
-test "2-RT: single request to non-native path succeeds" {
-    // Force 2-RT dispatch by posting to a path NOT in the generated
-    // native route table. try_dispatch_1rt returns false and the server
-    // falls through to start_request_2rt, sending a route_prefetch CALL
-    // to the sidecar. The sim sidecar maps any unknown path to
-    // list_products and returns the operation + id + body_len + body
-    // with no SQL declarations.
+test "2-RT: a single request succeeds" {
+    // The operation has no queries the server can run ahead of the
+    // handler, so the server sends a route_prefetch CALL first. The
+    // sim sidecar answers with the operation + id + body_len + body
+    // and no SQL declarations.
     //
     // Exercises: route_prefetch_pending → RESULT → route_prefetch_complete
     // → handle_render CALL → combined_pending → combined_complete.
@@ -2184,10 +2243,14 @@ test "2-RT: single request to non-native path succeeds" {
     h.connect_http();
 
     const body = "{\"q\":\"anything\"}";
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", body);
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, body);
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    // The handler's page, after two CALLs: a 200 alone is also what
+    // an unmapped request gets.
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
 }
 
 test "2-RT: a prefetch query that fails fails the request" {
@@ -2204,7 +2267,7 @@ test "2-RT: a prefetch query that fails fails the request" {
 
     h.sidecar.route_query_sql = "SELECT id FROM no_such_table";
     const mark = marks.check("prefetch query failed");
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt-mutation", "{}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 
@@ -2217,9 +2280,10 @@ test "2-RT: a prefetch query that fails fails the request" {
     // A query that runs is served, rows and all.
     h.sidecar.route_query_sql = "SELECT email FROM login_codes";
     h.prepare_next_request();
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt-mutation", "{}");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp_next.body, "<div>sim</div>") != null);
 }
 
 test "1-RT: a prefetch query that fails is not sent as an empty table" {
@@ -2279,7 +2343,7 @@ test "sidecar: a handle RESULT cut short is refused → 503" {
     try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
 }
 
-test "2-RT concurrent: two requests via non-native path succeed" {
+test "2-RT concurrent: two requests succeed" {
     // Two concurrent 2-RT dispatches — paired to different SHM slots
     // and different sidecar connections. Exercises the pipeline at
     // pipeline_slots_max > 1 in the 2-RT path (not just 1-RT).
@@ -2296,12 +2360,14 @@ test "2-RT concurrent: two requests via non-native path succeed" {
 
     const body_a = "{\"q\":\"A\"}";
     const body_b = "{\"q\":\"B\"}";
-    h.io.inject_post(TestHarness.http_slot, "/path-forcing-2rt", body_a);
-    h.io.inject_post(TestHarness.http_slot_b, "/path-forcing-2rt", body_b);
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, body_a);
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, body_b);
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
     try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resps.a.body, "<div>sim</div>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resps.b.body, "<div>sim</div>") != null);
 }
 
 test "concurrent: throughput scales with slot count" {

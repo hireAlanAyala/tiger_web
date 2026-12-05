@@ -71,17 +71,7 @@ comptime {
 
 /// The queries the server runs itself before a sidecar handler, by
 /// operation value (see `framework/project.zig`).
-///
-/// The sidecar simulation forces this app's operations through the
-/// sidecar and plays the TypeScript example's handlers, so it takes
-/// that example's queries, numbered by this app's registry. Ends with
-/// `sim_force_sidecar_dispatch`, when the simulation gets a project of
-/// its own.
-pub const prefetch_specs = if (sim_force_sidecar_dispatch)
-    @import("generated/sim_sidecar_project.generated.zig")
-        .prefetch_specs(project_shapes.PrefetchSpec)
-else
-    project.prefetch_specs(project_shapes.PrefetchSpec);
+pub const prefetch_specs = project.prefetch_specs(project_shapes.PrefetchSpec);
 
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
@@ -311,23 +301,6 @@ pub const sidecar_count: u8 = @import("build_options").sidecar_count;
 // (docs/plans/project-compile.md).
 // =====================================================================
 
-/// Test-only instrumentation for the `sidecar-sim` binary.
-///
-/// `sidecar-sim` is a deliberate hybrid: it imports the native
-/// `src/handlers/` set AND wires SHM machinery, so that simulation
-/// tests can exercise the SHM transport path while reusing the real
-/// handler implementations. Per-op dispatch routing (fork on
-/// `is_sidecar_operation(op)`) would always pick the native branch
-/// for that binary and never touch SHM, defeating the test.
-///
-/// When this flag is true, the framework's dispatch entry
-/// (`server.try_dispatch`) short-circuits to `dispatch_sidecar`
-/// for every request, regardless of which handler is registered for
-/// the op. Only `sidecar-sim` sets this — `main` and `focus` leave
-/// it at false.
-pub const sim_force_sidecar_dispatch: bool =
-    @import("build_options").sim_force_sidecar_dispatch;
-
 comptime {
     // Keep `has_sidecar_handlers` reachable so a future binary with no
     // sidecar handlers AND no workers can reintroduce a comptime gate
@@ -335,10 +308,9 @@ comptime {
     _ = handler_dispatch.has_sidecar_handlers;
 }
 /// Resolve the Handlers type. Always returns the native
-/// `HandlersType(StorageParam)`. Sidecar deployments (focus,
-/// sidecar-sim with `sim_force_sidecar_dispatch`) compile the native
-/// handlers but never invoke them — `try_dispatch`'s per-op fork
-/// routes sidecar requests through the SHM transport directly.
+/// `HandlersType(StorageParam)`. A project with no native handlers
+/// has none to invoke: `try_dispatch`'s per-op fork sends its
+/// requests through the SHM transport directly.
 pub fn HandlersForType(comptime StorageParam: type, comptime IOParam: type) type {
     _ = IOParam;
     const H = HandlersType(StorageParam);
@@ -539,180 +511,3 @@ pub fn encode_response(
 // HandlersType dispatch as native. See handler_prefetch, handler_execute,
 // handler_render sidecar branches. One pipeline driven by
 // server.commit_dispatch (stage-based state machine).
-
-// =====================================================================
-// Tests
-// =====================================================================
-
-// extract_cache tests removed — the sidecar cache protocol needs redesign
-// extract_cache tests removed — sidecar has its own pipeline, no shared cache.
-
-test "duplicate insert returns false" {
-    var storage = try Storage.init(":memory:");
-    defer storage.deinit();
-
-    // First insert succeeds.
-    try std.testing.expect(storage.execute(
-        "INSERT INTO products (id, name, description, price_cents, inventory, version, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-        .{ @as(u128, 0x1234), "test", "", @as(u32, 100), @as(u32, 10), @as(u32, 1), true },
-    ));
-    // Duplicate insert fails (UNIQUE constraint).
-    try std.testing.expect(!storage.execute(
-        "INSERT INTO products (id, name, description, price_cents, inventory, version, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-        .{ @as(u128, 0x1234), "test", "", @as(u32, 100), @as(u32, 10), @as(u32, 1), true },
-    ));
-}
-
-test "project file: a TypeScript project's file compiles against the framework's types" {
-    // Before the project file, nothing compiled what the scanner wrote
-    // for a TypeScript project, and what it wrote did not compile.
-    // This is the TypeScript example's file (numbered by this app's
-    // registry, for the sidecar simulation).
-    const ts = @import("generated/sim_sidecar_project.generated.zig");
-
-    const TsRoute = project_shapes.RouteType(ts.Operation);
-    const ts_routes = comptime ts.routes(TsRoute);
-    comptime project_shapes.routes_check(ts_routes);
-    try std.testing.expect(ts_routes.len > 0);
-
-    // One query table entry per operation value.
-    const specs = comptime ts.prefetch_specs(project_shapes.PrefetchSpec);
-    var value_max: usize = 0;
-    inline for (@typeInfo(ts.Operation).@"enum".fields) |field| {
-        value_max = @max(value_max, field.value);
-    }
-    try std.testing.expectEqual(value_max + 1, specs.len);
-    try std.testing.expect(specs[@intFromEnum(ts.Operation.root)] == null);
-    try std.testing.expect(specs[@intFromEnum(ts.Operation.get_product)] != null);
-
-    // No native handlers: every operation is the sidecar's, and the
-    // prefetch cache has nothing in it.
-    const TsMessage = struct { operation: ts.Operation };
-    const Dispatch = HandlerDispatchType(
-        ts.Operation,
-        TsMessage,
-        ts.Status,
-        state_machine.HandleResult,
-        ts.handler_imports,
-    );
-    try std.testing.expect(Dispatch.has_sidecar_handlers);
-    inline for (@typeInfo(ts.Operation).@"enum".fields) |field| {
-        const operation: ts.Operation = @enumFromInt(field.value);
-        try std.testing.expect(comptime Dispatch.is_sidecar_operation(operation));
-        try std.testing.expect(Dispatch.HandlerModuleType(operation) == void);
-        // Its workers are known, and have no route.
-        if (operation.is_worker()) {
-            for (ts_routes) |route| try std.testing.expect(route.operation != operation);
-        }
-    }
-    try std.testing.expect(ts.Operation.charge_payment.is_worker());
-    try std.testing.expect(!ts.Operation.get_product.is_worker());
-    try std.testing.expectEqual(@as(usize, 0), @sizeOf(std.meta.FieldType(
-        Dispatch.PrefetchCache,
-        .get_product,
-    )));
-}
-
-test "project file: the reference app's handlers are all native" {
-    try std.testing.expect(routes.len > 0);
-    for (routes) |route| try std.testing.expect(!route.operation.is_worker());
-    try std.testing.expect(!handler_dispatch.is_sidecar_operation(.get_product));
-    // Its worker operations have handlers only in the TypeScript
-    // example, so here they are the sidecar's.
-    try std.testing.expect(handler_dispatch.is_sidecar_operation(.charge_payment));
-    // A native handler prefetches for itself: the server runs no
-    // queries on its behalf.
-    const specs = comptime project.prefetch_specs(project_shapes.PrefetchSpec);
-    try std.testing.expect(specs[@intFromEnum(Operation.get_product)] == null);
-}
-
-test "cross-language enum vector — write operation/status mappings" {
-    // Write operation and status enum mappings as JSON. The TS test reads
-    // this file and verifies its OperationValues/StatusValues match.
-    var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const w = fbs.writer();
-
-    w.writeAll("{\"operations\":{") catch unreachable;
-    {
-        var first = true;
-        inline for (@typeInfo(Operation).@"enum".fields) |f| {
-            if (!first) w.writeAll(",") catch unreachable;
-            first = false;
-            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
-        }
-    }
-    w.writeAll("},\"statuses\":{") catch unreachable;
-    {
-        var first = true;
-        inline for (@typeInfo(Status).@"enum".fields) |f| {
-            if (!first) w.writeAll(",") catch unreachable;
-            first = false;
-            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
-        }
-    }
-    w.writeAll("},\"constants\":{") catch unreachable;
-    w.print("\"frame_max\":{d},\"writes_max\":{d},\"queries_max\":{d}," ++
-        "\"columns_max\":{d},\"cell_value_max\":{d}," ++
-        "\"column_name_max\":{d},\"sql_max\":{d}", .{
-        protocol.frame_max,
-        protocol.writes_max,
-        protocol.queries_max,
-        protocol.columns_max,
-        protocol.cell_value_max,
-        protocol.column_name_max,
-        protocol.sql_max,
-    }) catch unreachable;
-    w.writeAll("}}") catch unreachable;
-
-    const file = std.fs.cwd().createFile("packages/vectors/enums.json", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
-}
-
-test "cross-language registry checksum vector — write the compiled-in registry" {
-    // The entries are the compiled-in Operation enum and the checksum is
-    // the value the server expects in READY. The TS tests recompute it
-    // from these entries with the sidecar's own function.
-    const fields = @typeInfo(Operation).@"enum".fields;
-    var entries: [fields.len]protocol.RegistryEntry = undefined;
-    inline for (fields, 0..) |field, index| {
-        entries[index] = .{ .name = field.name, .value = field.value };
-    }
-    std.mem.sort(protocol.RegistryEntry, &entries, {}, struct {
-        fn less(_: void, a: protocol.RegistryEntry, b: protocol.RegistryEntry) bool {
-            return a.value < b.value;
-        }
-    }.less);
-
-    const checksum = comptime protocol.registry_checksum(Operation);
-    try std.testing.expectEqual(checksum, protocol.registry_checksum_entries(&entries));
-
-    var buf: [8192]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const w = fbs.writer();
-    w.writeAll("{\n") catch unreachable;
-    w.writeAll(
-        "  \"canonical_form\": \"CRC32 over [value: u8][name_len: u8][name] " ++
-            "per operation, ascending value\",\n",
-    ) catch unreachable;
-    w.writeAll("  \"entries\": [\n") catch unreachable;
-    for (entries, 0..) |entry, index| {
-        const separator = if (index + 1 < entries.len) "," else "";
-        w.print(
-            "    {{\"name\": \"{s}\", \"value\": {d}}}{s}\n",
-            .{ entry.name, entry.value, separator },
-        ) catch unreachable;
-    }
-    w.writeAll("  ],\n") catch unreachable;
-    w.print("  \"checksum\": {d},\n", .{checksum}) catch unreachable;
-    w.print("  \"checksum_hex\": \"0x{x:0>8}\"\n", .{checksum}) catch unreachable;
-    w.writeAll("}\n") catch unreachable;
-
-    const path = "packages/vectors/registry_checksum.json";
-    const file = std.fs.cwd().createFile(path, .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
-}

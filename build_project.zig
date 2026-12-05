@@ -81,13 +81,6 @@ pub const Options = struct {
     git_commit: [40]u8,
     release: []const u8,
     release_client_min: []const u8,
-    /// Sim-only test instrumentation: when true, the framework's
-    /// dispatch fork short-circuits to `try_dispatch_sidecar` for
-    /// every request, exercising the SHM transport path even when
-    /// native handlers are available. Set ONLY for `sidecar-sim`.
-    /// Removed when the sidecar simulation gets its own project
-    /// (docs/plans/project-compile.md, step 7).
-    sim_force_sidecar_dispatch: bool = false,
 };
 
 /// Construct a build_options bundle: one constructor, so every binary's
@@ -103,7 +96,6 @@ pub fn options_add(b: *std.Build, options: Options) *std.Build.Step.Options {
     o.addOption(?[40]u8, "git_commit", options.git_commit);
     o.addOption([]const u8, "release", options.release);
     o.addOption([]const u8, "release_client_min", options.release_client_min);
-    o.addOption(bool, "sim_force_sidecar_dispatch", options.sim_force_sidecar_dispatch);
     return o;
 }
 
