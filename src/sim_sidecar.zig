@@ -1439,6 +1439,106 @@ test "pacing: the loop polls only while a request is with the sidecar" {
 // Concurrent dispatch tests
 // =====================================================================
 
+test "concurrent: one sidecar has two requests in flight at once" {
+    // One sidecar process serves every SHM slot, so the number of
+    // requests in flight to it is bounded by the slot count, not by
+    // the number of sidecar connections. With one request at a time,
+    // throughput at 64 connections fell from 35k to 6k req/s
+    // (57c5b82, measured 2026-12-04).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    assert(!h.server.sidecar_channels[1].ready); // No standby.
+
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+
+    // The sidecar is not ticked: nothing is answered, so both requests
+    // can only be waiting on it together.
+    h.run_server_until(two_slots_handle_pending);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+    const channel = h.server.pipeline_slots[0].channel.?;
+    try std.testing.expect(channel == &h.server.sidecar_channels[0]);
+    try std.testing.expect(h.server.pipeline_slots[1].channel.? == channel);
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+}
+
+fn two_slots_handle_pending(h: *TestHarness) bool {
+    comptime assert(h.server.pipeline_slots.len == 2);
+    for (&h.server.pipeline_slots) |*slot| {
+        if (slot.stage != .handle_pending) return false;
+    }
+    return true;
+}
+
+test "concurrent: the sidecar closing cancels every request in flight to it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+
+    h.sidecar.disconnect();
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    for (&h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+        try std.testing.expect(slot.channel == null);
+    }
+}
+
+test "concurrent: the sidecar closing also answers a request queued behind it" {
+    // Cancelling a slot hands it to the next queued connection, in the
+    // middle of the close. That request must not be given the sidecar
+    // that is going away.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const http_slot_c: usize = 4;
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.connect_client(http_slot_c, TestHarness.http_listen_fd);
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+
+    h.io.inject_get(http_slot_c, "/products/ccddeeff33445566ccddeeff33445566");
+    h.run_server_until(one_connection_suspended);
+
+    h.sidecar.disconnect();
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    const resp_c = h.io.read_response(http_slot_c) orelse
+        h.io.read_close_response(http_slot_c) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp_c.status_code);
+    try std.testing.expect(h.server.suspended_head == null);
+    for (&h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+        try std.testing.expect(slot.channel == null);
+    }
+}
+
+fn one_connection_suspended(h: *TestHarness) bool {
+    return h.server.suspended_head != null;
+}
+
 test "concurrent: two requests to two SHM slots, both succeed" {
     // Two HTTP clients, one sidecar. Each request dispatches to a
     // different SHM entry. The sidecar polls all slots and responds

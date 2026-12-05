@@ -566,11 +566,15 @@ ships that a later step is known to replace.
         1 connection 99 → 18k, 4 connections 8k–12k → 41k,
         16 connections 17k–19k → 50k, 64 connections 7k → 52k. Idle
         CPU is unchanged at zero.
-      - [ ] **A sidecar is given one request at a time**
-        (`acquire_ready_channel`, since 57c5b82; found by bisect:
-        35k → 6k req/s at 64 connections that day). The pipeline
-        slots never run together, so one slow handler holds up every
-        request. Fixed next.
+      - [x] **A sidecar serves every pipeline slot at once.** Since
+        57c5b82 a sidecar was given one request at a time
+        (`acquire_ready_channel`; found by bisect: 35k → 6k req/s at
+        64 connections that day), so the slots never ran together and
+        one slow handler held up every request. A channel is no longer
+        exclusive; the slot count is the bound. With the pacing fix
+        under it: 4 connections 41k → 48k, 64 connections 52k →
+        54k–63k. The gain is small here because `list_products`
+        answers in microseconds; the point is the slow handler.
       - [ ] **At 128 connections a few requests are never answered**
         (the client gives up after 20 s; the rest are served at full
         speed). Present before and after the two fixes above.

@@ -18,35 +18,33 @@ const Trace = @import("../trace.zig");
 /// frame, cleared on close. Sidecar dispatch refuses channels with
 /// `ready == false`.
 ///
+/// A channel is not an exclusive resource. One sidecar process polls
+/// every SHM slot, so it has as many requests in flight as there are
+/// pipeline slots; each of those slots names the same channel. What
+/// `slot.channel` records is whose death cancels the request
+/// (`sidecar_on_close`), not a lock.
+///
 /// Design history (recorded so we don't relitigate):
 ///
-/// First attempt used `IOPSType(SidecarChannel, sidecar_count)` —
-/// TB's canonical "fixed-size resource pool with busy bitset"
-/// (`framework/iops.zig`, ported from `tigerbeetle/src/iops.zig`).
-/// IOPSType assumes items are *ephemeral* — owned by the acquirer,
-/// wiped on release (`item.* = undefined`). That zeroes `ready` on
-/// every release, which is wrong: `ready` is *persistent
-/// per-connection state* that survives across acquire/release
-/// lifetimes. We hacked around it with a custom `release_channel`
-/// that only flipped the busy bit; the rationalizing comment
-/// ("intentional divergence from IOPSType usage") was a tell that
-/// the primitive didn't fit.
+/// The slot/channel split (57c5b82) first modelled the channel as a
+/// pool resource held by one slot at a time, with an invariant that
+/// at most one slot held any channel. With `sidecar_count = 1` that
+/// put one request in flight to the sidecar whatever the slot count:
+/// 35k req/s became 6k at 64 connections, found only on 2026-12-04
+/// because no gate measures the sidecar path. Before the split, slot
+/// `i` was pinned to connection `i % sidecar_count`, several slots to
+/// a connection; the split kept the pinning out and lost the
+/// cardinality with it.
 ///
-/// Second attempt considered the `ClientSessions` shape from
-/// `tigerbeetle/src/vsr/client_sessions.zig`: parallel `entries: []T`
-/// + `entries_present: BitSetType(N)` with paired writes. That's the
-/// right primitive when occupancy has no natural derived source —
-/// but in our case `slot.channel` ALREADY encodes "which channels
-/// are held." Adding a parallel busy bitset would be a redundant
-/// cache, with paired-write bugs as a permanent risk.
+/// A parallel busy bitset (`IOPSType`, then the `ClientSessions`
+/// shape) was tried and dropped: `slot.channel` already says which
+/// slots a channel serves. The slot pool is the single source of
+/// truth; the channel array carries only persistent connection state.
 ///
-/// What stuck: a plain array. Occupancy is derived by scanning
-/// pipeline_slots for matching `slot.channel`. Uniqueness ("at most
-/// one slot holds any given channel") + freshness ("idle slots hold
-/// no channel", "sidecar stages hold a channel") are encoded as
-/// `server.invariants()` checks under `constants.verify`. The slot
-/// pool is the single source of truth; the channel array carries
-/// only persistent connection state.
+/// Spreading requests over several sidecar processes needs each
+/// process to know which SHM slots are its own, which the protocol
+/// does not say yet (`protocol.zig`, READY). Until then the first
+/// ready channel carries everything and any other is a standby.
 const SidecarChannel = struct {
     ready: bool = false,
 };
@@ -162,10 +160,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     // `constants.pipeline_slots_max` sizes the slot pool;
     // `sidecar_count` sizes the channel array. Sidecar dispatch records
     // its channel binding on `slot.channel`; native dispatch leaves it
-    // null. When pipeline_slots_max > sidecar_count, multiple slots may
-    // queue for the limited channel set — `acquire_ready_channel`
-    // returns null in that case, and the caller releases its slot and
-    // either suspends or 503s.
+    // null. Every slot can be in flight to the same channel at once.
     const slots_max: u8 = constants.pipeline_slots_max;
     const StateMachine = App.StateMachineWithType(Storage);
 
@@ -285,8 +280,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         };
 
         /// Pipeline slot — owns all per-request state for one in-flight pipeline.
-        /// One slot per sidecar connection (pipeline_slots_max = sidecar_count).
-        /// Native handlers use 1 slot (synchronous, all stages complete in one tick).
+        /// A sidecar serves any number of slots at once (see
+        /// `SidecarChannel`). A native operation finishes within the
+        /// dispatch that started it, so it never holds a slot across ticks.
         const PipelineSlot = struct {
             stage: CommitStage = .idle,
             /// Which connection is currently in the pipeline.
@@ -465,12 +461,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Per-sidecar-connection transport state. Plain fixed-size
         /// array; `sidecar_channels[i]` corresponds to
-        /// `sidecar_bus.connections[i]`. Occupancy is derived by
-        /// scanning `pipeline_slots` for matching `slot.channel`
-        /// pointers (see `acquire_ready_channel`). Uniqueness +
-        /// freshness invariants are enforced in `server.invariants()`
-        /// under `constants.verify`. See the `SidecarChannel`
-        /// declaration for the design-journey notes.
+        /// `sidecar_bus.connections[i]`. The slots a channel serves
+        /// are those whose `slot.channel` points at it. Freshness
+        /// invariants are enforced in `server.invariants()` under
+        /// `constants.verify`. See the `SidecarChannel` declaration
+        /// for the design-journey notes.
         sidecar_channels: [App.sidecar_count]SidecarChannel =
             .{@as(SidecarChannel, .{})} ** App.sidecar_count,
 
@@ -793,15 +788,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             };
 
-            const channel = server.acquire_ready_channel() orelse {
-                // Slot acquired but no channel free — release slot,
-                // suspend. Next tick may free a channel as in-flight
-                // completes.
-                slot.reset();
-                if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
-                server.suspend_connection(conn);
-                return;
-            };
+            // `sidecar_any_ready` above, and nothing since could have
+            // closed a channel.
+            const channel = server.ready_channel().?;
 
             assert(conn.recv_pos > 0);
             const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
@@ -867,7 +856,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             body: []const u8,
         ) bool {
             // Reachability invariant: only called from `dispatch_sidecar`
-            // after `acquire_ready_channel` succeeded, which requires
+            // after `ready_channel` returned one, which requires
             // `sidecar_bus_wired`. Documents the structural gate.
             assert(server.sidecar_bus_wired);
             assert(path.len > 0);
@@ -1858,30 +1847,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return null;
         }
 
-        /// Acquire a sidecar channel whose Unix-socket connection has
-        /// completed the READY handshake AND is not already held by
-        /// another slot. First-fit: returns the first channel whose
-        /// `ready` flag is set and whose pointer doesn't appear in any
-        /// pipeline slot's `.channel` field.
+        /// The channel a new sidecar request goes to: the first whose
+        /// Unix-socket connection has completed the READY handshake.
+        /// Null when no sidecar is paired.
         ///
-        /// Caller stores the returned pointer in `slot.channel`; the
-        /// release happens implicitly when `slot.reset()` clears the
-        /// field (in `pipeline_reset` or in the mid-dispatch failure
-        /// path). No explicit `release_channel` — occupancy is fully
-        /// derived from the slot pool.
-        ///
-        /// O(channels × slots) per acquire. For the sizes this dispatcher
-        /// targets (channels ≤ 32, slots ≤ 32 by `constants.zig` bounds)
-        /// the scan is a handful of comparisons, well below the per-tick
-        /// budget.
-        fn acquire_ready_channel(server: *Server) ?*SidecarChannel {
+        /// Not an acquire: any number of slots may name the same
+        /// channel (see `SidecarChannel`). The binding ends when
+        /// `slot.reset()` clears the field.
+        fn ready_channel(server: *Server) ?*SidecarChannel {
             comptime assert(App.sidecar_count > 0);
-            outer: for (&server.sidecar_channels) |*channel| {
-                if (!channel.ready) continue;
-                for (&server.pipeline_slots) |*slot| {
-                    if (slot.channel == channel) continue :outer;
-                }
-                return channel;
+            for (&server.sidecar_channels) |*channel| {
+                if (channel.ready) return channel;
             }
             return null;
         }
@@ -3153,10 +3129,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // bracketed within commit_handle / commit_execute_writes).
             assert(server.handle_lock == null);
             server.handlers[idx].reset_handler_state();
-            // slot.reset() clears slot.channel. Channel occupancy is
-            // derived by scanning `pipeline_slots` for matching
-            // `.channel` pointers, so clearing the field IS the
-            // release — see `acquire_ready_channel` and
+            // slot.reset() clears slot.channel, which ends the slot's
+            // binding to its sidecar — see `ready_channel` and
             // `SidecarChannel`'s design-journey doc.
             slot.reset();
             // Post: the slot is idle and available to acquire_idle_slot.
@@ -3415,15 +3389,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 });
 
                 // The completion handler runs in the sidecar, so this
-                // is a sidecar dispatch like any other: it holds a slot
-                // AND a channel until the RESULT is committed. Both
-                // acquires are read-only scans, so on either miss the
+                // is a sidecar dispatch like any other: it holds a slot,
+                // bound to a sidecar, until the RESULT is committed. Both
+                // lookups are read-only scans, so on either miss the
                 // worker entry is left completed and retried on the
                 // next poll. No log on either: every slot busy is
                 // ordinary load, a sidecar that is down misses every
                 // time, and this runs on each pass of the event loop.
                 const slot = server.acquire_idle_slot() orelse return;
-                const channel = server.acquire_ready_channel() orelse return;
+                const channel = server.ready_channel() orelse return;
                 assert(slot.stage == .idle);
                 assert(slot.channel == null);
 
@@ -3611,19 +3585,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             // Slot/channel binding invariants. The slot pool is the
-            // single source of truth for channel occupancy (no parallel
-            // bitset — see SidecarChannel's design-journey doc). These
-            // walks encode the rules `acquire_ready_channel` and
-            // `pipeline_reset` rely on. O(slots × channels), gated by
-            // `constants.verify` via the caller's `defer`.
-            // Uniqueness: at most one slot holds any given channel.
-            for (&server.sidecar_channels) |*channel| {
-                var holders: u32 = 0;
-                for (&server.pipeline_slots) |*slot| {
-                    if (slot.channel == channel) holders += 1;
-                }
-                assert(holders <= 1);
-            }
+            // single source of truth for which slots a channel serves
+            // (no parallel bitset — see SidecarChannel's design-journey
+            // doc). `channel.ready` is not asserted for a held channel:
+            // `sidecar_on_close` clears it first and then cancels the
+            // channel's slots one by one, and each cancel can dispatch
+            // a suspended connection, which runs these checks. O(slots),
+            // gated by `constants.verify` via the caller's `defer`.
             for (&server.pipeline_slots) |*slot| {
                 // Idle slots release the channel: stage=idle ⇒ channel=null.
                 if (slot.stage == .idle) assert(slot.channel == null);
