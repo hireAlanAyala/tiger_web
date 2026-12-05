@@ -242,7 +242,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
 | `src/generated/types.generated.ts` | Hand-written TS SDK (handler types + enum mappings) |
-| `src/generated/serde.ts` | Hand-written TS binary row reader + param writer |
+| `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App

@@ -1,5 +1,5 @@
 # Binary row format serde — reads row sets from the framework, writes
-# params and SQL declarations back. Port of generated/serde.ts.
+# params and SQL declarations back. Port of packages/ts/src/serde.ts as it was in April 2026.
 # No per-type codegen. Must agree exactly with protocol.zig and storage.zig.
 # Correctness verified by cross-language tests.
 
