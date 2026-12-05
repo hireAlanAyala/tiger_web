@@ -1251,7 +1251,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // --- Worker handler validation ---
     //
     // Worker operations have three phases: [worker] + [handle] + [render].
-    // The [handle] must check ctx.worker_failed (best-effort substring match).
+    // The [handle] must read ctx.worker_failed: a completion handler
+    // that never looks at the flag treats a failed worker as a success.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
 
@@ -1266,9 +1267,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (std.mem.eql(u8, f.path, handle_ann.file)) break f.content;
         } else continue;
 
-        // Best-effort: check that the handle body references worker_failed.
+        const line_comment = comment_prefix(handle_ann.file) orelse continue;
         const body = SqlStringIterator.init(handle_content, handle_ann.line, '`').body;
-        if (std.mem.indexOf(u8, body, "worker_failed") == null) {
+        if (!body_uses_identifier(body, "worker_failed", line_comment)) {
             try stderr.print("error: {s}:{d}: [handle] .{s} must check ctx.worker_failed\n", .{
                 handle_ann.file, handle_ann.line, ann.operation,
             });
@@ -1528,6 +1529,79 @@ const SqlStringIterator = struct {
         return null;
     }
 };
+
+/// True when `identifier` appears in `body` as a whole token of code:
+/// not in a comment, not in a string literal, and not as part of a
+/// longer identifier (`worker_failed_count`).
+///
+/// What this proves is that the handler reads the name. It does not
+/// prove the handler branches on it correctly; a text scanner that
+/// serves every language cannot, and the type checker and the handler's
+/// own tests do that. It only errs towards rejecting:
+/// - Template literals (backticks) are skipped whole, so a name used
+///   only inside `${...}` is not seen.
+/// - A JS regex literal holding a quote is read as the start of a
+///   string and may hide code after it on the same line.
+/// Both produce a build error naming the handler, never a false pass.
+fn body_uses_identifier(body: []const u8, identifier: []const u8, line_comment: []const u8) bool {
+    assert(identifier.len > 0);
+    assert(line_comment.len > 0);
+    for (identifier) |char| assert(is_identifier_char(char));
+
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const pos_before = pos;
+        defer assert(pos > pos_before);
+
+        const rest = body[pos..];
+        if (std.mem.startsWith(u8, rest, line_comment) or
+            std.mem.startsWith(u8, rest, "\\\\"))
+        {
+            // Line comment, or a Zig multiline string line (two
+            // backslashes): both run to the end of the line.
+            pos = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse body.len;
+        } else if (std.mem.startsWith(u8, rest, "/*")) {
+            const close = std.mem.indexOfPos(u8, body, pos + 2, "*/") orelse return false;
+            pos = close + 2;
+        } else if (body[pos] == '"' or body[pos] == '\'' or body[pos] == '`') {
+            pos = skip_string_literal(body, pos);
+        } else if (is_identifier_char(body[pos])) {
+            while (pos < body.len and is_identifier_char(body[pos])) pos += 1;
+            if (std.mem.eql(u8, body[pos_before..pos], identifier)) return true;
+        } else {
+            pos += 1;
+        }
+    }
+    return false;
+}
+
+/// Characters of an identifier in the handler languages. `$` is one in
+/// JS; counting it everywhere only makes the token match stricter.
+fn is_identifier_char(char: u8) bool {
+    return std.ascii.isAlphanumeric(char) or char == '_' or char == '$';
+}
+
+/// `start` is at an opening quote. Returns the position after the
+/// closing quote. A `"` or `'` string that reaches the end of its line
+/// unclosed ends there, so one stray quote cannot hide the rest of the
+/// body; a backtick string may span lines.
+fn skip_string_literal(body: []const u8, start: usize) usize {
+    assert(start < body.len);
+    const quote = body[start];
+    assert(quote == '"' or quote == '\'' or quote == '`');
+
+    var pos = start + 1;
+    while (pos < body.len) : (pos += 1) {
+        if (body[pos] == '\\') {
+            pos += 1; // The escaped character, whatever it is.
+        } else if (body[pos] == quote) {
+            return pos + 1;
+        } else if (body[pos] == '\n' and quote != '`') {
+            return pos;
+        }
+    }
+    return body.len;
+}
 
 /// Extract the first whitespace-delimited word from a SQL string.
 fn sql_first_keyword(sql: []const u8) ?[]const u8 {
@@ -3140,6 +3214,89 @@ test "scan: route with match at EOF does not leak" {
     // No function body follows — warning, no registration.
     // The duped pattern must be freed (std.testing.allocator catches leaks).
     try std.testing.expectEqual(@as(usize, 0), result.annotations.items.len);
+}
+
+// --- worker_failed check ---
+
+/// The body of the first function at or after line 1, as the worker
+/// validation extracts it.
+fn test_handle_reads_worker_failed(content: []const u8) bool {
+    const body = SqlStringIterator.init(content, 1, '`').body;
+    assert(body.len > 0);
+    return body_uses_identifier(body, "worker_failed", "//");
+}
+
+test "worker_failed: read as code is accepted" {
+    try std.testing.expect(test_handle_reads_worker_failed(
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  if (ctx.worker_failed) {
+        \\    db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?", ctx.id);
+        \\    return "failed";
+        \\  }
+        \\  return "ok";
+        \\}
+    ));
+    // Negated, destructured, after a string and a comment on the same line.
+    try std.testing.expect(test_handle_reads_worker_failed("function handle(ctx) {" ++
+        " const s = \"it's fine\"; /* note */ if (!ctx.worker_failed) return \"ok\"; }"));
+    try std.testing.expect(test_handle_reads_worker_failed(
+        "function handle(ctx) { const { worker_failed } = ctx; return worker_failed ? 1 : 0; }",
+    ));
+    try std.testing.expect(test_handle_reads_worker_failed(
+        "pub fn handle(ctx: Ctx) Status { return if (ctx.worker_failed) .failed else .ok; }",
+    ));
+}
+
+test "worker_failed: mention in a comment is rejected" {
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  // TODO: check ctx.worker_failed
+        \\  db.execute("UPDATE orders SET payment_status = 'paid' WHERE id = ?", ctx.id);
+        \\  return "ok";
+        \\}
+    ));
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { /* ctx.worker_failed\n is handled elsewhere */ return \"ok\"; }",
+    ));
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { return \"ok\"; // worker_failed\n}",
+    ));
+}
+
+test "worker_failed: longer identifier is rejected" {
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { const worker_failed_count = 0; return \"ok\"; }",
+    ));
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { if (ctx.is_worker_failed) return \"failed\"; return \"ok\"; }",
+    ));
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { if (ctx.$worker_failed) return \"failed\"; return \"ok\"; }",
+    ));
+}
+
+test "worker_failed: mention in a string literal is rejected" {
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { log(\"worker_failed\"); return \"ok\"; }",
+    ));
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { log('ctx.worker_failed \\' still'); return \"ok\"; }",
+    ));
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "function handle(ctx) { log(`worker_failed\nworker_failed`); return \"ok\"; }",
+    ));
+    // A Zig multiline string line.
+    try std.testing.expect(!test_handle_reads_worker_failed(
+        "pub fn handle(ctx: Ctx) Status {\n    const sql =\n" ++
+            "        \\\\UPDATE t SET worker_failed = 1\n    ;\n    return .ok;\n}",
+    ));
+}
+
+test "worker_failed: an unclosed quote does not hide the rest of the body" {
+    try std.testing.expect(test_handle_reads_worker_failed(
+        "function handle(ctx) {\n  const re = /\"/;\n" ++
+            "  if (ctx.worker_failed) return \"failed\";\n}",
+    ));
 }
 
 // --- scan_file_content tests ---
