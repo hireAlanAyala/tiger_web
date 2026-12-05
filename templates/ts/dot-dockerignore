@@ -1,0 +1,8 @@
+.git
+# Databases and logs of the machine that builds the image.
+*.db
+*.db-wal
+*.db-shm
+*.wal
+# The server `tiger-web dev` runs: every check on, not what ships.
+tigerweb/dev

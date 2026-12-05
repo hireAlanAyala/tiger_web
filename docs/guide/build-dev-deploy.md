@@ -1,0 +1,165 @@
+# Build, develop and deploy a project
+
+You are handed one program, `tiger-web`. Everything on this page is a
+subcommand of it.
+
+Every project has its own server. `tiger-web` does not contain a
+server: it compiles one for your project, from your handlers. That is
+why a mistake in a handler (a status no `render` covers, a route that
+names no operation, a write in a read) is a build error and not
+something a request finds later.
+
+## Start a project
+
+```
+tiger-web new --ts myapp
+cd myapp
+npm install
+tiger-web dev src/
+```
+
+`new` writes:
+
+| File | What it is |
+|---|---|
+| `src/*.ts` | Your handlers: `route`, `prefetch`, `handle`, `render` per operation |
+| `schema.sql` | Your tables. Written so that it can be applied again (`CREATE TABLE IF NOT EXISTS`) |
+| `.tigerweb` | Three settings: the `build` hook, the `start` hook that launches the sidecar, and `db` (the database file, `tiger_web.db` if absent) |
+| `Dockerfile`, `.dockerignore` | A container image for the built project (see Deploy) |
+| `package.json`, `tsconfig.json`, `.gitignore` | The usual |
+
+## Develop: `tiger-web dev`
+
+```
+tiger-web dev [--port=N] src/
+```
+
+Builds the server, applies `schema.sql`, starts the server and the
+sidecar that runs your TypeScript, and watches `src/`. What a saved
+file causes depends on what changed:
+
+| You changed | What happens | How long |
+|---|---|---|
+| The body of a handler | The sidecar is restarted. The server keeps running | under a second |
+| An operation, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
+| Something that does not scan or compile | The error is printed. What was running keeps running | |
+| `schema.sql` | A message asks you to restart `dev` | |
+
+Across a server restart the database and its write-ahead log are kept,
+and logged-in sessions survive if `SECRET_KEY` is set. Requests in
+flight are lost.
+
+The server `dev` runs is a Debug build with every check on, kept in
+`tigerweb/dev/`. It is never the one you ship.
+
+## Build: `tiger-web build`
+
+```
+tiger-web build src/
+```
+
+Scans the handlers, writes the generated files, and compiles the server
+you ship to `tigerweb/bin/tiger-web` (optimized, assertions on).
+
+In `tigerweb/`:
+
+| File | Commit it? |
+|---|---|
+| `operations.json` | **Yes.** It gives each operation the number that is stored in the write-ahead log. It only grows; a number is never reused, and a renamed operation is a new one |
+| Everything else | No. It is generated again by every build |
+
+`tiger-web build --check src/` fails if the build would add to
+`operations.json`. Run it in CI, so that a change to the numbers always
+arrives as a diff someone reviewed.
+
+### The first build on a machine
+
+The first build downloads the Zig compiler (49 MB, 340 MB unpacked,
+checked against a known hash before it is unpacked) and takes about a
+minute. After that nothing needs the network, a build takes seconds,
+and a build with nothing changed takes none.
+
+| | |
+|---|---|
+| Where it is kept | `$XDG_CACHE_HOME/tigerweb`, or `~/.cache/tigerweb` |
+| `TIGERWEB_CACHE=<dir>` | Keep it somewhere else |
+| `TIGERWEB_ZIG=<path>` | Use a Zig you already have instead of downloading. It has to be the exact version the build expects, and the build says so if it is not |
+
+## Run the built server
+
+In the project directory:
+
+```
+tiger-web schema --db=app.db apply schema.sql
+tiger-web start --port=3000 --db=app.db -- sh -c 'exec npx tigerweb-sidecar "$SHM" "$SOCK"'
+```
+
+`start`, `schema` and `trace` are commands of your project's server.
+`tiger-web` passes them on to `tigerweb/bin/tiger-web`, so on a machine
+that has only the built project you run that file with the same
+arguments.
+
+- Options come before the other arguments, in every command:
+  `schema --db=app.db apply schema.sql`, not the other way round.
+- What follows `--` is the command that runs your sidecar. The server
+  starts it, starts it again if it dies, and tells it where to attach
+  through two environment variables, `SHM` and `SOCK`: the same two
+  your `.tigerweb` start hook is given by `dev`.
+- Set `SECRET_KEY` to 32 bytes. Without it the server signs session
+  cookies with a development key and says so.
+
+What the server keeps, and where:
+
+| | |
+|---|---|
+| `app.db` | The database (with SQLite's own `app.db-wal`, `app.db-shm`) |
+| `app.db.wal` | The server's write-ahead log, beside its database. Move them together |
+| `/dev/shm/tiger-<port>`, `tiger-<port>-workers` | Memory shared with the sidecar, about 11 MB. One pair per port: the next server on the port replaces them |
+
+**Stopping it.** The server has no shutdown procedure. Kill it. What it
+had answered is on disk, the sidecar notices and exits, and the next
+start picks up from the log.
+
+## Deploy
+
+What has to be on the machine that runs it: the project directory after
+`npm install` and `tiger-web build` (the server in `tigerweb/bin/`, the
+generated files in `tigerweb/`, your `src/`, `node_modules/`), and Node
+22. Not `tiger-web`, and not the compiler.
+
+Two rules today:
+
+- **Build on the kind of machine that runs it.** The server is compiled
+  for the CPU of the machine that builds it and for Linux with glibc at
+  that machine's version or newer. A server built on a newer CPU can
+  stop with an illegal instruction on an older one.
+- **The server needs io_uring.** Linux 5.5 or newer, and not blocked by
+  the container runtime.
+
+### In a container
+
+The scaffolded `Dockerfile` packages a built project:
+
+```
+npm install
+tiger-web build src/
+docker build -t myapp .
+docker run -p 3000:3000 -v myapp-data:/data -e SECRET_KEY=<32 bytes> \
+    --security-opt seccomp=unconfined myapp
+```
+
+- `--security-opt seccomp=unconfined` is needed because Docker's and
+  Podman's default profile does not let a container use io_uring.
+  Without it the server says so and exits. A profile that allows
+  `io_uring_setup`, `io_uring_enter` and `io_uring_register` is the
+  narrower way to do the same.
+- The database and its log are in `/data`. Keep that on a volume.
+- The image applies `schema.sql` on every start and then becomes the
+  server.
+
+## Other commands of the server
+
+| | |
+|---|---|
+| `tiger-web trace --max=50mb :3000` | Capture a Chrome Tracing file from the running server on port 3000 |
+| `tiger-web start --log-debug ...` | Debug log output |

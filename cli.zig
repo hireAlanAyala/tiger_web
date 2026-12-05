@@ -203,6 +203,8 @@ fn cmd_new(args: NewArgs) !void {
         .{ "schema.sql", @embedFile("templates/ts/schema.sql") },
         .{ ".tigerweb", @embedFile("templates/ts/dot-tigerweb") },
         .{ ".gitignore", @embedFile("templates/ts/dot-gitignore") },
+        .{ "Dockerfile", @embedFile("templates/ts/Dockerfile") },
+        .{ ".dockerignore", @embedFile("templates/ts/dot-dockerignore") },
         .{ "package.json", @embedFile("templates/ts/package.json") },
         .{ "tsconfig.json", @embedFile("templates/ts/tsconfig.json") },
         .{ "src/list_items.ts", @embedFile("templates/ts/src/list_items.ts") },
@@ -231,6 +233,7 @@ fn cmd_new(args: NewArgs) !void {
         \\
         \\  Next steps:
         \\    cd {s}
+        \\    npm install
         \\    tiger-web dev src/
         \\
         \\

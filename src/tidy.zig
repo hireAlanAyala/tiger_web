@@ -1678,7 +1678,6 @@ test "tidy extensions" {
         .{"zig/download.win.ps1"},
         // Container build files.
         .{"Dockerfile"},
-        .{".dockerignore"},
         // Per-example dot-files (intentional, no extension shape).
         .{".tigerweb"},
         .{".nvmrc"},
@@ -1686,6 +1685,7 @@ test "tidy extensions" {
         // gitignore picking them up; renamed to `.X` on scaffold.
         .{"dot-tigerweb"},
         .{"dot-gitignore"},
+        .{"dot-dockerignore"},
     });
 
     const allocator = std.testing.allocator;
