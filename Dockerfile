@@ -1,6 +1,6 @@
-# Focus — production deployment image.
+# Tiger Web — production deployment image.
 #
-# For development, use the native focus binary: focus dev src/
+# For development, use the CLI natively: tiger-web dev src/
 # This Dockerfile is for building container images for deployment only.
 #
 # Usage:
@@ -17,9 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY . .
 
-# The focus binary must be pre-built for the target platform.
-# Build with: zig build focus -Doptimize=ReleaseSafe -Dtarget=x86_64-linux
-# Then copy zig-out/bin/focus into the project before docker build.
+# NOT WORKING YET. What ships is the server `tiger-web build` leaves in
+# the project (tigerweb/bin/tiger-web), and a TypeScript project also
+# needs its sidecar started beside it. How the two are started together
+# in production is the open item of step 10 in
+# docs/plans/project-compile.md; this file is rewritten with it.
 
 EXPOSE 3000
-CMD ["./zig-out/bin/focus", "start", "src/"]
+CMD ["./tigerweb/bin/tiger-web", "start"]

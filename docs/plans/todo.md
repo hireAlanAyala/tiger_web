@@ -193,27 +193,15 @@
      `decision-changelog-format.md`, `decision-multiversion-format-uuid.md`.
    - `upstream-tb-sha.txt` records TB SHA `5d934474eac1c0e7bb975b9a3f23dff1b5166c55`.
 
-18. **Merge `focus` CLI into `tiger-web` binary** — TB-shape consolidation
-   TB has one user-facing binary (`tigerbeetle`) with subcommands; we
-   currently have two (`tiger-web` server + `focus` CLI). Brand
-   fragmentation across `tigerweb` (project/package), `tiger-web`
-   (server), `focus` (CLI), and `focus/` (generated dir name) is
-   confusing and structurally one-binary-too-many.
-
-   **Plan:** fold `focus.zig` (~945 lines) into `main.zig`'s subcommand
-   dispatch as `tiger-web new`, `tiger-web build`, `tiger-web dev`.
-   Rename `.focus` config file → `.tigerweb` (or similar). Rename
-   `focus/` generated dir → `tigerweb/` consistently. Delete `focus`
-   build target from build.zig. Update CLAUDE.md, templates,
-   ecommerce-ts example, and all docs.
-
-   **Trigger:** before first external user (Phase 7 cut window).
-   Don't merge during a stretch of substantive feature work — the
-   churn is wide (touches every TS-handler example + template). Pick
-   a quiet window or batch with the v0.1.0 cut prep.
-
-   **Estimated:** 2-4 hours mechanical + 30 min testing across the
-   ecommerce example.
+18. **One name: `tiger-web`** — ✅ done 2026-12-05
+   (`docs/plans/project-compile.md`, step 8). The CLI is `tiger-web`,
+   the config file `.tigerweb`, the generated directory `tigerweb/`.
+   Not done as first planned: the CLI was not folded into
+   `src/main.zig`. Every project now compiles its own server, and the
+   CLI carries the source that server is built from, so it stays a
+   program of its own. It passes `start`, `trace`, `schema` and
+   `benchmark` on to the server the project built, which gives the
+   user the one command the item asked for.
 
 19. **Fuzz coverage for dormant multiversion code** — drift prevention
    `multiversion.zig` is ~2200 lines cp'd from TB. `parse_elf` is
@@ -408,13 +396,13 @@ poll at CPU speed), run_for_ns(10ms) when idle. Sidecar adaptive idle
 (setImmediate → setTimeout 1ms after 1000 idle ticks). 52K req/s TS,
 64K Zig sidecar, 75K native.
 
-## Focus LSP — typed handler contexts for all languages
+## Tiger Web LSP — typed handler contexts for all languages
 
 The correct primitive for user-space type inference. Replaces the
 per-language generated declaration files approach (7.8 + 7.9).
 
 One custom LSP serves all languages:
-1. Reads `focus/manifest.json` (operations, prefetch keys, statuses)
+1. Reads `tigerweb/manifest.json` (operations, prefetch keys, statuses)
 2. Reads `schema.sql` (column names and types per table)
 3. Maps filename → operation (`src/list_todos.ts` → `list_todos`)
 4. Provides completions + hover for `ctx.prefetched.*` and `ctx.status`
@@ -423,7 +411,7 @@ Language-aware only for type FORMATTING (struct vs interface vs class).
 Type EXTRACTION is language-independent (from manifest + schema).
 
 Works alongside existing language LSPs (tsserver, gopls, pyright) —
-VS Code supports multiple LSPs per file. The focus LSP provides only
+VS Code supports multiple LSPs per file. The Tiger Web LSP provides only
 handler-specific intelligence.
 
 Prerequisite: extend scanner to emit type information in manifest:
@@ -493,11 +481,11 @@ that opt in. The native handlers already exist — just need to wire them
 into the 1-RT dispatch as a "0-RT" path when the operation has a native
 renderer.
 
-## Typed schemas — SUPERSEDED by Focus LSP
+## Typed schemas — SUPERSEDED by Tiger Web LSP
 
 Previously: generate per-language `.d.ts` / `types.go` from schema.
-Now: Focus LSP reads manifest + schema.sql and provides types inline
-for all languages via a single LSP server. See "Focus LSP" section above.
+Now: the Tiger Web LSP reads manifest + schema.sql and provides types inline
+for all languages via a single LSP server. See "Tiger Web LSP" section above.
 
 ## Remote auth via worker pattern
 
@@ -778,29 +766,3 @@ Bundle as one session: read TB's `src/state_machine.zig` and `src/vsr/`
 to calibrate where `maybe()` lives in their hottest files, walk our
 server.zig + connection.zig with the dual-of-assert lens, add `defer
 invariants()` to every `Server` mutator. Verify with `zig build ci -- smoke`.
-
-## Codegen output should emit `zig fmt`-clean (deferred)
-
-`focus build` runs the annotation scanner which emits raw text via
-`writeAll` into `focus/operations.generated.zig` and
-`focus/routes.generated.zig`. Output doesn't match `zig fmt`'s
-preferences (e.g., comma-separated enum tags vs one-per-line), so a
-fresh `npm run build` run leaves the working tree dirty even when
-nothing else changed.
-
-Symptom seen this session: `git status` showed local modifications to
-`examples/ecommerce-ts/focus/*.generated.zig` after `npm run build`.
-Running `zig fmt` on the files brings them back to HEAD's committed
-shape; `zig build ci -- smoke` runs `zig fmt --check .` and would fail
-for anyone who has run codegen since the last manual fmt.
-
-Two clean fixes:
-1. Have `cmd_build` in `focus.zig` (line 205-211) run `zig fmt` on the
-   emitted paths after `scanner.scan` returns. One call to `run_cmd`.
-2. Better: have `emit_routes_zig` / `emit_operations_zig` build a
-   `std.zig.Ast` and call `tree.render` to produce fmt-clean output
-   in-process. No subprocess.
-
-Option 2 matches TB-style "right primitive" — codegen produces canonical
-output, no fix-up step. Option 1 is a one-liner. Either works.
-Apply also to native `zig build scan` codegen path.

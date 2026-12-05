@@ -28,7 +28,7 @@ const assert = std.debug.assert;
 const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
 
-const focus_exe: []const u8 = @import("test_options").focus_exe;
+const cli_exe: []const u8 = @import("test_options").cli_exe;
 const zig_exe: []const u8 = @import("test_options").zig_exe;
 
 /// Before it listens, `dev` compiles the project's server: SQLite the
@@ -221,6 +221,46 @@ test "scaffolded project: dev reloads an edited handler and rebuilds for a new o
     try std.testing.expect(std.mem.indexOf(u8, log_text, "[server]  exited") == null);
 }
 
+test "scaffolded project: the CLI passes the server's commands on to the built server" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    try shell.pushd(project);
+    defer shell.popd();
+
+    // `schema` is a command of the project's server, which the CLI
+    // does not hold. Before a build there is no server to pass it to,
+    // and the CLI says so instead of calling it an unknown command.
+    const schema_command = "{cli} schema --db=forwarded.db apply schema.sql";
+    const unbuilt = try shell.exec_raw(schema_command, .{ .cli = cli_exe });
+    try std.testing.expect(unbuilt.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), unbuilt.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, unbuilt.stderr, "tiger-web build") != null);
+    try std.testing.expectError(error.FileNotFound, shell.cwd.access("forwarded.db", .{}));
+
+    try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+
+    // After it, the same command line is the server's: its output and
+    // its exit code, and the database it made.
+    const built = try shell.exec_raw(schema_command, .{ .cli = cli_exe });
+    try std.testing.expect(built.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 0), built.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, built.stdout, "schema applied") != null);
+    try shell.cwd.access("forwarded.db", .{});
+
+    // A command that is neither's is still refused.
+    const unknown = try shell.exec_raw("{cli} serve", .{ .cli = cli_exe });
+    try std.testing.expect(unknown.term == .Exited);
+    try std.testing.expect(unknown.term.Exited != 0);
+}
+
 /// Scaffold a project in a fresh directory and install its
 /// dependencies. Returns the absolute path.
 fn project_scaffold(shell: *Shell) ![]const u8 {
@@ -232,7 +272,7 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     const tmp = try std.fs.cwd().realpathAlloc(shell.arena.allocator(), "./.zig-cache/tmp");
     const project = try shell.fmt("{s}/project-{s}", .{ tmp, &random_suffix });
 
-    try shell.exec("{focus} new --ts {project}", .{ .focus = focus_exe, .project = project });
+    try shell.exec("{cli} new --ts {project}", .{ .cli = cli_exe, .project = project });
 
     var dir = try std.fs.openDirAbsolute(project, .{});
     defer dir.close();
@@ -259,7 +299,7 @@ const Response = struct {
     body: []const u8,
 };
 
-/// `focus dev` running in the project directory, output in `dev.log`.
+/// `tiger-web dev` running in the project directory, output in `dev.log`.
 const DevServer = struct {
     shell: *Shell,
     project: []const u8,
@@ -275,7 +315,7 @@ const DevServer = struct {
             "sh",
             "-c",
             "TIGERWEB_ZIG=\"$1\" TIGERWEB_CACHE=\"$2\" exec \"$0\" dev --port=0 src/ >dev.log 2>&1",
-            focus_exe,
+            cli_exe,
             zig_exe,
             try toolchain_cache(shell),
         }, shell.arena.allocator());
@@ -423,7 +463,7 @@ const DevServer = struct {
 /// The number the project's registry assigned to an operation.
 fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u8 {
     const arena = shell.arena.allocator();
-    const path = try shell.fmt("{s}/focus/operations.json", .{project});
+    const path = try shell.fmt("{s}/tigerweb/operations.json", .{project});
     const text = try std.fs.cwd().readFileAlloc(arena, path, 64 * 1024);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     const value = parsed.object.get(operation) orelse return error.OperationNotInRegistry;

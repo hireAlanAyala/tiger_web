@@ -1,0 +1,3 @@
+# Tiger Web project hooks.
+build = npx tigerweb-codegen tigerweb/manifest.json tigerweb/handlers.generated.ts tigerweb/operations.json tigerweb/operations.ts
+start = npx tigerweb-sidecar $SHM $SOCK

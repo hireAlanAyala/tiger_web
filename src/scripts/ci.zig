@@ -51,14 +51,14 @@ fn run_tests(shell: *Shell) !void {
         try shell.fmt("{s}/.zig-cache/tmp/tigerweb-cache", .{root_path}),
     );
 
-    // Build focus binary — examples call ../../focus from their directory.
-    // Symlink zig-out/bin/focus to repo root so the path resolves.
+    // Build the CLI — examples call ../../tiger-web from their directory.
+    // Symlink zig-out/dist/tiger-web to repo root so the path resolves.
     {
-        var section = try shell.open_section("build focus");
+        var section = try shell.open_section("build cli");
         defer section.close();
 
         try shell.exec("./zig/zig build", .{});
-        shell.exec("ln -sf zig-out/bin/focus focus", .{}) catch {};
+        shell.exec("ln -sf zig-out/dist/tiger-web tiger-web", .{}) catch {};
     }
 
     for (examples) |example| {
@@ -78,7 +78,7 @@ fn run_tests(shell: *Shell) !void {
             try shell.exec("npm install", .{});
             // Scan, generate, and compile the example's own server.
             try shell.exec("npm run build", .{});
-            try shell.exec("test -x focus/bin/tiger-web", .{});
+            try shell.exec("test -x tigerweb/bin/tiger-web", .{});
 
             // The example is the shop over again in TypeScript, on the
             // same tables. Its schema is a copy; keep it one.
@@ -87,7 +87,7 @@ fn run_tests(shell: *Shell) !void {
             // Freshness: the build above rewrote the example's
             // generated files; the committed ones must be what it
             // wrote. They went stale unnoticed once (found 2026-12-04).
-            const changed = try shell.exec_stdout("git status --porcelain -- focus", .{});
+            const changed = try shell.exec_stdout("git status --porcelain -- tigerweb", .{});
             if (changed.len > 0) {
                 std.log.err("{s}: generated files are stale:\n{s}", .{ example, changed });
                 return error.GeneratedFilesStale;
@@ -116,11 +116,11 @@ fn run_tests(shell: *Shell) !void {
 
         // Use absolute path — pushd to /tmp means relative paths won't resolve.
         const root = try shell.project_root.realpathAlloc(shell.arena.allocator(), ".");
-        const focus = try shell.fmt("{s}/zig-out/bin/focus", .{root});
+        const cli = try shell.fmt("{s}/zig-out/dist/tiger-web", .{root});
 
-        const project = "/tmp/ci-focus-new-project";
+        const project = "/tmp/ci-tigerweb-new-project";
         shell.exec("rm -rf {project}", .{ .project = project }) catch {};
-        try shell.exec("{focus} new --ts {project}", .{ .focus = focus, .project = project });
+        try shell.exec("{cli} new --ts {project}", .{ .cli = cli, .project = project });
 
         try shell.pushd(project);
         defer shell.popd();
@@ -129,29 +129,29 @@ fn run_tests(shell: *Shell) !void {
         // Build: scanner + codegen (tests OperationValues generation,
         // route table for TS-only projects, operations.ts output),
         // then the project's server.
-        try shell.exec("{focus} build src/", .{ .focus = focus });
+        try shell.exec("{cli} build src/", .{ .cli = cli });
 
         // Verify expected outputs exist.
-        try shell.exec("test -f focus/manifest.json", .{});
-        try shell.exec("test -f focus/operations.json", .{});
-        try shell.exec("test -f focus/handlers.generated.ts", .{});
-        try shell.exec("test -f focus/operations.ts", .{});
-        try shell.exec("test -f focus/project.generated.zig", .{});
-        try shell.exec("test -x focus/bin/tiger-web", .{});
+        try shell.exec("test -f tigerweb/manifest.json", .{});
+        try shell.exec("test -f tigerweb/operations.json", .{});
+        try shell.exec("test -f tigerweb/handlers.generated.ts", .{});
+        try shell.exec("test -f tigerweb/operations.ts", .{});
+        try shell.exec("test -f tigerweb/project.generated.zig", .{});
+        try shell.exec("test -x tigerweb/bin/tiger-web", .{});
 
         // Dev loop: server + sidecar + watch, exits after 3s timeout.
         // Exercises: the project's server built and started as a child,
         // SHM region creation, sidecar spawn, graceful shutdown.
         //
-        // Override .focus start hook with a stub sidecar (sleep) — CI doesn't have npx.
+        // Override .tigerweb start hook with a stub sidecar (sleep) — CI doesn't have npx.
         // The real sidecar is tested in the integration test (Level 2) above.
         {
-            const focus_file = try shell.cwd.createFile(".focus", .{});
-            defer focus_file.close();
+            const hooks_file = try shell.cwd.createFile(".tigerweb", .{});
+            defer hooks_file.close();
 
-            try focus_file.writeAll("build = true\nstart = sleep 10\n");
+            try hooks_file.writeAll("build = true\nstart = sleep 10\n");
         }
-        try shell.exec("{focus} dev --timeout=3 src/", .{ .focus = focus });
+        try shell.exec("{cli} dev --timeout=3 src/", .{ .cli = cli });
 
         // Cleanup.
         shell.exec("rm -rf {project}", .{ .project = project }) catch {};

@@ -56,7 +56,7 @@ Docker on macOS runs a Linux VM. This works, but:
 - Adds 6-18 seconds to startup for no framework benefit
 
 With the kqueue port:
-- `focus dev handlers/` runs natively on macOS
+- `tiger-web dev handlers/` runs natively on macOS
 - File watching uses kqueue (sub-ms, kernel-level)
 - Errors go straight to the terminal
 - No container, no VM, no port mapping, no seccomp
@@ -69,7 +69,7 @@ Docker is for **deployment**, not development:
 - CI uses Docker for reproducible builds
 - Deployment targets (Fly.io, Railway, etc.) use the Dockerfile
 
-Developers never touch Docker. `focus dev` is native.
+Developers never touch Docker. `tiger-web dev` is native.
 
 ## What stays from the Docker session
 

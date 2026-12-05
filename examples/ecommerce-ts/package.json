@@ -4,8 +4,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "../../focus build handlers/",
-    "dev": "../../focus dev handlers/"
+    "build": "../../tiger-web build handlers/",
+    "dev": "../../tiger-web dev handlers/"
   },
   "devDependencies": {
     "tsx": "^4",

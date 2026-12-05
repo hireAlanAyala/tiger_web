@@ -251,7 +251,7 @@ pub fn build(b: *std.Build) void {
     assert(git_commit_str.len == 40);
     const git_commit: [40]u8 = git_commit_str[0..40].*;
 
-    // Three options bundles — main build, sidecar-sim test, focus CLI.
+    // Two options bundles — main build, sidecar-sim test. (The CLI has its own.)
     // Constructed via the shared `build_options_for` helper (matches TB's
     // factored `build_vsr_module()` pattern at tigerbeetle/build.zig:388-414).
     const main_options = build_options_for(b, .{
@@ -293,7 +293,7 @@ pub fn build(b: *std.Build) void {
         .test_sidecar = b.step("test-sidecar", "Run sidecar simulation tests"),
         .fuzz = b.step("fuzz", "Run fuzz tests"),
         .fuzz_build = b.step("fuzz:build", "Build fuzz test binary"),
-        .focus = b.step("focus", "Run the focus CLI"),
+        .cli = b.step("cli", "Run the tiger-web CLI (new, build, dev)"),
         .scripts = b.step("scripts", "Run automation scripts"),
         .scan = b.step("scan", "Scan handlers for annotation and status exhaustiveness"),
         .unit_test = b.step("unit-test", "Run unit tests"),
@@ -315,7 +315,7 @@ pub fn build(b: *std.Build) void {
         .ci = b.step("ci", "Run the full CI pipeline"),
     };
 
-    // Cross-compile native addon for all platforms before building focus,
+    // Cross-compile native addon for all platforms before building the CLI,
     // so @embedFile can find the platform-specific shm.node binary.
     const native_addon_step = build_native_addon(b);
 
@@ -370,7 +370,7 @@ pub fn build(b: *std.Build) void {
             .print_exe = print_exe,
         },
     );
-    build_focus(b, .{ .install = steps.install, .focus = steps.focus }, .{
+    build_cli(b, .{ .install = steps.install, .cli = steps.cli }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -618,7 +618,7 @@ fn build_sim(
 /// caller-provided `build_options` because sidecar-sim has its own
 /// shape (config_verify always on, two sidecars, two slots).
 ///
-/// Its project is the TypeScript example's: the file `focus build`
+/// Its project is the TypeScript example's: the file `tiger-web build`
 /// wrote for it, as a user's server gets it. That project has no
 /// native handlers, so the server's ordinary per-operation fork sends
 /// every request to the simulated sidecar. Its schema comes from
@@ -646,7 +646,7 @@ fn build_sidecar_sim(
         b,
         sidecar_sim,
         options.stdx_module,
-        b.path("examples/ecommerce-ts/focus/project.generated.zig"),
+        b.path("examples/ecommerce-ts/tigerweb/project.generated.zig"),
     );
     sidecar_sim.root_module.addAnonymousImport("project_schema", .{
         .root_source_file = b.path("examples/ecommerce-ts/schema.sql"),
@@ -699,7 +699,7 @@ fn build_fuzz(
     steps.fuzz_build.dependOn(print_or_install(b, fuzz_exe, options.print_exe));
 }
 
-/// Project tests scaffold a project with the installed `focus` CLI and
+/// Project tests scaffold a project with the installed `tiger-web` CLI and
 /// run it with the real sidecar. Same shape as
 /// `build_integration_tests`, but the binary under test is the CLI a
 /// user runs, so the step depends on `install` and uses the installed
@@ -717,7 +717,11 @@ fn build_project_tests(
     },
 ) void {
     const project_tests_options = b.addOptions();
-    project_tests_options.addOption([]const u8, "focus_exe", b.getInstallPath(.bin, "focus"));
+    project_tests_options.addOption(
+        []const u8,
+        "cli_exe",
+        b.getInstallPath(cli_install_dir, "tiger-web"),
+    );
     // The compiler this build runs with: the CLI under test builds the
     // project's server with it and downloads nothing.
     project_tests_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
@@ -738,15 +742,25 @@ fn build_project_tests(
     steps.test_project.dependOn(&run_project_tests.step);
 }
 
-/// `focus` CLI binary + populates `focus` step. It holds no server: it
-/// carries the source a project's server is built from, packed by
+/// Where the CLI is installed: `zig-out/dist/tiger-web`. It is the
+/// program that is handed out, and it has the same name as the server
+/// a project builds, because it passes the server's commands on to it
+/// (`cli.zig`, `server_forward`). `zig-out/bin/tiger-web` stays the
+/// reference app's server, which the tests, benchmarks and scripts of
+/// this repository run.
+const cli_install_dir: std.Build.InstallDir = .{ .custom = "dist" };
+
+/// The `tiger-web` CLI + populates the `cli` step. It holds no server:
+/// it carries the source a project's server is built from, packed by
 /// `src/source_archive.zig`, and drives the compiler
-/// (docs/plans/project-compile.md, step 6). It lives at the repository
-/// root because it embeds files from packages/ and templates/, and a
-/// file can only embed what is at or below its module's root.
-fn build_focus(
+/// (docs/plans/project-compile.md, step 6). That is why it is a
+/// program of its own and not three more subcommands of `src/main.zig`.
+/// It lives at the repository root because it embeds files from
+/// packages/ and templates/, and a file can only embed what is at or
+/// below its module's root.
+fn build_cli(
     b: *std.Build,
-    steps: struct { install: *std.Build.Step, focus: *std.Build.Step },
+    steps: struct { install: *std.Build.Step, cli: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -771,35 +785,37 @@ fn build_focus(
     // when one of them changes and not otherwise.
     _ = source_archive_run.addDepFileOutputArg("framework_source.d");
 
-    const focus_options = b.addOptions();
-    focus_options.addOption([40]u8, "git_commit", options.git_commit);
+    const cli_options = b.addOptions();
+    cli_options.addOption([40]u8, "git_commit", options.git_commit);
 
-    const focus_exe = b.addExecutable(.{
-        .name = "focus",
+    const cli_exe = b.addExecutable(.{
+        .name = "tiger-web",
         .root_source_file = b.path("cli.zig"),
         .target = options.target,
         .optimize = options.optimize,
     });
-    focus_exe.root_module.addImport("stdx", options.stdx_module);
-    focus_exe.root_module.addOptions("build_options", focus_options);
-    focus_exe.root_module.addAnonymousImport("framework_source", .{
+    cli_exe.root_module.addImport("stdx", options.stdx_module);
+    cli_exe.root_module.addOptions("build_options", cli_options);
+    cli_exe.root_module.addAnonymousImport("framework_source", .{
         .root_source_file = archive,
     });
-    focus_exe.root_module.addAnonymousImport("framework_source_id", .{
+    cli_exe.root_module.addAnonymousImport("framework_source_id", .{
         .root_source_file = archive_id,
     });
 
     // For shm_unlink: the CLI removes the shared memory of a server
     // it stopped.
-    focus_exe.linkLibC();
+    cli_exe.linkLibC();
 
-    focus_exe.step.dependOn(options.native_addon_step);
-    steps.install.dependOn(&b.addInstallArtifact(focus_exe, .{}).step);
+    cli_exe.step.dependOn(options.native_addon_step);
+    steps.install.dependOn(&b.addInstallArtifact(cli_exe, .{
+        .dest_dir = .{ .override = cli_install_dir },
+    }).step);
 
-    const focus_cmd = b.addRunArtifact(focus_exe);
-    focus_cmd.step.dependOn(steps.install);
-    if (b.args) |args| focus_cmd.addArgs(args);
-    steps.focus.dependOn(&focus_cmd.step);
+    const cli_cmd = b.addRunArtifact(cli_exe);
+    cli_cmd.step.dependOn(steps.install);
+    if (b.args) |args| cli_cmd.addArgs(args);
+    steps.cli.dependOn(&cli_cmd.step);
 }
 
 /// `zig-sidecar` benchmark tool — pure-Zig sidecar speaking SHM
@@ -1196,7 +1212,7 @@ fn build_ci(
         // knows no particular project.
         build_ci_step(b, step_ci, &.{
             "check",
-            "-Dproject=examples/ecommerce-ts/focus/project.generated.zig",
+            "-Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig",
         });
         build_ci_step(b, step_ci, &.{"tidy"});
         build_ci_script(b, step_ci, options.scripts, &.{"--help"}, options.zig_exe);
@@ -1276,7 +1292,7 @@ fn build_ci(
 
     if (default or all or mode == .clients) {
         // Example project integration test (Level 2: full handler logic).
-        // ci.zig builds the focus binary + symlinks it before running examples.
+        // ci.zig builds the CLI + symlinks it before running examples.
         build_ci_script(b, step_ci, options.scripts, &.{"ci"}, options.zig_exe);
         // A new user's path end to end: scaffold, compile the project's
         // own server, run it with the real sidecar.

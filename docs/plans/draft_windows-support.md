@@ -114,7 +114,7 @@ SHM may not be worth the complexity. Our Linux SHM advantage is 45K vs
 5. Runtime detection in `shm_client.ts`: add `"win32": "windows"` to
    `platformMap`
 
-### Phase 4: Focus CLI on Windows
+### Phase 4: The CLI on Windows
 
 **Unknowns:**
 - `std.Thread.spawn` works on Windows (Zig std supports it)
@@ -124,7 +124,7 @@ SHM may not be worth the complexity. Our Linux SHM advantage is 45K vs
 - File watcher: no `inotify`, no `kqueue`. Use `ReadDirectoryChangesW`
   or `FindFirstChangeNotification`. TB doesn't have a file watcher —
   this is our code, needs Windows implementation.
-- `.focus` file: same format, just path separators (`\` vs `/`)
+- `.tigerweb` file: same format, just path separators (`\` vs `/`)
 - `shm_open` readiness probe: already replaced with atomic signal
   (lesson from macOS). No Windows-specific fix needed.
 
@@ -132,8 +132,8 @@ SHM may not be worth the complexity. Our Linux SHM advantage is 45K vs
 
 1. Add `windows-latest` to CI matrix (test + clients)
 2. Cross-compile all binaries for Windows in `build_native_addon`
-3. Embed `x86_64-windows/shm.node` in focus binary
-4. Test `focus new`, `focus build`, `focus dev` on Windows CI
+3. Embed `x86_64-windows/shm.node` in the CLI binary
+4. Test `tiger-web new`, `tiger-web build`, `tiger-web dev` on Windows CI
 
 ## What we do NOT know yet
 
@@ -159,13 +159,13 @@ on real hardware first (lesson from macOS ETIMEDOUT).
 4. **Process management without signals.** The supervisor uses
    `SIGTERM` for graceful shutdown and `waitpid` for exit detection.
    Windows has `TerminateProcess` (not graceful) and
-   `WaitForSingleObject`. The `SidecarChild` in focus.zig needs a
+   `WaitForSingleObject`. The `SidecarChild` in cli.zig needs a
    Windows code path. TB's multiversion.zig shows the pattern (named
    pipes for handle passing).
 
 5. **WAL file locking.** Our WAL uses `posix.open` with `O_APPEND`.
    Windows file locking is mandatory (not advisory like POSIX). Two
-   `focus dev` sessions writing the same WAL might deadlock instead of
+   `tiger-web dev` sessions writing the same WAL might deadlock instead of
    corrupting silently. Might actually be better — but needs testing.
 
 ## Estimated effort
@@ -173,7 +173,7 @@ on real hardware first (lesson from macOS ETIMEDOUT).
 Phase 1 (IO + basic server): 1-2 days — mostly `cp` + surgical edits.
 Phase 2 (SHM or alternative): 1-2 days — decision + implementation.
 Phase 3 (native addon): half day — build.zig changes, TB has the pattern.
-Phase 4 (focus CLI): 1 day — file watcher + process management.
+Phase 4 (the CLI): 1 day — file watcher + process management.
 Phase 5 (CI): half day — add to matrix, fix whatever breaks.
 
 Total: ~4-5 days, front-loaded with `cp` from TB.

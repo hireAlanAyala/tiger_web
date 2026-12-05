@@ -163,7 +163,7 @@ const skip_dirs = [_][]const u8{
     "docs",
     "adapters",
     "addons",
-    ".focus",
+    ".tigerweb",
     ".tiger-web",
     // Zig toolchain — vendored stdlib, ~960 .zig files not ours.
     "zig",

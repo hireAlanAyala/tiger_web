@@ -1,18 +1,22 @@
-//! Focus CLI — single Zig binary for project scaffolding, build, and dev.
+//! The `tiger-web` CLI: the one program that is handed out. A single
+//! Zig binary for project scaffolding, build, and dev.
 //!
-//! Replaces the shell scripts (focus, focus-internal). All tooling
-//! centralized in Zig per TB's principle: "Bash is not cross platform,
-//! suffers from high accidental complexity, and is a second language."
+//! All tooling centralized in Zig per TB's principle: "Bash is not
+//! cross platform, suffers from high accidental complexity, and is a
+//! second language."
 //!
 //! Subcommands:
 //!   new --ts <name>    Scaffold a TypeScript project
 //!   build <path>       Scan annotations, generate dispatch, compile the server
 //!   dev <path>         Build + server + sidecar + watch + reload
+//!   start, trace, schema, benchmark
+//!                      The project's server's own commands, passed on
+//!                      to the server `build` left in the project
 //!
 //! The CLI holds no server. Every project gets its own, compiled from
 //! the framework source this binary carries plus the file the scanner
 //! writes for the project (docs/plans/project-compile.md). `build`
-//! leaves it at `focus/bin/tiger-web`; `dev` builds a second one with
+//! leaves it at `tigerweb/bin/tiger-web`; `dev` builds a second one with
 //! every check on and runs it as a child process.
 //!
 //! This file lives at the repository root because it embeds files from
@@ -38,7 +42,7 @@ const framework_source_id = @embedFile("framework_source_id");
 const git_commit: [40]u8 = @import("build_options").git_commit;
 
 /// What the scanner writes for a project and the compiler reads.
-const project_file_path = "focus/project.generated.zig";
+const project_file_path = "tigerweb/project.generated.zig";
 
 const CLIArgs = union(enum) {
     new: NewArgs,
@@ -47,9 +51,13 @@ const CLIArgs = union(enum) {
 
     pub const help =
         \\Usage:
-        \\  focus new --ts <name>                          Scaffold a TypeScript project
-        \\  focus build [--check] <path>                   Scan, generate dispatch, compile the server
-        \\  focus dev [--port=N] [--timeout=N] <path>      Build + server + sidecar + watch + reload
+        \\  tiger-web new --ts <name>                      Scaffold a TypeScript project
+        \\  tiger-web build [--check] <path>               Scan, generate, compile the server
+        \\  tiger-web dev [--port=N] [--timeout=N] <path>  Build + server + sidecar + watch + reload
+        \\
+        \\  In a project that has been built, the commands of its server
+        \\  (tigerweb/bin/tiger-web), which this program passes on to it:
+        \\  tiger-web start | trace | schema | benchmark   [their own arguments]
         \\
     ;
 };
@@ -65,7 +73,7 @@ const NewArgs = struct {
 
 const BuildArgs = struct {
     /// Fail if the build would add to the operation registry
-    /// (focus/operations.json). For CI: the registry assigns the numbers
+    /// (tigerweb/operations.json). For CI: the registry assigns the numbers
     /// stored in the write-ahead log, so a change to it must arrive as a
     /// committed, reviewed diff.
     check: bool = false,
@@ -111,6 +119,8 @@ pub fn main() !void {
     var args = try std.process.argsWithAllocator(gpa);
     defer args.deinit();
 
+    try server_forward(gpa);
+
     const cli = stdx.flags(&args, CLIArgs);
 
     switch (cli) {
@@ -121,7 +131,53 @@ pub fn main() !void {
 }
 
 // =============================================================
-// focus new
+// tiger-web start | trace | schema | benchmark
+// =============================================================
+
+/// The commands of a project's server (`src/main.zig`, `CLIArgs`).
+const server_commands = [_][]const u8{ "start", "trace", "schema", "benchmark" };
+
+/// If the command is one of the server's, become the project's server.
+///
+/// This program holds no server, so it cannot run these itself. It
+/// replaces itself with the server `build` left in the project
+/// (`exec`, not a child process: nothing stays in between to pass
+/// signals and exit codes through). The arguments go on unchanged, so
+/// `tiger-web start ...` is one command line in a project directory
+/// and on the machine the server is copied to.
+///
+/// Returns when the command is this program's own.
+fn server_forward(gpa: std.mem.Allocator) !void {
+    const argv = try std.process.argsAlloc(gpa);
+    defer std.process.argsFree(gpa, argv);
+
+    if (argv.len < 2) return;
+    for (server_commands) |command| {
+        if (std.mem.eql(u8, argv[1], command)) break;
+    } else return;
+
+    std.fs.cwd().access(server_release_path, .{}) catch {
+        stderr.print(
+            "error: no server at {s}: '{s}' is a command of this project's server.\n" ++
+                "Build it first, from the project's directory: tiger-web build <handlers path>\n",
+            .{ server_release_path, argv[1] },
+        ) catch {};
+        std.process.exit(1);
+    };
+
+    const server_argv = try gpa.alloc([]const u8, argv.len);
+    defer gpa.free(server_argv);
+
+    server_argv[0] = server_release_path;
+    for (argv[1..], server_argv[1..]) |argument, *target| target.* = argument;
+
+    const err = std.process.execv(gpa, server_argv);
+    stderr.print("error: could not run {s}: {}\n", .{ server_release_path, err }) catch {};
+    std.process.exit(1);
+}
+
+// =============================================================
+// tiger-web new
 // =============================================================
 
 fn cmd_new(args: NewArgs) !void {
@@ -145,7 +201,7 @@ fn cmd_new(args: NewArgs) !void {
     // Write template files. No framework code — that lives in the "tigerweb-node" npm package.
     const templates = .{
         .{ "schema.sql", @embedFile("templates/ts/schema.sql") },
-        .{ ".focus", @embedFile("templates/ts/dot-focus") },
+        .{ ".tigerweb", @embedFile("templates/ts/dot-tigerweb") },
         .{ ".gitignore", @embedFile("templates/ts/dot-gitignore") },
         .{ "package.json", @embedFile("templates/ts/package.json") },
         .{ "tsconfig.json", @embedFile("templates/ts/tsconfig.json") },
@@ -155,7 +211,7 @@ fn cmd_new(args: NewArgs) !void {
 
     const dir = try std.fs.cwd().openDir(name, .{});
     dir.makeDir("src") catch {};
-    // focus/ directory is created by `focus build` for generated output only.
+    // tigerweb/ directory is created by `tiger-web build` for generated output only.
 
     inline for (templates) |t| {
         const path = t[0];
@@ -175,22 +231,22 @@ fn cmd_new(args: NewArgs) !void {
         \\
         \\  Next steps:
         \\    cd {s}
-        \\    focus dev src/
+        \\    tiger-web dev src/
         \\
         \\
     , .{ name, name });
 }
 
 // =============================================================
-// focus build
+// tiger-web build
 // =============================================================
 
 /// The server a user ships: optimized, cheap assertions on.
-const server_release_path = "focus/bin/tiger-web";
+const server_release_path = "tigerweb/bin/tiger-web";
 /// The server `dev` runs: Debug, so the expensive checks are on too and
 /// a rebuild takes seconds. Kept apart so that `dev` never replaces
 /// the one that ships.
-const server_dev_path = "focus/dev/bin/tiger-web";
+const server_dev_path = "tigerweb/dev/bin/tiger-web";
 
 fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     const stdout = std.io.getStdOut().writer();
@@ -213,15 +269,15 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
 
     const allocator = arena.allocator();
 
-    // Read and parse .focus file.
-    const dot_focus = read_dot_focus(allocator) orelse std.process.exit(1);
-    const build_hook = parse_hook(dot_focus, "build") orelse {
-        stderr.print("error: .focus file missing 'build' hook\n", .{}) catch {};
+    // Read and parse .tigerweb file.
+    const dot_tigerweb = read_dot_tigerweb(allocator) orelse std.process.exit(1);
+    const build_hook = parse_hook(dot_tigerweb, "build") orelse {
+        stderr.print("error: .tigerweb file missing 'build' hook\n", .{}) catch {};
         std.process.exit(1);
     };
 
-    // Ensure focus/ directory exists for generated output.
-    std.fs.cwd().makeDir("focus") catch |err| switch (err) {
+    // Ensure tigerweb/ directory exists for generated output.
+    std.fs.cwd().makeDir("tigerweb") catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -229,13 +285,13 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
     // Step 1: Run the annotation scanner (linked in-process — no subprocess).
     try scanner.scan(allocator, .{
         .scan_dir = path,
-        .manifest_path = "focus/manifest.json",
-        .registry_path = "focus/operations.json",
+        .manifest_path = "tigerweb/manifest.json",
+        .registry_path = "tigerweb/operations.json",
         .registry_check = registry_check,
         .project_zig_path = project_file_path,
     });
 
-    // Step 2: Run the user's build hook (from .focus file).
+    // Step 2: Run the user's build hook (from .tigerweb file).
     try run_cmd(allocator, &.{ "sh", "-c", build_hook });
 }
 
@@ -262,8 +318,8 @@ fn server_compile(gpa: std.mem.Allocator, optimize: toolchain.Optimize) !void {
         framework_source_id,
     );
     const prefix = switch (optimize) {
-        .ReleaseSafe => "focus",
-        .Debug => "focus/dev",
+        .ReleaseSafe => "tigerweb",
+        .Debug => "tigerweb/dev",
     };
     try std.fs.cwd().makePath(prefix);
     try toolchain.server_build(arena, .{
@@ -278,7 +334,7 @@ fn server_compile(gpa: std.mem.Allocator, optimize: toolchain.Optimize) !void {
 }
 
 // =============================================================
-// focus dev
+// tiger-web dev
 // =============================================================
 
 fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
@@ -292,7 +348,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
         null;
 
     const hooks = try read_dev_hooks(gpa);
-    defer gpa.free(hooks.dot_focus);
+    defer gpa.free(hooks.dot_tigerweb);
 
     try project_generate(gpa, path, false);
     try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
@@ -322,7 +378,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
 
     try stdout.print(
         \\
-        \\  {s}Focus running on http://localhost:{d}{s}
+        \\  {s}Tiger Web running on http://localhost:{d}{s}
         \\  Watching {s} for changes...
         \\
         \\
@@ -331,25 +387,25 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     try dev_watch_loop(gpa, path, deadline, &dev);
 }
 
-/// Hooks read from .focus — the three fields cmd_dev needs, parsed once.
+/// Hooks read from .tigerweb — the three fields cmd_dev needs, parsed once.
 const DevHooks = struct {
-    dot_focus: []u8, // owned by caller; holds the backing storage
+    dot_tigerweb: []u8, // owned by caller; holds the backing storage
     start_hook: []const u8,
     db_name: []const u8,
 };
 
 fn read_dev_hooks(gpa: std.mem.Allocator) !DevHooks {
-    const dot_focus = std.fs.cwd().readFileAlloc(gpa, ".focus", 4096) catch {
-        stderr.print("error: no .focus file — run 'focus new' first\n", .{}) catch {};
+    const dot_tigerweb = std.fs.cwd().readFileAlloc(gpa, ".tigerweb", 4096) catch {
+        stderr.print("error: no .tigerweb file — run 'tiger-web new' first\n", .{}) catch {};
         std.process.exit(1);
     };
-    const start_hook = parse_hook(dot_focus, "start") orelse {
-        gpa.free(dot_focus);
-        stderr.print("error: .focus file missing 'start' hook\n", .{}) catch {};
+    const start_hook = parse_hook(dot_tigerweb, "start") orelse {
+        gpa.free(dot_tigerweb);
+        stderr.print("error: .tigerweb file missing 'start' hook\n", .{}) catch {};
         std.process.exit(1);
     };
-    const db_name = parse_hook(dot_focus, "db") orelse "tiger_web.db";
-    return .{ .dot_focus = dot_focus, .start_hook = start_hook, .db_name = db_name };
+    const db_name = parse_hook(dot_tigerweb, "db") orelse "tiger_web.db";
+    return .{ .dot_tigerweb = dot_tigerweb, .start_hook = start_hook, .db_name = db_name };
 }
 
 /// Apply schema.sql with the project's own server binary: the schema
@@ -466,7 +522,7 @@ const ServerChild = struct {
         // Named for this process, so two `dev` sessions never share one.
         const sock = std.fmt.bufPrint(
             &server.sock_path_buf,
-            "/tmp/focus-dev-{d}.sock",
+            "/tmp/tigerweb-dev-{d}.sock",
             .{std.c.getpid()},
         ) catch unreachable;
         server.sock_path_len = @intCast(sock.len);
@@ -613,7 +669,7 @@ fn dev_watch_loop(
             if (new_schema_mtime != schema_mtime and new_schema_mtime != 0) {
                 schema_mtime = new_schema_mtime;
                 try stdout.print(
-                    "{s}[watch]{s}   schema.sql changed — restart focus dev to apply\n",
+                    "{s}[watch]{s}   schema.sql changed — restart tiger-web dev to apply\n",
                     .{ color("\x1b[33m"), color("\x1b[0m") },
                 );
             }
@@ -685,14 +741,14 @@ fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Rel
 }
 
 // =============================================================
-// .focus file parsing
+// .tigerweb file parsing
 // =============================================================
 
-/// Read .focus file from cwd. Returns null and prints error on failure.
-fn read_dot_focus(allocator: std.mem.Allocator) ?[]const u8 {
-    return std.fs.cwd().readFileAlloc(allocator, ".focus", 4096) catch {
+/// Read .tigerweb file from cwd. Returns null and prints error on failure.
+fn read_dot_tigerweb(allocator: std.mem.Allocator) ?[]const u8 {
+    return std.fs.cwd().readFileAlloc(allocator, ".tigerweb", 4096) catch {
         stderr.print(
-            "error: no .focus file — run 'focus new' or create one with:\n" ++
+            "error: no .tigerweb file — run 'tiger-web new' or create one with:\n" ++
                 "  build = <your build command>\n" ++
                 "  start = <your sidecar command>\n",
             .{},
@@ -701,7 +757,7 @@ fn read_dot_focus(allocator: std.mem.Allocator) ?[]const u8 {
     };
 }
 
-/// Parse a hook value from .focus file content.
+/// Parse a hook value from .tigerweb file content.
 /// Format: "key = value" (one per line). Lines starting with # are comments.
 /// Trailing whitespace stripped. Key matching is exact (won't match "builder" for "build").
 fn parse_hook(content: []const u8, key: []const u8) ?[]const u8 {
@@ -736,7 +792,7 @@ fn parse_hook(content: []const u8, key: []const u8) ?[]const u8 {
 }
 
 // =============================================================
-// Package extraction — binary bundles the focus TS package
+// Package extraction — binary bundles the TS package
 // =============================================================
 
 /// Comptime platform name for selecting the correct native addon binary.
@@ -792,7 +848,7 @@ const package_files = .{
     },
 };
 
-/// Extract the embedded focus package to node_modules/tigerweb-node/ if missing or stale.
+/// Extract the embedded package to node_modules/tigerweb-node/ if missing or stale.
 /// Called at the start of cmd_build — before codegen needs the package.
 fn ensure_package() void {
     const cwd = std.fs.cwd();
@@ -837,10 +893,6 @@ fn ensure_package() void {
     cwd.makePath("node_modules/.bin") catch {};
     cwd.deleteFile("node_modules/.bin/tigerweb-codegen") catch {};
     cwd.deleteFile("node_modules/.bin/tigerweb-sidecar") catch {};
-    // Also clean up old focus-* symlinks left from before the rename to
-    // tigerweb-* (drop after a few releases when no users have stale dirs).
-    cwd.deleteFile("node_modules/.bin/focus-codegen") catch {};
-    cwd.deleteFile("node_modules/.bin/focus-sidecar") catch {};
     cwd.symLink(
         "../tigerweb-node/src/bin/tigerweb-codegen.ts",
         "node_modules/.bin/tigerweb-codegen",

@@ -1,3 +1,0 @@
-# Focus project hooks.
-build = npx tigerweb-codegen focus/manifest.json focus/handlers.generated.ts focus/operations.json focus/operations.ts
-start = npx tigerweb-sidecar $SHM $SOCK

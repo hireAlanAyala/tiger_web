@@ -1,4 +1,4 @@
-// Focus codegen — reads the annotation manifest from the scanner,
+// Tiger Web codegen — reads the annotation manifest from the scanner,
 // extracts handler module info, and generates handlers.generated.ts.
 //
 // Library function — called by bin/tigerweb-codegen.ts.
@@ -242,7 +242,6 @@ writeFileSync(outputPath, out);
 console.log(`Generated: ${outputPath}`);
 
 // Generate operations.ts as a separate file (if output path given).
-// This replaces the inline node -e in focus-internal.
 if (opsOutputPath && Object.keys(opsJson).length > 0) {
   const opNames = Object.keys(opsJson).filter(k => k !== "root");
   const opUnion = opNames.length > 0

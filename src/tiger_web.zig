@@ -1,8 +1,8 @@
 //! tiger-web public module root.
 //!
 //! Mirrors TigerBeetle's `src/vsr.zig` pattern: a single module file
-//! that re-exports the public API surface. Other binaries (the focus
-//! codegen CLI at root) import via `@import("tiger_web").X` rather
+//! that re-exports the public API surface. Other binaries (the
+//! CLI at root) import via `@import("tiger_web").X` rather
 //! than reaching into individual files via relative paths.
 //!
 //! TB's `src/vsr.zig` line 7: *"vsr.zig is the root of a zig package,

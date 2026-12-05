@@ -276,7 +276,7 @@ pub fn StateMachineWithType(comptime StorageParam: type) type {
     return state_machine.StateMachineType(StorageParam);
 }
 
-/// Build option: number of sidecar connections (1 for `main` / `focus`,
+/// Build option: number of sidecar connections (1 for `main` and a user's build,
 /// 2 for `sidecar-sim`'s primary+standby tests). Sizes the per-process
 /// channel array; whether any of those channels are actually paired at
 /// runtime is governed by `Server.sidecar_bus_wired` (see `wire_sidecar`).

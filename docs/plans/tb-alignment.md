@@ -103,7 +103,7 @@ designed.
 ### 7a. Untrack native-addon binaries; CI rebuilds on every run ✅ DONE (2026-04-27)
 
 Shipped as commit `d83003d`. Moved
-`packages/ts/native/dist/**/shm.node` into `.gitignore`. `focus_exe.step.dependOn(native_addon_step)`
+`packages/ts/native/dist/**/shm.node` into `.gitignore`. `cli_exe.step.dependOn(native_addon_step)`
 in `build.zig` already auto-rebuilds; verified by `rm -rf
 packages/ts/native/dist/` followed by `zig build` reproducing all
 four platform addons from source. Source-to-binary drift is now

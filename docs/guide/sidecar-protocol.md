@@ -32,7 +32,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 
 - `version` is `protocol_version` (3).
 - `registry_checksum` identifies the operation registry
-  (`focus/operations.json`) the sidecar was built from. Operations
+  (`tigerweb/operations.json`) the sidecar was built from. Operations
   cross the wire as `u8` values, so a sidecar built from a different
   registry than the server binary would have every operation misread.
 

@@ -6,12 +6,12 @@ import { createRequire } from "node:module";
 
 // Native addon must use require — Node.js doesn't support import for .node files.
 // Platform detection follows TigerBeetle's index.ts pattern:
-// focus binary extracts to native/shm.node (flat path), npm distribution
+// The tiger-web CLI extracts to native/shm.node (flat path), npm distribution
 // uses native/dist/{arch}-{os}/shm.node (platform subdirectory).
 const require_ = createRequire(import.meta.url);
 const shmAddon = (() => {
   try {
-    // Focus binary extracts the correct platform binary to this flat path.
+    // The CLI extracts the correct platform binary to this flat path.
     return require_("../native/shm.node");
   } catch {
     // npm distribution: platform-specific subdirectory.

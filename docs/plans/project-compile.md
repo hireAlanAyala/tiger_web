@@ -883,9 +883,10 @@ ships that a later step is known to replace.
       `schema.sql` and then starts a server that still holds the
       shop's schema, which treats that database as fresh (its
       `user_version` is 0) and creates the same tables again.
-    - `tiger-web schema apply <file> --db=<path>` (the order the help
-      text gives) is refused; only `schema --db=<path> apply <file>`
-      works.
+    - [x] `tiger-web schema apply <file> --db=<path>` (the order the
+      help text gave) is refused; only `schema --db=<path> apply
+      <file>` works: options come before positional arguments in
+      every command. The help text now gives that order (step 8).
 - [x] **6. The CLI drives the compiler.** Compiler download and cache,
   embedded framework source, `build` = scan + compile, `dev` runs the
   built server as a child. **Deleted:** the server thread inside the
@@ -1005,15 +1006,37 @@ ships that a later step is known to replace.
       (`sidecar_count_default`), so only `-Dsidecar-count` above one
       in the repository reaches it. To decide with the hot-standby
       work: slots owned per sidecar, or one region per sidecar.
-- [ ] **8. Names (Phase 3 of `runtime-topology.md`).** One distributed
+- [x] **8. Names (Phase 3 of `runtime-topology.md`).** One distributed
   binary, `tiger-web`, with `new`, `build`, `dev` beside `start`,
-  `trace`, `schema`, `benchmark`. `.focus` becomes `.tigerweb`,
-  `focus/` becomes `tigerweb/`, `templates/ts/dot-focus` becomes
-  `dot-tigerweb`; the example, `src/tidy.zig:1573-1577`,
-  `src/scripts/ci.zig`, `CLAUDE.md`, and item 18 of `todo.md` follow.
-  **Deletes** the `focus` build target. Note the goal's wording
-  changes: one binary is *distributed*; each project also has the
-  server it built.
+  `trace`, `schema`, `benchmark`. `.focus` became `.tigerweb`,
+  `focus/` became `tigerweb/`, `templates/ts/dot-focus` became
+  `dot-tigerweb`; the example, `src/tidy.zig`, `src/scripts/ci.zig`,
+  `CLAUDE.md`, and item 18 of `todo.md` followed. The name is gone
+  from the code; what is left is history (`runtime-topology.md`, the
+  changelog, the context of one decision record, earlier notes in
+  this plan).
+  - **How the one binary has the server's commands.** The CLI holds
+    no server, so `start`, `trace`, `schema` and `benchmark` are
+    passed on: the CLI replaces itself (`exec`) with the server the
+    project built, `tigerweb/bin/tiger-web`, arguments unchanged.
+    `tiger-web start ...` is then the same command line in a project
+    directory and on the machine the server is copied to. Before a
+    build it says which command to run first. Held by a test in
+    `zig build test-project`.
+  - **The `focus` build target is renamed, not deleted** (`zig build
+    cli`). The first plan folded the CLI into `src/main.zig`. With a
+    server per project that cannot be: the CLI carries the source
+    servers are built from. So the repository builds two programs of
+    one name: `zig-out/bin/tiger-web`, the reference app's server,
+    which every test, benchmark and script here runs, and
+    `zig-out/dist/tiger-web`, the CLI that is handed out.
+  - Nothing migrates an existing project's `.focus` and `focus/`:
+    there has been no release, so there is none outside this
+    repository.
+  - Found on the way: the server's help text gave the `schema`
+    arguments in an order its parser refuses (see step 5's list);
+    corrected. The `Dockerfile` now says it does not work yet, and
+    points at step 10.
 - [x] **9. Dev rebuilds on a changed project file** (section 5).
   Implemented with step 6 (`dev_reload` in `cli.zig`): after a rescan
   the project file is compared byte for byte; the same means restart

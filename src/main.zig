@@ -482,7 +482,7 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
 /// is the first thing the server writes to stdout, and it is written
 /// once the server is listening and, if it has a sidecar, the shared
 /// memory the sidecar attaches to exists. Whoever started the server
-/// (`focus dev`, the benchmark and integration harnesses) waits for it.
+/// (`tiger-web dev`, the benchmark and integration harnesses) waits for it.
 ///
 /// TB prints its port only when asked for port 0, since that is the
 /// only time its tests cannot know it. Ours is printed always: the dev
@@ -758,7 +758,7 @@ const Command = union(enum) {
         \\Usage:
         \\  tiger-web start     [options] [-- sidecar-command...]
         \\  tiger-web trace     --max=<size> :<port>
-        \\  tiger-web schema    apply <file.sql> [--db=<path>]
+        \\  tiger-web schema    [--db=<path>] apply <file.sql>
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:

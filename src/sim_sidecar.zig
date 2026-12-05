@@ -6,8 +6,8 @@
 //! RESULT frames (operation + status + writes + html), injects via SimIO.
 //! Hardcoded responses — tests the framework pipeline, not handler logic.
 //!
-//! This binary's project is the TypeScript example's, as `focus build`
-//! wrote it (`examples/ecommerce-ts/focus/project.generated.zig`): the
+//! This binary's project is the TypeScript example's, as `tiger-web build`
+//! wrote it (`examples/ecommerce-ts/tigerweb/project.generated.zig`): the
 //! server under test is the one a TypeScript user gets. The project
 //! has no native handlers, so the server's ordinary per-operation fork
 //! sends every request to the sidecar. Its tables come from the

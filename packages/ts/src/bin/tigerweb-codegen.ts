@@ -2,7 +2,7 @@
 // tigerweb-codegen — reads scanner manifest and generates handler dispatch code.
 //
 // Usage: tigerweb-codegen <manifest.json> <output.ts> [operations.json] [operations.ts]
-// Called by the .focus build hook.
+// Called by the .tigerweb build hook.
 
 import { runCodegen } from "../codegen.ts";
 

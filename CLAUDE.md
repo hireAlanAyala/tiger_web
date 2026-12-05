@@ -82,8 +82,11 @@ npm install                 # one-time: install TS dependencies
 
 # --- Sidecar development (TypeScript handlers) ---
 cd examples/ecommerce-ts && npm install  # one-time: install example dependencies
-npm run build               # codegen + scan annotations + generate dispatch
-npm run dev                 # start sidecar + server on port 3000
+npm run build               # tiger-web build: scan, generate dispatch, compile the project's server
+npm run dev                 # tiger-web dev: server + sidecar + watch + reload
+
+# --- The CLI (what a user is handed; in this repository it is zig-out/dist/tiger-web) ---
+./zig/zig build cli -- new --ts /path/to/project   # scaffold a project
 
 # --- Runtime commands (tiger-web binary) ---
 #
@@ -100,7 +103,7 @@ npm run dev                 # start sidecar + server on port 3000
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
-./zig/zig build check -Dproject=examples/ecommerce-ts/focus/project.generated.zig  # the server for another project
+./zig/zig build check -Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
 ./zig/zig build fuzz -- state_machine              # random seed
 ./zig/zig build fuzz -- state_machine 12345        # specific seed
@@ -217,7 +220,7 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 | `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
-| `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.focus` start hook |
+| `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
 | `src/generated/types.generated.ts` | Hand-written TS SDK (handler types + enum mappings) |
 | `src/generated/serde.ts` | Hand-written TS binary row reader + param writer |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
@@ -257,7 +260,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 
 The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `src/project.zig` is the shop's root file; `src/app.zig` gives its generated names the framework's types. The shop is compiled as a module of its own, `project` (`project_add` in `build.zig`). Its files name the framework only as `@import("host").tiger_web` (the root file of whichever binary it is compiled into, which declares `tiger_web`), and everything else names the shop only as `@import("project")`. No file of one side imports a file of the other by path: a file cannot be in two modules. The one exception is the unit-test binary, where the shop's files are in the root module so that their tests run. It doubles as the reference for benchmarks and simulation tests.
 
-`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `focus build` into its own `focus/` directory — it does not touch `src/generated/` — and `focus build` compiles its own server there (`focus/bin/tiger-web`, not committed).
+`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `tiger-web build` into its own `tigerweb/` directory — it does not touch `src/generated/` — and `tiger-web build` compiles its own server there (`tigerweb/bin/tiger-web`, not committed).
 
 Both handler sets implement the same operations and render the same HTML shapes. Keep them in sync when adding operations.
 
@@ -304,7 +307,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
 | `src/sim_io.zig` | Simulated IO — deterministic replacement for the real epoll-based IO, shared with sim_sidecar |
-| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/focus/project.generated.zig`), not the shop: no native handlers, so every request goes to the simulated sidecar |
+| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: no native handlers, so every request goes to the simulated sidecar |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 | `src/worker_integration_test.zig` | Worker integration — exercises full dispatch → completion lifecycle |
@@ -342,7 +345,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | File | Role |
 |---|---|
 | `src/shell.zig` | In-process sh+coreutils combo — exec, exec_stdout, spawn_server_read_port |
-| `cli.zig` | The `focus` CLI (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `focus/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own |
+| `cli.zig` | The `tiger-web` CLI, the program that is handed out (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `tigerweb/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own: `start`, `trace`, `schema`, `benchmark` are passed on (`exec`) to the server the project built. Installed as `zig-out/dist/tiger-web`; `zig-out/bin/tiger-web` is the reference app's server |
 | `build_project.zig` | Builds one project's server. Imported by `build.zig` for every server build, and run as the build file on a user's machine by the CLI |
 | `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |

@@ -2,7 +2,7 @@
 // tigerweb-sidecar — loads generated handler registry and starts the SHM sidecar.
 //
 // Usage: tigerweb-sidecar <shm-name> <socket-path>
-// Called by the .focus start hook: start = npx tigerweb-sidecar $SHM $SOCK
+// Called by the .tigerweb start hook: start = npx tigerweb-sidecar $SHM $SOCK
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
@@ -16,7 +16,7 @@ if (!shmName) {
 }
 
 // Load the user's generated handler registry.
-const genPath = resolve(process.cwd(), "focus/handlers.generated.ts");
+const genPath = resolve(process.cwd(), "tigerweb/handlers.generated.ts");
 
 try {
   const gen = await import(genPath);
@@ -30,7 +30,7 @@ try {
   });
 } catch (e: any) {
   if (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND") {
-    console.error(`error: ${genPath} not found — run 'focus build' first`);
+    console.error(`error: ${genPath} not found — run 'tiger-web build' first`);
   } else {
     console.error(`error: failed to load handlers: ${e.message}`);
   }

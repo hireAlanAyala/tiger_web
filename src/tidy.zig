@@ -555,7 +555,7 @@ test tidy_banned {
 }
 
 /// Tiger-web addition: codegen output, wherever it lands. The framework's
-/// own is under `src/generated/`; a project's is in its `focus/`
+/// own is under `src/generated/`; a project's is in its `tigerweb/`
 /// directory, named `*.generated.zig`.
 fn path_is_generated(path: []const u8) bool {
     return std.mem.indexOf(u8, path, "/generated/") != null or
@@ -1468,7 +1468,7 @@ const DeadFilesDetector = struct {
     fn is_entry_point(file: FileName) bool {
         // Tiger-web entry points. Departs from TB's list — we don't
         // ship multiversion/jni/node bindings, but we do have:
-        //   - cli.zig at repo root (CLI shell — focus subcommands)
+        //   - cli.zig at repo root (the tiger-web CLI: new, build, dev)
         //   - tiger_web.zig vsr-style module hub (re-export only)
         //   - sim.zig / sim_sidecar.zig / fuzz_tests.zig (test entry points
         //     run via `zig build test`, not @import'd)
@@ -1680,11 +1680,11 @@ test "tidy extensions" {
         .{"Dockerfile"},
         .{".dockerignore"},
         // Per-example dot-files (intentional, no extension shape).
-        .{".focus"},
+        .{".tigerweb"},
         .{".nvmrc"},
         // Templates ship dot-prefixed files as `dot-X` to avoid
         // gitignore picking them up; renamed to `.X` on scaffold.
-        .{"dot-focus"},
+        .{"dot-tigerweb"},
         .{"dot-gitignore"},
     });
 
@@ -1724,7 +1724,7 @@ test "tidy extensions" {
 }
 
 /// Tiger-web addition: every file of the TypeScript package is embedded
-/// in the CLI. `focus` writes the package into a project's node_modules
+/// in the CLI. It writes the package into a project's node_modules
 /// from a list in `cli.zig`; a file missing from the list is missing in
 /// every new project, where the sidecar then fails to start. That
 /// happened to `route_request.ts` (added in 0739b67, found 2026-12-04),
