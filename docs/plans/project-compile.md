@@ -447,11 +447,29 @@ ships that a later step is known to replace.
   - Found while writing it: `focus dev` leaves `/tmp/focus-dev-<pid>.sock`
     and `/dev/shm/tiger-<pid>*` behind on a clean SIGTERM. Fix in step 6
     and assert it here.
-- [ ] **2. Scanner stops knowing the demo.** Valid operations come from
-  the scan and the registry. `is_mutation` is derived from each
-  `[handle]`; a test asserts the derived answer for `src/handlers/`
-  equals today's hand-written list before that list is deleted.
-  Registry hardening from section 6.
+- [x] **2. Scanner stops knowing the demo.** Valid operations come from
+  the scan and the registry; the scanner no longer imports the demo's
+  `Operation`. Registry hardening from section 6: an unreadable or
+  inconsistent registry is an error, new operations are numbered in
+  name order, the 256th is an error, `focus build --check` fails when
+  the registry would change, and the scaffold's `.gitignore` keeps the
+  registry and ignores the generated files.
+  - `is_mutation` is derived: an operation is a read only when its
+    `[handle]` body names neither `db` nor `worker` (a Zig `_ = db;`
+    discard does not count). No handler in the scan, or a `[worker]`
+    phase, means write. The server refuses writes or dispatches
+    returned for a read operation, so a wrong "read" cannot apply
+    writes outside a transaction and the log.
+  - The derived answer does **not** equal the old hand-written list,
+    as this plan first assumed. `request_login_code` and
+    `verify_login_code` were listed as writes, but their Zig handlers
+    are stubs that write nothing; they are now reads in the reference
+    app. `src/message.zig` pins the derived list by hand.
+  - Until step 5 the TypeScript example still runs against the
+    reference app's operation list. Its login handlers do write, so
+    under `focus dev` those two requests are now refused. They work
+    again when the example is compiled as its own project.
+  - The scanner still imports the demo's `Status` (step 3).
 - [ ] **3. Scanner emits the whole project file.** Status list, routes
   for every language, query table sized by the registry, worker list,
   native import table, an explicit compile-time budget for the route

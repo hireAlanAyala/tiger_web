@@ -42,7 +42,7 @@ const CLIArgs = union(enum) {
     pub const help =
         \\Usage:
         \\  focus new --ts <name>                          Scaffold a TypeScript project
-        \\  focus build <path>                             Scan annotations + generate dispatch
+        \\  focus build [--check] <path>                   Scan annotations + generate dispatch
         \\  focus dev [--port=N] [--timeout=N] <path>      Build + server + sidecar + watch + reload
         \\
     ;
@@ -58,6 +58,11 @@ const NewArgs = struct {
 };
 
 const BuildArgs = struct {
+    /// Fail if the build would add to the operation registry
+    /// (focus/operations.json). For CI: the registry assigns the numbers
+    /// stored in the write-ahead log, so a change to it must arrive as a
+    /// committed, reviewed diff.
+    check: bool = false,
     /// Positional: handler source path
     @"--": void,
     path: []const u8,
@@ -206,6 +211,7 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
         .scan_dir = path,
         .manifest_path = "focus/manifest.json",
         .registry_path = "focus/operations.json",
+        .registry_check = args.check,
         .operations_zig_path = "focus/operations.generated.zig",
         .routes_zig_path = "focus/routes.generated.zig",
     });

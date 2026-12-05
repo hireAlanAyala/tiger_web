@@ -38,22 +38,43 @@ pub const Operation = enum(u8) {
     list_items = 28,
     create_item = 29,
 
+    /// Derived by the scanner from each [handle]: an operation is a
+    /// read only when its handler cannot write or dispatch. An
+    /// operation with no handler in the scan is a write.
     pub fn is_mutation(op: Operation) bool {
         return switch (op) {
             .root,
-            .page_load_dashboard,
-            .page_load_login,
-            .logout,
-            .list_products,
-            .list_collections,
-            .list_orders,
             .get_product,
-            .get_collection,
-            .get_order,
+            .list_products,
             .get_product_inventory,
+            .get_collection,
+            .list_collections,
+            .get_order,
+            .list_orders,
             .search_products,
+            .page_load_dashboard,
+            .request_login_code,
+            .verify_login_code,
+            .logout,
+            .page_load_login,
             => false,
-            else => true,
+            .create_product,
+            .update_product,
+            .delete_product,
+            .create_collection,
+            .delete_collection,
+            .add_collection_member,
+            .remove_collection_member,
+            .transfer_inventory,
+            .create_order,
+            .complete_order,
+            .cancel_order,
+            .charge_payment,
+            .process_image,
+            .send_order_email,
+            .list_items,
+            .create_item,
+            => true,
         };
     }
 

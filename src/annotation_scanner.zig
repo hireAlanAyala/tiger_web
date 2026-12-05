@@ -52,8 +52,6 @@ const assert = std.debug.assert;
 const message = @import("message.zig");
 const protocol = @import("protocol.zig");
 
-const Operation = message.Operation;
-
 /// Phases the scanner recognizes.
 const Phase = enum {
     translate,
@@ -128,6 +126,9 @@ const ParamSpec = struct {
 };
 
 /// A registered annotation with its source location.
+/// A scanned source file, kept for the passes that read handler bodies.
+const FileRecord = struct { path: []const u8, content: []const u8 };
+
 const Annotation = struct {
     phase: Phase,
     operation: []const u8,
@@ -403,21 +404,6 @@ fn user_phase_name(phase: Phase) []const u8 {
         .render => "render",
         .worker => "worker",
     };
-}
-
-/// All valid operation names, known at comptime from the Operation enum.
-const valid_operations = blk: {
-    const fields = @typeInfo(Operation).@"enum".fields;
-    var names: [fields.len][]const u8 = undefined;
-    for (fields, 0..) |f, i| names[i] = f.name;
-    break :blk names;
-};
-
-fn is_valid_operation(name: []const u8) bool {
-    for (valid_operations) |op| {
-        if (std.mem.eql(u8, op, name)) return true;
-    }
-    return false;
 }
 
 // =====================================================================
@@ -821,21 +807,13 @@ fn scan_file_content(
                     // [handle] without function body = read-only, register it.
                     // Other phases without a body are warnings/errors.
                     if (ann.phase == .execute) {
-                        if (!is_valid_operation(ann.operation)) {
-                            try stderr.print(
-                                "error: {s}:{d}: unknown operation '.{s}'\n",
-                                .{ path, ann.line, ann.operation },
-                            );
-                            errors += 1;
-                        } else {
-                            try annotations.append(.{
-                                .phase = ann.phase,
-                                .operation = try allocator.dupe(u8, ann.operation),
-                                .file = try allocator.dupe(u8, path),
-                                .line = ann.line,
-                                .has_body = false,
-                            });
-                        }
+                        try annotations.append(.{
+                            .phase = ann.phase,
+                            .operation = try allocator.dupe(u8, ann.operation),
+                            .file = try allocator.dupe(u8, path),
+                            .line = ann.line,
+                            .has_body = false,
+                        });
                     } else if (next_ann == null) {
                         try stderr.print(
                             "warning: {s}:{d}: annotation followed by comment, skipping\n",
@@ -907,15 +885,13 @@ fn scan_file_content(
     // Handle annotation at EOF.
     if (prev_annotation) |ann| {
         if (ann.phase == .execute) {
-            if (is_valid_operation(ann.operation)) {
-                try annotations.append(.{
-                    .phase = ann.phase,
-                    .operation = try allocator.dupe(u8, ann.operation),
-                    .file = try allocator.dupe(u8, path),
-                    .line = ann.line,
-                    .has_body = false,
-                });
-            }
+            try annotations.append(.{
+                .phase = ann.phase,
+                .operation = try allocator.dupe(u8, ann.operation),
+                .file = try allocator.dupe(u8, path),
+                .line = ann.line,
+                .has_body = false,
+            });
         } else {
             try stderr.print(
                 "warning: {s}:{d}: annotation at end of file, no code follows\n",
@@ -939,6 +915,9 @@ pub const ScanOptions = struct {
     prefetch_zig_path: ?[]const u8 = null,
     operations_zig_path: ?[]const u8 = null,
     registry_path: ?[]const u8 = null,
+    /// Fail instead of writing when the scan would add to the registry.
+    /// For CI: a registry change must arrive as a reviewed diff.
+    registry_check: bool = false,
 };
 
 pub fn main() !void {
@@ -969,6 +948,8 @@ pub fn main() !void {
             opts.operations_zig_path = arg[17..];
         } else if (std.mem.startsWith(u8, arg, "--registry=")) {
             opts.registry_path = arg[11..];
+        } else if (std.mem.eql(u8, arg, "--registry-check")) {
+            opts.registry_check = true;
         }
     }
 
@@ -990,7 +971,6 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     defer annotations.deinit();
 
     // File records — kept alive in the arena for status extraction pass.
-    const FileRecord = struct { path: []const u8, content: []const u8 };
     var files = std.ArrayList(FileRecord).init(allocator);
     defer files.deinit();
 
@@ -1407,15 +1387,42 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     try stdout.print("OK: {d} annotations in {s}/\n", .{ annotations.items.len, scan_dir });
 
-    // Generate operations enum from registry + discovered annotations.
-    if (operations_zig_path != null or registry_path != null) {
-        try generate_operations(
+    // The project's operations: the saved registry plus anything new in
+    // this scan. Without a registry path the numbering is not saved, so
+    // nothing that depends on it is emitted.
+    var registry = std.ArrayList(OperationEntry).init(allocator);
+    defer registry.deinit();
+
+    if (registry_path) |path| {
+        registry = registry_load(allocator, path, stderr) catch |err| switch (err) {
+            error.RegistryInvalid => std.process.exit(1),
+            else => return err,
+        };
+        const added = registry_assign(
             allocator,
+            &registry,
             annotations.items,
-            registry_path,
-            operations_zig_path,
             stdout,
-        );
+            stderr,
+        ) catch |err| switch (err) {
+            error.RegistryInvalid, error.RegistryFull => std.process.exit(1),
+            else => return err,
+        };
+        if (opts.registry_check and added > 0) {
+            try stderr.print("error: {s} would change ({d} new). Run the build without " ++
+                "--check and commit the registry.\n", .{ path, added });
+            std.process.exit(1);
+        }
+        registry_derive_mutations(registry.items, annotations.items, files.items);
+        if (!opts.registry_check) try registry_write(allocator, path, registry.items);
+    }
+    if (operations_zig_path) |out_path| {
+        if (registry_path == null) {
+            try stderr.print("error: --operations-zig needs --registry\n", .{});
+            std.process.exit(1);
+        }
+        try emit_operations_zig(allocator, out_path, registry.items);
+        try stdout.print("Operations: {s}\n", .{out_path});
     }
 
     // Write manifest if requested.
@@ -1432,13 +1439,21 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // Write Zig handlers dispatch if requested.
     if (handlers_zig_path) |out_path| {
-        try emit_handlers_zig(allocator, out_path, annotations.items);
+        if (registry_path == null) {
+            try stderr.print("error: --handlers-zig needs --registry\n", .{});
+            std.process.exit(1);
+        }
+        try emit_handlers_zig(allocator, out_path, annotations.items, registry.items);
         try stdout.print("Handlers: {s}\n", .{out_path});
     }
 
     // Write Zig prefetch specs for 1-RT dispatch if requested.
     if (prefetch_zig_path) |out_path| {
-        try emit_prefetch_zig(allocator, out_path, annotations.items);
+        if (registry_path == null) {
+            try stderr.print("error: --prefetch-zig needs --registry\n", .{});
+            std.process.exit(1);
+        }
+        try emit_prefetch_zig(allocator, out_path, annotations.items, registry.items);
         try stdout.print("Prefetch: {s}\n", .{out_path});
     }
 }
@@ -1545,34 +1560,94 @@ const SqlStringIterator = struct {
 /// Both produce a build error naming the handler, never a false pass.
 fn body_uses_identifier(body: []const u8, identifier: []const u8, line_comment: []const u8) bool {
     assert(identifier.len > 0);
-    assert(line_comment.len > 0);
     for (identifier) |char| assert(is_identifier_char(char));
 
-    var pos: usize = 0;
-    while (pos < body.len) {
-        const pos_before = pos;
-        defer assert(pos > pos_before);
-
-        const rest = body[pos..];
-        if (std.mem.startsWith(u8, rest, line_comment) or
-            std.mem.startsWith(u8, rest, "\\\\"))
-        {
-            // Line comment, or a Zig multiline string line (two
-            // backslashes): both run to the end of the line.
-            pos = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse body.len;
-        } else if (std.mem.startsWith(u8, rest, "/*")) {
-            const close = std.mem.indexOfPos(u8, body, pos + 2, "*/") orelse return false;
-            pos = close + 2;
-        } else if (body[pos] == '"' or body[pos] == '\'' or body[pos] == '`') {
-            pos = skip_string_literal(body, pos);
-        } else if (is_identifier_char(body[pos])) {
-            while (pos < body.len and is_identifier_char(body[pos])) pos += 1;
-            if (std.mem.eql(u8, body[pos_before..pos], identifier)) return true;
-        } else {
-            pos += 1;
-        }
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    while (tokens.next()) |token| {
+        if (std.mem.eql(u8, body[token.start..token.end], identifier)) return true;
     }
     return false;
+}
+
+/// The identifiers of a function body, in order: comments and string
+/// literals are skipped. One pass, no nesting, so it is the same for
+/// every handler language.
+const CodeTokenIterator = struct {
+    body: []const u8,
+    line_comment: []const u8,
+    pos: usize = 0,
+
+    const Token = struct { start: usize, end: usize };
+
+    fn next(self: *CodeTokenIterator) ?Token {
+        assert(self.line_comment.len > 0);
+        const body = self.body;
+        while (self.pos < body.len) {
+            const pos_before = self.pos;
+            defer assert(self.pos > pos_before);
+
+            const rest = body[self.pos..];
+            if (std.mem.startsWith(u8, rest, self.line_comment) or
+                std.mem.startsWith(u8, rest, "\\\\"))
+            {
+                // Line comment, or a Zig multiline string line (two
+                // backslashes): both run to the end of the line.
+                self.pos = std.mem.indexOfScalarPos(u8, body, self.pos, '\n') orelse body.len;
+            } else if (std.mem.startsWith(u8, rest, "/*")) {
+                // An unclosed block comment hides the rest of the body.
+                const close = std.mem.indexOfPos(u8, body, self.pos + 2, "*/") orelse {
+                    self.pos = body.len;
+                    return null;
+                };
+                self.pos = close + 2;
+            } else if (body[self.pos] == '"' or body[self.pos] == '\'' or body[self.pos] == '`') {
+                self.pos = skip_string_literal(body, self.pos);
+            } else if (is_identifier_char(body[self.pos])) {
+                while (self.pos < body.len and is_identifier_char(body[self.pos])) self.pos += 1;
+                return .{ .start = pos_before, .end = self.pos };
+            } else {
+                self.pos += 1;
+            }
+        }
+        return null;
+    }
+};
+
+/// True unless a `[handle]` body provably cannot write.
+///
+/// A handler writes through `db` and dispatches through `worker`, and
+/// has no other way to do either, so a body that names neither cannot.
+/// Naming one counts even when it is only passed to a helper: the
+/// answer errs towards "writes", which costs a transaction and a WAL
+/// entry. The other error would apply writes outside both, and the
+/// server refuses those at run time.
+///
+/// Zig handlers take `db` whether they use it or not, and discard it
+/// with `_ = db;`. That one statement does not count.
+fn handle_may_write(body: []const u8, line_comment: []const u8) bool {
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    while (tokens.next()) |token| {
+        const name = body[token.start..token.end];
+        if (std.mem.eql(u8, name, "worker")) return true;
+        if (!std.mem.eql(u8, name, "db")) continue;
+        if (token_is_discarded(body, token)) continue;
+        return true;
+    }
+    return false;
+}
+
+/// `_ = <token>;`
+fn token_is_discarded(body: []const u8, token: CodeTokenIterator.Token) bool {
+    assert(token.start < token.end);
+    assert(token.end <= body.len);
+    const before = std.mem.trimRight(u8, body[0..token.start], " \t");
+    if (!std.mem.endsWith(u8, before, "=")) return false;
+    const target = std.mem.trimRight(u8, before[0 .. before.len - 1], " \t");
+    if (!std.mem.endsWith(u8, target, "_")) return false;
+    // `_` alone, not the tail of `value_`.
+    if (target.len > 1 and is_identifier_char(target[target.len - 2])) return false;
+    const after = std.mem.trimLeft(u8, body[token.end..], " \t");
+    return std.mem.startsWith(u8, after, ";");
 }
 
 /// Characters of an identifier in the handler languages. `$` is one in
@@ -1948,181 +2023,356 @@ fn has_name(ss: *const StatusSet, name: []const u8) bool {
 // Operations generation — registry + enum file
 // =====================================================================
 
-/// Registry entry: operation name → u8 value. The protocol's type, so
-/// the checksum below is computed by the protocol's own function.
-const RegistryEntry = protocol.RegistryEntry;
+// =====================================================================
+// Operation registry
+//
+// operations.json maps each operation name to the u8 that stands for it
+// on the wire and in every WAL entry. It is a saved format: a number,
+// once given, is never given to another name, or an existing WAL would
+// replay against the wrong handlers. So the file only grows. An
+// operation whose handlers are deleted keeps its entry.
+// =====================================================================
 
-/// Generate operations.generated.zig from the registry + discovered annotations.
-/// 1. Read operations.json (if exists) for stable u8 values.
-/// 2. Collect unique operation names from annotations.
-/// 3. Assign u8 values to new operations (next available).
-/// 4. Write operations.generated.zig (the enum).
-/// 5. Write updated operations.json.
-fn generate_operations(
+/// One operation of the project: its registry entry plus what the scan
+/// derived about it.
+const OperationEntry = struct {
+    name: []const u8,
+    value: u8,
+    /// False only when the scanned `[handle]` provably cannot write. An
+    /// operation with no scanned handler (deleted, or served by another
+    /// handler set) has nothing to prove it, so it stays a write.
+    mutation: bool = true,
+};
+
+const registry_file_size_max = 64 * 1024;
+const registry_value_root = 0;
+const registry_value_max = std.math.maxInt(u8);
+const registry_name_root = "root";
+
+/// Read the registry. A file that does not exist is a new project and
+/// gives an empty list. Any other failure is an error and never an
+/// empty list: treating an unreadable registry as empty would renumber
+/// every operation from 1.
+fn registry_load(
     allocator: std.mem.Allocator,
-    annotations: []const Annotation,
-    registry_path: ?[]const u8,
-    operations_zig_path: ?[]const u8,
-    stdout: anytype,
+    path: []const u8,
+    stderr: anytype,
+) !std.ArrayList(OperationEntry) {
+    var registry = std.ArrayList(OperationEntry).init(allocator);
+    errdefer registry.deinit();
+
+    const content = std.fs.cwd().readFileAlloc(
+        allocator,
+        path,
+        registry_file_size_max,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return registry,
+        else => {
+            try stderr.print(
+                "error: {s}: cannot read the operation registry: {}\n",
+                .{ path, err },
+            );
+            return error.RegistryInvalid;
+        },
+    };
+    try registry_parse(allocator, path, content, &registry, stderr);
+    return registry;
+}
+
+fn registry_parse(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    content: []const u8,
+    registry: *std.ArrayList(OperationEntry),
+    stderr: anytype,
 ) !void {
-    // Collect unique operation names from annotations (excluding worker
-    // phase — those are worker function names, not operations).
-    var op_set = std.StringHashMap(void).init(allocator);
-    defer op_set.deinit();
+    assert(registry.items.len == 0);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, allocator, content, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| {
+        try stderr.print(
+            "error: {s}: the operation registry is not valid JSON: {}\n",
+            .{ path, err },
+        );
+        return error.RegistryInvalid;
+    };
+    if (parsed != .object) {
+        try stderr.print("error: {s}: the operation registry must be a JSON object\n", .{path});
+        return error.RegistryInvalid;
+    }
+
+    var names_by_value = [_]?[]const u8{null} ** (registry_value_max + 1);
+    var entries = parsed.object.iterator();
+    while (entries.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (!operation_name_valid(name)) {
+            try stderr.print("error: {s}: '{s}' is not an operation name\n", .{ path, name });
+            return error.RegistryInvalid;
+        }
+        const value: u8 = switch (entry.value_ptr.*) {
+            .integer => |integer| std.math.cast(u8, integer),
+            else => null,
+        } orelse {
+            try stderr.print("error: {s}: the value of '{s}' must be an integer 0..{d}\n", .{
+                path, name, registry_value_max,
+            });
+            return error.RegistryInvalid;
+        };
+        if (names_by_value[value]) |name_other| {
+            try stderr.print("error: {s}: '{s}' and '{s}' both have value {d}\n", .{
+                path, name_other, name, value,
+            });
+            return error.RegistryInvalid;
+        }
+        names_by_value[value] = name;
+        try registry.append(.{ .name = name, .value = value });
+    }
+
+    // The writer below always writes root, so a registry without it was
+    // not written by the scanner.
+    const name_root = names_by_value[registry_value_root] orelse {
+        try stderr.print("error: {s}: no '{s}' operation with value {d}\n", .{
+            path, registry_name_root, registry_value_root,
+        });
+        return error.RegistryInvalid;
+    };
+    if (!std.mem.eql(u8, name_root, registry_name_root)) {
+        try stderr.print("error: {s}: value {d} belongs to '{s}', not '{s}'\n", .{
+            path, registry_value_root, registry_name_root, name_root,
+        });
+        return error.RegistryInvalid;
+    }
+    std.mem.sort(OperationEntry, registry.items, {}, operation_entry_value_less);
+}
+
+/// A name becomes a Zig enum field and a TypeScript key.
+fn operation_name_valid(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (name.len > std.math.maxInt(u8)) return false;
+    if (std.ascii.isDigit(name[0])) return false;
+    for (name) |char| {
+        if (!std.ascii.isLower(char) and !std.ascii.isDigit(char) and char != '_') return false;
+    }
+    return true;
+}
+
+fn operation_entry_value_less(_: void, a: OperationEntry, b: OperationEntry) bool {
+    return a.value < b.value;
+}
+
+fn string_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn registry_find(registry: []const OperationEntry, name: []const u8) ?usize {
+    for (registry, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.name, name)) return index;
+    }
+    return null;
+}
+
+/// Give every scanned operation that is not yet in the registry the
+/// next free value. New names are taken in alphabetical order, so the
+/// numbers do not depend on the order the directory was walked in.
+/// Existing entries are never changed. Returns how many were added.
+fn registry_assign(
+    allocator: std.mem.Allocator,
+    registry: *std.ArrayList(OperationEntry),
+    annotations: []const Annotation,
+    stdout: anytype,
+    stderr: anytype,
+) !u32 {
+    var added: u32 = 0;
+    if (registry.items.len == 0) {
+        try registry.append(.{ .name = registry_name_root, .value = registry_value_root });
+        added += 1;
+    }
+    assert(registry.items[0].value == registry_value_root);
+
+    var names_new = std.ArrayList([]const u8).init(allocator);
+    defer names_new.deinit();
 
     for (annotations) |ann| {
-        if (ann.phase == .worker) {
-            // Worker operations are discovered from [handle]/[render]
-            // annotations on the same operation name. The [worker] phase
-            // itself uses the same operation name.
-            try op_set.put(ann.operation, {});
+        if (registry_find(registry.items, ann.operation) != null) continue;
+        const listed = for (names_new.items) |name| {
+            if (std.mem.eql(u8, name, ann.operation)) break true;
+        } else false;
+        if (!listed) try names_new.append(ann.operation);
+    }
+    std.mem.sort([]const u8, names_new.items, {}, string_less);
+
+    // Sorted by value, so the last entry holds the highest one.
+    var value_last: u8 = registry.items[registry.items.len - 1].value;
+    for (names_new.items) |name| {
+        if (!operation_name_valid(name)) {
+            try stderr.print(
+                "error: '.{s}' is not an operation name: use a-z, 0-9 and _\n",
+                .{name},
+            );
+            return error.RegistryInvalid;
+        }
+        if (value_last == registry_value_max) {
+            try stderr.print("error: the operation registry is full: values 1..{d} are " ++
+                "taken and a value is never reused. No room for '.{s}'.\n", .{
+                registry_value_max,
+                name,
+            });
+            return error.RegistryFull;
+        }
+        value_last += 1;
+        try registry.append(.{ .name = try allocator.dupe(u8, name), .value = value_last });
+        try stdout.print("note: new operation '.{s}' assigned value {d}\n", .{ name, value_last });
+        added += 1;
+    }
+    return added;
+}
+
+/// Mark as reads the operations whose scanned `[handle]` cannot write.
+fn registry_derive_mutations(
+    registry: []OperationEntry,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) void {
+    for (registry) |*entry| {
+        assert(entry.mutation);
+        if (entry.value == registry_value_root) {
+            entry.mutation = false;
             continue;
         }
-        try op_set.put(ann.operation, {});
-    }
-
-    // Load existing registry.
-    var registry = std.ArrayList(RegistryEntry).init(allocator);
-    defer registry.deinit();
-
-    var next_value: u8 = 1; // 0 is reserved for root
-
-    if (registry_path) |path| {
-        const reg_content = std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024) catch "";
-        if (reg_content.len > 0) {
-            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, reg_content, .{});
-            defer parsed.deinit();
-
-            if (parsed.value == .object) {
-                var it = parsed.value.object.iterator();
-                while (it.next()) |entry| {
-                    const val: u8 = @intCast(entry.value_ptr.integer);
-                    try registry.append(
-                        .{ .name = try allocator.dupe(u8, entry.key_ptr.*), .value = val },
-                    );
-                    if (val >= next_value) next_value = val + 1;
-                }
-            }
+        var handle: ?Annotation = null;
+        var is_worker = false;
+        for (annotations) |ann| {
+            if (!std.mem.eql(u8, ann.operation, entry.name)) continue;
+            if (ann.phase == .execute) handle = ann;
+            if (ann.phase == .worker) is_worker = true;
         }
-    }
-
-    // Ensure root is in registry.
-    var has_root = false;
-    for (registry.items) |r| {
-        if (std.mem.eql(u8, r.name, "root")) {
-            has_root = true;
-            break;
+        // A worker completion is recorded in the WAL whatever it writes.
+        if (is_worker) continue;
+        const ann = handle orelse continue;
+        if (!ann.has_body) {
+            entry.mutation = false;
+            continue;
         }
+        const content = for (files) |file| {
+            if (std.mem.eql(u8, file.path, ann.file)) break file.content;
+        } else continue;
+        const line_comment = comment_prefix(ann.file) orelse continue;
+        const body = SqlStringIterator.init(content, ann.line, '`').body;
+        entry.mutation = handle_may_write(body, line_comment);
     }
-    if (!has_root) {
-        try registry.append(.{ .name = "root", .value = 0 });
+}
+
+fn registry_checksum(allocator: std.mem.Allocator, registry: []const OperationEntry) !u32 {
+    const entries = try allocator.alloc(protocol.RegistryEntry, registry.len);
+    defer allocator.free(entries);
+
+    for (registry, entries) |source, *target| {
+        target.* = .{ .name = source.name, .value = source.value };
     }
+    return protocol.registry_checksum_entries(entries);
+}
 
-    // Add new operations from annotations that aren't in the registry.
-    var op_iter = op_set.iterator();
-    while (op_iter.next()) |entry| {
-        const name = entry.key_ptr.*;
-        var found = false;
-        for (registry.items) |r| {
-            if (std.mem.eql(u8, r.name, name)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            try registry.append(.{ .name = try allocator.dupe(u8, name), .value = next_value });
-            try stdout.print(
-                "note: new operation '.{s}' assigned value {d}\n",
-                .{ name, next_value },
-            );
-            next_value += 1;
-        }
+/// operations.generated.zig: the enum, which operations write, and the
+/// registry checksum.
+fn emit_operations_zig(
+    allocator: std.mem.Allocator,
+    out_path: []const u8,
+    registry: []const OperationEntry,
+) !void {
+    assert(registry.len > 0);
+    assert(registry[0].value == registry_value_root);
+    assert(!registry[0].mutation);
+
+    var buf = std.ArrayList(u8).init(allocator);
+    defer buf.deinit();
+
+    const w = buf.writer();
+
+    try w.writeAll(
+        \\// Auto-generated from operations.json by annotation scanner — do not edit.
+        \\//
+        \\// The Operation enum is the single set of domain operations. Values are
+        \\// stable across builds (WAL compatibility). New operations are assigned
+        \\// the next available value by the scanner.
+        \\
+        \\const std = @import("std");
+        \\
+        \\pub const Operation = enum(u8) {
+        \\
+    );
+    for (registry) |entry| {
+        try w.print("    {s} = {d},\n", .{ entry.name, entry.value });
     }
-
-    // Sort registry by value for deterministic output.
-    std.mem.sort(RegistryEntry, registry.items, {}, struct {
-        fn less(_: void, a: RegistryEntry, b: RegistryEntry) bool {
-            return a.value < b.value;
+    try w.writeAll(
+        \\
+        \\    /// Derived by the scanner from each [handle]: an operation is a
+        \\    /// read only when its handler cannot write or dispatch. An
+        \\    /// operation with no handler in the scan is a write.
+        \\    pub fn is_mutation(op: Operation) bool {
+        \\        return switch (op) {
+        \\
+    );
+    for ([_]bool{ false, true }) |mutation| {
+        var count: u32 = 0;
+        for (registry) |entry| {
+            if (entry.mutation != mutation) continue;
+            try w.print("            .{s},\n", .{entry.name});
+            count += 1;
         }
-    }.less);
-
-    // Write operations.generated.zig.
-    if (operations_zig_path) |path| {
-        var buf = std.ArrayList(u8).init(allocator);
-        const w = buf.writer();
-
-        try w.writeAll(
-            \\// Auto-generated from operations.json by annotation scanner — do not edit.
-            \\//
-            \\// The Operation enum is the single set of domain operations. Values are
-            \\// stable across builds (WAL compatibility). New operations are assigned
-            \\// the next available value by the scanner.
-            \\
-            \\const std = @import("std");
-            \\
-            \\pub const Operation = enum(u8) {
-            \\
-        );
-        for (registry.items) |r| {
-            try w.print("    {s} = {d},\n", .{ r.name, r.value });
-        }
-        try w.writeAll(
-            \\
-            \\    pub fn is_mutation(op: Operation) bool {
-            \\        return switch (op) {
-            \\            .root,
-            \\            .page_load_dashboard, .page_load_login,
-            \\            .logout,
-            \\            .list_products, .list_collections, .list_orders,
-            \\            .get_product, .get_collection, .get_order,
-            \\            .get_product_inventory, .search_products,
-            \\            => false,
-            \\            else => true,
-            \\        };
-            \\    }
-            \\
-            \\    pub fn from_string(name: []const u8) ?Operation {
-            \\        inline for (@typeInfo(Operation).@"enum".fields) |f| {
-            \\            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
-            \\        }
-            \\        return null;
-            \\    }
-            \\};
-            \\
-            \\/// Checksum of the registry above, as the scanner computed it from
-            \\/// operations.json. A sidecar reports the checksum of its registry
-            \\/// in READY and the server refuses a different one. protocol.zig
-            \\/// asserts at comptime that this equals the enum's own checksum.
-            \\
-        );
-        try w.print(
-            "pub const registry_checksum: u32 = 0x{x:0>8};\n",
-            .{protocol.registry_checksum_entries(registry.items)},
-        );
-
-        const file = try std.fs.cwd().createFile(path, .{});
-        defer file.close();
-
-        try file.writeAll(buf.items);
-        try stdout.print("Operations: {s}\n", .{path});
+        // An arm with no operations is not valid Zig. Root is always a
+        // read, so only the write arm can be empty.
+        if (count > 0) try w.print("            => {},\n", .{mutation});
+        if (count == 0) assert(mutation);
     }
+    try w.writeAll(
+        \\        };
+        \\    }
+        \\
+        \\    pub fn from_string(name: []const u8) ?Operation {
+        \\        inline for (@typeInfo(Operation).@"enum".fields) |f| {
+        \\            if (std.mem.eql(u8, f.name, name)) return @enumFromInt(f.value);
+        \\        }
+        \\        return null;
+        \\    }
+        \\};
+        \\
+        \\/// Checksum of the registry above, as the scanner computed it from
+        \\/// operations.json. A sidecar reports the checksum of its registry
+        \\/// in READY and the server refuses a different one. protocol.zig
+        \\/// asserts at comptime that this equals the enum's own checksum.
+        \\
+    );
+    try w.print(
+        "pub const registry_checksum: u32 = 0x{x:0>8};\n",
+        .{try registry_checksum(allocator, registry)},
+    );
 
-    // Write updated registry.
-    if (registry_path) |path| {
-        var buf = std.ArrayList(u8).init(allocator);
-        const w = buf.writer();
-        try w.writeAll("{\n");
-        for (registry.items, 0..) |r, i| {
-            if (i > 0) try w.writeAll(",\n");
-            try w.print("  \"{s}\": {d}", .{ r.name, r.value });
-        }
-        try w.writeAll("\n}\n");
+    const file = try std.fs.cwd().createFile(out_path, .{});
+    defer file.close();
 
-        const file = try std.fs.cwd().createFile(path, .{});
-        defer file.close();
+    try file.writeAll(buf.items);
+}
 
-        try file.writeAll(buf.items);
+fn registry_write(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    registry: []const OperationEntry,
+) !void {
+    var buf = std.ArrayList(u8).init(allocator);
+    defer buf.deinit();
+
+    const w = buf.writer();
+    try w.writeAll("{\n");
+    for (registry, 0..) |entry, index| {
+        if (index > 0) try w.writeAll(",\n");
+        try w.print("  \"{s}\": {d}", .{ entry.name, entry.value });
     }
+    try w.writeAll("\n}\n");
+
+    const file = try std.fs.cwd().createFile(path, .{});
+    defer file.close();
+
+    try file.writeAll(buf.items);
 }
 
 /// Write the annotation manifest as JSON.
@@ -2389,7 +2639,9 @@ fn emit_handlers_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
     annotations: []const Annotation,
+    registry: []const OperationEntry,
 ) !void {
+    assert(registry.len > 0);
     // Collect unique operations with their handler file.
     const OpInfo = struct {
         operation: []const u8,
@@ -2409,8 +2661,8 @@ fn emit_handlers_zig(
         });
     }
 
-    // Don't sort — we emit in Operation enum declaration order below
-    // using valid_operations (which preserves enum field order).
+    // Don't sort — we emit in registry order below, which is the order
+    // the Operation enum declares its fields in.
 
     var buf = std.ArrayList(u8).init(allocator);
     defer buf.deinit();
@@ -2445,7 +2697,8 @@ fn emit_handlers_zig(
         \\    root: void,
         \\
     );
-    for (valid_operations) |op_name| {
+    for (registry) |registry_entry| {
+        const op_name = registry_entry.name;
         if (std.mem.eql(u8, op_name, "root")) continue;
         // Find in ops list.
         const info = for (ops.items) |op| {
@@ -2478,7 +2731,8 @@ fn emit_handlers_zig(
         \\        .root => unreachable,
         \\
     );
-    for (valid_operations) |op_name| {
+    for (registry) |registry_entry| {
+        const op_name = registry_entry.name;
         if (std.mem.eql(u8, op_name, "root")) continue;
         const info = for (ops.items) |op| {
             if (std.mem.eql(u8, op.operation, op_name)) break op;
@@ -2516,7 +2770,8 @@ fn emit_handlers_zig(
         \\        .root => unreachable,
         \\
     );
-    for (valid_operations) |op_name| {
+    for (registry) |registry_entry| {
+        const op_name = registry_entry.name;
         if (std.mem.eql(u8, op_name, "root")) continue;
         const info = for (ops.items) |op| {
             if (std.mem.eql(u8, op.operation, op_name)) break op;
@@ -2556,7 +2811,8 @@ fn emit_handlers_zig(
         \\        .root => unreachable,
         \\
     );
-    for (valid_operations) |op_name| {
+    for (registry) |registry_entry| {
+        const op_name = registry_entry.name;
         if (std.mem.eql(u8, op_name, "root")) continue;
         const info = for (ops.items) |op| {
             if (std.mem.eql(u8, op.operation, op_name)) break op;
@@ -2591,7 +2847,8 @@ fn emit_handlers_zig(
         \\        .root => false,
         \\
     );
-    for (valid_operations) |op_name| {
+    for (registry) |registry_entry| {
+        const op_name = registry_entry.name;
         if (std.mem.eql(u8, op_name, "root")) continue;
         const info = for (ops.items) |op| {
             if (std.mem.eql(u8, op.operation, op_name)) break op;
@@ -2685,7 +2942,9 @@ fn emit_prefetch_zig(
     allocator: std.mem.Allocator,
     out_path: []const u8,
     annotations: []const Annotation,
+    registry: []const OperationEntry,
 ) !void {
+    assert(registry.len > 0);
     var buf = std.ArrayList(u8).init(allocator);
     defer buf.deinit();
 
@@ -2724,27 +2983,14 @@ fn emit_prefetch_zig(
         \\
     );
 
-    // Emit specs indexed by enum VALUE (not declaration order).
-    // The Operation enum may have non-sequential values, so we
-    // compute the max value at comptime and emit a fixed-size array.
-    const max_enum_value = comptime blk: {
-        const fields = @typeInfo(Operation).@"enum".fields;
-        var max: usize = 0;
-        for (fields) |f| {
-            if (f.value > max) max = f.value;
-        }
-        break :blk max;
-    };
-    const spec_count = max_enum_value + 1;
-
-    // Build a comptime map: enum value → operation name.
-    const enum_names = comptime blk: {
-        var names: [spec_count]?[]const u8 = .{null} ** spec_count;
-        for (@typeInfo(Operation).@"enum".fields) |f| {
-            names[f.value] = f.name;
-        }
-        break :blk names;
-    };
+    // Emit specs indexed by operation VALUE. Values may have gaps (a
+    // registry never reuses one), so the table is as long as the
+    // highest value and unused values are null. The registry is sorted
+    // by value.
+    const spec_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+    var enum_names_all = [_]?[]const u8{null} ** (registry_value_max + 1);
+    for (registry) |entry| enum_names_all[entry.value] = entry.name;
+    const enum_names = enum_names_all[0..spec_count];
 
     try w.print("pub const specs = [{d}]?PrefetchSpec{{\n", .{spec_count});
 
@@ -2913,14 +3159,6 @@ test "is_empty" {
     try std.testing.expect(is_empty(""));
     try std.testing.expect(is_empty("  \t  "));
     try std.testing.expect(!is_empty("code"));
-}
-
-test "is_valid_operation" {
-    try std.testing.expect(is_valid_operation("create_product"));
-    try std.testing.expect(is_valid_operation("get_product"));
-    try std.testing.expect(is_valid_operation("root"));
-    try std.testing.expect(!is_valid_operation("nonexistent"));
-    try std.testing.expect(!is_valid_operation(""));
 }
 
 test "comment_prefix by extension" {
@@ -3825,4 +4063,253 @@ test "sql: Zig handle with comptime SQL constant" {
     // But body references execute.
     const body = SqlStringIterator.init(content, 1, '"').body;
     try std.testing.expect(body_references_sql(body, .execute));
+}
+
+// --- Operation registry ---
+
+fn test_registry_parse(content: []const u8) !std.ArrayList(OperationEntry) {
+    var registry = std.ArrayList(OperationEntry).init(std.testing.allocator);
+    errdefer registry.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try registry_parse(
+        arena.allocator(),
+        "operations.json",
+        content,
+        &registry,
+        std.io.null_writer,
+    );
+    // Names live in the arena: keep only what the callers compare.
+    for (registry.items) |*entry| entry.name = "";
+    return registry;
+}
+
+test "registry: a valid file is read, sorted by value" {
+    var registry = try test_registry_parse(
+        \\{ "list_items": 2, "root": 0, "create_item": 7 }
+    );
+    defer registry.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), registry.items.len);
+    try std.testing.expectEqual(@as(u8, 0), registry.items[0].value);
+    try std.testing.expectEqual(@as(u8, 2), registry.items[1].value);
+    try std.testing.expectEqual(@as(u8, 7), registry.items[2].value);
+}
+
+test "registry: a file that cannot be trusted is an error, never an empty registry" {
+    const invalid = [_][]const u8{
+        "", // empty file
+        "{ \"root\": 0, ", // truncated
+        "[0, 1]", // not an object
+        "{ \"root\": 0, \"a\": \"1\" }", // value not an integer
+        "{ \"root\": 0, \"a\": 256 }", // value does not fit
+        "{ \"root\": 0, \"a\": -1 }",
+        "{ \"root\": 0, \"a\": 1, \"b\": 1 }", // one value, two names
+        "{ \"root\": 0, \"a\": 1, \"a\": 2 }", // one name, two values
+        "{ \"a\": 1 }", // no root
+        "{ \"root\": 1 }", // root is not 0
+        "{ \"a\": 0, \"root\": 1 }", // 0 is not root
+        "{ \"root\": 0, \"Create-Item\": 1 }", // not an operation name
+        "{ \"root\": 0, \"\": 1 }",
+    };
+    for (invalid) |content| {
+        try std.testing.expectError(error.RegistryInvalid, test_registry_parse(content));
+    }
+}
+
+fn test_annotation(phase: Phase, operation: []const u8) Annotation {
+    return .{ .phase = phase, .operation = operation, .file = "t.ts", .line = 1, .has_body = true };
+}
+
+fn test_registry_assign(
+    registry: *std.ArrayList(OperationEntry),
+    annotations: []const Annotation,
+) !u32 {
+    return registry_assign(
+        registry.allocator,
+        registry,
+        annotations,
+        std.io.null_writer,
+        std.io.null_writer,
+    );
+}
+
+test "registry: new operations are numbered by name, not by scan order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const forward = [_]Annotation{
+        test_annotation(.translate, "list_items"),
+        test_annotation(.execute, "list_items"),
+        test_annotation(.execute, "create_item"),
+        test_annotation(.execute, "archive_item"),
+    };
+    const backward = [_]Annotation{
+        test_annotation(.execute, "archive_item"),
+        test_annotation(.execute, "create_item"),
+        test_annotation(.execute, "list_items"),
+    };
+    for ([_][]const Annotation{ &forward, &backward }) |annotations| {
+        var registry = std.ArrayList(OperationEntry).init(arena.allocator());
+        try std.testing.expectEqual(@as(u32, 4), try test_registry_assign(&registry, annotations));
+        try std.testing.expectEqualStrings("root", registry.items[0].name);
+        try std.testing.expectEqualStrings("archive_item", registry.items[1].name);
+        try std.testing.expectEqualStrings("create_item", registry.items[2].name);
+        try std.testing.expectEqualStrings("list_items", registry.items[3].name);
+        for (registry.items, 0..) |entry, index| {
+            try std.testing.expectEqual(@as(u8, @intCast(index)), entry.value);
+        }
+    }
+}
+
+test "registry: existing numbers are kept and a freed number is never reused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Value 1 was given out once and its operation is gone from the
+    // file's point of view: there is a gap. `gone` has no handler.
+    var registry = std.ArrayList(OperationEntry).init(arena.allocator());
+    try registry.appendSlice(&.{
+        .{ .name = "root", .value = 0 },
+        .{ .name = "list_items", .value = 2 },
+        .{ .name = "gone", .value = 5 },
+    });
+    const annotations = [_]Annotation{
+        test_annotation(.execute, "list_items"),
+        test_annotation(.execute, "create_item"),
+    };
+    try std.testing.expectEqual(@as(u32, 1), try test_registry_assign(&registry, &annotations));
+    try std.testing.expectEqual(@as(usize, 4), registry.items.len);
+    try std.testing.expectEqualStrings("list_items", registry.items[1].name);
+    try std.testing.expectEqual(@as(u8, 2), registry.items[1].value);
+    try std.testing.expectEqualStrings("gone", registry.items[2].name);
+    try std.testing.expectEqualStrings("create_item", registry.items[3].name);
+    try std.testing.expectEqual(@as(u8, 6), registry.items[3].value);
+
+    // A second scan of the same handlers changes nothing.
+    try std.testing.expectEqual(@as(u32, 0), try test_registry_assign(&registry, &annotations));
+    try std.testing.expectEqual(@as(usize, 4), registry.items.len);
+}
+
+test "registry: the 256th operation is an error, not a wrapped number" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var registry = std.ArrayList(OperationEntry).init(arena.allocator());
+    try registry.appendSlice(&.{
+        .{ .name = "root", .value = 0 },
+        .{ .name = "last", .value = registry_value_max },
+    });
+    const annotations = [_]Annotation{test_annotation(.execute, "one_more")};
+    try std.testing.expectError(
+        error.RegistryFull,
+        test_registry_assign(&registry, &annotations),
+    );
+    try std.testing.expectEqual(@as(usize, 2), registry.items.len);
+
+    const bad_name = [_]Annotation{test_annotation(.execute, "Bad-Name")};
+    registry.items[1].value = 1;
+    try std.testing.expectError(
+        error.RegistryInvalid,
+        test_registry_assign(&registry, &bad_name),
+    );
+}
+
+// --- Which operations write ---
+
+fn test_handle_may_write(content: []const u8, line_comment: []const u8) bool {
+    const body = SqlStringIterator.init(content, 1, '`').body;
+    assert(body.len > 0);
+    return handle_may_write(body, line_comment);
+}
+
+test "handle_may_write: a body that names neither db nor worker is a read" {
+    try std.testing.expect(!test_handle_may_write(
+        \\export function handle(_ctx: HandleContext): string {
+        \\  return "ok";
+        \\}
+    , "//"));
+    // Zig handlers take db and discard it.
+    try std.testing.expect(!test_handle_may_write(
+        \\pub fn handle(ctx: Context, db: anytype) t.HandleResult {
+        \\    _ = db;
+        \\    if (ctx.prefetched.product == null) return .{ .status = .not_found };
+        \\    return .{};
+        \\}
+    , "//"));
+    // Only in a comment, only in a string, only as part of a longer name.
+    try std.testing.expect(!test_handle_may_write(
+        \\function handle(ctx) {
+        \\  // db.execute("DELETE FROM items") was here; worker too
+        \\  const dbname = "db"; const coworker = `worker`;
+        \\  return dbname + coworker;
+        \\}
+    , "//"));
+}
+
+test "handle_may_write: naming db or worker is a write" {
+    try std.testing.expect(test_handle_may_write(
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  db.execute("INSERT INTO items (id) VALUES (?1)", ctx.id);
+        \\  return "ok";
+        \\}
+    , "//"));
+    // Passed to a helper: the scanner cannot see what the helper does.
+    try std.testing.expect(test_handle_may_write(
+        "function handle(ctx, db) { save(db, ctx); return \"ok\"; }",
+        "//",
+    ));
+    // Dispatch only, no SQL.
+    try std.testing.expect(test_handle_may_write(
+        "function handle(ctx, db, worker) { worker.send_email(ctx.id, {}); return \"ok\"; }",
+        "//",
+    ));
+    // An assignment that is not a discard.
+    try std.testing.expect(test_handle_may_write(
+        "pub fn handle(ctx: Context, db: anytype) R { const w = db; return run(w, ctx); }",
+        "//",
+    ));
+    try std.testing.expect(test_handle_may_write(
+        "pub fn handle(ctx: Context, db: anytype) R { value_ = db; return .{}; }",
+        "//",
+    ));
+}
+
+test "registry_derive_mutations: root, body-less, worker and unscanned operations" {
+    var registry = [_]OperationEntry{
+        .{ .name = "root", .value = 0 },
+        .{ .name = "list_items", .value = 1 },
+        .{ .name = "create_item", .value = 2 },
+        .{ .name = "page", .value = 3 },
+        .{ .name = "send_email", .value = 4 },
+        .{ .name = "gone", .value = 5 },
+    };
+    const files = [_]FileRecord{
+        .{ .path = "list.ts", .content = "function handle(_ctx) { return \"ok\"; }" },
+        .{ .path = "create.ts", .content = "function handle(ctx, db) { db.execute(\"X\"); }" },
+        // A worker completion that happens not to write.
+        .{ .path = "email.ts", .content = "function handle(ctx) { return ctx.worker_failed; }" },
+    };
+    var annotations = [_]Annotation{
+        test_annotation(.execute, "list_items"),
+        test_annotation(.execute, "create_item"),
+        test_annotation(.execute, "page"),
+        test_annotation(.worker, "send_email"),
+        test_annotation(.execute, "send_email"),
+    };
+    annotations[0].file = "list.ts";
+    annotations[1].file = "create.ts";
+    annotations[2].has_body = false;
+    annotations[3].file = "email.ts";
+    annotations[4].file = "email.ts";
+
+    registry_derive_mutations(&registry, &annotations, &files);
+    try std.testing.expect(!registry[0].mutation); // root
+    try std.testing.expect(!registry[1].mutation); // cannot write
+    try std.testing.expect(registry[2].mutation); // writes
+    try std.testing.expect(!registry[3].mutation); // [handle] with no body
+    try std.testing.expect(registry[4].mutation); // worker completion
+    try std.testing.expect(registry[5].mutation); // no handler scanned
 }

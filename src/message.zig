@@ -940,27 +940,32 @@ test "MessageResponse convenience constructors" {
     try std.testing.expectEqual(nf.result, .empty);
 }
 
-test "Operation is_mutation: reads are pinned, else defaults to mutation" {
-    // Pin the read-only operations. Everything else defaults to mutation
-    // via `else => true`. New sidecar-only operations (worker completions)
-    // automatically get the mutation default — no test edits needed.
+test "Operation is_mutation: derived by the scanner from each [handle]" {
+    // Pair assertion on the scanner's derivation: this list is written
+    // by hand from reading src/handlers/, and must match what the
+    // scanner emitted into the generated enum.
+    //
+    // request_login_code and verify_login_code are reads today because
+    // their Zig handlers are stubs that write nothing. They become
+    // writes, with no edit here beyond moving them, when implemented.
     const reads = [_]Operation{
-        .root,        .page_load_dashboard,   .page_load_login,
-        .logout,      .list_products,         .list_collections,
-        .list_orders, .get_product,           .get_collection,
-        .get_order,   .get_product_inventory, .search_products,
+        .root,               .page_load_dashboard,   .page_load_login,
+        .logout,             .list_products,         .list_collections,
+        .list_orders,        .get_product,           .get_collection,
+        .get_order,          .get_product_inventory, .search_products,
+        .request_login_code, .verify_login_code,
     };
 
-    for (reads) |op| {
-        try std.testing.expect(!op.is_mutation());
+    var reads_seen: u32 = 0;
+    for (std.enums.values(Operation)) |op| {
+        const is_read = std.mem.indexOfScalar(Operation, &reads, op) != null;
+        try std.testing.expectEqual(!is_read, op.is_mutation());
+        if (is_read) reads_seen += 1;
     }
+    try std.testing.expectEqual(@as(u32, reads.len), reads_seen);
 
-    // Root is never a mutation.
-    try std.testing.expect(!Operation.root.is_mutation());
-
-    // Spot-check: known mutations.
-    try std.testing.expect(Operation.create_product.is_mutation());
-    try std.testing.expect(Operation.create_order.is_mutation());
+    // Operations with no handler in src/handlers/ (worker completions
+    // served by the sidecar) have nothing to prove them reads.
     try std.testing.expect(Operation.charge_payment.is_mutation());
 }
 
