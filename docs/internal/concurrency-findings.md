@@ -19,7 +19,8 @@ in `docs/plans/todo.md` under "After the per-project compile".
 - **Writes run at 25,000 to 27,000 a second whatever the slots**, as
   designed: one mutation at a time. But some three-second runs stalled
   (2,700 to 18,000 a second, with a slowest percentile of 26 to 205
-  ms). **The cause is not known.**
+  ms). **The cause is the drive, not the server** (found later the
+  same day; "Write stalls" below).
 - **Sixteen or more slots make mixed traffic worse.** Nine reads to
   one write: 74,000 a second at 2 to 8 slots with a slowest percentile
   near 1 to 2 ms; 66,000 at 16 and 32 slots with it at 8 to 17 ms.
@@ -89,10 +90,51 @@ One connection alone gets 42,000 to 45,000 `get` a second (median
 The stalled write runs are not tied to a build. Four slots at 120
 connections, six runs in a row: 27,000, 25,600, 17,100, 18,600,
 24,800, 24,600 a second, with the slowest percentile between 10 and
-71 ms. A write waits for the disk (SQLite's log and ours), so the
-first thing to rule out is the drive and the other work on the
-machine; the second is the order in which waiting mutations are taken
-up.
+71 ms.
+
+### Write stalls: the drive
+
+Measured with a 100 ms timeline of answers, every `fsync` the server
+made (strace), and the kernel's dirty pages and the drive's counters
+every 50 ms. Four slots, one sidecar, 32 connections, 40 s.
+
+- **A stall is a slow `fsync`.** Normally SQLite's checkpoint syncs
+  take 1 to 4 ms; in a stall each takes about 100 ms, the drive
+  reports 50 to 120 s of write time a second (deep queues), and
+  answers fall from 24,500 a second to 2,500 to 9,000 for seconds at a
+  time.
+- **The drive does it without the server.** A script writing what the
+  server writes (370 MB/s, a sync after every 2 MB) stalls the same
+  way after about 12 s: syncs from 1.5 ms to 45 ms, 42 MB/s. The drive
+  is a WD SN770 (no DRAM of its own) behind disk encryption, its
+  filesystem 97% full; sustained writes past its fast cache are known
+  to do this on such drives.
+- **The server does not stall when the disk does not.** The same load
+  with the database on a RAM disk: 35,600 a second, and the slowest
+  100 ms holds 83% of the median one. On a SATA SSD (SanDisk): 9,900
+  a second, slower but steady (the slowest tenth of intervals at 92%
+  of the median).
+
+| where the database is | writes a second | slowest 100 ms / median |
+|---|---|---|
+| RAM disk | 35,569 | 83% (no stall) |
+| SATA SSD | 9,889 | 46%; 10th percentile 92% |
+| NVMe (home) | 17,263 | 0%; 10th percentile 49% |
+
+**Why so much is written.** About 9.6 KB reaches SQLite's own log per
+insert (two 4 KB pages and their frame headers), against 285 bytes in
+ours, and the checkpoints write the pages again into the database: 370
+MB/s at 24,500 inserts a second. Two pages because the example's
+`products` has a BLOB primary key on a rowid table, so an insert
+changes the table and its key's index, and every request commits on
+its own. This is how SQLite works, not a defect. Committing the
+mutations of one tick together ("Batch SQLite transactions per tick",
+deferred in `todo.md`) would write each page once per tick rather than
+once per request; it is a design change, not made here.
+
+**For benchmarks:** a write figure from this machine says as much
+about the drive's state as about the code. Compare writes on a RAM
+disk (the server's cost) and state the drive for any figure on disk.
 
 At 16 and 32 slots the median of mixed traffic falls to 0.16 ms while
 the slowest percentile rises to 17 ms: reads overtake a write that is
@@ -117,8 +159,9 @@ refused pays for a new connection as well.
 
 Recorded as open items, not done:
 
-1. Find the cause of the write stalls before anything else here: it is
-   the one result that could be a defect.
+1. ~~Find the cause of the write stalls.~~ The drive (above). Left:
+   whether to commit a tick's mutations together, which would cut what
+   is written per request.
 2. Find why four sidecars make orders slower and put the server at
    96%.
 3. Consider 2 as the default number of slots, or keep 4 and say that

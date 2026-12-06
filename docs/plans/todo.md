@@ -398,9 +398,12 @@ and histories that part".
 **Concurrency (slots, sidecars, connections):**
 `docs/internal/concurrency-findings.md`. Open from it, in order:
 
-- [ ] Writes stall in some runs (2,700 to 18,000 a second where
-  25,000 is usual, slowest percentile 26 to 205 ms). Cause not known:
-  the one result there that could be a defect.
+- [x] Writes stall in some runs (2,700 to 18,000 a second where
+  25,000 is usual). The drive: its syncs slow from 1-4 ms to 100 ms
+  under sustained writes, with or without the server; on a RAM disk
+  the server holds 35,600 a second without a stall. Each request
+  writes two 4 KB pages; batching a tick's commits is the deferred
+  item 8 above.
 - [ ] With four sidecars the order workload accepts fewer orders, each
   takes 7 to 63 ms, and the server is at 96% of a core. Not explained.
 - [ ] Reads stop gaining at 2 slots; 16 and 32 slots raise the slowest
