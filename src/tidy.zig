@@ -1768,7 +1768,12 @@ fn check_ts_imports(file: SourceFile, errors: *Errors) !void {
         const quote = rest[open];
         const after_quote = rest[open + 1 ..];
         const close = std.mem.indexOfScalar(u8, after_quote, quote) orelse break;
-        const import_path = after_quote[0..close];
+        // A module specifier may carry a query (`./worker.ts?copy`
+        // loads the file as a second instance): the file is what
+        // precedes it.
+        const import_text = after_quote[0..close];
+        const import_path = import_text[0 .. std.mem.indexOfScalar(u8, import_text, '?') orelse
+            import_text.len];
 
         // Resolve relative to the file's directory.
         const file_dir = std.fs.path.dirname(file.path) orelse ".";
