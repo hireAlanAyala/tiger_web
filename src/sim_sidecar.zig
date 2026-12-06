@@ -3684,15 +3684,21 @@ test "worker: a dispatch there is no room for is refused before it is logged" {
     const pending_max = h.server.pending_index.len;
     const wal_op_full = h.wal.?.op;
 
+    // The request's own write too: the order is not kept when its
+    // worker is refused.
+    const row = "INSERT INTO login_codes (email, code, expires_at) VALUES ('full', 'x', 1);";
     const mark = marks.check("sidecar: handle RESULT refused");
     h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.write_sql = row;
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.dispatch_worker_name = null;
+    h.sidecar.write_sql = null;
     try mark.expect_hit();
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
     try std.testing.expectEqual(wal_op_full, h.wal.?.op);
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+    try std.testing.expect(h.storage.execute(row, .{}));
 
     try h.restart();
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);

@@ -152,7 +152,12 @@ Accepted orders a second; the rest of the requests were refused with
 | 16 slots, 4 sidecars | 1,032 | 914 | 1,174 | 1,270 | 1,501 |
 
 Sixteen workers of 10 ms each is 1,600 a second, which is what one
-sidecar reaches. A refusal closes the connection, so a client that is
+sidecar reaches. The refusals are taken before anything of the order
+is committed: three seconds at 64 connections answered 4,742 orders
+with 200 and 19,117 with 503, and the database held 4,742 orders, all
+paid by their workers. `test-sidecar` asserts the same for one request
+(its write, its log entry, its dispatch), from a sidecar's handle and
+from a Zig one. A refusal closes the connection, so a client that is
 refused pays for a new connection as well.
 
 ## What it suggests
