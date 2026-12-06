@@ -319,6 +319,13 @@ fn inspect(args: InspectArgs) void {
                 stdout.print("{s}: not a write-ahead log\n", .{args.path}) catch {};
                 return;
             },
+            error.LogVersionUnsupported => {
+                stdout.print(
+                    "{s}: a write-ahead log in another format version than this tool reads\n",
+                    .{args.path},
+                ) catch {};
+                return;
+            },
         };
 
         stdout.print("\n--- Worker dispatches ---\n", .{}) catch {};

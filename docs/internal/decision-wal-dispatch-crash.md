@@ -268,7 +268,8 @@ COMMIT that fails stops the process.
 | A jump in the numbering from an earlier hole | Starts, and says so again |
 | Another lineage; or a log beside a database that has no row | Refuses |
 | The entry at the marker's number has another checksum | Refuses: the two files went separate ways |
-| The file is not a log of this format; or the database's row is not what the server wrote | Refuses |
+| The file is not a log; or the database's row is not what the server wrote | Refuses |
+| The file is a log in another version's format | Refuses, and says both version numbers (`LogVersionUnsupported`) |
 | The copy of a tail cannot be written or synced | Refuses. The log still holds the tail |
 
 **Why the marker alone is not enough.** After a process dies between

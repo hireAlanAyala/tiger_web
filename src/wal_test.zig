@@ -1071,6 +1071,9 @@ test "WAL: a log in another format version is refused, not misread" {
     // A root of another version: the whole file is another version's.
     try entry_rewrite(0, version_offset, wal_mod.format_version + 1);
     const size_before = (try std.fs.cwd().statFile(test_path())).size;
-    try testing.expectError(error.NotALog, Wal.init(test_path(), null, marker.identity()));
+    try testing.expectError(
+        error.LogVersionUnsupported,
+        Wal.init(test_path(), null, marker.identity()),
+    );
     try testing.expectEqual(size_before, (try std.fs.cwd().statFile(test_path())).size);
 }

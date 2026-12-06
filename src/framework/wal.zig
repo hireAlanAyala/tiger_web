@@ -362,8 +362,9 @@ pub fn WalType(comptime Operation: type) type {
 
         /// Nothing was changed by a start that ends in one of these.
         ///
-        /// - `NotALog`: the file does not begin with a root entry of
-        ///   this format.
+        /// - `NotALog`: the file does not begin with a root entry.
+        /// - `LogVersionUnsupported`: it is a log, in the format of
+        ///   another version of the server.
         /// - `LineageMismatch`: it is a log, of another database.
         /// - `HistoryMismatch`: it is this database's log, and at the
         ///   marker's place it holds another entry than the one the
@@ -373,6 +374,7 @@ pub fn WalType(comptime Operation: type) type {
         ///   synced). The log still holds them.
         pub const InitError = error{
             NotALog,
+            LogVersionUnsupported,
             LineageMismatch,
             HistoryMismatch,
             SetAsideFailed,
@@ -406,17 +408,12 @@ pub fn WalType(comptime Operation: type) type {
                     .marker_checksum = row.marker_checksum,
                 });
             }
-            switch (probe(path)) {
+            switch (try probe(path)) {
                 .absent => {},
                 .log => {
                     log.mark.warn("{s}: is a log, and the database has never had one. They " ++
                         "are not one history. Nothing was changed", .{path});
                     return error.DatabaseNotOfThisLog;
-                },
-                .other => {
-                    log.warn("{s}: not a write-ahead log of this server. The file is left " ++
-                        "as it is", .{path});
-                    return error.NotALog;
                 },
             }
             // The database first, and on disk: see
@@ -430,18 +427,55 @@ pub fn WalType(comptime Operation: type) type {
         }
 
         /// What is at the log's path, without changing it.
-        fn probe(path: [:0]const u8) enum { absent, log, other } {
+        const FormatError = error{ NotALog, LogVersionUnsupported };
+
+        fn probe(path: [:0]const u8) FormatError!enum { absent, log } {
             const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch |err| {
-                return switch (err) {
-                    error.FileNotFound => .absent,
-                    else => .other,
-                };
+                switch (err) {
+                    error.FileNotFound => return .absent,
+                    else => {
+                        log.warn("{s}: cannot be read ({}). It is left as it is", .{ path, err });
+                        return error.NotALog;
+                    },
+                }
             };
             defer std.posix.close(read_fd);
 
-            const stat = std.posix.fstat(read_fd) catch return .other;
+            const stat = std.posix.fstat(read_fd) catch return error.NotALog;
             if (stat.size == 0) return .absent;
-            return if (root_read(read_fd) != null) .log else .other;
+            if (root_read(read_fd) != null) return .log;
+            return format_refused(path, read_fd, @intCast(stat.size));
+        }
+
+        /// Why a file that does not begin with this version's root
+        /// entry is not read, said in the log output: it is a log in
+        /// another version's format, or it is not a log.
+        fn format_refused(path: []const u8, read_fd: std.posix.fd_t, file_size: u64) FormatError {
+            if (root_version_other(read_fd, file_size)) |version| {
+                log.mark.warn("{s}: a write-ahead log in format version {d}. This server " ++
+                    "reads version {d}. The file is left as it is", .{
+                    path,
+                    version,
+                    format_version,
+                });
+                return error.LogVersionUnsupported;
+            }
+            log.warn("{s}: not a write-ahead log of this server: it does not begin with " ++
+                "the root entry. The file is left as it is", .{path});
+            return error.NotALog;
+        }
+
+        /// The format version of a log that another version of the
+        /// server wrote: its first entry is whole and is a root entry
+        /// (every version's header begins the same way, up to and
+        /// including the version byte), and says another version.
+        fn root_version_other(read_fd: std.posix.fd_t, file_size: u64) ?u8 {
+            if (file_size == 0) return null;
+            const hdr = entry_read_any_version(read_fd, 0, file_size) orelse return null;
+            if (hdr.op != 0) return null;
+            if (hdr.operation != @intFromEnum(@as(Operation, .root))) return null;
+            if (hdr.version == format_version) return null;
+            return hdr.version;
         }
 
         /// Initialize a WAL from the given path. If `pending` is non-null,
@@ -501,7 +535,7 @@ pub fn WalType(comptime Operation: type) type {
         /// Read a log without changing it and without a database: for
         /// tools. The marker is not known, so nothing is held to be
         /// uncommitted, and an unreadable tail is counted, not cut.
-        pub fn inspect(path: [:0]const u8, pending: ?*PendingIndex) error{NotALog}!Recovery {
+        pub fn inspect(path: [:0]const u8, pending: ?*PendingIndex) FormatError!Recovery {
             assert(path.len > 0);
             const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
                 return error.NotALog;
@@ -510,7 +544,7 @@ pub fn WalType(comptime Operation: type) type {
 
             const stat = std.posix.fstat(read_fd) catch return error.NotALog;
             const file_size: u64 = @intCast(stat.size);
-            if (root_read(read_fd) == null) return error.NotALog;
+            if (root_read(read_fd) == null) return format_refused(path, read_fd, file_size);
             const scan = scan_entries(read_fd, file_size, pending, null);
             return .{
                 .entries = scan.entries,
@@ -622,9 +656,7 @@ pub fn WalType(comptime Operation: type) type {
             }
 
             const lineage = root_read(read_fd) orelse {
-                log.warn("{s}: not a write-ahead log of this server: it does not begin " ++
-                    "with the root entry. The file is left as it is", .{path});
-                return error.NotALog;
+                return format_refused(path, read_fd, file_size);
             };
             if (lineage != identity.lineage) {
                 log.mark.warn("{s}: is the log of another database (lineage {x:0>32}, and " ++
@@ -810,6 +842,17 @@ pub fn WalType(comptime Operation: type) type {
         /// null when what is there is not one: cut short, of a wrong
         /// length, with a wrong checksum, or of another format.
         fn entry_read(read_fd: std.posix.fd_t, offset: u64, file_size: u64) ?*const EntryHeader {
+            const hdr = entry_read_any_version(read_fd, offset, file_size) orelse return null;
+            if (hdr.version != format_version) return null;
+            return hdr;
+        }
+
+        /// An entry that is whole, in whichever version's format.
+        fn entry_read_any_version(
+            read_fd: std.posix.fd_t,
+            offset: u64,
+            file_size: u64,
+        ) ?*const EntryHeader {
             assert(offset < file_size);
             const entry_buf = &recovery_buffer;
             const n = std.posix.pread(
@@ -836,7 +879,6 @@ pub fn WalType(comptime Operation: type) type {
             // Written as zero by every version that writes this
             // header; anything else was not written by one.
             if (!stdx.zeroed(&hdr.reserved)) return null;
-            if (hdr.version != format_version) return null;
             return hdr;
         }
 

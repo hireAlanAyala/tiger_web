@@ -126,8 +126,10 @@ start picks up from the log.
 a log it can show to belong together. It refuses, and changes nothing,
 when:
 
-- the file at the log's path is not a log, or was written by a version
-  with another log format;
+- the file at the log's path is not a log;
+- it is a log that another version of the server wrote, in a format
+  this one does not read (the message gives both version numbers):
+  start the version that wrote it, or move the log away;
 - the log is another database's, or the database has never had a log
   and one is there (you copied a database, or a log, from another
   deployment);

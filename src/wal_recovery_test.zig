@@ -819,6 +819,65 @@ test "open: a file that is not a log is refused before the database is touched" 
     );
 }
 
+/// A log as another version of the server left it: a root entry that
+/// is whole, and says format version `version`.
+fn log_of_version_write(path: []const u8, version: u8) !void {
+    assert(version != wal_mod.format_version);
+    const checksum = @import("framework/checksum.zig");
+    var root = std.mem.zeroes(wal_mod.EntryHeader);
+    root.entry_len = @sizeOf(wal_mod.EntryHeader);
+    root.operation = @intFromEnum(Operation.root);
+    root.version = version;
+    const bytes = std.mem.asBytes(&root);
+    root.checksum = checksum.checksum(bytes[@sizeOf(u128)..]);
+    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = std.mem.asBytes(&root) });
+}
+
+test "open: a log in another format version is refused as that, and kept" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try log_of_version_write(f.path, 1);
+    const before = try std.fs.cwd().readFileAlloc(testing.allocator, f.path, 4096);
+    defer testing.allocator.free(before);
+
+    var storage = try Storage.init(f.db);
+    defer storage.deinit();
+
+    // Before the database is given anything, by a start.
+    const mark = marks.check("a write-ahead log in format version");
+    try testing.expectError(
+        error.LogVersionUnsupported,
+        Wal.open(f.path, null, &storage, lineage_a),
+    );
+    try mark.expect_hit();
+    try testing.expectEqual(
+        @as(?storage_mod.LogIdentity, null),
+        try storage.log_identity_read(),
+    );
+    // With a database that has a log of its own, and by the tool.
+    var pending = Wal.PendingIndex{};
+    try testing.expectError(
+        error.LogVersionUnsupported,
+        Wal.init(f.path, &pending, f.marker.identity()),
+    );
+    try testing.expectError(error.LogVersionUnsupported, Wal.inspect(f.path, &pending));
+
+    const after = try std.fs.cwd().readFileAlloc(testing.allocator, f.path, 4096);
+    defer testing.allocator.free(after);
+
+    try testing.expectEqualSlices(u8, before, after);
+
+    // A root entry of another version that is damaged is no log at all.
+    var damaged = try testing.allocator.dupe(u8, before);
+    defer testing.allocator.free(damaged);
+
+    damaged[40] ^= 0xff;
+    try std.fs.cwd().writeFile(.{ .sub_path = f.path, .data = damaged });
+    try testing.expectError(error.NotALog, Wal.inspect(f.path, &pending));
+}
+
 test "open: a database whose row was changed from outside is refused" {
     var f: Fixture = undefined;
     try f.init();

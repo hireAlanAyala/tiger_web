@@ -507,14 +507,14 @@ fn log_open_refused(err: App.Wal.OpenError, wal_path: []const u8, db: []const u8
         "or move the log away: the server then begins a new one, and says what the " ++
         "database committed that it no longer has";
     switch (err) {
-        error.NotALog => log.err("{s} is not this server's write-ahead log, or a version " ++
-            "with another log format wrote it (this one reads format {d}). It is where " ++
+        error.NotALog => log.err("{s} is not a write-ahead log of this server. It is where " ++
             "the log of --db={s} is kept. Nothing was changed: move the file away to " ++
-            "begin a new log, or give the database it belongs to", .{
-            wal_path,
-            App.Wal.entry_format_version,
-            db,
-        }),
+            "begin a new log, or give the database it belongs to", .{ wal_path, db }),
+        error.LogVersionUnsupported => log.err("{s} is a write-ahead log in a format this " ++
+            "server does not read (it reads version {d}; the version found is in the " ++
+            "warning above). Another version of the server wrote it. Nothing was " ++
+            "changed: start that version on it, or move the file away to begin a new " ++
+            "log for --db={s}", .{ wal_path, App.Wal.entry_format_version, db }),
         error.LineageMismatch => log.err("{s} is the log of another database than " ++
             "--db={s}. {s}", .{ wal_path, db, resolve }),
         error.DatabaseNotOfThisLog => log.err("{s} is a log, and --db={s} has never had " ++
