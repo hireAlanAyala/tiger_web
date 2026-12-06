@@ -630,9 +630,10 @@ fn build_sim(
 /// shape (config_verify always on, two sidecars, two slots).
 ///
 /// Its project is the TypeScript example's: the file `tiger-web build`
-/// wrote for it, as a user's server gets it. That project has no
-/// native handlers, so the server's ordinary per-operation fork sends
-/// every request to the simulated sidecar. Its schema comes from
+/// wrote for it, as a user's server gets it, with one operation given
+/// a native handler (`src/sim_sidecar_project.zig`, which says why).
+/// Every other operation has none, so the server's ordinary
+/// per-operation fork sends its requests to the simulated sidecar. Its schema comes from
 /// outside the server, as for any such project: the simulation embeds
 /// the example's `schema.sql` and applies it to each database.
 fn build_sidecar_sim(
@@ -653,12 +654,17 @@ fn build_sidecar_sim(
         .optimize = options.optimize,
     });
     sidecar_sim.root_module.addImport("stdx", options.stdx_module);
-    build_project.project_add(
-        b,
-        sidecar_sim,
-        options.stdx_module,
-        b.path("examples/ecommerce-ts/tigerweb/project.generated.zig"),
-    );
+    // The example's generated file is a named import of the project's
+    // root, which is in `src/` and cannot reach it by path.
+    const sidecar_sim_project = b.createModule(.{
+        .root_source_file = b.path("src/sim_sidecar_project.zig"),
+    });
+    sidecar_sim_project.addImport("stdx", options.stdx_module);
+    sidecar_sim_project.addImport("host", sidecar_sim.root_module);
+    sidecar_sim_project.addAnonymousImport("project_generated", .{
+        .root_source_file = b.path("examples/ecommerce-ts/tigerweb/project.generated.zig"),
+    });
+    sidecar_sim.root_module.addImport("project", sidecar_sim_project);
     sidecar_sim.root_module.addAnonymousImport("project_schema", .{
         .root_source_file = b.path("examples/ecommerce-ts/schema.sql"),
     });

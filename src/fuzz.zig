@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const message = @import("project").message;
 const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
+const tiger_worker = @import("framework/worker.zig");
 const auth = @import("framework/auth.zig");
 const fuzz_lib = @import("fuzz_lib.zig");
 const fuzz_messages = @import("project").fuzz_messages;
@@ -35,7 +36,11 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);
     const fw = Handlers.FwCtx{ .identity = identity, .now = sm.now };
-    const result = handler.handler_execute(cache, msg, fw, &write_view);
+    // What the handle dispatches is committed by the server, which this
+    // path does not go through.
+    var dispatches_buf: [tiger_worker.section_max]u8 = undefined;
+    var dispatches = tiger_worker.DispatchScope.init(&dispatches_buf);
+    const result = handler.handler_execute(cache, msg, fw, &write_view, &dispatches);
     sm.commit_batch();
     return result.status;
 }

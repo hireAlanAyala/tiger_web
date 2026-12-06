@@ -1705,7 +1705,6 @@ const WorkerUse = enum {
 /// server refuses a target that is not a worker.
 fn worker_uses_check(file: FileRecord, annotations: []const Annotation, writer: anytype) !u32 {
     const adapter = find_adapter(file.path) orelse return 0;
-    if (adapter.runtime != .sidecar) return 0;
 
     var errors: u32 = 0;
     var tokens = CodeTokenIterator{
@@ -1753,6 +1752,9 @@ fn worker_use(
     const content = file.content;
     assert(std.mem.eql(u8, content[token.start..token.end], "worker"));
 
+    // A Zig handler has no named import: it takes the project's
+    // `worker` by that name, `const worker = t.worker;`.
+    if (in_zig_worker_binding(content, token.start)) return .import;
     if (in_named_import(content, token.start)) {
         // `worker as w`, `w as worker`: the name stands for the SDK's
         // primitive and for nothing else.
@@ -1773,6 +1775,24 @@ fn worker_use(
     while (pos < content.len and (content[pos] == ' ' or content[pos] == '\t')) pos += 1;
     if (pos == content.len or content[pos] != '(') return .not_a_call;
     return .dispatch;
+}
+
+/// Whether `at` is in a line that is `const worker = <path>.worker;`
+/// and nothing else: the name bound to the thing of that name.
+fn in_zig_worker_binding(content: []const u8, at: usize) bool {
+    assert(at <= content.len);
+    const line_start = if (std.mem.lastIndexOfScalar(u8, content[0..at], '\n')) |i| i + 1 else 0;
+    const line_end = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
+    const line = std.mem.trim(u8, content[line_start..line_end], " \t\r");
+    const head = "const worker = ";
+    const tail = ".worker;";
+    if (!std.mem.startsWith(u8, line, head)) return false;
+    if (!std.mem.endsWith(u8, line, tail)) return false;
+    if (line.len <= head.len + tail.len) return false;
+    for (line[head.len .. line.len - tail.len]) |char| {
+        if (!is_identifier_char(char) and char != '.') return false;
+    }
+    return true;
 }
 
 /// Whether `at` is among the names of an `import { ... }`: nothing
@@ -4822,15 +4842,69 @@ test "worker uses: a call inside a template literal is refused, not missed" {
     , &buffer));
 }
 
-test "worker uses: a Zig file is not a sidecar's" {
+/// What `worker_uses_check` reports for one Zig file: the number of
+/// errors and the report.
+fn test_worker_uses_zig(content: []const u8, report: *std.ArrayList(u8)) !u32 {
+    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
+    defer free_test_scan(&annotations);
+
+    const scan_errors = try scan_file_content(
+        std.testing.allocator,
+        content,
+        "//",
+        "file.zig",
+        &annotations,
+    );
+    try std.testing.expectEqual(@as(u32, 0), scan_errors);
+    const file: FileRecord = .{ .path = "file.zig", .content = content };
+    return worker_uses_check(file, annotations.items, report.writer());
+}
+
+test "worker uses: a Zig handler binds the name and calls it in its handle" {
     var report = std.ArrayList(u8).init(std.testing.allocator);
     defer report.deinit();
 
-    const file: FileRecord = .{ .path = "a.zig", .content = "const worker = 1;" };
-    try std.testing.expectEqual(
-        @as(u32, 0),
-        try worker_uses_check(file, &.{}, report.writer()),
-    );
+    try std.testing.expectEqual(@as(u32, 0), try test_worker_uses_zig(
+        \\const t = @import("../prelude.zig");
+        \\const worker = t.worker;
+        \\
+        \\// [handle] .create_order
+        \\pub fn handle(ctx: Context, db: anytype) t.ExecuteResult {
+        \\    // worker is not code here, and "worker" is not either.
+        \\    _ = db;
+        \\    worker.charge_payment(ctx.prefetched.order.id, .{ .amount = 5 });
+        \\    return .{ .status = .ok };
+        \\}
+    , &report));
+    try std.testing.expectEqualStrings("", report.items);
+}
+
+test "worker uses: in a Zig file too, only a handle dispatches, and only by that name" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(u32, 4), try test_worker_uses_zig(
+        \\const t = @import("../prelude.zig");
+        \\const worker = t.worker;
+        \\const other = t.worker;
+        \\
+        \\fn charge(id: u128) void {
+        \\    worker.charge_payment(id, .{});
+        \\}
+        \\
+        \\// [handle] .create_order
+        \\pub fn handle(ctx: Context, db: anytype) t.ExecuteResult {
+        \\    _ = db;
+        \\    charge(ctx.prefetched.order.id);
+        \\    const w = worker;
+        \\    t.worker.charge_payment(1, .{});
+        \\    return .{ .status = .ok };
+        \\}
+    , &report));
+    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:3:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:6:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:13:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:14:") != null);
 }
 
 // --- scan_file_content tests ---

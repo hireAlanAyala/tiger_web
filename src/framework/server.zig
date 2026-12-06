@@ -7,6 +7,7 @@ const Time = @import("time.zig").Time;
 const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const WorkerOutcome = @import("protocol.zig").WorkerOutcome;
+const fw_worker = @import("worker.zig");
 const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
 
@@ -374,6 +375,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Recording scratch — WriteView records SQL writes here during commit.
         /// Separate from wal_scratch to avoid aliasing in append_writes.
         wal_record_scratch: [@import("wal.zig").entry_max]u8 = undefined,
+        /// What the native handle that is running dispatches
+        /// (`worker.zig`). One buffer: a native handle runs to its end
+        /// and is committed before the next begins.
+        native_dispatches_buf: [fw_worker.section_max]u8 = undefined,
 
         /// Worker pending dispatch index — tracks unresolved worker dispatches.
         /// Rebuilt from WAL on startup, updated on dispatch/completion/dead.
@@ -2568,12 +2573,48 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             else
                 Storage.WriteView.init(sm.storage);
 
-            const handle_result = handler.handler_execute(slot.cache.?, msg, fw, &write_view);
+            var dispatches = fw_worker.DispatchScope.init(&server.native_dispatches_buf);
+            const handle_result = handler.handler_execute(
+                slot.cache.?,
+                msg,
+                fw,
+                &write_view,
+                &dispatches,
+            );
 
+            // What the handle dispatched is committed with its writes
+            // or the request fails with none of them kept: the steps a
+            // sidecar's handle goes through in `.handle_pending` and
+            // `.execute_writes`, in the same order.
+            const wal_op_before = if (server.wal) |wal| wal.op else 0;
+            var refused = server.native_dispatches_refused(msg.operation, &dispatches);
+            if (refused == null and is_mutation) {
+                if (!server.append_writes_to_wal(msg.operation, sm.now, &write_view, &dispatches)) {
+                    refused = .failed;
+                }
+            }
+            if (refused) |response| {
+                if (is_mutation) {
+                    if (server.wal) |wal| assert(wal.op == wal_op_before);
+                    if (server.wal) |wal| wal.transaction_rolled_back();
+                    sm.rollback_batch();
+                    server.handle_lock = null;
+                }
+                server.cancel_slot(slot, .in_dispatch, response);
+                return false;
+            }
             if (is_mutation) {
-                server.append_writes_to_wal(msg.operation, sm.now, &write_view);
                 sm.commit_batch();
                 if (server.wal) |wal| wal.transaction_committed();
+                // After the commit, as for a sidecar's handle: derived
+                // state does not run ahead of the transaction.
+                if (dispatches.count > 0 and wal_op_before > 0) {
+                    server.add_dispatches_to_pending(
+                        dispatches.bytes(),
+                        dispatches.count,
+                        wal_op_before,
+                    );
+                }
             }
 
             slot.pipeline_resp = .{
@@ -2611,32 +2652,93 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
-        /// Append recorded SQL writes from a mutation handler into the
-        /// WAL. No-op if there is no WAL (sim tests). A WAL that has
-        /// stopped taking writes still counts the entry.
+        /// Null when what a native handle dispatched can be committed;
+        /// otherwise what its client is told, with a warning. The calls
+        /// were within the limits, the operation is one that writes
+        /// (else the request failed: the handler has to change), and
+        /// the pending index has room (else unavailable: retry). Pair:
+        /// a sidecar's handle is held to the same three, with the same
+        /// answers: the first where its `worker` call throws, the others
+        /// when its RESULT is parsed (`dispatches_have_room`).
+        fn native_dispatches_refused(
+            server: *const Server,
+            operation: App.Operation,
+            dispatches: *const fw_worker.DispatchScope,
+        ) ?CancelResponse {
+            assert(dispatches.count <= constants.dispatches_per_handle_max);
+            if (dispatches.refused) |refusal| {
+                assert(dispatches.refused_name.len > 0);
+                switch (refusal) {
+                    .too_many => log.mark.warn("handle refused: .{s}: worker.{s}: " ++
+                        "a handle dispatches at most {d} workers", .{
+                        @tagName(operation),
+                        dispatches.refused_name,
+                        constants.dispatches_per_handle_max,
+                    }),
+                    .body_too_large => log.mark.warn("handle refused: .{s}: worker.{s}: " ++
+                        "the body is more than {d} bytes of JSON", .{
+                        @tagName(operation),
+                        dispatches.refused_name,
+                        fw_worker.body_max,
+                    }),
+                }
+                return .failed;
+            }
+            if (dispatches.count == 0) return null;
+            if (!operation.is_mutation()) {
+                // The build marks a handle that dispatches as one that
+                // writes; this one it did not see dispatch.
+                log.mark.warn("handle refused: .{s} dispatches {d} workers and is not " ++
+                    "marked as a mutation", .{ @tagName(operation), dispatches.count });
+                return .failed;
+            }
+            if (server.pending_has_room(dispatches.count, 0)) return null;
+            log.mark.warn("handle refused: no room: .{s} dispatches {d} workers " ++
+                "and {d} are waiting already. The limit is {d}", .{
+                @tagName(operation),
+                dispatches.count,
+                server.pending_index.len,
+                server.pending_index.entries.len,
+            });
+            return .unavailable;
+        }
+
+        /// Append what a native mutation's handle did to the WAL: its
+        /// recorded SQL writes and its dispatches, one entry. True
+        /// with no WAL (sim tests). A WAL that has stopped taking
+        /// writes still counts the entry.
+        ///
+        /// False when the entry dispatches a worker and the marker
+        /// could not be moved to it: nothing was appended, and the
+        /// caller rolls the transaction back.
         fn append_writes_to_wal(
             server: *Server,
             operation: App.Operation,
             now: i64,
             write_view: *const Storage.WriteView,
-        ) void {
+            dispatches: *const fw_worker.DispatchScope,
+        ) bool {
             assert(operation.is_mutation());
             assert(now >= 0);
-            const wal = server.wal orelse return;
+            assert(dispatches.refused == null);
+            const wal = server.wal orelse return true;
             wal.prepare_writes(
                 operation,
                 now,
                 if (write_view.record_buf) |buf| buf[0..write_view.record_pos] else "",
                 write_view.record_count,
-                "", // no worker dispatches on the native pipeline
-                0,
+                dispatches.bytes(),
+                dispatches.count,
                 &server.wal_scratch,
             );
+            // Pair: the marker moves for exactly the entries recovery
+            // takes to be worker entries (`EntryHeader.worker_related`).
+            assert(wal.prepared.?.worker == (dispatches.count > 0));
+            const written = wal.commit_prepared(server.state_machine.storage, &server.wal_scratch);
             // An entry without workers does not move the marker, so
             // there is nothing of it that can be refused.
-            assert(!wal.prepared.?.worker);
-            const written = wal.commit_prepared(server.state_machine.storage, &server.wal_scratch);
-            assert(written);
+            if (dispatches.count == 0) assert(written);
+            return written;
         }
 
         /// Render: call the handler's render fn to produce HTML, then
@@ -2811,21 +2913,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(count <= constants.dispatches_per_handle_max);
             if (count == 0) return true;
             assert(slot.sidecar.is_mutation);
-
-            const pending_max = server.pending_index.entries.len;
             // A completion frees the place of the dispatch it ends
             // before its own are added, as recovery does.
             const completes: u8 = @intFromBool(slot.sidecar.worker_completes_op != 0);
-            const waiting = server.pending_index.len - completes;
-            if (waiting + count <= pending_max) return true;
+            if (server.pending_has_room(count, completes)) return true;
             log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers " ++
                 "and {d} are waiting already. The limit is {d}", .{
                 @tagName(slot.sidecar.operation),
                 count,
-                waiting,
-                pending_max,
+                server.pending_index.len - completes,
+                server.pending_index.entries.len,
             });
             return false;
+        }
+
+        /// Whether the pending index has room for `count` more, once
+        /// `completes` of those waiting have ended. For a handle of
+        /// either runtime.
+        fn pending_has_room(server: *const Server, count: u8, completes: u8) bool {
+            assert(count > 0);
+            assert(count <= constants.dispatches_per_handle_max);
+            assert(completes <= 1);
+            assert(server.pending_index.len >= completes);
+            const waiting = server.pending_index.len - completes;
+            return waiting + count <= server.pending_index.entries.len;
         }
 
         /// Parse the fixed-prefix header of a combined RESULT into the
@@ -3203,7 +3314,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.sidecar.worker_entry = null;
             }
             if (slot.sidecar.handle_dispatch_count > 0 and wal_op_before > 0) {
-                server.add_slot_dispatches_to_pending(slot, wal_op_before);
+                server.add_dispatches_to_pending(
+                    slot.sidecar.handle_dispatches(),
+                    slot.sidecar.handle_dispatch_count,
+                    wal_op_before,
+                );
             }
             server.handle_lock = null;
 
@@ -3319,23 +3434,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
         }
 
-        /// Slot-based variant of add_dispatches_to_pending. Iterates
-        /// the dispatches encoded in slot.sidecar.handle_dispatches()
-        /// and inserts them into the pending index.
-        fn add_slot_dispatches_to_pending(
+        /// Add the dispatches of the entry just committed (`wal_op`) to
+        /// the pending index. For a handle of either runtime:
+        /// `dispatches` is the section the entry holds.
+        fn add_dispatches_to_pending(
             server: *Server,
-            slot: *const PipelineSlot,
+            dispatches: []const u8,
+            count: u8,
             wal_op: u64,
         ) void {
             assert(wal_op > 0);
-            assert(slot.sidecar.handle_dispatch_count > 0);
+            assert(count > 0);
+            assert(count <= constants.dispatches_per_handle_max);
             const pd = @import("pending_dispatch.zig");
-            const dispatches = slot.sidecar.handle_dispatches();
             var dpos: usize = 0;
-            for (0..slot.sidecar.handle_dispatch_count) |index| {
-                // Pair: every dispatch was parsed and its name checked
-                // when the RESULT arrived
-                // (`parse_dispatches_section_into_slot`).
+            for (0..count) |index| {
+                // Pair: a sidecar's dispatches were parsed and their
+                // names checked when the RESULT arrived
+                // (`parse_dispatches_section_into_slot`); a native
+                // handle's were written by `worker.zig`, whose names
+                // are the worker operations.
                 const parsed = pd.parse_one_dispatch(dispatches, &dpos).?;
                 // The same identity recovery gives it: this entry's op
                 // and the dispatch's place in it.
@@ -3346,16 +3464,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     parsed,
                     server.state_machine.now,
                 ).?;
-                // There is room (`dispatches_have_room`), and no other
+                // There is room (`pending_has_room`), and no other
                 // dispatch has this identity: every entry has a place
                 // of its own in the log, also one the log could not
                 // write (`Wal.disabled`).
                 const added = server.pending_index.add(dispatch);
                 assert(added);
             }
-            if (server.wal.?.disabled) {
-                server.log_off_dispatches += slot.sidecar.handle_dispatch_count;
-            }
+            assert(dpos == dispatches.len);
+            if (server.wal.?.disabled) server.log_off_dispatches += count;
         }
 
         /// A dispatch ended (completed or dead) while the log takes no

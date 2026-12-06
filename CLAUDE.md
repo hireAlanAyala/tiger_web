@@ -268,6 +268,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
+| `src/framework/worker.zig` | `WorkerType(Operation)` — `worker.<name>(id, body)` in a native handle: records the dispatch, in the bytes the log entry holds, in the scope of the handle that is running. The server commits it as it commits a sidecar's |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
 | `src/framework/message_bus.zig` | `MessageBusType(IO, options)` — sidecar Unix socket transport, connection pool, direct `accept()` per tick |
 | `src/framework/auth.zig` | Cookie signing/verification (HMAC-SHA256), session management |
@@ -335,7 +336,8 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
 | `src/sim_io.zig` | Simulated IO — deterministic replacement for the real IO, shared with sim_sidecar |
-| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: no native handlers, so every request goes to the simulated sidecar |
+| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: every request goes to the simulated sidecar, but for one operation |
+| `src/sim_sidecar_project.zig` | That project's root: the example's generated names, with one operation (`cancel_order`) given a native handler that dispatches a worker, for the "native worker" tests |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 | `src/wal_recovery_test.zig` | What a start does with a log and the database's word about it: lineage, marker, entries set aside (stopped after each step), refusals. Real files, and SQLite for `Wal.open` |

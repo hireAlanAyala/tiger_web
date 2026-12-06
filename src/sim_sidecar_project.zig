@@ -1,0 +1,131 @@
+//! The project of the sidecar simulation (`sim_sidecar.zig`): the
+//! TypeScript example's, as `tiger-web build` wrote it, with one
+//! operation given a native handler.
+//!
+//! The one handler is here to dispatch a worker from Zig in a server
+//! that has a sidecar to run it, a log, and a harness that can end the
+//! process at a COMMIT. Every other operation has no native handler,
+//! so the per-operation fork still sends it to the simulated sidecar,
+//! and the worker the native handle dispatches is run and completed
+//! there, as the same worker dispatched from TypeScript is.
+//!
+//! `cancel_order` is the operation taken: no test of the
+//! simulation sends it to the sidecar.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const stdx = @import("stdx");
+const tiger_web = @import("host").tiger_web;
+const generated = @import("project_generated");
+
+pub const Operation = generated.Operation;
+pub const Status = generated.Status;
+pub const registry_checksum = generated.registry_checksum;
+pub const routes = generated.routes;
+
+/// The native operation, and the worker its handle dispatches.
+pub const native_operation: Operation = .cancel_order;
+pub const native_worker_operation: Operation = .charge_payment;
+
+comptime {
+    assert(!native_operation.is_worker());
+    assert(native_operation.is_mutation());
+    assert(native_worker_operation.is_worker());
+}
+
+/// The server runs no queries ahead of a native handler.
+pub fn prefetch_specs(
+    comptime PrefetchSpec: type,
+) @TypeOf(generated.prefetch_specs(PrefetchSpec)) {
+    var specs = generated.prefetch_specs(PrefetchSpec);
+    specs[@intFromEnum(native_operation)] = null;
+    return specs;
+}
+
+pub const handler_imports = struct {
+    pub const cancel_order = native_handler;
+};
+
+/// What the next runs of the native handle do. Set by a test, which
+/// puts it back.
+pub const native_script = struct {
+    /// How many times the handle calls the worker.
+    pub var dispatch_count: u32 = 1;
+    /// Bytes of text in each call's body.
+    pub var body_text_len: usize = 0;
+
+    pub fn reset() void {
+        dispatch_count = 1;
+        body_text_len = 0;
+    }
+};
+
+/// What every dispatch carries when it has no text: the id and the
+/// body the simulated sidecar's handler dispatches, so that the two
+/// can be compared byte for byte.
+pub const native_dispatch_id: u128 = 0x0f0e0d0c0b0a09080706050403020100;
+pub const native_amount: u32 = 1299;
+
+const native_handler = struct {
+    const Message = tiger_web.app.Message;
+    const worker = tiger_web.app.worker;
+
+    pub const Prefetch = struct {};
+
+    pub const Context = tiger_web.handler.HandlerContextType(
+        Prefetch,
+        void,
+        tiger_web.message.PrefetchIdentity,
+        enum { ok },
+    );
+
+    /// Asked of every native handler; nothing fuzzes this project.
+    pub fn gen_fuzz_message(prng: *stdx.PRNG, pools: anytype) ?Message {
+        _ = pools;
+        return Message.init(native_operation, prng.int(u128) | 1, 0, {});
+    }
+
+    pub fn route(params: tiger_web.parse.RouteParams, body: []const u8) ?Message {
+        _ = body;
+        const id = stdx.parse_uuid(params.get("id") orelse return null) orelse
+            return null;
+        return Message.init(native_operation, id, 0, {});
+    }
+
+    pub fn prefetch(storage: anytype, msg: *const Message) ?Prefetch {
+        _ = storage;
+        _ = msg;
+        return .{};
+    }
+
+    pub fn handle(ctx: Context, db: anytype) tiger_web.state_machine.HandleResult {
+        // One row per run: the write the dispatches are committed with.
+        native_run += 1;
+        const text = [_]u8{'a'} ** (tiger_web.worker.body_max + 1);
+        assert(native_script.body_text_len <= text.len);
+        for (0..native_script.dispatch_count) |_| {
+            if (native_script.body_text_len == 0) {
+                worker.charge_payment(native_dispatch_id, .{ .amount = native_amount });
+            } else {
+                worker.charge_payment(native_dispatch_id, .{
+                    .text = @as([]const u8, text[0..native_script.body_text_len]),
+                });
+            }
+        }
+        _ = ctx;
+        db.execute("INSERT INTO collections (id, name) VALUES (?1, ?2);", .{
+            @as(u128, native_run),
+            "native",
+        });
+        return .{};
+    }
+
+    pub fn render(ctx: Context) []const u8 {
+        _ = ctx;
+        return "<div>cancelled</div>";
+    }
+};
+
+/// Runs of the native handle since the process began: the id of the
+/// row each writes.
+pub var native_run: u32 = 0;

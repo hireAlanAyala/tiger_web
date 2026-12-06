@@ -1480,6 +1480,8 @@ const DeadFilesDetector = struct {
             "main.zig",
             "sim.zig",
             "sim_sidecar.zig",
+            // The root of the sidecar simulation's project module.
+            "sim_sidecar_project.zig",
             "fuzz_tests.zig",
             "integration_tests.zig",
             "project_tests.zig",

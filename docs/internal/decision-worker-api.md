@@ -245,6 +245,55 @@ entry, like any handle's.
   covers fan-out; anything longer is a chain (`charge_payment` completes,
   then dispatches `send_order_email`).
 
+## 11. A Zig `handle` dispatches with the same call
+
+```zig
+const worker = t.worker;
+
+// [handle] .create_order
+pub fn handle(ctx: Context, db: anytype) t.HandleResult {
+    db.execute(t.sql.orders.insert, .{ ... });
+    worker.charge_payment(order.id, .{ .amount = total });
+    return .{};
+}
+```
+
+The same name, the same two arguments, nothing returned, nothing
+passed in to `handle` (decided 2026-12-05, built the same day:
+`src/framework/worker.zig`). `worker` is the project's
+(`tiger_web.app.worker`; a prelude passes it on): one name per worker
+operation, so a name that is no worker's does not compile. The body is
+a struct with named fields, written as JSON, or `.{}` for none.
+
+What the server does with it is what it does with a dispatch from the
+sidecar, by the same code from the log onwards:
+
+- The call runs nothing. It records the dispatch in the bytes the log
+  entry holds; the server commits them with the handle's writes, in
+  the one entry and the one transaction, and moves the marker.
+- The same refusals, with the same answers: more than
+  `dispatches_per_handle_max` calls or a body past the limit fails the
+  request (500), no room among the dispatches waiting is a 503, a
+  marker the database refuses fails the request. In each case none of
+  the handle's writes are kept and nothing is logged.
+- The same recovery: a restart reads the dispatch back from the log,
+  and a server that died at the COMMIT does not run its worker.
+
+The build reads the call off the source in either language: it must be
+in the body of a `[handle]`, name a `[worker]`, and it makes the
+operation one that writes.
+
+Two things stay the sidecar's. The worker function itself runs there
+(it is where external IO is allowed), so a project that dispatches
+needs a sidecar to be served. And a worker's completion handler has
+been written only in TypeScript so far; nothing in the server prevents
+a Zig one, and none has been built or tested.
+
+Proved by: `zig build test-sidecar`, the "native worker" tests, in
+which one operation of the simulation's project has a Zig handler
+(`src/sim_sidecar_project.zig`) and every scenario has a twin whose
+dispatch comes from the sidecar.
+
 ---
 
 ## What does not change
@@ -256,8 +305,8 @@ entry, like any handle's.
   SSE: the request that dispatched the worker has already answered.
   That delivery is not built, so today the HTML is discarded. See the
   plan.
-- The handler author's steps are the same in Zig and TypeScript. A
-  native Zig `handle` must be able to dispatch a worker the same way.
+- The handler author's steps are the same in Zig and TypeScript
+  (section 11).
 - No fire-and-forget workers (owner, 2026-04-09).
 - Worker functions are the only place external IO is allowed. Enforcing
   that at build time is the handler-purity work in `roadmap_v1.md`

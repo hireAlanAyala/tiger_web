@@ -18,9 +18,12 @@
    - **Completion render over SSE.** A completion has a render so that
      its result can be pushed to the client. Nothing delivers it today.
      Needs its own design (which client, which connection).
-   - **Dispatch from native Zig handlers.** A dispatch exists only in
-     the sidecar's RESULT frame; a native `handle` cannot record one.
-     Zig and TypeScript handlers differ here.
+   - ~~**Dispatch from native Zig handlers.**~~ **Done** (2026-12-05):
+     `worker.<name>(id, body)` in a Zig `handle`, the same log entry,
+     transaction, refusals and recovery as a dispatch from the sidecar
+     (`decision-worker-api.md`, section 11). Not done: the reference
+     shop does not use it (it is served without a sidecar, and a
+     worker runs in one); a completion handler in Zig is untried.
    - **Sixteen dispatches waiting at once** (`in_flight_workers_max`).
      The seventeenth is a 503 for the request that made it. Reasoned,
      not measured: measure with the example under load.

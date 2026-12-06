@@ -21,6 +21,7 @@ pub const app = @import("app.zig");
 pub const state_machine = @import("state_machine.zig");
 pub const storage = @import("framework/storage.zig");
 pub const handler = @import("framework/handler.zig");
+pub const worker = @import("framework/worker.zig");
 pub const html = @import("framework/html.zig");
 pub const http = @import("framework/http.zig");
 pub const io = @import("framework/io.zig");

@@ -26,6 +26,7 @@ const project_shapes = @import("framework/project.zig");
 const fw_message = @import("framework/message.zig");
 const SqliteStorageType = @import("framework/storage.zig").SqliteStorageType;
 const HandlerDispatchType = @import("framework/handler_dispatch.zig").HandlerDispatchType;
+const fw_worker = @import("framework/worker.zig");
 
 pub const Operation = project.Operation;
 pub const Status = project.Status;
@@ -52,6 +53,10 @@ pub const handler_dispatch = HandlerDispatchType(
     project.handler_imports,
 );
 pub const PrefetchCache = handler_dispatch.PrefetchCache;
+
+/// What a native handle dispatches workers through:
+/// `worker.<name>(id, body)`, one name per worker operation.
+pub const worker: fw_worker.WorkerType(Operation) = .{};
 
 pub const Route = project_shapes.RouteType(Operation);
 
@@ -162,8 +167,9 @@ pub fn HandlersType(comptime StorageParam: type) type {
             msg: Message,
             fw: FwCtx,
             db: anytype,
+            dispatches: *fw_worker.DispatchScope,
         ) state_machine.HandleResult {
-            return handler_dispatch.dispatch_execute(cache, msg, fw, db);
+            return handler_dispatch.dispatch_execute(cache, msg, fw, db, dispatches);
         }
 
         pub fn handler_route(

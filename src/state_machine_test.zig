@@ -25,6 +25,7 @@ const assert = std.debug.assert;
 const message = @import("project").message;
 const auth = @import("framework/auth.zig");
 const App = @import("app.zig");
+const tiger_worker = @import("framework/worker.zig");
 const TestStateMachine = App.SM;
 const PRNG = @import("stdx").PRNG;
 
@@ -76,7 +77,11 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
         .identity = identity,
         .now = sm.now,
     };
-    const handle_result = handler.handler_execute(cache, msg, fw, &write_view);
+    // What the handle dispatches is committed by the server, which this
+    // path does not go through.
+    var dispatches_buf: [tiger_worker.section_max]u8 = undefined;
+    var dispatches = tiger_worker.DispatchScope.init(&dispatches_buf);
+    const handle_result = handler.handler_execute(cache, msg, fw, &write_view, &dispatches);
     sm.commit_batch();
 
     const is_auth = identity.is_authenticated != 0 or

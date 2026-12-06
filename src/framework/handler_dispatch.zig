@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const handler = @import("handler.zig");
+const worker = @import("worker.zig");
 
 /// Runtime where each operation's handler executes. Mirrors the
 /// `Runtime` enum in `src/annotation_scanner.zig` (the manifest's
@@ -113,12 +114,15 @@ pub fn HandlerDispatchType(
             };
         }
 
-        /// Phase 2: dispatch to handler.handle().
+        /// Phase 2: dispatch to handler.handle(). The handle runs in
+        /// `dispatches`, the scope its `worker.<name>(...)` calls are
+        /// recorded in; the caller reads the scope afterwards.
         pub fn dispatch_execute(
             cache: PrefetchCache,
             msg: Message,
             fw: anytype,
             db: anytype,
+            dispatches: *worker.DispatchScope,
         ) HandleResult {
             return switch (msg.operation) {
                 inline else => |comptime_op| {
@@ -132,6 +136,9 @@ pub fn HandlerDispatchType(
                         .fw = fw,
                         .render_buf = &.{},
                     };
+                    worker.run_begin(dispatches);
+                    defer worker.run_end(dispatches);
+
                     return H.handle(ctx, db);
                 },
             };

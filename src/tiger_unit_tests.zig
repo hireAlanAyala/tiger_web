@@ -42,6 +42,7 @@ comptime {
     _ = @import("framework/protocol.zig");
     _ = @import("framework/message.zig");
     _ = @import("framework/html.zig");
+    _ = @import("framework/worker.zig");
     _ = @import("wal_test.zig");
     _ = @import("wal_recovery_test.zig");
     _ = @import("annotation_scanner.zig");

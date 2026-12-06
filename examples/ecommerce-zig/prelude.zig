@@ -50,6 +50,12 @@ pub const OrderStatus = message.OrderStatus;
 
 // --- Storage ---
 pub const Storage = tiger_web.app.Storage;
+
+// --- Workers ---
+//
+// `const worker = t.worker;` in a handler file, then
+// `worker.<name>(id, .{ ... })` in its handle.
+pub const worker = tiger_web.app.worker;
 pub const BoundedListType = stdx.BoundedListType;
 
 // --- Query row types ---
