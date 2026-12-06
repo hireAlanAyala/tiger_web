@@ -84,7 +84,8 @@
    READY handshake flags byte for runtime-specific kill semantics
    (process group kill for npx/poetry). See decision doc:
    `docs/internal/decision-sidecar-lifecycle.md`.
-   Defer until second adapter (Python/Go) is added.
+   Defer until a second adapter is added (Rust: owner, 2026-12-05;
+   the Python adapter was dropped).
 
 10. **E2e test handler failures** — 8 handler logic bugs
    update/search/dashboard rendering failures in sidecar mode.

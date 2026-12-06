@@ -642,11 +642,6 @@ fn tidy_line(file: SourceFile, line: []const u8, line_index: usize, errors: *Err
             (std.mem.indexOf(u8, string_value, "{ ") != null or // CSS rule
                 std.mem.indexOf(u8, string_value, "<") != null or // HTML tag
                 std.mem.indexOf(u8, string_value, "padding:") != null)) return;
-
-        // Tiger-web addition: adapter test fixtures embed JSON manifests
-        // as raw multi-line literals.
-        if (std.mem.startsWith(u8, file.path, "adapters/") and
-            std.mem.indexOf(u8, string_value, "\"phase\":") != null) return;
     }
 
     // Tiger-web addition: in storage.zig tests, SQL DDL/DML literals
@@ -1608,10 +1603,6 @@ test "tidy unix permissions" {
         "packages/ts/src/bin/tigerweb-codegen.ts",
         "packages/ts/src/bin/tigerweb-sidecar.ts",
     };
-    // Tiger-web addition — symlinks aren't in TB.
-    const symlink_files = [_][]const u8{
-        "examples/ecommerce-py/handlers/tiger_web.py",
-    };
 
     const allocator = std.testing.allocator;
     const shell = try Shell.create(allocator);
@@ -1634,15 +1625,6 @@ test "tidy unix permissions" {
             } else false;
 
             if (!expected) return error.UnexpectedExecutable;
-        } else if (std.mem.eql(u8, mode, "120000")) {
-            // Principled — TB doesn't carry symlinks; tiger-web's
-            // examples/ecommerce-py/ uses symlinks to share handler
-            // code with adapters/python/ (pure Python files, single
-            // source of truth). Allow mode 120000 for known symlinks.
-            const expected_symlink = for (symlink_files) |sl| {
-                if (std.mem.eql(u8, path, sl)) break true;
-            } else false;
-            if (!expected_symlink) return error.UnexpectedSymlink;
         } else {
             return error.UnexpectedMode;
         }
