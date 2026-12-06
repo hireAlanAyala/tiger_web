@@ -187,9 +187,16 @@ answer to a later one.
 | Flag | Value | Meaning | The client gets |
 |------|-------|---------|-----------------|
 | success | 0x00 | `data` is the function's result | the rendered page |
-| failure | 0x01 | the sidecar could not answer (handler threw, unknown operation) | 503 |
+| failure | 0x01 | the sidecar could not answer (handler threw, unknown operation); `data` is the reason as text, at most `failure_text_max` (1024) bytes | 503, and nothing of the reason |
 | route_declined | 0x02 | no handler's `route` accepted this request | the same response as an unknown URL |
 | rerouted | 0x03 | the named operation's `route` declined and another's accepted; `data` is a `route_prefetch` result | the rendered page, after one more CALL |
+
+With `failure`, the server writes `data` to its own log (`sidecar
+failed: .<operation> (<stage>): <reason>`), cut to `failure_text_max`
+and with unprintable bytes escaped. That log is where an operator reads
+why a request failed; a sidecar's own output may go nowhere. Say which
+function of which operation failed. The client is never sent the
+reason.
 
 `route_declined` is valid only in answer to a CALL that asked for
 `route`: `route_prefetch`, or `handle_render` with a route section.

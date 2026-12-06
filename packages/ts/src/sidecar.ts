@@ -33,7 +33,7 @@ import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
-  worker_result_max, worker_queries_max, sql_max,
+  worker_result_max, worker_queries_max, sql_max, failure_text_max,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
@@ -220,11 +220,13 @@ client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: big
       case 4: return dispatchHandleRender(requestId, args);
       case 5: return dispatchRoutePrefetch(requestId, args);
       case 6: return dispatchWorkerCompletion(requestId, args);
-      default: return buildResult(requestId, 0x01, new Uint8Array(0));
+      default: return failureResult(requestId, `unknown function index ${funcIndex}`);
     }
   } catch (e: any) {
-    console.error(`[shm] func ${funcIndex} error:`, e.message, e.stack?.split('\n')[1] || '');
-    return buildResult(requestId, 0x01, new Uint8Array(0));
+    // Where it was thrown, for whoever reads the server's log: the
+    // first line of the stack that is the project's.
+    const at = String(e?.stack || "").split("\n")[1]?.trim() || "";
+    return failureResult(requestId, `${e?.message ?? e}${at ? ` (${at})` : ""}`);
   }
 });
 
@@ -233,6 +235,17 @@ client.startPolling();
 console.log("[shm] polling started");
 
 // --- Result builder ---
+
+// Why a CALL could not be answered. The reason goes to the server with
+// the failure, cut to what a RESULT carries of it: the server's log is
+// where it is read, and the client is told only that the request
+// failed. It is written here too, for someone watching this process.
+function failureResult(requestId: bigint, reason: string): Uint8Array {
+  console.error(`[shm] ${reason}`);
+  const text = _encoder.encode(reason);
+  return buildResult(requestId, FLAG_FAILURE, text.subarray(0, failure_text_max));
+}
+
 // Pre-allocated response buffer — reused across calls (single-threaded).
 // Layout: [tag:1][request_id:8 BE][flag:1][payload...]
 const _resultBuf = new Uint8Array(FRAME_MAX);
@@ -291,7 +304,7 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
   const body = _decoder.decode(args.subarray(pos, pos + bodyLen));
 
   const methodStr = methodNames[method];
-  if (!methodStr) return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+  if (!methodStr) return failureResult(requestId, `route_prefetch: unknown method ${method}`);
   return routePrefetch(requestId, methodStr, path, body, "", FLAG_SUCCESS);
 }
 
@@ -342,7 +355,7 @@ function prefetchResult(
     try {
       captured = capturePrefetch(mod.prefetch, msg, prefetchKeyMap[matchedOp] || []);
     } catch (e: any) {
-      throw new Error(`[prefetch] .${matchedOp}: ${e?.message ?? e}`);
+      throw phaseError("prefetch", matchedOp, e);
     }
   }
   const capturedQueries = captured.queries;
@@ -463,8 +476,9 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   const opValue = dv.getUint16(pos, false); pos += 2;
   const opName = reverseOpMap[opValue];
   if (!opName) {
-    console.error(`[1rt] unknown opValue=${opValue} args.len=${args.length}`);
-    return buildResult(requestId, 0x01, new Uint8Array(0));
+    return failureResult(
+      requestId, `handle_render: unknown operation number ${opValue} (${args.length} bytes)`,
+    );
   }
 
   // Decode id (16 bytes LE → hex string, no dashes).
@@ -495,7 +509,7 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
 
   let body: any = {};
   if (routeLen > 0) {
-    if (!routeMethod) return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+    if (!routeMethod) return failureResult(requestId, `${opName}: unknown method in route`);
     let outcome: RouteOutcome | null = null;
     const routeFn = modules[opName]?.route;
     const entries = routesByOperation[opName];
@@ -577,21 +591,21 @@ function dispatchWorkerCompletion(requestId: bigint, args: Uint8Array): Uint8Arr
   const opValue = dv.getUint16(pos, false); pos += 2;
   const opName = reverseOpMap[opValue];
   if (!opName) {
-    console.error(`[worker] completion for unknown opValue=${opValue}`);
-    return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+    return failureResult(requestId, `worker completion: unknown operation number ${opValue}`);
   }
   let id = "";
   for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
   pos += 16;
   const outcome = args[pos]; pos += 1;
   if (outcome > WORKER_OUTCOME_DEAD) {
-    console.error(`[worker] completion of ${opName} with unknown outcome=${outcome}`);
-    return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+    return failureResult(requestId, `worker completion of ${opName}: unknown outcome ${outcome}`);
   }
   const bodyLen = dv.getUint16(pos, false); pos += 2;
   if (pos + bodyLen !== args.length) {
-    console.error(`[worker] completion of ${opName}: body_len=${bodyLen} args.len=${args.length}`);
-    return buildResult(requestId, FLAG_FAILURE, new Uint8Array(0));
+    return failureResult(
+      requestId,
+      `worker completion of ${opName}: body of ${bodyLen} bytes in ${args.length} bytes of args`,
+    );
   }
 
   // The worker's return value, only when it returned one. A failure
@@ -605,6 +619,14 @@ function dispatchWorkerCompletion(requestId: bigint, args: Uint8Array): Uint8Arr
   ctx.prefetched = {}; ctx.rows = _emptyRows;
   ctx.worker_failed = !succeeded;
   return handleRender(requestId, opName, ctx, false, startTime, t0);
+}
+
+/// What a handler's function threw, named as the annotation names the
+/// function, with the stack of the original.
+function phaseError(phase: string, operation: string, e: any): Error {
+  const error = new Error(`[${phase}] .${operation}: ${e?.message ?? e}`);
+  if (e?.stack) error.stack = `${error.message}\n${String(e.stack).split("\n").slice(1).join("\n")}`;
+  return error;
 }
 
 /// Run `handle` (and `render`, for a request) and build the RESULT.
@@ -627,7 +649,12 @@ function handleRender(
   let status = "ok";
   let sessionAction = 0;
   if (mod?.handle) {
-    const r = runHandle(scope, mod.handle, ctx, _writeDb);
+    let r: unknown;
+    try {
+      r = runHandle(scope, mod.handle, ctx, _writeDb);
+    } catch (e: any) {
+      throw phaseError("handle", opName, e);
+    }
     if (typeof r === "string") status = r || "ok";
     else if (r && typeof r === "object") {
       status = (r as any).status || "ok";
@@ -644,7 +671,11 @@ function handleRender(
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.status = status;
     rc.body = body; rc.prefetched = prefetched;
-    html = mod.render(rc) || "";
+    try {
+      html = mod.render(rc) || "";
+    } catch (e: any) {
+      throw phaseError("render", opName, e);
+    }
   }
   const t3 = _budgetProfileEnabled ? performance.now() : 0;
 

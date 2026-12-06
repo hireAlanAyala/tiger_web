@@ -3212,9 +3212,15 @@ test "worker: a handle that fails dispatches nothing, whatever its RESULT carrie
     h.sidecar.handle_fails = true;
     const wal_op_before = h.wal.?.op;
 
+    // What came with the failure is the sidecar's reason, as far as the
+    // server knows: it goes to the server's log (cut, and with nothing
+    // unprintable), and not to the client.
+    const mark = marks.check("sidecar failed: .");
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "INSERT") == null);
     try std.testing.expectEqual(wal_op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
     for (0..TestHarness.max_wait_ticks) |_| {

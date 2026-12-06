@@ -55,6 +55,10 @@ pub const dispatches_per_handle_max = 4;
 pub const worker_name_max = 64;
 pub const worker_args_max = 4096;
 pub const worker_result_max = 4096;
+/// The most bytes of reason a RESULT with the failure flag carries for
+/// the server's log. A sidecar cuts a longer one; the server reads no
+/// more than this.
+pub const failure_text_max = 1024;
 /// The most queries one worker may make. A worker that asks for one
 /// more has failed: the server answers no more of them.
 pub const worker_queries_max = 64;
@@ -960,7 +964,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
         "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
         "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
-        "\"worker_queries_max\":{d}", .{
+        "\"worker_queries_max\":{d},\"failure_text_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -974,6 +978,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         worker_args_max,
         worker_result_max,
         worker_queries_max,
+        failure_text_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 

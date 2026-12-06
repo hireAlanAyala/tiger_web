@@ -426,6 +426,14 @@ test "scaffolded project: its own operations are executed and recorded" {
     const stamp_throw = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}";
     const thrown = try dev.request(.POST, "/stamp", stamp_throw);
     try std.testing.expectEqual(std.http.Status.service_unavailable, thrown.status);
+    // The client is told that it failed, and no more. Why is in the
+    // server's log, with the function and the operation that threw.
+    try std.testing.expect(std.mem.indexOf(u8, thrown.body, "handle failed") == null);
+    try dev.wait_until_log_count(
+        "sidecar failed: .request_stamp (handle_pending): " ++
+            "[handle] .request_stamp: handle failed after its dispatch",
+        1,
+    );
 
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");

@@ -1683,10 +1683,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             switch (result.flag) {
                 .success => server.shm_on_success(slot, result.data),
-                .failure => server.cancel_slot_with_503(slot, .out_of_dispatch),
+                .failure => {
+                    shm_failure_log(slot, result.data);
+                    server.cancel_slot_with_503(slot, .out_of_dispatch);
+                },
                 .route_declined => server.shm_on_route_declined(slot),
                 .rerouted => server.shm_on_rerouted(slot, result.data),
             }
+        }
+
+        /// Why a sidecar could not answer, as it said. The client is
+        /// told only that its request failed (503); the reason is for
+        /// whoever runs the server, and this log is where the reasons
+        /// of every process are read together. A sidecar's own output
+        /// may go nowhere.
+        fn shm_failure_log(slot: *const PipelineSlot, data: []const u8) void {
+            const protocol = @import("protocol.zig");
+            const text = data[0..@min(data.len, protocol.failure_text_max)];
+            // In a route_prefetch CALL the sidecar names the operation,
+            // and it has not: the slot's is still the root.
+            log.mark.warn("sidecar failed: .{s} ({s}): {}", .{
+                @tagName(slot.sidecar.operation),
+                @tagName(slot.stage),
+                std.zig.fmtEscapes(if (text.len > 0) text else "no reason given"),
+            });
         }
 
         /// A successful RESULT: the next stage for the slot.

@@ -71,8 +71,8 @@ db.query(...) }`) and the server reads it: remove `async`
 
 What it cannot read (a helper that returns a promise, a query made on
 some requests and not others) is refused when it runs: the request
-fails, and the reason is in the log of the process that runs your code,
-beginning `[prefetch] .<operation>:`.
+fails (the client is told only that), and the reason is in the server's
+log: `sidecar failed: .<operation> (...): [prefetch] .<operation>: ...`.
 
 ## One round trip or two
 
