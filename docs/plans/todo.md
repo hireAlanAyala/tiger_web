@@ -334,6 +334,16 @@ and `docs/internal/decision-runtime-topology.md`.
   seed is fixed (123), so the cause is not an input; what is left is
   the machine (timing under load, or a file two runs share). Whoever
   sees it next: keep the log.
+  **2026-12-05, a third failure, kept** (`.git/tiger-gates/failures/
+  20261205-022259-replay-fuzz/`: the output and the log the fuzzer
+  wrote): the replay fuzzer's pending-index count after recovery
+  differed from its model. It ran on work in progress that no commit
+  holds (the fuzzer's lines and the log it writes match no commit), so
+  it cannot be run again. The committed fuzzer before and after it
+  passes 50 of 50 runs with the same seed, and reads no clock and no
+  OS randomness. The two Dec 4 failures have no output. Open: not
+  explained, not shown harmless. `src/scripts/gates.sh` now keeps
+  every failing gate's output, with the tree it ran on.
 - **A native handler must export `gen_fuzz_message`.** Right for the
   shop. To decide when a user's project first has a native handler.
 - **`pipeline_slots_max` is 4 by reasoning.** Measure with the
