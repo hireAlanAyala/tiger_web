@@ -1321,6 +1321,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 var plan = prefetch_plan(
                     allocator,
                     body,
+                    arrow_returns_literal(function_header(content, ann.line)),
                     quote,
                     found_sql,
                     ann.param_hints,
@@ -1895,12 +1896,24 @@ fn function_body_open(content: []const u8, start: usize) ?usize {
 
     while (std.mem.indexOfScalarPos(u8, content, pos, '{')) |brace| {
         const before = std.mem.trimRight(u8, content[pos..brace], " \t\r\n");
+        // `=> ({`: an arrow whose body is the object it returns. The
+        // body is that literal.
+        if (arrow_returns_literal(content[start..brace])) return brace;
         const opens_type = before.len > 0 and
             std.mem.indexOfScalar(u8, ":<,|&([", before[before.len - 1]) != null;
         if (!opens_type) return brace;
         pos = skip_balanced(content, brace, '{', '}') orelse return null;
     }
     return null;
+}
+
+/// A header that ends `=> (`: the function is an arrow whose body is
+/// the object literal that follows.
+fn arrow_returns_literal(header: []const u8) bool {
+    const trimmed = std.mem.trimRight(u8, header, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[trimmed.len - 1] != '(') return false;
+    const before = std.mem.trimRight(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
+    return std.mem.endsWith(u8, before, "=>");
 }
 
 /// `start` is at `open`. Returns the position after the `close` that
@@ -2579,13 +2592,22 @@ const PrefetchPlan = union(enum) {
 fn prefetch_plan(
     allocator: std.mem.Allocator,
     body: []const u8,
+    /// The body is an arrow's object literal (`arrow_returns_literal`).
+    literal_body: bool,
     quote: u8,
     found_sql: bool,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) PrefetchPlan {
     if (found_sql) {
-        const queries = extract_prefetch_queries(allocator, body, quote, param_hints, hint_count);
+        const queries = extract_prefetch_queries(
+            allocator,
+            body,
+            literal_body,
+            quote,
+            param_hints,
+            hint_count,
+        );
         return if (queries) |extracted| .{ .one_trip = extracted } else .two_trips;
     }
     if (find_db_query_call(body, 0) != null) return .two_trips;
@@ -2599,6 +2621,7 @@ fn prefetch_plan(
 fn extract_prefetch_queries(
     allocator: std.mem.Allocator,
     body: []const u8,
+    literal_body: bool,
     quote: u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
@@ -2664,7 +2687,7 @@ fn extract_prefetch_queries(
     if (query_count == 0) return &.{};
 
     // Extract return keys from `return { key1: ..., key2: ... }`.
-    const keys = extract_return_keys(body, query_count) orelse return null;
+    const keys = extract_return_keys(body, literal_body, query_count) orelse return null;
     for (0..query_count) |i| {
         queries[i].key = keys[i];
     }
@@ -2803,19 +2826,29 @@ fn parse_int_literal(s: []const u8) ?i64 {
 
 /// Extract return key names from `return { key1: ..., key2: ... }`.
 /// Returns an array of key names in declaration order.
-fn extract_return_keys(body: []const u8, expected_count: usize) ?[max_prefetch_queries][]const u8 {
+fn extract_return_keys(
+    body: []const u8,
+    literal_body: bool,
+    expected_count: usize,
+) ?[max_prefetch_queries][]const u8 {
     var keys: [max_prefetch_queries][]const u8 = .{""} ** max_prefetch_queries;
     var count: usize = 0;
 
-    // Find `return {` or `return({` pattern.
-    const return_pos = std.mem.indexOf(u8, body, "return ") orelse
-        std.mem.indexOf(u8, body, "return{") orelse
-        return null;
-    var pos = return_pos + 7; // skip "return "
-    // Skip whitespace and optional `(`.
-    while (pos < body.len and (body[pos] == ' ' or body[pos] == '(' or body[pos] == '\n')) pos += 1;
-    if (pos >= body.len or body[pos] != '{') return null;
-    pos += 1; // skip `{`
+    // An arrow that is the object it returns: the body is the
+    // literal's inside. Otherwise find `return {` or `return({`.
+    var pos: usize = 0;
+    if (!literal_body) {
+        const return_pos = std.mem.indexOf(u8, body, "return ") orelse
+            std.mem.indexOf(u8, body, "return{") orelse
+            return null;
+        pos = return_pos + 7; // skip "return "
+        // Skip whitespace and optional `(`.
+        while (pos < body.len and (body[pos] == ' ' or body[pos] == '(' or body[pos] == '\n')) {
+            pos += 1;
+        }
+        if (pos >= body.len or body[pos] != '{') return null;
+        pos += 1; // skip `{`
+    }
 
     // Parse keys: `key1: expr, key2: expr`.
     while (pos < body.len and count < max_prefetch_queries) {
@@ -2947,8 +2980,13 @@ fn prefetch_declared(
     // Nothing to read: whatever it returns names no query.
     if (sites_count == 0) return .{};
 
+    // An arrow that is the object it returns has no `return`: its
+    // body is the literal's inside, up to and with its closing brace.
     var declared: PrefetchDeclared = .{};
-    var pos = try prefetch_return_open(body, line_comment) + 1;
+    var pos = if (arrow_returns_literal(header))
+        0
+    else
+        try prefetch_return_open(body, line_comment) + 1;
     while (true) {
         pos = skip_space_and_comments(body, pos, line_comment);
         if (pos >= body.len) return error.ReturnsNoLiteral;
@@ -4579,6 +4617,18 @@ test "function body: braces in the signature are not the body" {
     );
     try std.testing.expect(std.mem.startsWith(u8, promised, "\n  return { a: 1 };"));
 
+    // An arrow whose body is the object it returns: the body is the
+    // literal. It was read as a type, and the body search ran on into
+    // the next function.
+    const expression = test_body(
+        \\// [prefetch] .a
+        \\export const prefetch = (msg: Message, db: Db) => ({ a: db.query("SELECT 1") });
+        \\
+        \\// [handle] .a
+        \\export function handle(ctx, db) { return "ok"; }
+    );
+    try std.testing.expectEqualStrings(" a: db.query(\"SELECT 1\") }", expression);
+
     // Zig: nothing to skip.
     const zig = test_body(
         \\// [handle] .a
@@ -5963,12 +6013,13 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         \\  return { products: db.queryAll(`SELECT id FROM products WHERE id IN (${ids})`, ...ids) };
         \\}
     ;
-    try std.testing.expect(prefetch_plan(arena.allocator(), templated, '"', false, hints, 0) ==
-        .two_trips);
+    const plan_templated =
+        prefetch_plan(arena.allocator(), templated, false, '"', false, hints, 0);
+    try std.testing.expect(plan_templated == .two_trips);
 
     // Asks for nothing: one trip, no queries.
     const nothing = "{ return {}; }";
-    const plan_nothing = prefetch_plan(arena.allocator(), nothing, '"', false, hints, 0);
+    const plan_nothing = prefetch_plan(arena.allocator(), nothing, false, '"', false, hints, 0);
     try std.testing.expectEqual(@as(usize, 0), plan_nothing.one_trip.len);
 
     // A literal with parameters the scanner knows: one trip.
@@ -5978,7 +6029,7 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         \\  return { product };
         \\}
     ;
-    const plan_literal = prefetch_plan(arena.allocator(), literal, '"', true, hints, 0);
+    const plan_literal = prefetch_plan(arena.allocator(), literal, false, '"', true, hints, 0);
     try std.testing.expectEqual(@as(usize, 1), plan_literal.one_trip.len);
     try std.testing.expect(plan_literal.one_trip[0].params[0].source == .id);
 
@@ -5989,8 +6040,15 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         \\  return { rows };
         \\}
     ;
-    try std.testing.expect(prefetch_plan(arena.allocator(), computed, '"', true, hints, 0) ==
+    try std.testing.expect(prefetch_plan(arena.allocator(), computed, false, '"', true, hints, 0) ==
         .two_trips);
+
+    // An arrow that is the object it returns: the same, one trip.
+    const arrow = " product: db.query(\"SELECT id FROM products WHERE id = ?1\", msg.id) }";
+    const plan_arrow = prefetch_plan(arena.allocator(), arrow, true, '"', true, hints, 0);
+    try std.testing.expectEqual(@as(usize, 1), plan_arrow.one_trip.len);
+    try std.testing.expectEqualStrings("product", plan_arrow.one_trip[0].key);
+    try std.testing.expect(plan_arrow.one_trip[0].params[0].source == .id);
 }
 
 // --- Following `route` ---
@@ -6209,6 +6267,30 @@ test "prefetch_declared: queries are named in the order they are made" {
     // Nothing to read.
     try std.testing.expectEqualStrings("", try test_prefetch_keys("  return {};"));
     try std.testing.expectEqualStrings("", try test_prefetch_keys(""));
+}
+
+test "prefetch_declared: an arrow that is the object it returns" {
+    const header = "export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => (";
+    const declared = try prefetch_declared(header,
+        \\ order: db.query("SELECT id FROM orders WHERE id = ?1", msg.id),
+        \\  items: db.queryAll("SELECT id FROM items") }
+    , "//");
+    try std.testing.expectEqual(@as(u8, 2), declared.count);
+    try std.testing.expectEqualStrings("order", declared.keys[0].key);
+    try std.testing.expectEqual(PrefetchMode.query_all, declared.keys[1].mode);
+    // Nothing to read.
+    try std.testing.expectEqual(@as(u8, 0), (try prefetch_declared(header, " }", "//")).count);
+    // The same rules: a value that is not a query, and a query not returned.
+    try std.testing.expectError(error.ValueNotAQuery, prefetch_declared(
+        header,
+        " a: db.query(\"SELECT 1\"), b: 7 }",
+        "//",
+    ));
+    try std.testing.expectError(error.Async, prefetch_declared(
+        "export const prefetch = async (msg, db) => (",
+        " a: db.query(\"SELECT 1\") }",
+        "//",
+    ));
 }
 
 test "prefetch_declared: async, and every other way to wait, is refused" {

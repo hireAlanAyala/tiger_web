@@ -50,7 +50,16 @@ declares one for an array of rows. Neither returns rows.
   ```
 
 - **One `return`, of an object written out.** Not an object built up
-  key by key, not a spread, and nothing in it that is not a query.
+  key by key, not a spread, and nothing in it that is not a query. An
+  arrow that is the object it returns is the same thing, without the
+  `return`:
+
+  ```ts
+  export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ({
+    order: db.query("SELECT ... WHERE id = ?1", msg.id),
+  });
+  ```
+
 - **The same queries on every request.** Parameters may differ; which
   queries there are may not. No query inside an `if` or a loop. For a
   list of ids, pass them to one `IN (?1, ?2, ...)`.

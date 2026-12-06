@@ -392,7 +392,9 @@ round trips or real overhead.
   prints which operations take two trips and why.
 - *An expression-bodied arrow costs nothing:* the same literal,
   without `return`. Only the scanner changes, and it stays on one
-  trip.
+  trip. **Done 2026-12-06** (owner approved): the scanner reads
+  `(msg, db) => ({ ... })` as the literal it returns; one trip, checked
+  with the product page built and served that way.
 - *What stays refused either way:* `async`, `await`, a promise, a
   returned value that is not one of this run's queries, a query made
   and not returned, more than 16.
