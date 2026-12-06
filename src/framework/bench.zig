@@ -61,6 +61,7 @@ test "benchmark: API tutorial" { // `benchmark:` in the name is important!
 }
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const Duration = stdx.Duration;
@@ -83,6 +84,10 @@ instant_start: ?Instant = null,
 const Bench = @This();
 
 pub fn init() Bench {
+    // Tiger Web addition: a figure says which build it came from. A
+    // Debug figure is several times a release one (benchmark-budgets.md),
+    // and `zig build bench` without `--release` is Debug.
+    if (mode == .benchmark) std.debug.print("build: {s}\n", .{@tagName(builtin.mode)});
     return .{
         // Benchmarks require a fixed seed for reproducibility; smoke mode uses a random seed.
         .seed = if (mode == .benchmark) seed_benchmark else std.testing.random_seed,

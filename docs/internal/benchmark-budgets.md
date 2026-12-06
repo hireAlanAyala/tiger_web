@@ -4,6 +4,12 @@ Source of truth for the `assert_budget` thresholds in every
 `*_benchmark.zig` file at repo root. Each file header points here;
 this doc holds the actual observations.
 
+Every figure `zig build bench` prints follows a `build:` line naming
+the build it came from. `zig build bench` alone is Debug; add
+`--release=safe` for the build a user's server is. devhub publishes the
+release figures; the budgets below, which `unit-test` checks, are
+Debug's.
+
 ## Environment (current — dev-machine Debug)
 
 | Property | Value |

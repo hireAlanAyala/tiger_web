@@ -104,6 +104,7 @@
 //! "Blocking on human" section.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const posix = std.posix;
 
 const stdx = @import("stdx");
@@ -174,7 +175,7 @@ fn devhub_metrics(shell: *Shell, cli_args: CLIArgs) !void {
     const build_time_ms, const executable_size_bytes = blk: {
         timer.reset();
         try shell.project_root.deleteTree(".zig-cache");
-        try shell.exec_zig("build -Doptimize=ReleaseSafe install", .{});
+        try shell.exec_zig("build --release=safe install", .{});
         break :blk .{
             timer.read() / std.time.ns_per_ms,
             (try shell.cwd.statFile("zig-out/bin/tiger-web")).size,
@@ -183,8 +184,14 @@ fn devhub_metrics(shell: *Shell, cli_args: CLIArgs) !void {
 
     // Run the bench pipeline end-to-end once. `bench.report` writes
     // to stderr via `std.debug.print`, so the measurement lines are
-    // in the stderr capture.
-    const bench_captured = try shell.exec_stdout_stderr("./zig/zig build bench", .{});
+    // in the stderr capture. A release build: the figures published
+    // are what a user's server does, not Debug's (several times
+    // slower). The budgets `unit-test` checks stay Debug's.
+    const bench_captured = try shell.exec_stdout_stderr(
+        "./zig/zig build bench --release=safe",
+        .{},
+    );
+    assert(std.mem.indexOf(u8, bench_captured[1], "build: ReleaseSafe") != null);
     const bench_output = bench_captured[1];
 
     const aegis_checksum_ns = try get_measurement(bench_output, "aegis_checksum", "ns");
@@ -573,14 +580,14 @@ fn devhub_coverage(shell: *Shell) !void {
     log.info("kcov version {s}", .{kcov_version});
 
     try shell.exec_zig("build unit-test-build", .{});
-    // `-Doptimize=ReleaseSafe` matches the release build from
+    // `--release=safe` matches the release build from
     // `devhub_metrics` above — without it, the default (debug)
     // optimize mode rebuilds tiger-web + tiger-fuzz from scratch
     // (~48s wasted) AND overwrites the release tiger-web that the
     // SLA benchmark already exercised, leaving a debug binary as
     // the final state. Passing release here cache-hits on
     // tiger-web and just builds tiger-fuzz at release mode too.
-    try shell.exec_zig("build -Doptimize=ReleaseSafe install", .{}); // produces tiger-fuzz
+    try shell.exec_zig("build --release=safe install", .{}); // produces tiger-fuzz
 
     // Clean output dir — kcov aggregates across runs if we don't.
     try shell.project_root.deleteTree("./coverage");

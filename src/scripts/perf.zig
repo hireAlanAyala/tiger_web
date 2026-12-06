@@ -37,7 +37,7 @@ pub fn main(shell: *Shell, gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
     };
 
     log.info("building release...", .{});
-    try shell.exec_zig("build -Doptimize=ReleaseSafe", .{});
+    try shell.exec_zig("build --release=safe", .{});
 
     cleanup(shell);
 
