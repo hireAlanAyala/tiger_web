@@ -122,6 +122,27 @@ What the server keeps, and where:
 had answered is on disk, the sidecar notices and exits, and the next
 start picks up from the log.
 
+**Backups.** The database and the log are one thing in two files.
+
+- Copy both, and put both back. Never put back one of them beside
+  the other as it is now: the server may refuse to start, or may run
+  a worker for an order the database no longer holds.
+- The simple way: stop the server, copy `app.db`, `app.db-wal` (if it
+  is there) and `app.db.wal`, start it again. A snapshot of the file
+  system that takes them at one instant is as good.
+- While it runs: copy the database first, with SQLite
+  (`sqlite3 app.db ".backup copy.db"`, not `cp`: a running database
+  is two files that change together), then copy `app.db.wal`. In that
+  order the log holds everything the database copy does. If the
+  machine went down between the two, make the pair again.
+- After putting a pair back, the first start may move entries to
+  `app.db.wal.aside-...`: work the log recorded after the database
+  was copied.
+- A copy you run somewhere else (to test against real data) must not
+  give a file back to the original. Start it without the log file: it
+  begins a log of its own, and does not run the workers the original
+  had not finished (with the log it would: the charge, the email).
+
 **When it refuses to start.** The server starts only on a database and
 a log it can show to belong together. It refuses, and changes nothing,
 when:

@@ -35,6 +35,13 @@
    - **The recovery fuzzer does not generate divergent histories** (a
      restored database beside a newer log that disagree at the marker).
      One unit test covers the refusal.
+   - **A copy put back beside a file of another history can run a
+     worker for a transaction the database does not hold.** Modelled
+     2026-12-05 (`restore-divergence-model.py`; findings and a
+     candidate, a row and an entry per start, in
+     `decision-wal-dispatch-crash.md`, "Investigated: backups"). The
+     guide says how to copy and put back. Owner to decide on the
+     candidate; nothing built.
    - Not planned (owner, 2026-04-09): fire-and-forget workers. Crons
      (`cron.md`) dispatch workers and come after.
    - TIGER_STYLE naming pass: `slot_idx` → `slot_index`, `shm_fd` →
@@ -333,6 +340,71 @@ and `docs/internal/decision-runtime-topology.md`.
 - **The per-project compile has not been run on macOS.**
 - **Shipping SQLite precompiled per platform** would take about 9 s off
   a machine's first build. Not proposed; recorded.
+
+### Investigated for the owner, 2026-12-05: nothing built
+
+**Prefetch: lifting the restrictions on its shape.** Today a
+TypeScript prefetch is one `return` of an object literal, the same
+queries on every request, and not an expression-bodied arrow
+(`docs/guide/prefetch.md`). The owner asked whether conditional
+declarations, several returns and expression bodies can be allowed,
+and whether a query can be tied to its name per request without more
+round trips or real overhead.
+
+- *Naming per request needs no round trip and nearly no bytes.* On
+  two round trips the sidecar already runs the prefetch, finds each
+  query's name by identity, and already sends the names to the server
+  with the queries. The server stores them with the request and
+  throws them away; the second trip names the rows from the build's
+  list instead. Either the server sends the names back with the rows
+  (a few tens of bytes copied, the call stays self-contained, every
+  adapter reads names off the frame), or the sidecar remembers them
+  per request between the two trips (no bytes, but state in the
+  adapter, which each language then has to get right).
+  *Recommendation: send them back.* A frame change in Zig,
+  TypeScript and the simulated sidecar.
+- *What it cannot do is keep such a prefetch on one round trip.* One
+  trip means the server ran the queries before the sidecar was
+  called, from what the build read in the source. A condition is
+  code; the server does not run the developer's code. So a
+  conditional prefetch takes the existing two-trip path. Measured on
+  the product page, the same query both ways (64 connections, 100,000
+  requests, five alternating rounds): 83,900 req/s and p50 0.73 ms on
+  one trip, 52,300 req/s and 1.15 ms on two. The build already
+  prints which operations take two trips and why.
+- *An expression-bodied arrow costs nothing:* the same literal,
+  without `return`. Only the scanner changes, and it stays on one
+  trip.
+- *What stays refused either way:* `async`, `await`, a promise, a
+  returned value that is not one of this run's queries, a query made
+  and not returned, more than 16.
+- *A third way, not recommended:* keep one trip for a conditional
+  prefetch by having the server run every query the source contains
+  and the sidecar keep the ones this request declared (matching by
+  SQL and parameters). It runs the queries the condition was written
+  to skip, and adds a third path beside the two.
+- To decide: allow the relaxed shapes at the price of the second
+  trip, with the build saying so; and which of the two ways to carry
+  the names.
+
+**SSE and what a worker's completion can reach:**
+`docs/internal/sse-as-built.md`. **Backups and restores:**
+`decision-wal-dispatch-crash.md`, "Investigated: backups, restores
+and histories that part".
+
+**Concurrency (slots, sidecars, connections):**
+`docs/internal/concurrency-findings.md`. Open from it, in order:
+
+- [ ] Writes stall in some runs (2,700 to 18,000 a second where
+  25,000 is usual, slowest percentile 26 to 205 ms). Cause not known:
+  the one result there that could be a defect.
+- [ ] With four sidecars the order workload accepts fewer orders, each
+  takes 7 to 63 ms, and the server is at 96% of a core. Not explained.
+- [ ] Reads stop gaining at 2 slots; 16 and 32 slots raise the slowest
+  percentile of mixed traffic from 2 ms to 17 ms. Decide the default
+  (4 today) and an upper bound.
+- [ ] More sidecar processes add no throughput and each takes a whole
+  core, idle or not. Say so in the guide.
 
 ### Owner decisions
 

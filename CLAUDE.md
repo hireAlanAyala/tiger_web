@@ -261,7 +261,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | File | Role |
 |---|---|
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
-| `src/framework/connection.zig` | `ConnectionType(IO, FollowupState)` — per-connection state machine (accepting → receiving → ready → sending) |
+| `src/framework/connection.zig` | `ConnectionType(IO)` — per-connection state machine (accepting → receiving → ready → sending) |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
@@ -573,7 +573,6 @@ Use `log.mark.*` for **testable decision boundaries** — code paths the sim fuz
 | `connection.zig` | `send_callback` error | `"send: error"` |
 | `connection.zig` | `try_parse_request` invalid HTTP | `"invalid HTTP"` |
 | `server.zig` | `process_inbox` unmapped request | `"unmapped request"` |
-| `server.zig` | `process_inbox` SSE mutation deferred | `"SSE mutation: deferring to follow-up"` |
 | `app.zig` | prefetch fault injection busy | `"storage: busy fault injected"` |
 
 ### When NOT to use `log.mark.*`

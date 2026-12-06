@@ -435,6 +435,105 @@ log cannot be written": operations accepted in that time are in the
 database and not in the log, so the log is not the whole history and
 nothing can be rebuilt from it alone.
 
+## Investigated: backups, restores and histories that part (2026-12-05)
+
+Asked by the owner: what happens to a database and a log that were
+copied, put back, or mixed. Nothing here is built. The server is as
+the decision above left it.
+
+**The model** (`restore-divergence-model.py`, 3,000 schedules per
+case) extends the first one with copies taken while the server runs,
+one file put back without the other, and a copy that is started
+elsewhere and runs on. It keeps the truth beside the files (which
+start each entry was made under, and what each file held then), so
+every pair a start is given is one of three things: one history;
+parted, with no worker's work in question; parted, with a worker's
+work in question (the log holds a worker entry at or under the marker
+that the database does not have, or the two have different entries at
+one number). All files are of one lineage, so the lineage comparison
+sees nothing.
+
+What the server as built does with them:
+
+| Put back | One history | Parted, a worker's work in question |
+|---|---|---|
+| Both, copied while the server was stopped | 3,000 of 3,000 start, nothing wrong | none arise |
+| Both, copied while it ran, database first | 2,855 start, nothing wrong | 113: 82 refused, 22 wrong, 9 harmless |
+| Both, copied while it ran, log first | 2,809 start, nothing wrong | 108: 78 refused, 24 wrong, 6 harmless |
+| The database alone, from a copy | 2,673 start, nothing wrong | 237: 232 refused, 4 wrong, 1 harmless |
+| The log alone, from a copy | 2,602 start, nothing wrong | 269: 20 refused, 193 wrong, 56 harmless |
+| The database of a copy that ran elsewhere | 452 start, nothing wrong | 2,107: 1,257 refused, 671 wrong, 179 harmless |
+| The log of a copy that ran elsewhere | 439 start, nothing wrong | 2,168: 1,258 refused, 689 wrong, 221 harmless |
+
+"Wrong" is a worker run for a transaction the database does not hold,
+or a dispatch held as completed without its completion's writes. Pairs
+that parted with no worker's work in question (32 to 441 per case)
+all started with nothing wrong.
+
+What that says:
+
+- **Files of one history are never refused and never go wrong**,
+  whichever was copied first and whichever is put back. That part of
+  the design holds.
+- **A copy can hold a future that no longer exists.** A machine
+  failure takes the last seconds of both files, and the server goes
+  on, giving the next entries the numbers the lost ones had. A copy
+  taken before the failure still has the lost ones. Put one file of
+  it beside the other file as it is now, and the two disagree. That
+  is also how a pair copied while the server ran can be bad: the
+  machine failed between the two copies.
+- **The check at the marker catches this only when the log reaches
+  the marker's number.** A log that ends before it is taken for a log
+  that lost its end, the start goes on, and the log's older worker
+  entries, which the database never committed, count as committed.
+  That is the one line in "What it does not do" ("Not every
+  divergence after a restore is seen"), and the model gives its size:
+  most pairs with an older log, about a third with a copy that ran
+  elsewhere.
+
+**A candidate, not built: name each start.** Every start writes one
+entry to the log and one row to the database, holding a random id for
+the run, the id of the run before it, and the number the run began
+at. Nothing is written per request. A start refuses when:
+
+- a run both files know has another predecessor in each, or the log
+  meets the runs in another order than the database;
+- the log has an entry of a run the database knows, numbered at or
+  after the number at which the next run the database knows began;
+- the log goes on into runs the database does not know, and the
+  database's marker names a number in them.
+
+In the model, of the same seven cases: files of one history all
+start, as now; every pair with a worker's work in question is
+refused, except 2 of 177 with an older log, which start and are
+harmless; nothing goes wrong in any schedule. It also refuses about
+half of the pairs that parted with no worker's work in question (92
+to 764 per case), which start today without harm: those are files of
+two starts, and it cannot know that no worker stands between them.
+What it would cost: a log entry and a database write at each start,
+a new log format version, one small row per start kept for the life
+of the database (or a bound on how far back a copy may be put back),
+and tests of the kind the marker has. It does nothing for plain
+mutations, like the marker.
+
+**What can be said to an operator today**, and is in the guide
+(`build-dev-deploy.md`, "Backups"):
+
+- Copy both files, and put both back. One file from a copy beside the
+  other as it is now is the case that goes wrong.
+- A copy made while the server is stopped, or a snapshot of the file
+  system that takes both at one instant, is always a pair of one
+  history.
+- If the server runs during the copy: the database first (through
+  SQLite, not `cp`: the database is in WAL mode and has two files),
+  then the log. The log then holds everything the database does, and
+  what it holds beyond that is set aside at the start. The other
+  order starts too, but leaves the database with worker work the log
+  does not record: those workers never run. If the machine failed
+  between the two copies, make the pair again.
+- A copy that will run somewhere else (a staging clone) must not send
+  a file back. Start it without the log: it begins its own.
+
 ## What the framework guarantees
 
 1. If the WAL entry survives and its transaction is in the database,
