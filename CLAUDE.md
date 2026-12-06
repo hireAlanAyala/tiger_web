@@ -265,7 +265,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
-| `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`src/project.zig`) |
+| `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
@@ -280,19 +280,19 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
 | `src/framework/message.zig` | `MessageType(Operation, body_max, handler_imports)` — the request as the pipeline carries it; a body's type is the one its native handler declares. Also `SessionAction`, `PrefetchIdentity`, `PipelineResponseType` |
 | `src/framework/handler.zig` | `HandlerContextType` (what a native handler's phases receive) and `ValidateHandlerType` (comptime check of a handler's four phases, run by dispatch for every native handler) |
-| `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `src/project.zig` binds it for the reference app |
+| `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `examples/ecommerce-zig/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, and `routes_check`. The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
-| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`src/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker) |
+| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`examples/ecommerce-zig/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker) |
 | `src/framework/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
 | `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
 | `src/framework/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
 
-### Application (`src/`) — domain types, handlers, templates
+### Application: the binding (`src/`) and the shop (`examples/ecommerce-zig/`)
 
-The root-level ecommerce app is the **native Zig reference implementation**. `src/handlers/*.zig` is its handler set, scanned into `src/generated/manifest.json` + `src/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `src/project.zig` is the shop's root file; `src/app.zig` gives its generated names the framework's types. The shop is compiled as a module of its own, `project` (`project_add` in `build.zig`). Its files name the framework only as `@import("host").tiger_web` (the root file of whichever binary it is compiled into, which declares `tiger_web`), and everything else names the shop only as `@import("project")`. No file of one side imports a file of the other by path: a file cannot be in two modules. The one exception is the unit-test binary, where the shop's files are in the root module so that their tests run. It doubles as the reference for benchmarks and simulation tests.
+The shop (`examples/ecommerce-zig/`) is the **native Zig reference implementation**. `examples/ecommerce-zig/handlers/*.zig` is its handler set, scanned into `examples/ecommerce-zig/generated/manifest.json` + `examples/ecommerce-zig/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `examples/ecommerce-zig/project.zig` is the shop's root file; `src/app.zig` gives its generated names the framework's types. The shop is compiled as a module of its own, `project` (`project_add` in `build.zig`). Its files name the framework only as `@import("host").tiger_web` (the root file of whichever binary it is compiled into, which declares `tiger_web`), and everything else names the shop only as `@import("project")`. No file of one side imports a file of the other by path: a file cannot be in two modules. The shop's own tests run in a binary of their own (`shop-test`, part of `zig build unit-test`), where the shop is the root module and the server (`src/main.zig`) is the module it is compiled against. It doubles as the reference for benchmarks and simulation tests.
 
-`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `tiger-web build` into its own `tigerweb/` directory — it does not touch `src/generated/` — and `tiger-web build` compiles its own server there (`tigerweb/bin/tiger-web`, not committed).
+`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `tiger-web build` into its own `tigerweb/` directory — it does not touch `examples/ecommerce-zig/generated/` — and `tiger-web build` compiles its own server there (`tigerweb/bin/tiger-web`, not committed).
 
 Both handler sets implement the same operations and render the same HTML shapes. Keep them in sync when adding operations.
 
@@ -303,17 +303,17 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema), RunState event loop, admin socket, runtime log level filtering |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
 | `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
-| `src/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
-| `src/prelude.zig` | Handler prelude — single import for everything a handler needs |
+| `examples/ecommerce-zig/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
+| `examples/ecommerce-zig/prelude.zig` | Handler prelude — single import for everything a handler needs |
 
 **Domain types & data**
 
 | File | Role |
 |---|---|
-| `src/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
+| `examples/ecommerce-zig/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
-| `src/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
-| `src/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `src/generated/project.generated.zig` |
+| `examples/ecommerce-zig/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
+| `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig` |
 
 **Sidecar & process lifecycle**
 
@@ -347,7 +347,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/fuzz_lib.zig` | Shared fuzz utilities — `FuzzArgs` struct, `random_enum_weights`, matches TB's testing/fuzz.zig |
 | `src/fuzz_io.zig` | FuzzIO — synthetic IO for deterministic fuzzing |
 | `src/fuzzers.zig` | Single source of truth for the real fuzzer set, comptime-validated against `fuzz_tests.zig` and `cfo.zig` |
-| `src/fuzz_messages.zig` | The shop's message generators for fuzzing — random and invalid bodies of its request types, id pools. Used by each handler's `gen_fuzz_message` |
+| `examples/ecommerce-zig/fuzz_messages.zig` | The shop's message generators for fuzzing — random and invalid bodies of its request types, id pools. Used by each handler's `gen_fuzz_message` |
 | `src/fuzz.zig` | State machine fuzzer — bypasses HTTP, calls prefetch/commit directly |
 | `src/codec_fuzz.zig` | HTTP parser + route translator boundary fuzzer — random/mostly-valid/boundary input modes |
 | `src/render_fuzz.zig` | `encode_response` boundary fuzzer — wire-layout invariants, header injection check |
@@ -369,7 +369,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/wal_parse_benchmark.zig` | Primitive-tier — WAL body parse (skip_writes_section + parse_one_dispatch) throughput |
 | `src/route_match_benchmark.zig` | Primitive-tier — full route-table iteration + `parse.match_route` throughput |
 | `src/benchmark_driver.zig` | `tiger-web benchmark` CLI — closed-loop HTTP load generator (SLA-tier) |
-| `src/benchmark_load.zig` | SLA-tier HTTP load generator (closed-loop) for the shop's requests — part of the shop's project; `benchmark_driver.zig` takes it from the project |
+| `examples/ecommerce-zig/benchmark_load.zig` | SLA-tier HTTP load generator (closed-loop) for the shop's requests — part of the shop's project; `benchmark_driver.zig` takes it from the project |
 
 **Tooling**
 

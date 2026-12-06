@@ -368,9 +368,10 @@ Each has a recommendation; none blocks the worker work.
    mislabel old entries there and run nothing wrongly, which does not
    pay for a format feature. The registry rules stay: they are what
    keeps the labels true.
-4. **Where the shop lives.** In `src/` as now, or in `examples/` as an
-   ordinary project. *Recommendation: move it, as one mechanical
-   commit with nothing else in it.*
+4. ~~Where the shop lives.~~ **Done** (2026-12-05): moved to
+   `examples/ecommerce-zig/`. The route-matching test and its vectors,
+   which are the framework's and only sat beside the shop's generated
+   files, went to `packages/ts/test/` and `packages/vectors/`.
 
 ## Tickets
 
@@ -767,12 +768,12 @@ fails CI on the next push.
 TB-shape — match TB's `state_machine_tests.zig` / `vsr.zig` /
 `trace.zig` selective skips):
 
-  - `src/generated/*` — codegen output, not human-edited.
+  - `examples/ecommerce-zig/generated/*` — codegen output, not human-edited.
   - `src/state_machine_test.zig`, `src/sim.zig` — table-test
     fixtures with intentionally-wide raw literals.
-  - `src/storage.zig`, `src/app.zig` — SQL DDL/DML test fixtures.
-  - `src/sql.zig` — bare table of SQL DDL/DML constants.
-  - `src/handlers/*` — user-space handler code; long lines are SQL
+  - `examples/ecommerce-zig/storage.zig`, `src/app.zig` — SQL DDL/DML test fixtures.
+  - `examples/ecommerce-zig/sql.zig` — bare table of SQL DDL/DML constants.
+  - `examples/ecommerce-zig/handlers/*` — user-space handler code; long lines are SQL
     strings, db.execute arg tuples, and HTML/CSS templates.
   - `adapters/*` — protocol adapters with multi-language test fixtures.
   - `annotation_scanner.zig` raw literals containing `@import(`,

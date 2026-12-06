@@ -1,15 +1,15 @@
 // Cross-language route matching test — verifies TypeScript matchRoute()
 // against shared test vectors from framework/parse.zig.
 //
-// Usage: npx tsx generated/routing_test.ts
+// Usage: npx tsx packages/ts/test/routing_test.ts
 //
 // If this fails, the TypeScript matchRoute() diverges from Zig's match_route().
 
-import { matchRoute } from "../../packages/ts/src/routing.ts";
+import { matchRoute } from "../src/routing.ts";
 import { readFileSync } from "fs";
 
 const vectors = JSON.parse(
-  readFileSync(new URL("./route_match_vectors.json", import.meta.url), "utf-8"),
+  readFileSync(new URL("../../vectors/route_match_vectors.json", import.meta.url), "utf-8"),
 );
 
 let passed = 0;
@@ -79,7 +79,7 @@ for (const v of vectors.no_match) {
 // Verify the method_vectors.json matches what the dispatch uses.
 {
   const methodVectors = JSON.parse(
-    readFileSync(new URL("./method_vectors.json", import.meta.url), "utf-8"),
+    readFileSync(new URL("../../vectors/method_vectors.json", import.meta.url), "utf-8"),
   );
   const expectedMethods = ["get", "put", "post", "delete"];
   assert(

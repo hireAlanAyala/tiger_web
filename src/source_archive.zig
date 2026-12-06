@@ -276,9 +276,8 @@ test "archive: the server's source, the same bytes each time" {
     // No project's files: a server is built from the framework and the
     // user's project, never from the shop.
     for (paths) |path| {
-        try std.testing.expect(!std.mem.startsWith(u8, path, "src/handlers/"));
+        try std.testing.expect(!std.mem.startsWith(u8, path, "examples/"));
         try std.testing.expect(!std.mem.endsWith(u8, path, "/project.generated.zig"));
-        try std.testing.expect(!std.mem.eql(u8, path, "src/project.zig"));
     }
 
     const first = try archive_build(arena, std.fs.cwd(), paths);

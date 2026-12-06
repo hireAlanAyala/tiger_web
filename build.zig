@@ -404,6 +404,12 @@ pub fn build(b: *std.Build) void {
         .stdx_module = stdx_module,
         .build_options = main_options,
     });
+    build_shop_tests(b, .{ .unit_test = steps.unit_test }, .{
+        .target = target,
+        .optimize = optimize,
+        .stdx_module = stdx_module,
+        .build_options = main_options,
+    });
     build_unit_test_binary(
         b,
         .{ .unit_test = steps.unit_test, .unit_test_build = steps.unit_test_build },
@@ -488,7 +494,7 @@ fn project_is_reference(b: *std.Build) bool {
     return std.mem.eql(u8, project_root(b), project_reference);
 }
 
-const project_reference = "src/project.zig";
+const project_reference = "examples/ecommerce-zig/project.zig";
 
 /// The root file of the project to compile in: `-Dproject=`, or the
 /// shop. For a project with no Zig code it is the file the scanner
@@ -501,7 +507,8 @@ fn project_root(b: *std.Build) []const u8 {
         State.path = b.option(
             []const u8,
             "project",
-            "Root file of the project to compile in (default: src/project.zig, the shop)",
+            "Root file of the project to compile in (default: the shop, " ++
+                project_reference ++ ")",
         ) orelse project_reference;
     }
     return State.path.?;
@@ -903,7 +910,7 @@ fn build_scanner(
     if (b.args) |args| {
         cmd.addArgs(args);
     } else {
-        cmd.addArg("src/handlers/");
+        cmd.addArg("examples/ecommerce-zig/handlers/");
     }
     steps.scan.dependOn(&cmd.step);
 }
@@ -1012,6 +1019,39 @@ fn add_module_tests(
 /// because stdx is wired as a module — can't be imported via both
 /// module and direct path). Mirrors TigerBeetle's `test:unit:build`
 /// pattern at `tigerbeetle/build.zig:895-918`.
+/// The shop's own tests (its types, its schema, the vectors it writes
+/// for the TypeScript tests). Only a root module's tests run, so here
+/// the shop is the root and the server (`src/main.zig`) is the module
+/// it is compiled against: the server's build, the other way round.
+fn build_shop_tests(
+    b: *std.Build,
+    steps: struct { unit_test: *std.Build.Step },
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
+    },
+) void {
+    if (!project_is_reference(b)) return;
+
+    const shop_tests = b.addTest(.{
+        .name = "shop-test",
+        .root_source_file = b.path(project_reference),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    const host = b.createModule(.{ .root_source_file = b.path("src/main.zig") });
+    host.addImport("stdx", options.stdx_module);
+    host.addImport("project", shop_tests.root_module);
+    host.addOptions("build_options", options.build_options);
+    host.addIncludePath(b.path("src/vendor/sqlite3"));
+    shop_tests.root_module.addImport("stdx", options.stdx_module);
+    shop_tests.root_module.addImport("host", host);
+    link_sqlite(shop_tests);
+    steps.unit_test.dependOn(&b.addRunArtifact(shop_tests).step);
+}
+
 fn build_unit_test_binary(
     b: *std.Build,
     steps: struct {
@@ -1034,10 +1074,7 @@ fn build_unit_test_binary(
         .optimize = options.optimize,
     });
     unit_test_binary.root_module.addImport("stdx", options.stdx_module);
-    // The project's files are in this binary's own module, so that
-    // their tests run; see the head of tiger_unit_tests.zig.
-    unit_test_binary.root_module.addImport("project", unit_test_binary.root_module);
-    unit_test_binary.root_module.addImport("host", unit_test_binary.root_module);
+    project_add(b, unit_test_binary, options.stdx_module);
     unit_test_binary.root_module.addOptions("build_options", options.build_options);
     // `test_options` matches TB's `tigerbeetle/build.zig:885-893,915`
     // pattern: a build-time module that exposes a `benchmark: bool`
@@ -1157,7 +1194,7 @@ fn build_adapter_tests(
     steps: struct { test_adapter: *std.Build.Step, native_addon: *std.Build.Step },
 ) void {
     for ([_][]const u8{
-        "src/generated/routing_test.ts",
+        "packages/ts/test/routing_test.ts",
         "packages/ts/test/protocol_test.ts",
         "packages/ts/test/route_request_test.ts",
         "packages/ts/test/prefetch_capture_test.ts",
@@ -1245,10 +1282,10 @@ fn build_ci(
         build_ci_step(b, step_ci, &.{
             "scan",
             "--",
-            "src/handlers/",
-            "--project-zig=src/generated/project.generated.zig",
-            "--manifest=src/generated/manifest.json",
-            "--registry=src/generated/operations.json",
+            "examples/ecommerce-zig/handlers/",
+            "--project-zig=examples/ecommerce-zig/generated/project.generated.zig",
+            "--manifest=examples/ecommerce-zig/generated/manifest.json",
+            "--registry=examples/ecommerce-zig/generated/operations.json",
             "--registry-check",
         });
         // Freshness check — committed codegen outputs must match the scanner.
@@ -1261,9 +1298,9 @@ fn build_ci(
             "git",
             "diff",
             "--exit-code",
-            "src/generated/project.generated.zig",
-            "src/generated/manifest.json",
-            "src/generated/operations.json",
+            "examples/ecommerce-zig/generated/project.generated.zig",
+            "examples/ecommerce-zig/generated/manifest.json",
+            "examples/ecommerce-zig/generated/operations.json",
         });
         freshness.setName("freshness check: generated/");
         step_ci.dependOn(&freshness.step);

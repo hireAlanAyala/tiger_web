@@ -24,7 +24,7 @@
 
 ## Phase 2 — SQL parameter array binding
 
-**Touches:** `src/storage.zig`, `packages/ts/src/sidecar.ts`, the protocol's `param` wire format, every handler that does an `IN (...)` query.
+**Touches:** `examples/ecommerce-zig/storage.zig`, `packages/ts/src/sidecar.ts`, the protocol's `param` wire format, every handler that does an `IN (...)` query.
 
 **Steps:**
 

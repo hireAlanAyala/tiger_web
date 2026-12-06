@@ -294,7 +294,7 @@ fn tidy_file(
         defer tree.deinit(gpa);
 
         // Generated files: skip dead-declaration check. The handler
-        // imports in src/generated/project.generated.zig are accessed
+        // imports in examples/ecommerce-zig/generated/project.generated.zig are accessed
         // via @field(handler_imports, @tagName(op)) reflection — the
         // lexer-only heuristic doesn't see those usages and reports
         // every handler as dead. Principled skip — generated files
@@ -555,7 +555,7 @@ test tidy_banned {
 }
 
 /// Tiger-web addition: codegen output, wherever it lands. The framework's
-/// own is under `src/generated/`; a project's is in its `tigerweb/`
+/// own is under `examples/ecommerce-zig/generated/`; a project's is in its `tigerweb/`
 /// directory, named `*.generated.zig`.
 fn path_is_generated(path: []const u8) bool {
     return std.mem.indexOf(u8, path, "/generated/") != null or
@@ -638,7 +638,7 @@ fn tidy_line(file: SourceFile, line: []const u8, line_index: usize, errors: *Err
         // Tiger-web addition: handler dashboard pages embed HTML/CSS
         // templates as raw multi-line literals. CSS rules and HTML
         // attributes don't break naturally without breaking semantics.
-        if (std.mem.indexOf(u8, file.path, "src/handlers/") != null and
+        if (std.mem.indexOf(u8, file.path, "examples/ecommerce-zig/handlers/") != null and
             (std.mem.indexOf(u8, string_value, "{ ") != null or // CSS rule
                 std.mem.indexOf(u8, string_value, "<") != null or // HTML tag
                 std.mem.indexOf(u8, string_value, "padding:") != null)) return;
@@ -663,7 +663,7 @@ fn tidy_line(file: SourceFile, line: []const u8, line_index: usize, errors: *Err
     // intentionally one-liners. Pattern-skip matches TB's idiom — selective,
     // not directory-blanket. Other handler code (arg tuples, fn calls) is
     // checked normally and must wrap to fit.
-    if (std.mem.indexOf(u8, file.path, "src/handlers/") != null and
+    if (std.mem.indexOf(u8, file.path, "examples/ecommerce-zig/handlers/") != null and
         (std.mem.indexOf(u8, line, "\"SELECT ") != null or
             std.mem.indexOf(u8, line, "\"INSERT ") != null or
             std.mem.indexOf(u8, line, "\"UPDATE ") != null or

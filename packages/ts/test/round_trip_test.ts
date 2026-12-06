@@ -152,9 +152,9 @@ let passed = 0;
 
   // Pair check on the real file: the registry the native build and the
   // ecommerce example are generated from hashes to the server's value.
-  const registryPath = resolve(__dirname, "../../../src/generated/operations.json");
+  const registryPath = resolve(__dirname, "../../../examples/ecommerce-zig/generated/operations.json");
   const registry = JSON.parse(readFileSync(registryPath, "utf-8"));
-  assert(registryChecksum(registry) === vector.checksum, "src/generated/operations.json checksum");
+  assert(registryChecksum(registry) === vector.checksum, "examples/ecommerce-zig/generated/operations.json checksum");
 
   // Negative space: a renumbered or renamed operation changes the value.
   const first = vector.entries[0];

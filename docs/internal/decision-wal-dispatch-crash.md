@@ -18,7 +18,7 @@ Neither file is synced per commit:
 - The WAL has no fsync. The kernel writes it back on its own schedule
   (up to about 30 s).
 - SQLite runs with `journal_mode=WAL` and `synchronous=NORMAL`
-  (`src/storage.zig`), so it syncs at its checkpoints, not at each
+  (`examples/ecommerce-zig/storage.zig`), so it syncs at its checkpoints, not at each
   commit. This was measured at +21% throughput over `FULL`
   (`load-findings.md`).
 

@@ -752,7 +752,7 @@ test "MessageResponse convenience constructors" {
 
 test "Operation is_mutation: derived by the scanner from each [handle]" {
     // Pair assertion on the scanner's derivation: this list is written
-    // by hand from reading src/handlers/, and must match what the
+    // by hand from reading examples/ecommerce-zig/handlers/, and must match what the
     // scanner emitted into the generated enum.
     //
     // request_login_code and verify_login_code are reads today because
@@ -774,7 +774,7 @@ test "Operation is_mutation: derived by the scanner from each [handle]" {
     }
     try std.testing.expectEqual(@as(u32, reads.len), reads_seen);
 
-    // Operations with no handler in src/handlers/ (worker completions
+    // Operations with no handler in examples/ecommerce-zig/handlers/ (worker completions
     // served by the sidecar) have nothing to prove them reads.
     try std.testing.expect(Operation.charge_payment.is_mutation());
 }

@@ -72,8 +72,8 @@ What follows from them:
   A project with Zig code: the root is a hand-written `project.zig` at
   the top of the project (rule 1) that passes the generated names on.
 - The shop's own tests need its files in a root module (rule 5), so
-  there is one test binary (`tiger_unit_tests.zig`) where `project` and
-  `host` are the root module itself.
+  they have a test binary of their own (`shop-test`) whose root is the
+  shop's `project.zig` and whose `host` is the server, `src/main.zig`.
 
 **Tried and dropped:** the framework as a module every binary imports by
 name (TigerBeetle's `vsr` shape). Rules 4 and 5 make it cost a second
@@ -87,10 +87,11 @@ hub, and a rebuild of how the unit-test binaries run.
   (`tidy_framework_imports`), with two named exceptions.
 - `src/app.zig`, `src/state_machine.zig`, `src/trace*.zig`: the binding.
   They name the `project` module, so they are not in `src/framework/`.
-- `src/project.zig`, `src/handlers/`, `src/message.zig`, `src/sql.zig`,
-  `src/prelude.zig`, `src/fuzz_messages.zig`, `src/benchmark_load.zig`:
-  the shop, the reference project. Whether it moves out of `src/` is an
-  owner question (`docs/plans/todo.md`).
+- `examples/ecommerce-zig/`: the shop, the reference project
+  (`project.zig`, `handlers/`, `message.zig`, `sql.zig`, `prelude.zig`,
+  `fuzz_messages.zig`, `benchmark_load.zig`, its schema and what the
+  scanner generates for it). Moved out of `src/` on 2026-12-05 (owner):
+  nothing under `src/` is a project's.
 
 ## Getting a compiler and the source to the user
 

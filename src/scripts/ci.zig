@@ -82,7 +82,7 @@ fn run_tests(shell: *Shell) !void {
 
             // The example is the shop over again in TypeScript, on the
             // same tables. Its schema is a copy; keep it one.
-            try shell.exec("cmp schema.sql ../../src/storage/schema.sql", .{});
+            try shell.exec("cmp schema.sql ../ecommerce-zig/storage/schema.sql", .{});
 
             // Freshness: the build above rewrote the example's
             // generated files; the committed ones must be what it

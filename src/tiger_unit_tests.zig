@@ -31,43 +31,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// In this binary the project is not a module of its own: its files
-/// are here by path, so that their tests run (only the root module's
-/// do). The build names this module both `host` and `project`, so this
-/// file is what the shop's files and the framework's files each find,
-/// and it passes on what each asks for.
+/// The shop is this binary's `project` module, as in every other
+/// binary. Its own tests run in a binary of their own, where it is the
+/// root (`build_shop_tests` in build.zig).
 pub const tiger_web = @import("tiger_web.zig");
-
-const project = @import("project.zig");
-pub const Operation = project.Operation;
-pub const Status = project.Status;
-pub const registry_checksum = project.registry_checksum;
-pub const routes = project.routes;
-pub const prefetch_specs = project.prefetch_specs;
-pub const handler_imports = project.handler_imports;
-pub const body_max = project.body_max;
-pub const schema = project.schema;
-pub const message = project.message;
-pub const sql = project.sql;
-pub const fuzz_messages = project.fuzz_messages;
-pub const benchmark_load = project.benchmark_load;
-
-comptime {
-    // Everything the shop's root gives is passed on.
-    for (@typeInfo(project).@"struct".decls) |decl| {
-        if (!@hasDecl(@This(), decl.name)) {
-            @compileError("tiger_unit_tests.zig does not pass on project." ++ decl.name);
-        }
-    }
-}
 
 comptime {
     // Root-level app modules.
     _ = @import("app.zig");
-    _ = @import("message.zig");
     _ = @import("framework/protocol.zig");
     _ = @import("framework/message.zig");
-    _ = @import("project.zig");
     _ = @import("framework/html.zig");
     _ = @import("wal_test.zig");
     _ = @import("wal_recovery_test.zig");
@@ -172,7 +145,7 @@ const skip_dirs = [_][]const u8{
     // Examples carry their own tests not aggregated here.
     "examples",
     // Vendored / generated under src/ are name-matched anywhere
-    // in the path; this catches src/vendor/, src/generated/,
+    // in the path; this catches src/vendor/,
     // src/framework/stdx/vendored/.
     "vendor",
     "generated",
