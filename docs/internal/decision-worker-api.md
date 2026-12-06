@@ -285,9 +285,14 @@ operation one that writes.
 
 Two things stay the sidecar's. The worker function itself runs there
 (it is where external IO is allowed), so a project that dispatches
-needs a sidecar to be served. And a worker's completion handler has
-been written only in TypeScript so far; nothing in the server prevents
-a Zig one, and none has been built or tested.
+needs a sidecar to be served. And a worker's completion handler runs
+only there: the server sends every completion to a sidecar
+(`server.zig`, the worker poll that starts a completion), so a
+completion handler cannot be written in Zig today. Running one
+natively needs the server to run it as it runs a native handle, and an
+API for what it is given (the outcome, and the worker's JSON result as
+a Zig value): not built, and the API is the owner's to decide
+(`docs/plans/todo.md`).
 
 Proved by: `zig build test-sidecar`, the "native worker" tests, in
 which one operation of the simulation's project has a Zig handler

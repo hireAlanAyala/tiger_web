@@ -23,7 +23,12 @@
      transaction, refusals and recovery as a dispatch from the sidecar
      (`decision-worker-api.md`, section 11). Not done: the reference
      shop does not use it (it is served without a sidecar, and a
-     worker runs in one); a completion handler in Zig is untried.
+     worker runs in one).
+   - [ ] **A completion handler in Zig.** Not possible today: the
+     server sends every completion to a sidecar. Needs a native
+     completion path in the server and an API for what the handler is
+     given (outcome, the worker's result as a Zig value). For the
+     owner: the API. Until then lifecycle parity is dispatch only.
    - **Sixteen dispatches waiting at once** (`in_flight_workers_max`).
      The seventeenth is a 503 for the request that made it. Reasoned,
      not measured: measure with the example under load.
