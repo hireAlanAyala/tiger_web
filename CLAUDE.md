@@ -113,6 +113,14 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 # scan — validate handler annotations against the database schema
 ./zig/zig build scan -- examples/ecommerce-ts/handlers/  # validate annotations
 #
+# gates — every gate a commit must pass; records the tree when all pass.
+# The pre-commit hook refuses a commit whose files are not that tree
+# (install: see the top of src/scripts/gates.sh). --docs: tidy only,
+# accepted for a commit of Markdown files only. A failing gate's output
+# is kept in .git/tiger-gates/failures/.
+bash src/scripts/gates.sh
+bash src/scripts/gates.sh --docs
+#
 # bench — measure how fast the internals are (per-operation ns/µs, budget assertions)
 ./zig/zig build bench           # all tiers: primitive (5 files) + pipeline (state_machine)
 ```
