@@ -338,16 +338,21 @@ and `docs/internal/decision-runtime-topology.md`.
 
 Each has a recommendation; none blocks the worker work.
 
-1. **Build for the builder's CPU, or pin a baseline?** A server is
-   compiled for the CPU and glibc of the machine that builds it, and
-   can stop with an illegal instruction on an older one. TigerBeetle
-   pins (`x86_64_v3+aes`, `baseline+aes+neon`); our port of its build
-   file dropped the pin. Pinning makes the session HMAC 1.5 µs → 7–9 µs
-   per authenticated request (SHA-256 without the SHA extensions);
-   other benchmarks do not move. *Recommendation: pin, as TigerBeetle
-   does, and pin glibc to an old version; a server that runs everywhere
-   it is copied is worth 6 µs. Offer `-Dcpu=native` for those who
-   build where they run.*
+1. ~~Build for the builder's CPU, or pin a baseline?~~ **Done**
+   (2026-12-05): baseline CPU and glibc 2.28 by default,
+   `tiger-web build --cpu=native` for a server built where it runs.
+   The cost is 0.4 µs per request with a session cookie, not the 6 µs
+   first written here (those were Debug builds). Figures and the two
+   ways to close the rest (key states kept from startup; SHA chosen at
+   run time), neither built: `decision-project-compile.md`, limits.
+   Left open by it:
+   - `zig build bench` without `--release` measures Debug builds, and
+     so do `devhub.zig` and `bench_calibrate.zig`, which run it that
+     way: the tracked numbers and the budgets are Debug figures
+     (`benchmark-budgets.md` says so). To decide: track ReleaseSafe.
+   - `zig build -Dtarget=aarch64-macos` fails in `zig_sidecar.zig`
+     (the IPC benchmark tool uses a Linux-only receive flag); the
+     server itself builds. Before this change too.
 2. ~~255 operations for the life of a project, deleted ones
    included.~~ **Done** (2026-12-05): an operation's number is two
    bytes in the log entry, the message, the frames and the registry

@@ -156,10 +156,18 @@ generated files in `tigerweb/`, your `src/`, `node_modules/`), and Node
 
 Two rules today:
 
-- **Build on the kind of machine that runs it.** The server is compiled
-  for the CPU of the machine that builds it and for Linux with glibc at
-  that machine's version or newer. A server built on a newer CPU can
-  stop with an illegal instruction on an older one.
+- **The server runs on any 64-bit machine of its architecture from
+  the last ten years.** It is built for a baseline CPU (x86-64 with
+  AVX2 and AES, 2013 and later; or 64-bit ARM), not for the machine
+  that builds it, and on Linux it needs glibc 2.28 (2018) or newer. So
+  it can be built on a laptop or in CI and copied to the server.
+  Alpine is the exception: it has no glibc.
+- **`tiger-web build --cpu=native src/`** builds for the CPU of the
+  machine doing the build instead. Checking a session cookie gets
+  faster (0.6 µs to 0.2 µs per request where the CPU has SHA
+  instructions); nothing else changes measurably. Such a server may
+  stop with an illegal instruction on any other machine: use it only
+  when you build where you run.
 - **The server needs io_uring.** Linux 5.5 or newer, and not blocked by
   the container runtime.
 

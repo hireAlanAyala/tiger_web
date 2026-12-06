@@ -138,12 +138,104 @@ pub fn server_add(b: *std.Build, options: struct {
     return exe;
 }
 
+/// Which CPU a server is compiled for.
+pub const Cpu = enum {
+    /// The baseline every supported machine has (TigerBeetle's): a
+    /// server built on one machine runs on another of its
+    /// architecture.
+    baseline,
+    /// The CPU of the machine that builds it, with everything it has.
+    /// Faster where the baseline leaves an instruction set out (SHA
+    /// for the session cookie's HMAC), and it may stop with an illegal
+    /// instruction on any other machine. For a server built where it
+    /// runs.
+    native,
+};
+
+// Copied from TigerBeetle's build.zig (`resolve_target`), with its
+// comment:
+//
+// TigerBeetle binary requires certain CPU feature and supports a closed set of CPUs. Here, we
+// specify exactly which features the binary needs.
+//
+// Changed from the original:
+// - No Windows (principled: the IO layer has no Windows port).
+// - `cpu` (ours): `.native` asks for the building machine's CPU in
+//   place of the baseline. TigerBeetle ships binaries and has no use
+//   for it; here every project compiles its own server, often on the
+//   machine that runs it (owner, 2026-12-05).
+// - `pub`: the repository's build.zig resolves its target here too.
+pub fn resolve_target(
+    b: *std.Build,
+    target_requested: ?[]const u8,
+    cpu_requested: Cpu,
+) !std.Build.ResolvedTarget {
+    const target_host = @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag);
+    const target = target_requested orelse target_host;
+    const triples = .{
+        "aarch64-linux",
+        "aarch64-macos",
+        "x86_64-linux",
+        "x86_64-macos",
+    };
+    const cpus = .{
+        "baseline+aes+neon",
+        "baseline+aes+neon",
+        "x86_64_v3+aes",
+        "x86_64_v3+aes",
+    };
+
+    // Ours: the C library. The server links one (SQLite), which
+    // TigerBeetle's does not. Left unsaid, Linux gets a static musl,
+    // whose allocator makes a write most of the way to twice as slow
+    // (update_product: 3.3 µs to 5.8 µs, `zig build bench
+    // --release=safe`). glibc at the version of 2018 keeps the speed
+    // and runs on that glibc and every newer one.
+    const abis = .{
+        "aarch64-linux-gnu.2.28",
+        "aarch64-macos",
+        "x86_64-linux-gnu.2.28",
+        "x86_64-macos",
+    };
+
+    const arch_os, const cpu = inline for (triples, abis, cpus) |triple, abi, cpu| {
+        if (std.mem.eql(u8, target, triple)) break .{ abi, cpu };
+    } else {
+        std.log.err("unsupported target: '{s}'", .{target});
+        return error.UnsupportedTarget;
+    };
+    if (cpu_requested == .native and !std.mem.eql(u8, target, target_host)) {
+        std.log.err("-Dcpu=native builds for this machine, not for '{s}'", .{target});
+        return error.UnsupportedTarget;
+    }
+    const query = try std.Target.Query.parse(.{
+        .arch_os_abi = arch_os,
+        .cpu_features = switch (cpu_requested) {
+            .baseline => cpu,
+            .native => "native",
+        },
+    });
+    return b.resolveTargetQuery(query);
+}
+
+/// The two options that say what a server is compiled for, the same in
+/// the repository's build and a project's.
+pub fn target_option(b: *std.Build) std.Build.ResolvedTarget {
+    const target_requested = b.option([]const u8, "target", "The CPU architecture and OS " ++
+        "to build for (aarch64-linux, aarch64-macos, x86_64-linux, x86_64-macos)");
+    const cpu_requested = b.option(Cpu, "cpu", "baseline (default): runs on every " ++
+        "supported machine of the architecture. native: for the CPU of this machine only") orelse
+        .baseline;
+    return resolve_target(b, target_requested, cpu_requested) catch
+        @panic("unsupported target: see the error above");
+}
+
 /// The build a user's machine runs. `-Dproject` is the absolute path of
 /// the project's root file: the file the scanner wrote, or the
 /// project's own root if it has Zig code. Installs `bin/tiger-web`
 /// under the prefix.
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const target = target_option(b);
     // No preferred mode: the CLI always says which (`-Doptimize=`), and
     // a hand-run build with nothing said gets Debug, the one with every
     // check on.

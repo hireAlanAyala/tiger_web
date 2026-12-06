@@ -52,7 +52,8 @@ const CLIArgs = union(enum) {
     pub const help =
         \\Usage:
         \\  tiger-web new --ts <name>                      Scaffold a TypeScript project
-        \\  tiger-web build [--check] <path>               Scan, generate, compile the server
+        \\  tiger-web build [--check] [--cpu=native] <path>
+        \\                                                 Scan, generate, compile the server
         \\  tiger-web dev [--port=N] [--timeout=N] <path>  Build + server + sidecar + watch + reload
         \\
         \\  In a project that has been built, the commands of its server
@@ -77,6 +78,10 @@ const BuildArgs = struct {
     /// stored in the write-ahead log, so a change to it must arrive as a
     /// committed, reviewed diff.
     check: bool = false,
+    /// The CPU the server is compiled for. `baseline`: every machine of
+    /// this architecture runs it. `native`: this machine's CPU, for a
+    /// server built where it runs.
+    cpu: toolchain.Cpu = .baseline,
     /// Positional: handler source path
     @"--": void,
     path: []const u8,
@@ -254,7 +259,7 @@ const server_dev_path = "tigerweb/dev/bin/tiger-web";
 fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     const stdout = std.io.getStdOut().writer();
     try project_generate(gpa, args.path, args.check);
-    try server_compile(gpa, .ReleaseSafe);
+    try server_compile(gpa, .ReleaseSafe, args.cpu);
     try stdout.print("Build complete: {s}\n", .{server_release_path});
 }
 
@@ -303,7 +308,11 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
 /// after that only what changed is compiled. On a compile error the
 /// compiler has printed it and the previous server, if any, is still
 /// in place.
-fn server_compile(gpa: std.mem.Allocator, optimize: toolchain.Optimize) !void {
+fn server_compile(
+    gpa: std.mem.Allocator,
+    optimize: toolchain.Optimize,
+    cpu: toolchain.Cpu,
+) !void {
     var arena_instance = std.heap.ArenaAllocator.init(gpa);
     defer arena_instance.deinit();
 
@@ -332,6 +341,7 @@ fn server_compile(gpa: std.mem.Allocator, optimize: toolchain.Optimize) !void {
         .project_file = try std.fs.cwd().realpathAlloc(arena, project_file_path),
         .prefix = try std.fs.cwd().realpathAlloc(arena, prefix),
         .optimize = optimize,
+        .cpu = cpu,
         .git_commit = &git_commit,
     });
 }
@@ -355,7 +365,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
 
     try project_generate(gpa, path, false);
     try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
-    try server_compile(gpa, .Debug);
+    try server_compile(gpa, .Debug, .baseline);
 
     // Schema apply is best-effort — absent schema.sql is fine.
     if (std.fs.cwd().access("schema.sql", .{})) |_| {
@@ -737,7 +747,7 @@ fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Rel
         return .sidecar;
     }
 
-    try server_compile(gpa, .Debug);
+    try server_compile(gpa, .Debug, .baseline);
     dev.stop();
     try dev.start();
     return .server_and_sidecar;

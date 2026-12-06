@@ -296,6 +296,11 @@ const PartialDirectory = struct {
 
 pub const Optimize = enum { Debug, ReleaseSafe };
 
+/// The build's `-Dcpu` (`Cpu` in build_project.zig, which this program
+/// cannot import: it is a build file). A name the build does not know
+/// is refused by the build.
+pub const Cpu = enum { baseline, native };
+
 /// Build the server for the project whose root file is `project_file`
 /// (absolute), and install it as `<prefix>/bin/tiger-web`. The
 /// compiler's output, errors included, goes to this process's stderr.
@@ -307,6 +312,7 @@ pub fn server_build(arena: std.mem.Allocator, options: struct {
     /// Absolute.
     prefix: []const u8,
     optimize: Optimize,
+    cpu: Cpu,
     git_commit: *const [40]u8,
 }) !void {
     assert(std.fs.path.isAbsolute(options.zig_exe));
@@ -321,6 +327,7 @@ pub fn server_build(arena: std.mem.Allocator, options: struct {
         try std.fs.path.join(arena, &.{ options.source_path, "build_project.zig" }),
         try std.fmt.allocPrint(arena, "-Dproject={s}", .{options.project_file}),
         try std.fmt.allocPrint(arena, "-Doptimize={s}", .{@tagName(options.optimize)}),
+        try std.fmt.allocPrint(arena, "-Dcpu={s}", .{@tagName(options.cpu)}),
         try std.fmt.allocPrint(arena, "-Dgit-commit={s}", .{options.git_commit}),
         "--cache-dir",
         try std.fs.path.join(arena, &.{ options.cache_dir_path, "zig-cache" }),

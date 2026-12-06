@@ -154,15 +154,16 @@ fn print_or_install(b: *std.Build, compile: *std.Build.Step.Compile, print: bool
 }
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    // Match TigerBeetle's `build.zig:100`: prefer ReleaseSafe when no
-    // -Doptimize is given. Empty `.{}` here defaults to Debug, which
-    // produces benchmark measurements 60-270% slower than production —
-    // a footgun that surfaced as a phantom 5x sidecar regression on
-    // 2026-05-04. Production runs ReleaseSafe (asserts engaged); benches
-    // should measure that posture by default. Pass -Doptimize=Debug for
-    // development with stack traces; -Doptimize=ReleaseFast for
-    // max-throughput "theoretical ceiling" measurements.
+    // TigerBeetle's: a closed set of targets, each with the CPU features
+    // the binary needs and no others (`build_project.resolve_target`).
+    const target = build_project.target_option(b);
+    // Debug unless `--release` is given, which means ReleaseSafe, the
+    // mode a shipped server is built in (`--release=fast` for a
+    // ceiling). With a preferred mode there is no `-Doptimize`. Debug
+    // is 3 to 15 times slower: a number measured without `--release`
+    // is not a number about production (a phantom 5x sidecar
+    // regression, 2026-05-04; the CPU baseline's cost overstated
+    // fifteenfold, 2026-12-05).
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
     const print_exe = b.option(
         bool,

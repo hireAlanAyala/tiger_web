@@ -269,21 +269,35 @@ Open work is in `docs/plans/todo.md` ("After the per-project compile"
 and "Worker system"). The ones that are properties of this
 design:
 
-- **A server is built for the machine that builds it**: that CPU, and
-  glibc at that version or newer. TigerBeetle pins both
-  (`resolve_target`: `x86_64_v3+aes`, `baseline+aes+neon`); our port of
-  its build file dropped the pin. Measured with `zig build bench`:
+- **A server is built for a baseline CPU and an old glibc**, not for
+  the machine that builds it (owner, 2026-12-05). TigerBeetle's
+  `resolve_target`, copied into `build_project.zig`: `x86_64_v3+aes`
+  (2013 and later) or `baseline+aes+neon`, and for Linux glibc 2.28
+  (2018) or newer. `tiger-web build --cpu=native` (`-Dcpu=native`)
+  builds for the building machine's CPU instead, for a server built
+  where it runs. Measured with `zig build bench --release=safe` on a
+  CPU with the SHA extensions:
 
-  | Target | Session HMAC | get | update |
+  | Target | Session cookie check | get | update |
   |---|---|---|---|
-  | native | 1.46 µs | 9.7 µs | 16.1 µs |
-  | `x86_64_v3+aes`, glibc 2.28 | 6.9–9.2 µs | same | same |
-  | `x86_64_v3+aes`, musl | 8.5 µs | same | 19.3 µs |
+  | baseline, glibc 2.28 (the default) | 615 ns | 2.04 µs | 3.27 µs |
+  | native, glibc 2.28 | 209 ns | 2.03 µs | 3.26 µs |
+  | baseline, static musl | 857 ns | 2.16 µs | 5.84 µs |
 
-  Pinning costs about 6 µs per authenticated request (SHA-256 without
-  the SHA extensions) and buys a server that runs on any machine of the
-  last ten years. Not changed without the owner: it is a performance
-  trade.
+  The baseline costs 0.4 µs per request that carries a session cookie
+  and nothing else: SHA-256 in software where the native build uses
+  the CPU's SHA instructions. (The figures first recorded here, 1.5 µs against 7 to 9 µs, were Debug builds: `zig build bench`
+  without `--release`.) musl was measured because it is what the
+  compiler picks when no C library is named; its allocator costs a
+  write 80 percent, hence the glibc pin.
+
+  What would close the 0.4 µs without `native`, not built: the cookie
+  check computes HMAC from the key every time, four SHA-256 blocks of
+  which two depend only on the key. Keeping those two states from
+  startup halves it in either build (569 to 300 ns baseline, 121 to
+  79 ns native, the HMAC alone). Choosing the SHA instructions at
+  run time would close the rest, and is a second code path that
+  tests on this machine never take on the baseline side.
 - **`dev` loses requests in flight on a rebuild,** and the port is
   closed for a moment between the two servers.
 - **A change to `schema.sql` needs `dev` restarted.**
