@@ -233,6 +233,17 @@ check("nothing can be assigned to worker",
     scopes.every((scope, i) => names(scope) === `own_${i}`));
 }
 
+console.log("a second copy of the module dispatches into the running handle");
+{
+  // What a project without `"type": "module"` gets: its handlers'
+  // copy of the SDK is not the sidecar's.
+  const copy = await import("../src/worker.ts?a-second-copy");
+  check("it is another copy", copy.worker !== worker && copy.runHandle !== runHandle);
+  const scope = new DispatchScope("two_copies");
+  runHandle(scope, () => { (copy.worker as any).from_the_copy(id_a); }, null, null);
+  check("the handle holds the copy's dispatch", names(scope) === "from_the_copy", names(scope));
+}
+
 if (failed > 0) {
   console.error(`\n${failed} worker test(s) failed.`);
   process.exit(1);

@@ -48,7 +48,14 @@ export class DispatchScope {
   }
 }
 
-const scopes = new AsyncLocalStorage<DispatchScope>();
+// One store for the process, not one per copy of this module. A
+// project that is not `"type": "module"` has its handlers loaded as
+// CommonJS, and with them a second copy of this file beside the one
+// the sidecar loaded; with a store each, a handle run by one copy
+// would dispatch into the other's, where no handle is running.
+const scopes_key = Symbol.for("tigerweb-node.worker.scopes");
+const scopes_holder = globalThis as { [scopes_key]?: AsyncLocalStorage<DispatchScope> };
+const scopes = (scopes_holder[scopes_key] ??= new AsyncLocalStorage<DispatchScope>());
 
 /**
  * Run `handle` in `scope`. For the sidecar. The scope is closed when
