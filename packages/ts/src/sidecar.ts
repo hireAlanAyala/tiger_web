@@ -22,7 +22,7 @@
 import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { ShmClient } from "./shm_client.ts";
+import { ShmClient, idle_after_ms } from "./shm_client.ts";
 import {
   methodNames, routedBody, routedBodyJson, routedId, runRoute,
   type RouteEntry, type RouteOutcome,
@@ -230,8 +230,14 @@ client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: big
   }
 });
 
+// Workers of this process that have been started and have not ended.
+let workersRunning = 0;
+
 // Adaptive polling: setImmediate when active, 1ms setTimeout when idle.
-client.startPolling();
+// Active while a worker of this process runs: when it ends, its
+// completion comes back as a CALL, and a loop gone idle would take it
+// up a millisecond late while the worker's place stays taken.
+client.startPolling(() => workersRunning > 0);
 console.log("[shm] polling started");
 
 // --- Result builder ---
@@ -791,12 +797,20 @@ if (workerFns && Object.keys(workerFns).length > 0) {
     const wResultDv = new DataView(wResultBuf.buffer);
     const wFns = workerFns; // capture for closure
 
+    // Adaptive, as the request loop is (shm_client.ts): it re-armed
+    // itself with setImmediate on every turn, so an idle sidecar took
+    // a whole core. It stays active while a worker of this process
+    // runs: the slot that worker frees is soon given the next CALL,
+    // and a loop gone idle would answer it a millisecond late.
+    let workerLastWork = performance.now();
+
     function pollWorkerShm() {
       for (let i = 0; i < workerSlotCount; i++) {
         const hdr = WHDR + i * WSLOT_PAIR;
         const serverSeq = workerBuf.readUInt32LE(hdr); // server_seq
         if (serverSeq <= wLastSeqs[i]) continue;
         wLastSeqs[i] = serverSeq;
+        workerLastWork = performance.now();
 
         // Is the CALL here this process's to run? (worker_slot.ts)
         const call = workerCallOwned(workerBuf, hdr, workerFrameMax, processId);
@@ -859,6 +873,7 @@ if (workerFns && Object.keys(workerFns).length > 0) {
         };
 
         // Run async worker function with (ctx, db).
+        workersRunning++;
         (async () => {
           try {
             const result = await wf.fn(workerCtx, workerDb);
@@ -878,10 +893,17 @@ if (workerFns && Object.keys(workerFns).length > 0) {
             const errMsg = _encoder.encode(String(e?.message || "worker error"))
               .subarray(0, worker_result_max);
             writeWorkerResult(workerBuf, slot, WHDR, WSLOT_PAIR, workerFrameMax, rid, 0x01, errMsg);
+          } finally {
+            workersRunning--;
+            workerLastWork = performance.now();
           }
         })();
       }
-      setImmediate(pollWorkerShm);
+      if (workersRunning === 0 && performance.now() - workerLastWork >= idle_after_ms) {
+        setTimeout(pollWorkerShm, 1);
+      } else {
+        setImmediate(pollWorkerShm);
+      }
     }
 
     setImmediate(pollWorkerShm);

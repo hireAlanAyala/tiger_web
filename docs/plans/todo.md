@@ -414,13 +414,20 @@ and histories that part".
   the server holds 35,600 a second without a stall. Each request
   writes two 4 KB pages; batching a tick's commits is the deferred
   item 8 above.
-- [ ] With four sidecars the order workload accepts fewer orders, each
-  takes 7 to 63 ms, and the server is at 96% of a core. Not explained.
+- [x] With four sidecars the order workload accepts fewer orders, each
+  takes 7 to 63 ms, and the server is at 96% of a core. The sidecar's
+  request loop went idle between requests; fixed 2026-12-06 with the
+  idle core (`concurrency-findings.md`, "Polling").
+- [ ] One connection placing orders takes about 18% fewer since that
+  fix. Not explained. Related, and a decision: the server sees a
+  worker's query and result only when something else wakes it, up to
+  a 10 ms tick later (`Server.wait_next` polls only while a request is
+  with the sidecar).
 - [ ] Reads stop gaining at 2 slots; 16 and 32 slots raise the slowest
   percentile of mixed traffic from 2 ms to 17 ms. Decide the default
   (4 today) and an upper bound.
-- [ ] More sidecar processes add no throughput and each takes a whole
-  core, idle or not. Say so in the guide.
+- [ ] More sidecar processes add no throughput. Say so in the guide.
+  (Each no longer takes a core when idle, since 2026-12-06.)
 
 ### Owner decisions
 

@@ -35,6 +35,10 @@ export interface ShmClientOptions {
 const REGION_HEADER_SIZE = 64;
 const SLOT_HEADER_SIZE = 64;
 
+/** How long without work before a poll loop backs off to a 1 ms timer.
+ * Shared by the request loop (here) and the worker loop (sidecar.ts). */
+export const idle_after_ms = 10;
+
 export class ShmClient {
   private buf: Buffer;
   private slotCount: number;
@@ -95,38 +99,41 @@ export class ShmClient {
     );
   }
 
-  startPolling(): void {
+  startPolling(busy: () => boolean = () => false): void {
     // Adaptive polling: poll aggressively (setImmediate) when active,
     // back off to 1ms setTimeout when idle. Prevents 100% CPU at idle
     // while maintaining low latency under load.
     //
-    // Transition: active → idle after 1000 idle ticks (~10ms of no work).
+    // Transition: active → idle after `idle_after_ms` of no work, by
+    // the clock. Counting loop turns instead (1000 of them) went idle
+    // in well under a millisecond, and a sidecar that sees every
+    // fourth request (four of them) then waited 1 ms for each: the
+    // server holds the mutation turn while it waits, so orders fell
+    // from 1,550 to 1,200 a second (docs/internal/concurrency-findings.md).
+    // Not while `busy()`: work is known to be on its way.
     // Transition: idle → active on first dispatched frame.
-    let idleTicks = 0;
-    const IDLE_THRESHOLD = 1000; // ticks with no work before backing off
+    let lastWork = performance.now();
 
     const activeTick = () => {
       const dispatched = this.poll();
       if (dispatched > 0) {
-        idleTicks = 0;
+        lastWork = performance.now();
         setImmediate(activeTick);
+      } else if (!busy() && performance.now() - lastWork >= idle_after_ms) {
+        idleTick();
       } else {
-        idleTicks++;
-        if (idleTicks >= IDLE_THRESHOLD) {
-          idleTick();
-        } else {
-          setImmediate(activeTick);
-        }
+        setImmediate(activeTick);
       }
     };
 
     const idleTick = () => {
       const dispatched = this.poll();
       if (dispatched > 0) {
-        idleTicks = 0;
+        lastWork = performance.now();
         setImmediate(activeTick);
       } else {
-        setTimeout(idleTick, 1);
+        if (busy()) setImmediate(activeTick);
+        else setTimeout(idleTick, 1);
       }
     };
 

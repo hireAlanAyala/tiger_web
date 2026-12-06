@@ -177,3 +177,49 @@ Recorded as open items, not done:
    aside before ("SHM transport: unified wait" in `todo.md`); a whole
    core for an idle application is the price of that, and it is worth
    the owner knowing the figure.
+
+## Polling: the idle core and the four-sidecar slowdown (2026-12-06)
+
+**Idle.** A sidecar has two poll loops over shared memory: requests
+(`shm_client.ts`) and workers (`sidecar.ts`). The request loop backed
+off to a 1 ms timer when idle; the worker loop re-armed itself with
+`setImmediate` on every turn and never did. That loop was the whole
+cost: with it on a timer an idle sidecar uses 0% of a core instead of
+100%. The server, idle, uses none.
+
+**Four sidecars.** The request loop went idle after 1,000 empty turns,
+which is well under a millisecond, not the "~10 ms" its comment said.
+With four sidecars each sees every fourth request, so between two of
+them it had gone idle, and each order waited about 1 ms on the timer.
+Orders are mutations and the server runs them one at a time, holding
+the turn while it waits, so every order paid that millisecond: about
+1,000 a second, a median that grew with connections, and the server at
+98% polling for answers. Measured by keeping the loop from going idle:
+four sidecars then took as many orders as one.
+
+**Changed** (`packages/ts`): both loops go idle after 10 ms without
+work by the clock (`idle_after_ms`), and neither while a worker of the
+process runs (its completion comes back as a request soon). Alternated
+runs, old against new, three seconds each:
+
+| orders a second | 1 conn | 8 conns | 64 conns |
+|---|---|---|---|
+| 1 sidecar, old | 1,046 to 1,068 | 1,213 to 1,239 | 1,596 to 1,604 |
+| 1 sidecar, new | 860 to 864 | 1,101 to 1,128 | 1,590 to 1,599 |
+| 4 sidecars, old | 1,016 to 1,025 | 1,185 to 1,206 (median 7 ms) | 1,028 (median 64 ms, server 98%) |
+| 4 sidecars, new | 801 to 817 | 1,274 to 1,282 | 1,590 to 1,592 (median 9 ms, server 41%) |
+
+Product pages are unchanged (84,000 a second on either). Idle: 0%.
+
+**Left: one connection takes about 18% fewer orders.** Not explained.
+Keeping either loop from ever going idle does not bring it back, so it
+is not the backoff itself. A finding that bears on it: the server
+polls shared memory without waiting only while a *request* is with the
+sidecar (`Server.wait_next`). While only workers run, it waits for
+network activity, up to a 10 ms tick, before it sees a worker's
+database query or its result. At one connection the only activity is
+the client's own retries, so a worker's cycle is long (about 15 to 19
+ms for a 10 ms worker) and depends on timing elsewhere. Whether the
+server should poll while workers run is a design decision (it would
+spin for as long as a worker runs, up to its deadline); not made here.
+
