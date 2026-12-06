@@ -430,7 +430,9 @@ and histories that part".
   with the sidecar).
 - [ ] Reads stop gaining at 2 slots; 16 and 32 slots raise the slowest
   percentile of mixed traffic from 2 ms to 17 ms. Decide the default
-  (4 today) and an upper bound.
+  (4 today) and an upper bound. Rechecked 2026-12-06 over four workloads
+  on a RAM disk: 2, 4 and 8 within 2% of each other, 16 raises the
+  mixed tail again. One machine only: other hardware not measured.
 - [ ] More sidecar processes add no throughput. Say so in the guide.
   (Each no longer takes a core when idle, since 2026-12-06.)
 

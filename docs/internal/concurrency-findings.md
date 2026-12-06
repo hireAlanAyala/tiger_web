@@ -223,3 +223,31 @@ ms for a 10 ms worker) and depends on timing elsewhere. Whether the
 server should poll while workers run is a design decision (it would
 spin for as long as a worker runs, up to its deadline); not made here.
 
+## Slots, again: more workloads, the database on a RAM disk (2026-12-06)
+
+Three runs of each, 64 connections, 3 s, one sidecar, the database on a
+RAM disk so the drive does not decide writes. Requests a second (range
+over the three), median and slowest percentile in ms.
+
+| slots | dashboard (3 queries) | search (2 trips) | mixed 9:1 | write |
+|---|---|---|---|---|
+| 1 | 16,251-16,455 (3.88 / 4.2-4.5) | 13,014-13,164 (4.85 / 5.2-6.0) | 57,173-57,837 (1.07 / 1.6-1.7) | 40,169-40,545 (1.55 / 2.1) |
+| 2 | 27,763-28,001 (2.27 / 2.5-2.8) | 19,954-20,160 (3.15 / 3.5-3.6) | 75,201-76,212 (0.81 / 1.45-1.47) | 38,711-40,181 (1.55 / 2.1-2.2) |
+| 4 | 28,430-28,614 (2.22 / 2.4-2.5) | 20,328-20,535 (3.11 / 3.5-3.6) | 74,618-75,675 (0.82 / 1.3-1.4) | 39,206-39,808 (1.59 / 2.1) |
+| 8 | 28,256-28,368 (2.24 / 2.4-2.5) | 20,234-20,438 (3.12 / 3.5-3.6) | 72,926-73,735 (0.84 / 1.24-1.29) | 39,101-40,067 (1.56 / 2.1-2.2) |
+| 16 | 27,811-27,900 (2.26 / 2.5-2.6) | 20,391-20,584 (3.10 / 3.3-3.5) | 66,821-70,946 (0.16 / 7.9-8.3) | 39,635-39,972 (1.57 / 2.1) |
+
+What it says, on this machine:
+
+- Two slots reach the ceiling on every workload; four and eight are
+  within 2% of two. The default (4) costs nothing measurable here, and
+  2 would gain nothing measurable. **Nothing here argues for changing
+  the default.**
+- Sixteen slots raise the slowest percentile of mixed traffic about
+  six times again (1.3 to 8 ms): the earlier result holds.
+- Writes: 40,000 a second on a RAM disk at any slot count (one
+  mutation at a time); the 25,000 measured before was the drive.
+
+Not shown: other hardware. Every figure here is one 28-core machine
+with one NVMe drive.
+
