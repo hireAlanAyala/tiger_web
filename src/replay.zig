@@ -523,11 +523,7 @@ fn query(args: QueryArgs) void {
         for (0..rc.count) |_| {
             for (0..hdr.count) |i| {
                 if (i > 0) stdout.print("\t", .{}) catch {};
-                const val = protocol.read_value(
-                    row_data,
-                    rpos,
-                    hdr.columns[i].type_tag,
-                ) orelse break;
+                const val = protocol.read_value(row_data, rpos) orelse break;
                 rpos = val.pos;
                 switch (val.value) {
                     .integer => |v| stdout.print("{d}", .{v}) catch {},

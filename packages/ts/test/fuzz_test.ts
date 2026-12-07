@@ -79,28 +79,25 @@ const boundaryTests = [
   new Uint8Array(0),
   // Just a column count header (too short for columns)
   new Uint8Array([0x00, 0x20]), // col_count = 32 (max), but no column data
-  // Invalid type tag in column
-  new Uint8Array([0x00, 0x01, 0xFF, 0x00, 0x02, 0x69, 0x64]), // 1 col, tag=0xFF, name="id"
+  // Invalid type tag in a value: 1 col "id", 1 row, tag=0xFF
+  new Uint8Array([0x00, 0x01, 0x00, 0x02, 0x69, 0x64, 0x00, 0x00, 0x00, 0x01, 0xFF]),
   // Valid header but truncated row data
   (() => {
     const buf = new Uint8Array(20);
     const dv = new DataView(buf.buffer);
     dv.setUint16(0, 1, false); // 1 column
-    buf[2] = TypeTag.integer; // type tag
-    dv.setUint16(3, 2, false); // name len = 2
-    buf[5] = 0x69; buf[6] = 0x64; // "id"
-    dv.setUint32(7, 1000, false); // row_count = 1000 (way more than buffer)
+    dv.setUint16(2, 2, false); // name len = 2
+    buf[4] = 0x69; buf[5] = 0x64; // "id"
+    dv.setUint32(6, 1000, false); // row_count = 1000 (way more than buffer)
+    buf[10] = TypeTag.integer; // the first value's tag
     return buf;
   })(),
   // Max columns (32) with zero-length names
   (() => {
-    const buf = new Uint8Array(2 + 32 * 3 + 4); // header + 32 cols (tag + 0-len name) + row_count
+    const buf = new Uint8Array(2 + 32 * 2 + 4); // header + 32 cols (0-len name) + row_count
     const dv = new DataView(buf.buffer);
     dv.setUint16(0, columns_max, false);
-    for (let i = 0; i < columns_max; i++) {
-      buf[2 + i * 3] = TypeTag.integer;
-      // name_len = 0 (2 bytes, already zeroed)
-    }
+    // name_len = 0 for each column (2 bytes, already zeroed)
     return buf;
   })(),
   // All 0xFF bytes (worst case for type tag parsing)
@@ -136,11 +133,11 @@ for (let tag = 0; tag < 256; tag++) {
   const buf = new Uint8Array(20);
   const dv = new DataView(buf.buffer);
   dv.setUint16(0, 1, false); // 1 column
-  buf[2] = tag; // arbitrary type tag
-  dv.setUint16(3, 1, false); // name_len = 1
-  buf[5] = 0x78; // name = "x"
-  dv.setUint32(6, 1, false); // row_count = 1
-  // Row value: 8 bytes of data (enough for integer/float)
+  dv.setUint16(2, 1, false); // name_len = 1
+  buf[4] = 0x78; // name = "x"
+  dv.setUint32(5, 1, false); // row_count = 1
+  buf[9] = tag; // arbitrary type tag of the one value
+  // Then 8 bytes of data (enough for integer/float)
   buf[10] = tag;
   try {
     readRowSet(dv, 0);

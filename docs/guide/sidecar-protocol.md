@@ -41,7 +41,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
 ```
 
-- `version` is `protocol_version` (7).
+- `version` is `protocol_version` (8).
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -243,15 +243,18 @@ in the slot (the CALL or a QUERY_RESULT) carries this worker's
 
 ## Type Tags
 
-Used in SQL parameters and row set values.
+Used in SQL parameters and row set values. Each value is its tag (one
+byte) followed by the bytes this table gives it. In SQLite a type belongs
+to a value, not to a column: one column can hold NULL in one row and
+text in the next, so every value carries its own tag.
 
-| Tag | Value | Wire Format |
+| Tag | Value | Wire Format after the tag |
 |-----|-------|-------------|
 | integer | 0x01 | i64 LE (8 bytes) |
 | float | 0x02 | f64 LE (8 bytes) |
 | text | 0x03 | u16 BE length + UTF-8 bytes |
-| blob | 0x04 | u16 BE length + bytes |
-| null | 0x05 | 0 bytes |
+| blob | 0x04 | u16 BE length + bytes (an empty blob is length 0, not null) |
+| null | 0x05 | nothing |
 
 ## Function-Specific Payloads
 
@@ -509,22 +512,26 @@ Returned in QUERY_RESULT and in handle_render CALL row sets.
 ```
 [column_count: u16 BE]
 [columns: column_count × {
-  name_len: u8
+  name_len: u16 BE
   name: name_len bytes
-  type_tag: u8                 — TypeTag enum value
 }]
 [row_count: u32 BE]
 [rows: row_count × {
-  values: column_count × type-tagged value
+  values: column_count × {
+    type_tag: u8               — TypeTag enum value
+    value: the bytes the tag gives it (see Type Tags)
+  }
 }]
 ```
+
+A column has no type of its own: read each value by its own tag.
 
 ## Constants
 
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 7 | Sent in READY; the server refuses any other |
+| `protocol_version` | 8 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |

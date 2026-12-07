@@ -120,6 +120,10 @@ comptime {
 // Type tags — match SQLite's type affinity
 // =====================================================================
 
+/// Each value, a parameter or a cell of a row, is its tag followed by
+/// the bytes the tag gives it. In SQLite a type belongs to a value,
+/// not to a column: one column can hold NULL in one row, text in the
+/// next, and an integer or a float as an expression's result.
 pub const TypeTag = enum(u8) {
     integer = 0x01, // i64, little-endian 8 bytes
     float = 0x02, // f64, little-endian 8 bytes
@@ -197,7 +201,10 @@ pub const CallTag = enum(u8) {
 /// and a worker's completion its own CALL, `worker_completion`.
 /// Version 7 gave READY the sidecar process's own id, and a worker's
 /// slot an owner: the process the server gave the worker to.
-pub const protocol_version: u16 = 7;
+/// Version 8 gave each value in a row set its own type tag, and took
+/// the type out of a column's descriptor: a NULL, or a value of another
+/// type than the first row's, was misread.
+pub const protocol_version: u16 = 8;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
@@ -350,11 +357,11 @@ pub const QueryMode = enum(u8) {
 // Row format — serialize / deserialize
 // =====================================================================
 
-/// Column descriptor — type tag + name.
+/// Column descriptor: its name, and no type (each value carries its
+/// own, `TypeTag`).
 /// Name is a slice into the frame buffer — aliases recv_buf.
 /// Consume before the buffer is reused.
 pub const Column = struct {
-    type_tag: TypeTag,
     name: []const u8,
 };
 
@@ -386,9 +393,7 @@ pub fn write_row_set_header(buf: []u8, columns: []const Column) ?usize {
     // Column descriptors.
     for (columns) |col| {
         assert(col.name.len <= column_name_max);
-        if (pos + 1 + 2 + col.name.len > buf.len) return null;
-        buf[pos] = @intFromEnum(col.type_tag);
-        pos += 1;
+        if (pos + 2 + col.name.len > buf.len) return null;
         std.mem.writeInt(u16, buf[pos..][0..2], @intCast(col.name.len), .big);
         pos += 2;
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..col.name.len], col.name);
@@ -406,10 +411,13 @@ pub fn write_row_count(buf: []u8, pos: usize, count: u32) ?usize {
     return pos + 4;
 }
 
-/// Write a single typed value into buf at pos.
+/// Write a single value into buf at pos: its type tag, then its bytes.
 /// Returns the new position, or null if buffer too small.
 pub fn write_value(buf: []u8, pos_in: usize, value: Value) ?usize {
     var pos = pos_in;
+    if (pos + 1 > buf.len) return null;
+    buf[pos] = @intFromEnum(value);
+    pos += 1;
     switch (value) {
         .integer => |v| {
             if (pos + 8 > buf.len) return null;
@@ -456,15 +464,12 @@ pub fn read_row_set_header(
 
     var columns: [columns_max]Column = undefined;
     for (0..col_count) |i| {
-        if (pos + 1 + 2 > buf.len) return null;
-        const tag_byte = buf[pos];
-        pos += 1;
-        const tag = std.meta.intToEnum(TypeTag, tag_byte) catch return null;
+        if (pos + 2 > buf.len) return null;
         const name_len = std.mem.readInt(u16, buf[pos..][0..2], .big);
         pos += 2;
         if (name_len > column_name_max) return null;
         if (pos + name_len > buf.len) return null;
-        columns[i] = .{ .type_tag = tag, .name = buf[pos..][0..name_len] };
+        columns[i] = .{ .name = buf[pos..][0..name_len] };
         pos += name_len;
     }
 
@@ -478,14 +483,17 @@ pub fn read_row_count(buf: []const u8, pos: usize) ?struct { count: u32, pos: us
     return .{ .count = count, .pos = pos + 4 };
 }
 
-/// Read a single typed value from buf at pos.
-/// The type_tag tells us how to interpret the bytes.
+/// Read a single value from buf at pos: its type tag, then the bytes
+/// the tag gives it. Null on a tag that is not a `TypeTag`, or bytes
+/// cut short.
 pub fn read_value(
     buf: []const u8,
     pos_in: usize,
-    type_tag: TypeTag,
 ) ?struct { value: Value, pos: usize } {
     var pos = pos_in;
+    if (pos + 1 > buf.len) return null;
+    const type_tag = std.meta.intToEnum(TypeTag, buf[pos]) catch return null;
+    pos += 1;
     switch (type_tag) {
         .integer => {
             if (pos + 8 > buf.len) return null;
@@ -698,9 +706,9 @@ pub fn parse_query_payload(payload: []const u8) ?QueryPayload {
 test "row set header round trip" {
     var buf: [1024]u8 = undefined;
     const columns = [_]Column{
-        .{ .type_tag = .integer, .name = "id" },
-        .{ .type_tag = .text, .name = "name" },
-        .{ .type_tag = .null, .name = "description" },
+        .{ .name = "id" },
+        .{ .name = "name" },
+        .{ .name = "description" },
     };
 
     const write_pos = write_row_set_header(&buf, &columns) orelse unreachable;
@@ -709,17 +717,14 @@ test "row set header round trip" {
     try std.testing.expectEqual(@as(u16, 3), result.count);
     try std.testing.expectEqual(write_pos, result.pos);
     try std.testing.expectEqualStrings("id", result.columns[0].name);
-    try std.testing.expectEqual(TypeTag.integer, result.columns[0].type_tag);
     try std.testing.expectEqualStrings("name", result.columns[1].name);
-    try std.testing.expectEqual(TypeTag.text, result.columns[1].type_tag);
     try std.testing.expectEqualStrings("description", result.columns[2].name);
-    try std.testing.expectEqual(TypeTag.null, result.columns[2].type_tag);
 }
 
 test "value round trip — integer" {
     var buf: [64]u8 = undefined;
     const pos = write_value(&buf, 0, .{ .integer = -42 }) orelse unreachable;
-    const result = read_value(&buf, 0, .integer) orelse unreachable;
+    const result = read_value(&buf, 0) orelse unreachable;
     try std.testing.expectEqual(@as(i64, -42), result.value.integer);
     try std.testing.expectEqual(pos, result.pos);
 }
@@ -727,7 +732,7 @@ test "value round trip — integer" {
 test "value round trip — float" {
     var buf: [64]u8 = undefined;
     const pos = write_value(&buf, 0, .{ .float = 3.14 }) orelse unreachable;
-    const result = read_value(&buf, 0, .float) orelse unreachable;
+    const result = read_value(&buf, 0) orelse unreachable;
     try std.testing.expectEqual(@as(f64, 3.14), result.value.float);
     try std.testing.expectEqual(pos, result.pos);
 }
@@ -735,7 +740,7 @@ test "value round trip — float" {
 test "value round trip — text" {
     var buf: [64]u8 = undefined;
     const pos = write_value(&buf, 0, .{ .text = "hello" }) orelse unreachable;
-    const result = read_value(&buf, 0, .text) orelse unreachable;
+    const result = read_value(&buf, 0) orelse unreachable;
     try std.testing.expectEqualStrings("hello", result.value.text);
     try std.testing.expectEqual(pos, result.pos);
 }
@@ -744,7 +749,7 @@ test "value round trip — blob" {
     var buf: [64]u8 = undefined;
     const data = &[_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
     const pos = write_value(&buf, 0, .{ .blob = data }) orelse unreachable;
-    const result = read_value(&buf, 0, .blob) orelse unreachable;
+    const result = read_value(&buf, 0) orelse unreachable;
     try std.testing.expectEqualSlices(u8, data, result.value.blob);
     try std.testing.expectEqual(pos, result.pos);
 }
@@ -752,65 +757,54 @@ test "value round trip — blob" {
 test "value round trip — null" {
     var buf: [64]u8 = undefined;
     const pos = write_value(&buf, 0, .{ .null = {} }) orelse unreachable;
-    try std.testing.expectEqual(@as(usize, 0), pos); // null is zero bytes
-    const result = read_value(&buf, 0, .null) orelse unreachable;
-    try std.testing.expectEqual(@as(usize, 0), result.pos);
+    try std.testing.expectEqual(@as(usize, 1), pos); // null is its tag alone
+    const result = read_value(&buf, 0) orelse unreachable;
+    try std.testing.expect(result.value == .null);
+    try std.testing.expectEqual(@as(usize, 1), result.pos);
 }
 
 test "full row set round trip" {
+    // A column's values need not share a type: NULL after text, text
+    // after NULL, a float after an integer.
     var buf: [4096]u8 = undefined;
     const columns = [_]Column{
-        .{ .type_tag = .integer, .name = "id" },
-        .{ .type_tag = .text, .name = "name" },
-        .{ .type_tag = .integer, .name = "price" },
+        .{ .name = "id" },
+        .{ .name = "name" },
+        .{ .name = "price" },
+    };
+    const rows = [_][3]Value{
+        .{ .{ .integer = 1 }, .{ .text = "Widget" }, .{ .null = {} } },
+        .{ .{ .integer = 2 }, .{ .null = {} }, .{ .integer = 1999 } },
+        .{ .{ .integer = 3 }, .{ .text = "" }, .{ .float = 19.5 } },
     };
 
-    // Write header + row count + 2 rows.
     var pos = write_row_set_header(&buf, &columns) orelse unreachable;
-    pos = write_row_count(&buf, pos, 2) orelse unreachable;
+    pos = write_row_count(&buf, pos, rows.len) orelse unreachable;
+    for (rows) |row| {
+        for (row) |value| pos = write_value(&buf, pos, value) orelse unreachable;
+    }
 
-    // Row 1: id=1, name="Widget", price=999
-    pos = write_value(&buf, pos, .{ .integer = 1 }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .text = "Widget" }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .integer = 999 }) orelse unreachable;
-
-    // Row 2: id=2, name="Gadget", price=1999
-    pos = write_value(&buf, pos, .{ .integer = 2 }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .text = "Gadget" }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .integer = 1999 }) orelse unreachable;
-
-    // Read back.
     const hdr = read_row_set_header(&buf, 0) orelse unreachable;
     try std.testing.expectEqual(@as(u16, 3), hdr.count);
-
     const rc = read_row_count(&buf, hdr.pos) orelse unreachable;
-    try std.testing.expectEqual(@as(u32, 2), rc.count);
+    try std.testing.expectEqual(@as(u32, rows.len), rc.count);
 
     var rpos = rc.pos;
-    // Row 1
-    const r1c1 = read_value(&buf, rpos, .integer) orelse unreachable;
-    try std.testing.expectEqual(@as(i64, 1), r1c1.value.integer);
-    rpos = r1c1.pos;
-
-    const r1c2 = read_value(&buf, rpos, .text) orelse unreachable;
-    try std.testing.expectEqualStrings("Widget", r1c2.value.text);
-    rpos = r1c2.pos;
-
-    const r1c3 = read_value(&buf, rpos, .integer) orelse unreachable;
-    try std.testing.expectEqual(@as(i64, 999), r1c3.value.integer);
-    rpos = r1c3.pos;
-
-    // Row 2
-    const r2c1 = read_value(&buf, rpos, .integer) orelse unreachable;
-    try std.testing.expectEqual(@as(i64, 2), r2c1.value.integer);
-    rpos = r2c1.pos;
-
-    const r2c2 = read_value(&buf, rpos, .text) orelse unreachable;
-    try std.testing.expectEqualStrings("Gadget", r2c2.value.text);
-    rpos = r2c2.pos;
-
-    const r2c3 = read_value(&buf, rpos, .integer) orelse unreachable;
-    try std.testing.expectEqual(@as(i64, 1999), r2c3.value.integer);
+    for (rows) |row| {
+        for (row) |value| {
+            const read = read_value(&buf, rpos) orelse unreachable;
+            try std.testing.expectEqual(std.meta.activeTag(value), std.meta.activeTag(read.value));
+            switch (value) {
+                .integer => |v| try std.testing.expectEqual(v, read.value.integer),
+                .float => |v| try std.testing.expectEqual(v, read.value.float),
+                .text => |v| try std.testing.expectEqualStrings(v, read.value.text),
+                .blob => |v| try std.testing.expectEqualSlices(u8, v, read.value.blob),
+                .null => {},
+            }
+            rpos = read.pos;
+        }
+    }
+    try std.testing.expectEqual(pos, rpos);
 }
 
 test "read rejects truncated header" {
@@ -818,14 +812,11 @@ test "read rejects truncated header" {
     try std.testing.expect(read_row_set_header(&buf, 0) == null);
 }
 
-test "read rejects invalid type tag" {
-    var buf: [64]u8 = undefined;
-    std.mem.writeInt(u16, buf[0..2], 1, .big); // 1 column
-    buf[2] = 0xFF; // invalid type tag
-    std.mem.writeInt(u16, buf[3..5], 2, .big); // name len 2
-    buf[5] = 'a';
-    buf[6] = 'b';
-    try std.testing.expect(read_row_set_header(&buf, 0) == null);
+test "read_value rejects invalid type tag" {
+    var buf = [_]u8{ 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expect(read_value(&buf, 0) == null);
+    buf[0] = 0x00;
+    try std.testing.expect(read_value(&buf, 0) == null);
 }
 
 test "read rejects column count over max" {
@@ -835,10 +826,13 @@ test "read rejects column count over max" {
 }
 
 test "read_value rejects truncated text" {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u16, buf[0..2], 100, .big); // claims 100 bytes
-    // but buffer only has 4 bytes total
-    try std.testing.expect(read_value(&buf, 0, .text) == null);
+    var buf: [5]u8 = undefined;
+    buf[0] = @intFromEnum(TypeTag.text);
+    std.mem.writeInt(u16, buf[1..3], 100, .big); // claims 100 bytes
+    // but buffer only has 5 bytes total
+    try std.testing.expect(read_value(&buf, 0) == null);
+    // A tag with nothing after it.
+    try std.testing.expect(read_value(buf[0..1], 0) == null);
 }
 
 test "cross-language test vector — write to /tmp for TS reader" {
@@ -846,35 +840,45 @@ test "cross-language test vector — write to /tmp for TS reader" {
     // the same file and verifies agreement. This is a direct cross-language
     // test — not transitive through the spec.
     //
-    // Columns: id(integer), name(text), price(integer), data(blob), score(float)
-    // Row 1: id=42, name="Widget", price=-1, data=[0xDE,0xAD], score=3.14
-    // Row 2: id=0, name="", price=999, data=[], score=-0.0
+    // Columns: id, name, price, data, score, note. Each value has its
+    // own type: a column holds NULL in some rows and not in others, and
+    // `price` an integer in two rows and a float in the third.
+    // Row 1: id=42, name="Widget", price=-1, data=[0xDE,0xAD], score=3.14, note=NULL
+    // Row 2: id=0, name="", price=999, data=[], score=-0.0, note="b"
+    // Row 3: id=7, name=NULL, price=2.5, data=NULL, score=NULL, note=NULL
 
     var buf: [4096]u8 = undefined;
     const columns = [_]Column{
-        .{ .type_tag = .integer, .name = "id" },
-        .{ .type_tag = .text, .name = "name" },
-        .{ .type_tag = .integer, .name = "price" },
-        .{ .type_tag = .blob, .name = "data" },
-        .{ .type_tag = .float, .name = "score" },
+        .{ .name = "id" },
+        .{ .name = "name" },
+        .{ .name = "price" },
+        .{ .name = "data" },
+        .{ .name = "score" },
+        .{ .name = "note" },
+    };
+    const rows = [_][columns.len]Value{
+        .{
+            .{ .integer = 42 }, .{ .text = "Widget" },
+            .{ .integer = -1 }, .{ .blob = &[_]u8{ 0xDE, 0xAD } },
+            .{ .float = 3.14 }, .{ .null = {} },
+        },
+        .{
+            .{ .integer = 0 },   .{ .text = "" },
+            .{ .integer = 999 }, .{ .blob = "" },
+            .{ .float = -0.0 },  .{ .text = "b" },
+        },
+        .{
+            .{ .integer = 7 }, .{ .null = {} },
+            .{ .float = 2.5 }, .{ .null = {} },
+            .{ .null = {} },   .{ .null = {} },
+        },
     };
 
     var pos = write_row_set_header(&buf, &columns) orelse unreachable;
-    pos = write_row_count(&buf, pos, 2) orelse unreachable;
-
-    // Row 1
-    pos = write_value(&buf, pos, .{ .integer = 42 }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .text = "Widget" }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .integer = -1 }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .blob = &[_]u8{ 0xDE, 0xAD } }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .float = 3.14 }) orelse unreachable;
-
-    // Row 2
-    pos = write_value(&buf, pos, .{ .integer = 0 }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .text = "" }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .integer = 999 }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .blob = "" }) orelse unreachable;
-    pos = write_value(&buf, pos, .{ .float = -0.0 }) orelse unreachable;
+    pos = write_row_count(&buf, pos, rows.len) orelse unreachable;
+    for (rows) |row| {
+        for (row) |value| pos = write_value(&buf, pos, value) orelse unreachable;
+    }
 
     // Write to file.
     const file = std.fs.cwd().createFile("packages/vectors/row_sets.bin", .{}) catch unreachable;
@@ -1234,7 +1238,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         // row_set: 1 column "id" integer, 1 row, value=42
         const header_end: usize = 11;
         var pos: usize = header_end;
-        const columns = [_]Column{.{ .type_tag = .integer, .name = "id" }};
+        const columns = [_]Column{.{ .name = "id" }};
 
         // Build the row set in a separate buffer to keep offset math simple.
         var rs_buf: [128]u8 = undefined;

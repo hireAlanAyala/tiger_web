@@ -32,7 +32,6 @@ export const QueryMode = {
 const _decoder = new TextDecoder();
 
 export interface ColumnInfo {
-  typeTag: number;
   name: string;
 }
 
@@ -47,9 +46,9 @@ export interface RowSet {
  *
  * Wire format:
  *   [u16 BE col_count]
- *   [columns: col_count x { u8 type_tag, u16 BE name_len, name_bytes }]
+ *   [columns: col_count x { u16 BE name_len, name_bytes }]
  *   [u32 BE row_count]
- *   [rows: row_count x { values: col_count x typed_value }]
+ *   [rows: row_count x { values: col_count x { u8 type_tag, value_bytes } }]
  */
 export function readRowSet(buf: DataView, offset: number): { result: RowSet; offset: number } {
   let pos = offset;
@@ -59,23 +58,22 @@ export function readRowSet(buf: DataView, offset: number): { result: RowSet; off
   pos += 2;
   if (colCount > columns_max) throw new Error("column count exceeds max: " + colCount);
 
-  // Column descriptors.
+  // Column descriptors: a name each. A column has no type: each value
+  // carries its own (SQLite's types belong to values).
   const columns: ColumnInfo[] = [];
   for (let i = 0; i < colCount; i++) {
-    const typeTag = buf.getUint8(pos);
-    pos += 1;
     const nameLen = buf.getUint16(pos, false);
     pos += 2;
     if (nameLen > column_name_max) throw new Error("column name exceeds max: " + nameLen);
     const name = _decoder.decode(new Uint8Array(buf.buffer, buf.byteOffset + pos, nameLen));
     pos += nameLen;
-    columns.push({ typeTag, name });
+    columns.push({ name });
   }
 
   // Row count — bounded by remaining buffer size.
   const rowCount = buf.getUint32(pos, false);
   pos += 4;
-  // Each row has at least 1 byte per column (type tag for null).
+  // Each value is at least 1 byte: its type tag (all of a NULL).
   // If rowCount * colCount > remaining bytes, the data is truncated/corrupt.
   const remainingBytes = buf.byteLength - pos;
   const minBytesPerRow = colCount > 0 ? colCount : 1;
@@ -89,7 +87,7 @@ export function readRowSet(buf: DataView, offset: number): { result: RowSet; off
     const row: Record<string, unknown> = {};
     for (const col of columns) {
       let value: unknown;
-      [value, pos] = readTypedValue(buf, pos, col.typeTag);
+      [value, pos] = readTypedValue(buf, pos);
       row[col.name] = value;
     }
     rows.push(row);
@@ -99,10 +97,12 @@ export function readRowSet(buf: DataView, offset: number): { result: RowSet; off
 }
 
 /**
- * Read a single typed value from the buffer.
- * Returns [value, newOffset].
+ * Read a single value from the buffer: its type tag, then the bytes the
+ * tag gives it. Returns [value, newOffset].
  */
-function readTypedValue(buf: DataView, pos: number, typeTag: number): [unknown, number] {
+function readTypedValue(buf: DataView, pos: number): [unknown, number] {
+  const typeTag = buf.getUint8(pos);
+  pos += 1;
   switch (typeTag) {
     case TypeTag.integer: {
       // i64 little-endian. JS numbers are f64 — safe up to 2^53.

@@ -35,18 +35,19 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   const buf = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   const { result } = readRowSet(buf, 0);
 
-  // 5 columns: id, name, price, data, score
-  assertEq(result.columns.length, 5, "rowset: col count");
+  // 6 columns: id, name, price, data, score, note
+  assertEq(result.columns.length, 6, "rowset: col count");
   assertEq(result.columns[0].name, "id", "rowset: col 0");
   assertEq(result.columns[1].name, "name", "rowset: col 1");
   assertEq(result.columns[2].name, "price", "rowset: col 2");
   assertEq(result.columns[3].name, "data", "rowset: col 3");
   assertEq(result.columns[4].name, "score", "rowset: col 4");
+  assertEq(result.columns[5].name, "note", "rowset: col 5");
 
-  // 2 rows
-  assertEq(result.rows.length, 2, "rowset: row count");
+  // 3 rows
+  assertEq(result.rows.length, 3, "rowset: row count");
 
-  // Row 1: id=42, name="Widget", price=-1, data=[0xDE,0xAD], score=3.14
+  // Row 1: id=42, name="Widget", price=-1, data=[0xDE,0xAD], score=3.14, note=NULL
   assertEq(result.rows[0].id, 42, "rowset: r0 id");
   assertEq(result.rows[0].name, "Widget", "rowset: r0 name");
   assertEq(result.rows[0].price, -1, "rowset: r0 price");
@@ -55,14 +56,29 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   assertEq(blob0[0], 0xDE, "rowset: r0 data[0]");
   assertEq(blob0[1], 0xAD, "rowset: r0 data[1]");
   assertEq(result.rows[0].score, 3.14, "rowset: r0 score");
+  assertEq(result.rows[0].note, null, "rowset: r0 note is NULL");
 
-  // Row 2: id=0, name="", price=999, data=[], score=-0.0
+  // Row 2: id=0, name="", price=999, data=[], score=-0.0, note="b"
   assertEq(result.rows[1].id, 0, "rowset: r1 id");
   assertEq(result.rows[1].name, "", "rowset: r1 name");
   assertEq(result.rows[1].price, 999, "rowset: r1 price");
   const blob1 = result.rows[1].data as Uint8Array;
+  assert(blob1 instanceof Uint8Array, "rowset: r1 data is a blob, not NULL");
   assertEq(blob1.length, 0, "rowset: r1 data len");
   assert(Object.is(result.rows[1].score, -0), "rowset: r1 score is -0");
+  assertEq(result.rows[1].note, "b", "rowset: r1 note after a NULL");
+
+  // Row 3: id=7, name=NULL, price=2.5, data=NULL, score=NULL, note=NULL
+  assertEq(result.rows[2].id, 7, "rowset: r2 id");
+  assertEq(result.rows[2].name, null, "rowset: r2 name is NULL");
+  assertEq(result.rows[2].price, 2.5, "rowset: r2 price, a float after integers");
+  assertEq(result.rows[2].data, null, "rowset: r2 data is NULL");
+  assertEq(result.rows[2].score, null, "rowset: r2 score is NULL");
+  assertEq(result.rows[2].note, null, "rowset: r2 note is NULL");
+
+  // Every byte read.
+  const { offset } = readRowSet(buf, 0);
+  assertEq(offset, fileBytes.byteLength, "rowset: read to the end");
 
   passed++;
   console.log("  Row set vector: OK");

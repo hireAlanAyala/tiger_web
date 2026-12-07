@@ -508,7 +508,7 @@ An item ticked off was fixed after; how is said at its end.
   pending, the healthy process is cut off, and the timeout fires again
   every tick. A CLI-built project has one sidecar, so only repository
   builds with more than one meet it.
-- [ ] **The TypeScript reader misreads row sets with NULLs** (run:
+- [x] **The TypeScript reader misreads row sets with NULLs** (run:
   bytes written by `query_raw` read by `readRowSet` in
   `packages/ts/src/serde.ts`). Values carry no tag, and each column's
   type is taken from the first row (`src/framework/storage.zig`).
@@ -520,6 +520,12 @@ An item ticked off was fixed after; how is said at its end.
   throughout, which is why nothing caught it.
   `docs/guide/sidecar-protocol.md` also gives the column layout wrongly
   (the code writes the tag, a 2-byte name length, then the name).
+  Fixed (protocol version 8): each value carries its own tag, as the
+  guide already said and as a parameter does, and a column is its name
+  alone; an empty blob is read from SQLite as a blob, not NULL (it has
+  no pointer). The cross-language vector has NULLs before and after
+  values and a float in a column of integers; `query_raw` has a test
+  through SQLite; `row_format_fuzz` gives each cell a type of its own.
 - [ ] **Multi-line HTML in a Datastar response arrives cut to its
   first line** (read): `encode_patch_event` writes one `data: elements`
   line before the whole fragment (`src/framework/sse.zig`), and in the

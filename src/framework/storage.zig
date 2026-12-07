@@ -764,7 +764,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 const name_ptr = c.sqlite3_column_name(real_stmt, ci);
                 if (name_ptr == null) return null;
                 const name = std.mem.sliceTo(name_ptr, 0);
-                columns[i] = .{ .type_tag = .null, .name = name };
+                columns[i] = .{ .name = name };
             }
 
             // Write header + placeholder row count.
@@ -795,19 +795,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                         return null;
                     },
                 }
-                // First row: backfill column types from actual SQLite types.
-                if (row_count == 0) {
-                    var header_pos: usize = 2; // skip col_count u16
-                    for (0..col_count) |i| {
-                        const ci: c_int = @intCast(i);
-                        const sqlite_type = c.sqlite3_column_type(real_stmt, ci);
-                        out_buf[header_pos] = @intFromEnum(sqlite_type_to_tag(sqlite_type));
-                        const name_len =
-                            std.mem.readInt(u16, out_buf[header_pos + 1 ..][0..2], .big);
-                        header_pos += 1 + 2 + name_len;
-                    }
-                }
-
+                // Each value with its own type: SQLite's types belong to
+                // values, not columns.
                 for (0..col_count) |i| {
                     const ci: c_int = @intCast(i);
                     const sqlite_type = c.sqlite3_column_type(real_stmt, ci);
@@ -961,18 +950,6 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return true;
         }
 
-        /// Map SQLite column type constant to protocol TypeTag.
-        fn sqlite_type_to_tag(sqlite_type: c_int) proto.TypeTag {
-            return switch (sqlite_type) {
-                c.SQLITE_INTEGER => .integer,
-                c.SQLITE_FLOAT => .float,
-                c.SQLITE_TEXT => .text,
-                c.SQLITE_BLOB => .blob,
-                c.SQLITE_NULL => .null,
-                else => .null,
-            };
-        }
-
         /// Read a single SQLite column value as a protocol Value.
         fn read_sqlite_value(stmt: *c.sqlite3_stmt, col: c_int, sqlite_type: c_int) proto.Value {
             return switch (sqlite_type) {
@@ -987,8 +964,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 c.SQLITE_BLOB => blk: {
                     const ptr = c.sqlite3_column_blob(stmt, col);
                     const len: usize = @intCast(c.sqlite3_column_bytes(stmt, col));
-                    if (ptr == null) break :blk .{ .null = {} };
-                    const byte_ptr: [*]const u8 = @ptrCast(ptr);
+                    // A blob of no bytes has no pointer
+                    // (sqlite3_column_blob): it is still a blob, not NULL.
+                    if (len == 0) break :blk .{ .blob = &.{} };
+                    const byte_ptr: [*]const u8 = @ptrCast(ptr.?);
                     break :blk .{ .blob = byte_ptr[0..len] };
                 },
                 c.SQLITE_NULL => .{ .null = {} },
@@ -1742,15 +1721,15 @@ test "query_raw: single row round trip" {
 
     // Parse row values.
     var pos = rc.pos;
-    const id_val = proto.read_value(buf, pos, .integer) orelse unreachable;
+    const id_val = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqual(@as(i64, 42), id_val.value.integer);
     pos = id_val.pos;
 
-    const name_val = proto.read_value(buf, pos, .text) orelse unreachable;
+    const name_val = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqualStrings("Widget", name_val.value.text);
     pos = name_val.pos;
 
-    const price_val = proto.read_value(buf, pos, .integer) orelse unreachable;
+    const price_val = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqual(@as(i64, 999), price_val.value.integer);
 }
 
@@ -1804,6 +1783,73 @@ test "query_raw: a statement that fails while running returns null" {
     try mark.expect_hit();
 }
 
+test "query_raw: each value has its own type" {
+    // In SQLite a type belongs to a value, not a column: one column
+    // holds NULL in one row and text in the next. Each value is read
+    // back as what it is, and an empty blob is a blob.
+    var s = try SqliteStorage.init(":memory:");
+    defer s.deinit();
+
+    try std.testing.expect(s.execute("CREATE TABLE raw_mixed (id INTEGER, v);", .{}));
+    try std.testing.expect(s.execute(
+        "INSERT INTO raw_mixed VALUES " ++
+            "(1, NULL), (2, 'ab'), (3, x''), (4, 2.5), (5, ''), (6, 7), (7, x'0102');",
+        .{},
+    ));
+    const expected = [_]proto.Value{
+        .{ .null = {} },
+        .{ .text = "ab" },
+        .{ .blob = "" },
+        .{ .float = 2.5 },
+        .{ .text = "" },
+        .{ .integer = 7 },
+        .{ .blob = &[_]u8{ 1, 2 } },
+    };
+
+    var out_buf: [4096]u8 = undefined;
+    const buf = s.query_raw(
+        "SELECT v FROM raw_mixed ORDER BY id;",
+        &[_]u8{},
+        0,
+        .query_all,
+        &out_buf,
+    ).?;
+    const hdr = proto.read_row_set_header(buf, 0).?;
+    try std.testing.expectEqual(@as(u16, 1), hdr.count);
+    const rc = proto.read_row_count(buf, hdr.pos).?;
+    try std.testing.expectEqual(@as(u32, expected.len), rc.count);
+    var pos = rc.pos;
+    for (expected) |value| {
+        const read = proto.read_value(buf, pos).?;
+        try std.testing.expectEqual(std.meta.activeTag(value), std.meta.activeTag(read.value));
+        switch (value) {
+            .integer => |v| try std.testing.expectEqual(v, read.value.integer),
+            .float => |v| try std.testing.expectEqual(v, read.value.float),
+            .text => |v| try std.testing.expectEqualStrings(v, read.value.text),
+            .blob => |v| try std.testing.expectEqualSlices(u8, v, read.value.blob),
+            .null => {},
+        }
+        pos = read.pos;
+    }
+    try std.testing.expectEqual(buf.len, pos);
+
+    // An aggregate over no rows is one row, holding NULL.
+    const sum = s.query_raw(
+        "SELECT SUM(id) AS total FROM raw_mixed WHERE id > 100;",
+        &[_]u8{},
+        0,
+        .query,
+        &out_buf,
+    ).?;
+    const sum_hdr = proto.read_row_set_header(sum, 0).?;
+    try std.testing.expectEqualStrings("total", sum_hdr.columns[0].name);
+    const sum_rc = proto.read_row_count(sum, sum_hdr.pos).?;
+    try std.testing.expectEqual(@as(u32, 1), sum_rc.count);
+    const total = proto.read_value(sum, sum_rc.pos).?;
+    try std.testing.expect(total.value == .null);
+    try std.testing.expectEqual(sum.len, total.pos);
+}
+
 test "query_raw: multiple rows (mode all)" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
@@ -1832,26 +1878,26 @@ test "query_raw: multiple rows (mode all)" {
 
     // Row 1: id=1, val="alpha"
     var pos = rc.pos;
-    const r1c1 = proto.read_value(buf, pos, .integer) orelse unreachable;
+    const r1c1 = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqual(@as(i64, 1), r1c1.value.integer);
     pos = r1c1.pos;
-    const r1c2 = proto.read_value(buf, pos, .text) orelse unreachable;
+    const r1c2 = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqualStrings("alpha", r1c2.value.text);
     pos = r1c2.pos;
 
     // Row 2: id=2, val="beta"
-    const r2c1 = proto.read_value(buf, pos, .integer) orelse unreachable;
+    const r2c1 = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqual(@as(i64, 2), r2c1.value.integer);
     pos = r2c1.pos;
-    const r2c2 = proto.read_value(buf, pos, .text) orelse unreachable;
+    const r2c2 = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqualStrings("beta", r2c2.value.text);
     pos = r2c2.pos;
 
     // Row 3: id=3, val="gamma"
-    const r3c1 = proto.read_value(buf, pos, .integer) orelse unreachable;
+    const r3c1 = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqual(@as(i64, 3), r3c1.value.integer);
     pos = r3c1.pos;
-    const r3c2 = proto.read_value(buf, pos, .text) orelse unreachable;
+    const r3c2 = proto.read_value(buf, pos) orelse unreachable;
     try std.testing.expectEqualStrings("gamma", r3c2.value.text);
 }
 
@@ -1971,7 +2017,7 @@ test "query_raw: a query is never answered by another query's statement" {
             const header = proto.read_row_set_header(result, 0).?;
             const rows = proto.read_row_count(result, header.pos).?;
             try std.testing.expectEqual(@as(u32, 1), rows.count);
-            const cell = proto.read_value(result, rows.pos, .integer).?;
+            const cell = proto.read_value(result, rows.pos).?;
             try std.testing.expectEqual(value, cell.value.integer);
         }
     }
@@ -2111,7 +2157,7 @@ fn test_count(storage: anytype, comptime sql: []const u8) i64 {
     const header = proto.read_row_set_header(result, 0) orelse unreachable;
     const count = proto.read_row_count(result, header.pos) orelse unreachable;
     assert(count.count == 1);
-    const cell = proto.read_value(result, count.pos, .integer) orelse unreachable;
+    const cell = proto.read_value(result, count.pos) orelse unreachable;
     return cell.value.integer;
 }
 

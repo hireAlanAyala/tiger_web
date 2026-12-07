@@ -36,7 +36,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
             .valid_row_set => fuzz_valid_row_set(allocator, &prng, &stats),
             .empty_row_set => fuzz_empty_row_set(&stats),
             .single_value => fuzz_single_value(&prng, &stats),
-            .max_columns => fuzz_max_columns(&prng, &stats),
+            .max_columns => fuzz_max_columns(&stats),
             .corrupt_read => fuzz_corrupt_read(&prng, &stats),
             .skip_params => fuzz_skip_params(&prng, &stats),
         }
@@ -99,15 +99,14 @@ fn fuzz_valid_row_set(allocator: std.mem.Allocator, prng: *PRNG, stats: *Stats) 
         for (0..name_len) |j| {
             col_names[i][j] = prng.range_inclusive(u8, 'a', 'z');
         }
-        columns[i] = .{
-            .type_tag = random_type_tag(prng),
-            .name = col_names[i][0..name_len],
-        };
+        columns[i] = .{ .name = col_names[i][0..name_len] };
     }
 
     const row_count = prng.range_inclusive(u32, 0, 10);
 
-    // Generate random values for each cell.
+    // Generate random values for each cell, each of a type of its own:
+    // a column holds NULL in one row and a value in the next, or values
+    // of different types, as SQLite's columns do.
     // Heap-allocated backing — allows full cell_value_max testing in row sets.
     const max_cells = 10 * 8;
     var values: [max_cells]protocol.Value = undefined;
@@ -122,7 +121,7 @@ fn fuzz_valid_row_set(allocator: std.mem.Allocator, prng: *PRNG, stats: *Stats) 
             const offset = idx * protocol.cell_value_max;
             values[idx] = random_value_bounded(
                 prng,
-                columns[c].type_tag,
+                random_type_tag(prng),
                 backing_block[offset..][0..protocol.cell_value_max],
             );
         }
@@ -150,7 +149,6 @@ fn fuzz_valid_row_set(allocator: std.mem.Allocator, prng: *PRNG, stats: *Stats) 
 
     for (0..col_count) |i| {
         assert(std.mem.eql(u8, hdr.columns[i].name, columns[i].name));
-        assert(hdr.columns[i].type_tag == columns[i].type_tag);
     }
 
     const rc = protocol.read_row_count(buf, hdr.pos) orelse unreachable;
@@ -160,7 +158,7 @@ fn fuzz_valid_row_set(allocator: std.mem.Allocator, prng: *PRNG, stats: *Stats) 
     for (0..row_count) |r| {
         for (0..col_count) |c| {
             const idx = r * col_count + c;
-            const result = protocol.read_value(buf, rpos, columns[c].type_tag) orelse unreachable;
+            const result = protocol.read_value(buf, rpos) orelse unreachable;
             assert_value_equal(values[idx], result.value);
             rpos = result.pos;
         }
@@ -201,10 +199,10 @@ fn fuzz_single_value(prng: *PRNG, stats: *Stats) void {
     var backing: [protocol.cell_value_max]u8 = undefined;
     const value = random_value_bounded(prng, tag, &backing);
 
-    // Worst case: cell_value_max text/blob + 2 byte length prefix.
-    var buf: [protocol.cell_value_max + 8]u8 = undefined;
+    // Worst case: tag + 2 byte length prefix + cell_value_max text/blob.
+    var buf: [1 + 2 + protocol.cell_value_max]u8 = undefined;
     const pos = protocol.write_value(&buf, 0, value) orelse unreachable;
-    const result = protocol.read_value(&buf, 0, tag) orelse unreachable;
+    const result = protocol.read_value(&buf, 0) orelse unreachable;
     assert(result.pos == pos);
     assert_value_equal(value, result.value);
 }
@@ -213,7 +211,7 @@ fn fuzz_single_value(prng: *PRNG, stats: *Stats) void {
 // Fuzz: max columns row set
 // =====================================================================
 
-fn fuzz_max_columns(prng: *PRNG, stats: *Stats) void {
+fn fuzz_max_columns(stats: *Stats) void {
     stats.max_columns += 1;
 
     var columns: [protocol.columns_max]protocol.Column = undefined;
@@ -224,10 +222,7 @@ fn fuzz_max_columns(prng: *PRNG, stats: *Stats) void {
         col_names[i][1] = @intCast('0' + @as(u8, @intCast(i / 10)));
         col_names[i][2] = @intCast('0' + @as(u8, @intCast(i % 10)));
         col_names[i][3] = 0;
-        columns[i] = .{
-            .type_tag = random_type_tag(prng),
-            .name = col_names[i][0..3],
-        };
+        columns[i] = .{ .name = col_names[i][0..3] };
     }
 
     var buf: [protocol.frame_max]u8 = undefined;
@@ -253,13 +248,13 @@ fn fuzz_corrupt_read(prng: *PRNG, stats: *Stats) void {
 
     // Try to read as header — must return null or a valid result, never crash.
     if (protocol.read_row_set_header(buf, 0)) |hdr| {
-        // If it parsed, try reading values with the claimed column types.
+        // If it parsed, try reading values, each by its own tag.
         if (protocol.read_row_count(buf, hdr.pos)) |rc| {
             var rpos = rc.pos;
             var valid = true;
             for (0..@min(rc.count, 3)) |_| {
-                for (0..hdr.count) |c| {
-                    if (protocol.read_value(buf, rpos, hdr.columns[c].type_tag)) |result| {
+                for (0..hdr.count) |_| {
+                    if (protocol.read_value(buf, rpos)) |result| {
                         rpos = result.pos;
                     } else {
                         valid = false;
@@ -273,11 +268,13 @@ fn fuzz_corrupt_read(prng: *PRNG, stats: *Stats) void {
         stats.corrupt_rejected += 1;
     }
 
-    // Also try reading random type tags.
+    // A random tag byte: one that is not a TypeTag is refused.
     const tag_byte = prng.range_inclusive(u8, 0, 0xFF);
-    if (std.meta.intToEnum(protocol.TypeTag, tag_byte)) |tag| {
-        _ = protocol.read_value(buf, 0, tag);
+    buf[0] = tag_byte;
+    if (std.meta.intToEnum(protocol.TypeTag, tag_byte)) |_| {
+        _ = protocol.read_value(buf, 0);
     } else |_| {
+        assert(protocol.read_value(buf, 0) == null);
         stats.corrupt_rejected += 1;
     }
 }
