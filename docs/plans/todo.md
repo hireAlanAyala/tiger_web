@@ -477,6 +477,90 @@ Each has a recommendation; none blocks the worker work.
    which are the framework's and only sat beside the shop's generated
    files, went to `packages/ts/test/` and `packages/vectors/`.
 
+## Found 2026-12-07: defects in work counted as done
+
+Found while checking the architecture chat's answers about the next
+tasks against the repository. Nothing here is fixed. "Run" means a
+test showed it; "read" means it was found in the code and not run.
+
+- [ ] **The server stops when a sidecar's link closes while a two-trip
+  mutation waits for the turn** (run; Debug and ReleaseSafe). Closing
+  cancels the holder, giving back the turn resumes the waiter, and the
+  waiter sends on the closing link: `sidecar_on_close`, `cancel_slot`,
+  `drain_suspended_after_dispatch`, `resume_mutation_waiter`,
+  `send_handle_render_for_slot`, then `assert(owner != 0)`
+  (`src/framework/sidecar_dispatch.zig:255`). With the waiter in slot
+  0 it is the `unreachable` at `src/framework/server.zig:3985`, whose
+  comment says `.execute_route_prefetch` never lasts across the close.
+  A sidecar crash, the 5 s response timeout, or `tiger-web dev`
+  restarting the sidecar on a save all close the link, and
+  `create_order` in the TypeScript example takes two trips. Shown by
+  simulation tests in a scratch copy.
+- [ ] **The response timeout always closes sidecar connection 0** (run,
+  two sidecars): `timeout_sidecar_response` calls
+  `terminate_sidecar_connection(0)` (`src/framework/server.zig:4083`)
+  whichever channel the stuck slot is on. The stuck request stays
+  pending, the healthy process is cut off, and the timeout fires again
+  every tick. A CLI-built project has one sidecar, so only repository
+  builds with more than one meet it.
+- [ ] **The TypeScript reader misreads row sets with NULLs** (run:
+  bytes written by `query_raw` read by `readRowSet` in
+  `packages/ts/src/serde.ts`). Values carry no tag, and each column's
+  type is taken from the first row (`src/framework/storage.zig`).
+  `NULL` then `'ab'` reads as two nulls and leaves 4 bytes behind, so
+  the next row set in the frame is misread; `'ab', NULL, 'cd'`
+  throws; `SUM` over no rows throws; an empty BLOB throws. Every
+  sidecar prefetch and worker query takes this path. `row_format_fuzz`
+  checks Zig against Zig and the example schema is NOT NULL
+  throughout, which is why nothing caught it.
+  `docs/guide/sidecar-protocol.md` also gives the column layout wrongly
+  (the code writes the tag, a 2-byte name length, then the name).
+- [ ] **Multi-line HTML in a Datastar response arrives cut to its
+  first line** (read): `encode_patch_event` writes one `data: elements`
+  line before the whole fragment (`src/framework/sse.zig`), and in the
+  SSE format every line needs its own `data:`. No page in the
+  repository sends a Datastar request yet.
+- [ ] **TypeScript projects have no sessions** (read). The CALL carries
+  no identity, so a handler never learns who is asking, and the server
+  neither reads nor issues the cookie for sidecar operations. A
+  TypeScript handler that returns `sessionAction` on a two-trip
+  operation reaches `assert(user_id != 0)` in `format_cookie_header`
+  (`src/framework/http_response.zig`) with a zeroed message, and the
+  server stops. The example's login never asks for a session. On the
+  Zig path, logging in re-signs the browser's anonymous id, so a
+  person's id is that of the first browser they logged in from.
+- [ ] **A long two-trip prefetch can stop the server** (read).
+  Declarations longer than `route_buf` (1 + 16 + body_max: 4,113 bytes
+  for a TypeScript project) are cut with only a warning
+  (`src/framework/server.zig:3201-3213`), and `execute_prefetch_query`
+  skips parameters without bounds checks, then slices past the data,
+  which the safety-checked builds stop on. By arithmetic, not run:
+  `GET /products?q=` with 3,966 to 4,084 characters on the TypeScript
+  example.
+
+Reported by the same checks and not yet looked at again:
+
+- TypeScript render output over about 64 KB stops the server (the u16
+  length at `src/framework/server.zig:3136`, or the send-buffer panic
+  in `src/app.zig`).
+- The build plans a query assigned inside an `if` or a `while` for
+  one trip, and the server then runs it on every request.
+- `tiger-replay` panics on any file path (`src/replay.zig:623`).
+- `tiger-web schema reset` leaves the log and SQLite's `-wal` and
+  `-shm` beside the new database, and the next start is refused.
+- A worker past its deadline that then queries the database waits,
+  keeping a sidecar core busy, until its slot is given to another.
+- None of the commits since 2026-05-31 has been pushed, so CI has run
+  on none of them; that day's run failed.
+
+Documents that contradict the code: `docs/guide/live-partial-updates.md`
+(a builder deleted in March), `docs/guide/pagination.md`,
+`docs/guide/scaling.md`, `docs/guide/sidecar-protocol.md` (8 slots; the
+code has 4), `docs/internal/framework-design.md` ("Other requests are
+unaffected" by a slow handler; a timeout fails every request on that
+sidecar), and the inbox, tick and outbox loop that CLAUDE.md still
+describes, removed 2026-04-04.
+
 ## Tickets
 
 ## 1: JSON parser rejects whitespace around colons
