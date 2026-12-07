@@ -480,10 +480,11 @@ Each has a recommendation; none blocks the worker work.
 ## Found 2026-12-07: defects in work counted as done
 
 Found while checking the architecture chat's answers about the next
-tasks against the repository. Nothing here is fixed. "Run" means a
+tasks against the repository. "Run" means a
 test showed it; "read" means it was found in the code and not run.
+An item ticked off was fixed after; how is said at its end.
 
-- [ ] **The server stops when a sidecar's link closes while a two-trip
+- [x] **The server stops when a sidecar's link closes while a two-trip
   mutation waits for the turn** (run; Debug and ReleaseSafe). Closing
   cancels the holder, giving back the turn resumes the waiter, and the
   waiter sends on the closing link: `sidecar_on_close`, `cancel_slot`,
@@ -495,7 +496,11 @@ test showed it; "read" means it was found in the code and not run.
   A sidecar crash, the 5 s response timeout, or `tiger-web dev`
   restarting the sidecar on a save all close the link, and
   `create_order` in the TypeScript example takes two trips. Shown by
-  simulation tests in a scratch copy.
+  simulation tests in a scratch copy. Fixed: the close answers the
+  waiting slot 503 too, and wakes nothing until every slot on the
+  closing sidecar is reset; three "mutation turn" tests in
+  `src/sim_sidecar.zig` (close with the waiter in either slot, and the
+  response timeout).
 - [ ] **The response timeout always closes sidecar connection 0** (run,
   two sidecars): `timeout_sidecar_response` calls
   `terminate_sidecar_connection(0)` (`src/framework/server.zig:4083`)

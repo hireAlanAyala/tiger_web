@@ -78,6 +78,8 @@ to get that back, and is not done.
 
 `sim_sidecar.zig`, "mutation turn: ...": the second mutation waits
 without a slot (one trip) or in its slot (two trips); a read does not
-wait; a closing sidecar answers both; a worker completion waits, then
-goes first. Each was run against the server with the corresponding part
+wait; a closing sidecar answers both, on one trip or two, and so does
+the response timeout (the slot waiting is answered whichever slot is
+found first: no slot is woken until every slot on the closing sidecar
+is reset); a worker completion waits, then goes first. Each was run against the server with the corresponding part
 of the fix removed.

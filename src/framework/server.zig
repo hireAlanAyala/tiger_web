@@ -3631,7 +3631,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// explicit enum so the function can pair-assert against
         /// `commit_dispatch_entered` instead of reading it as a
         /// runtime fork. Type-system documents the contract.
-        const CancelContext = enum { in_dispatch, out_of_dispatch };
+        const CancelContext = enum {
+            in_dispatch,
+            out_of_dispatch,
+            /// Out of a dispatch, one of several slots cancelled
+            /// together: nothing waiting is woken until every one of
+            /// them is reset, and the caller wakes it
+            /// (`sidecar_on_close`).
+            out_of_dispatch_caller_drains,
+        };
 
         /// Cancel a slot with a 503 response. Caller declares whether
         /// it's calling from inside `commit_dispatch` (where the
@@ -3674,7 +3682,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // rather than silently corrupting `commit_dispatch_completed`.
             switch (ctx) {
                 .in_dispatch => assert(server.commit_dispatch_entered),
-                .out_of_dispatch => assert(!server.commit_dispatch_entered),
+                .out_of_dispatch,
+                .out_of_dispatch_caller_drains,
+                => assert(!server.commit_dispatch_entered),
             }
             // Mirror TB's commit_dispatch_cancel (vsr/replica.zig:4550):
             // an idle slot has no work to cancel, so a call here is
@@ -3705,6 +3715,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (ctx) {
                 .in_dispatch => server.commit_dispatch_completed = true,
                 .out_of_dispatch => server.drain_suspended_after_dispatch(),
+                .out_of_dispatch_caller_drains => {},
             }
         }
 
@@ -3960,31 +3971,44 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A connection that closed before READY had no work.
             if (process_ended != 0) server.workers_of_ended_process(process_ended);
 
-            // Slot-based recovery. Walks pipeline_slots looking for
-            // slots whose acquired channel matches the closing one.
-            // Only cross-tick stall stages can be observed here (the
-            // in-line stages .route, .prefetch, .handle, .render,
-            // .execute_route_prefetch, .execute_writes all complete
-            // within their dispatch call — handle_lock is always free
-            // between dispatches per the 2026-05-09 reachability
-            // audit).
+            // Every request whose next step is a CALL to the process
+            // that ended is answered 503. Between dispatches a slot on
+            // a channel waits for that process's RESULT
+            // (`.route_prefetch_pending`, `.handle_pending`) or, a
+            // mutation on two round trips with its queries declared,
+            // for the mutation turn (`.execute_route_prefetch`). The
+            // other stages end in the dispatch that began them.
+            //
+            // Nothing waiting is woken until all of them are reset:
+            // cancelling the mutation in flight gives the turn back,
+            // and a slot woken then would send its CALL to the process
+            // that ended.
             const closing_channel = &server.sidecar_channels[connection_index];
+            var cancelled: u32 = 0;
             for (&server.pipeline_slots) |*slot| {
                 if (slot.channel != closing_channel) continue;
                 switch (slot.stage) {
                     .idle => continue,
                     .handle_pending,
                     .route_prefetch_pending,
-                    => server.cancel_slot_with_503(slot, .out_of_dispatch),
+                    => {},
+                    .execute_route_prefetch => {
+                        assert(slot.sidecar.is_mutation);
+                        assert(server.mutation_turn != server.slot_index(slot));
+                    },
                     .route,
                     .prefetch,
                     .handle,
-                    .execute_route_prefetch,
                     .execute_writes,
                     .render,
-                    => unreachable, // inline stages — never persisted across the close callback
+                    => unreachable,
                 }
+                server.cancel_slot_with_503(slot, .out_of_dispatch_caller_drains);
+                cancelled += 1;
             }
+            // As many drains as slots freed, as when each cancel
+            // drained for itself.
+            for (0..cancelled) |_| server.drain_suspended_after_dispatch();
         }
 
         /// The sidecar process `process` is gone. Each worker that was
