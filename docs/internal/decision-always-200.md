@@ -74,6 +74,10 @@ handler returns a status of its domain (`ok`, `not_found`, ...), and its
 render turns that into a page. That discussion allowed 3xx as well as
 2xx; this record narrows it to 200.
 
+The philosophy itself, for the client and for the developer, is
+recorded in `decision-teapot.md`; this record is how the server keeps
+it with its client.
+
 ## Options considered
 
 **Keep 4xx/5xx for non-SSE, 200 for SSE.** Rejected — two error models for

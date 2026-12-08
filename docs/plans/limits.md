@@ -4,7 +4,7 @@ Status: **the limits are approved** (owner, 2026-12-07: "i like the
 limits"; each limit's reasoning is to be written beside it in the
 code). **The answers are revised and not yet approved**: the first
 version used 500 and 503, which the owner's "it's a teapot" philosophy
-rules out (`docs/internal/decision-always-200.md`). Worked out on
+rules out (`docs/internal/decision-teapot.md`). Worked out on
 2026-12-07 in rounds with the architecture chat, checked against the
 code by independent reviewers (none of their findings was refuted).
 
