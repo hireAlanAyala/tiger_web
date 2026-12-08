@@ -633,6 +633,15 @@ An item ticked off was fixed after; how is said at its end.
   assertion when the entry is prepared (`src/framework/storage.zig`,
   `src/framework/wal.zig` `prepare_writes`). A skipped or corrupt
   record makes the log disagree with the database. Zig handlers only.
+- [ ] **An async TypeScript handle loses its writes and reports
+  success** (read, 2026-12-07, found taking stock of what a developer
+  has). `dispatchHandleRender` takes the Promise an async handle
+  returns as an object (`packages/ts/src/sidecar.ts`): its status reads
+  as `ok`, writes made after the first `await` land after the answer is
+  built and are cleared by the next request, and a rejection goes
+  unhandled. The scanner refuses `async` only in a prefetch. An async
+  render is sent as the text `[object Promise]`. To do: the scanner
+  refuses an async handle or render, and the sidecar refuses a Promise.
 - [ ] **A sidecar stuck in a synchronous loop is never replaced**
   (read). The response timeout closes its connection, and the
   supervisor has no kill: it waits for the process to exit, which a
@@ -659,6 +668,12 @@ Reported by the same checks and not yet looked at again:
 - The build plans a query assigned inside an `if` or a `while` for
   one trip, and the server then runs it on every request.
 - `tiger-replay` panics on any file path (`src/replay.zig:623`).
+- The scanner (taking stock, 2026-12-07): a status returned through a
+  variable is not seen, so render need not cover it and it becomes
+  `storage_error` at run time; more than 16 statuses in one handle fail
+  an assertion in the scanner; a mistyped phase word (`[hanlde]`) is
+  read as an ordinary comment; render SQL is checked as reads, but the
+  sidecar gives render no `db`.
 - The C addon, given a result larger than the slot, skips the copy but
   still publishes the result's length and computes its checksum over
   that many bytes, reading past the slot (`packages/ts/native/shm.c`;
