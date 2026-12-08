@@ -1497,6 +1497,49 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return body[val_start..vpos];
         }
 
+        /// One query declaration of a two-trip prefetch, read from the
+        /// sidecar's RESULT. Slices into the slot's `route_buf`.
+        const PrefetchDeclaration = struct {
+            mode: @import("protocol.zig").QueryMode,
+            sql: []const u8,
+            params: []const u8,
+            param_count: u8,
+        };
+
+        /// Read the declaration at `pos`:
+        /// [mode][sql_len: u16 BE][sql][param_count][params], and move
+        /// `pos` past it. Null when the bytes are not one: cut short, a
+        /// mode that is not a `QueryMode`, or a parameter that runs past
+        /// them. The sidecar's bytes are checked, not trusted.
+        fn parse_prefetch_declaration(data: []const u8, pos: *usize) ?PrefetchDeclaration {
+            assert(pos.* <= data.len);
+            const proto = @import("protocol.zig");
+
+            if (pos.* >= data.len) return null;
+            const mode = std.meta.intToEnum(proto.QueryMode, data[pos.*]) catch return null;
+            pos.* += 1;
+            if (pos.* + 2 > data.len) return null;
+            const sql_len = std.mem.readInt(u16, data[pos.*..][0..2], .big);
+            pos.* += 2;
+            if (pos.* + sql_len > data.len) return null;
+            const sql = data[pos.*..][0..sql_len];
+            pos.* += sql_len;
+            if (pos.* >= data.len) return null;
+            const param_count = data[pos.*];
+            pos.* += 1;
+
+            const params_start = pos.*;
+            pos.* = proto.skip_params(data, params_start, param_count) orelse return null;
+            assert(pos.* >= params_start);
+            assert(pos.* <= data.len);
+            return .{
+                .mode = mode,
+                .sql = sql,
+                .params = data[params_start..pos.*],
+                .param_count = param_count,
+            };
+        }
+
         /// Parse one query declaration from the stream, execute it against
         /// storage, and append the row set to `rows_buf`. Advances `pos`
         /// past the consumed bytes and `rows_pos` past the appended rows.
@@ -1504,9 +1547,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (bad SQL, rows that do not fit): the caller fails the
         /// request. A failed query is never passed on as an empty row
         /// set: a handler cannot tell that from an empty table.
-        ///
-        /// Wire format of one declaration:
-        ///   [mode:1][sql_len:2 BE][sql][param_count:1][params...]
         /// Params are already in wire format (matches storage.bind_raw_params).
         fn execute_prefetch_query(
             server: *Server,
@@ -1517,51 +1557,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) bool {
             assert(pos.* <= data.len);
             assert(rows_pos.* <= rows_buf.len);
-            const proto = @import("protocol.zig");
 
-            if (pos.* >= data.len) return false;
-            const mode_byte = data[pos.*];
-            pos.* += 1;
-            if (pos.* + 2 > data.len) return false;
-            const sql_len = std.mem.readInt(u16, data[pos.*..][0..2], .big);
-            pos.* += 2;
-            if (pos.* + sql_len > data.len) return false;
-            const sql = data[pos.*..][0..sql_len];
-            pos.* += sql_len;
-            if (pos.* >= data.len) return false;
-            const param_count = data[pos.*];
-            pos.* += 1;
-
-            // Skip params to find the end of this declaration.
-            const params_start = pos.*;
-            for (0..param_count) |_| {
-                if (pos.* >= data.len) return false;
-                const tag = std.meta.intToEnum(proto.TypeTag, data[pos.*]) catch return false;
-                pos.* += 1;
-                switch (tag) {
-                    .integer, .float => pos.* += 8,
-                    .text, .blob => {
-                        if (pos.* + 2 > data.len) return false;
-                        const vlen = std.mem.readInt(u16, data[pos.*..][0..2], .big);
-                        pos.* += 2 + vlen;
-                    },
-                    .null => {},
-                }
-            }
-            const params_buf = data[params_start..pos.*];
-            const mode: proto.QueryMode = if (mode_byte == 0x00) .query else .query_all;
-
+            const declaration_at = pos.*;
+            const declaration = parse_prefetch_declaration(data, pos) orelse {
+                log.mark.warn("prefetch declaration malformed at byte {d} of {d}. " ++
+                    "The request fails", .{ declaration_at, data.len });
+                return false;
+            };
             const result = server.state_machine.storage.query_raw(
-                sql,
-                params_buf,
-                param_count,
-                mode,
+                declaration.sql,
+                declaration.params,
+                declaration.param_count,
+                declaration.mode,
                 rows_buf[rows_pos.*..],
             );
             const rows = result orelse {
                 log.mark.warn("prefetch query failed: \"{s}\" (params={d}). The request " ++
                     "fails. Check param placeholders (?1, ?2) and table " ++
-                    "names.", .{ sql, param_count });
+                    "names.", .{ declaration.sql, declaration.param_count });
                 return false;
             };
             rows_pos.* += rows.len;
@@ -3217,17 +3230,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.msg = msg;
 
             // Store remaining (SQL declarations + keys) in route_buf.
+            // Declarations that do not fit are refused whole: cut, they
+            // are not the handler's queries.
             const remaining = data[pos..];
             const route_buf = &slot.sidecar.route_buf;
-            const copy_len = @min(remaining.len, route_buf.len);
             if (remaining.len > route_buf.len) {
-                log.warn(
-                    "route_prefetch: SQL declarations truncated: {d} > route_buf {d}",
-                    .{ remaining.len, route_buf.len },
+                log.mark.warn(
+                    "route_prefetch: declarations of .{s} are {d} bytes, limit {d}",
+                    .{ @tagName(op), remaining.len, route_buf.len },
                 );
+                return false;
             }
-            stdx.copy_disjoint(.exact, u8, route_buf[0..copy_len], remaining[0..copy_len]);
-            slot.sidecar.route_len = @intCast(copy_len);
+            stdx.copy_disjoint(.exact, u8, route_buf[0..remaining.len], remaining);
+            slot.sidecar.route_len = @intCast(remaining.len);
             assert(slot.sidecar.route_len <= route_buf.len);
 
             slot.sidecar.sequence = server.sidecar_next_sequence;

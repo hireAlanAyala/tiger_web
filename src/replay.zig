@@ -431,20 +431,7 @@ pub fn execute_entry_writes(storage: *Storage, data: []const u8, write_count: u8
         const params_start = dpos;
 
         // Scan past params.
-        for (0..param_count) |_| {
-            if (dpos >= data.len) return false;
-            const tag = std.meta.intToEnum(protocol.TypeTag, data[dpos]) catch return false;
-            dpos += 1;
-            switch (tag) {
-                .integer, .float => dpos += 8,
-                .text, .blob => {
-                    if (dpos + 2 > data.len) return false;
-                    const vlen = std.mem.readInt(u16, data[dpos..][0..2], .big);
-                    dpos += 2 + vlen;
-                },
-                .null => {},
-            }
-        }
+        dpos = protocol.skip_params(data, dpos, param_count) orelse return false;
 
         if (!storage.execute_raw(sql, data[params_start..dpos], param_count)) {
             return false;
@@ -575,20 +562,7 @@ fn print_writes(writer: anytype, data: []const u8, write_count: u8) void {
         if (dpos >= data.len) break;
         const param_count = data[dpos];
         dpos += 1;
-        for (0..param_count) |_| {
-            if (dpos >= data.len) break;
-            const tag = std.meta.intToEnum(protocol.TypeTag, data[dpos]) catch break;
-            dpos += 1;
-            switch (tag) {
-                .integer, .float => dpos += 8,
-                .text, .blob => {
-                    if (dpos + 2 > data.len) break;
-                    const vlen = std.mem.readInt(u16, data[dpos..][0..2], .big);
-                    dpos += 2 + vlen;
-                },
-                .null => {},
-            }
-        }
+        dpos = protocol.skip_params(data, dpos, param_count) orelse break;
     }
 }
 

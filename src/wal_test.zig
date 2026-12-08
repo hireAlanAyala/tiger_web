@@ -1077,3 +1077,17 @@ test "WAL: a log in another format version is refused, not misread" {
     );
     try testing.expectEqual(size_before, (try std.fs.cwd().statFile(test_path())).size);
 }
+
+test "skip_writes_section: a parameter that runs past the body is refused" {
+    // One write: [sql_len: u16 BE][sql][param_count][params]. Each
+    // parameter cut short used to give back a position past the body.
+    const integer: u8 = 0x01;
+    const text: u8 = 0x03;
+    const integer_cut = [_]u8{ 0, 1, 'x', 1, integer, 1, 2, 3 };
+    try testing.expect(Wal.skip_writes_section(&integer_cut, 1) == null);
+    const text_cut = [_]u8{ 0, 1, 'x', 1, text, 0, 9, 'a', 'b' };
+    try testing.expect(Wal.skip_writes_section(&text_cut, 1) == null);
+    // Whole, the write is read to its end.
+    const whole = [_]u8{ 0, 1, 'x', 1, text, 0, 2, 'a', 'b' };
+    try testing.expectEqual(@as(?usize, whole.len), Wal.skip_writes_section(&whole, 1));
+}

@@ -1144,22 +1144,9 @@ pub fn WalType(comptime Operation: type) type {
                 // params: [u8 param_count][params...]
                 const param_count = body[pos];
                 pos += 1;
-                for (0..param_count) |_| {
-                    if (pos >= body.len) return null;
-                    const tag = body[pos];
-                    pos += 1;
-                    switch (tag) {
-                        0x01, 0x02 => pos += 8, // integer, float
-                        0x03, 0x04 => { // text, blob
-                            if (pos + 2 > body.len) return null;
-                            const vlen = std.mem.readInt(u16, body[pos..][0..2], .big);
-                            pos += 2 + vlen;
-                        },
-                        0x05 => {}, // null
-                        else => return null,
-                    }
-                }
+                pos = protocol.skip_params(body, pos, param_count) orelse return null;
             }
+            assert(pos <= body.len);
             return pos;
         }
 

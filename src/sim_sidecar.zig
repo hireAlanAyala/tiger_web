@@ -170,8 +170,17 @@ const SimSidecar = struct {
     write_sql_second: ?[]const u8,
 
     /// When set, a route_prefetch RESULT declares this one prefetch
-    /// query (mode `query_all`, no parameters).
+    /// query (mode `query_all`), with no parameters unless
+    /// `route_query_param` is set.
     route_query_sql: ?[]const u8,
+
+    /// When set along with `route_query_sql`, the query declared has
+    /// this one text parameter.
+    route_query_param: ?[]const u8,
+
+    /// When set, the parameter's length says 100 bytes more than
+    /// follow it. No correct sidecar does this.
+    route_query_param_cut: bool,
 
     /// When set, a handle_render RESULT is one byte long: too short to
     /// hold a status. No correct sidecar does this.
@@ -265,6 +274,8 @@ const SimSidecar = struct {
             .write_sql = null,
             .write_sql_second = null,
             .route_query_sql = null,
+            .route_query_param = null,
+            .route_query_param_cut = false,
             .handle_result_cut_short = false,
             .handle_fails = false,
             .process = process_first + slot,
@@ -368,8 +379,9 @@ const SimSidecar = struct {
         const name = payload[11..][0..name_len];
         const args = payload[11 + name_len ..];
 
-        // Build RESULT data based on function name.
-        var data_buf: [4096]u8 = undefined;
+        // Build RESULT data based on function name. As large as a
+        // RESULT can be: some tests send more than the server holds.
+        var data_buf: [protocol.frame_max]u8 = undefined;
         var data_pos: usize = 0;
         var flag: protocol.ResultFlag = .success;
 
@@ -451,8 +463,9 @@ const SimSidecar = struct {
             data_pos += build_route_result(&data_buf, @enumFromInt(args[0]), path, body);
             if (self.route_query_sql) |sql| {
                 // Replace the two zero counts `build_route_result` ends
-                // with: one query declaration, then key_count = 0.
-                // [mode: 1][sql_len: u16 BE][sql][param_count: 1]
+                // with: one query declaration, then key_count = 0 (none
+                // after a cut parameter, which claims the rest).
+                // [mode: 1][sql_len: u16 BE][sql][param_count: 1][params]
                 data_pos -= 2;
                 data_buf[data_pos] = 1; // query_count
                 data_buf[data_pos + 1] = 0x01; // mode = query_all
@@ -460,9 +473,24 @@ const SimSidecar = struct {
                 data_pos += 4;
                 stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..sql.len], sql);
                 data_pos += sql.len;
-                data_buf[data_pos] = 0; // param_count
-                data_buf[data_pos + 1] = 0; // key_count
-                data_pos += 2;
+                if (self.route_query_param) |param| {
+                    data_buf[data_pos] = 1; // param_count
+                    data_buf[data_pos + 1] = @intFromEnum(protocol.TypeTag.text);
+                    const past_the_end: usize = if (self.route_query_param_cut) 100 else 0;
+                    const said: u16 = @intCast(param.len + past_the_end);
+                    std.mem.writeInt(u16, data_buf[data_pos + 2 ..][0..2], said, .big);
+                    data_pos += 4;
+                    stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..param.len], param);
+                    data_pos += param.len;
+                    if (!self.route_query_param_cut) {
+                        data_buf[data_pos] = 0; // key_count
+                        data_pos += 1;
+                    }
+                } else {
+                    data_buf[data_pos] = 0; // param_count
+                    data_buf[data_pos + 1] = 0; // key_count
+                    data_pos += 2;
+                }
             }
             flag = switch (self.route_decline) {
                 .routed => .route_declined,
@@ -2679,6 +2707,63 @@ test "2-RT: a single request succeeds" {
     // an unmapped request gets.
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+}
+
+test "2-RT: declarations longer than the slot holds are refused, not cut" {
+    // Cut to the slot's buffer, the declarations were run anyway: the
+    // parameter that ran past the cut was read past the end, and the
+    // server stopped.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const RouteBuf = @TypeOf(h.server.pipeline_slots[0].sidecar.route_buf);
+    var param: [@typeInfo(RouteBuf).array.len]u8 = undefined;
+    @memset(&param, 'w');
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
+    h.sidecar.route_query_param = &param;
+    const mark = marks.check("route_prefetch: declarations of");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    // The server goes on serving.
+    h.sidecar.route_query_sql = null;
+    h.sidecar.route_query_param = null;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+}
+
+test "2-RT: a declared parameter that runs past the RESULT fails the request" {
+    // Its length says more bytes than the RESULT holds. Read as given,
+    // the parameters ran past the end of the declarations.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
+    h.sidecar.route_query_param = "a@example.com";
+    h.sidecar.route_query_param_cut = true;
+    const mark = marks.check("prefetch declaration malformed");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    h.sidecar.route_query_param_cut = false;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
 }
 
 test "2-RT: a prefetch query that fails fails the request" {

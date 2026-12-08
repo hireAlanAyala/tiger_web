@@ -550,14 +550,48 @@ An item ticked off was fixed after; how is said at its end.
   server stops. The example's login never asks for a session. On the
   Zig path, logging in re-signs the browser's anonymous id, so a
   person's id is that of the first browser they logged in from.
-- [ ] **A long two-trip prefetch can stop the server** (read).
-  Declarations longer than `route_buf` (1 + 16 + body_max: 4,113 bytes
-  for a TypeScript project) are cut with only a warning
-  (`src/framework/server.zig:3201-3213`), and `execute_prefetch_query`
-  skips parameters without bounds checks, then slices past the data,
-  which the safety-checked builds stop on. By arithmetic, not run:
-  `GET /products?q=` with 3,966 to 4,084 characters on the TypeScript
-  example.
+- [x] **A long two-trip prefetch can stop the server** (read; then
+  run in a sim: `index out of bounds: index 4167, len 4113` in
+  `execute_prefetch_query`). Declarations longer than `route_buf`
+  (1 + 16 + body_max: 4,113 bytes for a TypeScript project) were cut
+  with only a warning, and `execute_prefetch_query` skipped parameters
+  without bounds checks, then sliced past the data. By arithmetic:
+  `GET /products?q=` with 3,956 to 4,084 characters on the TypeScript
+  example. Fixed: declarations that do not fit are refused whole (503,
+  as an over-long route body is), and a declaration is read by
+  `parse_prefetch_declaration`, whose parameters go through
+  `protocol.skip_params` (bounds-checked, fuzzed) instead of an
+  unchecked copy of it. The log reader (`skip_writes_section`) and the
+  replay tool had the same copy and use it too. Sim tests "2-RT:
+  declarations longer than the slot holds are refused, not cut" and
+  "2-RT: a declared parameter that runs past the RESULT fails the
+  request", and a unit test of `skip_writes_section`; each fails
+  without its fix. Still open, the owner's call: the limit itself. The
+  buffer is sized for a route result, not for declarations, so a
+  search of about 4,000 characters, or a few long queries (the
+  protocol allows 20, the TypeScript sidecar 16, of up to 4 KB of SQL
+  each), is answered 503, and again on every retry.
+  Sizing it for what a RESULT can carry (256 KB a slot) would put
+  megabytes on the stack, where `main` keeps the server, with up to 32
+  slots.
+- [ ] **Empty or blank SQL from a sidecar stops the server** (read,
+  found reviewing the fix above; not run). Every SQL a sidecar sends, a
+  prefetch declaration, a write or a worker's query, reaches
+  `Storage.prepare_raw` (`src/framework/storage.zig`), which asserts
+  the SQL is not empty and unwraps the statement SQLite prepared. For
+  text that holds no statement (" ", "-- x") SQLite answers OK with no
+  statement, so the unwrap stops the server too. The TypeScript sidecar
+  refuses neither in a prefetch, and only empty SQL in a worker. To do:
+  `prepare_raw` answers null when nothing was prepared, and the parsers
+  refuse empty SQL instead of asserting it.
+- [ ] **A RESULT that counts writes but carries them cut short stops
+  the server** (read, found reviewing the fix above; not run).
+  `copy_writes_section_into_slot` (`src/framework/server.zig`) stops at
+  a write that runs past the RESULT, or past the slot's buffer, without
+  refusing the RESULT, so a mutation can reach `execute_parsed_writes`
+  with a write count of 1 and no bytes, which it asserts against. A
+  mutation's handle RESULT `[00 00][00][01][00]` does it. To do: refuse
+  the RESULT when its writes section is shorter than its count says.
 - [ ] **A sidecar stuck in a synchronous loop is never replaced**
   (read). The response timeout closes its connection, and the
   supervisor has no kill: it waits for the process to exit, which a
