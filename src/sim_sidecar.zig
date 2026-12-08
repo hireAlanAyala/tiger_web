@@ -4228,6 +4228,103 @@ test "request: a second sidecar process takes its share of the requests" {
     try std.testing.expect(h.request_slots_unowned());
 }
 
+test "sidecar: the response timeout closes the process that does not answer, not another" {
+    // The stuck request is in slot 0 and was given to the process on
+    // connection 1. The timeout closes connection 1, found by the
+    // request's process and not by its slot, and the process on
+    // connection 0, which answers, keeps its connection.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // Two requests while only connection 0's process is ready: both
+    // are given to it, one at a time, and it holds the second back.
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.sidecar.enabled = false;
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.run_server_until(one_slot_handle_pending);
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+    const region = h.server.shm_bus.region.?;
+    const held_seq = @atomicLoad(u32, &region.slots[1].header.server_seq, .acquire);
+    h.sidecar.last_seen_server_seq[1] = held_seq;
+
+    // Connection 1's process becomes ready, and never answers.
+    h.connect_standby();
+    h.sidecar_b.enabled = false;
+
+    // The first request is answered. The next one on its client takes
+    // slot 0 and goes to the process with fewer requests: connection 1's.
+    h.sidecar.enabled = true;
+    const first = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), first.status_code);
+    h.prepare_next_request();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.run_server_until(two_slots_handle_pending);
+    try std.testing.expect(h.server.pipeline_slots[0].channel.? == &h.server.sidecar_channels[1]);
+    try std.testing.expect(h.server.pipeline_slots[1].channel.? == &h.server.sidecar_channels[0]);
+
+    // Connection 0's process answers the request it held back.
+    h.sidecar.last_seen_server_seq[1] = held_seq - 1;
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar_b.calls_processed);
+    try std.testing.expect(h.server.sidecar_bus.connections[0].state == .connected);
+    try std.testing.expect(h.server.sidecar_channels[0].ready);
+    try std.testing.expect(h.server.sidecar_bus.connections[1].state == .closed);
+    try std.testing.expect(!h.server.sidecar_channels[1].ready);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
+}
+
+fn waiter_sent_its_second_call(h: *TestHarness) bool {
+    return h.server.pipeline_slots[0].stage == .idle and
+        h.server.pipeline_slots[1].stage == .handle_pending;
+}
+
+test "sidecar: a mutation that waited behind a stuck one is timed from its own CALL" {
+    // Connection 0's process takes the mutation turn with a one-trip
+    // mutation and hangs. A two-trip mutation given to connection 1's
+    // process waits for the turn. When the timeout closes connection 0,
+    // the waiting mutation sends its second CALL, and its process,
+    // answering it in 500 ms, keeps its connection: the wait was not
+    // that process's.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_standby();
+    h.connect_http();
+    h.connect_http_b();
+    h.sidecar.enabled = false;
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.run_server_until(one_slot_handle_pending);
+    try std.testing.expectEqual(@as(?u8, 0), h.server.mutation_turn);
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
+    h.run_until(one_slot_waits_for_the_turn);
+    try std.testing.expect(h.server.pipeline_slots[1].channel.? == &h.server.sidecar_channels[1]);
+    h.sidecar_b.enabled = false;
+
+    h.run_server_until(waiter_sent_its_second_call);
+    run_server_ticks(&h, 50);
+    h.sidecar_b.enabled = true;
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expect(h.server.sidecar_bus.connections[0].state == .closed);
+    try std.testing.expect(h.server.sidecar_bus.connections[1].state == .connected);
+    try std.testing.expect(h.server.sidecar_channels[1].ready);
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
 test "request: its slot names its process until the server is done with the CALL" {
     var h: TestHarness = undefined;
     try h.init();

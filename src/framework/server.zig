@@ -309,8 +309,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             cache: ?Handlers.Cache = null,
             /// Auth identity — persists from prefetch to render.
             identity: ?App.PrefetchIdentity = null,
-            /// Tick when the pipeline started waiting for sidecar response.
-            /// Used for response timeout — SIGKILL if exceeded.
+            /// Tick the CALL the slot waits on was sent. The response
+            /// timeout closes the connection of a sidecar that takes
+            /// longer than that to answer it (`timeout_sidecar_response`):
+            /// it counts from each CALL, not from the request, so the
+            /// first of two round trips, or a wait for the mutation
+            /// turn, is not taken for a slow sidecar.
             pending_since: u32 = 0,
             /// Sidecar per-slot state. Populated when stage is in the
             /// sidecar set (route_prefetch_pending, handle_pending,
@@ -2259,8 +2263,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
+        /// The sidecar bus connection a channel belongs to: channel i
+        /// is connection i (`sidecar_on_close`, READY). Not the slot's
+        /// index: any slot can name any channel.
+        fn channel_index(server: *const Server, channel: *const SidecarChannel) u8 {
+            const base = @intFromPtr(&server.sidecar_channels[0]);
+            const addr = @intFromPtr(channel);
+            const offset = addr - base;
+            assert(offset % @sizeOf(SidecarChannel) == 0); // aligned to channel boundary
+            const idx = offset / @sizeOf(SidecarChannel);
+            assert(idx < App.sidecar_count);
+            return @intCast(idx);
+        }
+
         /// Derive slot index from pointer. Slot index = position in
-        /// pipeline_slots array = paired bus connection index.
+        /// pipeline_slots array = the slot's index in the shared
+        /// memory region (`shm_bus`), not a sidecar connection's.
         /// No mapping table. Direct pairing by array position.
         /// Do NOT add a routing table — the index IS the route.
         fn slot_index(server: *const Server, slot: *const PipelineSlot) u8 {
@@ -3611,6 +3629,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
             slot.sidecar.request_id = request_id;
+            // The clock restarts with this CALL: time spent on the
+            // route round trip or waiting for the mutation turn was not
+            // this sidecar's.
+            slot.pending_since = server.tick_count;
             // Transition .execute_route_prefetch → .handle_pending.
             server.tracer.stop(.{ .pipeline_stage = .{
                 .stage = .execute_route_prefetch,
@@ -4086,6 +4108,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// dispatch has been pending for too long. A stuck handler (infinite
         /// loop, deadlocked await, long GC) blocks the pipeline.
         /// Uses existing recovery: kill → on_close → 503 or render fallback.
+        /// The connection closed is the one of the process the CALL was
+        /// given to: a process that answers is not cut off for one that
+        /// does not.
         fn timeout_sidecar_response(server: *Server) void {
             if (!server.sidecar_any_ready()) return;
             comptime assert(sidecar_response_timeout_ticks > 0);
@@ -4104,7 +4129,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         @tagName(slot.stage),
                         @tagName(slot.sidecar.operation),
                     });
-                    server.terminate_sidecar_connection(0);
+                    server.terminate_sidecar_connection(server.channel_index(slot.channel.?));
                     return;
                 }
             }

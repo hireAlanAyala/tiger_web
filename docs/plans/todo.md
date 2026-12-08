@@ -501,13 +501,23 @@ An item ticked off was fixed after; how is said at its end.
   closing sidecar is reset; three "mutation turn" tests in
   `src/sim_sidecar.zig` (close with the waiter in either slot, and the
   response timeout).
-- [ ] **The response timeout always closes sidecar connection 0** (run,
+- [x] **The response timeout always closes sidecar connection 0** (run,
   two sidecars): `timeout_sidecar_response` calls
   `terminate_sidecar_connection(0)` (`src/framework/server.zig:4083`)
   whichever channel the stuck slot is on. The stuck request stays
   pending, the healthy process is cut off, and the timeout fires again
   every tick. A CLI-built project has one sidecar, so only repository
-  builds with more than one meet it.
+  builds with more than one meet it. Fixed: the timeout closes the
+  connection of the process the stuck CALL was given to, and counts
+  from each CALL. Review of the fix found that a two-trip mutation that
+  waited for the turn behind the stuck one was timed from its first
+  CALL, so once the turn passed, its own healthy process was closed a
+  tick later; its second CALL now restarts the clock. Sim tests "the
+  response timeout closes the process that does not answer, not
+  another" (the stuck request in slot 0 on connection 1, so slot and
+  connection differ) and "a mutation that waited behind a stuck one is
+  timed from its own CALL"; each fails without its fix, on every seed
+  tried.
 - [x] **The TypeScript reader misreads row sets with NULLs** (run:
   bytes written by `query_raw` read by `readRowSet` in
   `packages/ts/src/serde.ts`). Values carry no tag, and each column's
@@ -548,6 +558,20 @@ An item ticked off was fixed after; how is said at its end.
   which the safety-checked builds stop on. By arithmetic, not run:
   `GET /products?q=` with 3,966 to 4,084 characters on the TypeScript
   example.
+- [ ] **A sidecar stuck in a synchronous loop is never replaced**
+  (read). The response timeout closes its connection, and the
+  supervisor has no kill: it waits for the process to exit, which a
+  sidecar does when it sees its control socket close
+  (`src/framework/supervisor.zig`, `Process.step`). A blocked event
+  loop never sees it, so the process stays, hung, and no other is
+  started in its place. The comment on `pending_since` said "SIGKILL
+  if exceeded" (corrected).
+- [ ] **Sim runs at the same time break each other** (seen by the
+  reviewers of the timeout fix, running tests in parallel; not rerun
+  here). The worker sim tests share one log file,
+  `/tmp/tiger_sim_sidecar_worker_test.wal` (`src/sim_sidecar.zig`), so
+  a second run, say the gates beside another test run, fails a worker
+  test with a lineage mismatch.
 
 Reported by the same checks and not yet looked at again:
 
