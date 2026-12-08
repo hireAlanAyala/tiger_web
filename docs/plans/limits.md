@@ -1,10 +1,12 @@
 # Limits: a proposal for the owner
 
-Status: **not approved.** Worked out on 2026-12-07 in six rounds with
-the architecture chat, then checked against the code by independent
-reviewers (none of their findings was refuted) and revised once more.
-No number here is an owner decision: the chat found none in its
-history, and the repository records these as open.
+Status: **the limits are approved** (owner, 2026-12-07: "i like the
+limits"; each limit's reasoning is to be written beside it in the
+code). **The answers are revised and not yet approved**: the first
+version used 500 and 503, which the owner's "it's a teapot" philosophy
+rules out (`docs/internal/decision-always-200.md`). Worked out on
+2026-12-07 in rounds with the architecture chat, checked against the
+code by independent reviewers (none of their findings was refuted).
 
 ## Why
 
@@ -44,32 +46,49 @@ allocated during a request.
 
 ## Proposed answers
 
-- **500** for every deterministic failure of the handler: a result over
-  a limit, found by the SDK or the server, and an ordinary throw. The
-  sidecar's failure answer says whose failure it is (a protocol change
-  and a version bump); today every failure answer is 503.
-- **503** only when the failure is transient (no sidecar, a timeout, the
-  response pool exhausted) and nothing was applied.
+The client never gets a traditional status, the framework's own
+failures included. Every failure the server can still answer gets 200
+and a page the framework renders itself, needing no sidecar, handler or
+query: a whole page for a navigation, a fragment framed for Datastar
+for a Datastar request. The page says only what is known about the
+outcome:
+
+- Nothing was applied, try again: no sidecar, a timeout, the response
+  pool exhausted.
+- The operation failed: a handler threw, a result over a limit, a
+  declared query or write failed, a value read over the limit.
+- Your changes were saved but this page could not be shown: a failure
+  after the commit, which the fault-model decision already answers
+  with 200 rather than a claim that nothing was applied. A Zig
+  handler's page too large for its buffer is this case.
+
+Inside, the distinctions stay, for logs, counters and recovery: a
+failure of the application (not retried), of the infrastructure (the
+existing recovery), a protocol violation (the sidecar killed and
+restarted, as the fault-model decision says), and whether the writes
+committed. The sidecar's failure answer says which (a protocol change
+and a version bump). The developer gets the detail in the log; the page
+never shows it.
+
 - An incoming HTTP request over the limits: the connection is closed,
-  as today.
-- A malformed or contradictory wire message: the sidecar is killed and
-  restarted, as the fault-model decision says (the code does not do it
-  today).
+  as today: the server does not answer what it did not read.
 - A worker completion refused for a limit: the dispatch is dead at
   once, not delivered three times.
-- A Zig handler's page too large after its commit: 500, with a log line
-  saying the writes committed. **This conflicts with a recorded
-  decision** (`decision-sidecar-fault-model.md`: a render failure after
-  the commit gets 200 with a degraded page, because a refusal "would be
-  a lie"); the owner chooses.
+- Not HTTP 418: the teapot is the philosophy, not a status.
+
+Open for the owner: what the framework's failure page looks like, and
+whether a project can give its own; whether 3xx (redirects) stays
+allowed, as the March discussion had it.
 
 ## Recorded decisions it changes
 
-To be updated by name when approved: `decision-always-200.md` (503 for a
-refused frame and for a handler's throw), `docs/guide/sidecar-protocol.md`
-(the same, and an over-limit dispatch section), `decision-worker-api.md`
-(native and sidecar "give the same answers", untrue today),
-`decision-sidecar-fault-model.md` (above). `decision-send-buffer-size.md`
+To be updated by name when approved: `decision-always-200.md` (its
+December exceptions, 503 and 500, already marked contrary to the
+philosophy), `docs/guide/sidecar-protocol.md` (a handler's throw and an
+over-limit dispatch section answered 503), `decision-worker-api.md`
+(native and sidecar "give the same answers", untrue today), and
+`decision-sidecar-fault-model.md` (a protocol violation kills the
+sidecar, which the code does not do). `decision-send-buffer-size.md`
 stands: the pool replaces raising every connection's buffer.
 
 ## Open until measured

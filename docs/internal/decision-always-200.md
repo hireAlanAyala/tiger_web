@@ -60,6 +60,20 @@ error when you control both sides then it's a bug." The 4xx/5xx codes exist
 for machines that need to discriminate error types programmatically. Humans
 read HTML.
 
+### "It's a teapot": the owner's name for it
+
+The owner calls this philosophy "it's a teapot", inherited from
+Datastar's founder and taken up in a discussion of HOWL on 2026-03-09
+(recovered from the owner's architecture chat on 2026-12-07, where that
+discussion is titled "I'm a Teapot"). When the application controls both
+the server and the interface, the client never gets a traditional HTTP
+error status: a failure is something the interface shows. The name is
+the philosophy, not HTTP 418, which is sent no more than any other
+error status. The developer does not choose an HTTP status either: a
+handler returns a status of its domain (`ok`, `not_found`, ...), and its
+render turns that into a page. That discussion allowed 3xx as well as
+2xx; this record narrows it to 200.
+
 ## Options considered
 
 **Keep 4xx/5xx for non-SSE, 200 for SSE.** Rejected — two error models for
@@ -149,6 +163,15 @@ proxy. Same-origin, single-process, `Cache-Control: no-cache` on every
 response. If a caching layer is added, this decision should be revisited.
 
 ## Exceptions: the framework failing, not the app answering
+
+**Contrary to the philosophy above (owner, 2026-12-07).** The 503 came
+back with the sidecar on 2026-04-01 and the 500 on 2026-12-04, both
+written by coding agents and never approved as exceptions: the owner's
+position is that the client never sees a traditional status, the
+framework's own failures included. They stay in the code until the
+framework answers its failures with a page of its own, 200 and framed
+for Datastar, that says whether anything was applied
+(`docs/plans/limits.md`). What follows describes the code until then.
 
 Two fixed responses are not 200. Neither is an outcome a handler
 chose; both mean "the server did not carry your request out", which
