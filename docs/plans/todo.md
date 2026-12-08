@@ -572,18 +572,23 @@ An item ticked off was fixed after; how is said at its end.
   protocol allows 20, the TypeScript sidecar 16, of up to 4 KB of SQL
   each), is answered 503, and again on every retry.
   Sizing it for what a RESULT can carry (256 KB a slot) would put
-  megabytes on the stack, where `main` keeps the server, with up to 32
-  slots.
-- [ ] **Empty or blank SQL from a sidecar stops the server** (read,
-  found reviewing the fix above; not run). Every SQL a sidecar sends, a
+  1 MB more on the stack, where `main` keeps the server, with the
+  default 4 slots, and 8 MB more with the most a build allows (32). A
+  proposal for all the limits, from the architecture chat and checked
+  against the code: `docs/plans/limits.md`.
+- [ ] **SQL from a sidecar can stop the server** (read, found
+  reviewing the fix above; not run). Every SQL a sidecar sends, a
   prefetch declaration, a write or a worker's query, reaches
   `Storage.prepare_raw` (`src/framework/storage.zig`), which asserts
   the SQL is not empty and unwraps the statement SQLite prepared. For
   text that holds no statement (" ", "-- x") SQLite answers OK with no
-  statement, so the unwrap stops the server too. The TypeScript sidecar
-  refuses neither in a prefetch, and only empty SQL in a worker. To do:
-  `prepare_raw` answers null when nothing was prepared, and the parsers
-  refuse empty SQL instead of asserting it.
+  statement, so the unwrap stops the server too. And `bind_raw_params`
+  casts SQLite's placeholder count to a byte, so SQL naming placeholder
+  256 or higher (`?300`) stops it as well. The TypeScript sidecar
+  refuses none of these in a prefetch, and only empty SQL in a worker.
+  To do: `prepare_raw` answers null when nothing was prepared, the
+  parsers refuse empty SQL instead of asserting it, and a placeholder
+  count over 255 fails the query.
 - [ ] **A RESULT that counts writes but carries them cut short stops
   the server** (read, found reviewing the fix above; not run).
   `copy_writes_section_into_slot` (`src/framework/server.zig`) stops at
@@ -592,6 +597,42 @@ An item ticked off was fixed after; how is said at its end.
   with a write count of 1 and no bytes, which it asserts against. A
   mutation's handle RESULT `[00 00][00][01][00]` does it. To do: refuse
   the RESULT when its writes section is shorter than its count says.
+- [ ] **A value over 4 KB read by a sidecar's query stops the server**
+  (read, 2026-12-07; not run). `protocol.write_value` asserts that a
+  text or blob is at most `cell_value_max` (4,096 bytes), and
+  `Storage.query_raw` hands it whatever SQLite returns. So a two-trip
+  prefetch, a one-trip prefetch or a worker query that returns a longer
+  value stops the server: `SELECT group_concat(name) FROM products`
+  over a few hundred products, or a description a write stored (write
+  parameters have no limit). To do: a value over the limit fails the
+  query (500) instead of asserting. Whether 4,096 is the right limit
+  for a value is part of the owner's limits decision.
+- [ ] **The TypeScript sidecar runs a handler with rows missing** (read,
+  2026-12-07, found reviewing the limits). When a row set the server
+  sent cannot be read (a value over the sidecar's own 4,096-byte limit,
+  or any malformed row set), `dispatchHandleRender` logs the error and
+  goes on (`packages/ts/src/sidecar.ts`, the `readRowSet` catch): that
+  query's key and every later one are missing from `prefetched`, and
+  handle and render run as if those rows did not exist, answering 200
+  and perhaps writing on that basis. The worker path rejects instead.
+  To do: fail the request.
+- [ ] **The TypeScript sidecar cuts a page that does not fit its
+  answer** (read, same review). The page is encoded into what is left
+  of the 256 KiB result buffer with `encodeInto`, whose `read` is never
+  checked, and the overflow check after it cannot fire. The cut page
+  arrives as a valid, shorter answer; the server then cuts it again to
+  the room left in the slot (`copy_html_remainder_into_slot`). With
+  large writes the writes commit and the browser gets part of a page,
+  with 200. To do: the SDK refuses a page that does not fit.
+- [ ] **A Zig handler's writes are not bounded, and the log record
+  drops or corrupts what does not fit** (read, same review).
+  `WriteView.execute` runs the SQL and then records it: past the record
+  buffer it skips the record without a word; a parameter that does not
+  fit leaves its type tag without its value, still counted; a 256th
+  write overflows a byte counter; a record near 256 KiB fails an
+  assertion when the entry is prepared (`src/framework/storage.zig`,
+  `src/framework/wal.zig` `prepare_writes`). A skipped or corrupt
+  record makes the log disagree with the database. Zig handlers only.
 - [ ] **A sidecar stuck in a synchronous loop is never replaced**
   (read). The response timeout closes its connection, and the
   supervisor has no kill: it waits for the process to exit, which a
@@ -611,10 +652,17 @@ Reported by the same checks and not yet looked at again:
 
 - TypeScript render output over about 64 KB stops the server (the u16
   length at `src/framework/server.zig:3136`, or the send-buffer panic
-  in `src/app.zig`).
+  in `src/app.zig`). A writes section over about 64 KB does too, by
+  reading (2026-12-07): the slot's handle buffer is 105,824 bytes but
+  its offsets and lengths are 16 bits (`copy_writes_section_into_slot`
+  casts them). Writes past the buffer are cut and then fail (500).
 - The build plans a query assigned inside an `if` or a `while` for
   one trip, and the server then runs it on every request.
 - `tiger-replay` panics on any file path (`src/replay.zig:623`).
+- The C addon, given a result larger than the slot, skips the copy but
+  still publishes the result's length and computes its checksum over
+  that many bytes, reading past the slot (`packages/ts/native/shm.c`;
+  noted by the limits review, not checked).
 - `tiger-web schema reset` leaves the log and SQLite's `-wal` and
   `-shm` beside the new database, and the next start is refused.
 - A worker past its deadline that then queries the database waits,
