@@ -948,7 +948,7 @@ const TestHarness = struct {
 
     fn handler_pending(h: *TestHarness) bool {
         // Check if any pipeline slot is awaiting a sidecar response.
-        for (&h.server.pipeline_slots) |*slot| {
+        for (h.server.pipeline_slots) |*slot| {
             if (slot.stage == .handle_pending or
                 slot.stage == .route_prefetch_pending) return true;
         }
@@ -1137,7 +1137,7 @@ const TestHarness = struct {
         for (&h.server.worker_dispatch.entries) |*entry| {
             if (entry.state != .free) return false;
         }
-        for (&h.server.pipeline_slots) |*slot| {
+        for (h.server.pipeline_slots) |*slot| {
             if (slot.stage != .idle) return false;
         }
         return true;
@@ -1251,7 +1251,7 @@ const TestHarness = struct {
 
     /// A completion CALL is out and not yet answered.
     fn completion_in_flight(h: *TestHarness) bool {
-        for (&h.server.pipeline_slots) |*slot| {
+        for (h.server.pipeline_slots) |*slot| {
             if (slot.stage == .handle_pending and slot.sidecar.worker_completes_op != 0) {
                 return true;
             }
@@ -1260,7 +1260,7 @@ const TestHarness = struct {
     }
 
     fn pipeline_idle(h: *TestHarness) bool {
-        for (&h.server.pipeline_slots) |*slot| {
+        for (h.server.pipeline_slots) |*slot| {
             if (slot.stage != .idle) return false;
         }
         return true;
@@ -1592,7 +1592,7 @@ test "sidecar: a RESULT for another request is ignored and the right one still s
 
     const region = h.server.shm_bus.region.?;
     var slot_index: ?usize = null;
-    for (&h.server.pipeline_slots, 0..) |*slot, index| {
+    for (h.server.pipeline_slots, 0..) |*slot, index| {
         if (slot.stage == .handle_pending) slot_index = index;
     }
     const shm_slot = &region.slots[slot_index.?];
@@ -1961,7 +1961,7 @@ test "1-RT: the named operation's route declines, another's accepts → rerouted
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expect(h.sidecar.route_seen == null);
     try std.testing.expect(h.server.mutation_turn == null);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
     }
 }
@@ -2006,7 +2006,7 @@ test "sidecar: rerouting a CALL that carried no route is a failure → 503" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_not_hit();
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
     }
 }
@@ -2046,7 +2046,7 @@ test "1-RT: a request the handler's route declines is answered as unmapped" {
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
 
     try std.testing.expect(h.server.mutation_turn == null);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
     }
 
@@ -2076,7 +2076,7 @@ test "2-RT: a request no handler's route accepts is answered as unmapped" {
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
     try std.testing.expectEqualStrings("invalid request\n", resp.body);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
     }
 }
@@ -2301,8 +2301,9 @@ test "concurrent: one sidecar has two requests in flight at once" {
 }
 
 fn two_slots_handle_pending(h: *TestHarness) bool {
-    comptime assert(h.server.pipeline_slots.len == 2);
-    for (&h.server.pipeline_slots) |*slot| {
+    comptime assert(@import("build_options").pipeline_slots == 2);
+    assert(h.server.pipeline_slots.len == 2);
+    for (h.server.pipeline_slots) |*slot| {
         if (slot.stage != .handle_pending) return false;
     }
     return true;
@@ -2310,7 +2311,7 @@ fn two_slots_handle_pending(h: *TestHarness) bool {
 
 fn slots_in_stage(h: *TestHarness, stage: anytype) u32 {
     var count: u32 = 0;
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         if (slot.stage == stage) count += 1;
     }
     return count;
@@ -2434,7 +2435,7 @@ test "mutation turn: on two round trips the second mutation waits in its slot" {
     // The request that reached the sidecar first has the turn.
     const holder = &h.server.pipeline_slots[h.server.mutation_turn.?];
     try std.testing.expect(holder.stage == .handle_pending);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         if (slot != holder) try std.testing.expect(holder.sidecar.sequence < slot.sidecar.sequence);
     }
 
@@ -2567,7 +2568,7 @@ test "concurrent: the sidecar closing cancels every request in flight to it" {
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
     try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
         try std.testing.expect(slot.channel == null);
     }
@@ -2601,7 +2602,7 @@ test "concurrent: the sidecar closing also answers a request queued behind it" {
         h.io.read_close_response(http_slot_c) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 503), resp_c.status_code);
     try std.testing.expect(h.server.suspended_head == null);
-    for (&h.server.pipeline_slots) |*slot| {
+    for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
         try std.testing.expect(slot.channel == null);
     }

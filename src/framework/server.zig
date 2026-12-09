@@ -389,10 +389,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pending_index: Wal.PendingIndex = .{},
 
         tick_count: u32,
-        pipeline_slots: [pipeline_slots_max]PipelineSlot = .{@as(
-            PipelineSlot,
-            .{},
-        )} ** pipeline_slots_max,
+        /// The pipeline slots, `pipeline_slots_max` of them: the state
+        /// of each request in flight. A slot's index is its place in
+        /// this slice (`slot_index`), and its index in the shared
+        /// memory region.
+        ///
+        /// On the heap, allocated once in `init` and freed in `deinit`:
+        /// held by value, the slots sit on the stack `init` returns the
+        /// Server on (and on every test's). A slot is 124,640 bytes for
+        /// the shop and 114,384 for the TypeScript example (mostly the
+        /// sidecar's `handle_buf`); at the largest build,
+        /// 32 slots × 124,640 = 3,988,480 bytes (3.8 MiB) of an 8 MiB
+        /// stack, and the limits of `docs/plans/limits.md` grow each
+        /// slot by about 283 KB, past any stack. The slice never moves:
+        /// a slot's address is stable for the life of the Server.
+        pipeline_slots: []PipelineSlot,
         /// Which slot holds the exclusive write lock (null = free).
         /// SQLite WAL mode allows concurrent reads but one writer.
         /// Acquire/release are bracketed within commit_handle (native)
@@ -632,6 +643,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 conn.send_completion = .{};
             }
 
+            const pipeline_slots = try allocator.alloc(PipelineSlot, pipeline_slots_max);
+            errdefer allocator.free(pipeline_slots);
+            for (pipeline_slots) |*slot| slot.* = .{};
+            assert(pipeline_slots.len == pipeline_slots_max);
+
             return Server{
                 .io = io,
                 .state_machine = state_machine,
@@ -640,6 +656,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .listen_fd = listen_fd,
                 .connections = connections,
                 .connections_used = 0,
+                .pipeline_slots = pipeline_slots,
                 .wal = wal,
                 .log_off_dispatches = 0,
                 .log_off_completions = 0,
@@ -881,7 +898,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             comptime assert(sidecar_response_timeout_ticks > 1);
             const half_timeout = sidecar_response_timeout_ticks / 2;
             assert(half_timeout > 0);
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.stage == .idle) return false;
                 const elapsed = server.tick_count -% slot.pending_since;
                 if (elapsed < half_timeout) return false;
@@ -1906,7 +1923,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn mutation_waiting_slot(server: *Server) ?*PipelineSlot {
             assert(!server.commit_dispatch_entered);
             var oldest: ?*PipelineSlot = null;
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.stage != .execute_route_prefetch) continue;
                 assert(slot.sidecar.is_mutation);
                 if (oldest == null or slot.sidecar.sequence < oldest.?.sidecar.sequence) {
@@ -1991,7 +2008,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.connections_used -= 1;
 
             // Cancel any pipeline slot using this connection.
-            for (&server.pipeline_slots, 0..) |*slot, si| {
+            for (server.pipeline_slots, 0..) |*slot, si| {
                 if (slot.connection == conn and slot.stage != .idle) {
                     server.tracer.cancel_slot(@intCast(si));
                     server.pipeline_reset(slot);
@@ -2088,6 +2105,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         pub fn deinit(server: *Server, allocator: std.mem.Allocator) void {
             assert(server.connections.len == connections_max);
+            assert(server.pipeline_slots.len == pipeline_slots_max);
             if (server.sidecar_bus_wired) {
                 server.shm_bus.deinit();
                 server.worker_dispatch.deinit();
@@ -2099,6 +2117,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
             allocator.free(server.connections);
+            allocator.free(server.pipeline_slots);
             server.* = undefined;
         }
 
@@ -2218,7 +2237,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// setting `slot.stage` before releasing the dispatch lock.
         fn acquire_idle_slot(server: *Server) ?*PipelineSlot {
             comptime assert(pipeline_slots_max > 0);
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.stage == .idle) return slot;
             }
             return null;
@@ -2243,7 +2262,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (!channel.ready) continue;
                 assert(channel.process != 0);
                 var count: u32 = 0;
-                for (&server.pipeline_slots) |*slot| {
+                for (server.pipeline_slots) |*slot| {
                     if (slot.channel == channel) count += 1;
                 }
                 if (count < best_count) {
@@ -2261,7 +2280,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A closed connection should never still appear on a slot —
             // on_connection_close resets the slot.
             assert(conn.state != .free);
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle and slot.connection == conn) return true;
             }
             return false;
@@ -2270,7 +2289,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Whether any pipeline slot is currently active (non-idle).
         fn any_slot_active(server: *const Server) bool {
             comptime assert(pipeline_slots_max > 0);
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) return true;
             }
             return false;
@@ -2295,7 +2314,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// No mapping table. Direct pairing by array position.
         /// Do NOT add a routing table — the index IS the route.
         fn slot_index(server: *const Server, slot: *const PipelineSlot) u8 {
-            const base = @intFromPtr(&server.pipeline_slots[0]);
+            const base = @intFromPtr(server.pipeline_slots.ptr);
             const addr = @intFromPtr(slot);
             const offset = addr - base;
             assert(offset % @sizeOf(PipelineSlot) == 0); // aligned to slot boundary
@@ -3263,7 +3282,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// slot. Returns null if no slot is in a callback-pending stage
         /// with the given request_id.
         fn find_slot_by_request_id(server: *Server, request_id: u64) ?*PipelineSlot {
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 switch (slot.stage) {
                     .handle_pending, .route_prefetch_pending => {},
                     else => continue,
@@ -4022,7 +4041,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // that ended.
             const closing_channel = &server.sidecar_channels[connection_index];
             var cancelled: u32 = 0;
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.channel != closing_channel) continue;
                 switch (slot.stage) {
                     .idle => continue,
@@ -4130,7 +4149,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (!server.sidecar_any_ready()) return;
             comptime assert(sidecar_response_timeout_ticks > 0);
 
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 const pending = slot.stage == .handle_pending or
                     slot.stage == .route_prefetch_pending;
                 if (!pending) continue;
@@ -4453,8 +4472,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // set/cleared by commit_dispatch's defer. After tick
             // returns, we must not be mid-dispatch.
             assert(!server.commit_dispatch_entered);
+            assert(server.pipeline_slots.len == pipeline_slots_max);
             var active_slots: u32 = 0;
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) {
                     active_slots += 1;
                     // Per A/A/A audit Q-C: worker-completion slots are
@@ -4485,7 +4505,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(holder < pipeline_slots_max);
                 assert(server.pipeline_slots[holder].stage != .idle);
             }
-            for (&server.pipeline_slots, 0..) |*slot, slot_idx| {
+            for (server.pipeline_slots, 0..) |*slot, slot_idx| {
                 if (!slot.sidecar.is_mutation) continue;
                 switch (slot.stage) {
                     .handle_pending, .execute_writes => {
@@ -4516,7 +4536,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // channel's slots one by one, and each cancel can dispatch
             // a suspended connection, which runs these checks. O(slots),
             // gated by `constants.verify` via the caller's `defer`.
-            for (&server.pipeline_slots) |*slot| {
+            for (server.pipeline_slots) |*slot| {
                 // Idle slots release the channel: stage=idle ⇒ channel=null.
                 if (slot.stage == .idle) assert(slot.channel == null);
                 // Stages that wait on sidecar RESULT must hold a
