@@ -186,6 +186,12 @@ const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
+    /// When set, a handle_render RESULT (for a request, not a worker
+    /// completion) carries exactly these bytes as its data, in place
+    /// of the answer this sidecar builds: a test's own answer, correct
+    /// or not (`Answer`).
+    handle_result_data: ?[]const u8,
+
     /// The id this process gives in READY. Its own, and another one
     /// each time it is restarted as a new process.
     process: u64,
@@ -277,6 +283,7 @@ const SimSidecar = struct {
             .route_query_param = null,
             .route_query_param_cut = false,
             .handle_result_cut_short = false,
+            .handle_result_data = null,
             .handle_fails = false,
             .process = process_first + slot,
             .dispatch_args_override = null,
@@ -416,7 +423,13 @@ const SimSidecar = struct {
                 assert(flag == .success);
                 flag = .failure;
             }
-            if (flag == .success or self.handle_fails) {
+            if (self.handle_result_data) |answer| {
+                assert(flag == .success);
+                assert(!self.handle_fails);
+                assert(data_pos == 0);
+                stdx.copy_disjoint(.exact, u8, data_buf[0..answer.len], answer);
+                data_pos = answer.len;
+            } else if (flag == .success or self.handle_fails) {
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
                     dispatch_names,
@@ -999,6 +1012,17 @@ const TestHarness = struct {
     /// Inject a POST to /products with a unique UUID.
     /// Each call uses a different ID to avoid duplicate key errors.
     fn inject_post(h: *TestHarness) void {
+        var body_buf: [128]u8 = undefined;
+        h.io.inject_post(http_slot, "/products", h.post_body(&body_buf));
+    }
+
+    /// The same POST, made by Datastar: its answer is an event stream.
+    fn inject_post_datastar(h: *TestHarness) void {
+        var body_buf: [128]u8 = undefined;
+        h.io.inject_post_datastar(http_slot, "/products", h.post_body(&body_buf));
+    }
+
+    fn post_body(h: *TestHarness, body_buf: *[128]u8) []const u8 {
         h.post_count += 1;
         var id_buf: [32]u8 = "aabbccdd11223344aabbccdd11223300".*;
         // Vary the last two hex chars by post_count.
@@ -1006,13 +1030,11 @@ const TestHarness = struct {
         id_buf[30] = hex[h.post_count / 16];
         id_buf[31] = hex[h.post_count % 16];
 
-        var body_buf: [128]u8 = undefined;
-        const body = std.fmt.bufPrint(
-            &body_buf,
+        return std.fmt.bufPrint(
+            body_buf,
             "{{\"id\":\"{s}\",\"name\":\"Widget\",\"price_cents\":100}}",
             .{id_buf},
         ) catch unreachable;
-        h.io.inject_post(http_slot, "/products", body);
     }
 
     /// Tick server + sidecar + IO until predicate is true.
@@ -2855,6 +2877,412 @@ test "sidecar: a handle RESULT cut short is refused → 503" {
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+}
+
+// =====================================================================
+// The handle answer's limits: one budget of `Server.handle_answer_max`
+// bytes for status, writes, dispatches and page; at most
+// `protocol.writes_max` writes, of SQL at most `protocol.sql_max`
+// bytes; a page that fits its response. Over a limit, or cut short,
+// the RESULT is refused whole: nothing of it is applied.
+// =====================================================================
+
+/// A handle answer built by a test, byte by byte, for the simulated
+/// sidecar to send as its RESULT's data (`handle_result_data`).
+const Answer = struct {
+    buf: []u8,
+    len: usize,
+
+    /// The status "ok", no session action, and the write count.
+    const header_size = 2 + "ok".len + 1 + 1;
+    /// The write each test makes: one row of `login_codes`.
+    const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
+
+    fn init(write_count: u8) !Answer {
+        var answer: Answer = .{
+            .buf = try std.testing.allocator.alloc(u8, Server.handle_answer_max),
+            .len = 0,
+        };
+        answer.int(u16, "ok".len);
+        answer.bytes("ok");
+        answer.int(u8, 0); // session_action = none
+        answer.int(u8, write_count);
+        assert(answer.len == header_size);
+        return answer;
+    }
+
+    fn deinit(answer: *Answer) void {
+        std.testing.allocator.free(answer.buf);
+    }
+
+    fn data(answer: *const Answer) []const u8 {
+        return answer.buf[0..answer.len];
+    }
+
+    fn int(answer: *Answer, comptime T: type, value: T) void {
+        std.mem.writeInt(T, answer.buf[answer.len..][0..@sizeOf(T)], value, .big);
+        answer.len += @sizeOf(T);
+    }
+
+    fn bytes(answer: *Answer, value: []const u8) void {
+        stdx.copy_disjoint(.exact, u8, answer.buf[answer.len..][0..value.len], value);
+        answer.len += value.len;
+    }
+
+    /// `[sql_len][sql][param_count][params]`, every parameter text.
+    fn write(answer: *Answer, sql: []const u8, texts: []const []const u8) void {
+        answer.int(u16, @intCast(sql.len));
+        answer.bytes(sql);
+        answer.int(u8, @intCast(texts.len));
+        for (texts) |text| {
+            answer.int(u8, @intFromEnum(protocol.TypeTag.text));
+            answer.int(u16, @intCast(text.len));
+            answer.bytes(text);
+        }
+    }
+
+    /// The bytes `write` adds for `insert_sql` with these parameters.
+    fn insert_size(email_len: usize, code_len: usize) usize {
+        return 2 + insert_sql.len + 1 + (1 + 2 + email_len) + (1 + 2 + code_len);
+    }
+
+    fn page(answer: *Answer, page_len: usize) void {
+        fill(answer.buf[answer.len..][0..page_len], 'p');
+        answer.len += page_len;
+    }
+};
+
+/// Bytes a test can tell apart: letters that run on from `seed`.
+fn fill(target: []u8, seed: u8) void {
+    for (target, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast((seed + index) % 26));
+}
+
+/// The email of the test's `index`th row.
+fn row_email(buf: *[8]u8, index: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "w{d:0>3}", .{index}) catch unreachable;
+}
+
+/// How many rows of `login_codes` hold this email and code, every byte.
+fn rows_holding(h: *TestHarness, email: []const u8, code: []const u8) i64 {
+    const Count = struct { n: i64 };
+    const sql = "SELECT count(*) AS n FROM login_codes WHERE email = ?1 AND code = ?2;";
+    return (h.storage.query(Count, sql, .{ email, code }) orelse unreachable).n;
+}
+
+fn rows_count(h: *TestHarness) i64 {
+    const Count = struct { n: i64 };
+    return (h.storage.query(Count, "SELECT count(*) AS n FROM login_codes;", .{}) orelse
+        unreachable).n;
+}
+
+/// Send `answer` for a POST and expect it refused (503), with the warning
+/// that names `mark_text`, nothing of it applied, and the server serving
+/// the next request.
+fn expect_answer_refused(
+    h: *TestHarness,
+    answer: []const u8,
+    comptime mark_text: []const u8,
+) !void {
+    const rows_before = rows_count(h);
+    h.sidecar.handle_result_data = answer;
+    const mark = marks.check(mark_text);
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(rows_before, rows_count(h));
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.handle_result_data = null;
+    h.prepare_next_request();
+    h.inject_post();
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    h.prepare_next_request();
+}
+
+/// `count` inserts of `login_codes`, row `index` with a code of
+/// `code_len(index)` bytes.
+fn answer_with_inserts(count: u8, code_lens: []const usize) !Answer {
+    assert(code_lens.len == count);
+    var answer = try Answer.init(count);
+    var code_buf: [65_535]u8 = undefined;
+    for (code_lens, 0..) |code_len, index| {
+        var email_buf: [8]u8 = undefined;
+        const code = code_buf[0..code_len];
+        fill(code, @intCast(index));
+        answer.write(Answer.insert_sql, &.{ row_email(&email_buf, index), code });
+    }
+    return answer;
+}
+
+/// Every row `answer_with_inserts` wrote, every byte of it.
+fn expect_rows_inserted(h: *TestHarness, code_lens: []const usize) !void {
+    var code_buf: [65_535]u8 = undefined;
+    for (code_lens, 0..) |code_len, index| {
+        var email_buf: [8]u8 = undefined;
+        const code = code_buf[0..code_len];
+        fill(code, @intCast(index));
+        const email = row_email(&email_buf, index);
+        try std.testing.expectEqual(@as(i64, 1), rows_holding(h, email, code));
+    }
+    try std.testing.expectEqual(@as(i64, @intCast(code_lens.len)), rows_count(h));
+}
+
+test "handle answer: writes of more than 64 KiB commit whole" {
+    // 16-bit offsets stopped the server at a writes section over 65,535.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const code_lens = [_]usize{3_500} ** 20;
+    var answer = try answer_with_inserts(code_lens.len, &code_lens);
+    defer answer.deinit();
+
+    try std.testing.expect(answer.len - Answer.header_size > std.math.maxInt(u16));
+    answer.int(u8, 0); // dispatch_count
+    answer.bytes("<div>sim</div>");
+
+    h.sidecar.handle_result_data = answer.data();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqualStrings("<div>sim</div>", resp.body);
+    try expect_rows_inserted(&h, &code_lens);
+}
+
+test "handle answer: more writes than the limit are refused, the limit is applied" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const over = [_]usize{8} ** (protocol.writes_max + 1);
+    var answer_over = try answer_with_inserts(over.len, &over);
+    defer answer_over.deinit();
+
+    answer_over.int(u8, 0);
+    try expect_answer_refused(&h, answer_over.data(), "returned {d} writes, the limit is");
+
+    const at = [_]usize{8} ** protocol.writes_max;
+    var answer_at = try answer_with_inserts(at.len, &at);
+    defer answer_at.deinit();
+
+    answer_at.int(u8, 0);
+    h.sidecar.handle_result_data = answer_at.data();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try expect_rows_inserted(&h, &at);
+}
+
+test "handle answer: a write cut short is refused, and the server keeps running" {
+    // One write counted, none carried: [status_len 0][session][1][dispatches 0].
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try expect_answer_refused(&h, &.{ 0, 0, 0, 1, 0 }, "write {d} of {d} from .{s} is cut short");
+}
+
+test "handle answer: an answer that ends after its writes, with no dispatch count, is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const code_lens = [_]usize{8};
+    var answer = try answer_with_inserts(code_lens.len, &code_lens);
+    defer answer.deinit();
+
+    try expect_answer_refused(&h, answer.data(), "ends before its dispatch count");
+}
+
+test "handle answer: SQL over the limit is refused; SQL at the limit is applied" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var email_buf: [8]u8 = undefined;
+    const email = row_email(&email_buf, 0);
+    // The insert, padded with spaces to the length wanted.
+    var sql_buf: [protocol.sql_max + 1]u8 = undefined;
+    @memset(&sql_buf, ' ');
+    stdx.copy_disjoint(.exact, u8, sql_buf[0..Answer.insert_sql.len], Answer.insert_sql);
+
+    var answer_over = try Answer.init(1);
+    defer answer_over.deinit();
+
+    answer_over.write(sql_buf[0 .. protocol.sql_max + 1], &.{ email, "code" });
+    answer_over.int(u8, 0);
+    try expect_answer_refused(&h, answer_over.data(), "has SQL of {d} bytes, the limit is");
+
+    var answer_at = try Answer.init(1);
+    defer answer_at.deinit();
+
+    answer_at.write(sql_buf[0..protocol.sql_max], &.{ email, "code" });
+    answer_at.int(u8, 0);
+    h.sidecar.handle_result_data = answer_at.data();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, email, "code"));
+}
+
+test "handle answer: a write with no SQL is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var answer = try Answer.init(1);
+    defer answer.deinit();
+
+    answer.write("", &.{});
+    answer.int(u8, 0);
+    try expect_answer_refused(&h, answer.data(), "write {d} of {d} from .{s} has no SQL");
+}
+
+/// The most bytes of page a response carries, worked out here and not
+/// taken from `App.response_body_max`, so these tests check it: the
+/// send buffer (65,536) less the full page's header reserve (384), or
+/// less the event stream's headers with room for a cookie (352) and
+/// one patch event's framing (48).
+const page_max_full = 65_536 - 384;
+const page_max_datastar = 65_536 - 352 - 48;
+
+/// A POST whose answer inserts the row of `email` and renders a page of
+/// `page_len`.
+fn answer_with_page(email: []const u8, page_len: usize) !Answer {
+    var answer = try Answer.init(1);
+    answer.write(Answer.insert_sql, &.{ email, "code" });
+    answer.int(u8, 0);
+    answer.page(page_len);
+    return answer;
+}
+
+test "handle answer: a page one byte over the response is refused with nothing applied" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var page_over = try answer_with_page("a", page_max_full + 1);
+    defer page_over.deinit();
+
+    try expect_answer_refused(&h, page_over.data(), "the page of .{s} is {d} bytes");
+
+    // A Datastar request's page has less room: the event's framing.
+    var datastar_over = try answer_with_page("b", page_max_datastar + 1);
+    defer datastar_over.deinit();
+
+    h.sidecar.handle_result_data = datastar_over.data();
+    const mark = marks.check("the page of .{s} is {d} bytes");
+    h.inject_post_datastar();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+}
+
+test "handle answer: a page at the response's limit is delivered whole" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const page_max = page_max_full;
+    var answer = try answer_with_page("a", page_max);
+    defer answer.deinit();
+
+    h.sidecar.handle_result_data = answer.data();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqualSlices(u8, answer.data()[answer.len - page_max ..], resp.body);
+    try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
+    h.prepare_next_request();
+
+    // Datastar: the page, in one patch event, every byte.
+    const datastar_max = page_max_datastar;
+    var datastar = try answer_with_page("b", datastar_max);
+    defer datastar.deinit();
+
+    h.sidecar.handle_result_data = datastar.data();
+    h.inject_post_datastar();
+    const resp_datastar = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_datastar.status_code);
+    const event_head = "event: datastar-patch-elements\ndata: elements ";
+    try std.testing.expectEqual(event_head.len + datastar_max + 2, resp_datastar.body.len);
+    try std.testing.expectEqualStrings(event_head, resp_datastar.body[0..event_head.len]);
+    try std.testing.expectEqualSlices(
+        u8,
+        datastar.data()[datastar.len - datastar_max ..],
+        resp_datastar.body[event_head.len..][0..datastar_max],
+    );
+    try std.testing.expectEqual(@as(i64, 2), rows_count(&h));
+}
+
+test "handle answer: an answer of the full frame is taken or refused by rule, whole" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // Nearly all writes: four rows whose codes fill the frame but for a
+    // page of 1,000 bytes. Taken, and every byte stored.
+    const page_len = 1_000;
+    const writes_len = Server.handle_answer_max - Answer.header_size - 1 - page_len;
+    const per_write = writes_len / 4;
+    const code_len = per_write - Answer.insert_size(4, 0);
+    const last_len = writes_len - 3 * per_write - Answer.insert_size(4, 0);
+    const code_lens = [_]usize{ code_len, code_len, code_len, last_len };
+    var writes = try answer_with_inserts(code_lens.len, &code_lens);
+    defer writes.deinit();
+
+    writes.int(u8, 0);
+    writes.page(page_len);
+    try std.testing.expectEqual(@as(usize, Server.handle_answer_max), writes.len);
+    try std.testing.expectEqual(
+        @as(usize, protocol.frame_max),
+        protocol.result_prefix_size + writes.len,
+    );
+    h.sidecar.handle_result_data = writes.data();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(usize, page_len), resp.body.len);
+    try expect_rows_inserted(&h, &code_lens);
+    h.prepare_next_request();
+
+    // Nearly all page: refused, it is over what a response carries.
+    var page = try Answer.init(0);
+    defer page.deinit();
+
+    page.int(u8, 0);
+    page.page(Server.handle_answer_max - page.len);
+    try std.testing.expectEqual(@as(usize, Server.handle_answer_max), page.len);
+    try expect_answer_refused(&h, page.data(), "the page of .{s} is {d} bytes");
 }
 
 test "2-RT concurrent: two requests succeed" {

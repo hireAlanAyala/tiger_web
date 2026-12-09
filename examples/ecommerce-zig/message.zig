@@ -492,9 +492,10 @@ const collection_card_rendered_max = 80 + collection_name_max * html_escape_fact
 const order_row_rendered_max = 232;
 
 comptime {
-    const http = tiger_web.http;
-    const header_reserve = tiger_web.http_response.header_reserve;
-    const response_body_max = http.send_buf_max - header_reserve;
+    // A list renders as a whole page or as a Datastar fragment: the
+    // smaller of the two budgets holds either.
+    const app = tiger_web.app;
+    const response_body_max = @min(app.response_body_max(false), app.response_body_max(true));
 
     // Worst case: list_products with list_max product cards.
     // If this assertion fails, either reduce list_max or increase send_buf_max.

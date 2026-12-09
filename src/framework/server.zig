@@ -195,6 +195,47 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(pipeline_slots_max >= 1);
         }
 
+        /// The most bytes of a handle answer: the data of a handle
+        /// RESULT (status, session action, writes, dispatches, page),
+        /// as `parse_combined_result_into_slot` copies it into a slot.
+        ///
+        /// What it bounds: the four parts together, in one budget with
+        /// no fixed shares. A RESULT is at most `protocol.frame_max`
+        /// (262,144) bytes, its data that minus the tag, request id and
+        /// flag (`protocol.result_prefix_size`, 10): 262,134. Sized to
+        /// the frame, not to a sum of per-part limits, so whatever a
+        /// bus can deliver fits whole and is never cut.
+        ///
+        /// What an answer over it gets: it cannot be sent. The sidecar
+        /// cannot build a RESULT over `frame_max` (its result buffer is
+        /// the frame), and the buses refuse a longer frame
+        /// (`shm_bus.check_response`, `message_bus` on its length).
+        /// Each part is held to its own limit when the server reads
+        /// the RESULT (writes, SQL, dispatches, the page), and the
+        /// answer refused whole when one is over; the SDK is to check
+        /// them at the call as well (not yet).
+        ///
+        /// What it costs: these bytes in every pipeline slot (the
+        /// slot's `handle_buf`), 1,048,536 at the default 4 slots and
+        /// 8,388,288 (8 MiB) at the most a build allows, 32. On the
+        /// heap, allocated once at startup (`pipeline_slots`).
+        pub const handle_answer_max: u32 = proto_limits.frame_max - proto_limits.result_prefix_size;
+        const proto_limits = @import("protocol.zig");
+
+        comptime {
+            assert(handle_answer_max == 262_134);
+            // Whatever a bus delivers fits: a shared-memory slot holds
+            // at most `frame_max` bytes of RESULT, and so does a frame
+            // of the control socket (`sidecar_on_frame`).
+            const shm_response = @FieldType(ShmBus.SlotPair, "response");
+            assert(@sizeOf(shm_response) - proto_limits.result_prefix_size <= handle_answer_max);
+            const socket_frame_max = SidecarBus.Connection.buf_max -
+                SidecarBus.Connection.frame_header_size;
+            assert(socket_frame_max - proto_limits.result_prefix_size <= handle_answer_max);
+            // A log entry holds the writes and dispatches of any answer.
+            assert(handle_answer_max <= @import("wal.zig").body_max);
+        }
+
         // CommitStage lives at file scope (above `pub fn ServerType`)
         // so trace_event.zig imports it directly. See top of this file.
 
@@ -216,19 +257,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// tagged-union storage model).
         const SidecarSlot = struct {
             const sidecar_consts = struct {
-                const proto = @import("protocol.zig");
                 pub const route_result_max = 1 + 16 + App.body_max;
-                pub const status_max = 64;
-                pub const write_params_max = 16 * (1 + 8);
-                pub const status_section = 2 + status_max;
-                pub const write_entry_max = 2 + proto.sql_max + 1 + write_params_max;
-                pub const write_section = 1 + proto.writes_max * write_entry_max;
-                pub const dispatch_entry_max: usize = 1 +
-                    @as(usize, constants.worker_name_max) + 2 +
-                    @as(usize, constants.worker_args_max);
-                pub const dispatch_section = 1 +
-                    @as(usize, constants.dispatches_per_handle_max) * dispatch_entry_max;
-                pub const handle_result_max = status_section + 1 + write_section + dispatch_section;
             };
 
             request_id: u64 = 0,
@@ -260,8 +289,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// stage maximums.
             route_buf: [sidecar_consts.route_result_max]u8 = undefined,
             route_len: u16 = 0,
-            handle_buf: [sidecar_consts.handle_result_max]u8 = undefined,
-            handle_len: u16 = 0,
+            /// The handle answer, as its RESULT carried it: copied
+            /// whole (`handle_len` bytes) and parsed in place, so the
+            /// writes, the dispatches and the page are slices of it
+            /// (the offsets below). Of `handle_answer_max` bytes: every
+            /// RESULT a bus delivers fits, and nothing is cut. The
+            /// four parts share it with no fixed shares: one answer
+            /// may be nearly all page, another nearly all writes.
+            handle_buf: [handle_answer_max]u8 = undefined,
+            handle_len: u32 = 0,
 
             /// Parsed handle-result scalars.
             handle_status: App.Status = .ok,
@@ -272,22 +308,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             /// Slice-via-offset fields. Compute slice on demand against
             /// the stable buffer — never store slice values in the
-            /// struct (would invalidate on any struct copy).
-            handle_writes_offset: u16 = 0,
-            handle_writes_len: u16 = 0,
-            handle_dispatches_offset: u16 = 0,
-            handle_dispatches_len: u16 = 0,
-            html_offset: u16 = 0,
-            html_len: u16 = 0,
+            /// struct (would invalidate on any struct copy). 32 bits:
+            /// `handle_answer_max` is past 16.
+            handle_writes_offset: u32 = 0,
+            handle_writes_len: u32 = 0,
+            handle_dispatches_offset: u32 = 0,
+            handle_dispatches_len: u32 = 0,
+            html_offset: u32 = 0,
+            html_len: u32 = 0,
+
+            comptime {
+                assert(handle_answer_max <= std.math.maxInt(u32));
+            }
 
             pub fn handle_writes(self: *const SidecarSlot) []const u8 {
+                assert(self.handle_writes_offset + self.handle_writes_len <= self.handle_len);
                 return self.handle_buf[self.handle_writes_offset..][0..self.handle_writes_len];
             }
             pub fn handle_dispatches(self: *const SidecarSlot) []const u8 {
                 const off = self.handle_dispatches_offset;
+                assert(off + self.handle_dispatches_len <= self.handle_len);
                 return self.handle_buf[off..][0..self.handle_dispatches_len];
             }
             pub fn html(self: *const SidecarSlot) []const u8 {
+                assert(self.html_offset + self.html_len <= self.handle_len);
                 return self.handle_buf[self.html_offset..][0..self.html_len];
             }
         };
@@ -396,14 +440,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// memory region.
         ///
         /// On the heap, allocated once in `init` and freed in `deinit`:
-        /// held by value, the slots sit on the stack `init` returns the
-        /// Server on (and on every test's). A slot is 124,640 bytes for
-        /// the shop and 114,384 for the TypeScript example (mostly the
-        /// sidecar's `handle_buf`); at the largest build,
-        /// 32 slots × 124,640 = 3,988,480 bytes (3.8 MiB) of an 8 MiB
-        /// stack, and the limits of `docs/plans/limits.md` grow each
-        /// slot by about 283 KB, past any stack. The slice never moves:
-        /// a slot's address is stable for the life of the Server.
+        /// held by value, the slots would sit on the stack `init`
+        /// returns the Server on (and on every test's). A slot is
+        /// 280,960 bytes for the shop and 270,704 for the TypeScript
+        /// example, mostly the sidecar's `handle_buf`
+        /// (`handle_answer_max`, 262,134): 1,123,840 bytes at the
+        /// default 4 slots, and at the largest build
+        /// 32 × 280,960 = 8,990,720 (8.6 MiB), past an 8 MiB stack.
+        /// The slice never moves: a slot's address is stable for the
+        /// life of the Server.
         pipeline_slots: []PipelineSlot,
         /// Which slot holds the exclusive write lock (null = free).
         /// SQLite WAL mode allows concurrent reads but one writer.
@@ -1638,29 +1683,25 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             data: []const u8,
             write_count: u8,
         ) bool {
-            if (write_count > 0) assert(data.len > 0);
             const proto = @import("protocol.zig");
+            // Pair: `parse_writes_section_into_slot` refused an answer
+            // over these limits or with a write cut short.
+            assert(write_count <= proto.writes_max);
+            assert(data.len <= @import("wal.zig").body_max);
+            if (write_count > 0) assert(data.len > 0);
             var dpos: usize = 0;
-            for (0..write_count) |write_index| {
-                const sql, const params, const param_count = parsed: {
-                    if (dpos + 2 > data.len) break :parsed null;
-                    const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
-                    dpos += 2;
-                    if (dpos + sql_len > data.len) break :parsed null;
-                    const sql = data[dpos..][0..sql_len];
-                    dpos += sql_len;
-                    if (dpos >= data.len) break :parsed null;
-                    const param_count = data[dpos];
-                    dpos += 1;
-                    const params_start = dpos;
-                    dpos = proto.skip_params(data, dpos, param_count) orelse
-                        break :parsed null;
-                    break :parsed .{ sql, data[params_start..dpos], param_count };
-                } orelse {
-                    log.mark.warn("handler write failed: write {d} of {d} is cut short. " ++
-                        "The request is rolled back.", .{ write_index + 1, write_count });
-                    return false;
-                };
+            for (0..write_count) |_| {
+                const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
+                dpos += 2;
+                assert(sql_len > 0);
+                assert(sql_len <= proto.sql_max);
+                const sql = data[dpos..][0..sql_len];
+                dpos += sql_len;
+                const param_count = data[dpos];
+                dpos += 1;
+                const params_start = dpos;
+                dpos = proto.skip_params(data, dpos, param_count).?;
+                const params = data[params_start..dpos];
                 if (!write_view.execute_raw(sql, params, param_count)) {
                     log.mark.warn("handler write failed: \"{s}\" (params={d}). The request " ++
                         "is rolled back. Check table names, column types and " ++
@@ -1668,6 +1709,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return false;
                 }
             }
+            assert(dpos == data.len);
             return true;
         }
 
@@ -2915,40 +2957,76 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             data: []const u8,
         ) bool {
             assert(slot.stage == .handle_pending);
+            // Pair: a bus delivers at most `frame_max` bytes of RESULT
+            // (`handle_answer_max` asserts it at comptime).
+            assert(data.len <= handle_answer_max);
 
-            const header_end = parse_combined_header_into_slot(slot, data) orelse {
+            // Copied whole, once, then read only from the copy: the
+            // shared memory it came from is the sidecar's to write.
+            const sidecar = &slot.sidecar;
+            stdx.copy_disjoint(.exact, u8, sidecar.handle_buf[0..data.len], data);
+            sidecar.handle_len = @intCast(data.len);
+            const answer = sidecar.handle_buf[0..data.len];
+
+            const header_end = parse_combined_header_into_slot(slot, answer) orelse {
                 log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
                     "a status, session action and write count", .{data.len});
                 return false;
             };
-
-            var pos = header_end;
-            var buf_pos: u16 = 0;
-            pos += copy_writes_section_into_slot(slot, data[pos..], &buf_pos);
-            pos += parse_dispatches_section_into_slot(slot, data[pos..], &buf_pos) orelse
+            const writes_end = parse_writes_section_into_slot(slot, answer, header_end) orelse
                 return false;
+            const dispatches_end =
+                parse_dispatches_section_into_slot(slot, answer, writes_end) orelse return false;
+            assert(dispatches_end <= answer.len);
+            sidecar.html_offset = dispatches_end;
+            sidecar.html_len = @intCast(answer.len - dispatches_end);
 
             // A read operation took no write lock, opened no transaction
             // and gets no WAL entry. Writes or dispatches from one would
             // be applied outside all three, so the RESULT is refused,
             // the same way a malformed header is.
-            if (!slot.sidecar.is_mutation) {
-                const write_count = slot.sidecar.handle_write_count;
-                const dispatch_count = slot.sidecar.handle_dispatch_count;
+            if (!sidecar.is_mutation) {
+                const write_count = sidecar.handle_write_count;
+                const dispatch_count = sidecar.handle_dispatch_count;
                 if (write_count > 0 or dispatch_count > 0) {
                     log.mark.warn("sidecar: read operation .{s} returned {d} writes and " ++
                         "{d} dispatches. Refused: the operation is not marked as a " ++
                         "write. Rebuild the project.", .{
-                        @tagName(slot.sidecar.operation),
+                        @tagName(sidecar.operation),
                         write_count,
                         dispatch_count,
                     });
                     return false;
                 }
             }
+            if (!page_fits_response(slot)) return false;
             if (!server.dispatches_have_room(slot)) return false;
-            copy_html_remainder_into_slot(slot, data[pos..], buf_pos);
             return true;
+        }
+
+        /// Whether the page of a parsed answer fits the response it is
+        /// for (`App.response_body_max`), with a warning when it does
+        /// not. Checked here, before `.execute_writes`, so a page that
+        /// cannot be sent fails the request with none of its writes
+        /// applied. A worker completion's page is not sent: no limit.
+        fn page_fits_response(slot: *const PipelineSlot) bool {
+            assert(slot.stage == .handle_pending);
+            const html_len = slot.sidecar.html_len;
+            assert(slot.sidecar.html_offset + html_len == slot.sidecar.handle_len);
+            const conn = slot.connection orelse {
+                assert(slot.sidecar.worker_completes_op != 0);
+                return true;
+            };
+            const page_max = App.response_body_max(conn.is_datastar_request);
+            if (html_len <= page_max) return true;
+            log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
+                "the limit is {d}{s}", .{
+                @tagName(slot.sidecar.operation),
+                html_len,
+                page_max,
+                if (conn.is_datastar_request) " for a Datastar request" else "",
+            });
+            return false;
         }
 
         /// Whether the pending index can take every dispatch this
@@ -2993,11 +3071,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Parse the fixed-prefix header of a combined RESULT into the
         /// slot: status, session_action, write_count. Returns the byte
         /// offset past the header, or null if the frame is malformed.
-        fn parse_combined_header_into_slot(slot: *PipelineSlot, data: []const u8) ?usize {
+        fn parse_combined_header_into_slot(slot: *PipelineSlot, data: []const u8) ?u32 {
             const protocol = @import("protocol.zig");
             if (data.len < protocol.handle_result_min_size) return null;
 
-            var pos: usize = 0;
+            var pos: u32 = 0;
             const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;
             // +3 for session_action, write_count, dispatch_count.
@@ -3028,78 +3106,106 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return pos;
         }
 
-        /// Copy SQL-writes section from RESULT into slot.sidecar.handle_buf.
-        /// Returns bytes consumed from input; advances *buf_pos by bytes
-        /// appended to handle_buf. Stores offset+len into slot.sidecar.
-        fn copy_writes_section_into_slot(
+        /// Check the writes section of an answer, from `start`, and
+        /// record where it is. Returns the offset past it, or null
+        /// (with a warning) when the answer is refused: more writes
+        /// than `protocol.writes_max`, or a write that is cut short or
+        /// whose SQL is empty or over `protocol.sql_max`. A refused
+        /// write is never partly applied: nothing of the answer is.
+        fn parse_writes_section_into_slot(
             slot: *PipelineSlot,
-            write_data: []const u8,
-            buf_pos: *u16,
-        ) usize {
+            answer: []const u8,
+            start: u32,
+        ) ?u32 {
             const protocol = @import("protocol.zig");
-            if (slot.sidecar.handle_write_count == 0) {
-                slot.sidecar.handle_writes_offset = 0;
-                slot.sidecar.handle_writes_len = 0;
-                return 0;
+            assert(start <= answer.len);
+            const count = slot.sidecar.handle_write_count;
+            const operation = slot.sidecar.operation;
+            if (count > protocol.writes_max) {
+                log.mark.warn("sidecar: handle RESULT refused: .{s} returned {d} writes, " ++
+                    "the limit is {d}", .{ @tagName(operation), count, protocol.writes_max });
+                return null;
             }
 
-            var wpos: usize = 0;
-            for (0..slot.sidecar.handle_write_count) |_| {
-                if (wpos + 2 > write_data.len) break;
-                const sql_len = std.mem.readInt(u16, write_data[wpos..][0..2], .big);
-                wpos += 2;
-                if (wpos + sql_len > write_data.len) break;
-                wpos += sql_len;
-                if (wpos >= write_data.len) break;
-                const param_count = write_data[wpos];
-                wpos += 1;
-                wpos = protocol.skip_params(write_data, wpos, param_count) orelse break;
+            var pos: u32 = start;
+            for (0..count) |index| {
+                pos = write_end(answer, pos) catch |err| {
+                    switch (err) {
+                        error.CutShort => log.mark.warn("sidecar: handle RESULT refused: " ++
+                            "write {d} of {d} from .{s} is cut short", .{
+                            index + 1, count, @tagName(operation),
+                        }),
+                        error.SqlEmpty => log.mark.warn("sidecar: handle RESULT refused: " ++
+                            "write {d} of {d} from .{s} has no SQL", .{
+                            index + 1, count, @tagName(operation),
+                        }),
+                        error.SqlTooLong => log.mark.warn("sidecar: handle RESULT refused: " ++
+                            "write {d} of {d} from .{s} has SQL of {d} bytes, the limit is {d}", .{
+                            index + 1,
+                            count,
+                            @tagName(operation),
+                            std.mem.readInt(u16, answer[pos..][0..2], .big),
+                            protocol.sql_max,
+                        }),
+                    }
+                    return null;
+                };
             }
-
-            const writes_len = wpos;
-            assert(writes_len <= write_data.len);
-            const handle_buf = &slot.sidecar.handle_buf;
-            const buf_start: usize = buf_pos.*;
-            const copy_len = @min(writes_len, handle_buf.len - buf_start);
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                handle_buf[buf_start..][0..copy_len],
-                write_data[0..copy_len],
-            );
-            slot.sidecar.handle_writes_offset = @intCast(buf_start);
-            slot.sidecar.handle_writes_len = @intCast(copy_len);
-            buf_pos.* = @intCast(buf_start + copy_len);
-            return writes_len;
+            assert(pos <= answer.len);
+            slot.sidecar.handle_writes_offset = start;
+            slot.sidecar.handle_writes_len = pos - start;
+            return pos;
         }
 
-        /// Check and copy the dispatch section. Returns bytes consumed and
-        /// advances *buf_pos, or null (with a warning) when the section
-        /// is refused: a dispatch is logged with the request's writes
-        /// and replayed at every start until it completes, so one that
-        /// cannot be read in full or names no worker must not get that
-        /// far.
+        /// The offset past the write at `start`:
+        /// `[sql_len: u16 BE][sql][param_count: u8][params]`. Every
+        /// error but `CutShort` leaves the SQL length readable at
+        /// `start`, for the warning.
+        fn write_end(answer: []const u8, start: u32) error{ CutShort, SqlEmpty, SqlTooLong }!u32 {
+            const protocol = @import("protocol.zig");
+            assert(start <= answer.len);
+            var pos: usize = start;
+            if (pos + 2 > answer.len) return error.CutShort;
+            const sql_len = std.mem.readInt(u16, answer[pos..][0..2], .big);
+            pos += 2;
+            if (sql_len == 0) return error.SqlEmpty;
+            if (sql_len > protocol.sql_max) return error.SqlTooLong;
+            if (pos + sql_len + 1 > answer.len) return error.CutShort;
+            pos += sql_len;
+            const param_count = answer[pos];
+            pos += 1;
+            pos = protocol.skip_params(answer, pos, param_count) orelse return error.CutShort;
+            assert(pos > start);
+            assert(pos <= answer.len);
+            return @intCast(pos);
+        }
+
+        /// Check the dispatch section of an answer, from `start`, and
+        /// record where it is. Returns the offset past it, or null
+        /// (with a warning) when the section is refused: a dispatch is
+        /// logged with the request's writes and replayed at every start
+        /// until it completes, so one that cannot be read in full or
+        /// names no worker must not get that far. The count byte is
+        /// required: the protocol always has it, and an answer that
+        /// ends after its writes is cut short.
         fn parse_dispatches_section_into_slot(
             slot: *PipelineSlot,
-            dispatch_data: []const u8,
-            buf_pos: *u16,
-        ) ?usize {
-            if (dispatch_data.len == 0) {
-                slot.sidecar.handle_dispatch_count = 0;
-                slot.sidecar.handle_dispatches_offset = 0;
-                slot.sidecar.handle_dispatches_len = 0;
-                return 0;
-            }
-
-            slot.sidecar.handle_dispatch_count = dispatch_data[0];
-            if (slot.sidecar.handle_dispatch_count == 0) {
-                slot.sidecar.handle_dispatches_offset = 0;
-                slot.sidecar.handle_dispatches_len = 0;
-                return 1;
-            }
-
+            answer: []const u8,
+            start: u32,
+        ) ?u32 {
+            assert(start <= answer.len);
             const operation = slot.sidecar.operation;
-            const count = slot.sidecar.handle_dispatch_count;
+            if (start == answer.len) {
+                log.mark.warn("sidecar: handle RESULT refused: the answer of .{s} ends " ++
+                    "before its dispatch count", .{@tagName(operation)});
+                return null;
+            }
+            const count = answer[start];
+            slot.sidecar.handle_dispatch_count = count;
+            slot.sidecar.handle_dispatches_offset = start + 1;
+            slot.sidecar.handle_dispatches_len = 0;
+            if (count == 0) return start + 1;
+
             if (count > constants.dispatches_per_handle_max) {
                 log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers, " ++
                     "the limit is {d}", .{
@@ -3111,7 +3217,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             const pd = @import("pending_dispatch.zig");
-            const body = dispatch_data[1..];
+            const body = answer[start + 1 ..];
             var dpos: usize = 0;
             for (0..count) |index| {
                 const parsed = pd.parse_one_dispatch(body, &dpos) orelse {
@@ -3132,60 +3238,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return null;
                 }
             }
-
-            const handle_buf = &slot.sidecar.handle_buf;
-            const buf_start: usize = buf_pos.*;
-            assert(buf_start <= handle_buf.len);
-            const dispatches_len = dpos;
-            // The buffer holds the largest write section and the largest
-            // dispatch section together (`handle_result_max`), but what
-            // came before this section is the sidecar's too, and may
-            // have been over its limit.
-            if (dispatches_len > handle_buf.len - buf_start) {
-                log.mark.warn("sidecar: handle RESULT refused: the dispatches from .{s} " ++
-                    "do not fit after its writes ({d} bytes left, {d} needed)", .{
-                    @tagName(operation),
-                    handle_buf.len - buf_start,
-                    dispatches_len,
-                });
-                return null;
-            }
-            const dcopy_len = dispatches_len;
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                handle_buf[buf_start..][0..dcopy_len],
-                body[0..dcopy_len],
-            );
-            slot.sidecar.handle_dispatches_offset = @intCast(buf_start);
-            slot.sidecar.handle_dispatches_len = @intCast(dcopy_len);
-            buf_pos.* = @intCast(buf_start + dcopy_len);
-            return 1 + dispatches_len;
-        }
-
-        /// Copy trailing HTML payload into slot.sidecar.handle_buf after
-        /// writes + dispatches. Stores offset+len into slot.sidecar so
-        /// commit_render's sidecar arm reads via slot.sidecar.html().
-        fn copy_html_remainder_into_slot(
-            slot: *PipelineSlot,
-            html_data: []const u8,
-            buf_pos: u16,
-        ) void {
-            const handle_buf = &slot.sidecar.handle_buf;
-            const buf_start: usize = buf_pos;
-            assert(buf_start <= handle_buf.len);
-            const html_len = @min(html_data.len, handle_buf.len - buf_start);
-            if (html_len > 0) {
-                stdx.copy_disjoint(
-                    .exact,
-                    u8,
-                    handle_buf[buf_start..][0..html_len],
-                    html_data[0..html_len],
-                );
-            }
-            slot.sidecar.html_offset = @intCast(buf_start);
-            slot.sidecar.html_len = @intCast(html_len);
-            assert(buf_start + html_len <= handle_buf.len);
+            assert(dpos <= body.len);
+            slot.sidecar.handle_dispatches_len = @intCast(dpos);
+            return start + 1 + @as(u32, @intCast(dpos));
         }
 
         /// Parse 2-RT route+prefetch RESULT into slot. Format:
@@ -3445,6 +3500,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.sidecar.is_mutation);
             const wal = server.wal orelse return true;
             const sm = server.state_machine;
+            // Pair: every write the parser let through was recorded,
+            // none skipped for room, and the entry's body fits.
+            assert(record_count == slot.sidecar.handle_write_count);
+            assert(recorded_writes.len == slot.sidecar.handle_writes_len);
+            assert(recorded_writes.len + slot.sidecar.handle_dispatches_len <=
+                @import("wal.zig").body_max);
 
             if (slot.sidecar.worker_completes_op != 0) {
                 // A completion handler's own dispatches are logged with
@@ -3806,6 +3867,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sm = server.state_machine;
             const msg = slot.msg.?;
             const html = slot.sidecar.html();
+            // Pair: `page_fits_response` refused a longer page.
+            assert(html.len <= App.response_body_max(conn.is_datastar_request));
 
             const commit_result = App.encode_response(
                 slot.sidecar.handle_status,

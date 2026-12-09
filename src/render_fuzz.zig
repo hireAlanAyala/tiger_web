@@ -33,8 +33,6 @@ const message = @import("project").message;
 const app = @import("app.zig");
 const http = @import("framework/http.zig");
 const auth = @import("framework/auth.zig");
-const sse = @import("framework/sse.zig");
-const http_response = @import("framework/http_response.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const PRNG = @import("stdx").PRNG;
 
@@ -94,11 +92,14 @@ fn generate_input(
     send_buf_len: usize,
 ) Input {
     const is_datastar = prng.range_inclusive(u32, 0, 1) == 1;
-    const max_html_len = if (is_datastar)
-        send_buf_len - sse.headers_max
+    assert(send_buf_len == http.send_buf_max);
+    const max_html_len = app.response_body_max(is_datastar);
+    // The largest page is where the framing and the cookie leave no
+    // room: rolled often, not left to a uniform draw's luck.
+    const html_len = if (prng.chance(.{ .numerator = 1, .denominator = 8 }))
+        max_html_len
     else
-        send_buf_len - http_response.header_reserve;
-    const html_len = prng.range_inclusive(usize, 0, max_html_len);
+        prng.range_inclusive(usize, 0, max_html_len);
     for (html_buf[0..html_len]) |*b| b.* = prng.int(u8);
     for (key) |*b| b.* = prng.int(u8);
     return .{

@@ -111,11 +111,10 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// `protocol.frame_max` bytes: the shared-memory slot that holds it,
 /// where `shm_bus` refuses a longer one. At least 14 bytes of every
 /// RESULT are not logged (tag, request id, flag, status length,
-/// session action, write count), so the bound has 14 to spare. They
-/// are not subtracted: the protocol's layout has a 15th, the dispatch
-/// count, but the server's parser takes a frame that ends after its
-/// writes as one without dispatches, so the exact figure depends on
-/// a parse the handle budget (docs/plans/limits.md) is to change.
+/// session action, write count), and the dispatch count, which the
+/// server's parser requires, makes 15: the bound has 15 to spare. They
+/// are not subtracted: one bound for the frame and the entry body is
+/// simpler to check than a figure that follows the RESULT's layout.
 /// A worker's completion is a RESULT of the same layout. A
 /// dead-dispatch entry has no body, the root entry 16 bytes.
 ///

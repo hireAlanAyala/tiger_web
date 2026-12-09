@@ -36,13 +36,25 @@ const assert = std.debug.assert;
 // =====================================================================
 
 /// Maximum number of write SQL statements from a single handle() call.
-/// A framework limit: it sizes the write section of a RESULT frame and
-/// of a WAL entry for every project. A project whose handler needs
-/// more is a design problem for the handler, not a cap to raise per
-/// project (the value is in the cross-language vectors).
+/// A framework limit, the same for every project. A project whose
+/// handler needs more is a design problem for the handler, not a cap
+/// to raise per project (the value is in the cross-language vectors).
+/// It sizes no buffer: the writes share the handle answer's one budget
+/// (`handle_answer_max` in `server.zig`). Why 21: the protocol's
+/// number, kept by the limits decision (`docs/plans/limits.md`).
+/// An answer with more is refused whole, nothing of it applied: the
+/// server checks it when it reads the RESULT
+/// (`parse_writes_section_into_slot`); the SDK is to refuse the 22nd
+/// write at the call.
 pub const writes_max = 21;
 
-/// Maximum SQL string length in a single query/write.
+/// Maximum SQL string length in a single query/write. 4 KiB: the
+/// longest statement a handler writes by hand is far shorter, and the
+/// limits decision (`docs/plans/limits.md`) keeps it. A write's SQL
+/// over it, or empty, refuses the handle answer whole when the server
+/// reads the RESULT (`parse_writes_section_into_slot`). Prefetch and
+/// worker queries are not yet held to it by the server. The SDK is to
+/// refuse it at the call.
 pub const sql_max = 4096;
 
 /// Worker dispatches, as a handle RESULT carries them and the sidecar
@@ -589,11 +601,20 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
     return pos;
 }
 
+/// The bytes of a RESULT frame before its data: the tag, the request
+/// id and the flag (`build_result`; `parse_sidecar_frame` takes the
+/// first two, `parse_result_payload` the third). What a RESULT's data
+/// can hold is what is left of the frame: `frame_max` minus these 10,
+/// 262,134 bytes, which sizes the server's slot buffer for a handle
+/// answer (`handle_answer_max` in `server.zig`). A frame shorter than
+/// this is not a RESULT; the parsers refuse it.
+pub const result_prefix_size = 1 + 8 + 1;
+
 /// Build a RESULT frame in buf. Returns the payload length.
 /// Layout: [tag: 0x11][request_id: u64 BE][flag: u8][data...]
 /// Mirrors build_call for the response direction.
 pub fn build_result(buf: []u8, request_id: u64, flag: ResultFlag, data: []const u8) ?usize {
-    const total = 1 + 8 + 1 + data.len;
+    const total = result_prefix_size + data.len;
     if (total > buf.len) return null;
     if (total > frame_max) return null;
 
@@ -1312,8 +1333,8 @@ comptime {
     const call_header_min = 1 + 8 + 2;
     assert(call_header_min == 11);
     // RESULT header: tag(1) + request_id(8) + flag(1) = 10 bytes minimum
-    const result_header_min = 1 + 8 + 1;
-    assert(result_header_min == 10);
+    assert(result_prefix_size == 10);
+    assert(frame_max - result_prefix_size == 262_134);
     // QUERY header: tag(1) + request_id(8) + query_id(2) + sql_len(2) = 13 bytes
     //               + sql + mode(1) + param_count(1).
     const query_header_min = 1 + 8 + 2 + 2;
@@ -1395,6 +1416,27 @@ test "build_result round-trip" {
     const result = parse_result_payload(frame.payload) orelse unreachable;
     try std.testing.expectEqual(ResultFlag.success, result.flag);
     try std.testing.expectEqualStrings(data, result.data);
+}
+
+test "result_prefix_size: the parsers take exactly that much before the data" {
+    // The largest RESULT a frame holds: its data is frame_max minus the
+    // prefix, and one byte more is not a frame.
+    const buf = try std.testing.allocator.alloc(u8, frame_max + 1);
+    defer std.testing.allocator.free(buf);
+
+    const data_max = frame_max - result_prefix_size;
+    const data = try std.testing.allocator.alloc(u8, data_max + 1);
+    defer std.testing.allocator.free(data);
+
+    @memset(data, 0x5A);
+    try std.testing.expectEqual(null, build_result(buf, 7, .success, data));
+    const built = build_result(buf, 7, .success, data[0..data_max]).?;
+    try std.testing.expectEqual(@as(usize, frame_max), built);
+
+    const frame = parse_sidecar_frame(buf[0..built]).?;
+    const result = parse_result_payload(frame.payload).?;
+    try std.testing.expectEqual(@as(usize, data_max), result.data.len);
+    try std.testing.expectEqual(@as(usize, result_prefix_size), result.data.ptr - buf.ptr);
 }
 
 test "build_result — failure flag" {
