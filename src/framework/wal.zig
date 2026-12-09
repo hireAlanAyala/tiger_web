@@ -118,11 +118,10 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// A worker's completion is a RESULT of the same layout. A
 /// dead-dispatch entry has no body, the root entry 16 bytes.
 ///
-/// A native handler is not yet held to it: its writes are recorded
-/// into `wal_record_scratch` (this size) and its dispatches add up to
-/// `worker.section_max`, so a native handle that records nearly all
-/// of it and dispatches too is over. The handle budget holds native
-/// handlers to the same bound.
+/// A native handler is held to the same bound: its writes, as they
+/// are recorded (`WriteView.writes_size_max`, this size), and its
+/// dispatches together; a handle over it fails its request before
+/// anything is logged (`native_handle_refused` in `server.zig`).
 ///
 /// What a body over it gets: the server stops. Entries are made only
 /// from handles within the budget, so a longer one is a bug, and

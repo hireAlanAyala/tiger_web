@@ -82,6 +82,9 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     var dispatches_buf: [tiger_worker.section_max]u8 = undefined;
     var dispatches = tiger_worker.DispatchScope.init(&dispatches_buf);
     const handle_result = handler.handler_execute(cache, msg, fw, &write_view, &dispatches);
+    // The shop's handlers keep to the write limits; the server's
+    // refusal of a handler that does not is tested in `sim_sidecar.zig`.
+    assert(write_view.refused == null);
     sm.commit_batch();
 
     const is_auth = identity.is_authenticated != 0 or

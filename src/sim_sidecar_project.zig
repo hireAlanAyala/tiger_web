@@ -53,12 +53,26 @@ pub const native_script = struct {
     pub var dispatch_count: u32 = 1;
     /// Bytes of text in each call's body.
     pub var body_text_len: usize = 0;
+    /// The writes the handle makes after its row: each an update of
+    /// that row's name to this many bytes of text
+    /// (`native_update_sql`), to hold a handle to the write limits.
+    pub var update_text_lens: []const usize = &.{};
 
     pub fn reset() void {
         dispatch_count = 1;
         body_text_len = 0;
+        update_text_lens = &.{};
     }
 };
+
+/// The handle's writes: its row, then the updates of it the script
+/// asks for. Public so a test can count what the log records of them.
+pub const native_insert_sql = "INSERT INTO collections (id, name) VALUES (?1, ?2);";
+pub const native_insert_name = "native";
+pub const native_update_sql = "UPDATE collections SET name = ?2 WHERE id = ?1;";
+
+/// The text an update writes: one byte more than a parameter may be.
+const native_update_text = [_]u8{'b'} ** (tiger_web.app.Storage.WriteView.value_size_max + 1);
 
 /// What every dispatch carries when it has no text: the id and the
 /// body the simulated sidecar's handler dispatches, so that the two
@@ -113,10 +127,13 @@ const native_handler = struct {
             }
         }
         _ = ctx;
-        db.execute("INSERT INTO collections (id, name) VALUES (?1, ?2);", .{
-            @as(u128, native_run),
-            "native",
-        });
+        db.execute(native_insert_sql, .{ @as(u128, native_run), native_insert_name });
+        for (native_script.update_text_lens) |text_len| {
+            db.execute(native_update_sql, .{
+                @as(u128, native_run),
+                @as([]const u8, native_update_text[0..text_len]),
+            });
+        }
         return .{};
     }
 

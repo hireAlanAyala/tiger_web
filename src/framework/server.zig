@@ -2680,7 +2680,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // sidecar's handle goes through in `.handle_pending` and
             // `.execute_writes`, in the same order.
             const wal_op_before = if (server.wal) |wal| wal.op else 0;
-            var refused = server.native_dispatches_refused(msg.operation, &dispatches);
+            var refused = server.native_handle_refused(msg.operation, &write_view, &dispatches);
             if (refused == null and is_mutation) {
                 if (!server.append_writes_to_wal(msg.operation, sm.now, &write_view, &dispatches)) {
                     refused = .failed;
@@ -2743,6 +2743,79 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 } },
             );
             return true;
+        }
+
+        /// Null when what a native handle wrote and dispatched can be
+        /// committed; otherwise what its client is told, with a
+        /// warning. Its writes are within the limits (`WriteView`
+        /// refused the first that was not, and ran none after it); its
+        /// writes and dispatches together fit the body of its one log
+        /// entry, as a sidecar's do (`handle_answer_max`); and its
+        /// dispatches can be committed. The first two fail the request.
+        /// Checked after the handle returns and before anything is
+        /// appended, so the transaction is rolled back with nothing
+        /// logged.
+        fn native_handle_refused(
+            server: *const Server,
+            operation: App.Operation,
+            write_view: *const Storage.WriteView,
+            dispatches: *const fw_worker.DispatchScope,
+        ) ?CancelResponse {
+            const wal_body_max = @import("wal.zig").body_max;
+            assert(write_view.record_count <= proto_limits.writes_max);
+            assert(write_view.record_pos <= Storage.WriteView.writes_size_max);
+            if (write_view.refused) |refusal| {
+                native_write_refused_log(operation, write_view, refusal);
+                return .failed;
+            }
+            // A refused dispatch is told as itself: the length below
+            // lacks the calls that were not kept.
+            const body_size = write_view.record_pos + dispatches.len;
+            if (dispatches.refused == null and body_size > wal_body_max) {
+                log.mark.warn("handle refused: .{s}: its {d} writes ({d} bytes) and {d} " ++
+                    "dispatches ({d} bytes) come to {d} bytes, the limit is {d}", .{
+                    @tagName(operation),
+                    write_view.record_count,
+                    write_view.record_pos,
+                    dispatches.count,
+                    dispatches.len,
+                    body_size,
+                    wal_body_max,
+                });
+                return .failed;
+            }
+            return server.native_dispatches_refused(operation, dispatches);
+        }
+
+        fn native_write_refused_log(
+            operation: App.Operation,
+            write_view: *const Storage.WriteView,
+            refusal: Storage.WriteView.Refusal,
+        ) void {
+            assert(write_view.refused_write >= 1);
+            assert(write_view.refused_size > 0);
+            switch (refusal) {
+                .writes_too_many => log.mark.warn("handle refused: .{s}: write {d}: " ++
+                    "a handle makes at most {d} writes", .{
+                    @tagName(operation),
+                    write_view.refused_write,
+                    proto_limits.writes_max,
+                }),
+                .value_too_large => log.mark.warn("handle refused: .{s}: write {d}: " ++
+                    "a text or blob parameter of {d} bytes, the limit is {d}", .{
+                    @tagName(operation),
+                    write_view.refused_write,
+                    write_view.refused_size,
+                    Storage.WriteView.value_size_max,
+                }),
+                .writes_too_large => log.mark.warn("handle refused: .{s}: write {d}: " ++
+                    "the writes come to {d} bytes, the limit is {d}", .{
+                    @tagName(operation),
+                    write_view.refused_write,
+                    write_view.refused_size,
+                    Storage.WriteView.writes_size_max,
+                }),
+            }
         }
 
         /// Null when what a native handle dispatched can be committed;
@@ -2814,11 +2887,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(operation.is_mutation());
             assert(now >= 0);
             assert(dispatches.refused == null);
+            // Pair: `native_handle_refused` refused a handle over the
+            // limits, so the entry's body fits (`entry_prepare`).
+            assert(write_view.refused == null);
+            assert(write_view.record_pos + dispatches.len <= @import("wal.zig").body_max);
             const wal = server.wal orelse return true;
+            // A mutation's writes are recorded whenever there is a log.
+            const record_buf = write_view.record_buf.?;
             wal.prepare_writes(
                 operation,
                 now,
-                if (write_view.record_buf) |buf| buf[0..write_view.record_pos] else "",
+                record_buf[0..write_view.record_pos],
                 write_view.record_count,
                 dispatches.bytes(),
                 dispatches.count,

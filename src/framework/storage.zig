@@ -25,6 +25,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const proto = @import("protocol.zig");
+const wal = @import("wal.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
@@ -71,6 +72,20 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
 ///
 /// Nothing else about workers is in the database: what a dispatch is
 /// stays in the log (`decision-wal-dispatch-crash.md`).
+/// Why a native handle's write was not run (`WriteView.refused`).
+/// The first is the request's: that write and every later write of
+/// the handle are not run, and the server fails the request with
+/// nothing of it kept (`commit_handle` in `server.zig`).
+pub const WriteRefusal = enum {
+    /// One write past `protocol.writes_max`.
+    writes_too_many,
+    /// A text or blob parameter past `WriteView.value_size_max`.
+    value_too_large,
+    /// The writes, as the log records them, past
+    /// `WriteView.writes_size_max`.
+    writes_too_large,
+};
+
 pub const LogIdentity = struct {
     lineage: u128,
     marker_op: u64,
@@ -168,18 +183,80 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// The `storage` field is structurally public (Zig has no private
         /// fields), but handlers receive this as `db: anytype` — only the
         /// methods on WriteView are part of the contract.
+        ///
+        /// A handle's writes are held to the limits a sidecar's handle
+        /// answer is held to, whether or not they are recorded for the
+        /// log: a write over one is not run, nor is any later write of
+        /// the handle, and the server fails the request with nothing of
+        /// it kept (`refused`; `commit_handle` in `server.zig`). The
+        /// handler's call stays `void`, as `worker.<name>(...)` does.
         pub const WriteView = struct {
+            /// The most bytes of one text or blob parameter of a write.
+            /// What it bounds: the value as the log records it, whose
+            /// length is a u16 (`[tag][len u16 BE][bytes]`, the
+            /// protocol's value format); a longer one cannot be logged.
+            /// Why 65,535: that u16, which is also the one limit the
+            /// limits decision sets for a value, read or written
+            /// (`docs/plans/limits.md`). What a write over it gets: it
+            /// is not run, and the request fails with nothing of it
+            /// applied. Who checks: `execute`, before it runs the
+            /// write; a sidecar's write cannot carry more (the wire's
+            /// own u16). Not `protocol.cell_value_max`, which is still
+            /// the 4,096 of a value read: the step that raises that to
+            /// the one 65,535 limit folds this constant into it.
+            pub const value_size_max: usize = std.math.maxInt(u16);
+
+            /// The most parameters of one write. What it bounds: the
+            /// count the log records in one byte. Why 255: that byte,
+            /// the limits decision's number. What a write over it gets:
+            /// a compile error at the handler's call (`sql_checked`).
+            /// A sidecar's statements are held to it by the server in
+            /// the step that checks `prepare_raw`'s parameters.
+            pub const parameters_max: usize = std.math.maxInt(u8);
+
+            /// The most bytes a handle's writes take as the log records
+            /// them (`[sql_len u16 BE][sql][param_count u8][params]`
+            /// each). What it bounds: the writes section of the
+            /// handle's one log entry, whose body (writes and
+            /// dispatches together) is at most `wal.body_max`, as a
+            /// sidecar's is. Why this number: the writes alone cannot
+            /// be more than the body; the server checks them with the
+            /// dispatches after the handle has returned
+            /// (`native_handle_refused` in `server.zig`). It is checked
+            /// here as well so that a write the log could never hold is
+            /// not run, and so the record buffer (`init_recording`, of
+            /// this size) is never overrun. What a write over it gets:
+            /// it is not run, and the request fails. Who checks:
+            /// `execute`; `execute_raw` asserts it, the server's parser
+            /// having refused a sidecar's answer past the budget.
+            pub const writes_size_max: usize = wal.body_max;
+
+            pub const Refusal = WriteRefusal;
+
             storage: *Storage,
-            // WAL recording: if set, each execute() also records the SQL + params.
+            /// Where the writes are recorded for the log: null when the
+            /// handle's writes are not logged (a read, no log, tests).
             record_buf: ?[]u8 = null,
+            /// The bytes and the number of the writes that ran, as the
+            /// log records them. Counted whether or not they are
+            /// recorded: the limits hold either way.
             record_pos: usize = 0,
             record_count: u8 = 0,
+            /// The first write over a limit; null while there was none.
+            refused: ?WriteRefusal = null,
+            /// For the server's warning: which write was refused,
+            /// counted from 1, and its number that is over the limit:
+            /// its place, its parameter's bytes, or the bytes of the
+            /// writes with it.
+            refused_write: u8 = 0,
+            refused_size: usize = 0,
 
             pub fn init(storage: *Storage) WriteView {
                 return .{ .storage = storage };
             }
 
             pub fn init_recording(storage: *Storage, buf: []u8) WriteView {
+                assert(buf.len == writes_size_max);
                 return .{ .storage = storage, .record_buf = buf };
             }
 
@@ -187,91 +264,179 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             /// validated the data, the write must succeed. A failure here
             /// means the handler's precondition check was wrong.
             /// If recording is enabled, also records SQL + params for the WAL.
+            /// A write over a limit, or after one, is not run (`refused`).
             pub fn execute(self: *WriteView, comptime sql_str: [*:0]const u8, args: anytype) void {
+                const sql = comptime sql_checked(sql_str, @TypeOf(args));
+                if (self.refused != null) return;
+                const size = self.write_admit(sql.len, args) orelse return;
+                assert(size > 2 + sql.len);
+
                 const ok = self.storage.execute(sql_str, args);
                 assert(ok);
 
-                // Record for WAL if buffer is set.
                 if (self.record_buf) |buf| {
-                    const sql_slice = std.mem.sliceTo(sql_str, 0);
-                    var pos = self.record_pos;
-
-                    // sql: [u16 BE sql_len][sql_bytes]
-                    if (pos + 2 + sql_slice.len > buf.len) return; // overflow — skip recording
-                    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql_slice.len), .big);
-                    pos += 2;
-                    stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql_slice.len], sql_slice);
-                    pos += sql_slice.len;
-
-                    // params: [u8 param_count][params...]
-                    const fields = @typeInfo(@TypeOf(args)).@"struct".fields;
-                    if (pos >= buf.len) return;
-                    buf[pos] = @intCast(fields.len);
-                    pos += 1;
-
-                    // Serialize each param using the binary protocol format.
-                    inline for (fields) |field| {
-                        const val = @field(args, field.name);
-                        pos = record_param(buf, pos, val);
-                    }
-
-                    self.record_pos = pos;
-                    self.record_count += 1;
+                    record_write(buf[self.record_pos..][0..size], sql, args);
                 }
+                self.record_pos += size;
+                self.record_count += 1;
+                assert(self.record_pos <= writes_size_max);
+                assert(self.record_count <= proto.writes_max);
+            }
+
+            /// What the build can check of a write: a compile error at
+            /// the handler's call. The SQL, 1 to `protocol.sql_max`
+            /// bytes, as a sidecar's (`write_end` in `server.zig`), and
+            /// at most `parameters_max` parameters.
+            fn sql_checked(comptime sql_str: [*:0]const u8, comptime Args: type) []const u8 {
+                @setEvalBranchQuota(16 * proto.sql_max);
+                const sql = std.mem.sliceTo(sql_str, 0);
+                const parameters = @typeInfo(Args).@"struct".fields.len;
+                if (sql.len == 0) @compileError("db.execute: the SQL is empty");
+                if (sql.len > proto.sql_max) {
+                    @compileError(std.fmt.comptimePrint(
+                        "db.execute: the SQL is {d} bytes, the limit is {d}: {s}...",
+                        .{ sql.len, proto.sql_max, sql[0..64] },
+                    ));
+                }
+                if (parameters > parameters_max) {
+                    @compileError(std.fmt.comptimePrint(
+                        "db.execute: {d} parameters, the limit is {d}: {s}",
+                        .{ parameters, parameters_max, sql },
+                    ));
+                }
+                return sql;
+            }
+
+            /// The bytes the write takes as the log records it, when it
+            /// is within every limit; null, with `refused` set, when it
+            /// is not. The checks are in the order a sidecar's answer
+            /// is read: the count, each value, then the budget.
+            fn write_admit(self: *WriteView, comptime sql_len: usize, args: anytype) ?usize {
+                assert(self.refused == null);
+                assert(self.record_count <= proto.writes_max);
+                const write: u8 = self.record_count + 1;
+                if (self.record_count == proto.writes_max) {
+                    return self.refuse(.writes_too_many, write, write);
+                }
+                var size: usize = 2 + sql_len + 1;
+                inline for (@typeInfo(@TypeOf(args)).@"struct".fields) |field| {
+                    const value = @field(args, field.name);
+                    if (comptime is_text(@TypeOf(value))) {
+                        const text: []const u8 = value;
+                        if (text.len > value_size_max) {
+                            return self.refuse(.value_too_large, write, text.len);
+                        }
+                    }
+                    size += param_size(value);
+                }
+                if (self.record_pos + size > writes_size_max) {
+                    return self.refuse(.writes_too_large, write, self.record_pos + size);
+                }
+                return size;
+            }
+
+            fn refuse(self: *WriteView, refusal: WriteRefusal, write: u8, size: usize) ?usize {
+                assert(self.refused == null);
+                assert(write >= 1);
+                assert(write <= proto.writes_max + 1);
+                self.refused = refusal;
+                self.refused_write = write;
+                self.refused_size = size;
+                return null;
             }
 
             /// Execute a write statement from raw binary wire format (sidecar writes).
             /// Same as execute() but takes runtime SQL + binary params instead of
             /// comptime SQL + typed args. WAL recording is a memcpy — the wire
             /// format IS the recording format.
+            ///
+            /// Its one caller runs the writes of a sidecar's answer the
+            /// server's parser let through (`execute_parsed_writes`), so
+            /// the limits are asserted, not checked.
             pub fn execute_raw(
                 self: *WriteView,
                 sql: []const u8,
                 params_buf: []const u8,
                 param_count: u8,
             ) bool {
+                // Pair: `parse_writes_section_into_slot` refused an
+                // answer of more writes, of SQL empty or too long, or
+                // of more bytes than a handle answer, which a log
+                // entry's body holds (`handle_answer_max`).
+                assert(self.refused == null);
+                assert(self.record_count < proto.writes_max);
+                assert(sql.len > 0);
+                assert(sql.len <= proto.sql_max);
+                const size = 2 + sql.len + 1 + params_buf.len;
+                assert(self.record_pos + size <= writes_size_max);
+
                 if (!self.storage.execute_raw(sql, params_buf, param_count)) {
                     return false;
                 }
 
-                // Record for WAL if buffer is set. The sidecar's binary format
-                // matches the WAL recording format exactly — just memcpy.
+                // The sidecar's binary format matches the WAL recording
+                // format exactly — just memcpy.
                 if (self.record_buf) |buf| {
-                    var pos = self.record_pos;
-
-                    // sql: [u16 BE sql_len][sql_bytes]
-                    const entry_len = 2 + sql.len + 1 + params_buf.len;
-                    if (pos + entry_len > buf.len) return true; // overflow — skip recording
-                    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql.len), .big);
-                    pos += 2;
-                    stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
-                    pos += sql.len;
-
-                    // params: [u8 param_count][params...]
-                    buf[pos] = param_count;
-                    pos += 1;
-                    stdx.copy_disjoint(.exact, u8, buf[pos..][0..params_buf.len], params_buf);
-                    pos += params_buf.len;
-
-                    self.record_pos = pos;
-                    self.record_count += 1;
+                    const record = buf[self.record_pos..][0..size];
+                    std.mem.writeInt(u16, record[0..2], @intCast(sql.len), .big);
+                    stdx.copy_disjoint(.exact, u8, record[2..][0..sql.len], sql);
+                    record[2 + sql.len] = param_count;
+                    stdx.copy_disjoint(.exact, u8, record[3 + sql.len ..], params_buf);
                 }
-
+                self.record_pos += size;
+                self.record_count += 1;
                 return true;
             }
         };
 
+        /// Record one write into `record`, which is exactly the size
+        /// `write_admit` gave it: `[sql_len u16 BE][sql][param_count
+        /// u8][params]`, each parameter in the binary protocol format.
+        fn record_write(record: []u8, sql: []const u8, args: anytype) void {
+            const fields = @typeInfo(@TypeOf(args)).@"struct".fields;
+            comptime assert(fields.len <= WriteView.parameters_max);
+            assert(sql.len > 0);
+            assert(sql.len <= proto.sql_max);
+            std.mem.writeInt(u16, record[0..2], @intCast(sql.len), .big);
+            var pos: usize = 2;
+            stdx.copy_disjoint(.exact, u8, record[pos..][0..sql.len], sql);
+            pos += sql.len;
+            record[pos] = fields.len;
+            pos += 1;
+            inline for (fields) |field| {
+                pos = record_param(record, pos, @field(args, field.name));
+            }
+            assert(pos == record.len);
+        }
+
+        /// The bytes a parameter takes as the log records it. Pair:
+        /// `record_param` writes exactly these.
+        fn param_size(value: anytype) usize {
+            const T = @TypeOf(value);
+            if (T == u128) {
+                return 1 + 2 + 16;
+            } else if (T == bool) {
+                return 1 + 8;
+            } else if (comptime is_text(T)) {
+                const text: []const u8 = value;
+                return 1 + 2 + text.len;
+            } else if (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) {
+                return 1 + 8;
+            } else {
+                @compileError("unsupported parameter type: " ++ @typeName(T));
+            }
+        }
+
         /// Serialize a single param value into the WAL recording buffer.
         /// Same binary format as the sidecar protocol (protocol.zig TypeTag).
+        /// The room for it was counted (`param_size`), and a text's
+        /// length checked against `WriteView.value_size_max`.
         fn record_param(buf: []u8, pos_in: usize, val: anytype) usize {
             const T = @TypeOf(val);
             var pos = pos_in;
-            if (pos >= buf.len) return pos;
-
             if (T == u128) {
                 buf[pos] = 0x04; // blob
                 pos += 1;
-                if (pos + 2 + 16 > buf.len) return pos;
                 std.mem.writeInt(u16, buf[pos..][0..2], 16, .big);
                 pos += 2;
                 std.mem.writeInt(u128, buf[pos..][0..16], val, .big);
@@ -279,23 +444,12 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             } else if (T == bool) {
                 buf[pos] = 0x01; // integer
                 pos += 1;
-                if (pos + 8 > buf.len) return pos;
                 std.mem.writeInt(i64, buf[pos..][0..8], if (val) 1 else 0, .little);
                 pos += 8;
-            } else if (comptime is_byte_slice(T)) {
+            } else if (comptime is_text(T)) {
                 buf[pos] = 0x03; // text
                 pos += 1;
                 const slice: []const u8 = val;
-                if (pos + 2 + slice.len > buf.len) return pos;
-                std.mem.writeInt(u16, buf[pos..][0..2], @intCast(slice.len), .big);
-                pos += 2;
-                stdx.copy_disjoint(.exact, u8, buf[pos..][0..slice.len], slice);
-                pos += slice.len;
-            } else if (comptime is_string_literal(T)) {
-                buf[pos] = 0x03; // text
-                pos += 1;
-                const slice: []const u8 = val;
-                if (pos + 2 + slice.len > buf.len) return pos;
                 std.mem.writeInt(u16, buf[pos..][0..2], @intCast(slice.len), .big);
                 pos += 2;
                 stdx.copy_disjoint(.exact, u8, buf[pos..][0..slice.len], slice);
@@ -303,13 +457,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             } else if (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) {
                 buf[pos] = 0x01; // integer
                 pos += 1;
-                if (pos + 8 > buf.len) return pos;
                 std.mem.writeInt(i64, buf[pos..][0..8], @intCast(val), .little);
                 pos += 8;
             } else {
-                // Unknown type — skip.
-                buf[pos] = 0x05; // null
-                pos += 1;
+                @compileError("unsupported parameter type: " ++ @typeName(T));
             }
             return pos;
         }
@@ -1281,6 +1432,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return info.pointer.child == u8;
         }
 
+        /// A text parameter: a byte slice or a string literal.
+        fn is_text(comptime T: type) bool {
+            return is_byte_slice(T) or is_string_literal(T);
+        }
+
         // Type universe note: read_column's @compileError catch-all already
         // guarantees that any unsupported field type in a query(T, ...) result
         // struct fails at the call site. No separate comptime type list needed.
@@ -2029,8 +2185,10 @@ test "WriteView recording captures SQL and params" {
 
     try std.testing.expect(s.execute("CREATE TABLE rec_t (id INTEGER, name TEXT);", .{}));
 
-    var record_buf: [4096]u8 = undefined;
-    var wv = SqliteStorage.WriteView.init_recording(&s, &record_buf);
+    const record_buf = try std.testing.allocator.alloc(u8, SqliteStorage.WriteView.writes_size_max);
+    defer std.testing.allocator.free(record_buf);
+
+    var wv = SqliteStorage.WriteView.init_recording(&s, record_buf);
 
     s.begin();
     wv.execute("INSERT INTO rec_t VALUES (?1, ?2);", .{ @as(i64, 99), "TestName" });
@@ -2088,8 +2246,10 @@ test "WriteView recording multiple writes" {
 
     try std.testing.expect(s.execute("CREATE TABLE rec2_t (id INTEGER);", .{}));
 
-    var record_buf: [4096]u8 = undefined;
-    var wv = SqliteStorage.WriteView.init_recording(&s, &record_buf);
+    const record_buf = try std.testing.allocator.alloc(u8, SqliteStorage.WriteView.writes_size_max);
+    defer std.testing.allocator.free(record_buf);
+
+    var wv = SqliteStorage.WriteView.init_recording(&s, record_buf);
 
     s.begin();
     wv.execute("INSERT INTO rec2_t VALUES (?1);", .{@as(i64, 1)});
@@ -2113,15 +2273,82 @@ test "WriteView without recording works normally" {
     wv.execute("INSERT INTO norec_t VALUES (?1);", .{@as(i64, 42)});
     s.commit();
 
-    // No recording — record_buf is null, record_count is 0.
-    try std.testing.expectEqual(@as(u8, 0), wv.record_count);
-    try std.testing.expectEqual(@as(usize, 0), wv.record_pos);
+    // No recording, but the write is counted as the log would hold
+    // it: the limits hold either way.
+    try std.testing.expect(wv.record_buf == null);
+    try std.testing.expectEqual(@as(u8, 1), wv.record_count);
+    try std.testing.expectEqual(@as(usize, 2 + 32 + 1 + 9), wv.record_pos);
 
     // Write still executed.
     const Row = struct { id: i64 };
     const row = s.query(Row, "SELECT id FROM norec_t;", .{});
     try std.testing.expect(row != null);
     try std.testing.expectEqual(@as(i64, 42), row.?.id);
+}
+
+test "WriteView: limits hold without recording; the first refusal stops every later write" {
+    var s = try SqliteStorage.init(":memory:");
+    defer s.deinit();
+
+    try std.testing.expect(s.execute("CREATE TABLE lim_t (id INTEGER, name TEXT);", .{}));
+    const Count = struct { n: i64 };
+    const count_sql = "SELECT count(*) AS n FROM lim_t;";
+    const WriteView = SqliteStorage.WriteView;
+    const text = try std.testing.allocator.alloc(u8, WriteView.value_size_max + 1);
+    defer std.testing.allocator.free(text);
+
+    @memset(text, 'a');
+
+    // The 22nd write.
+    {
+        var wv = WriteView.init(&s);
+        s.begin();
+        for (0..proto.writes_max) |i| {
+            wv.execute("INSERT INTO lim_t VALUES (?1, ?2);", .{ @as(i64, @intCast(i)), "x" });
+        }
+        try std.testing.expect(wv.refused == null);
+        wv.execute("INSERT INTO lim_t VALUES (?1, ?2);", .{ @as(i64, 99), "x" });
+        try std.testing.expectEqual(WriteRefusal.writes_too_many, wv.refused.?);
+        try std.testing.expectEqual(@as(u8, proto.writes_max + 1), wv.refused_write);
+        try std.testing.expectEqual(@as(u8, proto.writes_max), wv.record_count);
+        try std.testing.expectEqual(@as(i64, proto.writes_max), s.query(Count, count_sql, .{}).?.n);
+        s.rollback();
+    }
+    // A text parameter one byte past the limit, then a write that fits:
+    // neither runs.
+    {
+        var wv = WriteView.init(&s);
+        s.begin();
+        wv.execute("INSERT INTO lim_t VALUES (?1, ?2);", .{ @as(i64, 1), @as([]const u8, text) });
+        try std.testing.expectEqual(WriteRefusal.value_too_large, wv.refused.?);
+        try std.testing.expectEqual(@as(u8, 1), wv.refused_write);
+        try std.testing.expectEqual(WriteView.value_size_max + 1, wv.refused_size);
+        wv.execute("INSERT INTO lim_t VALUES (?1, ?2);", .{ @as(i64, 2), "x" });
+        try std.testing.expectEqual(@as(u8, 0), wv.record_count);
+        try std.testing.expectEqual(@as(i64, 0), s.query(Count, count_sql, .{}).?.n);
+        s.rollback();
+    }
+    // Values at the limit, until the writes are past the budget.
+    {
+        var wv = WriteView.init(&s);
+        const value = text[0..WriteView.value_size_max];
+        const sql = "INSERT INTO lim_t VALUES (?1, ?2);";
+        const write_size = 2 + sql.len + 1 + 9 + 3 + value.len;
+        const writes_fit = WriteView.writes_size_max / write_size;
+        s.begin();
+        for (0..writes_fit + 1) |i| {
+            wv.execute(sql, .{ @as(i64, @intCast(i)), @as([]const u8, value) });
+        }
+        try std.testing.expectEqual(WriteRefusal.writes_too_large, wv.refused.?);
+        try std.testing.expectEqual(@as(u8, @intCast(writes_fit + 1)), wv.refused_write);
+        try std.testing.expectEqual((writes_fit + 1) * write_size, wv.refused_size);
+        try std.testing.expectEqual(writes_fit * write_size, wv.record_pos);
+        try std.testing.expectEqual(
+            @as(i64, @intCast(writes_fit)),
+            s.query(Count, count_sql, .{}).?.n,
+        );
+        s.rollback();
+    }
 }
 
 test "query_raw: mode all returns every row, bounded by the buffer" {

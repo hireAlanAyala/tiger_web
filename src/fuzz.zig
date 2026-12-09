@@ -41,6 +41,9 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     var dispatches_buf: [tiger_worker.section_max]u8 = undefined;
     var dispatches = tiger_worker.DispatchScope.init(&dispatches_buf);
     const result = handler.handler_execute(cache, msg, fw, &write_view, &dispatches);
+    // The shop's handlers keep to the write limits; the server's
+    // refusal of a handler that does not is tested in `sim_sidecar.zig`.
+    assert(write_view.refused == null);
     sm.commit_batch();
     return result.status;
 }

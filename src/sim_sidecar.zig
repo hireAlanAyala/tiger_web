@@ -5281,3 +5281,141 @@ test "native worker: when the log cannot be written, a Zig handle's dispatch sti
     try std.testing.expect(h.worker_lifecycle_settles());
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
 }
+
+// =====================================================================
+// A Zig handle's writes: held to the limits a sidecar's answer is
+// =====================================================================
+//
+// The native handle writes its row, then updates it once per entry of
+// `native_script.update_text_lens`. A refused handle must leave what
+// `native_refused` checks: the request failed, no row, no log entry,
+// no dispatch, and the next request served.
+
+const NativeWriteView = Storage.WriteView;
+
+/// The bytes the log records of the native handle's row:
+/// `[sql_len u16][sql][param_count u8]`, the id (a 19-byte blob) and
+/// the name (3 bytes and its text).
+const native_insert_size = 2 + native_project.native_insert_sql.len + 1 + 19 + 3 +
+    native_project.native_insert_name.len;
+
+/// The same of one update of it to `text_len` bytes of text.
+fn native_update_size(text_len: usize) usize {
+    return 2 + native_project.native_update_sql.len + 1 + 19 + 3 + text_len;
+}
+
+/// The bytes the log records of one dispatch of the native handle.
+const native_dispatch_size = 1 + worker_name.len + 2 + worker_dispatch_args.len;
+
+/// The length of the name of the row the last run wrote.
+fn native_row_name_len(h: *TestHarness) ?i64 {
+    const Row = struct { name_len: i64 };
+    const row = h.storage.query(
+        Row,
+        "SELECT length(name) AS name_len FROM collections WHERE id = ?1;",
+        .{@as(u128, native_project.native_run)},
+    ) orelse return null;
+    return row.name_len;
+}
+
+/// A native request within the limits: applied and logged, and the
+/// log read back by another process.
+fn native_applied(h: *TestHarness, name_len: usize, dispatch_count: u8) !void {
+    const op_before = h.wal.?.op;
+    const resp = try native_request(h);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(?i64, @intCast(name_len)), native_row_name_len(h));
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
+    try h.restart();
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
+}
+
+test "native writes: the 22nd write fails the request; at the limit all are applied" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    // The row and 21 updates of it.
+    const updates = [_]usize{1} ** protocol.writes_max;
+    native_script.update_text_lens = &updates;
+    try native_refused(&h, "a handle makes at most {d} writes", 500);
+
+    native_script.update_text_lens = updates[0 .. protocol.writes_max - 1];
+    try native_applied(&h, 1, 0);
+}
+
+test "native writes: a text parameter past 65,535 bytes fails the request; at it, applied" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    const over = [_]usize{NativeWriteView.value_size_max + 1};
+    native_script.update_text_lens = &over;
+    try native_refused(&h, "a text or blob parameter of {d} bytes", 500);
+
+    const at = [_]usize{NativeWriteView.value_size_max};
+    native_script.update_text_lens = &at;
+    try native_applied(&h, NativeWriteView.value_size_max, 0);
+}
+
+/// Updates whose records, with the row's, come to `writes_size` bytes:
+/// as many of the largest value as fit, and one of what is left.
+fn native_updates_sized(buf: *[4]usize, writes_size: usize) []const usize {
+    const full = NativeWriteView.value_size_max;
+    const writes_full = native_insert_size + 3 * native_update_size(full);
+    const last = writes_size - writes_full - native_update_size(0);
+    assert(last <= full);
+    buf.* = .{ full, full, full, last };
+    return buf;
+}
+
+test "native writes: writes past a log entry's body fail the request; at it, applied" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    var updates: [4]usize = undefined;
+    native_script.update_text_lens =
+        native_updates_sized(&updates, NativeWriteView.writes_size_max + 1);
+    try native_refused(&h, "the writes come to {d} bytes", 500);
+
+    native_script.update_text_lens =
+        native_updates_sized(&updates, NativeWriteView.writes_size_max);
+    try native_applied(&h, updates[3], 0);
+}
+
+test "native writes: writes that fit alone but not with the dispatches fail the request" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 1;
+
+    const writes_with_dispatch = NativeWriteView.writes_size_max - native_dispatch_size;
+    var updates: [4]usize = undefined;
+    native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch + 1);
+    try native_refused(&h, "bytes) come to {d} bytes", 500);
+
+    native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch);
+    try native_applied(&h, updates[3], 1);
+}
