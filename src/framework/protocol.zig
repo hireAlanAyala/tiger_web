@@ -100,20 +100,26 @@ comptime {
     // Route request worst case: tag(1) + method(1) + path(2+64K) + body(2+64K) < 131KB.
     assert(frame_max >= 1 + 1 + 2 + 0xFFFF + 2 + 0xFFFF);
 
-    // Handle response worst case: tag(1) + status(1) + write_count(1) +
-    // writes(writes_max × (sql_max + 1 + max_params_size)) + render_decls.
-    // writes_max(21) × (2 + sql_max(4096) + 1 + 16 × 9) ≈ 21 × 4243 ≈ 89KB.
-    const max_param_size = 1 + 8; // type_tag + i64 (largest fixed-size param)
-    const max_write_entry = 2 + sql_max + 1 + 16 * max_param_size;
-    const max_handle_response = 1 + 1 + 1 + writes_max * max_write_entry +
-        1 + queries_max * (1 + sql_max + 1 + 1);
-    assert(frame_max >= max_handle_response);
-
-    // WAL entry worst case: header + writes(writes_max × max_write_entry).
-    // Must fit in wal.entry_max (the server's scratch buffer).
+    // A log entry holds anything a handle RESULT can carry: its body
+    // is the RESULT's writes and dispatches, bytes of a frame of at
+    // most frame_max (`wal.body_max` says why).
     const wal = @import("wal.zig");
-    const max_wal_entry = @sizeOf(wal.EntryHeader) + writes_max * max_write_entry;
-    assert(wal.entry_max >= max_wal_entry);
+    assert(wal.body_max == frame_max);
+    assert(wal.entry_max == @sizeOf(wal.EntryHeader) + frame_max);
+    assert(wal.entry_max == 262_224);
+    // The header's `entry_len` is a u32.
+    assert(wal.entry_max <= std.math.maxInt(u32));
+
+    // The largest write section and dispatch section the protocol's
+    // counts allow, every parameter aside, fit in one body together:
+    // the limits leave room in the budget for parameters and the page.
+    const write_without_params_max = 2 + sql_max + 1;
+    const dispatch_max = 1 + worker_name_max + 2 + worker_args_max;
+    const writes_and_dispatches_max = writes_max * write_without_params_max +
+        dispatches_per_handle_max * dispatch_max;
+    assert(writes_and_dispatches_max < wal.body_max);
+    // A worker completion's body is a handle RESULT's, and a
+    // dead-dispatch entry has none: neither is larger.
 }
 
 // =====================================================================

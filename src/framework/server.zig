@@ -378,7 +378,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         wal_scratch: [@import("wal.zig").entry_max]u8 = undefined,
         /// Recording scratch — WriteView records SQL writes here during commit.
         /// Separate from wal_scratch to avoid aliasing in append_writes.
-        wal_record_scratch: [@import("wal.zig").entry_max]u8 = undefined,
+        /// It holds only writes, a part of a body: `wal.body_max`.
+        wal_record_scratch: [@import("wal.zig").body_max]u8 = undefined,
         /// What the native handle that is running dispatches
         /// (`worker.zig`). One buffer: a native handle runs to its end
         /// and is committed before the next begins.

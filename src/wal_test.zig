@@ -582,6 +582,122 @@ test "WAL dispatch recovery builds pending index" {
     }
 }
 
+/// Writes in the wire form, each one statement with one blob, that
+/// fill `buf` exactly. Returns how many.
+fn writes_filling(buf: []u8) u8 {
+    const sql = "INSERT INTO t VALUES (?1)";
+    const write_overhead = 2 + sql.len + 1 + 1 + 2; // sql_len, sql, param_count, tag, blob_len
+    var pos: usize = 0;
+    var count: u8 = 0;
+    while (pos < buf.len) : (count += 1) {
+        assert(buf.len - pos > write_overhead);
+        const blob_len: u16 = @intCast(@min(
+            std.math.maxInt(u16),
+            buf.len - pos - write_overhead,
+        ));
+        std.mem.writeInt(u16, buf[pos..][0..2], sql.len, .big);
+        pos += 2;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
+        pos += sql.len;
+        buf[pos] = 1; // one param
+        pos += 1;
+        buf[pos] = 0x04; // blob
+        pos += 1;
+        std.mem.writeInt(u16, buf[pos..][0..2], blob_len, .big);
+        pos += 2;
+        @memset(buf[pos..][0..blob_len], count +% 0xa5);
+        pos += blob_len;
+    }
+    assert(pos == buf.len);
+    return count;
+}
+
+test "WAL: an entry of the largest body round-trips, and is over the old 256 KiB" {
+    cleanup();
+    defer cleanup();
+
+    // The bound before it was derived: 256 KiB for the whole entry.
+    const entry_max_before = 256 * 1024;
+    const header_size = @sizeOf(wal_mod.EntryHeader);
+    comptime assert(wal_mod.entry_max > entry_max_before);
+
+    const dispatch = sample_dispatch("charge_payment", "{}");
+    // The largest body, writes and a dispatch; then an entry one byte
+    // over the old bound, writes only.
+    const body_sizes = [_]usize{ wal_mod.body_max, entry_max_before + 1 - header_size };
+    const body = try testing.allocator.alloc(u8, wal_mod.body_max);
+    defer testing.allocator.free(body);
+
+    const header_align = @alignOf(wal_mod.EntryHeader);
+    const scratch = try testing.allocator.alignedAlloc(u8, header_align, wal_mod.entry_max);
+    defer testing.allocator.free(scratch);
+
+    const written = try testing.allocator.alloc(u8, wal_mod.entry_max * body_sizes.len);
+    defer testing.allocator.free(written);
+
+    var written_len: usize = 0;
+
+    {
+        var wal = try Wal.init(test_path(), null, marker.identity());
+        defer wal.deinit();
+
+        for (body_sizes, 0..) |body_size, index| {
+            const dispatches = if (index == 0) dispatch.data[0..dispatch.len] else "";
+            const writes_size = body_size - dispatches.len;
+            const write_count = writes_filling(body[0..writes_size]);
+            wt.append_writes(
+                &wal,
+                &marker,
+                .create_order,
+                4000 + @as(i64, @intCast(index)),
+                body[0..writes_size],
+                write_count,
+                dispatches,
+                @intFromBool(dispatches.len > 0),
+                scratch,
+            );
+            const entry_len = header_size + body_size;
+            const hdr: *const wal_mod.EntryHeader = @ptrCast(@alignCast(scratch.ptr));
+            try testing.expectEqual(entry_len, hdr.entry_len);
+            try testing.expect(entry_len > entry_max_before);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                written[written_len..][0..entry_len],
+                scratch[0..entry_len],
+            );
+            written_len += entry_len;
+        }
+        try testing.expectEqual(wal_mod.entry_max, header_size + body_sizes[0]);
+        try testing.expectEqual(@as(u64, 3), wal.op);
+    }
+
+    // The next start reads both whole: neither is taken for a cut tail.
+    {
+        var pending = Wal.PendingIndex{};
+        var wal = try Wal.init(test_path(), &pending, marker.identity());
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u64, 3), wal.op);
+        try testing.expectEqual(@as(u8, 1), pending.pending_count());
+        const found = pending.find(.{ .op = 1, .index = 0 });
+        try testing.expect(found != null);
+        try testing.expectEqualSlices(u8, "charge_payment", found.?.name_slice());
+    }
+
+    // The file holds the entries byte for byte, after the root.
+    const file = try std.fs.cwd().openFile(test_path(), .{});
+    defer file.close();
+
+    const root_size = @sizeOf(Wal.RootEntry);
+    try testing.expectEqual(root_size + written_len, try file.getEndPos());
+    const read_back = try testing.allocator.alloc(u8, written_len);
+    defer testing.allocator.free(read_back);
+
+    try testing.expectEqual(written_len, try file.preadAll(read_back, root_size));
+    try testing.expectEqualSlices(u8, written[0..written_len], read_back);
+}
+
 test "WAL dispatch recovery skips a dispatch that names no worker" {
     cleanup();
     defer cleanup();

@@ -100,12 +100,44 @@ const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.wal));
 
-/// Maximum WAL entry size: header + worst-case SQL writes.
-/// Exported so the server can size its scratch buffer.
-/// The actual max depends on protocol constants — but since the WAL
-/// is in the framework (no protocol dependency), we use a fixed bound
-/// and the server asserts it's sufficient at comptime.
-pub const entry_max = 256 * 1024;
+/// The most bytes of an entry's body: what one handle wrote and
+/// dispatched, a sidecar's or a native handler's, and nothing else.
+///
+/// Why `frame_max`: a sidecar's writes and dispatches are logged as
+/// the bytes its RESULT frame carried. `WriteView.execute_raw` records
+/// each write in its wire form (`[sql_len u16][sql][param_count u8]
+/// [params]`, nothing added), and the dispatches are copied as they
+/// came, without their count byte. A RESULT is at most
+/// `protocol.frame_max` bytes: the shared-memory slot that holds it,
+/// where `shm_bus` refuses a longer one. At least 14 bytes of every
+/// RESULT are not logged (tag, request id, flag, status length,
+/// session action, write count), so the bound has 14 to spare. They
+/// are not subtracted: the protocol's layout has a 15th, the dispatch
+/// count, but the server's parser takes a frame that ends after its
+/// writes as one without dispatches, so the exact figure depends on
+/// a parse the handle budget (docs/plans/limits.md) is to change.
+/// A worker's completion is a RESULT of the same layout. A
+/// dead-dispatch entry has no body, the root entry 16 bytes.
+///
+/// A native handler is not yet held to it: its writes are recorded
+/// into `wal_record_scratch` (this size) and its dispatches add up to
+/// `worker.section_max`, so a native handle that records nearly all
+/// of it and dispatches too is over. The handle budget holds native
+/// handlers to the same bound.
+///
+/// What a body over it gets: the server stops. Entries are made only
+/// from handles within the budget, so a longer one is a bug, and
+/// `entry_prepare` asserts it fits the buffer (`wal_scratch`, of
+/// `entry_max`). Checked again where entries are read (`entry_read`,
+/// `replay.zig`): a length over `entry_max` is not an entry. The
+/// statements about it are asserted in `protocol.zig`.
+pub const body_max = protocol.frame_max;
+
+/// The most bytes of an entry: its header and the largest body,
+/// 80 + 262,144 = 262,224. It sizes the server's scratch buffer and
+/// every reader's. Nothing on disk records it: a larger bound reads
+/// every entry a smaller one wrote.
+pub const entry_max = @sizeOf(EntryHeader) + body_max;
 
 /// Entry flags — distinguishes normal mutations from completion/dead-dispatch entries.
 pub const EntryFlags = enum(u8) {
@@ -350,7 +382,7 @@ pub fn WalType(comptime Operation: type) type {
         pub const entry_format_version = format_version;
 
         /// Static recovery buffer — avoids heap allocation during init.
-        /// Sized to entry_max (256KB). Used only during recovery scan.
+        /// Sized to entry_max. Used only during recovery scan.
         var recovery_buffer: [entry_max]u8 align(@alignOf(EntryHeader)) = undefined;
 
         /// Recovery state returned by `recover` and `create_new`.
