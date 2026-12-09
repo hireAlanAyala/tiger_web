@@ -1,31 +1,13 @@
 // Binary row format serde — reads row sets from the framework, writes
-// params and SQL declarations back. One generic reader, one generic writer.
+// params and text back. One generic reader, one generic writer (the
+// statements around them are written by answer.ts).
 // No per-type codegen. Must agree exactly with protocol.zig and storage.zig.
 // Hand-written SDK. Correctness verified by cross-language tests (serde_test.ts).
 
-// --- Constants (match protocol.zig) ---
+// --- Constants and type tags: protocol.zig's, generated from the vectors ---
 
-export const frame_max = 256 * 1024;
-export const columns_max = 32;
-export const column_name_max = 128;
-export const cell_value_max = 4096;
-
-// --- Type tags (match protocol.zig TypeTag) ---
-
-export const TypeTag = {
-  integer: 0x01,
-  float: 0x02,
-  text: 0x03,
-  blob: 0x04,
-  null: 0x05,
-} as const;
-
-export const QueryMode = {
-  query: 0x00,
-  queryAll: 0x01,
-} as const;
-
-// Legacy MessageTag removed — was only used by old 3-RT dispatch.
+export { frame_max, columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.ts";
+import { columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.ts";
 
 // --- Row set reader (framework → sidecar) ---
 
@@ -259,123 +241,6 @@ export function writeTypedParam(buf: DataView, pos: number, val: unknown): numbe
   }
 
   throw new Error("unsupported param type: " + typeof val);
-}
-
-// --- SQL declaration writer (sidecar → framework) ---
-
-export interface SqlDeclaration {
-  key: string;
-  sql: string;
-  mode: "query" | "queryAll";
-  params: unknown[];
-}
-
-/**
- * Write SQL declarations (prefetch or render queries) into a binary buffer.
- * Returns the number of bytes written.
- *
- * Wire format:
- *   [u8 query_count]
- *   [queries: query_count x {
- *       u8 key_len, key_bytes,
- *       u16 sql_len, sql_bytes,
- *       u8 mode,
- *       u8 param_count,
- *       params: param_count x { u8 type_tag, typed_value }
- *   }]
- */
-export function writeSqlDeclarations(buf: DataView, offset: number, declarations: SqlDeclaration[]): number {
-  let pos = offset;
-
-  // Query count.
-  buf.setUint8(pos, declarations.length);
-  pos += 1;
-
-  for (const decl of declarations) {
-    // Key — u8 length.
-    const keyBytes = _encoder.encode(decl.key);
-    if (keyBytes.length > 0xFF) {
-      throw new Error("declaration key exceeds u8 max length: " + decl.key);
-    }
-    buf.setUint8(pos, keyBytes.length);
-    pos += 1;
-    new Uint8Array(buf.buffer, buf.byteOffset + pos, keyBytes.length).set(keyBytes);
-    pos += keyBytes.length;
-
-    // SQL — u16 length.
-    const sqlBytes = _encoder.encode(decl.sql);
-    if (sqlBytes.length > 0xFFFF) {
-      throw new Error("declaration SQL exceeds u16 max length: " + sqlBytes.length);
-    }
-    buf.setUint16(pos, sqlBytes.length, false);
-    pos += 2;
-    new Uint8Array(buf.buffer, buf.byteOffset + pos, sqlBytes.length).set(sqlBytes);
-    pos += sqlBytes.length;
-
-    // Mode.
-    buf.setUint8(pos, decl.mode === "queryAll" ? QueryMode.queryAll : QueryMode.query);
-    pos += 1;
-
-    // Params — u8 count.
-    if (decl.params.length > 0xFF) {
-      throw new Error("declaration params exceed u8 max count: " + decl.params.length);
-    }
-    buf.setUint8(pos, decl.params.length);
-    pos += 1;
-    const bytesWritten = writeParams(buf, pos, decl.params);
-    pos += bytesWritten;
-  }
-
-  return pos - offset;
-}
-
-// --- Write queue serializer (handle writes → framework) ---
-
-export interface WriteEntry {
-  sql: string;
-  params: unknown[];
-}
-
-/**
- * Write a handle's write queue into a binary buffer.
- * Returns the number of bytes written.
- *
- * Wire format:
- *   [u8 write_count]
- *   [writes: write_count x {
- *       u16 sql_len, sql_bytes,
- *       u8 param_count,
- *       params: param_count x { u8 type_tag, typed_value }
- *   }]
- */
-export function writeWriteQueue(buf: DataView, offset: number, writes: WriteEntry[]): number {
-  let pos = offset;
-
-  buf.setUint8(pos, writes.length);
-  pos += 1;
-
-  for (const entry of writes) {
-    // SQL — u16 length.
-    const sqlBytes = _encoder.encode(entry.sql);
-    if (sqlBytes.length > 0xFFFF) {
-      throw new Error("write SQL exceeds u16 max length: " + sqlBytes.length);
-    }
-    buf.setUint16(pos, sqlBytes.length, false);
-    pos += 2;
-    new Uint8Array(buf.buffer, buf.byteOffset + pos, sqlBytes.length).set(sqlBytes);
-    pos += sqlBytes.length;
-
-    // Params — u8 count.
-    if (entry.params.length > 0xFF) {
-      throw new Error("write params exceed u8 max count: " + entry.params.length);
-    }
-    buf.setUint8(pos, entry.params.length);
-    pos += 1;
-    const bytesWritten = writeParams(buf, pos, entry.params);
-    pos += bytesWritten;
-  }
-
-  return pos - offset;
 }
 
 // --- Frame IO helpers ---

@@ -1,0 +1,370 @@
+// The limits a handler can meet, as the sidecar holds them.
+//
+// The sidecar (createSidecar, src/sidecar.ts) is run in this process on
+// a region the test makes, as the server would, and given CALLs; the
+// test reads what it answers. A handler past a limit fails its request
+// with a reason that names the limit and the number, and from its own
+// line where it can: a write at `db.execute` or `ctx.write`, a query
+// where a prefetch declares it. Nothing is cut and nothing wraps: a
+// page that does not fit fails the request, rows that cannot be read
+// fail it before the handler runs.
+//
+// Linux only: the region is a file in /dev/shm.
+//
+// Run: npx tsx packages/ts/test/sidecar_limits_test.ts
+
+import net from "node:net";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
+import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
+import { buildCallFrame, frame_max, ResultFlag, sql_max, writes_max } from "../src/protocol_generated.ts";
+
+if (process.platform !== "linux") {
+  console.log("sidecar limits: skipped (the region is a file in /dev/shm, Linux only)");
+  process.exit(0);
+}
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (ok) {
+    console.log(`  ${name}: OK`);
+  } else {
+    failed++;
+    console.error(`  ${name}: FAILED ${detail}`);
+  }
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const id = "0123456789abcdef0123456789abcdef";
+const thisFile = "sidecar_limits_test.ts";
+
+// --- The handlers. What a handle saw, for the tests that ask whether it ran.
+let handleRan = false;
+let handleSaw: unknown = null;
+const insert = "INSERT INTO items (id, name) VALUES (?1, ?2)";
+const page = (bytes: number) => "x".repeat(bytes);
+const writesThen = (count: number, pageBytes: number) => ({
+  handle: (_ctx: any, db: any) => {
+    for (let i = 0; i < count; i++) db.execute(insert, id, `item ${i}`);
+    return "ok";
+  },
+  render: () => page(pageBytes),
+});
+
+// The room a page has in an answer with status "ok" and no writes or
+// dispatches: frame_max less the RESULT header (10), the status (2 + 2),
+// the session action, write count and dispatch count (1 each).
+const pageRoomNoWrites = frame_max - 10 - 4 - 3;
+
+const modules: Record<string, any> = {
+  ctx_writes_over: {
+    handle: (ctx: any) => {
+      for (let i = 0; i <= writes_max; i++) ctx.write([insert, id, `item ${i}`]);
+      return "ok";
+    },
+  },
+  db_writes_over: writesThen(writes_max + 1, 0),
+  db_writes_at_limit: writesThen(writes_max, 10),
+  sql_empty: { handle: (_ctx: any, db: any) => { db.execute(""); return "ok"; } },
+  sql_over: { handle: (_ctx: any, db: any) => { db.execute("x".repeat(sql_max + 1)); return "ok"; } },
+  // Under the limit in characters, over it in bytes: two bytes each.
+  sql_over_in_bytes: {
+    handle: (_ctx: any, db: any) => { db.execute("é".repeat(sql_max / 2 + 1)); return "ok"; },
+  },
+  ctx_sql_empty: { handle: (ctx: any) => { ctx.write([""]); return "ok"; } },
+  params_over: {
+    handle: (_ctx: any, db: any) => { db.execute(insert, ...new Array(256).fill(1)); return "ok"; },
+  },
+  ctx_params_over: {
+    handle: (ctx: any) => { ctx.write([insert, ...new Array(256).fill(1)]); return "ok"; },
+  },
+  params_at_limit: {
+    handle: (_ctx: any, db: any) => { db.execute(insert, ...new Array(255).fill(1)); return "ok"; },
+  },
+  page_fits: writesThen(0, pageRoomNoWrites),
+  page_over: writesThen(0, pageRoomNoWrites + 1),
+  page_over_with_write: writesThen(1, 300 * 1024),
+  rows: {
+    handle: (ctx: any) => { handleRan = true; handleSaw = ctx.prefetched; return "ok"; },
+    render: () => "rows",
+  },
+  route_body: {
+    route: (req: any) => ({ id, body: { s: "x".repeat(Number(req.params.n)) } }),
+  },
+  prefetch_sql_over: {
+    route: () => ({ id, body: {} }),
+    prefetch: (_msg: any, db: any) => ({ a: db.query("x".repeat(sql_max + 1)) }),
+  },
+  prefetch_params_over: {
+    route: () => ({ id, body: {} }),
+    prefetch: (_msg: any, db: any) => ({ a: db.query("SELECT 1", ...new Array(256).fill(1)) }),
+  },
+};
+
+const OperationValues: Record<string, number> = {};
+Object.keys(modules).forEach((name, index) => { OperationValues[name] = index + 1; });
+
+const registry: SidecarRegistry = {
+  modules,
+  routeTable: [
+    { method: "post", pattern: "/body/:n", operation: "route_body", query_params: [] },
+    { method: "post", pattern: "/sql", operation: "prefetch_sql_over", query_params: [] },
+    { method: "post", pattern: "/params", operation: "prefetch_params_over", query_params: [] },
+  ],
+  prefetchKeyMap: {
+    rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
+    prefetch_sql_over: [{ key: "a", mode: "query" }],
+    prefetch_params_over: [{ key: "a", mode: "query" }],
+  },
+  prefetchParams: {},
+  OperationValues,
+};
+
+// --- The region, as the server makes it: one slot of frame_max each way.
+const slotPair = HEADER_OFFSETS.SLOT_HEADER_SIZE + frame_max * 2;
+const regionSize = REGION_OFFSETS.REGION_HEADER_SIZE + slotPair;
+const shmName = `tiger-sdk-limits-test-${process.pid}`;
+const shmFile = `/dev/shm/${shmName}`;
+{
+  const header = Buffer.alloc(regionSize);
+  header.writeUInt16LE(1, REGION_OFFSETS.SLOT_COUNT);
+  header.writeUInt32LE(frame_max, REGION_OFFSETS.FRAME_MAX);
+  writeFileSync(shmFile, header);
+}
+const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string>)[process.arch];
+const addon = createRequire(import.meta.url)(`../native/dist/${arch}-linux/shm.node`);
+const region: Buffer = addon.mmapShm(`/${shmName}`, regionSize);
+const slot = REGION_OFFSETS.REGION_HEADER_SIZE;
+
+// The control socket: the sidecar names its process in READY, and runs
+// only the CALLs that name it.
+const socketPath = join(tmpdir(), `tiger-sdk-limits-test-${process.pid}.sock`);
+if (existsSync(socketPath)) unlinkSync(socketPath);
+const processId = await new Promise<bigint>((resolve) => {
+  const server = net.createServer((connection) => {
+    let received = Buffer.alloc(0);
+    connection.on("data", (data) => {
+      received = Buffer.concat([received, data]);
+      // [len:4 BE][crc:4][tag:1][version:2][checksum:4][process:8 BE]
+      if (received.length >= 8 + 15) resolve(received.readBigUInt64BE(8 + 7));
+    });
+  });
+  server.listen(socketPath, () => createSidecar(shmName, socketPath, registry));
+});
+
+let requestId = 100n;
+
+/** Give the sidecar a CALL and wait for its answer. */
+async function call(name: string, args: Uint8Array): Promise<{ flag: number; data: Uint8Array }> {
+  requestId += 1n;
+  const request = region.subarray(slot + HEADER_OFFSETS.SLOT_HEADER_SIZE);
+  const length = buildCallFrame(request, requestId, name, args);
+  region.writeUInt32LE(length, slot + HEADER_OFFSETS.REQUEST_LEN);
+  region.writeUInt32LE(crcFrame(length, request), slot + HEADER_OFFSETS.REQUEST_CRC);
+  region[slot + HEADER_OFFSETS.SLOT_STATE] = 1;
+  region.writeBigUInt64LE(processId, slot + HEADER_OFFSETS.OWNER);
+  const answered = region.readUInt32LE(slot + HEADER_OFFSETS.SIDECAR_SEQ);
+  const serverSeq = region.readUInt32LE(slot + HEADER_OFFSETS.SERVER_SEQ);
+  region.writeUInt32LE(serverSeq + 1, slot + HEADER_OFFSETS.SERVER_SEQ);
+  for (let i = 0; i < 2000; i++) {
+    if (region.readUInt32LE(slot + HEADER_OFFSETS.SIDECAR_SEQ) !== answered) break;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  if (region.readUInt32LE(slot + HEADER_OFFSETS.SIDECAR_SEQ) === answered) {
+    throw new Error(`no answer to ${name}`);
+  }
+  const responseLength = region.readUInt32LE(slot + HEADER_OFFSETS.RESPONSE_LEN);
+  const response = region.subarray(
+    slot + HEADER_OFFSETS.SLOT_HEADER_SIZE + frame_max,
+    slot + HEADER_OFFSETS.SLOT_HEADER_SIZE + frame_max + responseLength);
+  if (response.readBigUInt64BE(1) !== requestId) throw new Error(`answer to another request`);
+  return { flag: response[9], data: Uint8Array.from(response.subarray(10)) };
+}
+
+/** handle_render args: the route already ran (no route section). */
+function handleRenderArgs(operation: string, rowSetCount: number, rowSets: Uint8Array[]): Uint8Array {
+  const rows = Buffer.concat(rowSets);
+  const args = Buffer.alloc(2 + 16 + 2 + 2 + 2 + 1 + rows.length);
+  let pos = 0;
+  args.writeUInt16BE(OperationValues[operation], pos); pos += 2;
+  pos += 16; // id: zero
+  pos += 2 + 2 + 2; // route, params, body: none
+  args[pos] = rowSetCount; pos += 1;
+  rows.copy(args, pos);
+  return args;
+}
+
+/** A row set of one row: one column `n`, an integer. */
+function rowSetInteger(name: string, value: number): Buffer {
+  const set = Buffer.alloc(2 + 2 + name.length + 4 + 1 + 8);
+  let pos = set.writeUInt16BE(1, 0);
+  pos = set.writeUInt16BE(name.length, pos);
+  pos += set.write(name, pos);
+  pos = set.writeUInt32BE(1, pos);
+  set[pos] = 0x01; pos += 1;
+  set.writeBigInt64LE(BigInt(value), pos);
+  return set;
+}
+
+/** A row set of one row whose text is longer than a value may be. */
+function rowSetUnreadable(): Buffer {
+  const text = 5000;
+  const set = Buffer.alloc(2 + 2 + 1 + 4 + 1 + 2 + text, 0x61);
+  let pos = set.writeUInt16BE(1, 0);
+  pos = set.writeUInt16BE(1, pos);
+  pos += set.write("t", pos);
+  pos = set.writeUInt32BE(1, pos);
+  set[pos] = 0x03; pos += 1;
+  set.writeUInt16BE(text, pos);
+  return set;
+}
+
+/** route_prefetch args: [method:1][path_len:2 BE][path][body_len:2 BE][body]. */
+function routePrefetchArgs(path: string): Uint8Array {
+  const pathBytes = encoder.encode(path);
+  const args = Buffer.alloc(1 + 2 + pathBytes.length + 2);
+  args[0] = 2; // post
+  args.writeUInt16BE(pathBytes.length, 1);
+  args.set(pathBytes, 3);
+  return args;
+}
+
+async function handle(operation: string) {
+  return call("handle_render", handleRenderArgs(operation, 0, []));
+}
+
+function failure(answer: { flag: number; data: Uint8Array }): string {
+  return answer.flag === ResultFlag.failure ? decoder.decode(answer.data) : `(flag ${answer.flag})`;
+}
+
+/** The write count of a successful handle answer with status "ok". */
+function writeCount(answer: { flag: number; data: Uint8Array }): number {
+  return answer.flag === ResultFlag.success ? answer.data[2 + 2 + 1] : -1;
+}
+
+// --- Writes: at most writes_max, by either way of writing, counted at the call.
+{
+  const over = failure(await handle("ctx_writes_over"));
+  check("ctx.write: the 22nd write fails the request",
+    over.includes(`ctx.write: a handle makes at most ${writes_max} writes; this would be write 22`), over);
+  check("ctx.write: from the handler's own line", over.includes(thisFile), over);
+  const overDb = failure(await handle("db_writes_over"));
+  check("db.execute: the 22nd write fails the request",
+    overDb.includes(`db.execute: a handle makes at most ${writes_max} writes; this would be write 22`),
+    overDb);
+  check("db.execute: from the handler's own line", overDb.includes(thisFile), overDb);
+  const atLimit = await handle("db_writes_at_limit");
+  check("21 writes are answered, and counted 21", writeCount(atLimit) === writes_max,
+    `flag ${atLimit.flag}, count ${writeCount(atLimit)}`);
+}
+
+// --- SQL: 1 to sql_max bytes, at the call.
+{
+  const empty = failure(await handle("sql_empty"));
+  check("empty SQL fails the request",
+    empty.includes(`db.execute: the SQL is 0 bytes; it is 1 to ${sql_max}`), empty);
+  const ctxEmpty = failure(await handle("ctx_sql_empty"));
+  check("empty SQL by ctx.write too",
+    ctxEmpty.includes(`ctx.write: the SQL is 0 bytes; it is 1 to ${sql_max}`), ctxEmpty);
+  const over = failure(await handle("sql_over"));
+  check("SQL over the limit fails the request",
+    over.includes(`db.execute: the SQL is ${sql_max + 1} bytes; it is 1 to ${sql_max}`), over);
+  check("from the handler's own line", over.includes(thisFile), over);
+  const overBytes = failure(await handle("sql_over_in_bytes"));
+  check("SQL is measured in bytes, not characters",
+    overBytes.includes(`the SQL is ${sql_max + 2} bytes`), overBytes);
+}
+
+// --- Parameters: at most 255, before their count is a byte.
+{
+  const over = failure(await handle("params_over"));
+  check("256 parameters fail the request",
+    over.includes("db.execute: 256 parameters; the most is 255"), over);
+  const ctxOver = failure(await handle("ctx_params_over"));
+  check("256 parameters by ctx.write too",
+    ctxOver.includes("ctx.write: 256 parameters; the most is 255"), ctxOver);
+  const atLimit = await handle("params_at_limit");
+  const sqlLength = new DataView(atLimit.data.buffer).getUint16(2 + 2 + 2, false);
+  const countAt = 2 + 2 + 2 + 2 + sqlLength;
+  check("255 parameters are answered, and counted 255",
+    atLimit.flag === ResultFlag.success && atLimit.data[countAt] === 255,
+    `flag ${atLimit.flag}, count ${atLimit.data[countAt]}`);
+}
+
+// --- The page: whole, or the request fails.
+{
+  const fits = await handle("page_fits");
+  check("a page that fills the answer exactly is sent whole",
+    fits.flag === ResultFlag.success && fits.data.length === frame_max - 10,
+    `flag ${fits.flag}, ${fits.data.length} bytes`);
+  const over = failure(await handle("page_over"));
+  check("a page one byte over fails the request, with its size and the room",
+    over.includes(`[render] .page_over: the page is ${pageRoomNoWrites + 1} bytes, and the ` +
+      `answer has room for ${pageRoomNoWrites} after its writes and dispatches`), over);
+  const withWrite = failure(await handle("page_over_with_write"));
+  check("with writes, the request fails all the same (no write is sent)",
+    withWrite.includes(`[render] .page_over_with_write: the page is ${300 * 1024} bytes`), withWrite);
+}
+
+// --- Rows: every row set read, or the handler does not run.
+{
+  handleRan = false;
+  const fine = await call("handle_render",
+    handleRenderArgs("rows", 2, [rowSetInteger("n", 7), rowSetInteger("n", 8)]));
+  check("rows that can be read reach the handler",
+    fine.flag === ResultFlag.success && JSON.stringify(handleSaw) === '{"a":{"n":7},"b":[{"n":8}]}',
+    JSON.stringify(handleSaw));
+
+  handleRan = false;
+  const unreadable = failure(await call("handle_render",
+    handleRenderArgs("rows", 2, [rowSetInteger("n", 7), rowSetUnreadable()])));
+  check("a row set that cannot be read fails the request",
+    unreadable.includes('.rows: the rows of "b" (row set 2 of 2) could not be read'), unreadable);
+  check("and the handler does not run", handleRan === false);
+
+  handleRan = false;
+  const missing = failure(await call("handle_render",
+    handleRenderArgs("rows", 1, [rowSetInteger("n", 7)])));
+  check("row sets missing fail the request",
+    missing.includes(".rows: the server sent 1 row sets for the 2 queries of its prefetch"), missing);
+  check("and the handler does not run", handleRan === false);
+}
+
+// --- The route body: its length is two bytes, and is never wrapped.
+{
+  const max = 0xFFFF;
+  // {"s":"<n>"} is the n characters and 8 more.
+  const fits = await call("route_prefetch", routePrefetchArgs(`/body/${max - 8}`));
+  const fitsLength = fits.flag === ResultFlag.success
+    ? new DataView(fits.data.buffer).getUint16(2 + 16, false) : -1;
+  check("a body of 65535 bytes is sent, with its length", fitsLength === max, `${fitsLength}`);
+  const over = failure(await call("route_prefetch", routePrefetchArgs(`/body/${max - 7}`)));
+  check("a body of 65536 bytes fails the request",
+    over.includes("[route] .route_body: route returned a body of 65536 bytes of JSON; the most is 65535"),
+    over);
+}
+
+// --- A prefetch's queries: checked where they are declared.
+{
+  const sql = failure(await call("route_prefetch", routePrefetchArgs("/sql")));
+  check("prefetch SQL over the limit fails the request",
+    sql.includes(`[prefetch] .prefetch_sql_over: db.query: the SQL is ${sql_max + 1} bytes; ` +
+      `it is 1 to ${sql_max}`), sql);
+  check("from the prefetch's own line", sql.includes(thisFile), sql);
+  const params = failure(await call("route_prefetch", routePrefetchArgs("/params")));
+  check("256 prefetch parameters fail the request",
+    params.includes("db.query: 256 parameters; the most is 255"), params);
+}
+
+unlinkSync(shmFile);
+unlinkSync(socketPath);
+if (failed > 0) {
+  console.error(`\n${failed} sidecar limit test(s) failed.`);
+  process.exit(1);
+}
+console.log("\nAll sidecar limit tests passed.");
+process.exit(0);

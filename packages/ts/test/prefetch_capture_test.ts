@@ -162,6 +162,35 @@ const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target
     refusal(many(capture_queries_max + 1), expected).includes("more than"));
 }
 
+// --- A query over the server's limits for a statement is refused where
+// it is declared: the error's stack starts at the prefetch's own line.
+{
+  const declaring = (sql: string, params: unknown[]) => (_m: any, db: any) =>
+    ({ a: db.query(sql, ...params) });
+  check("empty SQL is refused",
+    refusal(declaring("", []), one) === "db.query: the SQL is 0 bytes; it is 1 to 4096");
+  check("SQL over the limit is refused",
+    refusal(declaring("S".repeat(4097), []), one) ===
+      "db.query: the SQL is 4097 bytes; it is 1 to 4096");
+  check("SQL at the limit is learned",
+    capturePrefetch(declaring("S".repeat(4096), []), msg, one).queries.length === 1);
+  check("256 parameters are refused",
+    refusal(declaring("S", new Array(256).fill(1)), one) ===
+      "db.query: 256 parameters; the most is 255");
+  check("255 parameters are learned",
+    capturePrefetch(declaring("S", new Array(255).fill(1)), msg, one)
+      .queries[0].params.length === 255);
+  let stack = "";
+  try {
+    capturePrefetch((_m: any, db: any) => ({ a: db.queryAll("") }), msg,
+      [{ key: "a", mode: "queryAll" }]);
+  } catch (e) {
+    stack = String((e as Error).stack);
+  }
+  check("the refusal's stack starts at the prefetch",
+    (stack.split("\n")[1] ?? "").includes("prefetch_capture_test.ts"), stack);
+}
+
 if (failed > 0) {
   console.error(`\n${failed} prefetch capture test(s) failed.`);
   process.exit(1);

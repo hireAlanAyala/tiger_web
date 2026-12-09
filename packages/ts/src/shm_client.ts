@@ -39,10 +39,26 @@ const SLOT_HEADER_SIZE = 64;
  * Shared by the request loop (here) and the worker loop (sidecar.ts). */
 export const idle_after_ms = 10;
 
+/**
+ * An answer, checked before the native poll writes it to a slot of
+ * `slotDataSize` bytes. The sidecar builds every answer in a buffer of
+ * the slot's size, so a longer one is a bug of this SDK: thrown, and
+ * the poll stops with it (the native poll would refuse it too, and
+ * write nothing).
+ */
+export function answerChecked(answer: Uint8Array, slotDataSize: number): Uint8Array {
+  if (answer.length > slotDataSize) {
+    throw new Error(
+      `[shm] an answer of ${answer.length} bytes for a slot of ${slotDataSize}: not written`);
+  }
+  return answer;
+}
+
 export class ShmClient {
   private buf: Buffer;
   private slotCount: number;
-  private slotDataSize: number;
+  /** The bytes a slot holds for a CALL, and for its answer. */
+  readonly slotDataSize: number;
   private slotPairSize: number;
   private lastSeenSeqs: Uint32Array;
   private processId: bigint;
@@ -81,7 +97,9 @@ export class ShmClient {
   }
 
   setDispatchHandler(handler: (slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) {
-    this.onDispatch = handler;
+    const slotDataSize = this.slotDataSize;
+    this.onDispatch = (slotIndex, funcIndex, requestId, args) =>
+      answerChecked(handler(slotIndex, funcIndex, requestId, args), slotDataSize);
   }
 
   // Native poll+dispatch+respond — all in C. JS only runs the handler.

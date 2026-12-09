@@ -1,0 +1,249 @@
+// What the sidecar answers a CALL with, built from what a handler's
+// code produced: the route result and queries of a two-trip prefetch,
+// and the status, writes, dispatches and page of a handle. Also the
+// rows a handle_render CALL carries, read for `handle` and `render`.
+//
+// Every limit a developer can meet is checked where their code made
+// the thing that meets it: a write at `db.execute`, a query at
+// `db.query` in a prefetch, a dispatch at `worker.<name>` (worker.ts).
+// The error is thrown from that call, so its stack points at their
+// line. The server checks the same limits again
+// (src/framework/server.zig). The encoders here assert what was
+// checked at the call, and refuse what can only be known once it is
+// encoded: a page, or a whole answer, that does not fit. Nothing is
+// cut and nothing wraps: what does not fit fails the request.
+
+import {
+  frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
+} from "./protocol_generated.ts";
+import { readRowSet, writeParams, writeText16 } from "./serde.ts";
+import { assert } from "./types.ts";
+import type { Dispatch } from "./worker.ts";
+import type { CapturedQuery } from "./prefetch_capture.ts";
+
+const encoder = new TextEncoder();
+
+/// Parameters of one statement: a write, a prefetch query, a worker's
+/// query. The wire carries their count in one byte (the server reads
+/// it as a `u8`), so 255 is the most it can say; SQLite's own limit
+/// (32,766) is far above it. One more is refused at the call that
+/// made the statement: narrowed, 256 parameters would be sent as 0.
+/// Checked by this SDK only: the server cannot see past the byte.
+export const params_max = 0xFF;
+
+/// The longest body `route` may return, in bytes of JSON: the route
+/// result carries its length in two bytes. The server's own limit for
+/// a body (`App.body_max`) is lower, and it refuses a longer one.
+export const route_body_max = 0xFFFF;
+
+/// The longest name a prefetch query is returned under, in bytes: its
+/// length is one byte in the route result.
+export const prefetch_key_max = 0xFF;
+
+/// What is wrong with a statement, for the server's limits, or null.
+/// `sql` is the statement as it is sent.
+export function statementRefusal(sql: string, paramCount: number): string | null {
+  const bytes = Buffer.byteLength(sql, "utf8");
+  if (bytes === 0 || bytes > sql_max) return `the SQL is ${bytes} bytes; it is 1 to ${sql_max}`;
+  if (paramCount > params_max) return `${paramCount} parameters; the most is ${params_max}`;
+  return null;
+}
+
+/// `error`, with its stack starting at whoever called `call`: the
+/// developer's line, not the SDK's.
+export function thrownAt<E extends Error>(error: E, call: Function): E {
+  Error.captureStackTrace?.(error, call);
+  return error;
+}
+
+/// One write a handle made: `db.execute(sql, ...params)`.
+export interface Write {
+  sql: string;
+  params: unknown[];
+}
+
+/// Record a write of a handle, or refuse it: more than `writes_max`
+/// writes, SQL that is empty or over `sql_max`, more than `params_max`
+/// parameters. `call` names the call in the error ("db.execute") and
+/// is the function the developer called, left off the error's stack.
+export function writeRecord(
+  writes: Write[], name: string, call: Function, sql: unknown, params: unknown[],
+): void {
+  if (writes.length >= writes_max) {
+    throw thrownAt(new Error(
+      `${name}: a handle makes at most ${writes_max} writes; this would be write ` +
+      `${writes.length + 1}. Do the rest in a worker.`), call);
+  }
+  const text = String(sql);
+  const refusal = statementRefusal(text, params.length);
+  if (refusal !== null) throw thrownAt(new Error(`${name}: ${refusal}`), call);
+  writes.push({ sql: text, params });
+}
+
+/// Write a handle's answer at `start` in `buf`:
+///   [status_len:2 BE][status][session:1][write_count:1][writes...]
+///   [dispatch_count:1][dispatches...][page]
+/// and return where it ends. Throws, failing the request, when the
+/// page or the whole answer does not fit `buf`.
+export function handleAnswerEncode(
+  buf: Uint8Array, dv: DataView, start: number, operation: string,
+  status: string, sessionAction: number, writes: Write[], dispatches: Dispatch[], page: string,
+): number {
+  assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
+  assert(dv.buffer === buf.buffer, "dv is a view of buf");
+  assert(dv.byteOffset === buf.byteOffset, "dv is a view of buf");
+  // Checked at the call (writeRecord, worker.ts).
+  assert(writes.length <= writes_max, "writes are counted where they are made");
+  assert(dispatches.length <= dispatches_per_handle_max, "dispatches are counted where made");
+  let pos = start;
+  try {
+    pos = writeText16(dv, pos, status, "status");
+    dv.setUint8(pos, sessionAction); pos += 1;
+    dv.setUint8(pos, writes.length); pos += 1;
+    for (const write of writes) {
+      pos = statementEncode(dv, pos, write.sql, write.params, "write SQL");
+    }
+    dv.setUint8(pos, dispatches.length); pos += 1;
+    for (const dispatch of dispatches) {
+      const argsLength = dispatch.id.length + dispatch.body.length;
+      assert(dispatch.name.length >= 1, "a worker has a name");
+      assert(dispatch.name.length <= worker_name_max, "a worker's name is checked when called");
+      assert(argsLength <= worker_args_max, "a worker's body is checked when called");
+      dv.setUint8(pos, dispatch.name.length); pos += 1;
+      buf.set(dispatch.name, pos); pos += dispatch.name.length;
+      dv.setUint16(pos, argsLength, false); pos += 2;
+      buf.set(dispatch.id, pos); pos += dispatch.id.length;
+      buf.set(dispatch.body, pos); pos += dispatch.body.length;
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    throw new Error(
+      `[handle] .${operation}: its writes and dispatches are more than the ` +
+      `${buf.length - start} bytes an answer has room for`);
+  }
+
+  // The page, encoded where it goes. `read` short of the page's length
+  // is a page that did not fit what is left.
+  const room = buf.length - pos;
+  const { read, written } = encoder.encodeInto(page, buf.subarray(pos));
+  if (read < page.length) {
+    throw new Error(
+      `[render] .${operation}: the page is ${Buffer.byteLength(page, "utf8")} bytes, and ` +
+      `the answer has room for ${room} after its writes and dispatches`);
+  }
+  return pos + written;
+}
+
+/// Write a two-trip route result in `buf` from its start:
+///   [operation:2 BE][id:16 LE][body_len:2 BE][body_json]
+///   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
+///   [key_count:1][keys: [key_len:1][key][mode:1]...]
+/// and return its length. Throws, failing the request, when the body or
+/// a name is longer than its length can say, or the whole does not fit.
+export function routeAnswerEncode(
+  buf: Uint8Array, dv: DataView, operation: string, operationValue: number, idHex: string,
+  bodyJson: Uint8Array, queries: CapturedQuery[], keys: string[],
+): number {
+  assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
+  assert(dv.buffer === buf.buffer, "dv is a view of buf");
+  assert(dv.byteOffset === buf.byteOffset, "dv is a view of buf");
+  // Checked when they were declared (prefetch_capture.ts).
+  assert(queries.length === keys.length, "every query is returned under a name");
+  assert(queries.length <= 0xFF, "the queries of a prefetch are counted where declared");
+  if (bodyJson.length > route_body_max) {
+    throw new Error(
+      `[route] .${operation}: route returned a body of ${bodyJson.length} bytes of JSON; ` +
+      `the most is ${route_body_max}`);
+  }
+  let pos = 0;
+  try {
+    dv.setUint16(pos, operationValue, false); pos += 2;
+    for (let i = 0; i < 16; i++) {
+      dv.setUint8(pos + i, parseInt(idHex.substr((15 - i) * 2, 2), 16));
+    }
+    pos += 16;
+    dv.setUint16(pos, bodyJson.length, false); pos += 2;
+    buf.set(bodyJson, pos); pos += bodyJson.length;
+
+    dv.setUint8(pos, queries.length); pos += 1;
+    for (const query of queries) {
+      dv.setUint8(pos, query.mode === "query" ? 0x00 : 0x01); pos += 1;
+      pos = statementEncode(dv, pos, query.sql, query.params, "prefetch SQL");
+    }
+    dv.setUint8(pos, keys.length); pos += 1;
+    for (let i = 0; i < keys.length; i++) {
+      const keyBytes = encoder.encode(keys[i]);
+      if (keyBytes.length > prefetch_key_max) {
+        throw new Error(
+          `[prefetch] .${operation}: a query is returned under a name of ` +
+          `${keyBytes.length} bytes; the most is ${prefetch_key_max}`);
+      }
+      dv.setUint8(pos, keyBytes.length); pos += 1;
+      buf.set(keyBytes, pos); pos += keyBytes.length;
+      dv.setUint8(pos, queries[i].mode === "query" ? 0x00 : 0x01); pos += 1;
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    throw new Error(
+      `[prefetch] .${operation}: the route result and its queries are more than the ` +
+      `${buf.length} bytes an answer has room for`);
+  }
+  return pos;
+}
+
+/// [sql_len:2 BE][sql][param_count:1][params...] at `pos`; returns the
+/// position after it. The statement was checked when it was made.
+function statementEncode(
+  dv: DataView, pos: number, sql: string, params: unknown[], what: string,
+): number {
+  assert(params.length <= params_max, "parameters are counted where the statement is made");
+  const sqlStart = pos + 2;
+  pos = writeText16(dv, pos, sql, what);
+  assert(pos - sqlStart >= 1, "SQL is checked where the statement is made");
+  assert(pos - sqlStart <= sql_max, "SQL is checked where the statement is made");
+  dv.setUint8(pos, params.length); pos += 1;
+  return pos + writeParams(dv, pos, params);
+}
+
+/// What a key of a prefetch names, and whether it is one row or all.
+export interface PrefetchedKey {
+  key: string;
+  mode: "query" | "queryAll";
+}
+
+/// The rows a handle_render CALL carries, from `pos` in `args`:
+///   [row_set_count:1][row_sets...]
+/// named by `keys` (the build's list for the operation). Throws,
+/// failing the request, when they are not one row set for each key,
+/// or one cannot be read: a handler given some of its rows would take
+/// the missing ones for rows that do not exist, and may write on that.
+export function prefetchedRead(
+  args: Uint8Array, pos: number, operation: string, keys: PrefetchedKey[],
+): Record<string, unknown> {
+  if (pos >= args.length) {
+    throw new Error(`.${operation}: the CALL ends before its row sets (${args.length} bytes)`);
+  }
+  const count = args[pos]; pos += 1;
+  if (count !== keys.length) {
+    throw new Error(
+      `.${operation}: the server sent ${count} row sets for the ${keys.length} queries ` +
+      `of its prefetch`);
+  }
+  const prefetched: Record<string, unknown> = {};
+  for (let i = 0; i < count; i++) {
+    const info = keys[i];
+    let rows: Record<string, unknown>[];
+    try {
+      const dv = new DataView(args.buffer, args.byteOffset + pos, args.byteLength - pos);
+      const read = readRowSet(dv, 0);
+      rows = read.result.rows;
+      pos += read.offset;
+    } catch (e: any) {
+      throw new Error(
+        `.${operation}: the rows of "${info.key}" (row set ${i + 1} of ${count}) could ` +
+        `not be read: ${e?.message ?? e}`);
+    }
+    prefetched[info.key] = info.mode === "query" ? (rows.length > 0 ? rows[0] : null) : rows;
+  }
+  return prefetched;
+}

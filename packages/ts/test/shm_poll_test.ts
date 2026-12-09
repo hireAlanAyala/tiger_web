@@ -11,6 +11,7 @@
 import { createRequire } from "node:module";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import { buildCallFrame } from "../src/protocol_generated.ts";
+import { answerChecked } from "../src/shm_client.ts";
 
 const require_ = createRequire(import.meta.url);
 const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string>)[process.arch];
@@ -110,6 +111,55 @@ function poll(region: Buffer, lastSeqs: Uint32Array, processId: bigint): bigint[
     threw = true;
   }
   check("the id 0 is refused, not matched against empty slots", threw);
+}
+
+// --- A result longer than the slot is refused, and nothing of it written.
+{
+  const region = Buffer.alloc(regionSize);
+  callWrite(region, 0, mine, 30n);
+  const header = slotHeader(0);
+  let thrown = "";
+  try {
+    addon.pollDispatch(
+      region, slotCount, slotPair, REGION_OFFSETS.REGION_HEADER_SIZE, frameMax,
+      new Uint32Array(slotCount), () => new Uint8Array(frameMax + 1).fill(0x11), mine,
+    );
+  } catch (e) {
+    thrown = String((e as Error).message);
+  }
+  check("the poll throws", thrown.includes(`a result of ${frameMax + 1} bytes for a slot of ${frameMax}`),
+    thrown);
+  check("no length is published", region.readUInt32LE(header + HEADER_OFFSETS.RESPONSE_LEN) === 0);
+  check("nor a checksum", region.readUInt32LE(header + HEADER_OFFSETS.RESPONSE_CRC) === 0);
+  check("nor an answer", region.readUInt32LE(header + HEADER_OFFSETS.SIDECAR_SEQ) === 0);
+  check("the slot's response area is untouched",
+    region.subarray(header + HEADER_OFFSETS.SLOT_HEADER_SIZE + frameMax, header + slotPair)
+      .every((byte) => byte === 0));
+
+  // A result that fills the slot exactly is written.
+  const full = Buffer.alloc(regionSize);
+  callWrite(full, 0, mine, 31n);
+  addon.pollDispatch(
+    full, slotCount, slotPair, REGION_OFFSETS.REGION_HEADER_SIZE, frameMax,
+    new Uint32Array(slotCount), () => new Uint8Array(frameMax).fill(0x11), mine,
+  );
+  check("a result of the slot's size is written",
+    full.readUInt32LE(header + HEADER_OFFSETS.RESPONSE_LEN) === frameMax &&
+      full.readUInt32LE(header + HEADER_OFFSETS.SIDECAR_SEQ) === 1);
+}
+
+// --- The sidecar's side: it never hands the poll such a result.
+{
+  let thrown = "";
+  try {
+    answerChecked(new Uint8Array(frameMax + 1), frameMax);
+  } catch (e) {
+    thrown = String((e as Error).message);
+  }
+  check("an answer longer than the slot is thrown before the poll sees it",
+    thrown.includes(`an answer of ${frameMax + 1} bytes for a slot of ${frameMax}`), thrown);
+  const fits = new Uint8Array(frameMax);
+  check("an answer of the slot's size is passed on", answerChecked(fits, frameMax) === fits);
 }
 
 if (failed > 0) {

@@ -284,7 +284,9 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
     napi_get_global(env, &global);
 
     napi_status status = napi_call_function(env, global, callback, 4, js_args, &js_result);
-    if (status != napi_ok) continue;
+    // The callback threw: its exception is pending, and goes to whoever
+    // called the poll. The slot is left unanswered.
+    if (status != napi_ok) return NULL;
 
     // Get result buffer from JS.
     void *result_data;
@@ -301,11 +303,21 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
       napi_get_buffer_info(env, js_result, &result_data, &result_len);
     }
 
+    // A result longer than the slot is refused whole: nothing of it is
+    // written, no length is published, and the slot is left unanswered.
+    // The sidecar never builds one (shm_client.ts, answerChecked).
+    if (result_len > (size_t)slot_data_size) {
+      char message[128];
+      snprintf(message, sizeof(message),
+               "pollDispatch: a result of %zu bytes for a slot of %lld: not written",
+               result_len, (long long)slot_data_size);
+      napi_throw_range_error(env, NULL, message);
+      return NULL;
+    }
+
     // Write response to SHM slot.
     uint8_t *resp_area = hdr + SHM_SLOT_HEADER + (size_t)slot_data_size; // response area
-    if (result_len > 0 && result_len <= (size_t)slot_data_size) {
-      memcpy(resp_area, result_data, result_len);
-    }
+    if (result_len > 0) memcpy(resp_area, result_data, result_len);
 
     // Write response header: length, CRC, state, then seq.
     uint32_t resp_len32 = (uint32_t)result_len;

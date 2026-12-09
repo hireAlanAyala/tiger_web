@@ -1219,6 +1219,14 @@ fn build_adapter_tests(
     const poll = b.addSystemCommand(&.{ "npx", "-y", "tsx", "packages/ts/test/shm_poll_test.ts" });
     poll.step.dependOn(steps.native_addon);
     steps.test_adapter.dependOn(&poll.step);
+
+    // The sidecar itself, on a region this test makes: the limits a
+    // handler can meet. It loads the same native poll.
+    const limits = b.addSystemCommand(&.{
+        "npx", "-y", "tsx", "packages/ts/test/sidecar_limits_test.ts",
+    });
+    limits.step.dependOn(steps.native_addon);
+    steps.test_adapter.dependOn(&limits.step);
 }
 
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.

@@ -9,6 +9,7 @@
 
 import { matchRoute } from "./routing.ts";
 import { writeTypedParam } from "./serde.ts";
+import { params_max } from "./answer.ts";
 
 export interface RouteEntry {
   method: string;
@@ -165,9 +166,13 @@ export function expectedParams(
   const room = (value: unknown) => typeof value === "string" ? 3 + value.length * 3
     : value instanceof Uint8Array ? 3 + value.length : 9;
   let pos = 0;
+  // Each count is one byte, as the server writes it: a count it cannot
+  // say is not what the server sent either.
+  if (queries.length > 0xFF) return -1;
   if (pos + 1 > out.length) return -1;
   out[pos] = queries.length; pos += 1;
   for (const query of queries) {
+    if (query.params.length > params_max) return -1;
     if (pos + 1 > out.length) return -1;
     out[pos] = query.params.length; pos += 1;
     for (const spec of query.params) {

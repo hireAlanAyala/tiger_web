@@ -318,6 +318,37 @@ const stamp_item_source =
     \\
 ;
 
+/// A handler that writes and then renders a page larger than a whole
+/// answer (256 KiB). The sidecar refuses the page instead of cutting
+/// it: the request fails, and its write is not applied.
+const big_page_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\
+    \\// [route] .big_page
+    \\// match POST /big
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  const id = String(parsed.id || "");
+    \\  if (!id) return null;
+    \\  return { id, body: { id } };
+    \\}
+    \\
+    \\// [prefetch] .big_page
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .big_page
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id, "big-page-item");
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .big_page
+    \\export function render(): string {
+    \\  return "<p>" + "x".repeat(300 * 1024) + "</p>";
+    \\}
+    \\
+;
+
 /// A handler added while `dev` runs: a new operation and route, which
 /// are compiled into the server.
 const ping_source =
@@ -435,6 +466,20 @@ test "scaffolded project: its own operations are executed and recorded" {
         1,
     );
 
+    // A page larger than the whole answer: the sidecar refuses it,
+    // naming its size, and the request fails with its write unapplied
+    // (the log, read below, holds no entry for it).
+    const big_id = "fedcba9876543210fedcba9876543210";
+    const big = try dev.request(.POST, "/big", "{\"id\":\"" ++ big_id ++ "\"}");
+    try std.testing.expectEqual(std.http.Status.service_unavailable, big.status);
+    try dev.wait_until_log_count(
+        "[render] .big_page: the page is 307207 bytes, and the answer has room for",
+        1,
+    );
+    const list_after_big = try dev.request(.GET, "/", null);
+    try std.testing.expectEqual(std.http.Status.ok, list_after_big.status);
+    try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-item") == null);
+
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
     try std.testing.expectEqual(std.http.Status.ok, archived.status);
@@ -462,6 +507,9 @@ test "scaffolded project: its own operations are executed and recorded" {
     const completions = try wal_entries_count(shell, project, stamp_item, 1);
     try std.testing.expectEqual(@as(u32, 3), requests);
     try std.testing.expectEqual(@as(u32, 3), completions);
+
+    const big_page = try registry_value(shell, project, "big_page");
+    try std.testing.expectEqual(@as(u32, 0), try wal_entries_count(shell, project, big_page, 1));
 }
 
 test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {
@@ -1005,6 +1053,7 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     try dir.writeFile(.{ .sub_path = "src/count_named.ts", .data = count_named_source });
     try dir.writeFile(.{ .sub_path = "src/request_stamp.ts", .data = stamp_request_source });
     try dir.writeFile(.{ .sub_path = "src/stamp_item.ts", .data = stamp_item_source });
+    try dir.writeFile(.{ .sub_path = "src/big_page.ts", .data = big_page_source });
 
     try shell.pushd(project);
     defer shell.popd();

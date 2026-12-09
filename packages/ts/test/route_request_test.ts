@@ -310,4 +310,16 @@ assert(
   "prefetch params: an expected list that does not fit is a difference",
 );
 
+// A count the server cannot write in its one byte is not what it sent:
+// 256 parameters are a difference, never a count of 0.
+assert(
+  expectedParams([{ params: new Array(256).fill({ source: "literal_int", value: 1 }) }],
+    product_id, {}, new Uint8Array(4096)) === -1,
+  "prefetch params: 256 parameters of one query are a difference, not a count of 0",
+);
+assert(
+  expectedParams(new Array(256).fill({ params: [] }), product_id, {}, new Uint8Array(4096)) === -1,
+  "prefetch params: 256 queries are a difference, not a count of 0",
+);
+
 console.log(`route_request_test: ${passed} assertions passed`);

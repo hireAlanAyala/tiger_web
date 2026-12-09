@@ -11,7 +11,10 @@
 // the ones it can see (annotation_scanner.zig, "What a sidecar
 // handler's `prefetch` may be"); this refuses the rest, when they run:
 // a promise from a helper, a value that is not one of its queries, a
-// query it does not return.
+// query it does not return, a query over the server's limits for a
+// statement (answer.ts).
+
+import { statementRefusal, thrownAt } from "./answer.ts";
 
 export interface CapturedQuery {
   sql: string;
@@ -68,15 +71,26 @@ export function capturePrefetch(
 ): PrefetchCapture {
   const queries: CapturedQuery[] = [];
   let open = true;
-  const record = (mode: "query" | "queryAll") => (sql: string, ...params: unknown[]) => {
-    if (!open) {
-      throw new PrefetchCaptureError(`a query was declared after prefetch had returned. ${not_async}`);
-    }
-    if (queries.length === capture_queries_max) {
-      throw new PrefetchCaptureError(`more than ${capture_queries_max} queries declared`);
-    }
-    queries.push({ sql, params, mode });
-    return new Declared(queries.length - 1);
+  const record = (mode: "query" | "queryAll") => {
+    const declare = (sql: string, ...params: unknown[]) => {
+      if (!open) {
+        throw new PrefetchCaptureError(`a query was declared after prefetch had returned. ${not_async}`);
+      }
+      if (queries.length === capture_queries_max) {
+        throw new PrefetchCaptureError(`more than ${capture_queries_max} queries declared`);
+      }
+      // The server's limits for a statement, checked here, where the
+      // query is declared: the error's stack starts at the line that
+      // declared it.
+      const text = String(sql);
+      const refusal = statementRefusal(text, params.length);
+      if (refusal !== null) {
+        throw thrownAt(new PrefetchCaptureError(`db.${mode}: ${refusal}`), declare);
+      }
+      queries.push({ sql: text, params, mode });
+      return new Declared(queries.length - 1);
+    };
+    return declare;
   };
 
   let returned: unknown;

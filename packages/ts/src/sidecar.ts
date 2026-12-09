@@ -29,11 +29,15 @@ import {
   prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
 import { capturePrefetch, prefetchIsAsync, type PrefetchCapture } from "./prefetch_capture.ts";
-import { readRowSet, writeParams, writeText16 } from "./serde.ts";
+import { readRowSet, writeParams } from "./serde.ts";
+import {
+  handleAnswerEncode, prefetchedRead, routeAnswerEncode, statementRefusal,
+  writeRecord, type Write,
+} from "./answer.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
-  worker_result_max, worker_queries_max, sql_max, failure_text_max,
+  worker_result_max, worker_queries_max, failure_text_max, frame_max,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
@@ -96,36 +100,32 @@ for (const [operation, mod] of Object.entries(modules)) {
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
 
-const FRAME_MAX = 256 * 1024;
+// Every answer is built in a buffer of this size: the slot's, as the
+// server set up the region (checked below, when it is opened).
+const FRAME_MAX = frame_max;
 
 // Pre-computed hex lookup — avoids toString(16) + padStart per byte.
 const _hexTable: string[] = new Array(256);
 for (let i = 0; i < 256; i++) _hexTable[i] = i.toString(16).padStart(2, "0");
 
-// Bounded writes — matches server's writes_max (21).
-// If a handler exceeds this, it's a bug — fail fast, don't overflow the RESULT frame.
-const WRITES_MAX = 21;
-
 // Pre-allocated objects for handle_render hot path — reduces GC pressure.
-const _writes: Array<[string, ...any[]]> = [];
+// The writes of the handle that is running. Both ways of writing check
+// the limits at the call (answer.ts, writeRecord).
+const _writes: Write[] = [];
+function ctxWrite(decl: [string, ...unknown[]]): void {
+  writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
+}
+function dbExecute(sql: string, ...params: unknown[]): void {
+  writeRecord(_writes, "db.execute", dbExecute, sql, params);
+}
 const _emptyRows: any[] = [];
 const _emptyParams: Record<string, string> = {};
 const _handleCtx: any = {
   operation: "", id: "", body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {},
-  write: (decl: [string, ...any[]]) => { _writes.push(decl); },
+  write: ctxWrite,
 };
-const _writeDb = {
-  execute: (...a: any[]) => {
-    if (_writes.length >= WRITES_MAX) {
-      throw new Error(
-        `writes_max exceeded (${WRITES_MAX}) in handler '${_handleCtx.operation}'. ` +
-        `Split into a worker or batch your writes.`
-      );
-    }
-    _writes.push(a as any);
-  }
-};
+const _writeDb = { execute: dbExecute };
 /// The id's size in a worker's args: [id:16 LE][body JSON].
 const workerIdSize = 16;
 
@@ -135,7 +135,7 @@ const workerIdSize = 16;
 const _completionCtx: any = {
   operation: "", id: "", body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {}, worker_failed: false,
-  write: (decl: [string, ...any[]]) => { _writes.push(decl); },
+  write: ctxWrite,
 };
 
 const _renderCtx: any = {
@@ -156,6 +156,11 @@ for (const [name, val] of Object.entries(OperationValues)) {
 // Read slot_count and frame_max from the SHM region header.
 // No hardcoded constants — the server writes these at init.
 const client = ShmClient.open(shmName, processId);
+if (client.slotDataSize !== FRAME_MAX) {
+  throw new Error(
+    `[shm] the server's slots hold ${client.slotDataSize} bytes and this SDK builds answers ` +
+    `of up to ${FRAME_MAX}: rebuild the project against that server`);
+}
 
 console.log(`[shm] connected to ${shmName}`);
 
@@ -364,53 +369,16 @@ function prefetchResult(
       throw phaseError("prefetch", matchedOp, e);
     }
   }
-  const capturedQueries = captured.queries;
-  const capturedKeys = captured.keys;
-
-  // Build result: [operation:2 BE][id:16 LE][body_len:2 BE][body_json]
-  //   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
-  //   [key_count:1][keys: [key_len:1][key_bytes]...[mode:1]]
-  const opValue = (OperationValues as any)[matchedOp];
-  const bodyJson = _encoder.encode(bodyJsonText);
 
   // Reuse the module-level payload buffer instead of allocating
   // `new Uint8Array(FRAME_MAX)` per request. See `_routePayloadBuf`
   // declaration for rationale (the largest single per-request cost
   // in the TS sidecar before this change).
-  const buf = _routePayloadBuf;
-  const bufDv = _routePayloadDv;
-  let rpos = 0;
-
-  // Operation + id
-  bufDv.setUint16(rpos, opValue, false); rpos += 2;
-  for (let i = 0; i < 16; i++) {
-    buf[rpos + i] = parseInt(idHex.substr((15 - i) * 2, 2), 16);
-  }
-  rpos += 16;
-
-  // Body JSON
-  bufDv.setUint16(rpos, bodyJson.length, false); rpos += 2;
-  buf.set(bodyJson, rpos); rpos += bodyJson.length;
-
-  // Query declarations
-  buf[rpos] = capturedQueries.length; rpos += 1;
-  for (const q of capturedQueries) {
-    buf[rpos] = q.mode === "query" ? 0x00 : 0x01; rpos += 1;
-    rpos = writeText16(bufDv, rpos, String(q.sql), "prefetch SQL");
-    buf[rpos] = q.params.length; rpos += 1;
-    rpos += writeParams(bufDv, rpos, q.params);
-  }
-
-  // Key names + modes
-  buf[rpos] = capturedKeys.length; rpos += 1;
-  for (let i = 0; i < capturedKeys.length; i++) {
-    const keyBytes = _encoder.encode(capturedKeys[i]);
-    buf[rpos] = keyBytes.length; rpos += 1;
-    buf.set(keyBytes, rpos); rpos += keyBytes.length;
-    buf[rpos] = (capturedQueries[i].mode === "query") ? 0x00 : 0x01; rpos += 1;
-  }
-
-  return buildResult(requestId, acceptedFlag, buf.subarray(0, rpos));
+  const length = routeAnswerEncode(
+    _routePayloadBuf, _routePayloadDv, matchedOp, (OperationValues as any)[matchedOp], idHex,
+    _encoder.encode(bodyJsonText), captured.queries, captured.keys,
+  );
+  return buildResult(requestId, acceptedFlag, _routePayloadBuf.subarray(0, length));
 }
 
 // --- Combined Handle+Render (1-RT) ---
@@ -551,29 +519,10 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     }
   }
 
-  const rowSetCount = args[pos]; pos += 1;
-  // Row set deserialization follows.
-
-  // Deserialize row sets.
-  const keyInfos = prefetchKeyMap[opName] || [];
-  const prefetched: Record<string, any> = {};
-  for (let i = 0; i < rowSetCount; i++) {
-    try {
-      const rsDv = new DataView(args.buffer, args.byteOffset + pos, args.byteLength - pos);
-      const rsResult = readRowSet(rsDv, 0);
-      const rows = rsResult.result?.rows || [];
-      pos += rsResult.offset;
-
-      if (i < keyInfos.length) {
-        const info = keyInfos[i];
-        prefetched[info.key] = info.mode === "query"
-          ? (rows.length > 0 ? rows[0] : null) : rows;
-      }
-    } catch (e: any) {
-      console.error(`[shm] readRowSet error in handle_render:`, e.message);
-      pos = args.byteLength;
-    }
-  }
+  // The rows, one row set for each of the prefetch's queries. Rows that
+  // cannot be read fail the request: the handler must not run without
+  // them (answer.ts, prefetchedRead).
+  const prefetched = prefetchedRead(args, pos, opName, prefetchKeyMap[opName] || []);
 
   const ctx = _handleCtx;
   ctx.operation = opName; ctx.id = id; ctx.body = body;
@@ -687,40 +636,16 @@ function handleRender(
 
   // Build RESULT directly into pre-allocated buffer.
   // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+  // Dispatch: [name_len:1][name][args_len:2 BE][args], args := [id:16 LE][body JSON]
+  // A page that does not fit what the writes and dispatches leave
+  // throws: the request fails, and none of its writes is applied.
   _resultBuf[0] = 0x11;
   _resultDv.setBigUint64(1, requestId, false);
   _resultBuf[9] = 0x00; // success flag
-  let rpos = 10; // after RESULT header
-
-  // Text is encoded where it goes (writeText16, serde.ts).
-  rpos = writeText16(_resultDv, rpos, status, "status");
-  _resultBuf[rpos] = sessionAction; rpos += 1;
-  _resultBuf[rpos] = _writes.length; rpos += 1;
-  for (const w of _writes) {
-    const wParams = w.slice(1);
-    rpos = writeText16(_resultDv, rpos, String(w[0]), "write SQL");
-    _resultBuf[rpos] = wParams.length; rpos += 1;
-    // The one encoder (serde.ts): a fraction stays a fraction, and a
-    // value SQL has no type for throws instead of being written NULL.
-    rpos += writeParams(_resultDv, rpos, wParams);
-  }
-  // Dispatch section: [dispatch_count:1][dispatches...]
-  // Each dispatch: [name_len:1][name][args_len:2 BE][args],
-  // args := [id:16 LE][body JSON]
-  _resultBuf[rpos] = scope.dispatches.length; rpos += 1;
-  for (const d of scope.dispatches) {
-    _resultBuf[rpos] = d.name.length; rpos += 1;
-    _resultBuf.set(d.name, rpos); rpos += d.name.length;
-    _resultDv.setUint16(rpos, d.id.length + d.body.length, false); rpos += 2;
-    _resultBuf.set(d.id, rpos); rpos += d.id.length;
-    _resultBuf.set(d.body, rpos); rpos += d.body.length;
-  }
-  // HTML directly into result buffer — no intermediate encode + copy.
-  const htmlLen = _encoder.encodeInto(html, _resultBuf.subarray(rpos)).written ?? 0;
-  rpos += htmlLen;
-
-  // Post-dispatch invariants — catch state leaks between requests.
-  if (rpos > FRAME_MAX) throw new Error(`RESULT frame overflow: ${rpos} > ${FRAME_MAX}`);
+  const rpos = handleAnswerEncode(
+    _resultBuf, _resultDv, 10, opName, status, sessionAction, _writes, scope.dispatches,
+    typeof html === "string" ? html : String(html),
+  );
 
   // Handler timing warning — alerts developer to slow handlers that
   // could cause server-side timeouts and abandoned slots. Only when
@@ -984,13 +909,10 @@ async function workerQuery(
   const hdr = regionHdr + slot * slotPairSize;
   const respOffset = hdr + 64 + frameMax; // response area.
 
-  const sqlBytes = _encoder.encode(String(sql));
-  if (sqlBytes.length === 0 || sqlBytes.length > sql_max) {
-    throw new Error(`db.${mode}: the SQL is ${sqlBytes.length} bytes; it is 1 to ${sql_max}`);
-  }
-  if (params.length > 255) {
-    throw new Error(`db.${mode}: ${params.length} parameters; the most is 255`);
-  }
+  const sqlText = String(sql);
+  const refusal = statementRefusal(sqlText, params.length);
+  if (refusal !== null) throw new Error(`db.${mode}: ${refusal}`);
+  const sqlBytes = _encoder.encode(sqlText);
 
   // Build QUERY frame: [tag:0x12][request_id:8 BE][query_id:2 BE][sql_len:2 BE][sql][mode:1][param_count:1][params...]
   let pos = 0;
