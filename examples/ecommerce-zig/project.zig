@@ -45,10 +45,12 @@ pub const benchmark_load = @import("benchmark_load.zig");
 
 comptime {
     // The framework's wire limits hold this app's largest requests.
-    // One write per order item plus the order itself; one prefetch
-    // query per order item; three lists on the dashboard.
+    // One write per order item plus the order itself; three lists on
+    // the dashboard. The shop's `create_order` prefetch makes one query
+    // per order item (up to 20), but it is a native handler's: its
+    // queries run in the server and never cross the wire, so
+    // `queries_max` (16) does not bound them.
     assert(protocol.writes_max >= message.writes_max);
-    assert(protocol.queries_max >= message.order_items_max);
     assert(protocol.queries_max >= 3);
     assert(protocol.frame_max >= 3 * message.list_max * 1024);
 

@@ -249,17 +249,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// imply the sidecar fields are populated; pair assertions at use
         /// sites verify.
         ///
-        /// Buffers (`route_buf`, `handle_buf`) live at stable addresses
+        /// Buffers (`declarations_buf`, `handle_buf`) live at stable addresses
         /// inside the slot, which lives in the fixed `pipeline_slots`
         /// array. Slices are NOT stored — offset+length integer pairs
         /// + accessor methods compute slices on demand against the
         /// stable buffer (avoids slice invalidation that would break a
         /// tagged-union storage model).
         const SidecarSlot = struct {
-            const sidecar_consts = struct {
-                pub const route_result_max = 1 + 16 + App.body_max;
-            };
-
             request_id: u64 = 0,
             sequence: u32 = 0,
             operation: App.Operation = .root,
@@ -285,10 +281,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// given up as dead when it does not (`pipeline_reset`).
             worker_entry: ?u8 = null,
 
-            /// Per-slot CALL+RESULT buffers — stable address, sized to
-            /// stage maximums.
-            route_buf: [sidecar_consts.route_result_max]u8 = undefined,
-            route_len: u16 = 0,
+            /// A two-trip prefetch's declarations, as its route result
+            /// carried them after the body: checked whole when the
+            /// RESULT was read (`declarations_check`), kept here while
+            /// the request may wait for the mutation turn, and run from
+            /// here (`commit_execute_route_prefetch`). Of
+            /// `protocol.declarations_max` bytes, which says why.
+            declarations_buf: [@import("protocol.zig").declarations_max]u8 = undefined,
+            declarations_len: u32 = 0,
             /// The handle answer, as its RESULT carried it: copied
             /// whole (`handle_len` bytes) and parsed in place, so the
             /// writes, the dispatches and the page are slices of it
@@ -1561,7 +1561,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// One query declaration of a two-trip prefetch, read from the
-        /// sidecar's RESULT. Slices into the slot's `route_buf`.
+        /// sidecar's RESULT. Slices into the slot's `declarations_buf`.
         const PrefetchDeclaration = struct {
             mode: @import("protocol.zig").QueryMode,
             sql: []const u8,
@@ -1612,13 +1612,124 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
         }
 
-        /// Parse one query declaration from the stream, execute it against
-        /// storage, and append the row set to `rows_buf`. Advances `pos`
-        /// past the consumed bytes and `rows_pos` past the appended rows.
-        /// Returns false if the stream is malformed or the query fails
-        /// (bad SQL, rows that do not fit): the caller fails the
-        /// request. A failed query is never passed on as an empty row
-        /// set: a handler cannot tell that from an empty table.
+        /// Whether a two-trip prefetch's declarations, the part of its
+        /// route result after the body, are ones the server runs:
+        ///   [query_count:1][declarations...][key_count:1][keys...]
+        /// at most `protocol.declarations_max` bytes, at most
+        /// `protocol.queries_max` queries, each declaration whole with
+        /// SQL of 1 to `protocol.sql_max` bytes, a key for each query
+        /// (`declarations_keys_check`), and nothing after the keys.
+        /// Logs what is wrong, naming the operation, the limit and the
+        /// number, and answers false: the RESULT is refused whole.
+        /// What passes is trusted when it runs
+        /// (`commit_execute_route_prefetch`).
+        fn declarations_check(op: App.Operation, data: []const u8) bool {
+            const proto = @import("protocol.zig");
+            if (data.len > proto.declarations_max) {
+                log.mark.warn("route_prefetch: declarations of .{s} are {d} bytes, limit {d}", .{
+                    @tagName(op), data.len, proto.declarations_max,
+                });
+                return false;
+            }
+            if (data.len == 0) {
+                log.mark.warn("route_prefetch: .{s} has no query count", .{@tagName(op)});
+                return false;
+            }
+            const query_count = data[0];
+            if (query_count > proto.queries_max) {
+                log.mark.warn("route_prefetch: .{s} declares {d} queries, limit {d}", .{
+                    @tagName(op), query_count, proto.queries_max,
+                });
+                return false;
+            }
+            var modes: [proto.queries_max]proto.QueryMode = undefined;
+            var pos: usize = 1;
+            for (modes[0..query_count], 0..) |*mode, index| {
+                const at = pos;
+                const declaration = parse_prefetch_declaration(data, &pos) catch |err| {
+                    switch (err) {
+                        error.Malformed => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                            "declaration malformed at byte {d} of {d}", .{
+                            @tagName(op), index + 1, at, data.len,
+                        }),
+                        error.SqlEmpty => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                            "has no SQL", .{ @tagName(op), index + 1 }),
+                        // A declaration's SQL length is after its mode.
+                        error.SqlTooLong => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                            "SQL of {d} bytes, limit {d}", .{
+                            @tagName(op),
+                            index + 1,
+                            std.mem.readInt(u16, data[at + 1 ..][0..2], .big),
+                            proto.sql_max,
+                        }),
+                    }
+                    return false;
+                };
+                mode.* = declaration.mode;
+            }
+            assert(pos <= data.len);
+            return declarations_keys_check(op, data, pos, modes[0..query_count]);
+        }
+
+        /// The keys of a two-trip prefetch's declarations, from `start`:
+        ///   [key_count:1] then per key [key_len:1][key][mode:1]
+        /// The name `prefetch` returned each query under, in the order
+        /// of the queries. The server does not read the names (the
+        /// sidecar names the row sets by the build's list), but a key
+        /// count that is not the query count, a key cut short, a mode
+        /// that is not its query's, or bytes after the keys are a
+        /// route result no correct sidecar sends: refused, as the
+        /// handle answer is, not read around.
+        fn declarations_keys_check(
+            op: App.Operation,
+            data: []const u8,
+            start: usize,
+            modes: []const @import("protocol.zig").QueryMode,
+        ) bool {
+            assert(start <= data.len);
+            assert(modes.len <= @import("protocol.zig").queries_max);
+            if (start == data.len or data[start] != modes.len) {
+                log.mark.warn("route_prefetch: .{s} names {d} keys for {d} queries", .{
+                    @tagName(op), if (start == data.len) 0 else data[start], modes.len,
+                });
+                return false;
+            }
+            var pos = start + 1;
+            for (modes, 0..) |mode, index| {
+                const key_len: usize = if (pos < data.len) data[pos] else 0;
+                if (pos + 1 + key_len + 1 > data.len) {
+                    log.mark.warn("route_prefetch: .{s} key {d}: keys cut short at byte " ++
+                        "{d} of {d}", .{ @tagName(op), index + 1, pos, data.len });
+                    return false;
+                }
+                pos += 1 + key_len;
+                if (data[pos] != @intFromEnum(mode)) {
+                    log.mark.warn("route_prefetch: .{s} key {d}: mode {d}, its query's {d}", .{
+                        @tagName(op), index + 1, data[pos], @intFromEnum(mode),
+                    });
+                    return false;
+                }
+                pos += 1;
+            }
+            assert(pos <= data.len);
+            if (pos != data.len) {
+                log.mark.warn("route_prefetch: .{s}: {d} bytes after the keys", .{
+                    @tagName(op), data.len - pos,
+                });
+                return false;
+            }
+            return true;
+        }
+
+        /// Run the query declared at `pos` against storage, and append
+        /// its row set to `rows_buf`. Advances `pos` past the
+        /// declaration and `rows_pos` past the appended rows. The
+        /// declarations were checked whole when the RESULT was read
+        /// (`declarations_check`): this reads them as given. Returns
+        /// false if the query fails (SQL the database refuses, rows
+        /// that do not fit): the caller fails the request. A failed
+        /// query is never passed on as an empty row set: a handler
+        /// cannot tell that from an empty table.
         /// Params are already in wire format (matches storage.bind_raw_params).
         fn execute_prefetch_query(
             server: *Server,
@@ -1627,24 +1738,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             rows_buf: []u8,
             rows_pos: *usize,
         ) bool {
-            assert(pos.* <= data.len);
+            assert(pos.* < data.len);
             assert(rows_pos.* <= rows_buf.len);
 
-            const declaration_at = pos.*;
-            const declaration = parse_prefetch_declaration(data, pos) catch |err| {
-                switch (err) {
-                    error.Malformed => log.mark.warn("prefetch declaration malformed at " ++
-                        "byte {d} of {d}. The request fails", .{ declaration_at, data.len }),
-                    error.SqlEmpty => log.mark.warn("prefetch declaration at byte {d} " ++
-                        "has no SQL. The request fails", .{declaration_at}),
-                    error.SqlTooLong => log.mark.warn("prefetch declaration at byte {d} " ++
-                        "has SQL of more than {d} bytes. The request fails", .{
-                        declaration_at,
-                        @import("protocol.zig").sql_max,
-                    }),
-                }
-                return false;
-            };
+            // Pair assertion: `declarations_check` read these bytes.
+            const declaration = parse_prefetch_declaration(data, pos) catch unreachable;
             const result = server.state_machine.storage.query_raw(
                 declaration.sql,
                 declaration.params,
@@ -3344,7 +3442,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ///   [operation:2 BE][id:16 LE][body_len:2 BE][body]
         ///   [query_count:1][queries...][key_count:1][keys...]
         /// On success populates slot.msg, slot.sidecar.{operation,
-        /// body_len, sequence, is_mutation, route_buf, route_len},
+        /// body_len, sequence, is_mutation, declarations_buf,
+        /// declarations_len},
         /// and updates server mutation watermarks for mutations.
         /// On failure, leaves slot in a state the caller treats as
         /// cancellation.
@@ -3401,21 +3500,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             pos += body_len;
             slot.msg = msg;
 
-            // Store remaining (SQL declarations + keys) in route_buf.
-            // Declarations that do not fit are refused whole: cut, they
-            // are not the handler's queries.
-            const remaining = data[pos..];
-            const route_buf = &slot.sidecar.route_buf;
-            if (remaining.len > route_buf.len) {
-                log.mark.warn(
-                    "route_prefetch: declarations of .{s} are {d} bytes, limit {d}",
-                    .{ @tagName(op), remaining.len, route_buf.len },
-                );
-                return false;
-            }
-            stdx.copy_disjoint(.exact, u8, route_buf[0..remaining.len], remaining);
-            slot.sidecar.route_len = @intCast(remaining.len);
-            assert(slot.sidecar.route_len <= route_buf.len);
+            // The declarations (queries and keys), checked whole before
+            // the request waits for the mutation turn or runs a query:
+            // refused, not cut, when they are over a limit or are not
+            // declarations.
+            const declarations = data[pos..];
+            if (!declarations_check(op, declarations)) return false;
+            const declarations_buf = &slot.sidecar.declarations_buf;
+            assert(declarations.len <= declarations_buf.len);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                declarations_buf[0..declarations.len],
+                declarations,
+            );
+            slot.sidecar.declarations_len = @intCast(declarations.len);
 
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;
@@ -3744,25 +3843,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
                 server.mutation_turn = idx;
             }
-            const data = slot.sidecar.route_buf[0..slot.sidecar.route_len];
+            // Checked whole when the RESULT was read
+            // (`declarations_check`): trusted here.
+            const data = slot.sidecar.declarations_buf[0..slot.sidecar.declarations_len];
+            assert(data.len >= 2); // The query count and the key count.
+            const query_count = data[0];
+            assert(query_count <= @import("protocol.zig").queries_max);
 
             const sd = @import("sidecar_dispatch.zig");
             var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
             var rows_pos: usize = 0;
-            var query_count: u8 = 0;
-            if (data.len > 0) {
-                var pos: usize = 0;
-                query_count = data[pos];
-                pos += 1;
-                for (0..query_count) |_| {
-                    if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) {
-                        // The handler is not called with rows that
-                        // are not its queries' answers.
-                        server.cancel_slot(slot, .in_dispatch, .failed);
-                        return false;
-                    }
+            var pos: usize = 1;
+            for (0..query_count) |_| {
+                if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) {
+                    // The handler is not called with rows that
+                    // are not its queries' answers.
+                    server.cancel_slot(slot, .in_dispatch, .failed);
+                    return false;
                 }
             }
+            assert(data[pos] == query_count); // The key count.
             return server.send_handle_render_for_slot(
                 slot,
                 rows_buf[0..rows_pos],
@@ -4101,7 +4201,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return;
             };
             if (ready.version != protocol.protocol_version) {
-                log.warn("sidecar: version mismatch: expected {d}, got {d}", .{
+                log.mark.warn("sidecar: version mismatch: expected {d}, got {d}", .{
                     protocol.protocol_version, ready.version,
                 });
                 server.sidecar_bus.terminate_connection(connection_index);

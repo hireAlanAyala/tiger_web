@@ -2910,7 +2910,10 @@ fn extract_return_keys(
 // build, the server and the sidecar alike.
 // =====================================================================
 
-const prefetch_declared_max = 16;
+/// The most queries one prefetch may declare: the protocol's limit,
+/// which the server and the SDK hold too (`protocol.queries_max` says
+/// why 16). A prefetch the build reads with more is a build error.
+const prefetch_declared_max = protocol.queries_max;
 
 const PrefetchMode = @TypeOf(@as(PrefetchQuery, undefined).mode);
 
@@ -2950,7 +2953,10 @@ fn prefetch_contract_message(err: PrefetchContractError) []const u8 {
         error.QueryNotReturned => "makes a query it does not return. Every query is " ++
             "returned under a name",
         error.OrderDiffers => "must return its queries in the order it makes them, each once",
-        error.TooManyQueries => "declares more queries than one prefetch may (16)",
+        error.TooManyQueries => std.fmt.comptimePrint(
+            "declares more queries than one prefetch may ({d})",
+            .{prefetch_declared_max},
+        ),
     };
 }
 

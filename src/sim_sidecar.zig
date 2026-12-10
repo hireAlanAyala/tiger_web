@@ -182,6 +182,20 @@ const SimSidecar = struct {
     /// follow it. No correct sidecar does this.
     route_query_param_cut: bool,
 
+    /// When set, a route_prefetch RESULT carries exactly these bytes as
+    /// its declarations (queries and keys), after the body: a test's
+    /// own (`Declarations`), correct or not.
+    route_declarations: ?[]const u8,
+
+    /// When set, a route result for `GET /products?q=...` is the
+    /// TypeScript example's search: `search_products`, the body its
+    /// `route` returns, and the one query its `prefetch` declares.
+    route_search: bool,
+
+    /// The row set count of the last handle_render CALL for a request:
+    /// how many of its prefetch's queries the server ran and sent.
+    row_sets_seen: ?u8,
+
     /// When set, a handle_render RESULT is one byte long: too short to
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
@@ -253,7 +267,8 @@ const SimSidecar = struct {
         params_buf: [params_max]u8,
         params_len: u16,
 
-        const path_max = 256;
+        /// A request line's path is at most a header's size.
+        const path_max = http.max_header_size;
         const params_max = 256;
 
         fn params(seen: *const RouteSeen) []const u8 {
@@ -282,6 +297,9 @@ const SimSidecar = struct {
             .route_query_sql = null,
             .route_query_param = null,
             .route_query_param_cut = false,
+            .route_declarations = null,
+            .route_search = false,
+            .row_sets_seen = null,
             .handle_result_cut_short = false,
             .handle_result_data = null,
             .handle_fails = false,
@@ -313,8 +331,15 @@ const SimSidecar = struct {
     /// READY as sent by a sidecar built from the registry with this
     /// checksum.
     fn inject_ready_with_checksum(self: *SimSidecar, registry_checksum: u32) void {
+        self.inject_ready_with(registry_checksum, protocol.protocol_version);
+    }
+
+    /// READY as sent by a sidecar built from the registry with this
+    /// checksum, announcing this protocol version.
+    fn inject_ready_with(self: *SimSidecar, registry_checksum: u32, version: u16) void {
         var ready_payload: [protocol.ready_frame_size]u8 = undefined;
         protocol.build_ready_frame(&ready_payload, registry_checksum, self.process);
+        std.mem.writeInt(u16, ready_payload[1..3], version, .big);
         var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
         const wire = build_wire_frame(&wire_buf, &ready_payload);
         self.io.inject_bytes(self.slot, wire);
@@ -402,6 +427,7 @@ const SimSidecar = struct {
             assert(!operation.is_worker());
             self.route_seen = route_section(args);
             const routed = self.route_seen != null;
+            self.row_sets_seen = handle_render_row_set_count(args);
             flag = switch (self.route_decline) {
                 .never => .success,
                 .routed => if (routed) .route_declined else .success,
@@ -412,7 +438,13 @@ const SimSidecar = struct {
             if (flag == .rerouted and routed) {
                 const seen = &self.route_seen.?;
                 const body = handle_render_body(args);
-                data_pos = build_route_result(&data_buf, seen.method, seen.path(), body);
+                data_pos = build_route_result(
+                    &data_buf,
+                    seen.method,
+                    seen.path(),
+                    body,
+                    self.route_search,
+                );
             }
             const dispatch_names = [2]?[]const u8{
                 self.dispatch_worker_name,
@@ -473,10 +505,29 @@ const SimSidecar = struct {
             const path = args[3..][0..path_len];
             const body_len = std.mem.readInt(u16, args[3 + path_len ..][0..2], .big);
             const body = args[3 + path_len + 2 ..][0..body_len];
-            data_pos += build_route_result(&data_buf, @enumFromInt(args[0]), path, body);
+            data_pos += build_route_result(
+                &data_buf,
+                @enumFromInt(args[0]),
+                path,
+                body,
+                self.route_search,
+            );
+            if (self.route_declarations) |declarations| {
+                // In place of the two zero counts `build_route_result`
+                // ends with.
+                assert(self.route_query_sql == null);
+                data_pos -= 2;
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    data_buf[data_pos..][0..declarations.len],
+                    declarations,
+                );
+                data_pos += declarations.len;
+            }
             if (self.route_query_sql) |sql| {
                 // Replace the two zero counts `build_route_result` ends
-                // with: one query declaration, then key_count = 0 (none
+                // with: one query declaration, then its one key (none
                 // after a cut parameter, which claims the rest).
                 // [mode: 1][sql_len: u16 BE][sql][param_count: 1][params]
                 data_pos -= 2;
@@ -496,13 +547,12 @@ const SimSidecar = struct {
                     stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..param.len], param);
                     data_pos += param.len;
                     if (!self.route_query_param_cut) {
-                        data_buf[data_pos] = 0; // key_count
-                        data_pos += 1;
+                        data_pos += write_one_key(data_buf[data_pos..]);
                     }
                 } else {
                     data_buf[data_pos] = 0; // param_count
-                    data_buf[data_pos + 1] = 0; // key_count
-                    data_pos += 2;
+                    data_pos += 1;
+                    data_pos += write_one_key(data_buf[data_pos..]);
                 }
             }
             flag = switch (self.route_decline) {
@@ -613,19 +663,52 @@ const SimSidecar = struct {
         return args[body_at + 2 ..][0..body_len];
     }
 
+    /// The row set count of handle_render args, after the body.
+    fn handle_render_row_set_count(args: []const u8) u8 {
+        const body = handle_render_body(args);
+        const body_end = @intFromPtr(body.ptr) - @intFromPtr(args.ptr) + body.len;
+        assert(body_end < args.len);
+        return args[body_end];
+    }
+
+    /// The keys of one query (mode `query_all`), named "k":
+    /// [key_count: 1][key_len: 1]["k"][mode: 1].
+    fn write_one_key(buf: []u8) usize {
+        buf[0] = 1; // key_count
+        buf[1] = 1; // key_len
+        buf[2] = 'k';
+        buf[3] = @intFromEnum(protocol.QueryMode.query_all);
+        return 4;
+    }
+
+    /// The TypeScript example's search (`handlers/search_products.ts`):
+    /// its prefetch's one query and the name it is returned under.
+    const search_sql = "SELECT id, name, description, price_cents, inventory, version, " ++
+        "active FROM products WHERE active = 1 AND name LIKE ?1 ORDER BY id LIMIT 50";
+    const search_key = "results";
+
     /// Build route RESULT data matching parse_route_prefetch_result:
     ///   [operation: u16 BE][id: 16 bytes LE][body_len: u16 BE][body]
     ///   [query_count: u8 = 0][key_count: u8 = 0] — sim has no prefetch SQL
+    /// but for `search`, a `GET /products?q=...` the TypeScript
+    /// example's search accepts (`build_search_result`).
     fn build_route_result(
         buf: []u8,
         method: http.Method,
         path: []const u8,
         body: []const u8,
+        search: bool,
     ) usize {
         assert(path.len > 0);
         // The path up to the query string picks the operation.
         const query_start = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
         const path_only = path[0..query_start];
+        const query = path[query_start..];
+        if (search and method == .get and std.mem.eql(u8, path_only, "/products") and
+            std.mem.startsWith(u8, query, "?q="))
+        {
+            return build_search_result(buf, query["?q=".len..]);
+        }
 
         const op: App.Operation =
             if (method == .post and std.mem.eql(u8, path_only, "/products"))
@@ -652,6 +735,54 @@ const SimSidecar = struct {
         buf[pos] = 0; // query_count
         pos += 1;
         buf[pos] = 0; // key_count
+        pos += 1;
+        return pos;
+    }
+
+    /// What the TypeScript example's search answers for `q` (taken as
+    /// given, no percent-decoding): its `route` returns the zero id and
+    /// the body {"query":q}, and its `prefetch` declares one query of
+    /// all rows, with `%q%`, returned as "results".
+    fn build_search_result(buf: []u8, q: []const u8) usize {
+        var pos: usize = 0;
+        std.mem.writeInt(
+            protocol.OperationValue,
+            buf[pos..][0..2],
+            @intFromEnum(App.Operation.search_products),
+            .big,
+        );
+        pos += 2;
+        @memset(buf[pos..][0..16], 0);
+        pos += 16;
+        const body_head = "{\"query\":\"";
+        const body_tail = "\"}";
+        const body_len = body_head.len + q.len + body_tail.len;
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(body_len), .big);
+        pos += 2;
+        for ([_][]const u8{ body_head, q, body_tail }) |part| {
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        buf[pos] = 1; // query_count
+        buf[pos + 1] = @intFromEnum(protocol.QueryMode.query_all);
+        std.mem.writeInt(u16, buf[pos + 2 ..][0..2], search_sql.len, .big);
+        pos += 4;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..search_sql.len], search_sql);
+        pos += search_sql.len;
+        buf[pos] = 1; // param_count
+        buf[pos + 1] = @intFromEnum(protocol.TypeTag.text);
+        std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intCast(q.len + 2), .big);
+        pos += 4;
+        for ([_][]const u8{ "%", q, "%" }) |part| {
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        buf[pos] = 1; // key_count
+        buf[pos + 1] = search_key.len;
+        pos += 2;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..search_key.len], search_key);
+        pos += search_key.len;
+        buf[pos] = @intFromEnum(protocol.QueryMode.query_all);
         pos += 1;
         return pos;
     }
@@ -1711,6 +1842,30 @@ test "sidecar: READY from a different operation registry is refused → 503" {
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
 }
 
+test "sidecar: READY from a sidecar of the previous protocol version is refused → 503" {
+    // Version 9 lowered `queries_max` and added `declarations_max`: a
+    // sidecar of version 8 would declare what the server refuses.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const mark = marks.check("sidecar: version mismatch");
+
+    h.sidecar.connect();
+    h.run_until(TestHarness.sidecar_accepted);
+    h.sidecar.inject_ready_with(registry_checksum_compiled, protocol.protocol_version - 1);
+    h.run_server_until(TestHarness.all_bus_connections_closed);
+
+    try mark.expect_hit();
+    try std.testing.expect(!h.server.sidecar_any_ready());
+
+    h.connect_http();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+}
+
 test "sidecar: a read operation that returns a write is refused" {
     var h: TestHarness = undefined;
     try h.init();
@@ -2732,38 +2887,265 @@ test "2-RT: a single request succeeds" {
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
 }
 
-test "2-RT: declarations longer than the slot holds are refused, not cut" {
-    // Cut to the slot's buffer, the declarations were run anyway: the
-    // parameter that ran past the cut was read past the end, and the
-    // server stopped.
+/// A two-trip prefetch's declarations, as a test writes them for the
+/// sim sidecar to send (`route_declarations`):
+///   [query_count][queries: [mode][sql_len][sql][param_count][params]]
+///   [key_count][keys: [key_len][key][mode]]
+/// Correct or not, as the test says.
+const Declarations = struct {
+    buf: []u8,
+    len: usize,
+
+    /// A query of all rows the test's database can run, with one
+    /// text parameter.
+    const sql = "SELECT email FROM login_codes WHERE email = ?1";
+    /// The bytes `query(sql, text)` adds, the text aside.
+    const query_size = 1 + 2 + sql.len + 1 + 1 + 2;
+    /// The bytes `key` adds for a one-byte name.
+    const key_size = 1 + 1 + 1;
+
+    fn init(query_count: u8) !Declarations {
+        var declarations: Declarations = .{
+            .buf = try std.testing.allocator.alloc(u8, protocol.frame_max),
+            .len = 0,
+        };
+        declarations.int(u8, query_count);
+        return declarations;
+    }
+
+    fn deinit(declarations: *Declarations) void {
+        std.testing.allocator.free(declarations.buf);
+    }
+
+    fn data(declarations: *const Declarations) []const u8 {
+        return declarations.buf[0..declarations.len];
+    }
+
+    fn int(declarations: *Declarations, comptime T: type, value: T) void {
+        std.mem.writeInt(T, declarations.buf[declarations.len..][0..@sizeOf(T)], value, .big);
+        declarations.len += @sizeOf(T);
+    }
+
+    fn bytes(declarations: *Declarations, value: []const u8) void {
+        const target = declarations.buf[declarations.len..][0..value.len];
+        stdx.copy_disjoint(.exact, u8, target, value);
+        declarations.len += value.len;
+    }
+
+    /// One query of all rows, `query_sql` with this one text parameter.
+    fn query(declarations: *Declarations, query_sql: []const u8, text: []const u8) void {
+        declarations.int(u8, @intFromEnum(protocol.QueryMode.query_all));
+        declarations.int(u16, @intCast(query_sql.len));
+        declarations.bytes(query_sql);
+        declarations.int(u8, 1);
+        declarations.int(u8, @intFromEnum(protocol.TypeTag.text));
+        declarations.int(u16, @intCast(text.len));
+        declarations.bytes(text);
+    }
+
+    /// The key count, then `count` keys of one query of all rows each.
+    fn keys(declarations: *Declarations, count: u8) void {
+        declarations.int(u8, count);
+        for (0..count) |_| {
+            declarations.int(u8, 1);
+            declarations.bytes("k");
+            declarations.int(u8, @intFromEnum(protocol.QueryMode.query_all));
+        }
+    }
+};
+
+/// The sim sidecar answers the next route_prefetch CALL with
+/// `declarations`: refused at the RESULT (503) with the warning that
+/// names `mark_text`, the one CALL was route_prefetch, and the next
+/// request is served.
+fn expect_declarations_refused(
+    h: *TestHarness,
+    declarations: []const u8,
+    mark_text: []const u8,
+) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.route_declarations = declarations;
+    const mark = marks.check(mark_text);
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.route_declarations = null;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    h.prepare_next_request();
+}
+
+/// The sim sidecar answers the next route_prefetch CALL with
+/// `declarations`, and they are run: the handle_render CALL carries
+/// `row_sets` row sets, and the handler's page is served.
+fn expect_declarations_run(h: *TestHarness, declarations: []const u8, row_sets: u8) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.route_declarations = declarations;
+    h.sidecar.row_sets_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(calls_before + 2, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, row_sets), h.sidecar.row_sets_seen);
+    h.sidecar.route_declarations = null;
+    h.prepare_next_request();
+}
+
+test "2-RT: declarations of declarations_max bytes are run, one byte more is refused" {
+    // Two queries whose parameters fill the declarations to the byte.
+    // Before the limit the buffer held 4,113 bytes, sized by accident
+    // for a route result.
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
 
     h.connect_sidecar();
     h.connect_http();
-    const RouteBuf = @TypeOf(h.server.pipeline_slots[0].sidecar.route_buf);
-    var param: [@typeInfo(RouteBuf).array.len]u8 = undefined;
-    @memset(&param, 'w');
-    h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
-    h.sidecar.route_query_param = &param;
-    const mark = marks.check("route_prefetch: declarations of");
-    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
-    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
 
-    // The server goes on serving.
-    h.sidecar.route_query_sql = null;
-    h.sidecar.route_query_param = null;
-    h.prepare_next_request();
-    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
-    const next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    const fixed = 1 + 2 * Declarations.query_size + 1 + 2 * Declarations.key_size;
+    const texts_size = protocol.declarations_max - fixed;
+    const text = try std.testing.allocator.alloc(u8, texts_size + 1);
+    defer std.testing.allocator.free(text);
+
+    @memset(text, 'w');
+    const first = texts_size / 2;
+    for ([_]usize{ 0, 1 }) |over| {
+        var declarations = try Declarations.init(2);
+        defer declarations.deinit();
+
+        declarations.query(Declarations.sql, text[0..first]);
+        declarations.query(Declarations.sql, text[first .. texts_size + over]);
+        declarations.keys(2);
+        try std.testing.expectEqual(protocol.declarations_max + over, declarations.len);
+        if (over == 0) try expect_declarations_run(&h, declarations.data(), 2);
+        if (over == 1) try expect_declarations_refused(
+            &h,
+            declarations.data(),
+            "route_prefetch: declarations of .{s} are {d} bytes, limit {d}",
+        );
+    }
 }
 
-test "2-RT: a declared parameter that runs past the RESULT fails the request" {
+test "2-RT: a prefetch of queries_max queries is run, one more is refused before any runs" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var at_limit = try Declarations.init(protocol.queries_max);
+    defer at_limit.deinit();
+
+    for (0..protocol.queries_max) |_| at_limit.query(Declarations.sql, "a@example.com");
+    at_limit.keys(protocol.queries_max);
+    try expect_declarations_run(&h, at_limit.data(), protocol.queries_max);
+
+    // The first query cannot run: had any run, the request would have
+    // failed as a failed query (500), not been refused (503).
+    var over = try Declarations.init(protocol.queries_max + 1);
+    defer over.deinit();
+
+    over.query("SELECT email FROM no_such_table WHERE email = ?1", "a@example.com");
+    for (0..protocol.queries_max) |_| over.query(Declarations.sql, "a@example.com");
+    over.keys(protocol.queries_max + 1);
+    try expect_declarations_refused(
+        &h,
+        over.data(),
+        "route_prefetch: .{s} declares {d} queries, limit {d}",
+    );
+}
+
+test "2-RT: declarations whose keys are not one whole key per query are refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // No key for the query.
+    var no_key = try Declarations.init(1);
+    defer no_key.deinit();
+
+    no_key.query(Declarations.sql, "a@example.com");
+    no_key.keys(0);
+    try expect_declarations_refused(&h, no_key.data(), "names {d} keys for {d} queries");
+
+    // A key whose name says five bytes and has two.
+    var cut = try Declarations.init(1);
+    defer cut.deinit();
+
+    cut.query(Declarations.sql, "a@example.com");
+    cut.int(u8, 1); // key_count
+    cut.int(u8, 5); // key_len
+    cut.bytes("ab");
+    try expect_declarations_refused(&h, cut.data(), "keys cut short at byte");
+
+    // No key count at all.
+    var no_count = try Declarations.init(1);
+    defer no_count.deinit();
+
+    no_count.query(Declarations.sql, "a@example.com");
+    try expect_declarations_refused(&h, no_count.data(), "names {d} keys for {d} queries");
+
+    // A key whose mode is not its query's.
+    var mode = try Declarations.init(1);
+    defer mode.deinit();
+
+    mode.query(Declarations.sql, "a@example.com");
+    mode.int(u8, 1); // key_count
+    mode.int(u8, 1); // key_len
+    mode.bytes("k");
+    mode.int(u8, @intFromEnum(protocol.QueryMode.query));
+    try expect_declarations_refused(&h, mode.data(), "mode {d}, its query's {d}");
+
+    // Bytes after the keys.
+    var after = try Declarations.init(1);
+    defer after.deinit();
+
+    after.query(Declarations.sql, "a@example.com");
+    after.keys(1);
+    after.bytes("xyz");
+    try expect_declarations_refused(&h, after.data(), "bytes after the keys");
+}
+
+test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
+    // `GET /products?q=` with 4,000 characters: the server guesses
+    // list_products (one trip), its `route` declines, and search's
+    // accepts. Its declarations are about 4,160 bytes: refused before
+    // the limit (4,113), run now. The body {"query":q} is 4,012 bytes,
+    // under the TypeScript project's body_max (4,096).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .reroute;
+    h.sidecar.route_search = true;
+
+    const prefix = "/products?q=";
+    var path: [prefix.len + 4_000]u8 = undefined;
+    stdx.copy_disjoint(.exact, u8, path[0..prefix.len], prefix);
+    @memset(path[prefix.len..], 'w');
+    h.sidecar.row_sets_seen = null;
+    h.io.inject_get(TestHarness.http_slot, &path);
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
+}
+
+test "2-RT: a declared parameter that runs past the RESULT is refused" {
     // Its length says more bytes than the RESULT holds. Read as given,
     // the parameters ran past the end of the declarations.
     var h: TestHarness = undefined;
@@ -2775,11 +3157,11 @@ test "2-RT: a declared parameter that runs past the RESULT fails the request" {
     h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
     h.sidecar.route_query_param = "a@example.com";
     h.sidecar.route_query_param_cut = true;
-    const mark = marks.check("prefetch declaration malformed");
+    const mark = marks.check("declaration malformed at byte");
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
 
     h.sidecar.route_query_param_cut = false;
@@ -5481,9 +5863,30 @@ test "2-RT: a declaration whose SQL cannot be run as given fails the request" {
     try expect_declaration_fails(&h, sql_comment, no_statement);
     try expect_declaration_fails(&h, sql_placeholder_300, "the SQL names {d} parameters");
     try expect_declaration_fails(&h, sql_one_placeholder, "bind_raw_params: count mismatch");
+}
+
+test "2-RT: a declaration whose SQL is empty or over sql_max is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
     var over_buf: [protocol.sql_max + 1]u8 = undefined;
-    try expect_declaration_fails(&h, sql_over_limit(&over_buf), "has SQL of more than {d} bytes");
-    try expect_declaration_fails(&h, "", "has no SQL. The request fails");
+    var over = try Declarations.init(1);
+    defer over.deinit();
+
+    over.query(sql_over_limit(&over_buf), "a@example.com");
+    over.keys(1);
+    try expect_declarations_refused(&h, over.data(), "SQL of {d} bytes, limit {d}");
+
+    var empty = try Declarations.init(1);
+    defer empty.deinit();
+
+    empty.query("", "a@example.com");
+    empty.keys(1);
+    try expect_declarations_refused(&h, empty.data(), "has no SQL");
 }
 
 /// A handle answer of two writes: a row of `login_codes`, then `sql`

@@ -101,10 +101,54 @@ pub const failure_text_max = 1024;
 /// more has failed: the server answers no more of them.
 pub const worker_queries_max = 64;
 
-/// Maximum number of queries in a prefetch or render declaration.
-/// A framework limit, like `writes_max`. If a handler exceeds this,
-/// it's a design problem, not a cap problem.
-pub const queries_max = 20;
+/// The most queries one prefetch may declare, on every path: a native
+/// handler's, a one-trip prefetch the server runs ahead, a two-trip
+/// prefetch a sidecar declares. What it bounds: the query count, one
+/// byte in a two-trip route result and in a handle_render CALL's row
+/// set count. Why 16: a page reads a few things; a prefetch that needs
+/// more is a design problem for the handler (a query per item belongs
+/// in one `IN (...)`), not a cap to raise. The limits decision
+/// (`docs/plans/limits.md`) lowered the protocol's 20 to the 16 the
+/// build and the SDK already held, so that every side agrees. What a
+/// prefetch with more gets, and who checks:
+/// - one the build can read (every prefetch of a native handler, and a
+///   sidecar's whose queries are in its source): a build error from
+///   the scanner (`prefetch_declared_max` in `annotation_scanner.zig`);
+/// - a sidecar's, when it runs: the SDK throws at the 17th `db.query`
+///   (`capture_queries_max` in `prefetch_capture.ts`), failing the
+///   request;
+/// - a two-trip route result that declares more anyway: the server
+///   refuses it whole when it reads the RESULT, before any query runs
+///   (`declarations_check` in `server.zig`).
+pub const queries_max = 16;
+
+/// The most bytes of a two-trip prefetch's declarations, encoded:
+///   [query_count:1] then per query
+///   [mode:1][sql_len:2][sql][param_count:1][params...],
+///   [key_count:1] then per key [key_len:1][key][mode:1].
+/// What it bounds: the part of a route result after the body, which
+/// the server keeps in the request's slot (`declarations_buf`) while
+/// the request may wait for the mutation turn, and runs from there.
+/// Why 128 KiB: 16 queries of the longest SQL with no parameters are
+/// 2 + 16 × (1 + 2 + 4,096 + 1) = 65,602 bytes, and 16 keys of 8-byte
+/// names 16 × (1 + 8 + 1) = 160: about 65,300 bytes are left for
+/// parameter values (3 bytes and the text each). A 4,000-character
+/// search bound as `%q%` (4,002 bytes of text, 4,005 encoded) in every
+/// one of those 16 queries is 64,080 bytes: 129,842 in all, which
+/// fits. A real prefetch is far smaller (the example's search, with a
+/// 4,000-character query: about 4,150 bytes). And it is half a frame:
+/// with the RESULT's header (10), the route result's fixed part (20)
+/// and the longest body a route result can say (65,535), the largest
+/// declarations still fit one frame, so the frame is never what
+/// refuses them. What it costs: 128 KiB in every pipeline slot,
+/// allocated at startup (512 KiB at the default 4 slots, 4 MiB at the
+/// most a build allows, 32). What declarations over it get: the RESULT
+/// is refused whole and no query runs; the request is answered as any
+/// RESULT the server refuses. Who checks: the SDK, where it encodes
+/// the route result (`routeAnswerEncode` in `answer.ts`), and the
+/// server, when it reads the RESULT (`declarations_check` in
+/// `server.zig`).
+pub const declarations_max = 128 * 1024;
 
 /// Maximum column name length.
 pub const column_name_max = 128;
@@ -131,7 +175,18 @@ comptime {
     assert(writes_max > 0);
     assert(sql_max > 0);
     assert(queries_max > 0);
+    assert(queries_max <= std.math.maxInt(u8));
     assert(columns_max > 0);
+
+    // The arithmetic beside `declarations_max`: 16 queries of the
+    // longest SQL, each with a 4,000-character search bound as `%q%`,
+    // under 8-byte names, fit; and the largest declarations fit one
+    // frame with the longest body a route result can say.
+    assert(2 + queries_max * (1 + 2 + sql_max + 1) == 65_602);
+    assert(2 + queries_max * (1 + 2 + sql_max + 1 + 1 + 2 + 4_002 + 1 + 8 + 1) == 129_842);
+    assert(129_842 <= declarations_max);
+    assert(declarations_max * 2 == frame_max);
+    assert(1 + 8 + 1 + 2 + 16 + 2 + std.math.maxInt(u16) + declarations_max <= frame_max);
 
     assert(frame_max <= 1024 * 1024); // stay under 1MB
 
@@ -248,7 +303,12 @@ pub const CallTag = enum(u8) {
 /// Version 8 gave each value in a row set its own type tag, and took
 /// the type out of a column's descriptor: a NULL, or a value of another
 /// type than the first row's, was misread.
-pub const protocol_version: u16 = 8;
+/// Version 9 is the limits (`docs/plans/limits.md`): a prefetch
+/// declares at most 16 queries (`queries_max`, 20 before), its
+/// declarations are at most `declarations_max` bytes, and the server
+/// refuses a RESULT past a limit whole. The later steps of that series
+/// belong to this version and do not bump it again.
+pub const protocol_version: u16 = 9;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
@@ -1021,7 +1081,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
         "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
         "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
-        "\"worker_queries_max\":{d},\"failure_text_max\":{d}", .{
+        "\"worker_queries_max\":{d},\"failure_text_max\":{d}," ++
+        "\"queries_max\":{d},\"declarations_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1036,6 +1097,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         worker_result_max,
         worker_queries_max,
         failure_text_max,
+        queries_max,
+        declarations_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 

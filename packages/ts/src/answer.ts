@@ -15,6 +15,7 @@
 
 import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
+  queries_max, declarations_max,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { assert } from "./types.ts";
@@ -139,7 +140,10 @@ export function handleAnswerEncode(
 ///   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
 ///   [key_count:1][keys: [key_len:1][key][mode:1]...]
 /// and return its length. Throws, failing the request, when the body or
-/// a name is longer than its length can say, or the whole does not fit.
+/// a name is longer than its length can say, or the declarations (the
+/// queries and keys) are more than `declarations_max` bytes: what the
+/// server holds of them while the request waits, and refuses past.
+/// Known only once encoded: a parameter's size is its encoding's.
 export function routeAnswerEncode(
   buf: Uint8Array, dv: DataView, operation: string, operationValue: number, idHex: string,
   bodyJson: Uint8Array, queries: CapturedQuery[], keys: string[],
@@ -149,22 +153,26 @@ export function routeAnswerEncode(
   assert(dv.byteOffset === buf.byteOffset, "dv is a view of buf");
   // Checked when they were declared (prefetch_capture.ts).
   assert(queries.length === keys.length, "every query is returned under a name");
-  assert(queries.length <= 0xFF, "the queries of a prefetch are counted where declared");
+  assert(queries.length <= queries_max, "the queries of a prefetch are counted where declared");
   if (bodyJson.length > route_body_max) {
     throw new Error(
       `[route] .${operation}: route returned a body of ${bodyJson.length} bytes of JSON; ` +
       `the most is ${route_body_max}`);
   }
+  // The route result's own part always fits: the longest body is far
+  // short of the buffer, and the declarations' limit fits after it.
+  const declarationsAt = 2 + 16 + 2 + bodyJson.length;
+  assert(declarationsAt + declarations_max <= buf.length, "declarations fit after any body");
   let pos = 0;
+  dv.setUint16(pos, operationValue, false); pos += 2;
+  for (let i = 0; i < 16; i++) {
+    dv.setUint8(pos + i, parseInt(idHex.substr((15 - i) * 2, 2), 16));
+  }
+  pos += 16;
+  dv.setUint16(pos, bodyJson.length, false); pos += 2;
+  buf.set(bodyJson, pos); pos += bodyJson.length;
+  assert(pos === declarationsAt, "the route result's fixed part and body");
   try {
-    dv.setUint16(pos, operationValue, false); pos += 2;
-    for (let i = 0; i < 16; i++) {
-      dv.setUint8(pos + i, parseInt(idHex.substr((15 - i) * 2, 2), 16));
-    }
-    pos += 16;
-    dv.setUint16(pos, bodyJson.length, false); pos += 2;
-    buf.set(bodyJson, pos); pos += bodyJson.length;
-
     dv.setUint8(pos, queries.length); pos += 1;
     for (const query of queries) {
       dv.setUint8(pos, query.mode === "query" ? 0x00 : 0x01); pos += 1;
@@ -184,9 +192,16 @@ export function routeAnswerEncode(
     }
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
+    // Past the end of the buffer: more than the limit, by far.
     throw new Error(
-      `[prefetch] .${operation}: the route result and its queries are more than the ` +
-      `${buf.length} bytes an answer has room for`);
+      `[prefetch] .${operation}: its declarations (queries and names) are more than ` +
+      `${buf.length - declarationsAt} bytes; the most is ${declarations_max}`);
+  }
+  const declarationsLength = pos - declarationsAt;
+  if (declarationsLength > declarations_max) {
+    throw new Error(
+      `[prefetch] .${operation}: its declarations (queries and names) are ` +
+      `${declarationsLength} bytes; the most is ${declarations_max}`);
   }
   return pos;
 }

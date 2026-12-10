@@ -48,7 +48,7 @@ export const column_name_max = 128;
 export const cell_value_max = 4096;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 8;
+export const protocol_version = 9;
 export const ready_frame_size = 15;
 export const dispatches_per_handle_max = 4;
 export const worker_name_max = 64;
@@ -56,6 +56,8 @@ export const worker_args_max = 4096;
 export const worker_result_max = 4096;
 export const worker_queries_max = 64;
 export const failure_text_max = 1024;
+export const queries_max = 16;
+export const declarations_max = 131072;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {

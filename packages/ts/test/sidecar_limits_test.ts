@@ -20,7 +20,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
-import { buildCallFrame, frame_max, ResultFlag, sql_max, writes_max } from "../src/protocol_generated.ts";
+import {
+  buildCallFrame, declarations_max, frame_max, queries_max, ResultFlag, sql_max, writes_max,
+} from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
   console.log("sidecar limits: skipped (the region is a file in /dev/shm, Linux only)");
@@ -54,6 +56,14 @@ const writesThen = (count: number, pageBytes: number) => ({
   },
   render: () => page(pageBytes),
 });
+
+// A prefetch query with one text parameter, and the bytes its
+// declarations have besides the parameters' text, for two queries named
+// "a" and "b": [query_count] then each [mode][sql_len:2][sql]
+// [param_count][tag][text_len:2], then [key_count] and each
+// [key_len]["a"][mode].
+const declarationSql = "SELECT name FROM items WHERE name = ?1";
+const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 1 + 2 * 3;
 
 // The room a page has in an answer with status "ok" and no writes or
 // dispatches: frame_max less the RESULT header (10), the status (2 + 2),
@@ -103,6 +113,33 @@ const modules: Record<string, any> = {
     route: () => ({ id, body: {} }),
     prefetch: (_msg: any, db: any) => ({ a: db.query("SELECT 1", ...new Array(256).fill(1)) }),
   },
+  // Two queries whose text parameters are n bytes in all.
+  prefetch_declarations: {
+    route: (req: any) => ({ id, body: { n: Number(req.params.n) } }),
+    prefetch: (msg: any, db: any) => {
+      const n = msg.body.n as number;
+      const first = Math.floor(n / 2);
+      return {
+        a: db.query(declarationSql, "w".repeat(first)),
+        b: db.query(declarationSql, "w".repeat(n - first)),
+      };
+    },
+  },
+  // Parameters past the end of the buffer the answer is built in.
+  prefetch_declarations_far_over: {
+    route: () => ({ id, body: {} }),
+    prefetch: (_msg: any, db: any) => ({
+      a: db.query(declarationSql, ...new Array(5).fill("w".repeat(60_000))),
+    }),
+  },
+  prefetch_queries_over: {
+    route: () => ({ id, body: {} }),
+    prefetch: (_msg: any, db: any) => {
+      const declared: Record<string, unknown> = {};
+      for (let i = 0; i <= queries_max; i++) declared[`q${i}`] = db.query("SELECT 1");
+      return declared;
+    },
+  },
 };
 
 const OperationValues: Record<string, number> = {};
@@ -114,11 +151,24 @@ const registry: SidecarRegistry = {
     { method: "post", pattern: "/body/:n", operation: "route_body", query_params: [] },
     { method: "post", pattern: "/sql", operation: "prefetch_sql_over", query_params: [] },
     { method: "post", pattern: "/params", operation: "prefetch_params_over", query_params: [] },
+    {
+      method: "post", pattern: "/declarations/:n", operation: "prefetch_declarations",
+      query_params: [],
+    },
+    {
+      method: "post", pattern: "/far", operation: "prefetch_declarations_far_over",
+      query_params: [],
+    },
+    { method: "post", pattern: "/queries", operation: "prefetch_queries_over", query_params: [] },
   ],
   prefetchKeyMap: {
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
     prefetch_sql_over: [{ key: "a", mode: "query" }],
     prefetch_params_over: [{ key: "a", mode: "query" }],
+    prefetch_declarations: [{ key: "a", mode: "query" }, { key: "b", mode: "query" }],
+    prefetch_declarations_far_over: [{ key: "a", mode: "query" }],
+    prefetch_queries_over: Array.from({ length: queries_max + 1 }, (_, i) =>
+      ({ key: `q${i}`, mode: "query" as const })),
   },
   prefetchParams: {},
   OperationValues,
@@ -358,6 +408,31 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const params = failure(await call("route_prefetch", routePrefetchArgs("/params")));
   check("256 prefetch parameters fail the request",
     params.includes("db.query: 256 parameters; the most is 255"), params);
+}
+
+// --- A prefetch's declarations: at most declarations_max bytes encoded,
+// at most queries_max queries.
+{
+  const texts = declarations_max - declarationsFixed;
+  const fits = await call("route_prefetch", routePrefetchArgs(`/declarations/${texts}`));
+  // The route result: operation, id, body_len, then the body.
+  const bodyLength = fits.flag === ResultFlag.success
+    ? new DataView(fits.data.buffer, fits.data.byteOffset).getUint16(2 + 16, false) : -1;
+  const declared = fits.data.length - (2 + 16 + 2 + bodyLength);
+  check("declarations of declarations_max bytes are sent whole",
+    fits.flag === ResultFlag.success && declared === declarations_max,
+    `flag ${fits.flag} ${failure(fits)}, ${declared} bytes`);
+  const over = failure(await call("route_prefetch", routePrefetchArgs(`/declarations/${texts + 1}`)));
+  check("declarations one byte over fail the request, with their size and the limit",
+    over.includes(`[prefetch] .prefetch_declarations: its declarations (queries and names) are ` +
+      `${declarations_max + 1} bytes; the most is ${declarations_max}`), over);
+  const far = failure(await call("route_prefetch", routePrefetchArgs("/far")));
+  check("declarations past the buffer fail the request, with the limit",
+    far.includes("[prefetch] .prefetch_declarations_far_over: its declarations (queries and " +
+      `names) are more than `) && far.includes(`bytes; the most is ${declarations_max}`), far);
+  const queries = failure(await call("route_prefetch", routePrefetchArgs("/queries")));
+  check(`the ${queries_max + 1}th query fails the request`,
+    queries.includes(`more than ${queries_max} queries declared`), queries);
 }
 
 unlinkSync(shmFile);
