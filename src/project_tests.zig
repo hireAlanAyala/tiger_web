@@ -555,12 +555,11 @@ test "scaffolded project: its own operations are executed and recorded" {
     // below, holds neither the request nor a completion for it).
     const stamp_throw = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}";
     const thrown = try dev.request(.POST, "/stamp", stamp_throw);
-    // A throw reaches the server as the sidecar's failure flag, which
-    // does not say whether the handler threw or the sidecar could not
-    // answer: the client is told only that nothing was applied. Why is
-    // in the server's log, with the function and the operation that
-    // threw.
-    try thrown.expect_failure(.nothing_applied);
+    // A throw reaches the server as the sidecar's failure flag: the
+    // client is told that nothing was changed and that trying again
+    // will not help. Why is in the server's log, with the function and
+    // the operation that threw.
+    try thrown.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, thrown.body, "handle failed") == null);
     try dev.wait_until_log_count(
         "sidecar failed: .request_stamp (handle_pending): " ++
@@ -591,8 +590,9 @@ test "scaffolded project: its own operations are executed and recorded" {
         "/big",
         "{\"id\":\"" ++ big_id ++ "\",\"size\":307200}",
     );
-    // The SDK's refusal comes back as the same failure flag.
-    try big.expect_failure(.nothing_applied);
+    // The SDK's refusal comes back as the same failure flag, answered
+    // the same way.
+    try big.expect_failure(.failed);
     try dev.wait_until_log_count(
         "[render] .big_page: the page is 307207 bytes; the most a response carries is 130688",
         1,

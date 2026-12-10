@@ -810,13 +810,17 @@ Found 2026-12-10, with the failure page (da17a4c,
   response with no `Set-Cookie`, so a session action on the same
   response (a login, a logout, a new visitor's cookie) is lost with the
   page.
-- [ ] **A sidecar's failure flag is answered "try again"** (read). The
-  flag carries a handler's throw and the SDK's limit refusals alike (a
-  `worker` call over its limit, a page that does not fit), with free
-  text, so the server answers both "nothing was changed, please try
-  again", which is untrue for them. Telling them apart needs a protocol
-  change (the failure answer says which, and a version bump). Not yet
-  approved.
+- [x] **A sidecar's failure flag is answered "try again"** (read).
+  Done: it is answered `failed`. Every flag comes from a sidecar that
+  ran the request and refused it, and the same request fails the same
+  way; no protocol change was needed (`docs/plans/limits.md`, (a)).
+- [ ] **A Zig handler's query that fails returns null, the same as not
+  found, so it never reaches the failure page** (read).
+  `Storage.query` (`src/framework/storage.zig`) returns null for any
+  step that is not a row: no row, busy, an error, corruption.
+  `query_all` stops at a step that fails and returns the rows read
+  before it, so a failure reads as fewer rows. A handler cannot tell a
+  failed read from an empty one, and answers as for missing data.
 
 ## Tickets
 

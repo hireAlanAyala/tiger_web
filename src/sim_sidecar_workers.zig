@@ -89,9 +89,9 @@ test "worker: a handle that fails dispatches nothing, whatever its RESULT carrie
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    // The failure flag cannot say whether the handler threw or the
-    // sidecar could not answer: nothing applied is all that is known.
-    try resp.expect_failure(.nothing_applied);
+    // The sidecar ran the request and refused it: the same request
+    // would fail again.
+    try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "INSERT") == null);
     try std.testing.expectEqual(wal_op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);

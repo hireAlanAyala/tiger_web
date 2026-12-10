@@ -221,6 +221,73 @@ test "sidecar: rerouting a CALL that carried no route is refused → failed" {
     }
 }
 
+// A sidecar's failure flag, at every CALL that can receive it: the
+// sidecar ran the request and refused it, so the same request would
+// fail again (`failed`), whichever trip it came on.
+
+/// One request whose sidecar answers its `calls`-th CALL with the
+/// failure flag; the request is answered `failed` and changes nothing.
+fn expect_failure_flag_failed(h: *TestHarness, calls: u32, datastar: bool) !void {
+    const mark = marks.check("sidecar failed: .");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    if (datastar) {
+        try resp.expect_failure_datastar(.failed);
+    } else {
+        try resp.expect_failure(.failed);
+    }
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+    for (h.server.pipeline_slots) |*slot| try std.testing.expect(slot.stage == .idle);
+}
+
+test "sidecar: failure flag to a one-trip handle_render → failed" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.handle_fails = true;
+    h.inject_post();
+    try expect_failure_flag_failed(&h, 1, false);
+}
+
+test "sidecar: failure flag to a one-trip handle_render, Datastar → failed, as an event" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.handle_fails = true;
+    h.inject_post_datastar();
+    try expect_failure_flag_failed(&h, 1, true);
+}
+
+test "sidecar: failure flag to a route_prefetch → failed" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_prefetch_fails = true;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
+    try expect_failure_flag_failed(&h, 1, false);
+}
+
+test "sidecar: failure flag to a two-trip handle_render → failed" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.handle_fails = true;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
+    try expect_failure_flag_failed(&h, 2, false);
+}
+
 /// Tick until the sidecar has answered `count` CALLs.
 fn wait_until_calls(h: *TestHarness, count: u32) !void {
     for (0..TestHarness.max_wait_ticks) |_| {

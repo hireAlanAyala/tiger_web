@@ -1947,14 +1947,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .success => server.shm_on_success(slot, result.data),
                 .failure => {
                     shm_failure_log(slot, result.data);
-                    // A handler that threw, a limit the SDK refused, and
-                    // a CALL the sidecar could not read all come back as
-                    // this one flag with free text: the server cannot
-                    // tell the application's failure from the
-                    // infrastructure's, so it claims no more than that
-                    // nothing was applied. Telling them apart is a
-                    // protocol change (`docs/plans/limits.md`).
-                    server.cancel_slot(slot, .out_of_dispatch, .nothing_applied);
+                    // A sidecar that sends this is alive, read the CALL,
+                    // ran it and refused: a handler threw, the SDK
+                    // refused a limit at the call, or the CALL made no
+                    // sense to it. The same request fails the same way.
+                    // The failures asking again can mend (no sidecar,
+                    // one that died, no answer in time) never come as
+                    // a flag: the server sees them itself.
+                    server.cancel_slot(slot, .out_of_dispatch, .failed);
                 },
                 .route_declined => server.shm_on_route_declined(slot),
                 .rerouted => server.shm_on_rerouted(slot, result.data),
@@ -1962,9 +1962,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Why a sidecar could not answer, as it said. The client is
-        /// told only that nothing was applied (`failure_page.zig`); the
-        /// reason is for
-        /// whoever runs the server, and this log is where the reasons
+        /// told only that it failed (`failure_page.zig`); the reason is
+        /// for whoever runs the server, and this log is where the reasons
         /// of every process are read together. A sidecar's own output
         /// may go nowhere.
         fn shm_failure_log(slot: *const PipelineSlot, data: []const u8) void {

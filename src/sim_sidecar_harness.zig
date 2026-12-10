@@ -212,6 +212,11 @@ const SimSidecar = struct {
     /// none of that with a failure; the server must not read it.
     handle_fails: bool,
 
+    /// When set, a route_prefetch RESULT is flagged a failure, as when
+    /// a prefetch threw, and still carries the route result. The
+    /// server must not read it.
+    route_prefetch_fails: bool,
+
     /// When set, a dispatch carries these bytes as its args in place
     /// of `worker_dispatch_args`. No correct sidecar sends args
     /// without an id.
@@ -302,6 +307,7 @@ const SimSidecar = struct {
             .handle_result_cut_short = false,
             .handle_result_data = null,
             .handle_fails = false,
+            .route_prefetch_fails = false,
             .process = process_first + slot,
             .dispatch_args_override = null,
             .completion_calls_processed = 0,
@@ -561,6 +567,10 @@ const SimSidecar = struct {
                 .reroute_unrouted => .rerouted,
                 .never, .unrouted_handle_render, .reroute => .success,
             };
+            if (self.route_prefetch_fails) {
+                assert(flag == .success);
+                flag = .failure;
+            }
         } else {
             @panic("sim sidecar: a CALL for a function no sidecar has");
         }

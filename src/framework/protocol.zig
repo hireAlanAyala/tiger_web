@@ -456,6 +456,9 @@ pub const function_name_max = 128;
 /// RESULT flag byte.
 pub const ResultFlag = enum(u8) {
     success = 0x00,
+    /// The sidecar ran the CALL and refused it (a handler threw, a
+    /// limit refused at the call, a CALL it could not read); `data` is
+    /// the reason, for the log. The same request would fail again.
     failure = 0x01,
     /// No handler's `route` accepted the request the CALL carried: the
     /// sidecar is healthy and the request is not one the app accepts.

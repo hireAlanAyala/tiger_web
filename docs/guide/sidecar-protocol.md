@@ -189,7 +189,7 @@ answer to a later one.
 | Flag | Value | Meaning | The client gets |
 |------|-------|---------|-----------------|
 | success | 0x00 | `data` is the function's result | the rendered page |
-| failure | 0x01 | the sidecar could not answer (handler threw, unknown operation); `data` is the reason as text, at most `failure_text_max` (1024) bytes | the failure page, "nothing was changed, please try again", and nothing of the reason |
+| failure | 0x01 | the sidecar ran the CALL and refused it (handler threw, a limit refused at the call, unknown operation); `data` is the reason as text, at most `failure_text_max` (1024) bytes | the failure page, "nothing was changed, trying again will not help", and nothing of the reason |
 | route_declined | 0x02 | no handler's `route` accepted this request | the same response as an unknown URL |
 | rerouted | 0x03 | the named operation's `route` declined and another's accepted; `data` is a `route_prefetch` result | the rendered page, after one more CALL |
 
@@ -200,11 +200,11 @@ why a request failed; a sidecar's own output may go nowhere. Say which
 function of which operation failed. The client is never sent the
 reason.
 
-The server cannot tell from the flag whether asking again can work: a
-handler that threw and a limit the adapter refused look the same. So
-the client is told to try again even when the same request will fail
-the same way. Telling them apart is a protocol change, not yet
-approved (`docs/plans/limits.md`, "Not built", (a)).
+A sidecar that sends `failure` is alive and ran the request, so the
+same request fails the same way: the client is told trying again will
+not help. Send it only for that. Failures a retry can mend (no sidecar,
+one that died, no answer in time) the server sees itself, and tells the
+client to try again.
 
 `route_declined` is valid only in answer to a CALL that asked for
 `route`: `route_prefetch`, or `handle_render` with a route section.

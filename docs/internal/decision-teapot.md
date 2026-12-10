@@ -56,11 +56,11 @@ calls").
 the framework cannot carry out gets 200 and the framework's page
 (`src/framework/failure_page.zig`), with one of the three outcomes
 above. The page is generic and plain, and a project cannot give its
-own yet (owner, 2026-12-10). What remains (`docs/plans/limits.md`,
-"Not built"): a sidecar's failure flag is answered "try again" even
-when the request cannot succeed, because a handler's throw and the
-SDK's limit refusals arrive as one flag; the page carries no
-reference yet; outcomes and failures are not counted per operation;
+own yet (owner, 2026-12-10). A sidecar's failure flag (a handler
+that threw, a limit the SDK refused) is answered "the operation
+failed": the sidecar ran the request, and the same request fails the
+same way. What remains (`docs/plans/limits.md`, "Not built"): the page
+carries no reference yet; outcomes and failures are not counted per operation;
 a protocol violation does not restart the sidecar.
 
 ## The framework and its developer

@@ -174,12 +174,13 @@ fn route_operation(value: u16) bool {
 /// What the server must do with a RESULT, as its construction says.
 const Verdict = enum {
     accept,
-    /// Refused whole: over a limit or not readable. The same answer
-    /// would be refused again (the failure page, `.failed`).
+    /// Refused whole: over a limit or not readable, or the sidecar said
+    /// it failed. The same request would fail again (the failure page,
+    /// `.failed`).
     refuse,
     /// Refused whole for what the server lacks now (room in the pending
-    /// index, a large response buffer), or the sidecar said it failed:
-    /// asking again can work (the failure page, `.nothing_applied`).
+    /// index, a large response buffer): asking again can work (the
+    /// failure page, `.nothing_applied`).
     nothing_applied,
     /// Taken, and a write of it fails: rolled back, nothing kept (the
     /// failure page, `.failed`).
@@ -1032,7 +1033,7 @@ fn handle_render_answer(env: *Env, call: Call) void {
             data = env.answer[0..record.len];
         },
         .failure => {
-            answered.verdict = .nothing_applied;
+            answered.verdict = .refuse;
             data = noise_make(env);
         },
         .unreadable => data = noise_make(env),
@@ -1064,7 +1065,7 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
             data = env.answer[0..record.len];
         },
         .failure => {
-            answered.verdict = .nothing_applied;
+            answered.verdict = .refuse;
             data = noise_make(env);
         },
         .rerouted, .unreadable => data = noise_make(env),

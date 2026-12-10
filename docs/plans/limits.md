@@ -71,12 +71,11 @@ known about the outcome (`failure_page.Outcome`):
 - Nothing was changed, please try again (`nothing_applied`): no
   sidecar ready, every slot stuck, a CALL that could not be sent, no
   answer in time, the sidecar gone before the commit, no room among
-  the dispatches waiting, no large response buffer free. And a
-  sidecar's failure flag: see (a) below.
+  the dispatches waiting, no large response buffer free.
 - Nothing was changed, trying again will not help (`failed`): an
   answer over a limit or one that does not parse, a declared query or
   a write that failed, a value read over the limit, a Zig handler's
-  dispatch or writes over a limit.
+  dispatch or writes over a limit, a sidecar's failure flag (a).
 - Your changes were saved, this page could not be shown
   (`saved_not_shown`): a Zig handler's Datastar page that fits its
   render buffer and not the response, when the commit kept a write or
@@ -88,15 +87,14 @@ The developer gets the detail in the log; the page never shows it.
   as before: the server does not answer what it did not read.
 - Not HTTP 418: the teapot is the philosophy, not a status.
 
-### Not built
+- **(a) A sidecar's failure flag is answered `failed`.** A sidecar
+  that sends it is alive and ran the request: a handler threw, the SDK
+  refused a limit at the call, or the CALL made no sense to it, and the
+  same request fails the same way. Failures a retry can mend (no
+  sidecar, one that died, no answer in time) never come as a flag: the
+  server sees them itself. No protocol change was needed.
 
-- **(a) A sidecar's failure flag is answered "try again".** It carries
-  a handler's throw and the SDK's limit refusals alike (a `worker`
-  call over its limit, a page that does not fit), with free text, so
-  the server cannot tell them apart. Both get "nothing was changed,
-  please try again", which is untrue for them: the same request fails
-  the same way. Telling them apart needs a change to the protocol (the
-  failure answer says which, and a version bump). Not yet approved.
+### Not built
 - **(b) A protocol violation does not kill and restart the sidecar.**
   The answer is refused and the request answered; the sidecar stays
   connected. Only the response timeout closes its connection
@@ -213,8 +211,8 @@ For the owner, one line each:
 - The pool can be held by stalled clients (above).
 - ~~An answer over a limit gets 503, whose text says a retry can
   work.~~ Resolved by da17a4c: it gets the failure page saying trying
-  again will not help. Except (a) above: a limit the SDK refuses comes
-  as the sidecar's failure flag and is still answered "try again".
+  again will not help. A limit the SDK refuses comes as the sidecar's
+  failure flag, answered the same way since (a).
 - A failure page carries no cookie. A session action on the same
   response (a login, a logout, a new visitor's cookie) is lost with the
   page.

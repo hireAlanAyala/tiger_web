@@ -280,8 +280,8 @@ sidecar, by the same code from the log onwards:
   handle's writes are kept and nothing is logged. (Before 2026-12-10:
   500 and 503. A TypeScript `worker` call the SDK refuses at a limit
   throws in the handler, which reaches the server as the sidecar's
-  failure flag and is answered "try again": `docs/plans/limits.md`,
-  "Not built", (a).)
+  failure flag and is answered as the native refusal is: nothing was
+  changed, trying again will not help (`docs/plans/limits.md`, (a)).)
 - The same recovery: a restart reads the dispatch back from the log,
   and a server that died at the COMMIT does not run its worker.
 
