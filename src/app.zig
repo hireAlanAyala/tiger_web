@@ -487,57 +487,13 @@ pub fn render_buf_for_response(send_buf: []u8, is_datastar_request: bool) []u8 {
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
 
-/// The most bytes of page one response can carry: what is left of a
-/// connection's send buffer (`http.send_buf_max`, 65,536) once the
-/// response's own bytes are in it.
-///
-/// - A full page: the header reserve before the body (384, which holds
-///   the longest headers with a cookie), 65,536 - 384 = 65,152.
-/// - A Datastar request: the event stream's headers with room for the
-///   longest cookie (`sse.headers_max`, 352), then one patch event's
-///   framing around the page (`sse.patch_event_overhead`, 48),
-///   65,536 - 352 - 48 = 65,136.
-///
-/// Why these numbers: the send buffer is 64 KiB per connection, a
-/// benchmarked decision (`decision-send-buffer-size.md`). A larger
-/// page is to borrow a larger buffer from a pool allocated at startup
-/// (`docs/plans/limits.md`); this function is where that raises the
-/// limit.
-///
-/// What a page over it gets, and who checks: a sidecar's page is
-/// refused with its whole handle answer when the server reads the
-/// RESULT, before any of its writes are applied (`server.zig`,
-/// `parse_combined_result_into_slot`), and the sidecar is to refuse it
-/// at the render (not yet). A native handler renders into a buffer of
-/// this size (`render_buf_for_response`; the Datastar scratch buffer is
-/// the whole send buffer, so a native Datastar page can be over it).
-/// `encode_response` stops the server on a page over it: the server
-/// checked a sidecar's, so only a native handler's can get there.
-pub fn response_body_max(is_datastar_request: bool) u32 {
-    return if (is_datastar_request)
-        http.send_buf_max - sse.headers_max - sse.patch_event_overhead
-    else
-        http.send_buf_max - http_response.header_reserve;
-}
-
-// Render budget invariants. `response_body_max` subtracts from the
-// send buffer; check statically that each subtrahend fits, so a budget
-// regression fails to build rather than underflowing at runtime.
-//
-// Followed TB's `message_buffer.zig:137` shape — comptime asserts
-// guard a specific unsafe operation, not generic constant sanity.
-comptime {
-    assert(http.send_buf_max > http_response.header_reserve);
-    assert(http.send_buf_max > sse.headers_max + sse.patch_event_overhead);
-    assert(response_body_max(false) == 65_152);
-    assert(response_body_max(true) == 65_136);
-    // The event stream's headers keep 256 bytes for a cookie
-    // (`sse.headers_max`): the longest the server writes fits. The full
-    // page's reserve is checked where it is written (`backfill_headers`).
-    const sse_headers_without_cookie = sse.headers_max - 256;
-    assert(sse_headers_without_cookie + auth.set_cookie_header_max <= sse.headers_max);
-    assert(sse_headers_without_cookie + auth.clear_cookie_header_max <= sse.headers_max);
-}
+/// The most bytes of page one response can carry, for the buffer it is
+/// encoded into: a connection's own, or a large one borrowed for a
+/// sidecar's page. The arithmetic, the numbers for each kind of
+/// response and who checks are beside it, in the framework
+/// (`http_response.page_max`), where the protocol's vectors read it too.
+pub const response_body_max = http_response.page_max;
+pub const ResponseBuffer = http_response.ResponseBuffer;
 
 // commit_and_encode removed — inlined into server.commit_dispatch.
 // The pipeline stages (handle, render, encode) are now driven by the
@@ -570,9 +526,12 @@ pub fn encode_response(
     );
     const set_cookie: ?[]const u8 = if (cookie_hdr.len > 0) cookie_hdr.slice() else null;
 
-    // The budget is the connection's send buffer's (`response_body_max`).
-    assert(send_buf.len == http.send_buf_max);
-    if (html.len > response_body_max(is_datastar_request)) {
+    // Encoded into whichever buffer it is handed: a connection's own, or
+    // a large one a sidecar's page borrowed. The budget is that buffer's.
+    const buffer: ResponseBuffer =
+        if (send_buf.len == http.response_large_max) .large else .connection;
+    assert(send_buf.len == buffer.size());
+    if (html.len > response_body_max(buffer, is_datastar_request)) {
         @panic("render output exceeded send buffer (" ++
             std.fmt.comptimePrint("{}KB", .{http.send_buf_max / 1024}) ++
             ") — reduce items per page or shrink templates");

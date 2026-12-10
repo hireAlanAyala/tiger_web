@@ -41,10 +41,13 @@ comptime {
 }
 
 /// What a user's build leaves undecided takes these. The same numbers
-/// as the repository build's defaults for `-Dsidecar-count` and
-/// `-Dpipeline-slots`.
+/// as the repository build's defaults for `-Dsidecar-count`,
+/// `-Dpipeline-slots` and `-Dresponse-large-buffers`.
 pub const sidecar_count_default: u8 = 1;
 pub const pipeline_slots_default: u8 = 4;
+/// Provisional: see `response_large_buffers_max` in
+/// `src/framework/constants.zig`, which says what is to be measured.
+pub const response_large_buffers_default: u8 = 8;
 pub const release_default = "65535.0.0";
 pub const release_client_min_default = "0.0.0";
 
@@ -77,6 +80,7 @@ pub fn stdx_module_add(b: *std.Build) *std.Build.Module {
 pub const Options = struct {
     sidecar_count: u8,
     pipeline_slots: u8,
+    response_large_buffers: u8,
     config_verify: bool,
     git_commit: [40]u8,
     release: []const u8,
@@ -89,9 +93,11 @@ pub const Options = struct {
 pub fn options_add(b: *std.Build, options: Options) *std.Build.Step.Options {
     assert(options.sidecar_count > 0);
     assert(options.pipeline_slots > 0);
+    assert(options.response_large_buffers > 0);
     const o = b.addOptions();
     o.addOption(u8, "sidecar_count", options.sidecar_count);
     o.addOption(u8, "pipeline_slots", options.pipeline_slots);
+    o.addOption(u8, "response_large_buffers", options.response_large_buffers);
     o.addOption(bool, "config_verify", options.config_verify);
     o.addOption(?[40]u8, "git_commit", options.git_commit);
     o.addOption([]const u8, "release", options.release);
@@ -265,6 +271,7 @@ pub fn build(b: *std.Build) void {
         .build_options = options_add(b, .{
             .sidecar_count = sidecar_count_default,
             .pipeline_slots = pipeline_slots_default,
+            .response_large_buffers = response_large_buffers_default,
             .config_verify = optimize == .Debug,
             .git_commit = git_commit_str[0..40].*,
             .release = release_default,

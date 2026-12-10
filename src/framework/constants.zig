@@ -62,6 +62,39 @@ comptime {
 }
 
 // ---------------------------------------------------------------------------
+// Responses — the large response buffers.
+// ---------------------------------------------------------------------------
+
+/// How many large response buffers (`http.response_large_max`, 128 KiB
+/// each) the server allocates at startup (`response_pool.zig`): how
+/// many responses with a page over a connection's own send buffer can
+/// be in flight at once.
+///
+/// PROVISIONAL: 8 is not measured. It is to be measured after the pool
+/// is built and proposed to the owner: refusals, throughput and memory
+/// under ordinary, large and mixed traffic, and with slow clients (a
+/// client that reads slowly holds its buffer until its response is
+/// sent). Varied for that by `-Dresponse-large-buffers` (an option of
+/// this repository's build only, as `-Dpipeline-slots` is: a user's
+/// project build takes the default).
+///
+/// What a large page gets when all are held: its handle answer is
+/// refused whole when the server reads it, nothing of it applied
+/// (`server.zig`, `page_buffer_reserve`), with a warning that names
+/// the operation, the page's size and the count.
+///
+/// What it costs: count × 131,072 bytes on the heap, allocated once:
+/// 1 MiB at 8. A connection's own send buffer stays 64 KiB, so 128
+/// connections cost what they did (`decision-send-buffer-size.md`).
+pub const response_large_buffers_max: u8 = build_options.response_large_buffers;
+
+comptime {
+    assert(response_large_buffers_max >= 1);
+    // Bounded: the pool's busy set is one word of at most 64 bits.
+    assert(response_large_buffers_max <= 64);
+}
+
+// ---------------------------------------------------------------------------
 // Server — connection pool.
 // ---------------------------------------------------------------------------
 

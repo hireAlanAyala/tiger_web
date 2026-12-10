@@ -68,6 +68,7 @@ comptime {
     _ = @import("framework/pending_dispatch.zig");
     _ = @import("framework/queue.zig");
     _ = @import("framework/read_only_storage.zig");
+    _ = @import("framework/response_pool.zig");
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/time.zig");

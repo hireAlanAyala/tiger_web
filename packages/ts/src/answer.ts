@@ -15,7 +15,7 @@
 
 import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
-  queries_max, declarations_max, cell_value_max,
+  queries_max, declarations_max, cell_value_max, page_max,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { assert } from "./types.ts";
@@ -112,7 +112,8 @@ export function writeRecord(
 ///   [status_len:2 BE][status][session:1][write_count:1][writes...]
 ///   [dispatch_count:1][dispatches...][page]
 /// and return where it ends. Throws, failing the request, when the
-/// page or the whole answer does not fit `buf`.
+/// page is over what a response carries (`page_max`), or the page or
+/// the whole answer does not fit `buf`.
 export function handleAnswerEncode(
   buf: Uint8Array, dv: DataView, start: number, operation: string,
   status: string, sessionAction: number, writes: Write[], dispatches: Dispatch[], page: string,
@@ -155,11 +156,25 @@ export function handleAnswerEncode(
   const room = buf.length - pos;
   const { read, written } = encoder.encodeInto(page, buf.subarray(pos));
   if (read < page.length) {
+    const bytes = Buffer.byteLength(page, "utf8");
+    if (bytes > page_max) throw pageOverLimit(operation, bytes);
     throw new Error(
-      `[render] .${operation}: the page is ${Buffer.byteLength(page, "utf8")} bytes, and ` +
+      `[render] .${operation}: the page is ${bytes} bytes, and ` +
       `the answer has room for ${room} after its writes and dispatches`);
   }
+  if (written > page_max) throw pageOverLimit(operation, written);
   return pos + written;
+}
+
+/// A page over what one response carries: `page_max`, a full page's
+/// budget in the server's large response buffer (130,688 bytes:
+/// `http_response.page_max`). The server refuses it at the RESULT, and
+/// does the same for a Datastar request's page over 130,672; the CALL
+/// does not say which a request is, so only the larger is checked here.
+function pageOverLimit(operation: string, bytes: number): Error {
+  return new Error(
+    `[render] .${operation}: the page is ${bytes} bytes; the most a response ` +
+    `carries is ${page_max}. Paginate, or render less`);
 }
 
 /// Write a two-trip route result in `buf` from its start:

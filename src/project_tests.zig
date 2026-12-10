@@ -318,11 +318,16 @@ const stamp_item_source =
     \\
 ;
 
-/// A handler that writes and then renders a page larger than a whole
-/// answer (256 KiB). The sidecar refuses the page instead of cutting
-/// it: the request fails, and its write is not applied.
+/// A handler that writes and then renders a page of the size it is
+/// asked for. Of 100 KB, over a connection's own send buffer (64 KiB),
+/// the page is sent from a large one the server lends; of 300 KB, over
+/// what any response carries (130,688), the sidecar refuses the page
+/// instead of cutting it: the request fails, and its write is not
+/// applied.
 const big_page_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type {
+    \\  RouteRequest, RouteResult, HandleContext, RenderContext, WriteDb,
+    \\} from "tigerweb-node";
     \\
     \\// [route] .big_page
     \\// match POST /big
@@ -330,7 +335,7 @@ const big_page_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id } };
+    \\  return { id, body: { id, size: Number(parsed.size) } };
     \\}
     \\
     \\// [prefetch] .big_page
@@ -338,13 +343,14 @@ const big_page_source =
     \\
     \\// [handle] .big_page
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id, "big-page-item");
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id,
+    \\    "big-page-" + ctx.body.size);
     \\  return "ok";
     \\}
     \\
     \\// [render] .big_page
-    \\export function render(): string {
-    \\  return "<p>" + "x".repeat(300 * 1024) + "</p>";
+    \\export function render(ctx: RenderContext): string {
+    \\  return "<p>" + "x".repeat(ctx.body.size) + "</p>";
     \\}
     \\
 ;
@@ -557,19 +563,38 @@ test "scaffolded project: its own operations are executed and recorded" {
         1,
     );
 
-    // A page larger than the whole answer: the sidecar refuses it,
-    // naming its size, and the request fails with its write unapplied
-    // (the log, read below, holds no entry for it).
+    // A page of 100 KB, over a connection's own send buffer: sent from
+    // a buffer the server lends, and received whole.
+    const large_id = "fedcba9876543210fedcba9876543211";
+    const large = try dev.request(
+        .POST,
+        "/big",
+        "{\"id\":\"" ++ large_id ++ "\",\"size\":100000}",
+    );
+    try std.testing.expectEqual(std.http.Status.ok, large.status);
+    try std.testing.expectEqual(@as(usize, "<p></p>".len + 100_000), large.body.len);
+    try std.testing.expect(std.mem.startsWith(u8, large.body, "<p>xxx"));
+    try std.testing.expect(std.mem.endsWith(u8, large.body, "xxx</p>"));
+    try std.testing.expectEqual(@as(usize, 100_000), std.mem.count(u8, large.body, "x"));
+
+    // A page over what a response carries: the sidecar refuses it,
+    // naming its size and the limit, and the request fails with its
+    // write unapplied (the log, read below, holds no entry for it).
     const big_id = "fedcba9876543210fedcba9876543210";
-    const big = try dev.request(.POST, "/big", "{\"id\":\"" ++ big_id ++ "\"}");
+    const big = try dev.request(
+        .POST,
+        "/big",
+        "{\"id\":\"" ++ big_id ++ "\",\"size\":307200}",
+    );
     try std.testing.expectEqual(std.http.Status.service_unavailable, big.status);
     try dev.wait_until_log_count(
-        "[render] .big_page: the page is 307207 bytes, and the answer has room for",
+        "[render] .big_page: the page is 307207 bytes; the most a response carries is 130688",
         1,
     );
     const list_after_big = try dev.request(.GET, "/", null);
     try std.testing.expectEqual(std.http.Status.ok, list_after_big.status);
-    try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-item") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-100000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-307200") == null);
 
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
@@ -599,8 +624,9 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expectEqual(@as(u32, 3), requests);
     try std.testing.expectEqual(@as(u32, 3), completions);
 
+    // Of the two pages, the one sent: its request's write.
     const big_page = try registry_value(shell, project, "big_page");
-    try std.testing.expectEqual(@as(u32, 0), try wal_entries_count(shell, project, big_page, 1));
+    try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, big_page, 1));
 }
 
 test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {

@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
 const ConnectionType = @import("connection.zig").ConnectionType;
+const ResponsePool = @import("response_pool.zig").ResponsePool;
 const Time = @import("time.zig").Time;
 const constants = @import("constants.zig");
 const marks = @import("marks.zig");
@@ -372,10 +373,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// dispatch's lifetime; on channel close, slots whose
             /// `.channel` matches are recovered.
             channel: ?*SidecarChannel = null,
+            /// The large response buffer this request's page needs, held
+            /// from the handle RESULT that was accepted until the render
+            /// hands it to the connection (`response_pool.zig`). Null for
+            /// a page that fits the connection's own buffer. The whole
+            /// interval is one dispatch: between dispatches no slot
+            /// holds one (`invariants`).
+            response_large: ?*ResponsePool.Buffer = null,
 
             /// Reset pipeline state to idle. Uses struct default init —
             /// total by construction, can't miss a field when new ones are added.
+            /// A buffer the slot holds is given back first (`pipeline_reset`).
             fn reset(slot: *PipelineSlot) void {
+                assert(slot.response_large == null);
                 slot.* = .{};
             }
         };
@@ -451,6 +461,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The slice never moves: a slot's address is stable for the
         /// life of the Server.
         pipeline_slots: []PipelineSlot,
+        /// The large response buffers a sidecar's page over a
+        /// connection's own send buffer borrows (`response_pool.zig`,
+        /// which says who holds one when). Allocated in `init`.
+        response_pool: ResponsePool,
         /// Which slot holds the exclusive write lock (null = free).
         /// SQLite WAL mode allows concurrent reads but one writer.
         /// Acquire/release are bracketed within commit_handle (native)
@@ -695,6 +709,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (pipeline_slots) |*slot| slot.* = .{};
             assert(pipeline_slots.len == pipeline_slots_max);
 
+            var response_pool = try ResponsePool.init(allocator);
+            errdefer response_pool.deinit(allocator);
+            assert(response_pool.free_count() == ResponsePool.count);
+
             return Server{
                 .io = io,
                 .state_machine = state_machine,
@@ -704,6 +722,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .connections = connections,
                 .connections_used = 0,
                 .pipeline_slots = pipeline_slots,
+                .response_pool = response_pool,
                 .wal = wal,
                 .log_off_dispatches = 0,
                 .log_off_completions = 0,
@@ -724,6 +743,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     @ptrCast(server),
                     on_connection_ready,
                     on_connection_close,
+                    &server.response_pool,
                 );
             }
         }
@@ -2303,6 +2323,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             allocator.free(server.connections);
             allocator.free(server.pipeline_slots);
+            server.response_pool.deinit(allocator);
             server.* = undefined;
         }
 
@@ -3223,14 +3244,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             if (!page_fits_response(slot)) return false;
             if (!server.dispatches_have_room(slot)) return false;
+            // Last: every check that can refuse the answer has passed,
+            // so a buffer taken here is used by the render.
+            if (!server.page_buffer_reserve(slot)) return false;
             return true;
         }
 
         /// Whether the page of a parsed answer fits the response it is
-        /// for (`App.response_body_max`), with a warning when it does
-        /// not. Checked here, before `.execute_writes`, so a page that
-        /// cannot be sent fails the request with none of its writes
-        /// applied. A worker completion's page is not sent: no limit.
+        /// for, in a large buffer if not in the connection's own
+        /// (`App.response_body_max(.large, ...)`), with a warning when
+        /// it does not. Checked here, before `.execute_writes`, so a
+        /// page that cannot be sent fails the request with none of its
+        /// writes applied. A worker completion's page is not sent: no
+        /// limit.
         fn page_fits_response(slot: *const PipelineSlot) bool {
             assert(slot.stage == .handle_pending);
             const html_len = slot.sidecar.html_len;
@@ -3239,7 +3265,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(slot.sidecar.worker_completes_op != 0);
                 return true;
             };
-            const page_max = App.response_body_max(conn.is_datastar_request);
+            const page_max = App.response_body_max(.large, conn.is_datastar_request);
             if (html_len <= page_max) return true;
             log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
                 "the limit is {d}{s}", .{
@@ -3249,6 +3275,36 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (conn.is_datastar_request) " for a Datastar request" else "",
             });
             return false;
+        }
+
+        /// Reserve the buffer the page will be sent from: none for a page
+        /// the connection's own buffer holds; a large one, taken now and
+        /// held by the slot until the render, for a larger page
+        /// (`response_pool.zig`). With none free the answer is refused
+        /// whole, nothing of it applied, with a warning. Reserved here,
+        /// before `.execute_writes`, because a page that cannot be sent
+        /// must not leave its writes behind.
+        fn page_buffer_reserve(server: *Server, slot: *PipelineSlot) bool {
+            assert(slot.stage == .handle_pending);
+            assert(slot.response_large == null);
+            const conn = slot.connection orelse return true;
+            const html_len = slot.sidecar.html_len;
+            // Pair: `page_fits_response` refused a page over this.
+            assert(html_len <= App.response_body_max(.large, conn.is_datastar_request));
+            if (html_len <= App.response_body_max(.connection, conn.is_datastar_request)) {
+                return true;
+            }
+            slot.response_large = server.response_pool.acquire() orelse {
+                log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
+                    "over a connection's {d}, and all {d} large response buffers are in use", .{
+                    @tagName(slot.sidecar.operation),
+                    html_len,
+                    App.response_body_max(.connection, conn.is_datastar_request),
+                    ResponsePool.count,
+                });
+                return false;
+            };
+            return true;
         }
 
         /// Whether the pending index can take every dispatch this
@@ -4078,6 +4134,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const conn_opt = slot.connection;
             if (conn_opt == null) {
+                // A completion's page is not sent: nothing was reserved.
+                assert(slot.response_large == null);
                 // Worker completion — no HTTP response to deliver.
                 // Cancel any open spans for this slot before reset
                 // (the .render start emitted in commit_execute_writes
@@ -4092,13 +4150,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sm = server.state_machine;
             const msg = slot.msg.?;
             const html = slot.sidecar.html();
-            // Pair: `page_fits_response` refused a longer page.
-            assert(html.len <= App.response_body_max(conn.is_datastar_request));
+            // Pair: `page_buffer_reserve` took a large buffer for a page
+            // over the connection's own, and refused one over that.
+            const buffer = slot.response_large;
+            const buffer_kind: App.ResponseBuffer = if (buffer == null) .connection else .large;
+            assert(html.len <= App.response_body_max(buffer_kind, conn.is_datastar_request));
+            const send_buf: []u8 = if (buffer) |large| large else &conn.send_buf;
 
             const commit_result = App.encode_response(
                 slot.sidecar.handle_status,
                 html,
-                &conn.send_buf,
+                send_buf,
                 conn.is_datastar_request,
                 slot.sidecar.handle_session_action,
                 msg.user_id,
@@ -4115,7 +4177,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             } });
 
             conn.keep_alive = commit_result.response.keep_alive;
-            conn.set_response(commit_result.response.offset, commit_result.response.len);
+            const response = commit_result.response;
+            if (buffer) |large| {
+                // The hand-over: the slot lets go, the connection holds
+                // it until its send ends.
+                slot.response_large = null;
+                conn.set_response_large(large, response.offset, response.len);
+            } else {
+                conn.set_response(response.offset, response.len);
+            }
 
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
@@ -4158,6 +4228,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.worker_completion_abandoned(&server.worker_dispatch.entries[index]);
             }
             server.handlers[idx].reset_handler_state();
+            // A request that ends before its render (refused, failed,
+            // cancelled, its connection or sidecar closed) gives back
+            // the buffer its page was to be sent from.
+            if (slot.response_large) |buffer| {
+                assert(slot.connection != null);
+                slot.response_large = null;
+                server.response_pool.release(buffer);
+            }
             // slot.reset() clears slot.channel, which ends the slot's
             // binding to its sidecar — see `ready_channel` and
             // `SidecarChannel`'s design-journey doc.
@@ -4839,6 +4917,37 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     else => {},
                 }
             }
+            server.invariants_response_pool();
+        }
+
+        /// Every large response buffer is free or has exactly one
+        /// holder: a slot (only within a dispatch, so never here) or a
+        /// connection that sends from it (`response_pool.zig`).
+        fn invariants_response_pool(server: *const Server) void {
+            const pool = &server.response_pool;
+            var seen: stdx.BitSetType(ResponsePool.count) = .{};
+            var held_by_slots: u32 = 0;
+            var held_by_connections: u32 = 0;
+            for (server.pipeline_slots) |*slot| {
+                const buffer = slot.response_large orelse continue;
+                assert(pool.held(buffer));
+                assert(!seen.is_set(pool.index_of(buffer)));
+                seen.set(pool.index_of(buffer));
+                held_by_slots += 1;
+            }
+            for (server.connections) |*conn| {
+                const buffer = conn.send_buf_large orelse continue;
+                assert(conn.state == .sending);
+                assert(pool.held(buffer));
+                assert(!seen.is_set(pool.index_of(buffer)));
+                seen.set(pool.index_of(buffer));
+                held_by_connections += 1;
+            }
+            // A slot holds one from its RESULT to its render, within one
+            // dispatch; these checks run between dispatches.
+            assert(held_by_slots == 0);
+            assert(pool.free_count() + held_by_slots + held_by_connections == ResponsePool.count);
+            assert(seen.count() == ResponsePool.count - pool.free_count());
         }
     };
 }

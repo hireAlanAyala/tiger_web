@@ -21,7 +21,8 @@ import { join } from "node:path";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
-  buildCallFrame, cell_value_max, declarations_max, frame_max, queries_max, ResultFlag, sql_max, writes_max,
+  buildCallFrame, cell_value_max, declarations_max, frame_max, page_max, queries_max, ResultFlag,
+  sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -65,10 +66,10 @@ const writesThen = (count: number, pageBytes: number) => ({
 const declarationSql = "SELECT name FROM items WHERE name = ?1";
 const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 1 + 2 * 3;
 
-// The room a page has in an answer with status "ok" and no writes or
-// dispatches: frame_max less the RESULT header (10), the status (2 + 2),
-// the session action, write count and dispatch count (1 each).
-const pageRoomNoWrites = frame_max - 10 - 4 - 3;
+// An answer's bytes besides its page, with status "ok" and no writes or
+// dispatches: the status (2 + 2), the session action, write count and
+// dispatch count (1 each).
+const answerNoWrites = 4 + 3;
 
 const modules: Record<string, any> = {
   ctx_writes_over: {
@@ -104,9 +105,17 @@ const modules: Record<string, any> = {
   params_at_limit: {
     handle: (_ctx: any, db: any) => { db.execute(insert, ...new Array(255).fill(1)); return "ok"; },
   },
-  page_fits: writesThen(0, pageRoomNoWrites),
-  page_over: writesThen(0, pageRoomNoWrites + 1),
+  page_fits: writesThen(0, page_max),
+  page_over: writesThen(0, page_max + 1),
   page_over_with_write: writesThen(1, 300 * 1024),
+  // Three writes of the largest value leave less than a page's limit.
+  page_after_writes: {
+    handle: (_ctx: any, db: any) => {
+      for (let i = 0; i < 3; i++) db.execute(insert, `${id}${i}`, "v".repeat(cell_value_max));
+      return "ok";
+    },
+    render: () => page(100_000),
+  },
   rows: {
     handle: (ctx: any) => { handleRan = true; handleSaw = ctx.prefetched; return "ok"; },
     render: () => "rows",
@@ -393,16 +402,21 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 // --- The page: whole, or the request fails.
 {
   const fits = await handle("page_fits");
-  check("a page that fills the answer exactly is sent whole",
-    fits.flag === ResultFlag.success && fits.data.length === frame_max - 10,
+  check("a page of what a response carries (page_max) is sent whole",
+    fits.flag === ResultFlag.success && fits.data.length === answerNoWrites + page_max,
     `flag ${fits.flag}, ${fits.data.length} bytes`);
   const over = failure(await handle("page_over"));
-  check("a page one byte over fails the request, with its size and the room",
-    over.includes(`[render] .page_over: the page is ${pageRoomNoWrites + 1} bytes, and the ` +
-      `answer has room for ${pageRoomNoWrites} after its writes and dispatches`), over);
+  check("a page one byte over fails the request, with its size and the limit",
+    over.includes(`[render] .page_over: the page is ${page_max + 1} bytes; the most a ` +
+      `response carries is ${page_max}`), over);
   const withWrite = failure(await handle("page_over_with_write"));
   check("with writes, the request fails all the same (no write is sent)",
-    withWrite.includes(`[render] .page_over_with_write: the page is ${300 * 1024} bytes`), withWrite);
+    withWrite.includes(`[render] .page_over_with_write: the page is ${300 * 1024} bytes; ` +
+      `the most a response carries is ${page_max}`), withWrite);
+  const afterWrites = failure(await handle("page_after_writes"));
+  check("a page under the limit that the writes leave no room for fails the request",
+    afterWrites.includes(`[render] .page_after_writes: the page is 100000 bytes, and the ` +
+      `answer has room for `), afterWrites);
 }
 
 // --- Rows: every row set read, or the handler does not run.

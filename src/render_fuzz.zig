@@ -42,6 +42,7 @@ const Counters = struct {
     iterations: u64 = 0,
     datastar_count: u64 = 0,
     fullpage_count: u64 = 0,
+    large_count: u64 = 0,
     with_cookie: u64 = 0,
 };
 
@@ -50,8 +51,10 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     const events_max = args.events_max orelse 50_000;
     var prng = PRNG.from_seed(seed);
 
-    var send_buf: [http.send_buf_max]u8 = undefined;
-    var html_buf: [http.send_buf_max]u8 = undefined;
+    // A buffer of either size: a connection's own, or a large one a
+    // sidecar's page borrows. Encoded into a slice of the size rolled.
+    var send_buf: [http.response_large_max]u8 = undefined;
+    var html_buf: [http.response_large_max]u8 = undefined;
     var key: [auth.key_length]u8 = undefined;
     var counters: Counters = .{};
 
@@ -69,6 +72,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     if (events_max >= 100) {
         assert(counters.datastar_count > 0);
         assert(counters.fullpage_count > 0);
+        assert(counters.large_count > 0);
     }
 }
 
@@ -92,8 +96,10 @@ fn generate_input(
     send_buf_len: usize,
 ) Input {
     const is_datastar = prng.range_inclusive(u32, 0, 1) == 1;
-    assert(send_buf_len == http.send_buf_max);
-    const max_html_len = app.response_body_max(is_datastar);
+    const buffer: app.ResponseBuffer =
+        if (send_buf_len == http.response_large_max) .large else .connection;
+    assert(send_buf_len == buffer.size());
+    const max_html_len = app.response_body_max(buffer, is_datastar);
     // The largest page is where the framing and the cookie leave no
     // room: rolled often, not left to a uniform draw's luck.
     const html_len = if (prng.chance(.{ .numerator = 1, .denominator = 8 }))
@@ -120,11 +126,16 @@ fn generate_input(
 /// dispatch encode_response, run all wire-shape assertions.
 fn iteration(
     prng: *PRNG,
-    send_buf: *[http.send_buf_max]u8,
-    html_buf: *[http.send_buf_max]u8,
+    send_buf_large: *[http.response_large_max]u8,
+    html_buf: *[http.response_large_max]u8,
     key: *[auth.key_length]u8,
     counters: *Counters,
 ) void {
+    // A large buffer one time in four: what a sidecar's page over a
+    // connection's own borrows (`response_pool.zig`).
+    const large = prng.chance(.{ .numerator = 1, .denominator = 4 });
+    const send_buf = if (large) send_buf_large[0..] else send_buf_large[0..http.send_buf_max];
+    if (large) counters.large_count += 1;
     const input = generate_input(prng, key, html_buf, send_buf.len);
 
     const result = app.encode_response(

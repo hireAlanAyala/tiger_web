@@ -493,9 +493,13 @@ const order_row_rendered_max = 232;
 
 comptime {
     // A list renders as a whole page or as a Datastar fragment: the
-    // smaller of the two budgets holds either.
+    // smaller of the two budgets holds either. A native handler renders
+    // into the connection's own buffer: it never borrows a large one.
     const app = tiger_web.app;
-    const response_body_max = @min(app.response_body_max(false), app.response_body_max(true));
+    const response_body_max = @min(
+        app.response_body_max(.connection, false),
+        app.response_body_max(.connection, true),
+    );
 
     // Worst case: list_products with list_max product cards.
     // If this assertion fails, either reduce list_max or increase send_buf_max.

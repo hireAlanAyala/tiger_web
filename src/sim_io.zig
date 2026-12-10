@@ -40,6 +40,9 @@ pub const SimIO = struct {
     /// receive buffer, for the project compiled into this binary.
     const request_size_max = http.recv_buf_size(App.request_body_max);
     const client_buf_size = (request_size_max + http.send_buf_max) * 2;
+    /// What a client holds of the server's responses: a response from a
+    /// large buffer (`http.response_large_max`) and what follows it.
+    const client_recv_size = (request_size_max + http.response_large_max) * 2;
 
     /// Pending completion queue.
     pending: [max_pending]PendingOp,
@@ -93,8 +96,12 @@ pub const SimIO = struct {
         send_len: u32,
         send_pos: u32,
         // Data sent by the server, readable by the test.
-        recv_buf: [client_buf_size]u8,
+        recv_buf: [client_recv_size]u8,
         recv_len: u32,
+        /// The client does not read: a send to it would block, and one
+        /// in flight does not complete until it reads again or goes
+        /// away (a slow client). Set by `stall_client`.
+        stalled: bool,
 
         fn init() SimClient {
             return .{
@@ -108,6 +115,7 @@ pub const SimIO = struct {
                 .send_pos = 0,
                 .recv_buf = undefined,
                 .recv_len = 0,
+                .stalled = false,
             };
         }
     };
@@ -164,6 +172,14 @@ pub const SimIO = struct {
         self.clients[client_index].send_len = 0;
         self.clients[client_index].send_pos = 0;
         self.clients[client_index].recv_len = 0;
+        self.clients[client_index].stalled = false;
+    }
+
+    /// The client stops reading (`stalled`), or reads again.
+    pub fn stall_client(self: *SimIO, client_index: usize, stalled: bool) void {
+        assert(client_index < max_clients);
+        assert(self.clients[client_index].connected);
+        self.clients[client_index].stalled = stalled;
     }
 
     /// Simulate a client disconnecting. The next recv/send on this
@@ -544,6 +560,7 @@ pub const SimIO = struct {
         if (self.prng.chance(self.send_fault_probability)) return null;
         for (&self.clients) |*client| {
             if (client.fd == fd and client.connected) {
+                if (client.stalled) return null;
                 const max = @min(buffer.len, client.recv_buf.len - client.recv_len);
                 if (max == 0) return null;
                 stdx.copy_disjoint(
@@ -681,10 +698,17 @@ pub const SimIO = struct {
                 }
                 for (&self.clients) |*client| {
                     if (client.connected and client.fd == completion.fd) {
+                        // Not read: the send waits, as a socket's
+                        // whose peer's window is shut.
+                        if (client.stalled) {
+                            completion.operation = .send;
+                            self.enqueue(completion);
+                            return;
+                        }
                         const buf = completion.buffer_const.?;
                         const total: u32 = @intCast(buf.len);
                         const n = self.prng.range_inclusive(u32, 1, total);
-                        assert(client.recv_len + n <= client_buf_size);
+                        assert(client.recv_len + n <= client_recv_size);
                         stdx.copy_disjoint(
                             .exact,
                             u8,

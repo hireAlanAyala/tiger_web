@@ -3684,7 +3684,7 @@ fn answer_with_page(email: []const u8, page_len: usize) !Answer {
     return answer;
 }
 
-test "handle answer: a page one byte over the response is refused with nothing applied" {
+test "handle answer: a page one byte over the large budget is refused with nothing applied" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -3692,22 +3692,23 @@ test "handle answer: a page one byte over the response is refused with nothing a
     h.connect_sidecar();
     h.connect_http();
 
-    var page_over = try answer_with_page("a", page_max_full + 1);
+    var page_over = try answer_with_page("a", page_large_max_full + 1);
     defer page_over.deinit();
 
-    try expect_answer_refused(&h, page_over.data(), "the page of .{s} is {d} bytes");
+    try expect_answer_refused(&h, page_over.data(), "the page of .{s} is {d} bytes, the limit");
 
     // A Datastar request's page has less room: the event's framing.
-    var datastar_over = try answer_with_page("b", page_max_datastar + 1);
+    var datastar_over = try answer_with_page("b", page_large_max_datastar + 1);
     defer datastar_over.deinit();
 
     h.sidecar.handle_result_data = datastar_over.data();
-    const mark = marks.check("the page of .{s} is {d} bytes");
+    const mark = marks.check("the page of .{s} is {d} bytes, the limit");
     h.inject_post_datastar();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try std.testing.expectEqual(@as(u16, 503), resp.status_code);
-    try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+    try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "b", "code"));
+    try std.testing.expectEqual(pool_count, pool_free(&h));
 }
 
 test "handle answer: a page at the response's limit is delivered whole" {
@@ -3748,6 +3749,446 @@ test "handle answer: a page at the response's limit is delivered whole" {
         resp_datastar.body[event_head.len..][0..datastar_max],
     );
     try std.testing.expectEqual(@as(i64, 2), rows_count(&h));
+}
+
+// =====================================================================
+// Large pages: a page over a connection's own send buffer borrows a
+// 128 KiB buffer from the pool allocated at startup
+// (`response_pool.zig`). Reserved when the RESULT is read, before any
+// write is applied; held by the connection until its send ends; free
+// again after every way a response can end.
+// =====================================================================
+
+/// The most page a response from a large buffer (131,072) carries,
+/// worked out here as `page_max_full` is: less the header reserve, or
+/// less the event stream's headers and one patch event's framing.
+const page_large_max_full = 131_072 - 384;
+const page_large_max_datastar = 131_072 - 352 - 48;
+const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
+
+/// The sidecar-sim build's count (`build.zig`): small, so that a test
+/// holds every buffer with that many clients.
+const pool_count = constants.response_large_buffers_max;
+
+comptime {
+    assert(pool_count == 2);
+}
+
+fn pool_free(h: *TestHarness) u8 {
+    return h.server.response_pool.free_count();
+}
+
+/// A POST whose answer inserts `email`'s row and renders a page of
+/// `page_len`, answered whole, the row written, and every large buffer
+/// free once the connection is idle again.
+fn expect_page_delivered(
+    h: *TestHarness,
+    email: []const u8,
+    page_len: usize,
+    datastar: bool,
+) !void {
+    var answer = try answer_with_page(email, page_len);
+    defer answer.deinit();
+
+    h.sidecar.handle_result_data = answer.data();
+    if (datastar) h.inject_post_datastar() else h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    h.sidecar.handle_result_data = null;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    const page = answer.data()[answer.len - page_len ..];
+    if (datastar) {
+        const head = datastar_event_head;
+        try std.testing.expectEqual(head.len + page_len + 2, resp.body.len);
+        try std.testing.expectEqualStrings(head, resp.body[0..head.len]);
+        try std.testing.expectEqualSlices(u8, page, resp.body[head.len..][0..page_len]);
+    } else {
+        try std.testing.expectEqualSlices(u8, page, resp.body);
+    }
+    try std.testing.expectEqual(@as(i64, 1), rows_holding(h, email, "code"));
+    h.prepare_next_request();
+    try std.testing.expectEqual(pool_count, pool_free(h));
+}
+
+/// Every send would block at first, then takes a random part.
+fn sends_partial(h: *TestHarness) void {
+    h.io.send_now_fault_probability = PRNG.ratio(1, 1);
+}
+
+test "large page: a page of 100 KB is delivered byte for byte, full page and Datastar" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try expect_page_delivered(&h, "a", 100_000, false);
+    try expect_page_delivered(&h, "b", 100_000, true);
+    sends_partial(&h);
+    try expect_page_delivered(&h, "c", 100_000, false);
+    try expect_page_delivered(&h, "d", 100_000, true);
+}
+
+/// A page at each large budget is delivered whole; one byte over is
+/// refused, its row not written.
+fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
+    try expect_page_delivered(h, emails[0], page_large_max_full, false);
+    try expect_page_delivered(h, emails[1], page_large_max_datastar, true);
+
+    var over = try answer_with_page(emails[2], page_large_max_full + 1);
+    defer over.deinit();
+
+    try expect_answer_refused(h, over.data(), "the page of .{s} is {d} bytes, the limit");
+    try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[2], "code"));
+
+    var datastar_over = try answer_with_page(emails[3], page_large_max_datastar + 1);
+    defer datastar_over.deinit();
+
+    h.sidecar.handle_result_data = datastar_over.data();
+    const mark = marks.check("the page of .{s} is {d} bytes, the limit");
+    h.inject_post_datastar();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    h.sidecar.handle_result_data = null;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[3], "code"));
+    h.prepare_next_request();
+    try std.testing.expectEqual(pool_count, pool_free(h));
+}
+
+test "large page: at each large budget delivered, one byte over refused, whole or in parts" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try expect_large_budgets(&h, &.{ "a", "b", "c", "d" });
+    sends_partial(&h);
+    try expect_large_budgets(&h, &.{ "e", "f", "g", "h" });
+}
+
+test "large page: a large response, then an ordinary one, on the same connection" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const fd = h.io.clients[TestHarness.http_slot].fd;
+    try expect_page_delivered(&h, "a", 100_000, false);
+    try expect_page_delivered(&h, "b", 1_000, false);
+    try expect_page_delivered(&h, "c", 100_000, false);
+    // Kept alive: one connection served all three.
+    try std.testing.expectEqual(fd, h.io.clients[TestHarness.http_slot].fd);
+}
+
+/// Clients beyond the harness's own (`http_slot`, `http_slot_b`, the
+/// two sidecars): one per large buffer, and one more.
+const stalled_clients = [_]usize{ 4, 5, 6 };
+
+comptime {
+    assert(stalled_clients.len == pool_count + 1);
+}
+
+fn tick_until(
+    h: *TestHarness,
+    context: anytype,
+    comptime done: fn (*TestHarness, @TypeOf(context)) bool,
+) void {
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (done(h, context)) return;
+    }
+    @panic("tick_until: condition not reached");
+}
+
+fn client_accepted(h: *TestHarness, client: usize) bool {
+    return h.io.clients[client].accepted;
+}
+
+/// No request is in flight, and `free` buffers are free.
+fn response_sending(h: *TestHarness, free: u8) bool {
+    return pool_free(h) == free and h.pipeline_idle();
+}
+
+const Unread = struct { client: usize, free: u8 };
+
+/// The client's response is with its connection, being sent, and
+/// `free` buffers are free.
+fn unread_sending(h: *TestHarness, unread: Unread) bool {
+    const fd = h.io.clients[unread.client].fd;
+    for (h.server.connections) |*conn| {
+        if (conn.fd == fd and conn.state == .sending) return response_sending(h, unread.free);
+    }
+    return false;
+}
+
+/// A client that connects, sends a POST answered with `answer`, and
+/// does not read: its connection holds the response, and the buffer it
+/// borrowed if it did.
+fn post_unread(h: *TestHarness, client: usize, answer: *const Answer, free_after: u8) void {
+    h.io.connect_client(client, TestHarness.http_listen_fd);
+    tick_until(h, client, client_accepted);
+    h.io.stall_client(client, true);
+    h.sidecar.handle_result_data = answer.data();
+    var body_buf: [128]u8 = undefined;
+    h.io.inject_post(client, "/products", h.post_body(&body_buf));
+    tick_until(h, Unread{ .client = client, .free = free_after }, unread_sending);
+    h.sidecar.handle_result_data = null;
+}
+
+test "large page: a page that fits a connection's buffer borrows nothing, one more byte does" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+
+    var fits = try answer_with_page("a", page_max_full);
+    defer fits.deinit();
+
+    var over = try answer_with_page("b", page_max_full + 1);
+    defer over.deinit();
+
+    post_unread(&h, stalled_clients[0], &fits, pool_count);
+    post_unread(&h, stalled_clients[1], &over, pool_count - 1);
+    h.io.disconnect_client(stalled_clients[1]);
+    tick_until(&h, pool_count, response_sending);
+    try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, "a", "code"));
+    try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, "b", "code"));
+}
+
+/// Every large buffer held by a client that does not read, then one
+/// each way a response ends.
+fn pool_hold_all(h: *TestHarness, answers: []Answer) !void {
+    assert(answers.len == pool_count);
+    for (answers, 0..) |*answer, index| {
+        post_unread(h, stalled_clients[index], answer, @intCast(pool_count - index - 1));
+    }
+    try std.testing.expectEqual(@as(u8, 0), pool_free(h));
+}
+
+fn answers_large(buf: *[pool_count]Answer, emails: *const [pool_count][]const u8) ![]Answer {
+    for (buf, emails) |*answer, email| answer.* = try answer_with_page(email, 100_000);
+    return buf;
+}
+
+test "large page: with every buffer held, a large page is refused and an ordinary one served" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var answers_buf: [pool_count]Answer = undefined;
+    const answers = try answers_large(&answers_buf, &.{ "a", "b" });
+    defer for (answers) |*answer| answer.deinit();
+
+    try pool_hold_all(&h, answers);
+
+    // The next large page: refused before its write is applied, and the
+    // ordinary page after it served (`expect_answer_refused`).
+    var refused = try answer_with_page("x", 100_000);
+    defer refused.deinit();
+
+    try expect_answer_refused(&h, refused.data(), "large response buffers are in use");
+    try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "x", "code"));
+    try std.testing.expectEqual(@as(u8, 0), pool_free(&h));
+
+    // The clients finish: one reads its response to the end, the other
+    // goes away in the middle of it. Each buffer is free again.
+    h.io.stall_client(stalled_clients[0], false);
+    tick_until(&h, @as(u8, 1), response_sending);
+    h.io.disconnect_client(stalled_clients[1]);
+    tick_until(&h, pool_count, response_sending);
+    try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, "a", "code"));
+    try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, "b", "code"));
+}
+
+test "large page: a send error frees the buffer" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+
+    var answers_buf: [pool_count]Answer = undefined;
+    const answers = try answers_large(&answers_buf, &.{ "a", "b" });
+    defer for (answers) |*answer| answer.deinit();
+
+    try pool_hold_all(&h, answers);
+    // The sends waiting on the clients fail: a connection the kernel
+    // gave up on (its TCP_USER_TIMEOUT, the server's idle timeout) ends
+    // the same way, in a send that fails.
+    const mark = marks.check("send: error");
+    h.io.send_fault_probability = PRNG.ratio(1, 1);
+    tick_until(&h, pool_count, response_sending);
+    h.io.send_fault_probability = PRNG.Ratio.zero();
+    try mark.expect_hit();
+}
+
+test "large page: a request that fails after its buffer is reserved frees it" {
+    // The RESULT is accepted and a buffer reserved for its page; then
+    // its write breaks a constraint. The slot gives the buffer back.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const row_taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'x', 1);";
+    try std.testing.expect(h.storage.execute(row_taken, .{}));
+    var answer = try answer_with_page("a", 100_000);
+    defer answer.deinit();
+
+    h.sidecar.handle_result_data = answer.data();
+    const mark = marks.check("handler write failed");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    h.sidecar.handle_result_data = null;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expectEqual(pool_count, pool_free(&h));
+    h.prepare_next_request();
+    try expect_page_delivered(&h, "b", 100_000, false);
+}
+
+/// Pages for the random test: under, at and over each budget. Every
+/// answer writes nothing, so any order of them commits, but for the
+/// last, whose row is there from the start: its write always fails,
+/// after its buffer is reserved.
+const random_page_lens = [_]usize{
+    10,
+    page_max_datastar,
+    page_max_full + 1,
+    100_000,
+    page_large_max_datastar,
+    page_large_max_datastar + 1,
+    page_large_max_full,
+    page_large_max_full + 1,
+    100_000,
+};
+
+fn answer_page_only(page_len: usize) !Answer {
+    var answer = try Answer.init(0);
+    answer.int(u8, 0);
+    answer.page(page_len);
+    return answer;
+}
+
+/// What the random test's clients do: `random_clients` of them.
+const random_clients = [_]usize{ TestHarness.http_slot, TestHarness.http_slot_b, 4, 5, 6 };
+
+/// A client's connection on the server, if it has one.
+fn client_connection_state(h: *TestHarness, client: usize) ?@TypeOf(h.server.connections[0].state) {
+    const sim_client = &h.io.clients[client];
+    if (!sim_client.connected or !sim_client.accepted or sim_client.server_closed) return null;
+    for (h.server.connections) |*conn| {
+        if (conn.fd == sim_client.fd and conn.state != .free) return conn.state;
+    }
+    return null;
+}
+
+/// One random step of one client: connect, send a request (Datastar
+/// or not, read or not), stop or start reading, or go away.
+fn random_client_step(h: *TestHarness, prng: *PRNG, client: usize, answers: []const Answer) void {
+    const sim_client = &h.io.clients[client];
+    if (!sim_client.connected or sim_client.server_closed) {
+        if (sim_client.connected) h.io.disconnect_client(client);
+        h.io.connect_client(client, TestHarness.http_listen_fd);
+        return;
+    }
+    const state = client_connection_state(h, client) orelse return;
+    const idle = state == .receiving and sim_client.send_pos == sim_client.send_len;
+    if (idle and prng.chance(PRNG.ratio(2, 3))) {
+        // What it was sent before is read and done with.
+        sim_client.recv_len = 0;
+        h.io.stall_client(client, prng.chance(PRNG.ratio(1, 3)));
+        h.sidecar.handle_result_data = answers[prng.index(answers)].data();
+        var body_buf: [128]u8 = undefined;
+        const body = h.post_body(&body_buf);
+        if (prng.boolean()) {
+            h.io.inject_post_datastar(client, "/products", body);
+        } else {
+            h.io.inject_post(client, "/products", body);
+        }
+        return;
+    }
+    if (sim_client.stalled and prng.chance(PRNG.ratio(1, 2))) {
+        h.io.stall_client(client, false);
+        return;
+    }
+    if (prng.chance(PRNG.ratio(1, 4))) h.io.disconnect_client(client);
+}
+
+/// No client's connection is sending: every response is read or
+/// abandoned.
+fn connections_not_sending(h: *TestHarness, _: void) bool {
+    for (h.server.connections) |*conn| {
+        if (conn.state == .sending) return false;
+    }
+    return h.pipeline_idle();
+}
+
+/// What the random runs reached, for the check that they reach it.
+const RandomSeen = struct {
+    /// Steps after which some buffer was held, or all of them.
+    held: u32 = 0,
+    exhausted: u32 = 0,
+};
+
+fn random_run(seed: u64, answers: []const Answer, seen: *RandomSeen) !void {
+    var prng = PRNG.from_seed(seed);
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    const row_taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('t', 'x', 1);";
+    try std.testing.expect(h.storage.execute(row_taken, .{}));
+    h.io.send_now_fault_probability = PRNG.ratio(prng.range_inclusive(u64, 0, 3), 4);
+
+    for (0..400) |_| {
+        random_client_step(&h, &prng, random_clients[prng.index(&random_clients)], answers);
+        // Now and then a send fails: a client the kernel gave up on.
+        if (prng.chance(PRNG.ratio(1, 50))) h.io.send_fault_probability = PRNG.ratio(1, 1);
+        for (0..prng.range_inclusive(u32, 1, 4)) |_| h.tick_all();
+        h.io.send_fault_probability = PRNG.Ratio.zero();
+        if (pool_free(&h) < pool_count) seen.held += 1;
+        if (pool_free(&h) == 0) seen.exhausted += 1;
+    }
+    // Every client reads what it was sent, or goes away. Then every
+    // buffer is free.
+    for (random_clients) |client| {
+        if (h.io.clients[client].connected) h.io.stall_client(client, false);
+    }
+    tick_until(&h, {}, connections_not_sending);
+    try std.testing.expectEqual(pool_count, pool_free(&h));
+}
+
+test "large page: random pages, clients and faults leave every buffer accounted for" {
+    // The server's invariants check the pool after every tick
+    // (`invariants_response_pool`, on in this build): free, held by
+    // slots and held by connections add up, and no buffer has two
+    // holders.
+    var answers: [random_page_lens.len + 1]Answer = undefined;
+    for (answers[0..random_page_lens.len], random_page_lens) |*answer, page_len| {
+        answer.* = try answer_page_only(page_len);
+    }
+    answers[random_page_lens.len] = try answer_with_page("t", 100_000);
+    defer for (&answers) |*answer| answer.deinit();
+
+    var seen: RandomSeen = .{};
+    var seeds = PRNG.from_seed_testing();
+    for (0..8) |_| try random_run(seeds.int(u64), &answers, &seen);
+    // The runs reach what they are for: buffers held, all of them held.
+    try std.testing.expect(seen.held > 0);
+    try std.testing.expect(seen.exhausted > 0);
 }
 
 test "handle answer: an answer of the full frame is taken or refused by rule, whole" {

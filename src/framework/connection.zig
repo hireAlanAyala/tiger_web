@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
 const constants = @import("constants.zig");
+const ResponsePool = @import("response_pool.zig").ResponsePool;
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.connection));
 
@@ -57,11 +58,25 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         // Benchmarked flat throughput from 1 to 1024 connections (native and
         // sidecar). A MessagePool was investigated and deferred — pagination
         // solved the buffer size problem. See decision-send-buffer-size.md.
+        // A page over 64 KiB borrows a large buffer for the time it is
+        // sent (`send_buf_large`, `response_pool.zig`): the pool is for
+        // the rare large page, not for every connection.
         recv_buf: [http.recv_buf_size(request_body_max)]u8,
         recv_pos: u32,
         recv_completion: IO.Completion,
 
         send_buf: [http.send_buf_max]u8,
+        /// A large response buffer, borrowed for a response whose page
+        /// is over `send_buf` (`response_pool.zig`): held from the
+        /// render (`set_response_large`) until the send ends, completed
+        /// (`send_complete`) or not (`do_close`), and only in `.sending`.
+        /// A pointer to the pool's buffer, not a slice into this struct:
+        /// `send_start`/`send_len`/`send_pos` are offsets into whichever
+        /// buffer `send_buffer` names.
+        send_buf_large: ?*ResponsePool.Buffer,
+        /// Where a borrowed buffer goes back to. Given at init: the one
+        /// pool of the server, at a stable address.
+        response_pool: *ResponsePool,
         send_start: u32,
         send_len: u32,
         send_pos: u32,
@@ -83,6 +98,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             context: *anyopaque,
             on_ready_fn: *const fn (*anyopaque, *Connection) void,
             on_close_fn: *const fn (*anyopaque, *Connection) void,
+            response_pool: *ResponsePool,
         ) Connection {
             return .{
                 .state = .free,
@@ -95,6 +111,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .recv_pos = 0,
                 .recv_completion = .{},
                 .send_buf = undefined,
+                .send_buf_large = null,
+                .response_pool = response_pool,
                 .send_start = 0,
                 .send_len = 0,
                 .send_pos = 0,
@@ -131,6 +149,10 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
 
         /// Cross-check internal state consistency.
         pub fn invariants(conn: *const Connection) void {
+            // A borrowed buffer is held while its response is sent, and
+            // by no connection in any other state.
+            if (conn.state != .sending) assert(conn.send_buf_large == null);
+            if (conn.send_buf_large) |buffer| assert(conn.response_pool.held(buffer));
             switch (conn.state) {
                 .free => {
                     assert(conn.fd == 0);
@@ -150,7 +172,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .sending => {
                     assert(conn.fd > 0);
                     assert(conn.send_len > 0);
-                    assert(conn.send_start + conn.send_len <= conn.send_buf.len);
+                    assert(conn.send_start + conn.send_len <= conn.send_buffer().len);
                     assert(conn.send_pos <= conn.send_len);
                 },
                 .closing => {
@@ -225,6 +247,39 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.submit_send();
         }
 
+        /// Place a response encoded into a large buffer the connection
+        /// now holds (the slot that held it let go: `response_pool.zig`)
+        /// and send it. The connection gives it back when the send ends.
+        pub fn set_response_large(
+            conn: *Connection,
+            buffer: *ResponsePool.Buffer,
+            offset: u32,
+            len: u32,
+        ) void {
+            assert(conn.state == .ready);
+            assert(conn.send_buf_large == null);
+            assert(conn.response_pool.held(buffer));
+            conn.send_buf_large = buffer;
+            conn.set_response(offset, len);
+        }
+
+        /// The buffer the response is sent from: the borrowed one, if
+        /// any, else the connection's own. The one place the send path
+        /// reads it: an ordinary response pays one select here.
+        pub fn send_buffer(conn: *const Connection) []const u8 {
+            if (conn.send_buf_large) |buffer| return buffer;
+            return &conn.send_buf;
+        }
+
+        /// Give back the borrowed buffer, if any: its response is sent,
+        /// or will never be. The send is over, so nothing reads it.
+        fn send_buffer_release(conn: *Connection) void {
+            const buffer = conn.send_buf_large orelse return;
+            assert(conn.send_completion.operation == .none);
+            conn.send_buf_large = null;
+            conn.response_pool.release(buffer);
+        }
+
         /// Start sending the response. TB pattern: try synchronous
         /// send first (fast-path), only fall back to async epoll
         /// send if the socket would block. Avoids a kernel round-trip
@@ -236,11 +291,12 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.state == .sending);
             assert(conn.send_pos < conn.send_len);
 
+            const send_buf = conn.send_buffer();
             // Fast-path: try synchronous non-blocking send.
             while (conn.send_pos < conn.send_len) {
                 const abs_pos = conn.send_start + conn.send_pos;
                 const abs_end = conn.send_start + conn.send_len;
-                const buf = conn.send_buf[abs_pos..abs_end];
+                const buf = send_buf[abs_pos..abs_end];
                 const sent = conn.io.send_now(conn.fd, buf) orelse break;
                 conn.send_pos += @intCast(sent);
             }
@@ -253,7 +309,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             // Slow-path: submit async send for remaining bytes.
             const abs_pos = conn.send_start + conn.send_pos;
             const abs_end = conn.send_start + conn.send_len;
-            const buf = conn.send_buf[abs_pos..abs_end];
+            const buf = send_buf[abs_pos..abs_end];
             conn.io.send(conn.fd, buf, &conn.send_completion, @ptrCast(conn), send_callback);
         }
 
@@ -261,6 +317,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// TB pattern: callback drives the next step immediately.
         fn send_complete(conn: *Connection) void {
             assert(conn.send_pos >= conn.send_len);
+            // Before either branch: the next pipelined request may be
+            // dispatched below, and its large page may want this one.
+            conn.send_buffer_release();
             if (!conn.keep_alive) {
                 conn.do_close();
                 return;
@@ -326,6 +385,11 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// deferred to tick. The server's on_close_fn decrements
         /// connections_used and handles any pipeline cleanup.
         pub fn do_close(conn: *Connection) void {
+            // Every exit but a completed send ends here: a send error, a
+            // peer that closed, invalid HTTP, a full receive buffer. A
+            // send is in flight only in `.sending`, and a connection in
+            // it closes only from `send_callback`, its send completed.
+            conn.send_buffer_release();
             if (conn.fd > 0) {
                 log.debug("closing connection fd={d}", .{conn.fd});
                 conn.io.close(conn.fd);

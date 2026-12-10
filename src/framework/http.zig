@@ -35,6 +35,38 @@ pub fn recv_buf_size(comptime request_body_max: u32) u32 {
 /// See docs/internal/decision-send-buffer-size.md.
 pub const send_buf_max = 64 * 1024;
 
+/// A large response buffer: what a response whose page is over a
+/// connection's own send buffer (`send_buf_max`) borrows from the pool
+/// the server allocates at startup (`response_pool.zig`, how many in
+/// `constants.response_large_buffers_max`).
+///
+/// What it bounds: the bytes of one HTTP response, headers and page,
+/// of a sidecar's handler. The most page each kind of response carries
+/// is `http_response.page_max`: 130,688 for a full page, 130,672 for a
+/// Datastar request.
+///
+/// Why 128 KiB: twice a connection's own. A sidecar's handle answer is
+/// 256 KiB at most (`Server.handle_answer_max`, 262,134 bytes),
+/// shared by its status, writes, dispatches and page; a page of half
+/// of it leaves the other half to the writes. Larger pages fill a
+/// response the client waits on whole: paginate (`list_max`).
+///
+/// Why a connection keeps 64 KiB and does not grow to this: 64 KiB was
+/// measured against 256 and 32 at 128 connections (66,212 req/s and
+/// 17 MB, against 47,904 req/s and 42 MB at 256 KiB): a connection's
+/// buffers stay in L2. Only a response that needs more borrows more.
+///
+/// What a page over it gets: its handle answer is refused whole when
+/// the server reads it (`server.zig`, `page_fits_response`), and the
+/// sidecar refuses it at the render (`answer.ts`). A native handler
+/// never borrows: its page is rendered straight into the connection's
+/// own buffer and bounded by the project at compile time.
+pub const response_large_max = 128 * 1024;
+
+comptime {
+    assert(response_large_max == 2 * send_buf_max);
+}
+
 pub const ParseResult = union(enum) {
     /// Not enough bytes to parse a complete request.
     incomplete,

@@ -199,6 +199,16 @@ pub fn build(b: *std.Build) void {
         "pipeline-slots",
         "Number of concurrent pipeline slots (default 4)",
     ) orelse 4;
+    // How many large response buffers the server allocates at startup
+    // (`response_large_buffers_max` in src/framework/constants.zig).
+    // Provisional until measured; an option of this repository's build
+    // only, as `-Dpipeline-slots` is, so that the measurement can vary
+    // it. A user's project build takes the default and has no say.
+    const response_large_buffers: u8 = b.option(
+        u8,
+        "response-large-buffers",
+        "Number of 128 KiB response buffers for large pages (default 8, provisional)",
+    ) orelse build_project.response_large_buffers_default;
     // Match TigerBeetle's `build.zig` config_verify pattern. Default OFF in
     // ReleaseSafe and ReleaseFast, ON in Debug; opt in via -Dconfig_verify=true
     // for fuzz/sim runs that want the paranoia checks active. This is the
@@ -258,6 +268,7 @@ pub fn build(b: *std.Build) void {
     const main_options = build_options_for(b, .{
         .sidecar_count = sidecar_count,
         .pipeline_slots = pipeline_slots,
+        .response_large_buffers = response_large_buffers,
         .config_verify = config_verify,
         .git_commit = git_commit,
         .release = config_release orelse "65535.0.0",
@@ -268,6 +279,9 @@ pub fn build(b: *std.Build) void {
     const sidecar_sim_options = build_options_for(b, .{
         .sidecar_count = 2,
         .pipeline_slots = 2,
+        // Two, so that a test holds every one with two clients that do
+        // not read (SimIO has eight clients, two of them sidecars).
+        .response_large_buffers = 2,
         .config_verify = true,
         .git_commit = git_commit,
         .release = "65535.0.0",

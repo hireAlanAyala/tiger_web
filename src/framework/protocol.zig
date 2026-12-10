@@ -1130,7 +1130,13 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // The default body limit (`http.body_max`): a project that sets
         // none has it, and the SDK refuses a route body over it at the
         // `route` that returned it, as the server does at the RESULT.
-        "\"body_max_default\":{d}", .{
+        "\"body_max_default\":{d}," ++
+        // The most bytes of page a handle answer can carry: a full
+        // page's in a large response buffer (`http_response.page_max`).
+        // The CALL does not say whether the request is Datastar's, so
+        // the SDK checks the larger of the two budgets; the server
+        // refuses a Datastar page in the 16 bytes between them.
+        "\"page_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1148,6 +1154,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         queries_max,
         declarations_max,
         @import("http.zig").body_max,
+        @import("http_response.zig").page_max(.large, false),
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 

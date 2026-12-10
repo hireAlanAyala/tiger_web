@@ -59,6 +59,7 @@ export const failure_text_max = 1024;
 export const queries_max = 16;
 export const declarations_max = 131072;
 export const body_max_default = 4096;
+export const page_max = 130688;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {

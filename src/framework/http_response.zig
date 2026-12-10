@@ -2,6 +2,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const auth = @import("auth.zig");
+const http = @import("http.zig");
+const sse = @import("sse.zig");
 
 /// HTTP response location in the send buffer.
 pub const Response = struct {
@@ -14,14 +16,110 @@ pub const Response = struct {
 };
 
 /// Reserve space for HTTP headers so we can backfill Content-Length.
-/// "HTTP/1.1 200 OK\r\n" (18) +
+/// "HTTP/1.1 200 OK\r\n" (17) +
 /// "Content-Type: text/html; charset=utf-8\r\n" (40) +
-/// "Content-Length: NNNNN\r\n" (23 max for 5-digit) +
+/// "Content-Length: NNNNNN\r\n" (24 for the 6 digits of a large
+/// buffer's page; 28 for the 10 of any u32) +
 /// "Cache-Control: no-cache\r\n" (25) +
 /// "Connection: keep-alive\r\n" (24) +
-/// "Set-Cookie: tiger_id=...;...\r\n" (152 max) +
-/// "\r\n" (2) = 284.  Round up for safety.
+/// "Set-Cookie: tiger_id=...;...\r\n" (`auth.set_cookie_header_max`, 170) +
+/// "\r\n" (2) = 306 at most.  Round up for safety; checked below.
 pub const header_reserve: u32 = 384;
+
+comptime {
+    // The longest headers `backfill_headers` writes fit the reserve,
+    // whatever the body's length (a u32 has at most 10 digits) and
+    // whichever cookie: so a page of either buffer has the same reserve.
+    const headers_max = "HTTP/1.1 200 OK\r\n".len +
+        "Content-Type: text/html; charset=utf-8\r\n".len +
+        "Content-Length: ".len + 10 + "\r\nConnection: keep-alive\r\n".len +
+        "Cache-Control: no-cache\r\n".len +
+        @max(auth.set_cookie_header_max, auth.clear_cookie_header_max) + "\r\n".len;
+    assert(headers_max <= header_reserve);
+}
+
+/// The buffer a response is encoded into: a connection's own
+/// (`http.send_buf_max`), or a large one it borrowed from the pool
+/// allocated at startup (`http.response_large_max`, `response_pool.zig`).
+pub const ResponseBuffer = enum {
+    connection,
+    large,
+
+    pub fn size(buffer: ResponseBuffer) u32 {
+        return switch (buffer) {
+            .connection => http.send_buf_max,
+            .large => http.response_large_max,
+        };
+    }
+};
+
+/// The most bytes of page one response can carry: what is left of the
+/// buffer it is encoded into once the response's own bytes are in it.
+///
+/// - A full page: the header reserve before the body (384, which holds
+///   the longest headers with a cookie).
+/// - A Datastar request: the event stream's headers with room for the
+///   longest cookie (`sse.headers_max`, 352), then one patch event's
+///   framing around the page (`sse.patch_event_overhead`, 48).
+///
+/// The largest page, in bytes, for each:
+///
+/// | buffer                 | full page            | Datastar                  |
+/// |------------------------|----------------------|---------------------------|
+/// | connection's, 65,536   | 65,536-384 = 65,152  | 65,536-352-48 = 65,136    |
+/// | large, 131,072         | 131,072-384 = 130,688| 131,072-352-48 = 130,672  |
+///
+/// No length on the way is narrower than 32 bits: the response's offset
+/// and length (`Response`), the connection's send positions, and
+/// Content-Length, formatted from a u32 (6 digits here). The event
+/// stream carries no length.
+///
+/// Why these buffers: `http.send_buf_max` (64 KiB per connection, a
+/// benchmarked decision) and `http.response_large_max` (128 KiB,
+/// borrowed by a sidecar's page over 64 KiB) say why.
+///
+/// What a page over it gets, and who checks: a sidecar's page over the
+/// large budget is refused with its whole handle answer when the
+/// server reads the RESULT, before any of its writes are applied
+/// (`server.zig`, `page_fits_response`); between the two budgets it
+/// borrows a large buffer, or is refused the same way when all are
+/// held. The SDK refuses at the render a page over the large full-page
+/// budget (`answer.ts`, `page_max` in the vectors): the CALL does not
+/// say whether the request is Datastar's, so the 16 bytes between the
+/// two budgets are the server's to refuse alone.
+///
+/// Native handlers have the connection's budget only, and borrow
+/// nothing: a native page is rendered straight into the connection's
+/// own buffer (`render_buf_for_response` in `src/app.zig`) and its size
+/// is bounded by the project at compile time (`list_max` in the shop's
+/// `message.zig`); one over it still stops the server, in the HTML
+/// writer or in `encode_response`.
+pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
+    const datastar_reserve: u32 = sse.headers_max + sse.patch_event_overhead;
+    return if (is_datastar_request)
+        buffer.size() - datastar_reserve
+    else
+        buffer.size() - header_reserve;
+}
+
+comptime {
+    // Each subtrahend fits, so a budget regression fails to build
+    // rather than underflowing at runtime (TB's `message_buffer.zig`
+    // shape: comptime asserts guard a specific unsafe operation).
+    assert(http.send_buf_max > header_reserve);
+    assert(http.send_buf_max > sse.headers_max + sse.patch_event_overhead);
+    assert(page_max(.connection, false) == 65_152);
+    assert(page_max(.connection, true) == 65_136);
+    assert(page_max(.large, false) == 130_688);
+    assert(page_max(.large, true) == 130_672);
+    // A large page is one a connection's buffer cannot hold.
+    assert(page_max(.large, true) > page_max(.connection, false));
+    // The event stream's headers keep 256 bytes for a cookie
+    // (`sse.headers_max`): the longest the server writes fits.
+    const sse_headers_without_cookie = sse.headers_max - 256;
+    assert(sse_headers_without_cookie + auth.set_cookie_header_max <= sse.headers_max);
+    assert(sse_headers_without_cookie + auth.clear_cookie_header_max <= sse.headers_max);
+}
 
 /// Write HTTP headers right-aligned into the reserved space before the body.
 /// Always 200 OK — see decisions/always-200.md.
