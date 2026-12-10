@@ -1,0 +1,624 @@
+//! Reads what a sidecar answered, out of the bytes of its RESULT, into
+//! the slot's sidecar state: the handle answer (status, session action,
+//! writes, dispatches, page) and the route result of a two-trip
+//! prefetch (operation, id, body, declarations). An answer is refused
+//! whole, with a warning, and nothing of it is applied. Stage
+//! transitions, and every check that needs the server (room in the
+//! pending index, the large response buffers, the page's size against
+//! its connection), are the server's (`server.zig`).
+const std = @import("std");
+const assert = std.debug.assert;
+const stdx = @import("stdx");
+const constants = @import("constants.zig");
+const marks = @import("marks.zig");
+const log = marks.wrap_log(std.log.scoped(.sidecar_answer));
+
+pub fn SidecarAnswerType(comptime App: type) type {
+    return struct {
+        /// The most bytes of a handle answer: the data of a handle
+        /// RESULT (status, session action, writes, dispatches, page),
+        /// as `parse_handle_answer` copies it into a slot.
+        ///
+        /// What it bounds: the four parts together, in one budget with
+        /// no fixed shares. A RESULT is at most `protocol.frame_max`
+        /// (262,144) bytes, its data that minus the tag, request id and
+        /// flag (`protocol.result_prefix_size`, 10): 262,134. Sized to
+        /// the frame, not to a sum of per-part limits, so whatever a
+        /// bus can deliver fits whole and is never cut.
+        ///
+        /// What an answer over it gets: it cannot be sent. The sidecar
+        /// cannot build a RESULT over `frame_max` (its result buffer is
+        /// the frame), and the buses refuse a longer frame
+        /// (`shm_bus.check_response`, `message_bus` on its length).
+        /// Each part is held to its own limit when the server reads
+        /// the RESULT (writes, SQL, dispatches, the page), and the
+        /// answer refused whole when one is over; the SDK checks them
+        /// at the call as well (`packages/ts/src/answer.ts`).
+        ///
+        /// What it costs: these bytes in every pipeline slot (the
+        /// slot's `handle_buf`), 1,048,536 at the default 4 slots and
+        /// 8,388,288 (8 MiB) at the most a build allows, 32. On the
+        /// heap, allocated once at startup (`pipeline_slots` in `server.zig`).
+        pub const handle_answer_max: u32 = proto_limits.frame_max - proto_limits.result_prefix_size;
+        const proto_limits = @import("protocol.zig");
+
+        comptime {
+            assert(handle_answer_max == 262_134);
+            // A log entry holds the writes and dispatches of any answer.
+            assert(handle_answer_max <= @import("wal.zig").body_max);
+        }
+
+        /// Per-slot sidecar state — comptime-empty in pure-native deployments.
+        /// Validity is encoded in `slot.stage` (per Decision Q1 revised:
+        /// stage-encoded validity, not tagged-union variant). Sidecar
+        /// stages (`handle_pending`, `route_prefetch_pending`,
+        /// `execute_writes`, also `handle` and `render` for sidecar ops)
+        /// imply the sidecar fields are populated; pair assertions at use
+        /// sites verify.
+        ///
+        /// Buffers (`declarations_buf`, `handle_buf`) live at stable addresses
+        /// inside the slot, which lives in the fixed `pipeline_slots`
+        /// array. Slices are NOT stored — offset+length integer pairs
+        /// + accessor methods compute slices on demand against the
+        /// stable buffer (avoids slice invalidation that would break a
+        /// tagged-union storage model).
+        pub const Slot = struct {
+            request_id: u64 = 0,
+            sequence: u32 = 0,
+            operation: App.Operation = .root,
+            is_mutation: bool = false,
+
+            /// The handle_render CALL in flight carried the request's
+            /// method and path for the sidecar to run the handler's
+            /// `route` on. Only then may its RESULT be `route_declined`
+            /// or `rerouted`.
+            route_requested: bool = false,
+
+            /// Worker completion: WAL op of the dispatch this slot
+            /// completes. 0 = normal HTTP request. Non-zero = worker
+            /// completion: `commit_execute_writes` records a WAL
+            /// completion entry and resolves the pending index.
+            worker_completes_op: u64 = 0,
+            /// With `worker_completes_op`: which of that entry's
+            /// dispatches (`worker_completes`).
+            worker_completes_index: u8 = 0,
+            /// Worker completion: the worker entry that holds the result
+            /// this slot's handler was given, until that is decided:
+            /// released when the completion commits, delivered again or
+            /// given up as dead when it does not (`pipeline_reset`).
+            worker_entry: ?u8 = null,
+
+            /// A two-trip prefetch's declarations, as its route result
+            /// carried them after the body: checked whole when the
+            /// RESULT was read (`declarations_check`), kept here while
+            /// the request may wait for the mutation turn, and run from
+            /// here (`commit_execute_route_prefetch`). Of
+            /// `protocol.declarations_max` bytes, which says why.
+            declarations_buf: [@import("protocol.zig").declarations_max]u8 = undefined,
+            declarations_len: u32 = 0,
+            /// The handle answer, as its RESULT carried it: copied
+            /// whole (`handle_len` bytes) and parsed in place, so the
+            /// writes, the dispatches and the page are slices of it
+            /// (the offsets below). Of `handle_answer_max` bytes: every
+            /// RESULT a bus delivers fits, and nothing is cut. The
+            /// four parts share it with no fixed shares: one answer
+            /// may be nearly all page, another nearly all writes.
+            handle_buf: [handle_answer_max]u8 = undefined,
+            handle_len: u32 = 0,
+
+            /// Parsed handle-result scalars.
+            handle_status: App.Status = .ok,
+            handle_session_action: App.SessionAction = .none,
+            handle_write_count: u8 = 0,
+            handle_dispatch_count: u8 = 0,
+            body_len: u16 = 0,
+
+            /// Slice-via-offset fields. Compute slice on demand against
+            /// the stable buffer — never store slice values in the
+            /// struct (would invalidate on any struct copy). 32 bits:
+            /// `handle_answer_max` is past 16.
+            handle_writes_offset: u32 = 0,
+            handle_writes_len: u32 = 0,
+            handle_dispatches_offset: u32 = 0,
+            handle_dispatches_len: u32 = 0,
+            html_offset: u32 = 0,
+            html_len: u32 = 0,
+
+            comptime {
+                assert(handle_answer_max <= std.math.maxInt(u32));
+            }
+
+            pub fn handle_writes(self: *const Slot) []const u8 {
+                assert(self.handle_writes_offset + self.handle_writes_len <= self.handle_len);
+                return self.handle_buf[self.handle_writes_offset..][0..self.handle_writes_len];
+            }
+            pub fn handle_dispatches(self: *const Slot) []const u8 {
+                const off = self.handle_dispatches_offset;
+                assert(off + self.handle_dispatches_len <= self.handle_len);
+                return self.handle_buf[off..][0..self.handle_dispatches_len];
+            }
+            pub fn html(self: *const Slot) []const u8 {
+                assert(self.html_offset + self.html_len <= self.handle_len);
+                return self.handle_buf[self.html_offset..][0..self.html_len];
+            }
+        };
+
+        /// What a reader says of an answer it refuses. The server maps
+        /// it to what the request's client is told.
+        pub const Refusal = enum { violation, failed };
+
+        /// One query declaration of a two-trip prefetch, read from the
+        /// sidecar's RESULT. Slices into the slot's `declarations_buf`.
+        pub const PrefetchDeclaration = struct {
+            mode: @import("protocol.zig").QueryMode,
+            sql: []const u8,
+            params: []const u8,
+            param_count: u8,
+        };
+
+        /// Read the declaration at `pos`:
+        /// [mode][sql_len: u16 BE][sql][param_count][params], and move
+        /// `pos` past it. An error when the bytes are not one: cut
+        /// short, a mode that is not a `QueryMode`, or a parameter that
+        /// runs past them (`Malformed`); or SQL that is empty or longer
+        /// than `protocol.sql_max`, which never reaches the database.
+        /// The sidecar's bytes are checked, not trusted.
+        pub fn parse_prefetch_declaration(
+            data: []const u8,
+            pos: *usize,
+        ) error{ Malformed, SqlEmpty, SqlTooLong }!PrefetchDeclaration {
+            assert(pos.* <= data.len);
+            const proto = @import("protocol.zig");
+
+            if (pos.* >= data.len) return error.Malformed;
+            const mode = std.meta.intToEnum(proto.QueryMode, data[pos.*]) catch
+                return error.Malformed;
+            pos.* += 1;
+            if (pos.* + 2 > data.len) return error.Malformed;
+            const sql_len = std.mem.readInt(u16, data[pos.*..][0..2], .big);
+            pos.* += 2;
+            if (sql_len == 0) return error.SqlEmpty;
+            if (sql_len > proto.sql_max) return error.SqlTooLong;
+            if (pos.* + sql_len > data.len) return error.Malformed;
+            const sql = data[pos.*..][0..sql_len];
+            pos.* += sql_len;
+            if (pos.* >= data.len) return error.Malformed;
+            const param_count = data[pos.*];
+            pos.* += 1;
+
+            const params_start = pos.*;
+            pos.* = proto.skip_params(data, params_start, param_count) orelse
+                return error.Malformed;
+            assert(pos.* >= params_start);
+            assert(pos.* <= data.len);
+            return .{
+                .mode = mode,
+                .sql = sql,
+                .params = data[params_start..pos.*],
+                .param_count = param_count,
+            };
+        }
+
+        /// Whether a two-trip prefetch's declarations, the part of its
+        /// route result after the body, are ones the server runs:
+        ///   [query_count:1][declarations...][key_count:1][keys...]
+        /// at most `protocol.declarations_max` bytes, at most
+        /// `protocol.queries_max` queries, each declaration whole with
+        /// SQL of 1 to `protocol.sql_max` bytes, a key for each query
+        /// (`declarations_keys_check`), and nothing after the keys.
+        /// Logs what is wrong, naming the operation, the limit and the
+        /// number, and answers false: the RESULT is refused whole.
+        /// What passes is trusted when it runs
+        /// (`commit_execute_route_prefetch`).
+        fn declarations_check(op: App.Operation, data: []const u8) bool {
+            const proto = @import("protocol.zig");
+            if (data.len > proto.declarations_max) {
+                log.mark.warn("route_prefetch: declarations of .{s} are {d} bytes, limit {d}", .{
+                    @tagName(op), data.len, proto.declarations_max,
+                });
+                return false;
+            }
+            if (data.len == 0) {
+                log.mark.warn("route_prefetch: .{s} has no query count", .{@tagName(op)});
+                return false;
+            }
+            const query_count = data[0];
+            if (query_count > proto.queries_max) {
+                log.mark.warn("route_prefetch: .{s} declares {d} queries, limit {d}", .{
+                    @tagName(op), query_count, proto.queries_max,
+                });
+                return false;
+            }
+            var modes: [proto.queries_max]proto.QueryMode = undefined;
+            var pos: usize = 1;
+            for (modes[0..query_count], 0..) |*mode, index| {
+                const at = pos;
+                const declaration = parse_prefetch_declaration(data, &pos) catch |err| {
+                    switch (err) {
+                        error.Malformed => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                            "declaration malformed at byte {d} of {d}", .{
+                            @tagName(op), index + 1, at, data.len,
+                        }),
+                        error.SqlEmpty => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                            "has no SQL", .{ @tagName(op), index + 1 }),
+                        // A declaration's SQL length is after its mode.
+                        error.SqlTooLong => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                            "SQL of {d} bytes, limit {d}", .{
+                            @tagName(op),
+                            index + 1,
+                            std.mem.readInt(u16, data[at + 1 ..][0..2], .big),
+                            proto.sql_max,
+                        }),
+                    }
+                    return false;
+                };
+                mode.* = declaration.mode;
+            }
+            assert(pos <= data.len);
+            return declarations_keys_check(op, data, pos, modes[0..query_count]);
+        }
+
+        /// The keys of a two-trip prefetch's declarations, from `start`:
+        ///   [key_count:1] then per key [key_len:1][key][mode:1]
+        /// The name `prefetch` returned each query under, in the order
+        /// of the queries. The server does not read the names (the
+        /// sidecar names the row sets by the build's list), but a key
+        /// count that is not the query count, a key cut short, a mode
+        /// that is not its query's, or bytes after the keys are a
+        /// route result no correct sidecar sends: refused, as the
+        /// handle answer is, not read around.
+        fn declarations_keys_check(
+            op: App.Operation,
+            data: []const u8,
+            start: usize,
+            modes: []const @import("protocol.zig").QueryMode,
+        ) bool {
+            assert(start <= data.len);
+            assert(modes.len <= @import("protocol.zig").queries_max);
+            if (start == data.len or data[start] != modes.len) {
+                log.mark.warn("route_prefetch: .{s} names {d} keys for {d} queries", .{
+                    @tagName(op), if (start == data.len) 0 else data[start], modes.len,
+                });
+                return false;
+            }
+            var pos = start + 1;
+            for (modes, 0..) |mode, index| {
+                const key_len: usize = if (pos < data.len) data[pos] else 0;
+                if (pos + 1 + key_len + 1 > data.len) {
+                    log.mark.warn("route_prefetch: .{s} key {d}: keys cut short at byte " ++
+                        "{d} of {d}", .{ @tagName(op), index + 1, pos, data.len });
+                    return false;
+                }
+                pos += 1 + key_len;
+                if (data[pos] != @intFromEnum(mode)) {
+                    log.mark.warn("route_prefetch: .{s} key {d}: mode {d}, its query's {d}", .{
+                        @tagName(op), index + 1, data[pos], @intFromEnum(mode),
+                    });
+                    return false;
+                }
+                pos += 1;
+            }
+            assert(pos <= data.len);
+            if (pos != data.len) {
+                log.mark.warn("route_prefetch: .{s}: {d} bytes after the keys", .{
+                    @tagName(op), data.len - pos,
+                });
+                return false;
+            }
+            return true;
+        }
+
+        /// Read a handle answer into the slot: copied whole into
+        /// `handle_buf`, then its header, writes, dispatches and page.
+        /// Null when it is read; otherwise, with a warning, why it is
+        /// refused. Nothing of a refused answer is applied.
+        pub fn parse_handle_answer(slot: *Slot, data: []const u8) ?Refusal {
+            // Pair: a bus delivers at most `frame_max` bytes of RESULT
+            // (`handle_answer_max` asserts it at comptime).
+            assert(data.len <= handle_answer_max);
+
+            // Copied whole, once, then read only from the copy: the
+            // shared memory it came from is the sidecar's to write.
+            stdx.copy_disjoint(.exact, u8, slot.handle_buf[0..data.len], data);
+            slot.handle_len = @intCast(data.len);
+            const answer = slot.handle_buf[0..data.len];
+
+            const header_end = parse_combined_header_into_slot(slot, answer) orelse {
+                log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
+                    "a status, session action and write count", .{data.len});
+                return .violation;
+            };
+            const writes_end = parse_writes_section_into_slot(slot, answer, header_end) orelse
+                return .violation;
+            const dispatches = parse_dispatches_section_into_slot(slot, answer, writes_end);
+            const dispatches_end = dispatches catch |err| return switch (err) {
+                error.Violation => .violation,
+                error.NoSuchWorker => .failed,
+            };
+            assert(dispatches_end <= answer.len);
+            slot.html_offset = dispatches_end;
+            slot.html_len = @intCast(answer.len - dispatches_end);
+
+            // A read operation took no write lock, opened no transaction
+            // and gets no WAL entry. Writes or dispatches from one would
+            // be applied outside all three, so the RESULT is refused.
+            // Not a violation: the SDK does not know which operations
+            // write, and does not refuse it at the call.
+            if (!slot.is_mutation) {
+                const write_count = slot.handle_write_count;
+                const dispatch_count = slot.handle_dispatch_count;
+                if (write_count > 0 or dispatch_count > 0) {
+                    log.mark.warn("sidecar: read operation .{s} returned {d} writes and " ++
+                        "{d} dispatches. Refused: the operation is not marked as a " ++
+                        "write. Rebuild the project.", .{
+                        @tagName(slot.operation),
+                        write_count,
+                        dispatch_count,
+                    });
+                    return .failed;
+                }
+            }
+            return null;
+        }
+
+        /// Parse the fixed-prefix header of a combined RESULT into the
+        /// slot: status, session_action, write_count. Returns the byte
+        /// offset past the header, or null if the frame is malformed.
+        fn parse_combined_header_into_slot(slot: *Slot, data: []const u8) ?u32 {
+            const protocol = @import("protocol.zig");
+            if (data.len < protocol.handle_result_min_size) return null;
+
+            var pos: u32 = 0;
+            const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+            pos += 2;
+            // +3 for session_action, write_count, dispatch_count.
+            if (pos + status_len + 3 > data.len) return null;
+            assert(pos + status_len <= data.len);
+
+            const status_slice = data[pos..][0..status_len];
+            slot.handle_status = App.Status.from_string(status_slice) orelse blk: {
+                log.warn(
+                    "sidecar: unknown status '{s}' — treating as storage_error",
+                    .{status_slice},
+                );
+                break :blk .storage_error;
+            };
+            pos += status_len;
+
+            slot.handle_session_action = switch (data[pos]) {
+                0 => .none,
+                1 => .set_authenticated,
+                2 => .clear,
+                else => .none,
+            };
+            pos += 1;
+
+            slot.handle_write_count = data[pos];
+            pos += 1;
+            assert(pos <= data.len);
+            return pos;
+        }
+
+        /// Check the writes section of an answer, from `start`, and
+        /// record where it is. Returns the offset past it, or null
+        /// (with a warning) when the answer is refused: more writes
+        /// than `protocol.writes_max`, or a write that is cut short or
+        /// whose SQL is empty or over `protocol.sql_max`. A refused
+        /// write is never partly applied: nothing of the answer is.
+        fn parse_writes_section_into_slot(
+            slot: *Slot,
+            answer: []const u8,
+            start: u32,
+        ) ?u32 {
+            const protocol = @import("protocol.zig");
+            assert(start <= answer.len);
+            const count = slot.handle_write_count;
+            const operation = slot.operation;
+            if (count > protocol.writes_max) {
+                log.mark.warn("sidecar: handle RESULT refused: .{s} returned {d} writes, " ++
+                    "the limit is {d}", .{ @tagName(operation), count, protocol.writes_max });
+                return null;
+            }
+
+            var pos: u32 = start;
+            for (0..count) |index| {
+                pos = write_end(answer, pos) catch |err| {
+                    switch (err) {
+                        error.CutShort => log.mark.warn("sidecar: handle RESULT refused: " ++
+                            "write {d} of {d} from .{s} is cut short", .{
+                            index + 1, count, @tagName(operation),
+                        }),
+                        error.SqlEmpty => log.mark.warn("sidecar: handle RESULT refused: " ++
+                            "write {d} of {d} from .{s} has no SQL", .{
+                            index + 1, count, @tagName(operation),
+                        }),
+                        error.SqlTooLong => log.mark.warn("sidecar: handle RESULT refused: " ++
+                            "write {d} of {d} from .{s} has SQL of {d} bytes, the limit is {d}", .{
+                            index + 1,
+                            count,
+                            @tagName(operation),
+                            std.mem.readInt(u16, answer[pos..][0..2], .big),
+                            protocol.sql_max,
+                        }),
+                    }
+                    return null;
+                };
+            }
+            assert(pos <= answer.len);
+            slot.handle_writes_offset = start;
+            slot.handle_writes_len = pos - start;
+            return pos;
+        }
+
+        /// The offset past the write at `start`:
+        /// `[sql_len: u16 BE][sql][param_count: u8][params]`. Every
+        /// error but `CutShort` leaves the SQL length readable at
+        /// `start`, for the warning.
+        fn write_end(answer: []const u8, start: u32) error{ CutShort, SqlEmpty, SqlTooLong }!u32 {
+            const protocol = @import("protocol.zig");
+            assert(start <= answer.len);
+            var pos: usize = start;
+            if (pos + 2 > answer.len) return error.CutShort;
+            const sql_len = std.mem.readInt(u16, answer[pos..][0..2], .big);
+            pos += 2;
+            if (sql_len == 0) return error.SqlEmpty;
+            if (sql_len > protocol.sql_max) return error.SqlTooLong;
+            if (pos + sql_len + 1 > answer.len) return error.CutShort;
+            pos += sql_len;
+            const param_count = answer[pos];
+            pos += 1;
+            pos = protocol.skip_params(answer, pos, param_count) orelse return error.CutShort;
+            assert(pos > start);
+            assert(pos <= answer.len);
+            return @intCast(pos);
+        }
+
+        /// Check the dispatch section of an answer, from `start`, and
+        /// record where it is. Returns the offset past it, or an error
+        /// (with a warning) when the section is refused: a dispatch is
+        /// logged with the request's writes and replayed at every start
+        /// until it completes, so one that cannot be read in full or
+        /// names no worker must not get that far. The count byte is
+        /// required: the protocol always has it, and an answer that
+        /// ends after its writes is cut short. A name that is no
+        /// worker's is not a violation: the SDK takes any name at the
+        /// call (`worker.ts`), and only the build checks the names it
+        /// can read.
+        fn parse_dispatches_section_into_slot(
+            slot: *Slot,
+            answer: []const u8,
+            start: u32,
+        ) error{ Violation, NoSuchWorker }!u32 {
+            assert(start <= answer.len);
+            const operation = slot.operation;
+            if (start == answer.len) {
+                log.mark.warn("sidecar: handle RESULT refused: the answer of .{s} ends " ++
+                    "before its dispatch count", .{@tagName(operation)});
+                return error.Violation;
+            }
+            const count = answer[start];
+            slot.handle_dispatch_count = count;
+            slot.handle_dispatches_offset = start + 1;
+            slot.handle_dispatches_len = 0;
+            if (count == 0) return start + 1;
+
+            if (count > constants.dispatches_per_handle_max) {
+                log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers, " ++
+                    "the limit is {d}", .{
+                    @tagName(operation),
+                    count,
+                    constants.dispatches_per_handle_max,
+                });
+                return error.Violation;
+            }
+
+            const pd = @import("pending_dispatch.zig");
+            const body = answer[start + 1 ..];
+            var dpos: usize = 0;
+            for (0..count) |index| {
+                const parsed = pd.parse_one_dispatch(body, &dpos) orelse {
+                    log.mark.warn("sidecar: handle RESULT refused: dispatch {d} of {d} " ++
+                        "from .{s} is cut short or over the size limits", .{
+                        index + 1,
+                        count,
+                        @tagName(operation),
+                    });
+                    return error.Violation;
+                };
+                if (pd.completion_operation(App.Operation, parsed.name) == null) {
+                    log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++
+                        "which names no worker of this project", .{
+                        @tagName(operation),
+                        parsed.name,
+                    });
+                    return error.NoSuchWorker;
+                }
+            }
+            assert(dpos <= body.len);
+            slot.handle_dispatches_len = @intCast(dpos);
+            return start + 1 + @as(u32, @intCast(dpos));
+        }
+
+        /// Read a 2-RT route+prefetch RESULT into the slot. Format:
+        ///   [operation:2 BE][id:16 LE][body_len:2 BE][body]
+        ///   [query_count:1][queries...][key_count:1][keys...]
+        /// Null when it is taken: `message` holds the request's message
+        /// and the slot its operation, body_len, is_mutation,
+        /// declarations_buf and declarations_len. Otherwise, why it is
+        /// refused, with the slot left for the server to cancel: a
+        /// violation but for a body over `body_max` (below).
+        pub fn parse_route_result(
+            slot: *Slot,
+            data: []const u8,
+            message: *App.Message,
+        ) ?Refusal {
+            const protocol = @import("protocol.zig");
+            // Operation, id, body length, query count.
+            if (data.len < 2 + 16 + 2 + 1) return .violation;
+
+            var pos: usize = 0;
+            const operation_value = std.mem.readInt(protocol.OperationValue, data[0..2], .big);
+            const op = std.meta.intToEnum(App.Operation, operation_value) catch {
+                return .violation;
+            };
+            pos += 2;
+            if (op == .root) return .violation;
+
+            slot.operation = op;
+            var msg = std.mem.zeroes(App.Message);
+            msg.operation = op;
+            msg.id = std.mem.readInt(u128, data[pos..][0..16], .little);
+            pos += 16;
+            assert(pos == 18);
+
+            const body_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+            pos += 2;
+            if (pos + body_len > data.len) return .violation;
+            assert(pos + body_len <= data.len);
+
+            // A body `route` built that does not fit cannot be handed
+            // to `handle`; an empty one in its place would be a lie. The
+            // SDK refuses the same at the `route` that returned it, but
+            // against the limit its build gave it, which READY does not
+            // check is this one: not a violation.
+            if (body_len > App.body_max) {
+                log.mark.warn(
+                    "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
+                        "(body_max)",
+                    .{ @tagName(op), body_len, App.body_max },
+                );
+                return .failed;
+            }
+            if (body_len > 0) {
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    msg.body[0..body_len],
+                    data[pos..][0..body_len],
+                );
+                slot.body_len = @intCast(body_len);
+            }
+            pos += body_len;
+            message.* = msg;
+
+            // The declarations (queries and keys), checked whole before
+            // the request waits for the mutation turn or runs a query:
+            // refused, not cut, when they are over a limit or are not
+            // declarations.
+            const declarations = data[pos..];
+            if (!declarations_check(op, declarations)) return .violation;
+            const declarations_buf = &slot.declarations_buf;
+            assert(declarations.len <= declarations_buf.len);
+            stdx.copy_disjoint(
+                .exact,
+                u8,
+                declarations_buf[0..declarations.len],
+                declarations,
+            );
+            slot.declarations_len = @intCast(declarations.len);
+
+            slot.is_mutation = op.is_mutation();
+            return null;
+        }
+    };
+}

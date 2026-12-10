@@ -3,10 +3,10 @@
 //!
 //! The server reads two answers from bytes a sidecar controls: the
 //! handle answer (status, session action, writes, dispatches, page;
-//! `parse_combined_result_into_slot` in `framework/server.zig`) and a
+//! `parse_handle_answer` in `framework/sidecar_answer.zig`) and a
 //! two-trip prefetch's route result (operation, id, body, declarations;
-//! `parse_route_prefetch_result_into_slot`). Both are private to the
-//! server, so this fuzzer reaches them as a sidecar does: a whole server
+//! `parse_route_result`). Both are reached only through the server,
+//! so this fuzzer reaches them as a sidecar does: a whole server
 //! (`ServerType` over `SimIO`, SQLite in memory, a write-ahead log on
 //! disk) is sent HTTP requests, and a simulated sidecar answers every
 //! CALL with bytes made here: for a request of either runtime (one trip

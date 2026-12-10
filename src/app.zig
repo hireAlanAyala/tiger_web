@@ -53,7 +53,7 @@ else
 /// body is the request's own bytes on one trip and the JSON its `route`
 /// returned on two: without a limit of its own it is the request body
 /// limit. A two-trip route body over it is refused, and the request
-/// fails (`parse_route_prefetch_result_into_slot` in `server.zig`); the
+/// fails (`parse_route_result` in `sidecar_answer.zig`); the
 /// SDK refuses the same at the `route` that returned it.
 ///
 /// What raising it costs: each pipeline slot holds a message

@@ -265,7 +265,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
             /// What the build can check of a write: a compile error at
             /// the handler's call. The SQL, 1 to `protocol.sql_max`
-            /// bytes, as a sidecar's (`write_end` in `server.zig`), and
+            /// bytes, as a sidecar's (`write_end` in `sidecar_answer.zig`), and
             /// at most `protocol.parameters_max` parameters.
             fn sql_checked(comptime sql_str: [*:0]const u8, comptime Args: type) []const u8 {
                 @setEvalBranchQuota(16 * proto.sql_max);

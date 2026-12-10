@@ -40,7 +40,7 @@ const assert = std.debug.assert;
 /// handler needs more is a design problem for the handler, not a cap
 /// to raise per project (the value is in the cross-language vectors).
 /// It sizes no buffer: the writes share the handle answer's one budget
-/// (`handle_answer_max` in `server.zig`). Why 21: the protocol's
+/// (`handle_answer_max` in `sidecar_answer.zig`). Why 21: the protocol's
 /// number, kept by the limits decision (`docs/plans/limits.md`).
 /// An answer with more is refused whole, nothing of it applied: the
 /// server checks it when it reads the RESULT
@@ -55,7 +55,7 @@ pub const writes_max = 21;
 /// SQL over it, or empty, never reaches the database. Who checks, on
 /// each path:
 /// - a sidecar's write: the server refuses the handle answer whole when
-///   it reads the RESULT (`write_end` in `server.zig`);
+///   it reads the RESULT (`write_end` in `sidecar_answer.zig`);
 /// - a two-trip prefetch's declaration: the server fails the request
 ///   when it reads the declaration (`parse_prefetch_declaration`);
 /// - a worker's query: the server answers it as a failed query when it
@@ -119,7 +119,7 @@ pub const worker_queries_max = 64;
 ///   request;
 /// - a two-trip route result that declares more anyway: the server
 ///   refuses it whole when it reads the RESULT, before any query runs
-///   (`declarations_check` in `server.zig`).
+///   (`declarations_check` in `sidecar_answer.zig`).
 pub const queries_max = 16;
 
 /// The most bytes of a two-trip prefetch's declarations, encoded:
@@ -147,7 +147,7 @@ pub const queries_max = 16;
 /// RESULT the server refuses. Who checks: the SDK, where it encodes
 /// the route result (`routeAnswerEncode` in `answer.ts`), and the
 /// server, when it reads the RESULT (`declarations_check` in
-/// `server.zig`).
+/// `sidecar_answer.zig`).
 pub const declarations_max = 128 * 1024;
 
 /// The most bytes of a column's name in a row set: what a query's
@@ -727,8 +727,8 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// first two, `parse_result_payload` the third). What a RESULT's data
 /// can hold is what is left of the frame: `frame_max` minus these 10,
 /// 262,134 bytes, which sizes the server's slot buffer for a handle
-/// answer (`handle_answer_max` in `server.zig`). A frame shorter than
-/// this is not a RESULT; the parsers refuse it.
+/// answer (`handle_answer_max` in `sidecar_answer.zig`). A frame
+/// shorter than this is not a RESULT; the parsers refuse it.
 pub const result_prefix_size = 1 + 8 + 1;
 
 /// Build a RESULT frame in buf. Returns the payload length.
