@@ -41,7 +41,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
 ```
 
-- `version` is `protocol_version` (8).
+- `version` is `protocol_version` (9, "the limits").
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -325,6 +325,15 @@ The route section says whether the handler's `route` still has to run.
 [html: remaining bytes]       — rendered HTML
 ```
 
+`dispatch_count` is required, 0 when there are none. The server reads
+the answer whole and refuses it whole, nothing applied, when it is cut
+short or over a limit: more than `writes_max` writes, SQL that is empty
+or over `sql_max`, a dispatch section that breaks the rules under
+[Dispatch serialization](#dispatch-serialization-in-handle_render-result),
+or a page over what its response carries (`page_max`). Nothing is cut.
+An adapter should refuse the same at the handler's call, so that the
+developer sees the limit where their code met it.
+
 ### worker_completion CALL args
 
 A worker has answered, or will not: run the `handle` of the worker's
@@ -531,7 +540,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 8 | Sent in READY; the server refuses any other |
+| `protocol_version` | 9 | Sent in READY; the server refuses any other |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |
@@ -539,6 +548,20 @@ A column has no type of its own: read each value by its own tag.
 | `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
 | `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
 | `worker_result_max` | 4096 | Max worker return value (JSON) |
+| `sql_max` | 4096 | Max SQL of one statement, at least 1 byte: a write, a prefetch query, a worker query |
+| `parameters_max` | 255 | Max parameters of one statement |
+| `writes_max` | 21 | Max writes in one handle answer |
+| `queries_max` | 16 | Max queries a prefetch declares |
+| `declarations_max` | 131072 (128 KiB) | Max encoded queries and keys of a route_prefetch RESULT |
+| `cell_value_max` | 65535 | Max text or blob value, in a row or a parameter |
+| `columns_max` | 32 | Max columns of a row set |
+| `column_name_max` | 128 | Max column name length |
+| `body_max_default` | 4096 | A route body's limit unless the project sets `body_max` (1,024 to 65,535) in `.tigerweb` |
+| `page_max` | 130688 | Max page of a full-page response (130,672 framed for Datastar); over 65,152 it borrows a large buffer, refused when none is free |
+
+These limits come from `packages/vectors` (the TypeScript SDK reads
+them from its generated `protocol_generated.ts`): take them from there,
+not from this table.
 
 ## Implementing an Adapter
 

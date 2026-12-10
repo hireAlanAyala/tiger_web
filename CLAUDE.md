@@ -108,7 +108,7 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 ./zig/zig build fuzz -- state_machine              # random seed
 ./zig/zig build fuzz -- state_machine 12345        # specific seed
 ./zig/zig build fuzz -- --events-max=1000 state_machine  # with options
-./zig/zig build fuzz -- smoke                      # all fuzzers, small event counts
+./zig/zig build fuzz -- smoke                      # all fuzzers in both fuzz binaries, small event counts
 #
 # scan — validate handler annotations against the database schema
 ./zig/zig build scan -- examples/ecommerce-ts/handlers/  # validate annotations
@@ -186,9 +186,11 @@ Native commit handles storage, auth, WAL. Sidecar provides HTML.
 **Slot/channel pools (substep 2.4-C).** Two independent fixed-size pools
 back the dispatcher:
 
-- `pipeline_slots: [pipeline_slots_max]PipelineSlot` — request state
-  machines. `acquire_idle_slot` picks the first `.idle` slot; release
-  is implicit when `pipeline_reset` sets the slot back to `.idle`.
+- `pipeline_slots: []PipelineSlot` — request state machines,
+  `pipeline_slots_max` of them in a slice allocated once at startup
+  (a slot is about 400 KB, too big for the stack). `acquire_idle_slot`
+  picks the first `.idle` slot; release is implicit when
+  `pipeline_reset` sets the slot back to `.idle`.
 - `sidecar_channels: [sidecar_count]SidecarChannel` — per-Unix-socket
   transport state, one channel per sidecar process the supervisor
   spawned. Each carries a `ready` flag (READY-handshake state) and
@@ -253,13 +255,14 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | File | Role |
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations, validates status exhaustiveness + SQL read/write |
-| `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `build_handle_render_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags |
+| `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`), `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
+| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
 | `packages/ts/src/prefetch_capture.ts` | What a `prefetch` declares, learned by running it (two round trips): queries matched to their names by identity; promises and anything that is not a query refused |
 | `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
+| `packages/ts/src/answer.ts` | Encodes what the sidecar answers (route result, declarations, handle answer) and reads the rows of a CALL; asserts the limits the calls checked, refuses a page or answer that does not fit. Limits from the generated vectors |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
@@ -269,12 +272,13 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | File | Role |
 |---|---|
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
-| `src/framework/connection.zig` | `ConnectionType(IO)` — per-connection state machine (accepting → receiving → ready → sending) |
-| `src/framework/http.zig` | HTTP/1.0+1.1 request parser (pure parser, no response encoding — see decisions/always-200.md) |
+| `src/framework/connection.zig` | `ConnectionType(IO, request_body_max)` — per-connection state machine (accepting → receiving → ready → sending); its receive buffer is sized by the project's body limit, and it holds a large response buffer while sending one |
+| `src/framework/http.zig` | HTTP/1.0+1.1 request parser, given the project's `request_body_max` (pure parser, no response encoding — see decisions/always-200.md); the send and large response buffer sizes |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
-| `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
-| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `build_handle_render_args`, `build_handle_render_frame`; the operation is its wire value |
+| `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum, and the limits (`sql_max`, `writes_max`, `queries_max`, `declarations_max`, `cell_value_max`, …), each with its reasoning. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
+| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the room for rows shrinks as the project's body limit grows; the operation is its wire value |
+| `src/framework/response_pool.zig` | `ResponsePool` — the large (128 KiB) response buffers a sidecar's page over a connection's 64 KiB borrows, allocated at startup; one holder at a time: slot → connection → free |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers |
 | `src/framework/worker.zig` | `WorkerType(Operation)` — `worker.<name>(id, body)` in a native handle: records the dispatch, in the bytes the log entry holds, in the scope of the handle that is running. The server commits it as it commits a sidecar's |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
@@ -361,7 +365,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/worker_integration_test.zig` | Worker integration — exercises full dispatch → completion lifecycle |
 | `src/integration_tests.zig` | TB-shape binary smoke — spawns `./tiger-web`, asserts boots/listens/serves. Wired as `zig build test-integration` |
 | `src/tiger_unit_tests.zig` | Aggregated unit-test binary — single executable with every test block, kcov-attachable. Run by `zig build unit-test`: it is where every file that reaches a project is tested |
-| `src/fuzz_tests.zig` | Fuzz test dispatcher — single binary routing to all fuzzers, matches TB's fuzz_tests.zig |
+| `src/fuzz_tests.zig` | Fuzz test dispatcher, matches TB's fuzz_tests.zig. Built twice: `tiger-fuzz` with the shop, `tiger-fuzz-sidecar` with the sidecar simulation's project; `zig build fuzz -- <fuzzer>` runs the binary that holds it |
 | `src/fuzz_lib.zig` | Shared fuzz utilities — `FuzzArgs` struct, `random_enum_weights`, matches TB's testing/fuzz.zig |
 | `src/fuzz_io.zig` | FuzzIO — synthetic IO for deterministic fuzzing |
 | `src/fuzzers.zig` | Single source of truth for the real fuzzer set, comptime-validated against `fuzz_tests.zig` and `cfo.zig` |
@@ -373,6 +377,7 @@ Both handler sets implement the same operations and render the same HTML shapes.
 | `src/message_bus_fuzz.zig` | Message bus transport fuzzer |
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
+| `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly |
 | `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
 | `src/wal_recovery_fuzz.zig` | Recovery fuzzer — transactions on SQLite and the log file under process deaths, a log that stops, machine failures, restored copies, foreign logs and interrupted recovery; the database is the oracle |
 

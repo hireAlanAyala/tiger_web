@@ -550,6 +550,10 @@ An item ticked off was fixed after; how is said at its end.
   server stops. The example's login never asks for a session. On the
   Zig path, logging in re-signs the browser's anonymous id, so a
   person's id is that of the first browser they logged in from.
+  Run (2026-12-09): the `sidecar_answer` fuzzer reproduces the stop
+  (seeds 7 and 2 with `session_actions_sent = true` in
+  `src/sidecar_answer_fuzz.zig`). It leaves session actions out until
+  this is decided.
 - [x] **A long two-trip prefetch can stop the server** (read; then
   run in a sim: `index out of bounds: index 4167, len 4113` in
   `execute_prefetch_query`). Declarations longer than `route_buf`
@@ -566,17 +570,14 @@ An item ticked off was fixed after; how is said at its end.
   declarations longer than the slot holds are refused, not cut" and
   "2-RT: a declared parameter that runs past the RESULT fails the
   request", and a unit test of `skip_writes_section`; each fails
-  without its fix. Still open, the owner's call: the limit itself. The
-  buffer is sized for a route result, not for declarations, so a
-  search of about 4,000 characters, or a few long queries (the
-  protocol allows 20, the TypeScript sidecar 16, of up to 4 KB of SQL
-  each), is answered 503, and again on every retry.
-  Sizing it for what a RESULT can carry (256 KB a slot) would put
-  1 MB more on the stack, where `main` keeps the server, with the
-  default 4 slots, and 8 MB more with the most a build allows (32). A
-  proposal for all the limits, from the architecture chat and checked
-  against the code: `docs/plans/limits.md`.
-- [ ] **SQL from a sidecar can stop the server** (read, found
+  without its fix. The limit itself, left to the owner then, was
+  decided with the others (`docs/plans/limits.md`) and put in on
+  2026-12-09 (425a837): declarations have a buffer of their own of
+  128 KiB, and a prefetch declares at most 16 queries on every side;
+  the slots moved to the heap first. The 4,000-character search is
+  served (sim test "2-RT: a search of 4,000 characters on the
+  TypeScript example is served").
+- [x] **SQL from a sidecar can stop the server** (read, found
   reviewing the fix above; not run). Every SQL a sidecar sends, a
   prefetch declaration, a write or a worker's query, reaches
   `Storage.prepare_raw` (`src/framework/storage.zig`), which asserts
@@ -589,7 +590,12 @@ An item ticked off was fixed after; how is said at its end.
   To do: `prepare_raw` answers null when nothing was prepared, the
   parsers refuse empty SQL instead of asserting it, and a placeholder
   count over 255 fails the query.
-- [ ] **A RESULT that counts writes but carries them cut short stops
+  Fixed (2026-12-09, 81bbe06): each fails the query or write through
+  the failure its path had, with a warning; SQL is 1 to 4,096 bytes on
+  every path, and more than 255 parameters fail the query. Sim tests
+  for six SQL texts on the three paths (`src/sim_sidecar_sql_values.zig`);
+  with each fix reverted, 13 cases stopped the server.
+- [x] **A RESULT that counts writes but carries them cut short stops
   the server** (read, found reviewing the fix above; not run).
   `copy_writes_section_into_slot` (`src/framework/server.zig`) stops at
   a write that runs past the RESULT, or past the slot's buffer, without
@@ -597,9 +603,14 @@ An item ticked off was fixed after; how is said at its end.
   with a write count of 1 and no bytes, which it asserts against. A
   mutation's handle RESULT `[00 00][00][01][00]` does it. To do: refuse
   the RESULT when its writes section is shorter than its count says.
-- [ ] **A value over 4 KB read by a sidecar's query stops the server**
-  (read, 2026-12-07; not run). `protocol.write_value` asserts that a
-  text or blob is at most `cell_value_max` (4,096 bytes), and
+  Fixed (2026-12-09, ff9dd70): the answer is copied whole and read in
+  place, and refused whole, nothing applied, when a write is cut short
+  or over a limit. Sim tests for each refusal
+  (`src/sim_sidecar_answers.zig`); each stopped the server without
+  its fix.
+- [x] **A value over 4 KB read by a sidecar's query stops the server**
+  (read, 2026-12-07; not run). `protocol.write_value` asserted that a
+  text or blob was at most `cell_value_max` (then 4,096 bytes), and
   `Storage.query_raw` hands it whatever SQLite returns. So a two-trip
   prefetch, a one-trip prefetch or a worker query that returns a longer
   value stops the server: `SELECT group_concat(name) FROM products`
@@ -607,7 +618,12 @@ An item ticked off was fixed after; how is said at its end.
   parameters have no limit). To do: a value over the limit fails the
   query (500) instead of asserting. Whether 4,096 is the right limit
   for a value is part of the owner's limits decision.
-- [ ] **The TypeScript sidecar runs a handler with rows missing** (read,
+  Fixed (2026-12-09, 181d132): `cell_value_max` is 65,535, for a value
+  read and a parameter written; a longer value read fails the query
+  with a warning naming the column. Sim tests for a value at the limit
+  carried byte for byte and over it, for prefetches and worker queries;
+  a scaffolded project stores and reads back 60,000 bytes.
+- [x] **The TypeScript sidecar runs a handler with rows missing** (read,
   2026-12-07, found reviewing the limits). When a row set the server
   sent cannot be read (a value over the sidecar's own 4,096-byte limit,
   or any malformed row set), `dispatchHandleRender` logs the error and
@@ -616,7 +632,10 @@ An item ticked off was fixed after; how is said at its end.
   handle and render run as if those rows did not exist, answering 200
   and perhaps writing on that basis. The worker path rejects instead.
   To do: fail the request.
-- [ ] **The TypeScript sidecar cuts a page that does not fit its
+  Fixed (2026-12-09, 5634944): rows that cannot be read fail the
+  request before the handler runs (`prefetchedRead`, `answer.ts`).
+  Tested in `packages/ts/test/sidecar_limits_test.ts`.
+- [x] **The TypeScript sidecar cuts a page that does not fit its
   answer** (read, same review). The page is encoded into what is left
   of the 256 KiB result buffer with `encodeInto`, whose `read` is never
   checked, and the overflow check after it cannot fire. The cut page
@@ -624,7 +643,12 @@ An item ticked off was fixed after; how is said at its end.
   the room left in the slot (`copy_html_remainder_into_slot`). With
   large writes the writes commit and the browser gets part of a page,
   with 200. To do: the SDK refuses a page that does not fit.
-- [ ] **A Zig handler's writes are not bounded, and the log record
+  Fixed (2026-12-09, 5634944 and ff9dd70): the SDK refuses at the
+  render a page that does not fit what the answer has left, or is over
+  `page_max`; the server cuts nothing and refuses an over-limit page
+  whole. Shown by `sidecar_limits_test.ts` and by a scaffolded project
+  (the request fails and its write is absent).
+- [x] **A Zig handler's writes are not bounded, and the log record
   drops or corrupts what does not fit** (read, same review).
   `WriteView.execute` runs the SQL and then records it: past the record
   buffer it skips the record without a word; a parameter that does not
@@ -633,6 +657,13 @@ An item ticked off was fixed after; how is said at its end.
   assertion when the entry is prepared (`src/framework/storage.zig`,
   `src/framework/wal.zig` `prepare_writes`). A skipped or corrupt
   record makes the log disagree with the database. Zig handlers only.
+  Fixed (2026-12-09, 0bedee8): a native handle is held to a sidecar's
+  limits (21 writes, 65,535-byte values, writes and dispatches within
+  one log body; SQL length and parameter count are compile errors). A
+  write over a limit is not run, and the request is rolled back and
+  failed, nothing logged. Sim tests at and over each limit
+  (`src/sim_sidecar_native.zig`); against the commit before, two
+  stopped the server and two answered 200 with the log wrong.
 - [ ] **An async TypeScript handle loses its writes and reports
   success** (read, 2026-12-07, found taking stock of what a developer
   has). `dispatchHandleRender` takes the Promise an async handle
@@ -657,14 +688,72 @@ An item ticked off was fixed after; how is said at its end.
   a second run, say the gates beside another test run, fails a worker
   test with a lineage mismatch.
 
+Found 2026-12-09, putting the limits in (`docs/plans/limits.md`):
+
+- [ ] **A read operation's Zig handle writes outside a transaction**
+  (read). A handle that is not a mutation gets a write view with no
+  transaction (`commit_handle`, `src/framework/server.zig`): its
+  writes, or those made before a refusal, commit one by one, and none
+  is logged. The scanner decides from the source which handlers write.
+- [ ] **A `u64` parameter above the signed 64-bit maximum stops the
+  server** (read): `bind_param` and `record_param`
+  (`src/framework/storage.zig`) cast it to `i64` unchecked.
+- [ ] **A worker QUERY that cannot be parsed is never answered**
+  (read): `handle_query` (`src/framework/worker_dispatch.zig`) logs it
+  and returns, so it is read and logged again on every poll until the
+  worker's deadline.
+- [ ] **SQLite prepares only the first of several statements** (read):
+  `prepare_raw` ignores the rest, so `SELECT 1; DELETE …` runs the
+  `SELECT` and drops the `DELETE` without a word.
+- [ ] **`Connection: close` is ignored on a sidecar operation's
+  response** (run, during the pool measurement): the server answers
+  keep-alive and leaves the connection open. The render sets the
+  connection's flag from the response's (`commit_render_sidecar`,
+  `server.zig`). The native render does the same (`commit_render`);
+  not run there.
+- [ ] **A new connection waits about 10 ms for its first response on a
+  LAN** (run, same): the median was exactly the 10 ms tick. Not
+  investigated; perhaps the same as "a new connection is accepted on
+  the next tick" above.
+- [ ] **A Zig handler's typed read cuts a text longer than its field**
+  (read): `read_column` (`storage.zig`) warns and truncates. A
+  sidecar's read of the same value fails the query instead.
+- [ ] **A Zig handler's page over the send buffer stops the server**
+  (read): the HTML writer's assertion (`html.zig`), or the panic in
+  `encode_response` (`src/app.zig`). A native page does not borrow
+  from the pool, and a Datastar page renders into a 64 KiB scratch
+  buffer first.
+- [ ] **The CI example script stops before its freshness check** (run:
+  the two files differ): `src/scripts/ci.zig` compares
+  `examples/ecommerce-ts/schema.sql` with
+  `examples/ecommerce-zig/storage/schema.sql` before it checks the
+  generated files, and the TypeScript schema has six worker columns
+  the shop's lacks.
+- [ ] **`cli.zig` has no test** (read): no test block and no test
+  binary, so the `.tigerweb` parser is tested only through
+  `test-project`.
+- [ ] **`query_dispatch_fn` in `src/app.zig` has no caller** (read),
+  kept for an interface check.
+- [ ] **`serde.ts` still has unused frame helpers** (read):
+  `readFrameLength` and `writeFrameHeader`.
+- [ ] **No fuzzer reaches a native handle's write refusal** (read): the
+  shop's handlers cannot exceed the limits. It would take a test-only
+  handler in the shop's project.
+
 Reported by the same checks and not yet looked at again:
 
-- TypeScript render output over about 64 KB stops the server (the u16
+- [x] TypeScript render output over about 64 KB stops the server (the u16
   length at `src/framework/server.zig:3136`, or the send-buffer panic
   in `src/app.zig`). A writes section over about 64 KB does too, by
   reading (2026-12-07): the slot's handle buffer is 105,824 bytes but
   its offsets and lengths are 16 bits (`copy_writes_section_into_slot`
   casts them). Writes past the buffer are cut and then fail (500).
+  Fixed (2026-12-09, ff9dd70 and a6ca9bb): one 262,134-byte answer
+  buffer with 32-bit offsets; a page up to 130,688 bytes borrows a
+  large buffer from the pool, and one over it is refused whole. Sim
+  tests for writes over 64 KiB read back byte for byte and for pages
+  at and over each budget. A Zig handler's page is not covered: see
+  the items of 2026-12-09.
 - The build plans a query assigned inside an `if` or a `while` for
   one trip, and the server then runs it on every request.
 - `tiger-replay` panics on any file path (`src/replay.zig:623`).
@@ -674,10 +763,13 @@ Reported by the same checks and not yet looked at again:
   an assertion in the scanner; a mistyped phase word (`[hanlde]`) is
   read as an ordinary comment; render SQL is checked as reads, but the
   sidecar gives render no `db`.
-- The C addon, given a result larger than the slot, skips the copy but
+- [x] The C addon, given a result larger than the slot, skips the copy but
   still publishes the result's length and computes its checksum over
   that many bytes, reading past the slot (`packages/ts/native/shm.c`;
-  noted by the limits review, not checked).
+  noted by the limits review, not checked). Fixed (2026-12-09,
+  5634944): a result longer than the slot is not written and no length
+  is published; the addon throws. Test in
+  `packages/ts/test/shm_poll_test.ts`.
 - `tiger-web schema reset` leaves the log and SQLite's `-wal` and
   `-shm` beside the new database, and the next start is refused.
 - A worker past its deadline that then queries the database waits,
@@ -691,7 +783,12 @@ Documents that contradict the code: `docs/guide/live-partial-updates.md`
 code has 4), `docs/internal/framework-design.md` ("Other requests are
 unaffected" by a slow handler; a timeout fails every request on that
 sidecar), and the inbox, tick and outbox loop that CLAUDE.md still
-describes, removed 2026-04-04.
+describes, removed 2026-04-04. Seen 2026-12-09: CLAUDE.md's logging
+section names `timeout_idle` in `server.zig` and a "timed out" mark;
+neither exists, and the server has no idle timeout of its own (the
+kernel's TCP timeout, set in `io.zig`, closes a dead peer). Its Quick
+Reference points to `docs/plans/benchmark-tracking.md`, which does
+not exist.
 
 ## Tickets
 

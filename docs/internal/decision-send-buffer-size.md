@@ -158,3 +158,18 @@ per response. Cursor pagination makes this transparent to users:
 - No server-side session state, no offset scanning, O(1) with index
 
 See `docs/guide/pagination.md` for the user-facing pattern.
+
+## 2026-12-09: a pool for larger pages
+
+The 64 KiB buffer per connection stands. Since 2026-12-09 a sidecar's
+page larger than it borrows a 128 KiB buffer from a pool allocated at
+startup (`src/framework/response_pool.zig`), up to 130,688 bytes of
+page. A buffer has one holder at a time: the pipeline slot from the
+moment its answer is accepted, then the connection from the render
+until its send ends, then nobody. When every buffer is held, a large
+page is refused whole, nothing applied. A Zig handler's page does not
+borrow.
+
+Ordinary traffic was measured not slower: the shop 44,655 → 44,976
+req/s, TypeScript 2 KB pages 51,271 → 54,544 req/s. The pool's size
+(8 today, provisional) is proposed in `docs/plans/limits.md`.
