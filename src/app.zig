@@ -78,6 +78,10 @@ comptime {
 /// operation value (see `framework/project.zig`).
 pub const prefetch_specs = project.prefetch_specs(project_shapes.PrefetchSpec);
 
+comptime {
+    project_shapes.prefetch_specs_check(prefetch_specs);
+}
+
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
 /// this type. It calls prefetch/execute through it. App defines the

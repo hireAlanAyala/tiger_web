@@ -53,7 +53,8 @@ const DispatchId = @import("pending_dispatch.zig").DispatchId;
 const shm_layout = @import("shm_layout.zig");
 
 const protocol = @import("protocol.zig");
-const log = std.log.scoped(.worker_dispatch);
+const marks = @import("marks.zig");
+const log = marks.wrap_log(std.log.scoped(.worker_dispatch));
 
 /// The frames are the request region's (`protocol.zig`): one layout,
 /// one request id width. A worker's RESULT says less than a handler's:
@@ -515,17 +516,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // Sized so that whatever the query returns fits the frame
             // with its header: [tag:1][request_id:8][query_id:2].
             var query_result_buffer: [slot_data_size - (1 + 8 + 2)]u8 = undefined;
-            const QueryMode = @TypeOf(storage.*).QueryMode;
-            const row_set = if (over_limit) null else storage.query_raw(
-                query.sql,
-                query.params_buf,
-                query.param_count,
-                switch (query.mode) {
-                    .query => @as(QueryMode, .query),
-                    .query_all => @as(QueryMode, .query_all),
-                },
-                &query_result_buffer,
-            );
+            const row_set = if (over_limit)
+                null
+            else
+                query_run(query, slot_index, storage, &query_result_buffer);
 
             // Build QUERY_RESULT into the slot's request area.
             const payload_len = protocol.build_query_result(
@@ -549,6 +543,47 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             } else {
                 entry.queries += 1;
             }
+        }
+
+        /// The row set of one of a worker's queries, or null when it
+        /// failed. SQL that is empty or longer than `protocol.sql_max`
+        /// fails here, where the QUERY is read, and never reaches the
+        /// database. Not in `parse_query_payload`: a QUERY that does not
+        /// parse is not answered at all, and this one is answered as
+        /// any query that could not run.
+        fn query_run(
+            query: protocol.QueryPayload,
+            slot_index: u8,
+            storage: anytype,
+            buffer: []u8,
+        ) ?[]const u8 {
+            assert(slot_index < max_entries);
+            if (query.sql.len == 0) {
+                log.mark.warn("worker slot {d}: QUERY with no SQL: a failed query", .{
+                    slot_index,
+                });
+                return null;
+            }
+            if (query.sql.len > protocol.sql_max) {
+                log.mark.warn("worker slot {d}: QUERY with SQL of {d} bytes, " ++
+                    "the limit is {d}: a failed query", .{
+                    slot_index,
+                    query.sql.len,
+                    protocol.sql_max,
+                });
+                return null;
+            }
+            const QueryMode = @TypeOf(storage.*).QueryMode;
+            return storage.query_raw(
+                query.sql,
+                query.params_buf,
+                query.param_count,
+                switch (query.mode) {
+                    .query => @as(QueryMode, .query),
+                    .query_all => @as(QueryMode, .query_all),
+                },
+                buffer,
+            );
         }
 
         /// Return the first completed entry, or null.

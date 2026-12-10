@@ -5419,3 +5419,216 @@ test "native writes: writes that fit alone but not with the dispatches fail the 
     native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch);
     try native_applied(&h, updates[3], 1);
 }
+
+// =====================================================================
+// SQL a sidecar sends that holds no statement, names more parameters
+// than a byte counts or than are sent, or is empty or longer than
+// `protocol.sql_max`: each fails as the query or write it is, through
+// the failure that path already has, and the server goes on serving.
+// None of it reaches the database as given.
+// =====================================================================
+
+/// SQL that SQLite prepares no statement from: OK, and no statement.
+const sql_spaces = "   ";
+const sql_comment = "-- x";
+/// One placeholder, numbered past what the wire's one byte counts.
+const sql_placeholder_300 = "SELECT ?300";
+/// One placeholder, for a query sent with no parameters.
+const sql_one_placeholder = "SELECT email FROM login_codes WHERE email = ?1";
+
+/// `SELECT 1`, padded with spaces to one byte over `protocol.sql_max`.
+fn sql_over_limit(buf: *[protocol.sql_max + 1]u8) []const u8 {
+    @memset(buf, ' ');
+    stdx.copy_disjoint(.exact, u8, buf[0.."SELECT 1".len], "SELECT 1");
+    return buf;
+}
+
+/// A two-trip prefetch declares `sql`, with no parameters: the request
+/// fails (500, the existing failure of a prefetch), with the warning
+/// that names `mark_text`; the handler is never called, the turn is
+/// given back, and the next request is served.
+fn expect_declaration_fails(h: *TestHarness, sql: []const u8, mark_text: []const u8) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.route_query_sql = sql;
+    const mark = marks.check(mark_text);
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+    // The one CALL was route_prefetch; no handle_render followed.
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.route_query_sql = null;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    h.prepare_next_request();
+}
+
+test "2-RT: a declaration whose SQL cannot be run as given fails the request" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const no_statement = "prepare_raw: the SQL holds no statement";
+    try expect_declaration_fails(&h, sql_spaces, no_statement);
+    try expect_declaration_fails(&h, sql_comment, no_statement);
+    try expect_declaration_fails(&h, sql_placeholder_300, "the SQL names {d} parameters");
+    try expect_declaration_fails(&h, sql_one_placeholder, "bind_raw_params: count mismatch");
+    var over_buf: [protocol.sql_max + 1]u8 = undefined;
+    try expect_declaration_fails(&h, sql_over_limit(&over_buf), "has SQL of more than {d} bytes");
+    try expect_declaration_fails(&h, "", "has no SQL. The request fails");
+}
+
+/// A handle answer of two writes: a row of `login_codes`, then `sql`
+/// with these text parameters. The second fails as a write the
+/// database refused: the request fails (500) with the warning that
+/// names `mark_text`, the first write is rolled back, and the next
+/// request is served.
+fn expect_second_write_fails(
+    h: *TestHarness,
+    sql: []const u8,
+    texts: []const []const u8,
+    mark_text: []const u8,
+) !void {
+    var answer = try Answer.init(2);
+    defer answer.deinit();
+
+    var email_buf: [8]u8 = undefined;
+    answer.write(Answer.insert_sql, &.{ row_email(&email_buf, 0), "code" });
+    answer.write(sql, texts);
+    answer.int(u8, 0); // dispatch_count
+    answer.bytes("<div>sim</div>");
+
+    const rows_before = rows_count(h);
+    h.sidecar.handle_result_data = answer.data();
+    const mark = marks.check(mark_text);
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+    try std.testing.expectEqual(rows_before, rows_count(h));
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.handle_result_data = null;
+    h.prepare_next_request();
+    h.inject_post();
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    h.prepare_next_request();
+}
+
+test "handle answer: a write whose SQL cannot be run as given fails the request, rolled back" {
+    // Empty SQL and SQL over the limit are refused with the answer
+    // (the tests above): these are what only the database can tell.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const no_statement = "prepare_raw: the SQL holds no statement";
+    try expect_second_write_fails(&h, sql_spaces, &.{}, no_statement);
+    try expect_second_write_fails(&h, sql_comment, &.{}, no_statement);
+    const insert_300 = "INSERT INTO login_codes (email, code, expires_at) VALUES (?300, ?2, 1);";
+    try expect_second_write_fails(&h, insert_300, &.{ "e", "c" }, "the SQL names {d} parameters");
+    try expect_second_write_fails(
+        &h,
+        Answer.insert_sql,
+        &.{"e"},
+        "bind_raw_params: count mismatch",
+    );
+}
+
+/// Play the running worker asking the database `sql`, with no
+/// parameters: write its QUERY, run the server until it answers, and
+/// return whether the answer holds a row set (a query that ran).
+fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
+    const index = h.worker_unanswered_index().?;
+    const dispatch = &h.server.worker_dispatch;
+    const shm_slot = &dispatch.region.?.slots[index];
+    const server_seq = dispatch.server_seqs[index];
+
+    // QUERY: [tag][request_id: u64 BE][query_id: u16 BE][sql_len: u16 BE]
+    //   [sql][mode][param_count]
+    const frame = &shm_slot.response;
+    frame[0] = @intFromEnum(protocol.CallTag.query);
+    std.mem.writeInt(u64, frame[1..9], dispatch.entries[index].request_id, .big);
+    std.mem.writeInt(u16, frame[9..11], query_id, .big);
+    std.mem.writeInt(u16, frame[11..13], @intCast(sql.len), .big);
+    stdx.copy_disjoint(.exact, u8, frame[13..][0..sql.len], sql);
+    frame[13 + sql.len] = 0x01; // mode = query_all
+    frame[14 + sql.len] = 0; // param_count
+    const response_len: u32 = @intCast(15 + sql.len);
+    shm_slot.header.response_len = response_len;
+    shm_slot.header.response_crc = shm_layout.crc_frame(response_len, frame);
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
+
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (dispatch.server_seqs[index] != server_seq) break;
+    } else @panic("worker_query: the server did not answer");
+
+    // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
+    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
+    assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
+    return answer.len > 1 + 8 + 2;
+}
+
+test "worker: a query whose SQL cannot be run as given is answered as a failed query" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    var over_buf: [protocol.sql_max + 1]u8 = undefined;
+    const no_statement = "prepare_raw: the SQL holds no statement";
+    const cases = [_]struct { sql: []const u8, mark: []const u8 }{
+        .{ .sql = sql_spaces, .mark = no_statement },
+        .{ .sql = sql_comment, .mark = no_statement },
+        .{ .sql = sql_placeholder_300, .mark = "the SQL names {d} parameters" },
+        .{ .sql = sql_one_placeholder, .mark = "bind_raw_params: count mismatch" },
+        .{ .sql = sql_over_limit(&over_buf), .mark = "QUERY with SQL of {d} bytes" },
+        .{ .sql = "", .mark = "QUERY with no SQL" },
+    };
+    for (cases, 0..) |case, query_id| {
+        const mark = marks.check(case.mark);
+        try std.testing.expect(!worker_query(&h, @intCast(query_id), case.sql));
+        try mark.expect_hit();
+        try std.testing.expect(h.worker_in_flight());
+    }
+    // The worker's next query runs.
+    try std.testing.expect(worker_query(&h, cases.len, "SELECT 1"));
+
+    // It ends as any worker does, and the server serves the next
+    // request. Its RESULT is written here: `complete_worker` reads the
+    // CALL back from the request area, which now holds the last
+    // QUERY_RESULT.
+    const index = h.worker_unanswered_index().?;
+    const dispatch = &h.server.worker_dispatch;
+    const shm_slot = &dispatch.region.?.slots[index];
+    const request_id = dispatch.entries[index].request_id;
+    const response_len: u32 =
+        @intCast(protocol.build_result(&shm_slot.response, request_id, .success, "{}").?);
+    shm_slot.header.response_len = response_len;
+    shm_slot.header.response_crc = shm_layout.crc_frame(response_len, &shm_slot.response);
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    h.prepare_next_request();
+    h.inject_post();
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+}

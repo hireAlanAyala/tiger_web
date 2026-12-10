@@ -420,6 +420,9 @@ pub fn execute_entry_writes(storage: *Storage, data: []const u8, write_count: u8
         if (dpos + 2 > data.len) return false;
         const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
         dpos += 2;
+        // The server logs no SQL outside these; a log that holds one
+        // is not run (`Storage.prepare_raw` asserts the length).
+        if (sql_len == 0 or sql_len > protocol.sql_max) return false;
         if (dpos + sql_len > data.len) return false;
         const sql = data[dpos..][0..sql_len];
         dpos += sql_len;
@@ -486,7 +489,11 @@ fn query(args: QueryArgs) void {
         offset += hdr.entry_len;
     }
 
-    // Execute the user's query.
+    // Execute the user's query, which `Storage.prepare_raw` takes
+    // only of a length a statement can be.
+    if (args.sql.len == 0) fatal("the SQL is empty");
+    if (args.sql.len > protocol.sql_max) fatal("the SQL is longer than 4096 bytes");
+    comptime assert(protocol.sql_max == 4096);
     const stdout = std.io.getStdOut().writer();
     var out_buf: [protocol.frame_max]u8 = undefined;
     const result = storage.query_raw(args.sql, "", 0, .query_all, &out_buf);

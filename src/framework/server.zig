@@ -1571,28 +1571,37 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Read the declaration at `pos`:
         /// [mode][sql_len: u16 BE][sql][param_count][params], and move
-        /// `pos` past it. Null when the bytes are not one: cut short, a
-        /// mode that is not a `QueryMode`, or a parameter that runs past
-        /// them. The sidecar's bytes are checked, not trusted.
-        fn parse_prefetch_declaration(data: []const u8, pos: *usize) ?PrefetchDeclaration {
+        /// `pos` past it. An error when the bytes are not one: cut
+        /// short, a mode that is not a `QueryMode`, or a parameter that
+        /// runs past them (`Malformed`); or SQL that is empty or longer
+        /// than `protocol.sql_max`, which never reaches the database.
+        /// The sidecar's bytes are checked, not trusted.
+        fn parse_prefetch_declaration(
+            data: []const u8,
+            pos: *usize,
+        ) error{ Malformed, SqlEmpty, SqlTooLong }!PrefetchDeclaration {
             assert(pos.* <= data.len);
             const proto = @import("protocol.zig");
 
-            if (pos.* >= data.len) return null;
-            const mode = std.meta.intToEnum(proto.QueryMode, data[pos.*]) catch return null;
+            if (pos.* >= data.len) return error.Malformed;
+            const mode = std.meta.intToEnum(proto.QueryMode, data[pos.*]) catch
+                return error.Malformed;
             pos.* += 1;
-            if (pos.* + 2 > data.len) return null;
+            if (pos.* + 2 > data.len) return error.Malformed;
             const sql_len = std.mem.readInt(u16, data[pos.*..][0..2], .big);
             pos.* += 2;
-            if (pos.* + sql_len > data.len) return null;
+            if (sql_len == 0) return error.SqlEmpty;
+            if (sql_len > proto.sql_max) return error.SqlTooLong;
+            if (pos.* + sql_len > data.len) return error.Malformed;
             const sql = data[pos.*..][0..sql_len];
             pos.* += sql_len;
-            if (pos.* >= data.len) return null;
+            if (pos.* >= data.len) return error.Malformed;
             const param_count = data[pos.*];
             pos.* += 1;
 
             const params_start = pos.*;
-            pos.* = proto.skip_params(data, params_start, param_count) orelse return null;
+            pos.* = proto.skip_params(data, params_start, param_count) orelse
+                return error.Malformed;
             assert(pos.* >= params_start);
             assert(pos.* <= data.len);
             return .{
@@ -1622,9 +1631,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(rows_pos.* <= rows_buf.len);
 
             const declaration_at = pos.*;
-            const declaration = parse_prefetch_declaration(data, pos) orelse {
-                log.mark.warn("prefetch declaration malformed at byte {d} of {d}. " ++
-                    "The request fails", .{ declaration_at, data.len });
+            const declaration = parse_prefetch_declaration(data, pos) catch |err| {
+                switch (err) {
+                    error.Malformed => log.mark.warn("prefetch declaration malformed at " ++
+                        "byte {d} of {d}. The request fails", .{ declaration_at, data.len }),
+                    error.SqlEmpty => log.mark.warn("prefetch declaration at byte {d} " ++
+                        "has no SQL. The request fails", .{declaration_at}),
+                    error.SqlTooLong => log.mark.warn("prefetch declaration at byte {d} " ++
+                        "has SQL of more than {d} bytes. The request fails", .{
+                        declaration_at,
+                        @import("protocol.zig").sql_max,
+                    }),
+                }
                 return false;
             };
             const result = server.state_machine.storage.query_raw(

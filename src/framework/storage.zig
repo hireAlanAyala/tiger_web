@@ -206,14 +206,6 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             /// the one 65,535 limit folds this constant into it.
             pub const value_size_max: usize = std.math.maxInt(u16);
 
-            /// The most parameters of one write. What it bounds: the
-            /// count the log records in one byte. Why 255: that byte,
-            /// the limits decision's number. What a write over it gets:
-            /// a compile error at the handler's call (`sql_checked`).
-            /// A sidecar's statements are held to it by the server in
-            /// the step that checks `prepare_raw`'s parameters.
-            pub const parameters_max: usize = std.math.maxInt(u8);
-
             /// The most bytes a handle's writes take as the log records
             /// them (`[sql_len u16 BE][sql][param_count u8][params]`
             /// each). What it bounds: the writes section of the
@@ -286,7 +278,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             /// What the build can check of a write: a compile error at
             /// the handler's call. The SQL, 1 to `protocol.sql_max`
             /// bytes, as a sidecar's (`write_end` in `server.zig`), and
-            /// at most `parameters_max` parameters.
+            /// at most `protocol.parameters_max` parameters.
             fn sql_checked(comptime sql_str: [*:0]const u8, comptime Args: type) []const u8 {
                 @setEvalBranchQuota(16 * proto.sql_max);
                 const sql = std.mem.sliceTo(sql_str, 0);
@@ -298,10 +290,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                         .{ sql.len, proto.sql_max, sql[0..64] },
                     ));
                 }
-                if (parameters > parameters_max) {
+                if (parameters > proto.parameters_max) {
                     @compileError(std.fmt.comptimePrint(
                         "db.execute: {d} parameters, the limit is {d}: {s}",
-                        .{ parameters, parameters_max, sql },
+                        .{ parameters, proto.parameters_max, sql },
                     ));
                 }
                 return sql;
@@ -394,7 +386,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// u8][params]`, each parameter in the binary protocol format.
         fn record_write(record: []u8, sql: []const u8, args: anytype) void {
             const fields = @typeInfo(@TypeOf(args)).@"struct".fields;
-            comptime assert(fields.len <= WriteView.parameters_max);
+            comptime assert(fields.len <= proto.parameters_max);
             assert(sql.len > 0);
             assert(sql.len <= proto.sql_max);
             std.mem.writeInt(u16, record[0..2], @intCast(sql.len), .big);
@@ -989,10 +981,16 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return step_result(real_stmt) == .done;
         }
 
-        /// Prepare a runtime SQL statement. Returns null on failure.
+        /// Prepare a runtime SQL statement. Returns null on failure:
+        /// SQL SQLite refuses, or SQL that holds no statement.
         /// SQL is []const u8 (length-prefixed from wire), not null-terminated.
+        ///
+        /// Its length is asserted, not checked: every caller is behind a
+        /// check of it (`protocol.sql_max` says where). What is in the
+        /// text is the sidecar's, so it is checked, never asserted.
         fn prepare_raw(self: *Storage, sql: []const u8) ?*c.sqlite3_stmt {
-            assert(sql.len > 0); // empty SQL is never valid — sidecar bug
+            assert(sql.len > 0);
+            assert(sql.len <= proto.sql_max);
             var stmt: ?*c.sqlite3_stmt = null;
             const rc = c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null);
             if (rc != c.SQLITE_OK) {
@@ -1000,7 +998,14 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 log.mark.warn("prepare_raw: failed: {s}", .{c.sqlite3_errmsg(self.db)});
                 return null;
             }
-            return stmt.?;
+            // Text of only spaces, comments or semicolons is SQL SQLite
+            // takes, and prepares no statement from: OK with null.
+            return stmt orelse {
+                log.mark.warn("prepare_raw: the SQL holds no statement: \"{s}\"", .{
+                    sql[0..@min(sql.len, 64)],
+                });
+                return null;
+            };
         }
 
         /// Hash SQL content for cache slot selection.
@@ -1040,11 +1045,29 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             self.raw_cache_lens[slot] = @intCast(std.mem.len(prepared_from));
         }
 
+        /// The parameters the statement's SQL names, or null, with a
+        /// warning, when that is more than `protocol.parameters_max`:
+        /// SQLite counts up to the highest placeholder (`?300` is 300),
+        /// which the wire's one byte could not send. Checked before the
+        /// count is narrowed to that byte.
+        fn placeholder_count(stmt: *c.sqlite3_stmt) ?u8 {
+            const count = c.sqlite3_bind_parameter_count(stmt);
+            assert(count >= 0);
+            if (count > proto.parameters_max) {
+                log.mark.warn(
+                    "bind_raw_params: the SQL names {d} parameters, the limit is {d}",
+                    .{ count, proto.parameters_max },
+                );
+                return null;
+            }
+            return @intCast(count);
+        }
+
         /// Bind parameters from the binary wire format to a prepared statement.
         /// Validates param count against SQL placeholder count (pair assertion).
         fn bind_raw_params(stmt: *c.sqlite3_stmt, params_buf: []const u8, params_count: u8) bool {
             // Pair: param count from wire must match SQL placeholder count.
-            const sql_param_count: u8 = @intCast(c.sqlite3_bind_parameter_count(stmt));
+            const sql_param_count = placeholder_count(stmt) orelse return false;
             if (params_count != sql_param_count) {
                 log.mark.warn(
                     "bind_raw_params: count mismatch: wire={d} sql={d}",

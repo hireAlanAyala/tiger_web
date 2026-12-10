@@ -92,6 +92,43 @@ pub fn routes_check(comptime routes: anytype) void {
     }
 }
 
+/// Validate a project's one-trip prefetch queries at compile time: each
+/// one's SQL is 1 to `protocol.sql_max` bytes and takes at most
+/// `protocol.parameters_max` parameters, the limits the server holds a
+/// sidecar's SQL to where it reads it. The scanner copies a handler's
+/// SQL literal as it is; the build is where it is checked, so that
+/// `Storage.prepare_raw` may assert the length. Placeholders the SQL
+/// names past its parameters are SQLite's to count: the server checks
+/// them when it runs the query, which then fails and the request takes
+/// two round trips.
+pub fn prefetch_specs_check(comptime specs: anytype) void {
+    comptime {
+        for (specs, 0..) |spec_maybe, operation| {
+            const spec = spec_maybe orelse continue;
+            for (spec.queries) |query| {
+                if (query.sql.len == 0) {
+                    @compileError(std.fmt.comptimePrint(
+                        "operation {d}: a prefetch query has no SQL",
+                        .{operation},
+                    ));
+                }
+                if (query.sql.len > protocol.sql_max) {
+                    @compileError(std.fmt.comptimePrint(
+                        "operation {d}: a prefetch query's SQL is {d} bytes, the limit is {d}",
+                        .{ operation, query.sql.len, protocol.sql_max },
+                    ));
+                }
+                if (query.params.len > protocol.parameters_max) {
+                    @compileError(std.fmt.comptimePrint(
+                        "operation {d}: a prefetch query has {d} parameters, the limit is {d}",
+                        .{ operation, query.params.len, protocol.parameters_max },
+                    ));
+                }
+            }
+        }
+    }
+}
+
 comptime {
     // Method enum values match the cross-language contract
     // (method_vectors.json). If someone adds or reorders variants this

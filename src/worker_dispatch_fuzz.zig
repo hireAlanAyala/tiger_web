@@ -33,6 +33,7 @@ const Counters = struct {
     rejected_completions: u64 = 0,
     dispatches_total: u64 = 0,
     deadlines_detected: u64 = 0,
+    refused_queries: u64 = 0,
 };
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
@@ -68,7 +69,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
             fuzz_truncated_query(&wd, &slots, &counters);
         } else if (action < 92 and dispatched_count > 0) {
             fuzz_invalid_query_mode(&wd, &slots, &counters);
-        } else if (action < 94) {
+        } else if (action < 94 and dispatched_count > 0) {
+            fuzz_refused_query_sql(&wd, &counters, &prng);
+        } else if (action < 96) {
             fuzz_deadline(&wd, &dispatched_count, &counters, tick);
         } else {
             wd.poll_completions(&DummyStorage{});
@@ -77,9 +80,11 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         wd.invariants();
     }
 
-    log.info("Worker dispatch fuzz: dispatches={d} valid={d} rejected={d} deadlines={d}", .{
+    log.info("Worker dispatch fuzz: dispatches={d} valid={d} rejected={d} deadlines={d} " ++
+        "refused_queries={d}", .{
         counters.dispatches_total,     counters.valid_completions,
         counters.rejected_completions, counters.deadlines_detected,
+        counters.refused_queries,
     });
     assert(counters.dispatches_total > 0);
     assert(counters.valid_completions > 0);
@@ -191,6 +196,40 @@ fn fuzz_invalid_query_mode(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *
     wd.poll_completions(&DummyStorage{});
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
+}
+
+/// A QUERY that parses, whose SQL is empty or longer than
+/// `protocol.sql_max`: answered as a failed query (no row set), and
+/// the database never asked (`DummyStorage` stops the fuzzer if it is).
+fn fuzz_refused_query_sql(wd: *WorkerDispatch, counters: *Counters, prng: *PRNG) void {
+    const slot = pick_in_flight_slot(wd, prng) orelse return;
+    // At the query limit the QUERY ends the worker: another path.
+    if (wd.entries[slot].queries == constants.worker_queries_max) return;
+    const sql_len: u16 = if (prng.boolean())
+        0
+    else
+        prng.range_inclusive(u16, protocol.sql_max + 1, std.math.maxInt(u16));
+    const Frame = struct {
+        var bytes: [15 + std.math.maxInt(u16)]u8 = undefined;
+    };
+    const frame = Frame.bytes[0 .. 15 + @as(usize, sql_len)];
+    frame[0] = @intFromEnum(protocol.CallTag.query);
+    std.mem.writeInt(u64, frame[1..9], wd.entries[slot].request_id, .big);
+    std.mem.writeInt(u16, frame[9..11], prng.int(u16), .big); // query_id.
+    std.mem.writeInt(u16, frame[11..13], sql_len, .big);
+    @memset(frame[13..][0..sql_len], ' ');
+    frame[13 + @as(usize, sql_len)] = prng.range_inclusive(u8, 0, 1); // mode.
+    frame[14 + @as(usize, sql_len)] = 0; // param_count.
+    write_raw_frame(wd, slot, frame);
+    const queries_before = wd.entries[slot].queries;
+    wd.poll_completions(&DummyStorage{});
+    assert(wd.entries[slot].state == .in_flight);
+    assert(wd.entries[slot].queries == queries_before + 1);
+    // The answer: [tag][request_id][query_id], no row set.
+    const answer = &wd.region.?.slots[slot];
+    assert(answer.header.request_len == 1 + 8 + 2);
+    assert(answer.request[0] == @intFromEnum(protocol.CallTag.query_result));
+    counters.refused_queries += 1;
 }
 
 fn fuzz_deadline(wd: *WorkerDispatch, dispatched_count: *u8, counters: *Counters, tick: u32) void {

@@ -48,14 +48,40 @@ const assert = std.debug.assert;
 /// write at the call.
 pub const writes_max = 21;
 
-/// Maximum SQL string length in a single query/write. 4 KiB: the
-/// longest statement a handler writes by hand is far shorter, and the
-/// limits decision (`docs/plans/limits.md`) keeps it. A write's SQL
-/// over it, or empty, refuses the handle answer whole when the server
-/// reads the RESULT (`parse_writes_section_into_slot`). Prefetch and
-/// worker queries are not yet held to it by the server. The SDK is to
-/// refuse it at the call.
+/// Maximum SQL string length in a single query/write. What it bounds:
+/// the SQL of one statement, on the wire (a u16 length) and in the log.
+/// Why 4 KiB: the longest statement a handler writes by hand is far
+/// shorter, and the limits decision (`docs/plans/limits.md`) keeps it.
+/// SQL over it, or empty, never reaches the database. Who checks, on
+/// each path:
+/// - a sidecar's write: the server refuses the handle answer whole when
+///   it reads the RESULT (`write_end` in `server.zig`);
+/// - a two-trip prefetch's declaration: the server fails the request
+///   when it reads the declaration (`parse_prefetch_declaration`);
+/// - a worker's query: the server answers it as a failed query when it
+///   reads the QUERY (`handle_query` in `worker_dispatch.zig`);
+/// - a native handler's write and a one-trip prefetch's query: the
+///   build (`sql_checked` in `storage.zig`, `prefetch_specs_check` in
+///   `project.zig`);
+/// - the SDK is to refuse it at the call.
+/// `Storage.prepare_raw` asserts it: every caller is behind one of these.
 pub const sql_max = 4096;
+
+/// The most parameters one statement may take: the most placeholders
+/// its SQL may name (SQLite counts `?300` as 300), and the most values
+/// sent with it. What it bounds: the parameter count, one byte on the
+/// wire and in the log. Why 255: that byte, the limits decision's
+/// number (`docs/plans/limits.md`). What SQL over it gets: from a
+/// sidecar or a worker, the statement fails as a query or write the
+/// database refused (a failed prefetch, a failed write that rolls the
+/// request back, a failed worker query), never a number cut to a byte;
+/// from a native handler, a compile error. Who checks: the SDK at the
+/// call; the build for native handlers (`sql_checked` in `storage.zig`)
+/// and one-trip prefetches (`prefetch_specs_check` in `project.zig`);
+/// the server on every statement a sidecar sends, after SQLite has
+/// counted its placeholders and before the count is narrowed to a
+/// byte (`bind_raw_params` in `storage.zig`).
+pub const parameters_max = std.math.maxInt(u8);
 
 /// Worker dispatches, as a handle RESULT carries them and the sidecar
 /// builds them: how many one handler may make, the longest worker
