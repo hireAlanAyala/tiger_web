@@ -103,6 +103,10 @@ access). Fragments wrap them in SSE framing targeting a DOM selector.
 | 400 validation error      | SSE fragment with error message (via follow-up)  |
 | 502 storage error         | HTTP 500 with HTML error page                   |
 
+Superseded by `decision-always-200.md`: every answer is 200 today, and a
+request the framework cannot carry out gets its failure page
+(`src/framework/failure_page.zig`, since 2026-12-10).
+
 For SSE connections, errors are delivered through the follow-up mechanism —
 render includes an error message fragment alongside the data refresh. The user
 always sees feedback. This fixes the proxy bug where a failed DELETE returned

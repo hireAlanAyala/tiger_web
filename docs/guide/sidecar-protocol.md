@@ -32,7 +32,9 @@ pair per port.
 
 The sidecar receives the control socket path as CLI arg 2. After
 connecting to it, the sidecar sends one READY frame. The server sends
-no requests (clients get 503) until it has accepted a READY.
+no requests until it has accepted a READY: their clients get the
+framework's failure page, saying nothing was changed and to try again
+(`src/framework/failure_page.zig`).
 
 Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [CRC Convention](#crc-convention). READY payload (15 bytes):
@@ -187,7 +189,7 @@ answer to a later one.
 | Flag | Value | Meaning | The client gets |
 |------|-------|---------|-----------------|
 | success | 0x00 | `data` is the function's result | the rendered page |
-| failure | 0x01 | the sidecar could not answer (handler threw, unknown operation); `data` is the reason as text, at most `failure_text_max` (1024) bytes | 503, and nothing of the reason |
+| failure | 0x01 | the sidecar could not answer (handler threw, unknown operation); `data` is the reason as text, at most `failure_text_max` (1024) bytes | the failure page, "nothing was changed, please try again", and nothing of the reason |
 | route_declined | 0x02 | no handler's `route` accepted this request | the same response as an unknown URL |
 | rerouted | 0x03 | the named operation's `route` declined and another's accepted; `data` is a `route_prefetch` result | the rendered page, after one more CALL |
 
@@ -197,6 +199,12 @@ and with unprintable bytes escaped. That log is where an operator reads
 why a request failed; a sidecar's own output may go nowhere. Say which
 function of which operation failed. The client is never sent the
 reason.
+
+The server cannot tell from the flag whether asking again can work: a
+handler that threw and a limit the adapter refused look the same. So
+the client is told to try again even when the same request will fail
+the same way. Telling them apart is a protocol change, not yet
+approved (`docs/plans/limits.md`, "Not built", (a)).
 
 `route_declined` is valid only in answer to a CALL that asked for
 `route`: `route_prefetch`, or `handle_render` with a route section.
@@ -331,6 +339,11 @@ short or over a limit: more than `writes_max` writes, SQL that is empty
 or over `sql_max`, a dispatch section that breaks the rules under
 [Dispatch serialization](#dispatch-serialization-in-handle_render-result),
 or a page over what its response carries (`page_max`). Nothing is cut.
+The client gets the framework's failure page: "nothing was changed,
+trying again will not help" for an answer cut short or over a limit;
+"nothing was changed, please try again" when the server lacks room
+now (no room among the dispatches waiting, no large response buffer
+free).
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
 
@@ -503,7 +516,8 @@ serialized in the handle_render RESULT's dispatch section:
 handle_render CALL's `id`. The worker receives it, and so does the
 handler that completes the worker, whether the worker answered or not.
 
-The server refuses the whole RESULT (the client gets 503, no write is
+The server refuses the whole RESULT (the client gets the failure page
+saying trying again will not help, no write is
 applied, nothing is logged) when the section is not exactly this:
 
 - more than 4 dispatches;

@@ -54,7 +54,7 @@ Storage-layer concern. Returned by `MemoryStorage` and `SqliteStorage` methods. 
 | `.busy` | Storage temporarily unavailable | Prefetch returns false, connection retries next tick |
 | `.corruption` | Data integrity violation | `@panic` — unrecoverable |
 
-`.err` here means the *storage layer* couldn't fulfill the request — disk full, array full, SQLite constraint. The state machine doesn't interpret why; it just reports 503 to the client.
+`.err` here means the *storage layer* couldn't fulfill the request — disk full, array full, SQLite constraint. The state machine doesn't interpret why; it just reports `Status.storage_error`. The client gets 200 and the page the handler renders for that status (`decision-always-200.md`).
 
 ### Status
 
@@ -75,6 +75,8 @@ Client-facing concern. Carried by `MessageResponse`, translated by schema.zig in
 | `.not_found` | 404 | `{"error":"not found"}` | Get/delete/update when entity missing |
 | `.storage_error` | 503 | `{"error":"service unavailable"}` | `commit_write` on capacity full |
 | `.insufficient_inventory` | 409 | `{"error":"insufficient_inventory"}` | `execute_transfer_inventory` |
+
+The HTTP and JSON columns are the design before `decision-always-200.md`: every answer is 200 today, and the page shows the status.
 
 New business logic failures get new variants here. The state machine says *what* went wrong; schema.zig decides *how* to tell the client.
 
@@ -100,7 +102,7 @@ Storage failures are generic (the state machine doesn't know *why* storage faile
 
 Every operation runs in two phases:
 
-**Prefetch** — read-only. Fetches everything the operation might need from storage into fixed cache slots on the state machine. Can fail with `.busy` (retry next tick) or `.err` (report 503). Never writes to storage.
+**Prefetch** — read-only. Fetches everything the operation might need from storage into fixed cache slots on the state machine. Can fail with `.busy` (retry next tick) or `.err` (report `storage_error`). Never writes to storage.
 
 **Execute** — write-only. Reads from cache slots (never from storage), makes business logic decisions, writes mutations to storage. Writes are infallible — prefetch proved the entities exist, and the write is a memcpy into an occupied slot. If a write somehow fails, it's an invariant violation (`assert`).
 

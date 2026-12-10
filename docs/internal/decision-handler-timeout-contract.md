@@ -58,7 +58,7 @@ No "502 Bad Gateway" from three layers of proxies.
   (timeout_sidecar_response in server.zig)
 - Timeout log includes stage and operation (not handler name yet)
 - Supervisor reaps dead processes, respawns with backoff
-- Hot standby failover (no 503 during restart)
+- Hot standby failover (no failure page during restart)
 
 ## Comptime enforcement (TB pattern)
 
@@ -91,7 +91,7 @@ stays alive but unresponsive. The supervisor sees it as running
 (waitpid returns 0). No automatic recovery.
 
 This is acceptable today because:
-- Hot standby takes over immediately (no 503)
+- Hot standby takes over immediately (no failure page)
 - The 5s timeout closes the connection (server recovers)
 - The stuck process wastes memory but does no harm
 - Operational restart handles it

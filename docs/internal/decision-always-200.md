@@ -168,6 +168,17 @@ response. If a caching layer is added, this decision should be revisited.
 
 ## Exceptions: the framework failing, not the app answering
 
+**Removed from the code on 2026-12-10 (da17a4c).** No response is
+anything but 200 now. A request the framework cannot carry out gets
+200 and the framework's own page (`src/framework/failure_page.zig`): a
+whole document for a navigation, one Datastar event that appends a
+notice for a Datastar request. It says only what is known: nothing was
+changed and trying again can work; nothing was changed and trying
+again will not help; or the changes were saved and the page could not
+be shown. The page is generic and plain, and a project cannot give its
+own yet (owner, 2026-12-10). What follows is the record of the two
+exceptions as they were.
+
 **Contrary to the philosophy above (owner, 2026-12-07).** The 503 came
 back with the sidecar on 2026-04-01 and the 500 on 2026-12-04, both
 written by coding agents and never approved as exceptions: the owner's
@@ -177,7 +188,7 @@ framework answers its failures with a page of its own, 200 and framed
 for Datastar, that says whether anything was applied
 (`docs/plans/limits.md`). What follows describes the code until then.
 
-Two fixed responses are not 200. Neither is an outcome a handler
+Two fixed responses were not 200. Neither is an outcome a handler
 chose; both mean "the server did not carry your request out", which
 is the transport-level fact a status code is for. Both close the
 connection and carry a plain-text body, never a handler's page.

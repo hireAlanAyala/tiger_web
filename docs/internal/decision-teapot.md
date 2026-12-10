@@ -46,13 +46,22 @@ page to give a request that was not understood. And the guarantee
 covers Tiger's own answers: a proxy or CDN placed in front can still
 produce statuses of its own.
 
-**Open:** redirects. The March discussion allowed 3xx as well as 2xx;
-`decision-always-200.md` narrowed it to 200.
+**Deferred:** redirects. The March discussion allowed 3xx as well as
+2xx; `decision-always-200.md` narrowed it to 200. The owner deferred
+the question on 2026-12-10, to be decided when the client side of the
+framework is built (`docs/plans/developer-primitives.md`, "The owner's
+calls").
 
-**Today:** the code still answers some failures 503 or 500, added by
-coding agents and never approved (`decision-always-200.md`, its
-exceptions). Replacing them with the framework's page is part of
-`docs/plans/limits.md`.
+**Today:** no 503 or 500 is left since da17a4c (2026-12-10). A request
+the framework cannot carry out gets 200 and the framework's page
+(`src/framework/failure_page.zig`), with one of the three outcomes
+above. The page is generic and plain, and a project cannot give its
+own yet (owner, 2026-12-10). What remains (`docs/plans/limits.md`,
+"Not built"): a sidecar's failure flag is answered "try again" even
+when the request cannot succeed, because a handler's throw and the
+SDK's limit refusals arrive as one flag; the page carries no
+reference yet; outcomes and failures are not counted per operation;
+a protocol violation does not restart the sidecar.
 
 ## The framework and its developer
 
@@ -98,3 +107,7 @@ application as TigerBeetle simulates itself. The plan that builds this:
   tests by the same mechanism, and a command line to run each lifecycle
   function.
 - 2026-12-07: the owner restates the philosophy for both relationships.
+- 2026-12-10: the 503 and 500 replaced by the framework's failure page
+  (da17a4c). The owner decides the page is generic and plain, not
+  configurable yet, and defers redirects until the client side is
+  built.

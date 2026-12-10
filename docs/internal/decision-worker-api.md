@@ -273,9 +273,15 @@ sidecar, by the same code from the log onwards:
   the one entry and the one transaction, and moves the marker.
 - The same refusals, with the same answers: more than
   `dispatches_per_handle_max` calls or a body past the limit fails the
-  request (500), no room among the dispatches waiting is a 503, a
-  marker the database refuses fails the request. In each case none of
-  the handle's writes are kept and nothing is logged.
+  request (the failure page: nothing was changed, trying again will
+  not help), no room among the dispatches waiting gets the failure
+  page saying nothing was changed and to try again, a marker the
+  database refuses fails the request. In each case none of the
+  handle's writes are kept and nothing is logged. (Before 2026-12-10:
+  500 and 503. A TypeScript `worker` call the SDK refuses at a limit
+  throws in the handler, which reaches the server as the sidecar's
+  failure flag and is answered "try again": `docs/plans/limits.md`,
+  "Not built", (a).)
 - The same recovery: a restart reads the dispatch back from the log,
   and a server that died at the COMMIT does not run its worker.
 

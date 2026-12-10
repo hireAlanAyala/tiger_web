@@ -101,7 +101,8 @@ that never reads `ctx.worker_failed`.
 **Backpressure is comptime.** `in_flight_workers_max` (16) is a
 comptime constant: the pending index and the worker region are sized
 by it. A handler whose dispatches would not fit is refused before
-anything of its request is applied or logged (503), so the log never
+anything of its request is applied or logged (the failure page:
+nothing was changed, try again; a 503 before 2026-12-10), so the log never
 holds a dispatch the index has no place for.
 
 **A completion handler has no prefetch.** Its `ctx.prefetched` is

@@ -25,7 +25,8 @@ in `docs/plans/todo.md` under "After the per-project compile".
   one write: 74,000 a second at 2 to 8 slots with a slowest percentile
   near 1 to 2 ms; 66,000 at 16 and 32 slots with it at 8 to 17 ms.
 - **Orders that start a worker: about 1,200 to 1,600 a second are
-  accepted, the rest are refused (503).** The limit is the 16 workers
+  accepted, the rest are refused (503).** (Since 2026-12-10 a refusal
+  is the failure page, nothing applied, not a 503.) The limit is the 16 workers
   that may be unfinished at once, with a worker that takes 10 ms. With
   four sidecars fewer orders are refused but fewer are accepted too
   (about 1,100 a second), each takes 7 to 63 ms, and the server is at
@@ -143,7 +144,8 @@ waiting, and with many slots they can keep doing so.
 ### Orders (a worker per order)
 
 Accepted orders a second; the rest of the requests were refused with
-503 because 16 workers were already unfinished.
+503 because 16 workers were already unfinished (since 2026-12-10: the
+failure page, nothing applied).
 
 | build | 1 conn | 8 conns | 32 | 64 | 120 |
 |---|---|---|---|---|---|

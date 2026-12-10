@@ -75,7 +75,7 @@ No partial-write concern, no rollback logic, no transaction wrapper.
 
 **Why not simulate write failures?** For `MemoryStorage`, there's nothing to simulate — the write is an array overwrite with no I/O. For `SqliteStorage` on a monolith VPS, write failures (SQLITE_FULL, SQLITE_IOERR) mean the machine is dying — disk full or hardware failure. The correct response is crash-with-a-message (`@panic`), not graceful error handling, because the server can't serve requests without its storage. This matches TigerBeetle's approach to storage corruption.
 
-**One exception:** `put()` can return `.err` for capacity full (all array slots occupied). This is a real resource limit, not a storage failure — it's handled via `commit_write` returning 503 to the client. If this ever needs to be an assert, the fix is to check capacity in prefetch.
+**One exception:** `put()` can return `.err` for capacity full (all array slots occupied). This is a real resource limit, not a storage failure — it's handled via `commit_write` returning `storage_error` (a 503 when this was written; every answer is 200 today, and the page shows the status: `decision-always-200.md`). If this ever needs to be an assert, the fix is to check capacity in prefetch.
 
 ## Flat Prefetch Cache (Divergence from TigerBeetle)
 

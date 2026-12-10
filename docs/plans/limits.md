@@ -4,22 +4,22 @@ Status: **the limits are approved and in the code** (owner, 2026-12-07:
 "i like the limits"; put in on 2026-12-09 by the commits from "the
 pipeline slots are allocated at startup" (92f8e1e) to "an unknown key
 in .tigerweb stops the build" (10cb030), each limit's reasoning beside
-its constant). **The answers are revised
-and not yet approved**: the first version used 500 and 503, which the
-owner's "it's a teapot" philosophy rules out
-(`docs/internal/decision-teapot.md`). Every refusal the limits added
-goes through the exit that was there, `cancel_slot` in
-`src/framework/server.zig`, which answers 503 or 500 depending on the
-path; the approved answers change that one place. Worked out on
-2026-12-07 in rounds with the architecture chat, checked against the
-code by independent reviewers (none of their findings was refuted).
+its constant). **The answers are in the code too, since da17a4c
+(2026-12-10):** no 503 or 500 is left. A request the framework cannot
+carry out gets 200 and the framework's own page
+(`src/framework/failure_page.zig`, sent by `failure_respond` in
+`src/framework/server.zig`). Five parts are not built; they are listed
+under "Answers" below. Worked out on 2026-12-07 in rounds with the
+architecture chat, checked against the code by independent reviewers
+(none of their findings was refuted).
 
 ## Why
 
 A two-trip prefetch's declarations were copied into a buffer sized by
 accident for a route result (4,113 bytes in a TypeScript project), cut
 silently, then read past their end: a long search stopped the server.
-Since 3bccd0f they are refused whole (503). On the way, more accidental
+Since 3bccd0f they are refused whole (503 then; since 2026-12-10 the
+failure page, which says trying again will not help). On the way, more accidental
 limits turned up, each one cut silently or stopped the server (see
 `todo.md`): a value over 4 KB read from the database, a writes section
 or page over 64 KB, a page the SDK cuts to fit its answer, SQL naming
@@ -56,53 +56,84 @@ declarations buffer: about 1.6 MB at the default 4 slots and 12.7 MB
 at 32. The response pool adds its count × 128 KiB (1 MiB at 8).
 Nothing is allocated during a request.
 
-## Proposed answers
+## Answers
+
+### Built (da17a4c, 2026-12-10)
 
 The client never gets a traditional status, the framework's own
 failures included. Every failure the server can still answer gets 200
-and a page the framework renders itself, needing no sidecar, handler or
-query: a whole page for a navigation, a fragment framed for Datastar
-for a Datastar request. The page says only what is known about the
-outcome:
+and a page the framework makes itself, needing no sidecar, handler or
+query: a whole small document for a navigation, one Datastar event
+that appends a notice to the page the user is on for a Datastar
+request. The connection is closed after it. The page says only what is
+known about the outcome (`failure_page.Outcome`):
 
-- Nothing was applied, try again: no sidecar, a timeout, the response
-  pool exhausted.
-- The operation failed: a handler threw, a result over a limit, a
-  declared query or write failed, a value read over the limit.
-- Your changes were saved but this page could not be shown: a failure
-  after the commit, which the fault-model decision already answers
-  with 200 rather than a claim that nothing was applied. A Zig
-  handler's page too large for its buffer is this case.
+- Nothing was changed, please try again (`nothing_applied`): no
+  sidecar ready, every slot stuck, a CALL that could not be sent, no
+  answer in time, the sidecar gone before the commit, no room among
+  the dispatches waiting, no large response buffer free. And a
+  sidecar's failure flag: see (a) below.
+- Nothing was changed, trying again will not help (`failed`): an
+  answer over a limit or one that does not parse, a declared query or
+  a write that failed, a value read over the limit, a Zig handler's
+  dispatch or writes over a limit.
+- Your changes were saved, this page could not be shown
+  (`saved_not_shown`): a Zig handler's Datastar page that fits its
+  render buffer and not the response, when the commit kept a write or
+  dispatched a worker. When it kept nothing, the answer is `failed`.
 
-Inside, the distinctions stay, for logs, counters and recovery: a
-failure of the application (not retried), of the infrastructure (the
-existing recovery), a protocol violation (the sidecar killed and
-restarted, as the fault-model decision says), and whether the writes
-committed. The sidecar's failure answer says which (a protocol change
-and a version bump). The developer gets the detail in the log; the page
-never shows it.
+The developer gets the detail in the log; the page never shows it.
 
 - An incoming HTTP request over the limits: the connection is closed,
-  as today: the server does not answer what it did not read.
-- A worker completion refused for a limit: the dispatch is dead at
-  once, not delivered three times.
+  as before: the server does not answer what it did not read.
 - Not HTTP 418: the teapot is the philosophy, not a status.
 
-Open for the owner: what the framework's failure page looks like, and
-whether a project can give its own; whether 3xx (redirects) stays
-allowed, as the March discussion had it.
+### Not built
 
-## Recorded decisions it changes
+- **(a) A sidecar's failure flag is answered "try again".** It carries
+  a handler's throw and the SDK's limit refusals alike (a `worker`
+  call over its limit, a page that does not fit), with free text, so
+  the server cannot tell them apart. Both get "nothing was changed,
+  please try again", which is untrue for them: the same request fails
+  the same way. Telling them apart needs a change to the protocol (the
+  failure answer says which, and a version bump). Not yet approved.
+- **(b) A protocol violation does not kill and restart the sidecar.**
+  The answer is refused and the request answered; the sidecar stays
+  connected. Only the response timeout closes its connection
+  (`decision-sidecar-fault-model.md` says a violation kills it).
+- **(c) A worker completion refused for a limit is still delivered
+  three times.** A refused answer ends the slot, and `pipeline_reset`
+  hands the result back (`worker_completion_abandoned`), which delivers
+  it again up to `worker_completion_deliveries_max` (3) before the
+  dispatch is dead. Only a completion whose write fails is dead at
+  once (`commit_execute_writes`).
+- **(d) No reference ties a page to a failure record.** It belongs to
+  `docs/plans/developer-primitives.md`.
+- **(e) Outcomes and failures are not counted per operation.** The
+  server logs each failure; nothing counts them. The load generator
+  counts failure pages apart from successes, on the client's side.
 
-To be updated by name when approved: `decision-always-200.md` (its
-December exceptions, 503 and 500, already marked contrary to the
-philosophy), `docs/guide/sidecar-protocol.md` (a handler's throw and an
-over-limit dispatch section answered 503), `decision-worker-api.md`
-(native and sidecar "give the same answers", untrue today), and
-`decision-sidecar-fault-model.md` (a protocol violation kills the
-sidecar, which the code does not do). `decision-send-buffer-size.md`
-stands: the pool replaces raising every connection's buffer, and since
-2026-12-09 the decision records the pool beside it.
+### Decided by the owner (2026-12-10)
+
+- **The failure page is generic and plain, and a project cannot give
+  its own yet.** Making it configurable is a to-do, not allowed now
+  (`todo.md`).
+- **Redirects (3xx) are deferred**, to be decided when the client side
+  of the framework is built. No longer an open question here
+  (`docs/plans/developer-primitives.md`, "The owner's calls").
+
+## Recorded decisions it changed
+
+Updated on 2026-12-10: `decision-always-200.md` (its December
+exceptions, 503 and 500, are gone from the code),
+`decision-teapot.md`, `docs/guide/sidecar-protocol.md` (what the client
+gets for each refusal), and `decision-worker-api.md` (native and
+sidecar give the same answers from the server; a TypeScript `worker`
+call refused by the SDK is (a)). `decision-sidecar-fault-model.md`
+still says a protocol violation kills the sidecar: (b).
+`decision-send-buffer-size.md` stands: the pool replaces raising every
+connection's buffer, and since 2026-12-09 the decision records the pool
+beside it.
 
 ## Measured 2026-12-09, proposed, not approved
 
@@ -165,8 +196,14 @@ For the owner, one line each:
 
 - Zig handlers are held to other limits in three places. A page is at
   most the connection's 64 KiB buffer (it does not borrow from the
-  pool), and one over it still stops the server: the HTML writer's
-  assertion, or the panic in `encode_response` (`src/app.zig`). A typed
+  pool). A Datastar page that fits its 65,536-byte render buffer but
+  not the response (65,137 to 65,536 bytes) no longer stops the server
+  (da17a4c): it is answered, "saved" only if the commit kept a write or
+  dispatched a worker, "failed" otherwise. A page past its render
+  buffer (65,152 bytes for a navigation, 65,536 for Datastar) still
+  stops the server, at the HTML writer's assertion (`html.zig`).
+  The panic in `encode_response` (`src/app.zig`) is no longer reached:
+  the server checks the page against the response first. A typed
   read cuts a text longer than its struct field, with a warning
   (`read_column`, `storage.zig`). A native prefetch is not bound by
   `queries_max`: the shop's `create_order` makes up to 20.
@@ -174,8 +211,13 @@ For the owner, one line each:
   requests. It could share the answer buffer (the two are never needed
   at once) and save 4 MiB at 32 slots.
 - The pool can be held by stalled clients (above).
-- An answer over a limit gets 503 today, whose text says a retry can
-  work; it cannot. The approved answers resolve it.
+- ~~An answer over a limit gets 503, whose text says a retry can
+  work.~~ Resolved by da17a4c: it gets the failure page saying trying
+  again will not help. Except (a) above: a limit the SDK refuses comes
+  as the sidecar's failure flag and is still answered "try again".
+- A failure page carries no cookie. A session action on the same
+  response (a login, a logout, a new visitor's cookie) is lost with the
+  page.
 - A log written before 2026-12-09 with SQL over 4,096 bytes is no
   longer replayed by the replay tool.
 - `body_max` in `.tigerweb` was chosen as the obvious place, not

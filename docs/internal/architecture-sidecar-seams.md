@@ -85,7 +85,8 @@ where"). When a process ends:
 2. Requests bound to that channel are given up (the client is told);
    workers that were running in it are given to a ready process again,
    up to `worker_runs_max` runs.
-3. The next request goes to the process that is left: no 503.
+3. The next request goes to the process that is left: no failure
+   page.
 4. Supervisor reaps the dead process and respawns it; the new process
    sends READY with a new id and takes its share.
 

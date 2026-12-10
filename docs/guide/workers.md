@@ -247,7 +247,7 @@ What it cannot do, and you should plan for:
 | A worker's SQL | 4096 bytes per query |
 | Queries by one worker | 64 |
 | Time a worker has | 30 seconds |
-| Workers waiting or running at once | 16. Past that, the request whose handler asks for one more is refused (503) and nothing of it is saved |
+| Workers waiting or running at once | 16. Past that, the request whose handler asks for one more is refused and nothing of it is saved: the user gets the framework's failure page, saying nothing was changed and to try again |
 
 Past the first two the call throws, in the handler that made it.
 

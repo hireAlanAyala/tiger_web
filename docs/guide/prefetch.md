@@ -80,8 +80,12 @@ db.query(...) }`) and the server reads it: remove `async`
 
 What it cannot read (a helper that returns a promise, a query made on
 some requests and not others) is refused when it runs: the request
-fails (the client is told only that), and the reason is in the server's
-log: `sidecar failed: .<operation> (...): [prefetch] .<operation>: ...`.
+fails, and the reason is in the server's log. The client gets the
+framework's failure page, which says only that nothing was changed and
+to try again: the server cannot tell this refusal from a passing
+fault, so it says "try again" here too, though the same request fails
+the same way. The log line:
+`sidecar failed: .<operation> (...): [prefetch] .<operation>: ...`.
 
 ## One round trip or two
 

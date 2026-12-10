@@ -90,7 +90,9 @@ reproduces. Neither replaces the other.
   phase, kind (application, infrastructure, limit, protocol), the input
   (the body, a failing query's parameters), and what was applied.
 - [ ] The teapot page shows the reference; in `tiger-web dev` it shows
-  the record (still 200, framed for Datastar when the request is).
+  the record (still 200, framed for Datastar when the request is). The
+  page itself exists since da17a4c (`src/framework/failure_page.zig`),
+  with no reference.
 - [ ] Log lines carry timestamps; a two-trip failure names its
   operation; sidecar requests are counted per operation and outcome.
 
@@ -129,7 +131,15 @@ reproduces. Neither replaces the other.
 - Whether production keeps failure records, how many, for how long, and
   what of a request's data may be kept.
 - Whether `writes:` is still the design.
-- What the development page shows, and whether a project can give its
-  own failure page (shared with `docs/plans/limits.md`).
+- What the development page shows.
+- ~~Whether a project can give its own failure page.~~ Answered (owner,
+  2026-12-10): the failure page is generic and plain, and a project
+  cannot give its own yet. Making it configurable is a to-do
+  (`todo.md`), not allowed now.
+- Redirects (3xx): deferred (owner, 2026-12-10), to be decided when the
+  client side of the framework is built. The shape discussed, not
+  decided: a render returns "go to this address" in place of a page,
+  and the framework picks a 303 for a navigation and a Datastar script
+  event for a Datastar request.
 - The order of the phases. Proposed as numbered: determinism first,
   because replay rests on it and it ends a defect that loses writes.

@@ -30,7 +30,8 @@
      given (outcome, the worker's result as a Zig value). For the
      owner: the API. Until then lifecycle parity is dispatch only.
    - **Sixteen dispatches waiting at once** (`in_flight_workers_max`).
-     The seventeenth is a 503 for the request that made it. Reasoned,
+     The request that asks for the seventeenth gets the failure page
+     (nothing was changed, try again). Reasoned,
      not measured: measure with the example under load.
    - **A worker the server gave up on can still write into its slot**
      in the window between its check and its write. Closing it needs
@@ -497,7 +498,8 @@ An item ticked off was fixed after; how is said at its end.
   restarting the sidecar on a save all close the link, and
   `create_order` in the TypeScript example takes two trips. Shown by
   simulation tests in a scratch copy. Fixed: the close answers the
-  waiting slot 503 too, and wakes nothing until every slot on the
+  waiting slot 503 too (since 2026-12-10: the failure page, nothing
+  applied), and wakes nothing until every slot on the
   closing sidecar is reset; three "mutation turn" tests in
   `src/sim_sidecar.zig` (close with the waiter in either slot, and the
   response timeout).
@@ -562,7 +564,8 @@ An item ticked off was fixed after; how is said at its end.
   without bounds checks, then sliced past the data. By arithmetic:
   `GET /products?q=` with 3,956 to 4,084 characters on the TypeScript
   example. Fixed: declarations that do not fit are refused whole (503,
-  as an over-long route body is), and a declaration is read by
+  as an over-long route body is; since 2026-12-10 the failure page,
+  trying again will not help), and a declaration is read by
   `parse_prefetch_declaration`, whose parameters go through
   `protocol.skip_params` (bounds-checked, fuzzed) instead of an
   unchecked copy of it. The log reader (`skip_writes_section`) and the
@@ -616,7 +619,7 @@ An item ticked off was fixed after; how is said at its end.
   value stops the server: `SELECT group_concat(name) FROM products`
   over a few hundred products, or a description a write stored (write
   parameters have no limit). To do: a value over the limit fails the
-  query (500) instead of asserting. Whether 4,096 is the right limit
+  query (500; since 2026-12-10 the failure page) instead of asserting. Whether 4,096 is the right limit
   for a value is part of the owner's limits decision.
   Fixed (2026-12-09, 181d132): `cell_value_max` is 65,535, for a value
   read and a parameter written; a longer value read fails the query
@@ -723,6 +726,13 @@ Found 2026-12-09, putting the limits in (`docs/plans/limits.md`):
   `encode_response` (`src/app.zig`). A native page does not borrow
   from the pool, and a Datastar page renders into a 64 KiB scratch
   buffer first.
+  Partly fixed (2026-12-10, da17a4c): a Datastar page that fits the
+  scratch buffer but not the response (65,137 to 65,536 bytes) is
+  answered with the failure page, "saved" only if the commit kept a
+  write or dispatched a worker; the server checks every page before
+  `encode_response`, so its panic is no longer reached. Open: a page
+  past its render buffer (65,152 bytes for a navigation, 65,536 for
+  Datastar) still stops the server at the HTML writer's assertion.
 - [ ] **The CI example script stops before its freshness check** (run:
   the two files differ): `src/scripts/ci.zig` compares
   `examples/ecommerce-ts/schema.sql` with
@@ -789,6 +799,24 @@ neither exists, and the server has no idle timeout of its own (the
 kernel's TCP timeout, set in `io.zig`, closes a dead peer). Its Quick
 Reference points to `docs/plans/benchmark-tracking.md`, which does
 not exist.
+
+Found 2026-12-10, with the failure page (da17a4c,
+`src/framework/failure_page.zig`, `docs/plans/limits.md`):
+
+- [ ] **A project gives its own failure page.** Owner, 2026-12-10:
+  wanted later, not allowed yet. The page is generic and plain, fixed
+  at comptime.
+- [ ] **A failure page carries no cookie** (read): it is a fixed
+  response with no `Set-Cookie`, so a session action on the same
+  response (a login, a logout, a new visitor's cookie) is lost with the
+  page.
+- [ ] **A sidecar's failure flag is answered "try again"** (read). The
+  flag carries a handler's throw and the SDK's limit refusals alike (a
+  `worker` call over its limit, a page that does not fit), with free
+  text, so the server answers both "nothing was changed, please try
+  again", which is untrue for them. Telling them apart needs a protocol
+  change (the failure answer says which, and a version bump). Not yet
+  approved.
 
 ## Tickets
 

@@ -34,7 +34,9 @@ Never retry the pipeline after writes are committed.
 ## Binary state — no retries
 
 The server checks `sidecar_connected` before routing. If false,
-every request gets 503 "service unavailable" immediately. No retry
+every request gets the framework's failure page, saying nothing was
+changed and to try again, immediately (a 503 before 2026-12-10;
+`src/framework/failure_page.zig`). No retry
 counter, no backoff, no queuing. The hypervisor restarts the
 sidecar; the bus re-accepts via `tick_accept`; the READY handshake
 completes; `sidecar_connected = true`. Requests flow again.
@@ -49,6 +51,11 @@ Corrupt frame, request_id mismatch, invalid READY frame, query
 limit exceeded → SIGKILL the sidecar process using the PID from
 the READY handshake. Not SIGTERM — don't trust a broken process
 to clean up. The hypervisor restarts it from clean state.
+
+Not built (checked 2026-12-10): the server refuses the answer and
+answers the request with the failure page, and the sidecar stays
+connected. Only the response timeout closes its connection
+(`docs/plans/limits.md`, "Not built", (b)).
 
 A GC pause does NOT cause a protocol violation. It causes a
 response timeout (separate concern). These have different kill
@@ -74,7 +81,7 @@ Every error on a unix domain socket means one of:
 
 You can't distinguish case 2 from case 3 without debugging.
 Case 2 is the one where SIGKILL + restart IS the recovery.
-The cost of unnecessary SIGKILL: 500ms-2s of 503s. The cost
+The cost of unnecessary SIGKILL: 500ms-2s of failure pages. The cost
 of not killing a corrupted process: wrong writes applied to
 the database. Safety > availability.
 
@@ -104,8 +111,8 @@ valid READY does `sidecar_connected = true`. This prevents the
 race between restart and first request.
 
 No startup health-check CALL needed. The first real request IS
-the health check. If it fails, same recovery path: 503 + kill +
-restart.
+the health check. If it fails, same recovery path: failure page +
+kill + restart.
 
 ## Writes as data — trust boundary
 
@@ -152,7 +159,9 @@ Only fires when `is_handler_pending()` is true — the .handle
 stage is synchronous and never triggers this.
 
 Uses the existing recovery path: kill → on_close → disconnect →
-503 or render fallback.
+the failure page, nothing applied (a 503 before 2026-12-10). The
+code closes the sidecar's connection rather than killing the
+process (`timeout_sidecar_response`, `server.zig`).
 
 ## Responsibility boundaries
 
@@ -162,7 +171,7 @@ Uses the existing recovery path: kill → on_close → disconnect →
 | MessageBus | Re-accepts on reconnect (tick_accept) |
 | SidecarClient | Protocol state machine (CALL/RESULT, request_id) |
 | SidecarHandlers | Pipeline dispatch, prefetch phase sequencing |
-| Server | Binary state, 503, render fallback, kill, handshake |
+| Server | Binary state, failure page, render fallback, kill, handshake |
 | Sidecar process | READY handshake, handler execution, returns data |
 | Hypervisor | Restarts sidecar after SIGKILL |
 
