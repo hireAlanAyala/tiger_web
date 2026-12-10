@@ -1,15 +1,21 @@
 #!/usr/bin/env sh
 set -eu
 
-ZIG_MIRROR="https://pkg.machengine.org/zig"
+# Tiger-web: TB has one source, ZIG_MIRROR. These are tried in order and the
+# first that gives the archive is used. The checksum below is checked whatever
+# the source, so the second adds no trust. Two because the mirror was
+# unreachable on 2026-12-10 (CI failed in every job here); ziglang.org asks
+# automated users to prefer mirrors, so it is second. Each serves the archive
+# at <source>/<release>/<archive name>, so the checksums are keyed by name.
+ZIG_SOURCES="https://pkg.machengine.org/zig https://ziglang.org/download"
 ZIG_RELEASE="0.14.1"
 ZIG_CHECKSUMS=$(cat<<EOF
-${ZIG_MIRROR}/0.14.1/zig-aarch64-linux-0.14.1.tar.xz f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b
-${ZIG_MIRROR}/0.14.1/zig-aarch64-macos-0.14.1.tar.xz 39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa
-${ZIG_MIRROR}/0.14.1/zig-aarch64-windows-0.14.1.zip b5aac0ccc40dd91e8311b1f257717d8e3903b5fefb8f659de6d65a840ad1d0e7
-${ZIG_MIRROR}/0.14.1/zig-x86_64-linux-0.14.1.tar.xz 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
-${ZIG_MIRROR}/0.14.1/zig-x86_64-macos-0.14.1.tar.xz b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43
-${ZIG_MIRROR}/0.14.1/zig-x86_64-windows-0.14.1.zip 554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c
+zig-aarch64-linux-0.14.1.tar.xz f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b
+zig-aarch64-macos-0.14.1.tar.xz 39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa
+zig-aarch64-windows-0.14.1.zip b5aac0ccc40dd91e8311b1f257717d8e3903b5fefb8f659de6d65a840ad1d0e7
+zig-x86_64-linux-0.14.1.tar.xz 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+zig-x86_64-macos-0.14.1.tar.xz b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43
+zig-x86_64-windows-0.14.1.zip 554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c
 EOF
 )
 
@@ -42,29 +48,50 @@ case "$(uname)" in
         ;;
 esac
 
-ZIG_URL="${ZIG_MIRROR}/${ZIG_RELEASE}/zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_RELEASE}${ZIG_EXTENSION}"
-ZIG_CHECKSUM_EXPECTED=$(echo "$ZIG_CHECKSUMS" | grep -F "$ZIG_URL" | cut -d ' ' -f 2)
+# Tiger-web: the archive's name no longer comes from the URL, as the URL
+# depends on the source; the checksum is looked up by name.
+ZIG_ARCHIVE="zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_RELEASE}${ZIG_EXTENSION}"
+ZIG_CHECKSUM_EXPECTED=$(echo "$ZIG_CHECKSUMS" | grep -F "$ZIG_ARCHIVE " | cut -d ' ' -f 2)
 
-# Work out the filename from the URL, as well as the directory without the ".tar.xz" file extension:
-ZIG_ARCHIVE=$(basename "$ZIG_URL")
+# Work out the directory without the ".tar.xz" file extension:
 ZIG_DIRECTORY=$(basename "$ZIG_ARCHIVE" "$ZIG_EXTENSION")
 
-# Download, making sure we download to the same output document, without wget adding "-1" etc. if the file was previously partially downloaded:
-if command -v curl > /dev/null; then
-    curl --silent --show-error --fail --location --retry 3 --retry-all-errors --output "$ZIG_ARCHIVE" "$ZIG_URL"
-elif command -v wget > /dev/null; then
-    # -4 forces `wget` to connect to ipv4 addresses, as ipv6 fails to resolve on certain distros.
-    # Only A records (for ipv4) are used in DNS:
-    ipv4="-4"
-    # But Alpine doesn't support this argument
-    if [ -f /etc/alpine-release ]; then
-        ipv4=""
-    fi
+# Tiger-web: TB's download of ZIG_URL, made a function so that each source can be tried.
+zig_download() {
+    # Download, making sure we download to the same output document, without wget adding "-1" etc. if the file was previously partially downloaded:
+    if command -v curl > /dev/null; then
+        curl --silent --show-error --fail --location --retry 3 --retry-all-errors --output "$ZIG_ARCHIVE" "$ZIG_URL"
+    elif command -v wget > /dev/null; then
+        # -4 forces `wget` to connect to ipv4 addresses, as ipv6 fails to resolve on certain distros.
+        # Only A records (for ipv4) are used in DNS:
+        ipv4="-4"
+        # But Alpine doesn't support this argument
+        if [ -f /etc/alpine-release ]; then
+            ipv4=""
+        fi
 
-    # shellcheck disable=SC2086 # We control ipv4 and it'll always either be empty or -4
-    wget $ipv4 --quiet --output-document="$ZIG_ARCHIVE" "$ZIG_URL"
-else
-    echo "Neither curl nor wget available."
+        # shellcheck disable=SC2086 # We control ipv4 and it'll always either be empty or -4
+        wget $ipv4 --quiet --output-document="$ZIG_ARCHIVE" "$ZIG_URL"
+    else
+        echo "Neither curl nor wget available."
+        exit 1
+    fi
+}
+
+# Tiger-web: each source in order, until one gives the archive.
+ZIG_DOWNLOADED=""
+for ZIG_SOURCE in $ZIG_SOURCES; do
+    ZIG_URL="${ZIG_SOURCE}/${ZIG_RELEASE}/${ZIG_ARCHIVE}"
+    if zig_download; then
+        ZIG_DOWNLOADED="$ZIG_URL"
+        echo "Downloaded $ZIG_DOWNLOADED"
+        break
+    fi
+    echo "Could not download $ZIG_URL"
+done
+if [ -z "$ZIG_DOWNLOADED" ]; then
+    rm -f "$ZIG_ARCHIVE"
+    echo "Could not download $ZIG_ARCHIVE from any source: $ZIG_SOURCES"
     exit 1
 fi
 

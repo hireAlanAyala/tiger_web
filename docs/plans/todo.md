@@ -821,6 +821,12 @@ Found 2026-12-10, with the failure page (da17a4c,
   `query_all` stops at a step that fails and returns the rows read
   before it, so a failure reads as fewer rows. A handler cannot tell a
   failed read from an empty one, and answers as for missing data.
+- [x] **CI on the 2026-12-10 push failed in every job at the compiler
+  download.** `zig/download.sh` fetched Zig only from the mirror, which
+  now redirects to a host that resets the connection; the CLI
+  (`src/toolchain.zig`) had the same single source, so a new user's
+  first build failed too. Done: both try the mirror, then ziglang.org,
+  and check the same SHA-256 whichever answered.
 
 ## Tickets
 

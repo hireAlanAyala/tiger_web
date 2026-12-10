@@ -76,7 +76,8 @@ arrives as a diff someone reviewed.
 
 The first build downloads the Zig compiler (49 MB, 340 MB unpacked,
 checked against a known hash before it is unpacked) and takes about a
-minute. After that nothing needs the network, a build takes seconds,
+minute. It comes from a mirror, or from ziglang.org when the mirror
+cannot be reached; the hash is the same either way. After that nothing needs the network, a build takes seconds,
 and a build with nothing changed takes none.
 
 | | |

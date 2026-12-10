@@ -31,7 +31,18 @@ pub const zig_version = "0.14.1";
 pub const env_zig = "TIGERWEB_ZIG";
 pub const env_cache = "TIGERWEB_CACHE";
 
-const zig_mirror = "https://pkg.machengine.org/zig";
+/// Where the compiler archive is downloaded from, tried in order: the
+/// first that gives it is used. Its SHA-256 (below) is checked whatever
+/// the source, so the second adds no trust. Two because the mirror was
+/// unreachable on 2026-12-10 (it redirected to a host that reset the
+/// connection); ziglang.org asks automated users to prefer mirrors, so
+/// it is second. Each serves `<source>/<version>/<archive name>`.
+/// `zig/download.sh` lists the same sources in the same order (a test
+/// below checks).
+const zig_sources = [_][]const u8{
+    "https://pkg.machengine.org/zig",
+    "https://ziglang.org/download",
+};
 
 /// One line per platform a server can be built on: the archive's name
 /// and its SHA-256. `zig/download.sh` holds the same lines for the
@@ -144,15 +155,26 @@ pub fn compiler_ensure(
         "Downloading the Zig {s} compiler (49 MB, once per machine)...\n",
         .{zig_version},
     ) catch {};
-    const url = zig_mirror ++ "/" ++ zig_version ++ "/" ++ zig_archive.name;
-    const archive = download(arena, url) catch |err| {
+    const archive = archive: {
+        inline for (zig_sources) |source| {
+            const url = source ++ "/" ++ zig_version ++ "/" ++ zig_archive.name;
+            if (download(arena, url)) |bytes| {
+                log.info("compiler archive: downloaded {s}", .{url});
+                break :archive bytes;
+            } else |err| {
+                log.warn("compiler archive: could not download {s}: {s}", .{
+                    url,
+                    @errorName(err),
+                });
+            }
+        }
         stderr.print(
-            \\error: could not download {s}: {s}
+            \\error: could not download the Zig {s} compiler from any source.
             \\
             \\Building a project needs the Zig {s} compiler. To use one that is
             \\already on this machine, set {s} to its absolute path.
             \\
-        , .{ url, @errorName(err), zig_version, env_zig }) catch {};
+        , .{ zig_version, zig_version, env_zig }) catch {};
         return error.CompilerDownloadFailed;
     };
     try compiler_install(cache, directory, archive, zig_archive.sha256);
@@ -354,7 +376,7 @@ pub fn server_build(arena: std.mem.Allocator, options: struct {
 // Tests
 // =====================================================================
 
-test "zig_archives: the same names and hashes as zig/download.sh" {
+test "zig_sources, zig_archives: the same sources, names and hashes as zig/download.sh" {
     // Tests run with the repository root as working directory.
     const script = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,
@@ -363,16 +385,19 @@ test "zig_archives: the same names and hashes as zig/download.sh" {
     );
     defer std.testing.allocator.free(script);
 
-    try std.testing.expect(
-        std.mem.indexOf(u8, script, "ZIG_MIRROR=\"" ++ zig_mirror ++ "\"") != null,
-    );
+    const sources_line = comptime line: {
+        var line: []const u8 = "ZIG_SOURCES=\"" ++ zig_sources[0];
+        for (zig_sources[1..]) |source| line = line ++ " " ++ source;
+        break :line line ++ "\"\n";
+    };
+    try std.testing.expect(std.mem.indexOf(u8, script, sources_line) != null);
     try std.testing.expect(
         std.mem.indexOf(u8, script, "ZIG_RELEASE=\"" ++ zig_version ++ "\"") != null,
     );
     inline for (@typeInfo(@TypeOf(zig_archives)).@"struct".fields) |field| {
         const archive: ZigArchive = @field(zig_archives, field.name);
         try std.testing.expect(std.mem.indexOf(u8, archive.name, field.name) != null);
-        const line = "/" ++ zig_version ++ "/" ++ archive.name ++ " " ++ archive.sha256 ++ "\n";
+        const line = "\n" ++ archive.name ++ " " ++ archive.sha256 ++ "\n";
         try std.testing.expect(std.mem.indexOf(u8, script, line) != null);
     }
 }
