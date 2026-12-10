@@ -12,6 +12,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const http = @import("framework/http.zig");
+const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const PRNG = @import("stdx").PRNG;
 
@@ -35,7 +36,10 @@ pub const SimIO = struct {
 
     pub const max_clients = 8;
     const max_pending = 64;
-    const client_buf_size = (http.recv_buf_max + http.send_buf_max) * 2;
+    /// The most bytes of a request a test injects at once: a server's
+    /// receive buffer, for the project compiled into this binary.
+    const request_size_max = http.recv_buf_size(App.request_body_max);
+    const client_buf_size = (request_size_max + http.send_buf_max) * 2;
 
     /// Pending completion queue.
     pending: [max_pending]PendingOp,
@@ -58,6 +62,11 @@ pub const SimIO = struct {
     /// Controls how often the fast path succeeds vs falls back to async.
     /// Swarm testing should randomize this per seed.
     send_now_fault_probability: PRNG.Ratio,
+    /// When true, a recv takes every byte the client has sent that fits
+    /// the buffer, in one read, rather than a random part of them: for
+    /// a test of what the server does with bytes that arrive together
+    /// (a request whose headers end inside the read that passes a limit).
+    recv_whole: bool,
 
     /// Logical tick counter for completion scheduling.
     current_tick: u64,
@@ -114,6 +123,7 @@ pub const SimIO = struct {
             .recv_fault_probability = PRNG.Ratio.zero(),
             .send_fault_probability = PRNG.Ratio.zero(),
             .send_now_fault_probability = PRNG.Ratio.zero(),
+            .recv_whole = false,
             .current_tick = 0,
         };
         for (&sim.pending) |*p| {
@@ -222,7 +232,7 @@ pub const SimIO = struct {
         body: []const u8,
         extra_headers: []const u8,
     ) void {
-        var buf: [http.recv_buf_max]u8 = undefined;
+        var buf: [request_size_max]u8 = undefined;
         var pos: usize = 0;
 
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..method.len], method);
@@ -272,7 +282,7 @@ pub const SimIO = struct {
         path: []const u8,
         extra_headers: []const u8,
     ) void {
-        var buf: [http.recv_buf_max]u8 = undefined;
+        var buf: [request_size_max]u8 = undefined;
         var pos: usize = 0;
 
         const line1 = "GET ";
@@ -312,7 +322,7 @@ pub const SimIO = struct {
         path: []const u8,
         extra_headers: []const u8,
     ) void {
-        var buf: [http.recv_buf_max]u8 = undefined;
+        var buf: [request_size_max]u8 = undefined;
         var pos: usize = 0;
 
         const line1 = "DELETE ";
@@ -647,7 +657,10 @@ pub const SimIO = struct {
                         }
                         const buf = completion.buffer.?;
                         const max_n = @min(remaining, @as(u32, @intCast(buf.len)));
-                        const n = self.prng.range_inclusive(u32, 1, max_n);
+                        const n = if (self.recv_whole)
+                            max_n
+                        else
+                            self.prng.range_inclusive(u32, 1, max_n);
                         stdx.copy_disjoint(
                             .exact,
                             u8,

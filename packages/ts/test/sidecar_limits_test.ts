@@ -113,6 +113,8 @@ const modules: Record<string, any> = {
   },
   route_body: {
     route: (req: any) => ({ id, body: { s: "x".repeat(Number(req.params.n)) } }),
+    handle: () => "ok",
+    render: () => "ok",
   },
   prefetch_sql_over: {
     route: () => ({ id, body: {} }),
@@ -179,8 +181,12 @@ const registry: SidecarRegistry = {
     prefetch_queries_over: Array.from({ length: queries_max + 1 }, (_, i) =>
       ({ key: `q${i}`, mode: "query" as const })),
   },
-  prefetchParams: {},
+  // `route_body` takes one trip when the server sends its route: it
+  // has no queries for the server to run first.
+  prefetchParams: { route_body: [] },
   OperationValues,
+  // A project's own body limit (`body_max` in .tigerweb), not the default.
+  bodyMax: 5_000,
 };
 
 // --- The region, as the server makes it: one slot of frame_max each way.
@@ -289,6 +295,24 @@ function routePrefetchArgs(path: string): Uint8Array {
   args[0] = 2; // post
   args.writeUInt16BE(pathBytes.length, 1);
   args.set(pathBytes, 3);
+  return args;
+}
+
+/** handle_render args for one trip: the server sends the request for
+ *  `route` to run, with the parameters of no queries, and no body. */
+function handleRenderRoutedArgs(operation: string, path: string): Uint8Array {
+  const pathBytes = encoder.encode(path);
+  const args = Buffer.alloc(2 + 16 + 2 + 1 + pathBytes.length + 2 + 1 + 2 + 1);
+  let pos = 0;
+  args.writeUInt16BE(OperationValues[operation], pos); pos += 2;
+  pos += 16; // id: zero
+  args.writeUInt16BE(1 + pathBytes.length, pos); pos += 2;
+  args[pos] = 2; pos += 1; // post
+  args.set(pathBytes, pos); pos += pathBytes.length;
+  args.writeUInt16BE(1, pos); pos += 2;
+  args[pos] = 0; pos += 1; // query count
+  pos += 2; // body: none
+  args[pos] = 0; // row set count
   return args;
 }
 
@@ -405,18 +429,26 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("and the handler does not run", handleRan === false);
 }
 
-// --- The route body: its length is two bytes, and is never wrapped.
+// --- The route body: at most the project's limit (`bodyMax`, the
+// server's `body_max`), on two trips and on one alike, never cut.
 {
-  const max = 0xFFFF;
+  const max = registry.bodyMax!;
+  const refused = `[route] .route_body: route returned a body of ${max + 1} bytes of JSON; ` +
+    `the most is ${max} (raise it with body_max in .tigerweb, at most 65535)`;
   // {"s":"<n>"} is the n characters and 8 more.
   const fits = await call("route_prefetch", routePrefetchArgs(`/body/${max - 8}`));
   const fitsLength = fits.flag === ResultFlag.success
     ? new DataView(fits.data.buffer).getUint16(2 + 16, false) : -1;
-  check("a body of 65535 bytes is sent, with its length", fitsLength === max, `${fitsLength}`);
+  check(`two trips: a body of ${max} bytes is sent, with its length`, fitsLength === max,
+    `${fitsLength}`);
   const over = failure(await call("route_prefetch", routePrefetchArgs(`/body/${max - 7}`)));
-  check("a body of 65536 bytes fails the request",
-    over.includes("[route] .route_body: route returned a body of 65536 bytes of JSON; the most is 65535"),
-    over);
+  check(`two trips: a body of ${max + 1} bytes fails the request`, over.includes(refused), over);
+  const oneFits = await call("handle_render", handleRenderRoutedArgs("route_body", `/body/${max - 8}`));
+  check(`one trip: a body of ${max} bytes is handled`, oneFits.flag === ResultFlag.success,
+    failure(oneFits));
+  const oneOver = failure(
+    await call("handle_render", handleRenderRoutedArgs("route_body", `/body/${max - 7}`)));
+  check(`one trip: a body of ${max + 1} bytes fails the request`, oneOver.includes(refused), oneOver);
 }
 
 // --- A prefetch's queries: checked where they are declared.

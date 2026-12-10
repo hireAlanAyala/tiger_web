@@ -27,6 +27,7 @@ try {
     prefetchParams: gen.prefetchParams,
     OperationValues: gen.OperationValues,
     workerFunctions: gen.workerFunctions,
+    bodyMax: gen.bodyMax,
   });
 } catch (e: any) {
   if (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND") {

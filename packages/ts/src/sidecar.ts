@@ -24,20 +24,20 @@ import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { ShmClient, idle_after_ms } from "./shm_client.ts";
 import {
-  methodNames, routedBody, routedBodyJson, routedId, runRoute,
+  methodNames, routedBodyJson, routedId, runRoute,
   type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
 import { capturePrefetch, prefetchIsAsync, type PrefetchCapture } from "./prefetch_capture.ts";
 import { readRowSet, writeParams } from "./serde.ts";
 import {
-  handleAnswerEncode, prefetchedRead, routeAnswerEncode, statementRefusal,
-  writeRecord, type Write,
+  handleAnswerEncode, prefetchedRead, routeAnswerEncode, routeBodyCheck, route_body_max,
+  statementRefusal, writeRecord, type Write,
 } from "./answer.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
-  worker_result_max, worker_queries_max, failure_text_max, frame_max,
+  worker_result_max, worker_queries_max, failure_text_max, frame_max, body_max_default,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
@@ -78,12 +78,23 @@ export interface SidecarRegistry {
   prefetchParams: Record<string, PrefetchQuerySpec[]>;
   OperationValues: Record<string, number>;
   workerFunctions?: Record<string, { fn: (...args: any[]) => Promise<any>; returns: string }>;
+  /** The project's body limit, `body_max` in `.tigerweb` (codegen.ts
+   *  writes it when it is set): the most bytes of JSON a `route` may
+   *  return. Absent: the framework's default, `body_max_default`. */
+  bodyMax?: number;
 }
 
 /** Start the sidecar. Connects to SHM, sends READY, starts polling. */
 export function createSidecar(shmName: string, socketPath: string, registry: SidecarRegistry): void {
 
 const { modules, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
+
+// The most bytes of JSON a `route` may return: what the server holds
+// of a route body (`App.body_max`), checked where `route` returned it.
+const bodyMax = registry.bodyMax ?? body_max_default;
+if (!Number.isInteger(bodyMax) || bodyMax < 1 || bodyMax > route_body_max) {
+  throw new Error(`bodyMax ${bodyMax}: it is a number of bytes from 1 to ${route_body_max}`);
+}
 
 // A prefetch declares; it does not wait. The build refuses an `async`
 // one; a sidecar handed handlers by any other road refuses it here,
@@ -376,7 +387,7 @@ function prefetchResult(
   // in the TS sidecar before this change).
   const length = routeAnswerEncode(
     _routePayloadBuf, _routePayloadDv, matchedOp, (OperationValues as any)[matchedOp], idHex,
-    _encoder.encode(bodyJsonText), captured.queries, captured.keys,
+    _encoder.encode(bodyJsonText), bodyMax, captured.queries, captured.keys,
   );
   return buildResult(requestId, acceptedFlag, _routePayloadBuf.subarray(0, length));
 }
@@ -500,7 +511,11 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
       return routePrefetch(requestId, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
     }
     id = routedId(outcome);
-    body = routedBody(outcome, bodyStr);
+    // The same limit as on two trips (`routeAnswerEncode`), though this
+    // body never reaches the server.
+    const bodyJsonText = routedBodyJson(outcome, bodyStr);
+    routeBodyCheck(opName, Buffer.byteLength(bodyJsonText, "utf8"), bodyMax);
+    body = JSON.parse(bodyJsonText);
     // The rows that follow are for the server's parameters. If `route`
     // calls for others (it took the id from the body, renamed a field)
     // they are the wrong rows: have the server run the queries again,

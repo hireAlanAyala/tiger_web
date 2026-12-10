@@ -381,6 +381,33 @@ const store_long_source =
     \\
 ;
 
+/// A handler that takes a request's JSON body as its own and renders
+/// the length of its `text`: a page is at most 64 KiB.
+const echo_body_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
+    \\
+    \\// [route] .echo_body
+    \\// match POST /echo
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  return { body: { text: String(parsed.text || "") } };
+    \\}
+    \\
+    \\// [prefetch] .echo_body
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .echo_body
+    \\export function handle(_ctx: HandleContext): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .echo_body
+    \\export function render(ctx: RenderContext): string {
+    \\  return `<p>echoed=${ctx.body.text.length}</p>`;
+    \\}
+    \\
+;
+
 /// A handler that reads that name back (its query the server reads
 /// from the source and runs itself: the rows go in the one CALL) and
 /// renders its length, not the name: a page is at most 64 KiB.
@@ -663,6 +690,86 @@ test "scaffolded project: a value of 60,000 bytes is written and read back whole
     if (read.status != .ok) dev.log_print();
     try std.testing.expectEqual(std.http.Status.ok, read.status);
     try std.testing.expect(std.mem.indexOf(u8, read.body, "length=60000 whole=true<") != null);
+}
+
+test "scaffolded project: body_max in .tigerweb sets the body limits" {
+    // A body of 15,000 bytes is over the default limit (4,096): the
+    // server closes the connection unread. With `body_max = 20000` in
+    // .tigerweb it is read, and the handler gets all of it. A value
+    // that is not a number of bytes in the range stops the build.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.writeFile(.{ .sub_path = "src/echo_body.ts", .data = echo_body_source });
+    const dot_tigerweb = try dir.readFileAlloc(shell.arena.allocator(), ".tigerweb", 4096);
+
+    const text_len = 15_000 - "{\"text\":\"\"}".len;
+    const body = try shell.fmt("{{\"text\":\"{s}\"}}", .{"e" ** text_len});
+    assert(body.len == 15_000);
+    const echoed = try shell.fmt("<p>echoed={d}</p>", .{text_len});
+
+    // Refused by the build, naming the key, the value and the range.
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    for ([_][]const u8{ "banana", "70000", "1023" }) |value| {
+        try dir.writeFile(.{
+            .sub_path = ".tigerweb",
+            .data = try shell.fmt("{s}body_max = {s}\n", .{ dot_tigerweb, value }),
+        });
+        try shell.pushd(project);
+        defer shell.popd();
+
+        const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try std.testing.expect(build.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
+        const said = try shell.fmt(".tigerweb: body_max = {s} is ", .{value});
+        try std.testing.expect(std.mem.indexOf(u8, build.stderr, said) != null);
+        try std.testing.expect(std.mem.indexOf(u8, build.stderr, "from 1024 to 65535") != null);
+    }
+
+    // The default: the connection is closed, nothing answered.
+    try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb });
+    {
+        var dev = try ProjectServer.start(shell, project);
+        defer dev.stop();
+
+        try dev.wait_until_serving();
+        if (dev.request(.POST, "/echo", body)) |response| {
+            dev.log_print();
+            const status = @intFromEnum(response.status);
+            std.debug.print("answered {d}: {s}\n", .{ status, response.body });
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try dev.wait_until_log_count("invalid HTTP request", 1);
+
+        const short = try dev.request(.POST, "/echo", "{\"text\":\"abc\"}");
+        try std.testing.expectEqual(std.http.Status.ok, short.status);
+        try std.testing.expect(std.mem.indexOf(u8, short.body, "<p>echoed=3</p>") != null);
+    }
+
+    // `body_max = 20000`: read, and the handler sees the whole body.
+    try dir.writeFile(.{
+        .sub_path = ".tigerweb",
+        .data = try shell.fmt("{s}body_max = 20000\n", .{dot_tigerweb}),
+    });
+    {
+        var dev = try ProjectServer.start(shell, project);
+        defer dev.stop();
+
+        try dev.wait_until_serving();
+        const long = try dev.request(.POST, "/echo", body);
+        if (long.status != .ok) dev.log_print();
+        try std.testing.expectEqual(std.http.Status.ok, long.status);
+        try std.testing.expect(std.mem.indexOf(u8, long.body, echoed) != null);
+    }
 }
 
 /// One client of several: asks for the items named `name` both ways,
@@ -1210,6 +1317,9 @@ const ProjectServer = struct {
     port: u16,
 
     fn start(shell: *Shell, project: []const u8) !ProjectServer {
+        // A second start in the same project: not the first one's port,
+        // read from its log before the new process has emptied it.
+        std.fs.cwd().deleteFile(try shell.fmt("{s}/dev.log", .{project})) catch {};
         // `exec` so the child's pid is the CLI's, and SIGTERM reaches
         // its own shutdown path (which stops the sidecar's process
         // group). Output goes to a file, not a pipe: nothing here

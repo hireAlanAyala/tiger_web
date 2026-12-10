@@ -23,6 +23,15 @@ pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const routes = generated.routes;
 
+/// The body limits, declared as `tiger-web build` declares a `body_max`
+/// set in `.tigerweb`, but not the default (4,096), not a multiple of
+/// 16, and not equal: every test of the simulation runs with them, so
+/// a use of the default, or of one limit for the other, fails one.
+/// A route body may be longer than a request's body, never shorter
+/// (`src/app.zig`).
+pub const request_body_max = 5_000;
+pub const body_max = 5_003;
+
 /// The native operation, and the worker its handle dispatches.
 pub const native_operation: Operation = .cancel_order;
 pub const native_worker_operation: Operation = .charge_payment;

@@ -13,7 +13,11 @@ const log = marks.wrap_log(std.log.scoped(.connection));
 /// parsed, the connection calls on_ready_fn to dispatch immediately.
 /// When a connection closes, it calls on_close_fn to free resources.
 /// The server tick does NOT scan connections for work.
-pub fn ConnectionType(comptime IO: type) type {
+///
+/// `request_body_max` is the project's request body limit (the
+/// binding's): the parser refuses a longer body, and the receive buffer
+/// holds a request's headers and a body of that size whole.
+pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
     return struct {
         const Connection = @This();
 
@@ -48,11 +52,12 @@ pub fn ConnectionType(comptime IO: type) type {
         context: *anyopaque,
 
         // Buffers are embedded, not pooled. At 64KB send + 12KB recv per
-        // connection, 128 connections = 9.5MB — fits in L3, no cache thrashing.
+        // connection (at the default request body limit), 128
+        // connections = 9.5MB — fits in L3, no cache thrashing.
         // Benchmarked flat throughput from 1 to 1024 connections (native and
         // sidecar). A MessagePool was investigated and deferred — pagination
         // solved the buffer size problem. See decision-send-buffer-size.md.
-        recv_buf: [http.recv_buf_max]u8,
+        recv_buf: [http.recv_buf_size(request_body_max)]u8,
         recv_pos: u32,
         recv_completion: IO.Completion,
 
@@ -193,7 +198,7 @@ pub fn ConnectionType(comptime IO: type) type {
         /// buffered. on_ready_fn dispatches to the pipeline immediately.
         fn try_parse_request(conn: *Connection) void {
             assert(conn.state == .receiving);
-            switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
+            switch (http.parse_request(conn.recv_buf[0..conn.recv_pos], request_body_max)) {
                 .complete => |parsed| {
                     assert(parsed.total_len > 0);
                     assert(parsed.total_len <= conn.recv_pos);

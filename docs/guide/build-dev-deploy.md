@@ -24,7 +24,7 @@ tiger-web dev src/
 |---|---|
 | `src/*.ts` | Your handlers: `route`, `prefetch`, `handle`, `render` per operation |
 | `schema.sql` | Your tables. Written so that it can be applied again (`CREATE TABLE IF NOT EXISTS`) |
-| `.tigerweb` | Three settings: the `build` hook, the `start` hook that launches the sidecar, and `db` (the database file, `tiger_web.db` if absent) |
+| `.tigerweb` | Four settings: the `build` hook, the `start` hook that launches the sidecar, `db` (the database file, `tiger_web.db` if absent), and `body_max`: the most bytes of a request's body, and of the body a `route` returns, from 1,024 to 65,535 (4,096 if absent). A longer request body closes the connection unanswered; a longer route body fails the request at the `route` that returned it. Each byte more costs memory per connection and per request in flight; it takes effect when the server is next built (`build`, or `dev` started again). A value that is not a number in the range stops the build |
 | `Dockerfile`, `.dockerignore` | A container image for the built project (see Deploy) |
 | `package.json`, `tsconfig.json`, `.gitignore` | The usual |
 

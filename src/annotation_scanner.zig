@@ -878,6 +878,11 @@ pub const ScanOptions = struct {
     /// Fail instead of writing when the scan would add to the registry.
     /// For CI: a registry change must arrive as a reviewed diff.
     registry_check: bool = false,
+    /// The project's body limit (`body_max` in `.tigerweb`), in bytes:
+    /// both the request body limit and the message body limit
+    /// (`src/app.zig`). Null: the framework's default, and nothing is
+    /// written for it. The caller has checked it is in the range.
+    body_max: ?u32 = null,
 };
 
 pub fn main() !void {
@@ -1480,13 +1485,20 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             annotations.items,
             registry.items,
             statuses.items,
+            opts.body_max,
         );
         try stdout.print("Project: {s}\n", .{out_path});
     }
 
     // Write manifest if requested.
     if (manifest_path) |out_path| {
-        try emit_manifest(allocator, out_path, annotations.items, op_statuses.items);
+        try emit_manifest(
+            allocator,
+            out_path,
+            annotations.items,
+            op_statuses.items,
+            opts.body_max,
+        );
         try stdout.print("Manifest: {s}\n", .{out_path});
     }
 }
@@ -3652,6 +3664,7 @@ fn emit_manifest(
     out_path: []const u8,
     annotations: []const Annotation,
     op_statuses: []const OperationStatuses,
+    body_max: ?u32,
 ) !void {
     // Sort for deterministic output — filesystem walk order varies.
     const sorted = try allocator.dupe(Annotation, annotations);
@@ -3666,7 +3679,12 @@ fn emit_manifest(
     var buf = std.ArrayList(u8).init(allocator);
     const w = buf.writer();
 
-    try w.writeAll("{\n  \"annotations\": [\n");
+    // The project's body limit, for the SDK to refuse at `route` what
+    // the server refuses (codegen.ts). Only when set: without it the
+    // SDK has the framework's default.
+    try w.writeAll("{\n");
+    if (body_max) |limit| try w.print("  \"body_max\": {d},\n", .{limit});
+    try w.writeAll("  \"annotations\": [\n");
     for (sorted, 0..) |ann, i| {
         if (i > 0) try w.writeAll(",\n");
         // Line numbers are intentionally omitted from the committed manifest.
@@ -3979,7 +3997,12 @@ fn emit_project_zig(
     annotations: []const Annotation,
     registry: []const OperationEntry,
     statuses: []const []const u8,
+    body_max: ?u32,
 ) !void {
+    if (body_max) |limit| {
+        assert(limit >= http.body_max_floor);
+        assert(limit <= http.body_max_ceiling);
+    }
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
 
@@ -3998,6 +4021,18 @@ fn emit_project_zig(
         \\
         \\
     );
+    if (body_max) |limit| {
+        // One number for both: the body of a request to a sidecar
+        // handler is its message's on one trip (`src/app.zig`).
+        try w.print(
+            \\/// `body_max` in `.tigerweb`: the most bytes of a request's body,
+            \\/// and of the body `route` returns.
+            \\pub const request_body_max = {d};
+            \\pub const body_max = {d};
+            \\
+            \\
+        , .{ limit, limit });
+    }
     try emit_operations_section(arena, w, registry, statuses);
     try w.writeAll("\n");
     try emit_routes_section(arena, w, annotations);

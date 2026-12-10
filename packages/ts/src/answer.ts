@@ -32,10 +32,25 @@ const encoder = new TextEncoder();
 /// Checked by this SDK only: the server cannot see past the byte.
 export const params_max = 0xFF;
 
-/// The longest body `route` may return, in bytes of JSON: the route
-/// result carries its length in two bytes. The server's own limit for
-/// a body (`App.body_max`) is lower, and it refuses a longer one.
+/// The longest body `route` may return, in bytes of JSON, whatever the
+/// project's limit: the route result carries its length in two bytes.
 export const route_body_max = 0xFFFF;
+
+/// Refuse a body `route` returned that is longer than the project's
+/// limit: `bodyMax`, the project's `body_max` in `.tigerweb` (or the
+/// framework's default, `body_max_default`), which is the server's
+/// `App.body_max`. On two trips the body crosses to the server, which
+/// refuses a longer one; on one trip it does not, and is refused here
+/// all the same, so that whether a request is served never depends on
+/// how many trips it took. Thrown, failing the request.
+export function routeBodyCheck(operation: string, bodyBytes: number, bodyMax: number): void {
+  assert(bodyMax > 0 && bodyMax <= route_body_max, "the body limit fits its two-byte length");
+  if (bodyBytes > bodyMax) {
+    throw new Error(
+      `[route] .${operation}: route returned a body of ${bodyBytes} bytes of JSON; ` +
+      `the most is ${bodyMax} (raise it with body_max in .tigerweb, at most ${route_body_max})`);
+  }
+}
 
 /// The longest name a prefetch query is returned under, in bytes: its
 /// length is one byte in the route result.
@@ -151,14 +166,15 @@ export function handleAnswerEncode(
 ///   [operation:2 BE][id:16 LE][body_len:2 BE][body_json]
 ///   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
 ///   [key_count:1][keys: [key_len:1][key][mode:1]...]
-/// and return its length. Throws, failing the request, when the body or
-/// a name is longer than its length can say, or the declarations (the
+/// and return its length. Throws, failing the request, when the body is
+/// over the project's limit (`routeBodyCheck`), a name is longer than
+/// its length can say, or the declarations (the
 /// queries and keys) are more than `declarations_max` bytes: what the
 /// server holds of them while the request waits, and refuses past.
 /// Known only once encoded: a parameter's size is its encoding's.
 export function routeAnswerEncode(
   buf: Uint8Array, dv: DataView, operation: string, operationValue: number, idHex: string,
-  bodyJson: Uint8Array, queries: CapturedQuery[], keys: string[],
+  bodyJson: Uint8Array, bodyMax: number, queries: CapturedQuery[], keys: string[],
 ): number {
   assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
   assert(dv.buffer === buf.buffer, "dv is a view of buf");
@@ -166,11 +182,7 @@ export function routeAnswerEncode(
   // Checked when they were declared (prefetch_capture.ts).
   assert(queries.length === keys.length, "every query is returned under a name");
   assert(queries.length <= queries_max, "the queries of a prefetch are counted where declared");
-  if (bodyJson.length > route_body_max) {
-    throw new Error(
-      `[route] .${operation}: route returned a body of ${bodyJson.length} bytes of JSON; ` +
-      `the most is ${route_body_max}`);
-  }
+  routeBodyCheck(operation, bodyJson.length, bodyMax);
   // The route result's own part always fits: the longest body is far
   // short of the buffer, and the declarations' limit fits after it.
   const declarationsAt = 2 + 16 + 2 + bodyJson.length;

@@ -192,6 +192,15 @@ const SimSidecar = struct {
     /// `route` returns, and the one query its `prefetch` declares.
     route_search: bool,
 
+    /// When set, a route_prefetch RESULT (not a search's) returns
+    /// these bytes as the body `route` built, in place of the request's.
+    route_body: ?[]const u8,
+
+    /// The body of the last handle_render CALL for a request: a slice
+    /// of the CALL in its SHM slot, good until the slot carries another
+    /// CALL.
+    body_seen: ?[]const u8,
+
     /// The row set count of the last handle_render CALL for a request:
     /// how many of its prefetch's queries the server ran and sent.
     row_sets_seen: ?u8,
@@ -303,6 +312,8 @@ const SimSidecar = struct {
             .route_query_param_cut = false,
             .route_declarations = null,
             .route_search = false,
+            .route_body = null,
+            .body_seen = null,
             .row_sets_seen = null,
             .rows_seen = null,
             .handle_result_cut_short = false,
@@ -434,6 +445,7 @@ const SimSidecar = struct {
             const routed = self.route_seen != null;
             self.row_sets_seen = handle_render_row_set_count(args);
             self.rows_seen = handle_render_rows(args);
+            self.body_seen = handle_render_body(args);
             flag = switch (self.route_decline) {
                 .never => .success,
                 .routed => if (routed) .route_declined else .success,
@@ -515,7 +527,7 @@ const SimSidecar = struct {
                 &data_buf,
                 @enumFromInt(args[0]),
                 path,
-                body,
+                self.route_body orelse body,
                 self.route_search,
             );
             if (self.route_declarations) |declarations| {
@@ -3136,7 +3148,9 @@ test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
     // list_products (one trip), its `route` declines, and search's
     // accepts. Its declarations are about 4,160 bytes: refused before
     // the limit (4,113), run now. The body {"query":q} is 4,012 bytes,
-    // under the TypeScript project's body_max (4,096).
+    // under the default body limit (4,096), and under this project's.
+    comptime assert(4_012 <= http.body_max);
+    comptime assert(4_012 <= App.body_max);
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -3157,6 +3171,105 @@ test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
+}
+
+/// A JSON object of `len` bytes: `{"id":"..."}` and spaces.
+fn body_padded(buf: []u8, len: usize) []const u8 {
+    const json = "{\"id\":\"" ++ ("ab" ** 16) ++ "\"}";
+    assert(len >= json.len);
+    assert(len <= buf.len);
+    stdx.copy_disjoint(.exact, u8, buf[0..json.len], json);
+    @memset(buf[json.len..len], ' ');
+    return buf[0..len];
+}
+
+fn http_server_closed(h: *TestHarness) bool {
+    return h.io.clients[TestHarness.http_slot].server_closed;
+}
+
+test "body limits: this project's are not the default, nor a multiple of 16" {
+    // `sim_sidecar_project.zig` declares them, so every test here runs
+    // with them; the two differ so that one taken for the other fails.
+    comptime assert(App.request_body_max == 5_000);
+    comptime assert(App.body_max == 5_003);
+    comptime assert(App.request_body_max != http.body_max);
+    comptime assert(App.body_max % 16 != 0);
+    comptime assert(App.request_body_max % 16 != 0);
+}
+
+test "body limits: an HTTP body of request_body_max reaches the CALL whole, one more closes" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var buf: [App.request_body_max + 1]u8 = undefined;
+    const body = body_padded(&buf, App.request_body_max);
+
+    // One trip: `POST /products` (the server runs its prefetch and
+    // sends the request for `route` to run).
+    h.sidecar.body_seen = null;
+    h.io.inject_post(TestHarness.http_slot, "/products", body);
+    const one = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), one.status_code);
+    try std.testing.expect(h.sidecar.route_seen != null);
+    try std.testing.expectEqualSlices(u8, body, h.sidecar.body_seen.?);
+    h.prepare_next_request();
+
+    // Two trips: `POST /orders`; the sim's `route` returns the request's
+    // body as its own.
+    h.sidecar.body_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, body);
+    const two = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), two.status_code);
+    try std.testing.expect(h.sidecar.route_seen == null);
+    try std.testing.expectEqualSlices(u8, body, h.sidecar.body_seen.?);
+    h.prepare_next_request();
+
+    // One byte more: the connection is closed, unanswered, and the
+    // sidecar is not asked.
+    const calls_before = h.sidecar.calls_processed;
+    const over = body_padded(&buf, App.request_body_max + 1);
+    const mark = marks.check("invalid HTTP");
+    h.io.inject_post(TestHarness.http_slot, "/products", over);
+    h.run_until(http_server_closed);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 0), h.io.clients[TestHarness.http_slot].recv_len);
+    try std.testing.expectEqual(calls_before, h.sidecar.calls_processed);
+}
+
+test "body limits: a two-trip route body of body_max is served, one more is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var route_body: [App.body_max + 1]u8 = undefined;
+    @memset(&route_body, 'r');
+
+    h.sidecar.route_body = route_body[0..App.body_max];
+    h.sidecar.body_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const served = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), served.status_code);
+    try std.testing.expectEqualSlices(u8, route_body[0..App.body_max], h.sidecar.body_seen.?);
+    h.prepare_next_request();
+
+    // One byte more: refused whole, never cut, and the handler is not
+    // called.
+    h.sidecar.route_body = &route_body;
+    const calls_before = h.sidecar.calls_processed;
+    const mark = marks.check("route body is {d} bytes, the most is {d} (body_max)");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), refused.status_code);
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
 }
 
 test "2-RT: a declared parameter that runs past the RESULT is refused" {
@@ -6065,7 +6178,7 @@ const sql_value_over = "SELECT printf('%.*c', 65536, 'x') AS v";
 /// The same, a blob.
 const sql_blob_over = "SELECT zeroblob(65536) AS v";
 /// Five values of 60,000 bytes: each under the limit, together more
-/// than a CALL's rows (`handle_render_rows_max`) or a QUERY_RESULT
+/// than a CALL's rows (`HandleRenderType(...).rows_max`) or a QUERY_RESULT
 /// carries.
 const sql_rows_over = "SELECT printf('%.*c', 60000, 'x') AS v " ++
     "FROM (VALUES (1), (2), (3), (4), (5))";
@@ -6278,7 +6391,8 @@ test "values: rows that do not fit a one-trip CALL send no rows of the query" {
     h.connect_http();
 
     // Four values at the limit: more than a CALL carries
-    // (`handle_render_rows_max` has room for three).
+    // (`HandleRenderType(...).rows_max` has room for three at this
+    // project's body limit).
     for (0..4) |_| {
         const insert = "INSERT INTO products (id, name, description) " ++
             "VALUES (randomblob(16), 'p', printf('%.*c', 65535, 'd'));";

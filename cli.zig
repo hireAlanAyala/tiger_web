@@ -29,6 +29,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const scanner = @import("src/annotation_scanner.zig");
+const http = @import("src/framework/http.zig");
 const toolchain = @import("src/toolchain.zig");
 
 /// The source a project's server is built from, packed by
@@ -283,6 +284,7 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
         stderr.print("error: .tigerweb file missing 'build' hook\n", .{}) catch {};
         std.process.exit(1);
     };
+    const body_max = parse_body_max(dot_tigerweb) orelse std.process.exit(1);
 
     // Ensure tigerweb/ directory exists for generated output.
     std.fs.cwd().makeDir("tigerweb") catch |err| switch (err) {
@@ -297,6 +299,7 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
         .registry_path = "tigerweb/operations.json",
         .registry_check = registry_check,
         .project_zig_path = project_file_path,
+        .body_max = body_max.value,
     });
 
     // Step 2: Run the user's build hook (from .tigerweb file).
@@ -402,16 +405,15 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
 
 /// Hooks read from .tigerweb — the three fields cmd_dev needs, parsed once.
 const DevHooks = struct {
-    dot_tigerweb: []u8, // owned by caller; holds the backing storage
+    dot_tigerweb: []const u8, // owned by caller; holds the backing storage
     start_hook: []const u8,
     db_name: []const u8,
 };
 
 fn read_dev_hooks(gpa: std.mem.Allocator) !DevHooks {
-    const dot_tigerweb = std.fs.cwd().readFileAlloc(gpa, ".tigerweb", 4096) catch {
-        stderr.print("error: no .tigerweb file — run 'tiger-web new' first\n", .{}) catch {};
-        std.process.exit(1);
-    };
+    // The same reader as the build's (`project_generate`, which `dev`
+    // runs next and which reads `body_max`).
+    const dot_tigerweb = read_dot_tigerweb(gpa) orelse std.process.exit(1);
     const start_hook = parse_hook(dot_tigerweb, "start") orelse {
         gpa.free(dot_tigerweb);
         stderr.print("error: .tigerweb file missing 'start' hook\n", .{}) catch {};
@@ -768,6 +770,31 @@ fn read_dot_tigerweb(allocator: std.mem.Allocator) ?[]const u8 {
         ) catch {};
         return null;
     };
+}
+
+/// `body_max` in .tigerweb, as given to the scanner: null when the line
+/// is absent (the framework's default). Prints the error and returns
+/// null when the value is not a number of bytes in the range.
+fn parse_body_max(content: []const u8) ?struct { value: ?u32 } {
+    const text = parse_hook(content, "body_max") orelse return .{ .value = null };
+    const range_text = std.fmt.comptimePrint(
+        "it is a number of bytes from {d} to {d} (the most bytes of a request's " ++
+            "body, and of the body a route returns; the default is {d})",
+        .{ http.body_max_floor, http.body_max_ceiling, http.body_max },
+    );
+    const value = std.fmt.parseInt(u32, text, 10) catch {
+        stderr.print("error: .tigerweb: body_max = {s} is not a number; " ++ range_text ++ "\n", .{
+            text,
+        }) catch {};
+        return null;
+    };
+    if (value < http.body_max_floor or value > http.body_max_ceiling) {
+        stderr.print("error: .tigerweb: body_max = {d} is out of range; " ++ range_text ++ "\n", .{
+            value,
+        }) catch {};
+        return null;
+    }
+    return .{ .value = value };
 }
 
 /// Parse a hook value from .tigerweb file content.

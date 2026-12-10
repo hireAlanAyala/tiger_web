@@ -32,8 +32,9 @@ interface ManifestAnnotation {
   keys?: Array<{ key: string; mode: "query" | "queryAll" }>;
 }
 
-// Read manifest.
-const manifest: { annotations: ManifestAnnotation[] } = JSON.parse(
+// Read manifest. `body_max` is there only when the project sets it
+// (`body_max` in .tigerweb).
+const manifest: { body_max?: number; annotations: ManifestAnnotation[] } = JSON.parse(
   readFileSync(manifestPath, "utf-8")
 );
 
@@ -133,6 +134,19 @@ for (const r of routeTable) {
   out += `  { operation: '${r.operation}', method: '${r.method}', pattern: '${r.pattern}', query_params: ${qp} },\n`;
 }
 out += `];\n`;
+
+// The project's body limit, for the sidecar to refuse at `route` what
+// the server refuses (sidecar.ts). Written only when set: without it
+// the sidecar has the framework's default.
+if (manifest.body_max !== undefined) {
+  if (!Number.isInteger(manifest.body_max)) {
+    throw new Error(`manifest: body_max ${manifest.body_max} is not a number of bytes`);
+  }
+  out += `
+/** \`body_max\` in .tigerweb: the most bytes of JSON a \`route\` may return. */
+export const bodyMax = ${manifest.body_max};
+`;
+}
 
 // The names each prefetch returns its queries under, in the order it
 // makes them, as the scanner read them (annotation_scanner.zig, "What a

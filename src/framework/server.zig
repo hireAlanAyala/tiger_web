@@ -130,7 +130,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         assert(@hasDecl(App.Operation, "is_mutation"));
     }
 
-    const Connection = ConnectionType(IO);
+    const Connection = ConnectionType(IO, App.request_body_max);
+    const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(App.body_max);
     // Resolved Handlers — native or sidecar, selected at comptime.
     // Handlers are per-slot on the server. The SM doesn't see handlers.
     const Handlers = App.HandlersForType(Storage, IO);
@@ -776,7 +777,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // lives inside `dispatch_sidecar` — native dispatch is
             // unaffected by sidecar-pairing state.
             assert(conn.recv_pos > 0);
-            const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
+            const request = conn.recv_buf[0..conn.recv_pos];
+            const parsed = switch (http.parse_request(request, App.request_body_max)) {
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
@@ -886,7 +888,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const channel = server.ready_channel().?;
 
             assert(conn.recv_pos > 0);
-            const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
+            const request = conn.recv_buf[0..conn.recv_pos];
+            const parsed = switch (http.parse_request(request, App.request_body_max)) {
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
@@ -995,13 +998,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var msg = std.mem.zeroes(App.Message);
             msg.operation = route_result.operation;
             msg.id = route_result.id;
-            if (body.len > 0 and body.len <= App.body_max) {
+            // The request's body goes to `route` whole, in the message.
+            // Pair: the parser refused a body over `App.request_body_max`
+            // (`http.parse_request`), and the binding refuses to compile
+            // a project that routes requests to a sidecar handler with a
+            // message body shorter than that (`src/app.zig`).
+            assert(body.len <= App.request_body_max);
+            assert(body.len <= App.body_max);
+            if (body.len > 0) {
                 stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
                 slot.sidecar.body_len = @intCast(body.len);
             }
 
             const sd = @import("sidecar_dispatch.zig");
-            var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
+            var rows_buf: [HandleRender.rows_max]u8 = undefined;
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
             const prefetch_result = execute_prefetch_queries(
                 server.state_machine.storage,
@@ -1074,7 +1084,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // them with the turn free.
             if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
 
-            const sd = @import("sidecar_dispatch.zig");
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
             const slot_idx = server.slot_index(slot);
@@ -1084,7 +1093,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_next_request_id +%= 1;
 
             const body = msg.body[0..slot.sidecar.body_len];
-            const frame_len = sd.build_handle_render_frame(
+            const frame_len = HandleRender.build_frame(
                 slot_buf,
                 request_id,
                 @intFromEnum(msg.operation),
@@ -1183,11 +1192,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.sidecar_bus_wired);
             assert(path.len > 0);
             assert(path.len <= http.max_header_size);
-            assert(body.len <= http.body_max);
+            assert(body.len <= App.request_body_max);
 
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
-            const args_max = 1 + 2 + http.max_header_size + 2 + http.body_max;
+            const args_max = 1 + 2 + http.max_header_size + 2 + App.request_body_max;
             var args_buf: [args_max]u8 = undefined;
             var pos: usize = 0;
 
@@ -1308,7 +1317,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             msg: *const App.Message,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
-            rows_buf: *[@import("sidecar_dispatch.zig").handle_render_rows_max]u8,
+            rows_buf: *[HandleRender.rows_max]u8,
             params_buf: *[@import("sidecar_dispatch.zig").handle_render_params_max]u8,
         ) ?struct { rows_len: usize, row_set_count: u8, params_len: usize } {
             assert(spec.queries.len <= std.math.maxInt(u8));
@@ -1735,7 +1744,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (`declarations_check`): this reads them as given. Returns
         /// false if the query fails (SQL the database refuses, a value
         /// over `protocol.cell_value_max`, rows that do not fit what is
-        /// left of the CALL's `handle_render_rows_max`): the caller
+        /// left of the CALL's `HandleRender.rows_max`): the caller
         /// fails the request. A failed query is never passed on as an
         /// empty row set, nor a row set cut short: a handler cannot
         /// tell those from the database's answer.
@@ -2650,7 +2659,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
 
-            const parsed = switch (http.parse_request(conn.recv_buf[0..conn.recv_pos])) {
+            const request = conn.recv_buf[0..conn.recv_pos];
+            const parsed = switch (http.parse_request(request, App.request_body_max)) {
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
@@ -3495,13 +3505,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (pos + body_len > data.len) return false;
             assert(pos + body_len <= data.len);
 
-            const body_max = App.body_max;
             // A body `route` built that does not fit cannot be handed
-            // to `handle`; an empty one in its place would be a lie.
-            if (body_len > body_max) {
-                log.warn(
-                    "route_prefetch: .{s} route body is {d} bytes, limit {d}",
-                    .{ @tagName(op), body_len, body_max },
+            // to `handle`; an empty one in its place would be a lie. The
+            // SDK refuses the same at the `route` that returned it.
+            if (body_len > App.body_max) {
+                log.mark.warn(
+                    "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
+                        "(body_max)",
+                    .{ @tagName(op), body_len, App.body_max },
                 );
                 return false;
             }
@@ -3867,8 +3878,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const query_count = data[0];
             assert(query_count <= @import("protocol.zig").queries_max);
 
-            const sd = @import("sidecar_dispatch.zig");
-            var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
+            var rows_buf: [HandleRender.rows_max]u8 = undefined;
             var rows_pos: usize = 0;
             var pos: usize = 1;
             const operation = slot.msg.?.operation;
@@ -3907,8 +3917,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // No route section: the first CALL ran the handler's
             // `route`, and msg.id and body are its results.
             const sd = @import("sidecar_dispatch.zig");
-            var args_buf: [sd.handle_render_args_max]u8 = undefined;
-            const pos = sd.build_handle_render_args(
+            var args_buf: [HandleRender.args_max]u8 = undefined;
+            const pos = HandleRender.build_args(
                 &args_buf,
                 @intFromEnum(msg.operation),
                 msg.id,

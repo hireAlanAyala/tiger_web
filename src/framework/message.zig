@@ -48,7 +48,8 @@ pub const PrefetchIdentity = extern struct {
 /// Fixed-size message — extern struct with no padding for WAL serialization.
 /// The operation field determines the body's type; access through body_as().
 ///
-/// `body_max`: the largest body of any operation, in bytes.
+/// `body_max`: the largest body of any operation, in bytes. Any number:
+/// the body's buffer is rounded up to a multiple of 16 (`body_size`).
 /// `handler_imports`: the project's table of native handler modules
 /// (see `handler_dispatch.zig`).
 ///
@@ -57,7 +58,7 @@ pub const PrefetchIdentity = extern struct {
 /// header (`wal.zig`), so nothing here is a checksum or a log position.
 pub fn MessageType(
     comptime Operation: type,
-    comptime body_max: comptime_int,
+    comptime body_max: u32,
     comptime handler_imports: type,
 ) type {
     return extern struct {
@@ -69,7 +70,15 @@ pub fn MessageType(
         credential: [credential_max]u8,
         credential_len: u8,
         reserved: [12]u8,
-        body: [body_max]u8,
+        body: [body_size]u8,
+
+        /// The body's buffer: `body_max` rounded up to a multiple of 16.
+        /// The message's alignment is 16 (its `u128` fields), so its size
+        /// is a multiple of 16; a body that ended short of one would leave
+        /// padding after it, which an extern struct copied whole must not
+        /// have. A body is never longer than `body_max`; the bytes past it
+        /// are zero (`init` zeroes the message, and nothing writes there).
+        pub const body_size = std.mem.alignForward(usize, body_max, 16);
 
         pub const credential_max = 97; // auth.cookie_value_max
 
@@ -90,11 +99,15 @@ pub fn MessageType(
             // An operation is two bytes wherever it is stored.
             assert(@sizeOf(Operation) == @sizeOf(protocol.OperationValue));
             assert(body_offset == 144);
-            assert(@sizeOf(Message) == body_offset + body_max);
+            assert(@sizeOf(Message) == body_offset + body_size);
             assert(body_max > 0);
+            assert(body_size >= body_max);
+            assert(body_size - body_max < 16);
             // The body sits at 16-byte alignment so a handler's body type
-            // can be read in place; the limit keeps the struct unpadded.
-            assert(body_max % 16 == 0);
+            // can be read in place; its buffer's size keeps the struct
+            // unpadded.
+            assert(body_offset % 16 == 0);
+            assert(body_size % 16 == 0);
         }
 
         /// Copy raw credential bytes (e.g. cookie value) onto the message.

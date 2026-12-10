@@ -31,11 +31,73 @@ const fw_worker = @import("framework/worker.zig");
 pub const Operation = project.Operation;
 pub const Status = project.Status;
 
-/// The largest request body a `Message` carries. A project with Zig
-/// handlers gives the size of its largest body type; the body of a
-/// sidecar handler's request is the request's own bytes, so without
-/// one the limit is the HTTP body limit.
-pub const body_max = if (@hasDecl(project, "body_max")) project.body_max else http.body_max;
+/// The most bytes of an HTTP request's body the server reads. A longer
+/// body's connection is closed unanswered (the parser refuses it; the
+/// server does not answer what it did not read). The project's, if it
+/// declares one (a TypeScript project's `body_max` in `.tigerweb`
+/// declares both limits), else the framework's default, 4,096.
+///
+/// What raising it costs: every connection's receive buffer holds a
+/// request's headers and a body of this size whole
+/// (`http.recv_buf_size`), so each byte of it is a byte per connection:
+/// 128 bytes over `constants.connections_max` (128). At the ceiling a
+/// receive buffer is 73,727 bytes, 9.0 MiB over 128 connections, where
+/// the default's is 12,288 (1.5 MiB).
+pub const request_body_max: u32 = if (@hasDecl(project, "request_body_max"))
+    project.request_body_max
+else
+    http.body_max;
+
+/// The largest body a `Message` carries. A project with Zig handlers
+/// gives the size of its largest body type. For a sidecar handler the
+/// body is the request's own bytes on one trip and the JSON its `route`
+/// returned on two: without a limit of its own it is the request body
+/// limit. A two-trip route body over it is refused, and the request
+/// fails (`parse_route_prefetch_result_into_slot` in `server.zig`); the
+/// SDK refuses the same at the `route` that returned it.
+///
+/// What raising it costs: each pipeline slot holds a message
+/// (`pipeline_slots_max` of them), a byte per byte; and a handle_render
+/// CALL's room for rows loses a byte per byte
+/// (`sidecar_dispatch.HandleRenderType`: 248,782 bytes at the default,
+/// 187,343 at the ceiling).
+pub const body_max: u32 = if (@hasDecl(project, "body_max")) project.body_max else request_body_max;
+
+comptime {
+    // The range of the request body limit (`http.body_max_floor` and
+    // `http.body_max_ceiling`; the CLI refuses a `body_max` in
+    // `.tigerweb` outside it, naming the range).
+    // The ceiling: every body length on the wire is two bytes (a CALL's
+    // body_len, a route result's), so a longer body could not be sent
+    // to a sidecar.
+    // The floor: a smaller limit saves at most 3 KiB a connection (the
+    // receive buffer's 8 KiB of headers stay), under 400 KiB over 128
+    // connections, and refuses ordinary forms; a limit that low is far
+    // more likely a slip (40 for 4,000) than a wish.
+    assert(request_body_max >= http.body_max_floor);
+    assert(request_body_max <= http.body_max_ceiling);
+    // A message body is never empty, and its length goes on the wire in
+    // two bytes. A native project's is the size of its largest body
+    // type, which may be below the floor (the shop's is 672).
+    assert(body_max > 0);
+    assert(body_max <= http.body_max_ceiling);
+    // On one trip the server hands a sidecar handler's `route` the
+    // request's body in the message (`try_dispatch_1rt_slot` in
+    // `server.zig`): every body the parser accepts must fit it. A
+    // project that routes a request to a sidecar handler has a message
+    // body at least as long as a request's.
+    for (routes) |route| {
+        if (handler_dispatch.is_sidecar_operation(route.operation) and
+            body_max < request_body_max)
+        {
+            @compileError(std.fmt.comptimePrint(
+                "body_max ({d}) is less than request_body_max ({d}), and " ++
+                    ".{s} is a sidecar handler's: its request's body is its message's",
+                .{ body_max, request_body_max, @tagName(route.operation) },
+            ));
+        }
+    }
+}
 
 pub const Message = fw_message.MessageType(Operation, body_max, project.handler_imports);
 pub const SessionAction = fw_message.SessionAction;

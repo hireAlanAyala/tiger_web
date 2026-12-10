@@ -464,6 +464,114 @@ test "mark: garbage bytes trigger invalid HTTP" {
     try mark.expect_hit();
 }
 
+test "headers: at most max_header_size bytes, however the bytes arrive" {
+    // A request's headers, the request line and the blank line that
+    // ends them included, are at most `http.max_header_size` bytes. The
+    // parser once held that only while the end was not yet in the
+    // buffer: headers longer than the limit that arrived with their end
+    // in the same read were taken, up to the receive buffer's size.
+    const header_sizes = [_]usize{ http.max_header_size, http.max_header_size + 1 };
+    const marks_expected = [_][]const u8{ "unmapped request", "invalid HTTP" };
+    for (header_sizes, marks_expected) |header_size, mark_expected| {
+        var seed_prng = PRNG.from_seed_testing();
+        var io = SimIO.init(seed_prng.int(u64));
+        io.recv_whole = true;
+        var storage = try App.Storage.init(":memory:");
+        defer storage.deinit();
+
+        var sm = StateMachine.init(&storage, 0, test_key);
+        var time_sim = init_time(.{});
+        var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+        defer tracer.deinit(std.testing.allocator);
+
+        var server = try Server.init(
+            std.testing.allocator,
+            &io,
+            &sm,
+            &tracer,
+            1,
+            time_sim.time(),
+            null,
+            .{},
+        );
+        server.wire_connections();
+        defer server.deinit(std.testing.allocator);
+
+        io.connect_client(0, server.listen_fd);
+        run_ticks(&server, &io, 10);
+
+        // "GET /aaa...a HTTP/1.1\r\n\r\n": a path that matches no route,
+        // long enough that the headers are `header_size` bytes.
+        const prefix = "GET /";
+        const suffix = " HTTP/1.1\r\n\r\n";
+        var request: [http.max_header_size + 1]u8 = undefined;
+        const path_rest = header_size - prefix.len - suffix.len;
+        stdx.copy_disjoint(.exact, u8, request[0..prefix.len], prefix);
+        @memset(request[prefix.len..][0..path_rest], 'a');
+        stdx.copy_disjoint(.exact, u8, request[prefix.len + path_rest ..][0..suffix.len], suffix);
+
+        const mark = marks.check(mark_expected);
+        io.inject_bytes(0, request[0..header_size]);
+        run_ticks(&server, &io, 50);
+        try mark.expect_hit();
+    }
+}
+
+test "request body: the shop's limit is the default, 4,096 bytes" {
+    // The shop declares no request body limit: it is the framework's
+    // default, whatever its message body (672 bytes, its largest body
+    // type). A body of exactly the limit is read and answered; one byte
+    // more closes the connection unanswered.
+    comptime assert(App.request_body_max == http.body_max);
+    comptime assert(App.body_max == 672);
+    const json = "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Padded\",\"price_cents\":100}";
+    for ([_]usize{ http.body_max, http.body_max + 1 }) |body_len| {
+        var seed_prng = PRNG.from_seed_testing();
+        var io = SimIO.init(seed_prng.int(u64));
+        var storage = try App.Storage.init(":memory:");
+        defer storage.deinit();
+
+        var sm = StateMachine.init(&storage, 0, test_key);
+        var time_sim = init_time(.{});
+        var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+        defer tracer.deinit(std.testing.allocator);
+
+        var server = try Server.init(
+            std.testing.allocator,
+            &io,
+            &sm,
+            &tracer,
+            1,
+            time_sim.time(),
+            null,
+            .{},
+        );
+        server.wire_connections();
+        defer server.deinit(std.testing.allocator);
+
+        io.connect_client(0, server.listen_fd);
+        run_ticks(&server, &io, 10);
+
+        // The product's JSON, then spaces up to the length.
+        var body: [http.body_max + 1]u8 = undefined;
+        stdx.copy_disjoint(.exact, u8, body[0..json.len], json);
+        @memset(body[json.len..body_len], ' ');
+
+        const mark = marks.check("invalid HTTP");
+        io.inject_post(0, "/products", body[0..body_len]);
+        if (body_len == http.body_max) {
+            const resp = run_until_response(&server, &io, 0, 500) orelse
+                return error.TestUnexpectedResult;
+            try std.testing.expectEqual(resp.status_code, 200);
+            try mark.expect_not_hit();
+        } else {
+            run_ticks(&server, &io, 100);
+            try mark.expect_hit();
+            try std.testing.expectEqual(@as(u32, 0), io.clients[0].recv_len);
+        }
+    }
+}
+
 test "mark: unknown route triggers unmapped request" {
     var seed_prng = PRNG.from_seed_testing();
     var io = SimIO.init(seed_prng.int(u64));
@@ -493,7 +601,7 @@ test "mark: unknown route triggers unmapped request" {
 
     // GET /unknown doesn't match any known route — triggers unmapped.
     const mark = marks.check("unmapped request");
-    var req_buf: [http.recv_buf_max]u8 = undefined;
+    var req_buf: [http.recv_buf_size(App.request_body_max)]u8 = undefined;
     var pos: usize = 0;
     const req_line = "GET /unknown HTTP/1.1\r\n";
     stdx.copy_disjoint(.exact, u8, req_buf[pos..][0..req_line.len], req_line);

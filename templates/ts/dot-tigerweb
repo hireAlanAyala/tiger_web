@@ -3,3 +3,5 @@
 # start — launches the sidecar. $SHM = shared memory region name, $SOCK = unix socket path.
 build = npx tigerweb-codegen tigerweb/manifest.json tigerweb/handlers.generated.ts tigerweb/operations.json tigerweb/operations.ts
 start = npx tigerweb-sidecar $SHM $SOCK
+# body_max — the most bytes of a request's body, and of the body a route returns (1024 to 65535; default 4096).
+# body_max = 4096

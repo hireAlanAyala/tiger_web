@@ -1,15 +1,32 @@
 const std = @import("std");
 const stdx = @import("stdx");
+const assert = std.debug.assert;
 const auth = @import("auth.zig");
 
-/// Maximum HTTP header size. Requests with headers exceeding this are rejected.
+/// Maximum HTTP header size: the request line, the header lines and
+/// the blank line that ends them. Requests with longer headers are
+/// rejected, however their bytes arrive (`parse_request`).
 pub const max_header_size = 8192;
 
-/// Maximum incoming request body size.
+/// The default of a project's request body limit: the most bytes of an
+/// HTTP request's body the server reads. A project's own limit is the
+/// binding's `request_body_max` (`src/app.zig`), which every use in the
+/// framework takes as a parameter; this is only its default.
 pub const body_max = 4096;
 
-/// Maximum total recv buffer: HTTP headers + body.
-pub const recv_buf_max = max_header_size + body_max;
+/// The range of a project's request body limit. The binding asserts its
+/// limit is in it and the CLI refuses a `body_max` in `.tigerweb`
+/// outside it; the reasoning is beside the binding's assertions.
+pub const body_max_floor = 1024;
+pub const body_max_ceiling = std.math.maxInt(u16);
+
+/// A connection's receive buffer: a request's headers and its body, held
+/// whole at once.
+pub fn recv_buf_size(comptime request_body_max: u32) u32 {
+    comptime assert(request_body_max >= body_max_floor);
+    comptime assert(request_body_max <= body_max_ceiling);
+    return max_header_size + request_body_max;
+}
 
 /// Maximum send buffer: HTTP response headers + body.
 /// Sized for paginated list responses (list_max=18 worst-case product cards).
@@ -53,15 +70,24 @@ pub const Method = enum {
 /// Parse an HTTP/1.1 request from a buffer. The buffer may contain a partial
 /// request (returns .incomplete) or a malformed one (returns .invalid).
 ///
+/// `request_body_max` is the project's request body limit: a request
+/// whose Content-Length is over it is invalid.
+///
 /// Only extracts what we need: method, path, Content-Length, and body.
 /// All other headers are ignored.
-pub fn parse_request(buf: []const u8) ParseResult {
-    // Find end of headers.
-    const header_end = find_header_end(buf) orelse {
-        // No \r\n\r\n found yet.
+pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
+    assert(request_body_max >= body_max_floor);
+    assert(request_body_max <= body_max_ceiling);
+    // Find end of headers. Only the first `max_header_size` bytes can
+    // hold it: headers that end past them are too long, whether their
+    // end arrived in the same read as the bytes before it or later.
+    const header_window = buf[0..@min(buf.len, max_header_size)];
+    const header_end = find_header_end(header_window) orelse {
+        // No \r\n\r\n within the limit.
         if (buf.len >= max_header_size) return .invalid;
         return .incomplete;
     };
+    assert(header_end + 4 <= max_header_size);
 
     // Include the trailing \r\n before the blank line so header lines
     // are properly terminated for parsing.
@@ -158,11 +184,11 @@ pub fn parse_request(buf: []const u8) ParseResult {
         },
         .put => {
             if (content_length == 0) return .invalid;
-            if (content_length > body_max) return .invalid;
+            if (content_length > request_body_max) return .invalid;
         },
         .post => {
             // POST may have no body (e.g., action endpoints with IDs in URL).
-            if (content_length > body_max) return .invalid;
+            if (content_length > request_body_max) return .invalid;
         },
     }
 
@@ -252,7 +278,7 @@ fn format_u32(buf: *[10]u8, val: u32) []const u8 {
 
 test "parse complete GET request" {
     const req = "GET /hello HTTP/1.1\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     const r = result.complete;
     try std.testing.expectEqual(r.method, .get);
@@ -263,7 +289,7 @@ test "parse complete GET request" {
 
 test "parse complete PUT request with body" {
     const req = "PUT /key HTTP/1.1\r\nContent-Length: 5\r\n\r\nworld";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     const r = result.complete;
     try std.testing.expectEqual(r.method, .put);
@@ -273,7 +299,7 @@ test "parse complete PUT request with body" {
 
 test "parse complete POST request" {
     const req = "POST /items HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqual(result.complete.method, .post);
     try std.testing.expectEqualSlices(u8, result.complete.body, "abc");
@@ -281,33 +307,33 @@ test "parse complete POST request" {
 
 test "parse DELETE request" {
     const req = "DELETE /key HTTP/1.1\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqual(result.complete.method, .delete);
 }
 
 test "incomplete — no header end" {
-    const result = parse_request("GET /hello HTTP/1.1\r\n");
+    const result = parse_request("GET /hello HTTP/1.1\r\n", body_max);
     try std.testing.expect(result == .incomplete);
 }
 
 test "incomplete — body not fully received" {
-    const result = parse_request("PUT /key HTTP/1.1\r\nContent-Length: 10\r\n\r\nhell");
+    const result = parse_request("PUT /key HTTP/1.1\r\nContent-Length: 10\r\n\r\nhell", body_max);
     try std.testing.expect(result == .incomplete);
 }
 
 test "invalid — unknown method" {
-    const result = parse_request("PATCH /key HTTP/1.1\r\n\r\n");
+    const result = parse_request("PATCH /key HTTP/1.1\r\n\r\n", body_max);
     try std.testing.expect(result == .invalid);
 }
 
 test "invalid — GET with Content-Length" {
-    const result = parse_request("GET /key HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
+    const result = parse_request("GET /key HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello", body_max);
     try std.testing.expect(result == .invalid);
 }
 
 test "invalid — PUT without Content-Length" {
-    const result = parse_request("PUT /key HTTP/1.1\r\n\r\n");
+    const result = parse_request("PUT /key HTTP/1.1\r\n\r\n", body_max);
     try std.testing.expect(result == .invalid);
 }
 
@@ -321,13 +347,58 @@ test "invalid — headers too large" {
     big_header[3] = ' ';
     big_header[4] = '/';
     big_header[5] = ' ';
-    const result = parse_request(&big_header);
+    const result = parse_request(&big_header, body_max);
     try std.testing.expect(result == .invalid);
+}
+
+test "headers: the limit holds when their end arrives with them" {
+    // Headers of exactly `max_header_size` bytes, blank line included,
+    // are parsed; one byte more is invalid, though the end is in the
+    // buffer. Path of the request: "/" then 'a's.
+    const prefix = "GET /";
+    const suffix = " HTTP/1.1\r\n\r\n";
+    var request: [max_header_size + 1]u8 = undefined;
+    for ([_]usize{ max_header_size, max_header_size + 1 }) |size| {
+        const path_rest = size - prefix.len - suffix.len;
+        stdx.copy_disjoint(.exact, u8, request[0..prefix.len], prefix);
+        @memset(request[prefix.len..][0..path_rest], 'a');
+        stdx.copy_disjoint(.exact, u8, request[prefix.len + path_rest ..][0..suffix.len], suffix);
+        const result = parse_request(request[0..size], body_max);
+        if (size == max_header_size) {
+            try std.testing.expect(result == .complete);
+            const path_len = size - prefix.len - suffix.len + 1;
+            try std.testing.expectEqual(path_len, result.complete.path.len);
+        } else {
+            try std.testing.expect(result == .invalid);
+        }
+    }
+}
+
+test "body: the limit is the one the parser is given" {
+    // The default, and a project's limit that is not a multiple of 16.
+    for ([_]u32{ body_max, 5_000 }) |limit| {
+        var request: [128 + body_max_ceiling]u8 = undefined;
+        for ([_]u32{ limit, limit + 1 }) |size| {
+            const head = try std.fmt.bufPrint(
+                &request,
+                "POST /x HTTP/1.1\r\nContent-Length: {d}\r\n\r\n",
+                .{size},
+            );
+            @memset(request[head.len..][0..size], 'b');
+            const result = parse_request(request[0 .. head.len + size], limit);
+            if (size == limit) {
+                try std.testing.expect(result == .complete);
+                try std.testing.expectEqual(size, result.complete.body.len);
+            } else {
+                try std.testing.expect(result == .invalid);
+            }
+        }
+    }
 }
 
 test "case-insensitive Content-Length" {
     const req = "PUT /key HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.body, "abc");
 }
@@ -342,7 +413,7 @@ test "format_u32" {
 
 test "parse request with extra headers ignored" {
     const req = "GET /key HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\nUser-Agent: curl\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqual(result.complete.method, .get);
     try std.testing.expectEqualSlices(u8, result.complete.path, "/key");
@@ -350,105 +421,105 @@ test "parse request with extra headers ignored" {
 
 test "parse request with path containing multiple segments" {
     const req = "GET /api/v1/products/123 HTTP/1.1\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.path, "/api/v1/products/123");
 }
 
 test "HTTP/1.1 defaults to keep-alive" {
     const req = "GET /hello HTTP/1.1\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == true);
 }
 
 test "HTTP/1.0 defaults to close" {
     const req = "GET /hello HTTP/1.0\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == false);
 }
 
 test "HTTP/1.0 with Connection: keep-alive" {
     const req = "GET /hello HTTP/1.0\r\nConnection: keep-alive\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == true);
 }
 
 test "HTTP/1.1 with Connection: close" {
     const req = "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == false);
 }
 
 test "Connection header case-insensitive" {
     const req = "GET /hello HTTP/1.1\r\nconnection: Close\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == false);
 }
 
 test "Datastar-Request header parsed" {
     const req = "GET / HTTP/1.1\r\nDatastar-Request: true\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.is_datastar_request == true);
 }
 
 test "Datastar-Request absent defaults to false" {
     const req = "GET / HTTP/1.1\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.is_datastar_request == false);
 }
 
 test "identity_cookie parsed from Cookie header" {
     const req = "GET / HTTP/1.1\r\nCookie: tiger_id=abc123\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "abc123");
 }
 
 test "identity_cookie null when no Cookie header" {
     const req = "GET / HTTP/1.1\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.identity_cookie == null);
 }
 
 test "identity_cookie extracted among multiple cookies" {
     const req = "GET / HTTP/1.1\r\nCookie: session=xyz; tiger_id=deadbeef; other=123\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "deadbeef");
 }
 
 test "identity_cookie null when Cookie header lacks tiger_id" {
     const req = "GET / HTTP/1.1\r\nCookie: session=xyz; other=123\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.identity_cookie == null);
 }
 
 test "identity_cookie null when value is empty" {
     const req = "GET / HTTP/1.1\r\nCookie: tiger_id=\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.identity_cookie == null);
 }
 
 test "identity_cookie trims trailing whitespace" {
     const req = "GET / HTTP/1.1\r\nCookie: tiger_id=abc123   \r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "abc123");
 }
 
 test "identity_cookie at end with semicolon" {
     const req = "GET / HTTP/1.1\r\nCookie: session=xyz; tiger_id=deadbeef;\r\n\r\n";
-    const result = parse_request(req);
+    const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "deadbeef");
 }
@@ -472,13 +543,13 @@ test "fuzz — parse_request never crashes on random bytes" {
     var prng: u64 = 0xdeadbeef;
 
     for (0..iterations) |_| {
-        var buf: [recv_buf_max]u8 = undefined;
+        var buf: [recv_buf_size(body_max)]u8 = undefined;
         const len: usize = @intCast(splitmix64(&prng) % buf.len);
         for (0..len) |i| {
             buf[i] = @intCast(splitmix64(&prng) & 0xff);
         }
 
-        const result = parse_request(buf[0..len]);
+        const result = parse_request(buf[0..len], body_max);
         switch (result) {
             .incomplete, .invalid => {},
             .complete => |c| {
@@ -581,7 +652,7 @@ test "fuzz — parse_request with structured mutations" {
             buf[idx] = @intCast(splitmix64(&prng) & 0xff);
         }
 
-        const result = parse_request(buf[0..pos]);
+        const result = parse_request(buf[0..pos], body_max);
         switch (result) {
             .incomplete, .invalid => {},
             .complete => |c| {
@@ -604,10 +675,10 @@ test "fuzz — parse_request at every truncation point" {
 
     for (requests) |req| {
         for (0..req.len - 1) |len| {
-            const result = parse_request(req[0..len]);
+            const result = parse_request(req[0..len], body_max);
             try std.testing.expect(result != .complete);
         }
-        const result = parse_request(req);
+        const result = parse_request(req, body_max);
         try std.testing.expect(result == .complete);
         try std.testing.expectEqual(result.complete.total_len, @as(u32, @intCast(req.len)));
     }

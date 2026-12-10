@@ -195,7 +195,7 @@ pub const cell_value_max = std.math.maxInt(u16);
 /// 256KB handles all current handlers with margin. If a handler exceeds
 /// this, the prefetch declared too many queries or the rows are too wide:
 /// the query whose rows do not fit fails, and the request with it
-/// (`sidecar_dispatch.handle_render_rows_max`).
+/// (`rows_max` of `sidecar_dispatch.HandleRenderType`).
 pub const frame_max = 256 * 1024;
 
 comptime {
@@ -1126,7 +1126,11 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
         "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
         "\"worker_queries_max\":{d},\"failure_text_max\":{d}," ++
-        "\"queries_max\":{d},\"declarations_max\":{d}", .{
+        "\"queries_max\":{d},\"declarations_max\":{d}," ++
+        // The default body limit (`http.body_max`): a project that sets
+        // none has it, and the SDK refuses a route body over it at the
+        // `route` that returned it, as the server does at the RESULT.
+        "\"body_max_default\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1143,6 +1147,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         failure_text_max,
         queries_max,
         declarations_max,
+        @import("http.zig").body_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
