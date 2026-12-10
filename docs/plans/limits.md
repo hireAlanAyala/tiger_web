@@ -154,7 +154,9 @@ beside it.
 
 ## Measured 2026-12-09, proposed, not approved
 
-**The response pool's size.** Proposal: 16 buffers (2 MiB).
+**The response pool's size.** Proposal: 16 buffers (2 MiB). Owner,
+2026-12-10: it stays 8 until the server has a deadline on a send; the
+count is decided with that, not before.
 
 How: ReleaseSafe; a scaffolded TypeScript project with a
 `GET /page?size=N` handler, one sidecar, 4 slots; a Go client that
@@ -184,8 +186,7 @@ window and reads 20 KB a second.
   send deadline of its own. A client that keeps reading slowly holds
   it with no bound.
 
-So: 8, today's count (`constants.response_large_buffers_max`, marked
-provisional), covers about 4 slow clients; 16 covers more at 2 MiB; 32
+So: 8, today's count (`constants.response_large_buffers_max`), covers about 4 slow clients; 16 covers more at 2 MiB; 32
 refused nothing with 16 slow clients. Any count can be used up by that
 many stalled clients. Closing that takes a send deadline or a cap per
 client: the owner's decision. Caveats: the slow clients were

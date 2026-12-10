@@ -2,8 +2,8 @@
 //! `http.response_large_max` (128 KiB), allocated once at startup and
 //! lent to the responses whose page is over a connection's own send
 //! buffer (`http.send_buf_max`, 64 KiB). How many is
-//! `constants.response_large_buffers_max` (provisional: it says what is
-//! to be measured).
+//! `constants.response_large_buffers_max`, which says what was measured
+//! and when the count is to be revisited.
 //!
 //! Ownership: a buffer has exactly one holder at a time.
 //!

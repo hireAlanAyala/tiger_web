@@ -70,13 +70,18 @@ comptime {
 /// many responses with a page over a connection's own send buffer can
 /// be in flight at once.
 ///
-/// PROVISIONAL: 8 is not measured. It is to be measured after the pool
-/// is built and proposed to the owner: refusals, throughput and memory
-/// under ordinary, large and mixed traffic, and with slow clients (a
-/// client that reads slowly holds its buffer until its response is
-/// sent). Varied for that by `-Dresponse-large-buffers` (an option of
-/// this repository's build only, as `-Dpipeline-slots` is: a user's
-/// project build takes the default).
+/// Why 8: measured 2026-12-09 (`docs/plans/limits.md`). Fast clients
+/// never hold a buffer long: no large page was refused at any count
+/// from 1 to 32. A client that reads slowly holds its buffer until its
+/// response is sent, and 8 covers about 4 of them mid-page at once;
+/// with 16 slow clients on a 20 ms link 71% of large pages were
+/// refused (43% at 16 buffers, none at 32). No count is safe from that many stalled
+/// clients: what closes it is a deadline on a send, which the server
+/// does not have. The count is to be revisited with that deadline
+/// (owner, 2026-12-10), not before. Varied for measuring by
+/// `-Dresponse-large-buffers` (an option of this repository's build
+/// only, as `-Dpipeline-slots` is: a user's project build takes the
+/// default).
 ///
 /// What a large page gets when all are held: its handle answer is
 /// refused whole when the server reads it, nothing of it applied
