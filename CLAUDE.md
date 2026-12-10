@@ -118,8 +118,8 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 # (install: see the top of src/scripts/gates.sh). --docs: tidy only,
 # accepted for a commit of Markdown files only. A failing gate's output
 # is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
-# check of both projects, tidy, scripts --help, the two shops' schemas
-# the same), ci -- scan (canonical scan + freshness of generated/),
+# check of both projects, tidy, scripts --help), ci -- scan (canonical
+# scan + freshness of generated/),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
 # test-integration, test-project. What CI runs beyond them (npm
 # install, the example's own build, the seeded fuzz run): the top of
@@ -312,9 +312,9 @@ No framework file imports from the app root except via comptime generics (e.g. `
 
 The shop (`examples/ecommerce-zig/`) is the **native Zig reference implementation**. `examples/ecommerce-zig/handlers/*.zig` is its handler set, scanned into `examples/ecommerce-zig/generated/manifest.json` + `examples/ecommerce-zig/generated/project.generated.zig` (operations, statuses, routes, server-side queries, native handler table) by the canonical CI scan. `examples/ecommerce-zig/project.zig` is the shop's root file; `src/app.zig` gives its generated names the framework's types. The shop is compiled as a module of its own, `project` (`project_add` in `build.zig`). Its files name the framework only as `@import("host").tiger_web` (the root file of whichever binary it is compiled into, which declares `tiger_web`), and everything else names the shop only as `@import("project")`. No file of one side imports a file of the other by path: a file cannot be in two modules. The shop's own tests run in a binary of their own (`shop-test`, part of `zig build unit-test`), where the shop is the root module and the server (`src/main.zig`) is the module it is compiled against. It doubles as the reference for benchmarks and simulation tests.
 
-`examples/ecommerce-ts/handlers/*.ts` is a **parallel implementation of the same domain** over the TypeScript sidecar, used to exercise the 1-RT/2-RT SHM dispatch path. It scans via `tiger-web build` into its own `tigerweb/` directory — it does not touch `examples/ecommerce-zig/generated/` — and `tiger-web build` compiles its own server there (`tigerweb/bin/tiger-web`, not committed).
+`examples/ecommerce-ts/` is **the example**: the shop as a user of the framework writes it, in TypeScript over the sidecar. It grows with each feature (every lifecycle lands in the TypeScript SDK first; its three workers exist only there), and it is the end-to-end test of the SDK: `zig build test-project` runs it with the real sidecar, and the sidecar simulation (`test-sidecar`) is compiled from its generated project file. It scans via `tiger-web build` into its own `tigerweb/` directory — it does not touch `examples/ecommerce-zig/generated/` — and `tiger-web build` compiles its own server there (`tigerweb/bin/tiger-web`, not committed).
 
-Both handler sets implement the same operations and render the same HTML shapes. Keep them in sync when adding operations.
+The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, handlers, routes and HTML; the Zig shop holds only what its tests and benchmarks use, so a feature added to the example is not written again in Zig. What must be the same between native and sidecar is the framework's behaviour, and framework tests prove it. See `docs/internal/decision-two-shops.md`.
 
 **Entry & module roots**
 

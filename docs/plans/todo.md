@@ -739,7 +739,9 @@ Found 2026-12-09, putting the limits in (`docs/plans/limits.md`):
   `examples/ecommerce-zig/storage/schema.sql` before it checks the
   generated files, and the TypeScript schema has six worker columns
   the shop's lacks. Fixed 2026-12-10: see "CI on the 2026-12-10 push"
-  below.
+  below. The comparison itself is gone the same day: the two shops'
+  schemas are no longer meant to be the same
+  (`docs/internal/decision-two-shops.md`).
 - [ ] **`cli.zig` has no test** (read): no test block and no test
   binary, so the `.tigerweb` parser is tested only through
   `test-project`.
@@ -865,18 +867,22 @@ Found 2026-12-10, with the failure page (da17a4c,
     fix. Not tested here (no Mac): the next push is the test.
   - [x] `clients` on Linux: the two shops' schemas differed (bf4f105,
     2026-12-05, added six worker columns to the TypeScript one only).
-    Done: the shop's `storage/schema.sql` is the TypeScript one's,
-    byte for byte, at schema version 4 with a migration adding the six
-    columns (the v3 migration, from v2, is dropped: one slot, as
-    `decision-database.md` has it). Nothing in the shop names a
-    column by position; it does not use the new ones.
-  - [x] The gates did not catch the schema. Done: the comparison moved
-    from `ci.zig`'s example section (after `npm install`) to
-    `ci -- smoke`, and the gates run `ci -- smoke`, a new
-    `ci -- scan` (the canonical scan with `--registry-check` and its
-    freshness check, now ordered after the scan), and `bench`. What CI
-    still runs beyond the gates is listed at the top of
-    `src/scripts/gates.sh`.
+    da9cbed made them the same bytes: the six columns in the Zig
+    shop's `storage/schema.sql` too, at schema version 4 (the v3
+    migration displaced). Reversed the same day (owner, 2026-12-10):
+    the two shops no longer share a schema, so the comparison is
+    removed and the Zig shop's `schema.sql` and `project.zig` are back
+    to what they were before da9cbed (version 3 and its migration).
+    The decision: `docs/internal/decision-two-shops.md`; what syncing
+    could have given and never did: "A differential test of the two
+    runtimes on a common core of the shop" below.
+  - [x] The gates did not catch the schema. da9cbed moved the
+    comparison from `ci.zig`'s example section (after `npm install`)
+    to `ci -- smoke`; it is now removed altogether (above). Kept from
+    that fix: the gates run `ci -- smoke`, a new `ci -- scan` (the
+    canonical scan with `--registry-check` and its freshness check,
+    now ordered after the scan), and `bench`. What CI still runs
+    beyond the gates is listed at the top of `src/scripts/gates.sh`.
 - [x] **`devhub` on main fails after 21 minutes: the coverage run of
   the `wal_recovery` fuzzer passes the script's 10-minute limit**
   (run 48514195400). Metrics ran and were uploaded (6 minutes);
@@ -945,6 +951,181 @@ Found 2026-12-10, with the failure page (da17a4c,
     (`MSG.DONTWAIT | MSG.NOSIGNAL`), `wal_recovery_fuzz.zig`
     (`/dev/full`, `std.os.linux.getpid`), `sidecar_limits_test.ts`
     (loads `${arch}-linux` only).
+
+## A differential test of the two runtimes on a common core of the shop
+
+Open, not scheduled: the owner's call. Written 2026-12-10, when the two
+shops stopped sharing a schema (`docs/internal/decision-two-shops.md`).
+Facts below were read from the code that day unless marked otherwise;
+none of this has been built or run.
+
+**What it is.** One seeded sequence of HTTP requests, run through the
+Zig shop (`examples/ecommerce-zig`, native handlers) and through the
+TypeScript shop (`examples/ecommerce-ts`, the real sidecar). Then the
+database rows and the pages of the two are compared. Any difference is
+a defect, in the framework or in one of the two copies. The second
+implementation is the judge, so no expected value is written by hand.
+
+**Why it is worth having.** It is the benefit that keeping the two
+shops in sync could have given and never did: the only check there was
+(a byte comparison of the two `schema.sql` files, eba8a9e to the
+decision above) compared text, not behaviour, and nothing ever ran the
+same requests through both. It would also give the "what does the
+sidecar cost" benchmark a guarantee that both sides do the same work.
+
+**The core, proposed, not decided.** The operations both shops
+implement today (the 24 handler files in each `handlers/` directory,
+the same names in both scans' `manifest.json`):
+
+- Products: `create_product`, `get_product`, `list_products`,
+  `update_product`, `delete_product`, `get_product_inventory`,
+  `transfer_inventory`, `search_products`.
+- Collections: `create_collection`, `get_collection`,
+  `list_collections`, `delete_collection`, `add_collection_member`,
+  `remove_collection_member`.
+- Orders: `create_order`, `get_order`, `list_orders`,
+  `complete_order`, `cancel_order`.
+- Login and session: `request_login_code`, `verify_login_code`,
+  `logout`.
+- Pages: `page_load_dashboard`, `page_load_login`.
+
+Outside the core: the three workers, only in the TypeScript shop
+(`charge_payment`, `send_order_email`, `process_image`), and the
+dispatches of them made by `create_order`, `complete_order` (given an
+email) and `update_product` (given an `image_url`). Both operation
+registries also number `list_items` and `create_item`; they are the
+scaffold template's operations (`templates/ts/src/`), handlers of
+neither shop.
+
+**The boundary rule.** The list of core operations is written in the
+test itself. An operation outside it may exist in one shop only.
+Adding an operation to the core means writing it twice, the same.
+
+**Known differences it would meet on day one.** For each: whether the
+test would have to exclude it, or would correctly report it.
+
+- *The two are not the same shop yet.* Every item in this group is a
+  difference between the copies, which the test would report, and
+  each has to be settled (one copy changed) before its operation can
+  be in the core:
+  - Routes differ for five operations: `add_collection_member` (Zig
+    `POST /collections/:id/products/:sub_id`, TypeScript
+    `POST /collections/:id/members`), `remove_collection_member`
+    (`.../products/:sub_id` against `.../members/:sub_id`),
+    `request_login_code` (`/login/code` against `/login/request`), and
+    the cursor parameter of `list_products`, `list_collections` and
+    `list_orders` (Zig only).
+  - Lists: Zig reads 18 rows (`list_max`) and pages with a cursor;
+    TypeScript reads 50 and has no cursor.
+  - `complete_order`: Zig has an `order_expired` status (an order past
+    its `timeout_at`) and restores inventory; TypeScript has neither
+    (a TODO in its handle).
+  - `cancel_order`: Zig gives the order's items back to inventory;
+    TypeScript only sets the status.
+  - `create_order`: Zig's route refuses more than 20 items
+    (`order_items_max`) or a product listed twice; TypeScript's checks
+    only that `items` is a non-empty array. Zig writes `timeout_at` as
+    now plus 60 seconds; TypeScript writes 0.
+  - Stored values: Zig writes `orders.status` as an integer (1 to 4,
+    `OrderStatus`); TypeScript writes text (`"pending"`,
+    `"cancelled"`, the request's `result`). Zig binds an id as a
+    16-byte BLOB; a sidecar's id parameters are 32 hex characters of
+    TEXT (`server.zig` writes `msg.id` as text for a sidecar's
+    prefetch; the SDK sends a JS string as text). Read, not run: no
+    database of the TypeScript shop was inspected.
+  - Login: Zig's `request_login_code` and `verify_login_code` write
+    nothing (TODOs); TypeScript's write and delete `login_codes`, with
+    `Math.random()` and `Date.now()` in the handle. Those must become
+    the framework's PRNG and clock (`docs/plans/developer-primitives.md`
+    phase 1) before login can be in the core: the test would have to
+    exclude it until then.
+  - Pages: see "pages" below; nearly every success page differs.
+- *The framework's own differences*, which the test would correctly
+  report as defects, or must avoid until they are fixed:
+  - A Zig handler's page is limited to the connection's 64 KiB buffer
+    (no pool), and one past its render buffer (65,152 bytes for a
+    navigation, 65,536 for Datastar) stops the server at the HTML
+    writer's assertion; a sidecar's page up to 130,688 bytes is
+    served. The generator would have to keep pages under 64 KiB
+    (exclude) until this is fixed; past it the test reports a crash,
+    not a difference.
+  - A Zig typed read cuts a text longer than its struct field, with a
+    warning (`read_column`); a sidecar's read of the same value fails
+    the query. The test would report it, correctly, if the generator
+    writes longer text; until it is fixed, generate within the Zig
+    field sizes (exclude).
+  - A Zig query that fails returns null, read as not found; the same
+    failure on the sidecar side gives the failure page. Seen only
+    with storage faults: run without faults (exclude), or with them
+    and it is reported, correctly.
+  - A native prefetch is not held to `queries_max` (16); the Zig
+    `create_order` makes up to 20. Not visible to this test: the
+    TypeScript `create_order` makes one query (`IN (...)`) over two
+    round trips. Neither excluded nor reported.
+  - The schemas differ by the six worker columns of the TypeScript
+    shop (`image_status`, `thumbnail_url`, `image_url` on products;
+    `payment_status`, `charge_id`, `email_status` on orders). Compare
+    the common columns only (exclude).
+
+**What it needs that does not exist.**
+
+- *One seed driving both.* Not today. `fuzz_messages.zig` makes typed
+  `Message`s for the state-machine fuzzer, below HTTP, so it cannot
+  drive a sidecar. `benchmark_load.zig` builds HTTP requests from a
+  seed but only `create_product` and `list_products` (any other op is
+  `unreachable`). The closest generator is the `Fuzzer` in
+  `src/sim.zig` (`zig build test`): seeded, stateful (id pools), HTTP
+  requests for 20 operations of the core, but written into `SimIO`
+  with the Zig shop's paths. It would have to be lifted out, made to
+  emit request bytes only, and given the core's routes once they agree.
+- *Starting the TypeScript shop with the real sidecar.*
+  `src/project_tests.zig` does it (`project_scaffold_example` copies
+  the shop's handlers and schema into a scaffolded project;
+  `ProjectServer.start` runs the CLI's `dev`, `start_built` the built
+  server with `npx tigerweb-sidecar`) over real processes, real TCP
+  and the real clock. So the TypeScript side is not deterministic: a
+  failure can be reported with its seed but not replayed exactly.
+  Starting the Zig shop's server the same way exists too
+  (`src/integration_tests.zig` spawns `zig-out/bin/tiger-web`). A
+  deterministic TypeScript side needs the simulation of
+  `docs/plans/developer-primitives.md`.
+- *Comparing pages.* Not identical bytes, and not close enough to
+  normalise: checked 2026-12-10, operation by operation. Most error
+  pages are the same strings (`Order not found`, `Product not found`,
+  `Version conflict`, `Insufficient inventory`, ...), and
+  `create_product` is the same in both states. Everything else
+  differs in content, not form: success pages (`""` against
+  `<div>Created</div>`, `Added`, `Deleted`, `Transferred`; `Order
+  created — Pending` against `Order created`); list cards (Zig's
+  carry the id, description and a cursor sentinel; TypeScript's do
+  not, and its `list_orders` adds an item count); `get_collection`
+  (a card with name and id against `<div>Collection: name</div>`,
+  and its not-found text without a `div` in Zig); the order status
+  (`Pending` against the stored text); `get_order` (empty in Zig, a
+  TODO); `get_product_inventory` (`inventory: 5` against
+  `<div class="inventory">5</div>`, and its not-found text without a
+  `div` in Zig); the login, logout and dashboard pages.
+  `get_product` is the same for a product without an image. The
+  renders of the core would have to be made the same, which is part
+  of writing it twice.
+- *Comparing rows.* The common columns of each table, read in key
+  order, with the two value encodings above (id BLOB against hex
+  TEXT, order status integer against text) either made the same in
+  the shops or normalised in the comparison. Not built.
+
+**Cost.** Everything in the core is written twice from then on, and
+kept the same.
+
+**Relation to other plans.** `docs/plans/developer-primitives.md`
+(deterministic TypeScript handlers, simulation of the application,
+replay by hash, running a lifecycle function on recorded data) may
+provide the same machinery. Decide this item when that plan's phases
+are ordered.
+
+**History.** eba8a9e (2026-12-05) added the byte comparison of the
+schemas; bf4f105 (2026-12-05) added six columns to the TypeScript one;
+da9cbed (2026-12-10) copied them to the Zig shop; the owner's decision
+of 2026-12-10 removed the comparison and the copy.
 
 ## Tickets
 

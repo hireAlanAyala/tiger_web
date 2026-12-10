@@ -11,7 +11,7 @@
 # The gates, in order (each a `./zig/zig` command):
 #   build ci -- smoke     CI's smoke job: fmt --check, check (the shop),
 #                         check (the TypeScript example's project), tidy,
-#                         scripts --help, the two shops' schemas the same
+#                         scripts --help
 #   build ci -- scan      CI's canonical scan (--registry-check) and the
 #                         freshness of examples/ecommerce-zig/generated/
 #   build unit-test, build bench, build test, build test-sidecar,

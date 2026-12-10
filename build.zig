@@ -1387,18 +1387,6 @@ fn build_ci(
         });
         build_ci_step(b, step_ci, &.{"tidy"});
         build_ci_script(b, step_ci, options.scripts, &.{"--help"}, options.zig_exe);
-        // The TypeScript example is the shop over again, on the same
-        // tables: its schema is a copy, kept byte for byte. Here and not
-        // in `ci.zig`'s example section, which runs only after
-        // `npm install`, so that the gates run it too (the two went
-        // apart on 2026-12-05 and only CI saw it, five days later).
-        const schema_same = b.addSystemCommand(&.{
-            "cmp",
-            "examples/ecommerce-ts/schema.sql",
-            "examples/ecommerce-zig/storage/schema.sql",
-        });
-        schema_same.setName("schema: the two shops' are the same");
-        step_ci.dependOn(&schema_same.step);
     }
 
     if (default or mode == .@"test" or mode == .scan) {
