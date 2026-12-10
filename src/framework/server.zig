@@ -214,8 +214,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (`shm_bus.check_response`, `message_bus` on its length).
         /// Each part is held to its own limit when the server reads
         /// the RESULT (writes, SQL, dispatches, the page), and the
-        /// answer refused whole when one is over; the SDK is to check
-        /// them at the call as well (not yet).
+        /// answer refused whole when one is over; the SDK checks them
+        /// at the call as well (`packages/ts/src/answer.ts`).
         ///
         /// What it costs: these bytes in every pipeline slot (the
         /// slot's `handle_buf`), 1,048,536 at the default 4 slots and
@@ -453,11 +453,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// On the heap, allocated once in `init` and freed in `deinit`:
         /// held by value, the slots would sit on the stack `init`
         /// returns the Server on (and on every test's). A slot is
-        /// 280,960 bytes for the shop and 270,704 for the TypeScript
-        /// example, mostly the sidecar's `handle_buf`
-        /// (`handle_answer_max`, 262,134): 1,123,840 bytes at the
-        /// default 4 slots, and at the largest build
-        /// 32 × 280,960 = 8,990,720 (8.6 MiB), past an 8 MiB stack.
+        /// about 400 KB, nearly all of it the sidecar's two buffers:
+        /// `handle_buf` (`handle_answer_max`, 262,134 bytes) and
+        /// `declarations_buf` (`protocol.declarations_max`, 131,072).
+        /// The rest follows the project's `body_max`. That is about
+        /// 1.6 MB at the default 4 slots and about 12.7 MB at the
+        /// largest build's 32, past an 8 MiB stack.
         /// The slice never moves: a slot's address is stable for the
         /// life of the Server.
         pipeline_slots: []PipelineSlot,
