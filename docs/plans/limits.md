@@ -93,12 +93,26 @@ The developer gets the detail in the log; the page never shows it.
   same request fails the same way. Failures a retry can mend (no
   sidecar, one that died, no answer in time) never come as a flag: the
   server sees them itself. No protocol change was needed.
+- **(b) A protocol violation closes the sidecar's connection.** An
+  answer that does not parse, or is over a limit the SDK refuses at the
+  call with the same constant and comparison, is refused (`failed`)
+  and its process's connection closed, as the response timeout does;
+  the process exits and the supervisor starts another. Requests still
+  waiting on it get `nothing_applied`. No client can cause it: where
+  the SDK lets through what the server refuses, the refusal is
+  `failed` and the sidecar stays. Those gaps:
+  - a dispatch naming no worker: `worker.<name>` takes any name at run
+    time; only the build checks the names it can read;
+  - writes or dispatches from a read: the SDK does not know which
+    operations write;
+  - a Datastar page between its budget (130,672) and a full page's
+    (130,688): the SDK checks only the larger, not knowing which a
+    request is;
+  - a two-trip route body over `body_max`: the SDK checks the same
+    comparison against its build's `bodyMax`, and READY does not check
+    that it is the server's `App.body_max`.
 
 ### Not built
-- **(b) A protocol violation does not kill and restart the sidecar.**
-  The answer is refused and the request answered; the sidecar stays
-  connected. Only the response timeout closes its connection
-  (`decision-sidecar-fault-model.md` says a violation kills it).
 - **(c) A worker completion refused for a limit is still delivered
   three times.** A refused answer ends the slot, and `pipeline_reset`
   hands the result back (`worker_completion_abandoned`), which delivers
@@ -128,7 +142,7 @@ exceptions, 503 and 500, are gone from the code),
 gets for each refusal), and `decision-worker-api.md` (native and
 sidecar give the same answers from the server; a TypeScript `worker`
 call refused by the SDK is (a)). `decision-sidecar-fault-model.md`
-still says a protocol violation kills the sidecar: (b).
+says a violation is answered with SIGKILL; it is a close: (b).
 `decision-send-buffer-size.md` stands: the pool replaces raising every
 connection's buffer, and since 2026-12-09 the decision records the pool
 beside it.

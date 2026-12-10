@@ -821,6 +821,23 @@ Found 2026-12-10, with the failure page (da17a4c,
   `query_all` stops at a step that fails and returns the rows read
   before it, so a failure reads as fewer rows. A handler cannot tell a
   failed read from an empty one, and answers as for missing data.
+- [x] **A protocol violation did not restart the sidecar** (read). Done:
+  the server closes the connection of the process that sent it
+  (`docs/plans/limits.md`, (b)).
+- [ ] **Four refusals the SDK does not make at the call** (read), so
+  they fail their request and keep the sidecar instead of closing it:
+  a dispatch naming no worker (`worker.<name>` takes any name at run
+  time), writes or dispatches from a read (the SDK does not know which
+  operations write), a Datastar page between 130,672 and 130,688 bytes
+  (the SDK checks only a full page's budget), a two-trip route body
+  over `body_max` (READY does not check that the SDK's `bodyMax` is the
+  server's). Each closes once the SDK refuses it at the call with the
+  server's bound: the worker names and which operations write in the
+  generated registry, the request's kind in the CALL, `body_max` in
+  the READY checksum.
+- [ ] **`zig/download.win.ps1` still names only the mirror that was
+  unreachable on 2026-12-10** (`zig/download.sh` and `src/toolchain.zig`
+  fall back to ziglang.org).
 - [x] **CI on the 2026-12-10 push failed in every job at the compiler
   download.** `zig/download.sh` fetched Zig only from the mirror, which
   now redirects to a host that resets the connection; the CLI

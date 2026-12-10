@@ -52,10 +52,21 @@ limit exceeded → SIGKILL the sidecar process using the PID from
 the READY handshake. Not SIGTERM — don't trust a broken process
 to clean up. The hypervisor restarts it from clean state.
 
-Not built (checked 2026-12-10): the server refuses the answer and
-answers the request with the failure page, and the sidecar stays
-connected. Only the response timeout closes its connection
-(`docs/plans/limits.md`, "Not built", (b)).
+Built (2026-12-10), by closing the connection, not by SIGKILL: an
+answer that does not parse, or is over a limit the SDK refuses at the
+call, is refused, its request answered with the failure page (trying
+again will not help), and then the server closes the connection of the
+process that sent it, as the response timeout does. The process exits
+when its control socket closes and the supervisor starts another
+(`supervisor.zig` has no kill; the server knows the process by its
+READY id, not by a pid). Requests still waiting on it get the failure
+page, nothing applied. The condition is that no client can cause a
+close: an answer the SDK lets through is never a violation, so a
+refusal the SDK does not make at the call fails its request and keeps
+the sidecar (the gaps are listed in `docs/plans/limits.md`, (b)). A
+frame that fails its CRC or names no request in flight is not read at
+all: its request waits out the response timeout, which closes the
+connection too. An invalid READY was already refused with a close.
 
 A GC pause does NOT cause a protocol violation. It causes a
 response timeout (separate concern). These have different kill

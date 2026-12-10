@@ -209,8 +209,8 @@ client to try again.
 `route_declined` is valid only in answer to a CALL that asked for
 `route`: `route_prefetch`, or `handle_render` with a route section.
 `rerouted` is valid only in answer to `handle_render` with a route
-section. In answer to anything else the server treats either as a
-failure.
+section. In answer to anything else either breaks the protocol: the
+request fails and the sidecar's connection is closed.
 
 ### QUERY (0x12) — sidecar → server (worker SHM only)
 
@@ -346,6 +346,20 @@ now (no room among the dispatches waiting, no large response buffer
 free).
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
+
+An answer that does not parse, or is over one of these limits, breaks
+the protocol: after its request is answered the server closes the
+sidecar's control socket, the sidecar exits, and its supervisor starts
+another (requests still waiting on it are told nothing was changed,
+please try again). So an adapter must refuse at the call everything
+the server would refuse here. Three refusals do not close the
+connection, because an adapter cannot always see them coming: a
+dispatch naming no worker, writes or dispatches from an operation that
+does not write, and a Datastar request's page between its budget and a
+full page's. The same holds for a route result: one that does not parse
+or whose declarations are over a limit closes the connection; a route
+body over `body_max` does not. So does a `route_declined` or `rerouted`
+answer to a CALL that carried no route.
 
 ### worker_completion CALL args
 

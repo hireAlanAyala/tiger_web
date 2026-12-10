@@ -411,6 +411,8 @@ test "worker: a completion that cannot be delivered is given up after a fixed nu
     // A sidecar that answers the completion with a RESULT the server
     // refuses does so every time. Redelivery is bounded: after
     // `worker_completion_deliveries_max` tries the dispatch is dead.
+    // The answer breaks the protocol, so each try closes the process's
+    // connection, and the next try goes to the process replacing it.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -421,6 +423,10 @@ test "worker: a completion that cannot be delivered is given up after a fixed nu
 
     h.sidecar.handle_result_cut_short = true;
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    for (1..constants.worker_completion_deliveries_max) |_| {
+        h.run_until(TestHarness.sidecar_disconnected);
+        h.sidecar_replace_closed();
+    }
     try std.testing.expect(h.worker_lifecycle_settles());
     try std.testing.expectEqual(
         @as(u32, constants.worker_completion_deliveries_max),

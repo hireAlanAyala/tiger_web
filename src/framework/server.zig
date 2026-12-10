@@ -2019,10 +2019,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .route_prefetch_pending);
             assert(!slot.sidecar.is_mutation);
             assert(!slot.sidecar.route_requested);
-            if (!server.parse_route_prefetch_result_into_slot(slot, data)) {
-                // An answer that does not parse or is over a limit: the
-                // same request gets the same answer.
-                server.cancel_slot(slot, .out_of_dispatch, .failed);
+            if (server.parse_route_prefetch_result_into_slot(slot, data)) |refused| {
+                server.cancel_slot(slot, .out_of_dispatch, refused);
                 return;
             }
             slot.stage = .execute_route_prefetch;
@@ -2052,9 +2050,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "sidecar: rerouted a CALL that carried no route, slot={d} stage={s}",
                     .{ server.slot_index(slot), @tagName(slot.stage) },
                 );
-                // An answer the CALL did not allow: refused, as one that
-                // does not parse is.
-                server.cancel_slot(slot, .out_of_dispatch, .failed);
+                // An answer the CALL did not allow: the SDK sends one
+                // only for a CALL that carried a route.
+                server.cancel_slot(slot, .out_of_dispatch, .violation);
                 return;
             }
             assert(slot.connection != null);
@@ -2085,8 +2083,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The sidecar ran the handler's `route` and it returned null.
         /// That is the handler's answer, not a fault: respond as for a
         /// request no pattern matches. A sidecar that declines a route
-        /// it was never given is faulty: its answer is refused, as one
-        /// that does not parse is (`.failed`).
+        /// it was never given breaks the protocol (`.violation`).
         fn shm_on_route_declined(server: *Server, slot: *PipelineSlot) void {
             const route_requested = switch (slot.stage) {
                 .route_prefetch_pending => true,
@@ -2098,7 +2095,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "sidecar: declined a route it was not given, .{s}",
                     .{@tagName(slot.sidecar.operation)},
                 );
-                server.cancel_slot(slot, .out_of_dispatch, .failed);
+                server.cancel_slot(slot, .out_of_dispatch, .violation);
                 return;
             }
             // A worker completion is never routed.
@@ -3277,20 +3274,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const header_end = parse_combined_header_into_slot(slot, answer) orelse {
                 log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
                     "a status, session action and write count", .{data.len});
-                return .failed;
+                return .violation;
             };
             const writes_end = parse_writes_section_into_slot(slot, answer, header_end) orelse
-                return .failed;
-            const dispatches_end =
-                parse_dispatches_section_into_slot(slot, answer, writes_end) orelse return .failed;
+                return .violation;
+            const dispatches = parse_dispatches_section_into_slot(slot, answer, writes_end);
+            const dispatches_end = dispatches catch |err| return switch (err) {
+                error.Violation => .violation,
+                error.NoSuchWorker => .failed,
+            };
             assert(dispatches_end <= answer.len);
             sidecar.html_offset = dispatches_end;
             sidecar.html_len = @intCast(answer.len - dispatches_end);
 
             // A read operation took no write lock, opened no transaction
             // and gets no WAL entry. Writes or dispatches from one would
-            // be applied outside all three, so the RESULT is refused,
-            // the same way a malformed header is.
+            // be applied outside all three, so the RESULT is refused.
+            // Not a violation: the SDK does not know which operations
+            // write, and does not refuse it at the call.
             if (!sidecar.is_mutation) {
                 const write_count = sidecar.handle_write_count;
                 const dispatch_count = sidecar.handle_dispatch_count;
@@ -3305,7 +3306,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return .failed;
                 }
             }
-            if (!page_fits_response(slot)) return .failed;
+            if (page_refused(slot)) |refused| return refused;
             if (!server.dispatches_have_room(slot)) return .nothing_applied;
             // Last: every check that can refuse the answer has passed,
             // so a buffer taken here is used by the render.
@@ -3313,23 +3314,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return null;
         }
 
-        /// Whether the page of a parsed answer fits the response it is
-        /// for, in a large buffer if not in the connection's own
-        /// (`App.response_body_max(.large, ...)`), with a warning when
-        /// it does not. Checked here, before `.execute_writes`, so a
-        /// page that cannot be sent fails the request with none of its
-        /// writes applied. A worker completion's page is not sent: no
-        /// limit.
-        fn page_fits_response(slot: *const PipelineSlot) bool {
+        /// Null when the page of a parsed answer fits the response it
+        /// is for, in a large buffer if not in the connection's own
+        /// (`App.response_body_max(.large, ...)`); otherwise, with a
+        /// warning, a violation when the SDK refuses the same page
+        /// (`answer.ts`, `handleAnswerEncode`). It checks a full page's
+        /// budget, not knowing whether a request is Datastar's: a
+        /// Datastar page between the two budgets just fails. Checked
+        /// here, before `.execute_writes`, so a page that cannot be
+        /// sent fails the request with none of its writes applied. A
+        /// worker completion's page is not sent: no limit.
+        fn page_refused(slot: *const PipelineSlot) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             const html_len = slot.sidecar.html_len;
             assert(slot.sidecar.html_offset + html_len == slot.sidecar.handle_len);
             const conn = slot.connection orelse {
                 assert(slot.sidecar.worker_completes_op != 0);
-                return true;
+                return null;
             };
             const page_max = App.response_body_max(.large, conn.is_datastar_request);
-            if (html_len <= page_max) return true;
+            if (html_len <= page_max) return null;
             log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
                 "the limit is {d}{s}", .{
                 @tagName(slot.sidecar.operation),
@@ -3337,7 +3341,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 page_max,
                 if (conn.is_datastar_request) " for a Datastar request" else "",
             });
-            return false;
+            const sdk_page_max = comptime App.response_body_max(.large, false);
+            comptime assert(App.response_body_max(.large, true) < sdk_page_max);
+            return if (html_len > sdk_page_max) .violation else .failed;
         }
 
         /// Reserve the buffer the page will be sent from: none for a page
@@ -3352,7 +3358,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.response_large == null);
             const conn = slot.connection orelse return true;
             const html_len = slot.sidecar.html_len;
-            // Pair: `page_fits_response` refused a page over this.
+            // Pair: `page_refused` refused a page over this.
             assert(html_len <= App.response_body_max(.large, conn.is_datastar_request));
             if (html_len <= App.response_body_max(.connection, conn.is_datastar_request)) {
                 return true;
@@ -3522,24 +3528,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Check the dispatch section of an answer, from `start`, and
-        /// record where it is. Returns the offset past it, or null
+        /// record where it is. Returns the offset past it, or an error
         /// (with a warning) when the section is refused: a dispatch is
         /// logged with the request's writes and replayed at every start
         /// until it completes, so one that cannot be read in full or
         /// names no worker must not get that far. The count byte is
         /// required: the protocol always has it, and an answer that
-        /// ends after its writes is cut short.
+        /// ends after its writes is cut short. A name that is no
+        /// worker's is not a violation: the SDK takes any name at the
+        /// call (`worker.ts`), and only the build checks the names it
+        /// can read.
         fn parse_dispatches_section_into_slot(
             slot: *PipelineSlot,
             answer: []const u8,
             start: u32,
-        ) ?u32 {
+        ) error{ Violation, NoSuchWorker }!u32 {
             assert(start <= answer.len);
             const operation = slot.sidecar.operation;
             if (start == answer.len) {
                 log.mark.warn("sidecar: handle RESULT refused: the answer of .{s} ends " ++
                     "before its dispatch count", .{@tagName(operation)});
-                return null;
+                return error.Violation;
             }
             const count = answer[start];
             slot.sidecar.handle_dispatch_count = count;
@@ -3554,7 +3563,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     count,
                     constants.dispatches_per_handle_max,
                 });
-                return null;
+                return error.Violation;
             }
 
             const pd = @import("pending_dispatch.zig");
@@ -3568,7 +3577,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         count,
                         @tagName(operation),
                     });
-                    return null;
+                    return error.Violation;
                 };
                 if (pd.completion_operation(App.Operation, parsed.name) == null) {
                     log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++
@@ -3576,7 +3585,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         @tagName(operation),
                         parsed.name,
                     });
-                    return null;
+                    return error.NoSuchWorker;
                 }
             }
             assert(dpos <= body.len);
@@ -3591,26 +3600,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// body_len, sequence, is_mutation, declarations_buf,
         /// declarations_len},
         /// and updates server mutation watermarks for mutations.
-        /// On failure, leaves slot in a state the caller treats as
-        /// cancellation.
+        /// Null when it is taken; otherwise what the client is told,
+        /// with the slot left for the caller to cancel: a violation
+        /// but for a body over `body_max` (below).
         fn parse_route_prefetch_result_into_slot(
             server: *Server,
             slot: *PipelineSlot,
             data: []const u8,
-        ) bool {
+        ) ?CancelOutcome {
             assert(slot.stage == .route_prefetch_pending);
 
             const protocol = @import("protocol.zig");
             // Operation, id, body length, query count.
-            if (data.len < 2 + 16 + 2 + 1) return false;
+            if (data.len < 2 + 16 + 2 + 1) return .violation;
 
             var pos: usize = 0;
             const operation_value = std.mem.readInt(protocol.OperationValue, data[0..2], .big);
             const op = std.meta.intToEnum(App.Operation, operation_value) catch {
-                return false;
+                return .violation;
             };
             pos += 2;
-            if (op == .root) return false;
+            if (op == .root) return .violation;
 
             slot.sidecar.operation = op;
             var msg = std.mem.zeroes(App.Message);
@@ -3621,19 +3631,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const body_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;
-            if (pos + body_len > data.len) return false;
+            if (pos + body_len > data.len) return .violation;
             assert(pos + body_len <= data.len);
 
             // A body `route` built that does not fit cannot be handed
             // to `handle`; an empty one in its place would be a lie. The
-            // SDK refuses the same at the `route` that returned it.
+            // SDK refuses the same at the `route` that returned it, but
+            // against the limit its build gave it, which READY does not
+            // check is this one: not a violation.
             if (body_len > App.body_max) {
                 log.mark.warn(
                     "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
                         "(body_max)",
                     .{ @tagName(op), body_len, App.body_max },
                 );
-                return false;
+                return .failed;
             }
             if (body_len > 0) {
                 stdx.copy_disjoint(
@@ -3652,7 +3664,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // refused, not cut, when they are over a limit or are not
             // declarations.
             const declarations = data[pos..];
-            if (!declarations_check(op, declarations)) return false;
+            if (!declarations_check(op, declarations)) return .violation;
             const declarations_buf = &slot.sidecar.declarations_buf;
             assert(declarations.len <= declarations_buf.len);
             stdx.copy_disjoint(
@@ -3666,7 +3678,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;
             slot.sidecar.is_mutation = op.is_mutation();
-            return true;
+            return null;
         }
 
         // =============================================================
@@ -4116,6 +4128,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The failure page: nothing was applied, and the request
             /// as it is cannot succeed (`failure_page.Outcome.failed`).
             failed,
+            /// As `failed`, for a sidecar's answer that breaks the
+            /// protocol: it does not parse, or is over a limit the SDK
+            /// refuses at the call, so no correct sidecar sends it,
+            /// whatever its handlers or the client do. The connection
+            /// of its process is closed after the request is answered
+            /// (`docs/internal/decision-sidecar-fault-model.md`).
+            violation,
             /// The failure page: the writes committed and the page could
             /// not be produced (`failure_page.Outcome.saved_not_shown`).
             saved_not_shown,
@@ -4148,6 +4167,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // an idle slot has no work to cancel, so a call here is
             // either a double-cancel or a logic error in the caller.
             assert(slot.stage != .idle);
+            // Taken before the reset clears it. Only a RESULT, read out
+            // of a dispatch, is a violation.
+            const violated: ?u8 =
+                if (outcome == .violation) server.channel_index(slot.channel.?) else null;
+            if (violated != null) {
+                assert(ctx == .out_of_dispatch);
+                log.mark.warn("sidecar: protocol violation by .{s}: closing the connection of " ++
+                    "its process", .{@tagName(slot.sidecar.operation)});
+            }
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     switch (outcome) {
@@ -4157,7 +4185,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             conn.set_response(resp.offset, resp.len);
                         },
                         .nothing_applied => failure_respond(conn, .nothing_applied),
-                        .failed => failure_respond(conn, .failed),
+                        .failed, .violation => failure_respond(conn, .failed),
                         .saved_not_shown => failure_respond(conn, .saved_not_shown),
                     }
                 }
@@ -4165,6 +4193,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Cancel any open tracer spans for this slot.
             server.tracer.cancel_slot(server.slot_index(slot));
             server.pipeline_reset(slot);
+            // Before the drain: no waiting request is given to it.
+            if (violated) |index| server.terminate_sidecar_connection(index);
             switch (ctx) {
                 .in_dispatch => server.commit_dispatch_completed = true,
                 .out_of_dispatch => server.drain_suspended_after_dispatch(),
@@ -4553,13 +4583,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return best;
         }
 
-        /// Terminate a specific sidecar bus connection. on_close will
-        /// fire, clearing the channel's `ready` flag and recovering
-        /// any slots holding it. main.zig detects the disconnect and
-        /// tells the supervisor to restart.
+        /// Terminate a specific sidecar bus connection. Not ready from
+        /// now on, so no new work is given to a process that is going;
+        /// on_close fires (at once or later) and recovers any slots
+        /// holding the channel. The sidecar exits when its control
+        /// socket closes, and its supervisor starts another.
         fn terminate_sidecar_connection(server: *Server, connection_idx: u8) void {
             assert(server.sidecar_bus_wired);
             assert(connection_idx < App.sidecar_count);
+            server.sidecar_channels[connection_idx].ready = false;
             server.sidecar_bus.terminate_connection(connection_idx);
         }
 

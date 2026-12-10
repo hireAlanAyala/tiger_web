@@ -14,7 +14,6 @@ const Server = sidecar_harness.Server;
 const constants = @import("framework/constants.zig");
 const worker_name = sidecar_harness.worker_name;
 const TestHarness = sidecar_harness.TestHarness;
-const FailureOutcome = sidecar_harness.FailureOutcome;
 const Answer = sidecar_harness.Answer;
 const row_email = sidecar_harness.row_email;
 const rows_holding = sidecar_harness.rows_holding;
@@ -50,6 +49,8 @@ test "sidecar: a write that fails rolls the request back and fails it" {
 
     try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+    // The database refused it, not the protocol: the sidecar stays.
+    try std.testing.expect(h.server.sidecar_any_ready());
 
     // The first write was rolled back: its row can still be inserted.
     try std.testing.expect(h.storage.execute(row_new, .{}));
@@ -120,11 +121,16 @@ test "1-RT: the combined CALL carries the request's method and path" {
 /// Send `answer` for a POST and expect it refused with the failure page
 /// for `outcome`, with the warning that names `mark_text`, nothing of it
 /// applied, and the server serving the next request.
+/// Why `expect_answer_refused`'s answer is refused: it breaks the
+/// protocol (the failure page, `.failed`, and the sidecar's connection
+/// closed), or the server lacks room now (`.nothing_applied`).
+const Refusal = enum { violation, nothing_applied };
+
 fn expect_answer_refused(
     h: *TestHarness,
     answer: []const u8,
     comptime mark_text: []const u8,
-    outcome: FailureOutcome,
+    refusal: Refusal,
 ) !void {
     const rows_before = rows_count(h);
     h.sidecar.handle_result_data = answer;
@@ -132,11 +138,18 @@ fn expect_answer_refused(
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try resp.expect_failure(outcome);
+    try resp.expect_failure(switch (refusal) {
+        .violation => .failed,
+        .nothing_applied => .nothing_applied,
+    });
     try std.testing.expectEqual(rows_before, rows_count(h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    // A violation closes the sidecar's connection; what the server
+    // lacks for now does not.
+    try std.testing.expectEqual(refusal == .nothing_applied, h.server.sidecar_any_ready());
 
     h.sidecar.handle_result_data = null;
+    if (refusal == .violation) h.sidecar_replace_closed();
     h.prepare_next_request();
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -182,7 +195,12 @@ test "handle answer: more writes than the limit are refused, the limit is applie
     defer answer_over.deinit();
 
     answer_over.int(u8, 0);
-    try expect_answer_refused(&h, answer_over.data(), "returned {d} writes, the limit is", .failed);
+    try expect_answer_refused(
+        &h,
+        answer_over.data(),
+        "returned {d} writes, the limit is",
+        .violation,
+    );
 
     const at = [_]usize{8} ** protocol.writes_max;
     var answer_at = try answer_with_inserts(at.len, &at);
@@ -208,7 +226,7 @@ test "handle answer: a write cut short is refused, and the server keeps running"
         &h,
         &.{ 0, 0, 0, 1, 0 },
         "write {d} of {d} from .{s} is cut short",
-        .failed,
+        .violation,
     );
 }
 
@@ -224,7 +242,7 @@ test "handle answer: an answer that ends after its writes, with no dispatch coun
     var answer = try answer_with_inserts(code_lens.len, &code_lens);
     defer answer.deinit();
 
-    try expect_answer_refused(&h, answer.data(), "ends before its dispatch count", .failed);
+    try expect_answer_refused(&h, answer.data(), "ends before its dispatch count", .violation);
 }
 
 test "handle answer: SQL over the limit is refused; SQL at the limit is applied" {
@@ -251,7 +269,7 @@ test "handle answer: SQL over the limit is refused; SQL at the limit is applied"
         &h,
         answer_over.data(),
         "has SQL of {d} bytes, the limit is",
-        .failed,
+        .violation,
     );
 
     var answer_at = try Answer.init(1);
@@ -279,7 +297,12 @@ test "handle answer: a write with no SQL is refused" {
 
     answer.write("", &.{});
     answer.int(u8, 0);
-    try expect_answer_refused(&h, answer.data(), "write {d} of {d} from .{s} has no SQL", .failed);
+    try expect_answer_refused(
+        &h,
+        answer.data(),
+        "write {d} of {d} from .{s} has no SQL",
+        .violation,
+    );
 }
 
 /// The most bytes of page a response carries, worked out here and not
@@ -315,7 +338,7 @@ test "handle answer: a page one byte over the large budget is refused with nothi
         &h,
         page_over.data(),
         "the page of .{s} is {d} bytes, the limit",
-        .failed,
+        .violation,
     );
 
     // A Datastar request's page has less room: the event's framing.
@@ -459,7 +482,12 @@ fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     var over = try answer_with_page(emails[2], page_large_max_full + 1);
     defer over.deinit();
 
-    try expect_answer_refused(h, over.data(), "the page of .{s} is {d} bytes, the limit", .failed);
+    try expect_answer_refused(
+        h,
+        over.data(),
+        "the page of .{s} is {d} bytes, the limit",
+        .violation,
+    );
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[2], "code"));
 
     var datastar_over = try answer_with_page(emails[3], page_large_max_datastar + 1);
@@ -858,7 +886,7 @@ test "handle answer: an answer of the full frame is taken or refused by rule, wh
     page.int(u8, 0);
     page.page(Server.handle_answer_max - page.len);
     try std.testing.expectEqual(@as(usize, Server.handle_answer_max), page.len);
-    try expect_answer_refused(&h, page.data(), "the page of .{s} is {d} bytes", .failed);
+    try expect_answer_refused(&h, page.data(), "the page of .{s} is {d} bytes", .violation);
 }
 
 test "2-RT concurrent: two requests succeed" {

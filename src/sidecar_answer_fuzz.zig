@@ -174,10 +174,18 @@ fn route_operation(value: u16) bool {
 /// What the server must do with a RESULT, as its construction says.
 const Verdict = enum {
     accept,
-    /// Refused whole: over a limit or not readable, or the sidecar said
-    /// it failed. The same request would fail again (the failure page,
-    /// `.failed`).
+    /// Refused whole as a protocol violation: not readable, or over a
+    /// limit the SDK refuses at the call. The failure page, `.failed`,
+    /// and the sidecar's connection is closed.
     refuse,
+    /// Refused whole, the sidecar kept: it said it failed, or the answer
+    /// is one the SDK does not refuse at the call (writes from a read, a
+    /// Datastar page between the two budgets, a route body over
+    /// `body_max`). The failure page, `.failed`.
+    refuse_kept,
+    /// Refused whole (`.failed`); whether as a violation depends on
+    /// bytes the construction does not tell.
+    refuse_any,
     /// Refused whole for what the server lacks now (room in the pending
     /// index, a large response buffer): asking again can work (the
     /// failure page, `.nothing_applied`).
@@ -298,8 +306,10 @@ const Weights = struct {
         };
         weights.flag.success = @max(weights.flag.success, 50);
         weights.flag.unreadable = @min(weights.flag.unreadable, 1);
-        weights.answer.valid = @max(weights.answer.valid, 1);
-        weights.route.valid = @max(weights.route.valid, 1);
+        // At 1 in a few hundred, a seed could run 2,000 results with no
+        // answer taken (seed 12, 2026-12-10).
+        weights.answer.valid = @max(weights.answer.valid, 10);
+        weights.route.valid = @max(weights.route.valid, 10);
         return weights;
     }
 };
@@ -435,6 +445,11 @@ const RouteShape = struct {
 const Expect = enum {
     /// The request waits for a RESULT that decides its response.
     pending,
+    /// As `pending`, but the sidecar was closed meanwhile: a response
+    /// before a RESULT is the failure page, `.nothing_applied` (the
+    /// request was given to the process that went, or found none). It
+    /// may instead reach the process that replaces it.
+    pending_or_nothing_applied,
     page,
     /// The failure page, `.failed`: its answer was refused.
     refused,
@@ -484,6 +499,7 @@ const Stats = struct {
     completions_accepted: u64 = 0,
     pages_large: u64 = 0,
     timeouts: u64 = 0,
+    violations: u64 = 0,
 };
 
 const Env = struct {
@@ -541,11 +557,13 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
-        "completions={d} completions_accepted={d} pages_large={d} timeouts={d}", .{
+        "completions={d} completions_accepted={d} pages_large={d} timeouts={d} " ++
+        "violations={d}", .{
         env.stats.requests,             env.stats.results,         env.stats.accepted,
         env.stats.refused,              env.stats.failed,          env.stats.unmapped,
         env.stats.either_accepted,      env.stats.routes_accepted, env.stats.completions,
         env.stats.completions_accepted, env.stats.pages_large,     env.stats.timeouts,
+        env.stats.violations,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 500) {
@@ -691,7 +709,8 @@ fn sidecar_connect(env: *Env) void {
 }
 
 /// The server closed the sidecar's connection (it waited out a RESULT
-/// it could not read): the process is gone, and another starts.
+/// it could not read, or one broke the protocol): the process is gone,
+/// and another starts.
 fn sidecar_ensure(env: *Env) void {
     if (env.server.sidecar_any_ready()) return;
     if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
@@ -707,6 +726,9 @@ fn sidecar_ensure(env: *Env) void {
 // =====================================================================
 
 fn step(env: *Env) void {
+    // First: a violation answered in the last step closed the sidecar,
+    // and a request sent before another starts would find none.
+    sidecar_ensure(env);
     if (!env.request.active) request_start(env);
     tick(env);
     sidecar_ensure(env);
@@ -862,6 +884,8 @@ const Call = struct {
 };
 
 fn call_next(env: *Env) ?Call {
+    // A process whose connection the server closed answers nothing more.
+    if (!env.server.sidecar_any_ready()) return null;
     const region = env.server.shm_bus.region orelse return null;
     for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
         const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
@@ -1033,7 +1057,7 @@ fn handle_render_answer(env: *Env, call: Call) void {
             data = env.answer[0..record.len];
         },
         .failure => {
-            answered.verdict = .refuse;
+            answered.verdict = .refuse_kept;
             data = noise_make(env);
         },
         .unreadable => data = noise_make(env),
@@ -1065,7 +1089,7 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
             data = env.answer[0..record.len];
         },
         .failure => {
-            answered.verdict = .refuse;
+            answered.verdict = .refuse_kept;
             data = noise_make(env);
         },
         .rerouted, .unreadable => data = noise_make(env),
@@ -1098,6 +1122,9 @@ fn completion_answer(env: *Env, call: Call) void {
         },
     };
     var data: []const u8 = &.{};
+    // The failure flag is not a violation; the others are, to a CALL
+    // that carried no route.
+    if (flag == .failure) answered.verdict = .refuse_kept;
     if (flag == .success) {
         const record = handle_make(env, .{
             .mutation = @as(App.Operation, @enumFromInt(operation)).is_mutation(),
@@ -1213,11 +1240,45 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
 
     const after = snapshot(env);
     const entry = entry_appended(env, before, after);
-    if (answered.route != null) return route_checked(env, answered, before, after, entry);
-    if (answered.completes != null) {
-        return completion_checked(env, answered, data, before, after, entry);
+    if (answered.route != null) {
+        route_checked(env, answered, before, after, entry);
+    } else if (answered.completes != null) {
+        completion_checked(env, answered, data, before, after, entry);
+    } else {
+        handle_checked(env, answered, data, before, after, entry);
     }
-    handle_checked(env, answered, data, before, after, entry);
+    close_check(env, answered.verdict);
+}
+
+/// A violation closes the sidecar's connection, and nothing else here
+/// does. A request still undecided then (not the one that violated,
+/// which was answered) ends with nothing applied, or, not yet given to
+/// the process that went, is served by the next.
+fn close_check(env: *Env, verdict: Verdict) void {
+    const closed = !env.server.sidecar_any_ready();
+    switch (verdict) {
+        .refuse => assert(closed),
+        .refuse_any, .either => {},
+        .accept, .refuse_kept, .nothing_applied, .fail, .unmapped => assert(!closed),
+    }
+    if (!closed) return;
+    env.stats.violations += 1;
+    if (!env.request.active) return;
+    switch (env.request.expect) {
+        .pending => request_expect(env, .pending_or_nothing_applied),
+        // Its route result was taken: its slot waits on the process
+        // that is going, and is cancelled with it.
+        .either_route => if (request_in_pipeline(env)) request_expect(env, .nothing_applied),
+        else => {},
+    }
+}
+
+/// The request's connection is in the pipeline: not yet answered.
+fn request_in_pipeline(env: *Env) bool {
+    for (env.server.connections) |*connection| {
+        if (connection.fd == env.io.clients[http_client].fd) return connection.state == .ready;
+    }
+    return false;
 }
 
 fn request_expect(env: *Env, expect: Expect) void {
@@ -1247,14 +1308,14 @@ fn route_checked(
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
             env.request.saved_len = record.len;
         },
-        .refuse => request_expect(env, .refused),
+        .refuse, .refuse_kept => request_expect(env, .refused),
         .either => {
             request_expect(env, .either_route);
             env.request.route_follows = true;
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
             env.request.saved_len = record.len;
         },
-        .nothing_applied, .fail, .unmapped => unreachable,
+        .refuse_any, .nothing_applied, .fail, .unmapped => unreachable,
     }
 }
 
@@ -1296,10 +1357,10 @@ fn handle_checked(
             }
             request_expect(env, .page);
         },
-        .refuse, .nothing_applied, .unmapped => {
+        .refuse, .refuse_kept, .refuse_any, .nothing_applied, .unmapped => {
             nothing_changed(before, after, entry);
             request_expect(env, switch (answered.verdict) {
-                .refuse => .refused,
+                .refuse, .refuse_kept, .refuse_any => .refused,
                 .nothing_applied => .nothing_applied,
                 .unmapped => .unmapped,
                 else => unreachable,
@@ -1431,7 +1492,9 @@ fn completion_checked(
             assert(after.pending + 1 == before.pending + record.dispatch_count);
             env.stats.completions_accepted += 1;
         },
-        .refuse, .nothing_applied, .unmapped => if (!dead) nothing_changed(before, after, entry),
+        .refuse, .refuse_kept, .refuse_any, .nothing_applied, .unmapped => {
+            if (!dead) nothing_changed(before, after, entry);
+        },
         // A write of the completion failed: rolled back, and the
         // dispatch ends dead.
         .fail => assert(dead),
@@ -1465,6 +1528,10 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
             "sidecar answer fuzz: a response ({d}) before the RESULT that decides it",
             .{response.status_code},
         ),
+        .pending_or_nothing_applied => {
+            failure_check(env, response, .nothing_applied);
+            env.stats.refused += 1;
+        },
         .page => {
             assert(response.status_code == 200);
             assert(response.failure() == null);
@@ -1724,9 +1791,10 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
     }
     if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
-    if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0)) return .refuse;
+    if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0)) return .refuse_kept;
     if (context.datastar) |datastar| {
-        if (page_len > page_max(.large, datastar)) return .refuse;
+        if (page_len > page_max(.large, false)) return .refuse;
+        if (page_len > page_max(.large, datastar)) return .refuse_kept;
     }
     if (shape.dispatches > context.dispatch_room) return .nothing_applied;
     if (context.datastar) |datastar| {
@@ -1959,7 +2027,7 @@ fn handle_field_mutate(
             buf[at] = value;
             if (value == record.write_count) return record.verdict;
             if (value > protocol.writes_max) return .refuse;
-            if (!context.mutation and value > 0) return .refuse;
+            if (!context.mutation and value > 0) return .refuse_any;
             return .either;
         },
         .sql_len => {
@@ -2014,7 +2082,7 @@ fn handle_dispatch_mutate(
             buf[at] = value;
             if (value == record.dispatch_count) return record.verdict;
             if (value > constants.dispatches_per_handle_max) return .refuse;
-            if (!context.mutation and value > 0) return .refuse;
+            if (!context.mutation and value > 0) return .refuse_any;
             return .either;
         },
         .name_len => {
@@ -2159,7 +2227,7 @@ fn route_shape_declarations(shape_in: RouteShape, over: bool) RouteShape {
 /// declarations `declarations_len` bytes.
 fn route_verdict(shape: RouteShape, declarations_len: u32) Verdict {
     if (shape.no_query_count) return .refuse;
-    if (shape.body_len > App.body_max) return .refuse;
+    if (shape.body_len > App.body_max) return .refuse_kept;
     if (declarations_len > protocol.declarations_max) return .refuse;
     if (shape.queries > protocol.queries_max) return .refuse;
     if (shape.sql_len_index != null) {
@@ -2331,7 +2399,7 @@ fn route_field_mutate(
             std.mem.writeInt(u16, buf[18..20], value, .big);
             if (value == record.body_len) return .accept;
             if (route_body_at + @as(u32, value) > len) return .refuse;
-            if (value > App.body_max) return .refuse;
+            if (value > App.body_max) return .refuse_kept;
             return .either;
         },
         .query_count => {

@@ -1307,6 +1307,18 @@ pub const TestHarness = struct {
         return true;
     }
 
+    /// The server closed the primary sidecar's connection for an
+    /// answer that broke the protocol: the process exits when its
+    /// control socket closes, and its supervisor starts another.
+    pub fn sidecar_replace_closed(h: *TestHarness) void {
+        assert(!h.server.sidecar_channels[0].ready);
+        if (h.io.clients[sidecar_slot].connected) h.io.disconnect_client(sidecar_slot);
+        h.sidecar.enabled = false;
+        h.run_server_until(TestHarness.primary_closed);
+        h.sidecar.restart_as_new_process();
+        h.connect_sidecar();
+    }
+
     /// The primary sidecar process ends and another takes its place.
     pub fn sidecar_replace(h: *TestHarness) void {
         h.sidecar.disconnect();
@@ -1559,8 +1571,9 @@ pub const Declarations = struct {
 /// The sim sidecar answers the next route_prefetch CALL with
 /// `declarations`: refused at the RESULT (the failure page, `.failed`:
 /// declarations over a limit or that do not parse) with the warning that
-/// names `mark_text`, the one CALL was route_prefetch, and the next
-/// request is served.
+/// names `mark_text`, the one CALL was route_prefetch. It broke the
+/// protocol: the sidecar's connection is closed, and the next request
+/// is served by the process that replaces it.
 pub fn expect_declarations_refused(
     h: *TestHarness,
     declarations: []const u8,
@@ -1575,8 +1588,10 @@ pub fn expect_declarations_refused(
     try resp.expect_failure(.failed);
     try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    try std.testing.expect(!h.server.sidecar_any_ready());
 
     h.sidecar.route_declarations = null;
+    h.sidecar_replace_closed();
     h.prepare_next_request();
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const next = h.wait_response() orelse return error.TestUnexpectedResult;

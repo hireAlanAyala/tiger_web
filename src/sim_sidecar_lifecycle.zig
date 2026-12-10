@@ -456,6 +456,9 @@ test "sidecar: a read operation that returns a write is refused" {
     // and no page is made up in its place: the answer is refused.
     try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+    // The SDK does not know which operations write: not a violation,
+    // and the sidecar stays connected.
+    try std.testing.expect(h.server.sidecar_any_ready());
 
     // The write was not applied: the row is still there, so inserting
     // its primary key again fails.
@@ -1226,4 +1229,57 @@ test "worker: a failed worker still runs its completion handler" {
     h.connect_http();
 
     try h.run_worker_lifecycle(.failure, "card declined");
+}
+
+// =====================================================================
+// An answer that breaks the protocol closes its process's connection
+// (`docs/internal/decision-sidecar-fault-model.md`).
+// =====================================================================
+
+fn read_and_two_trips_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .handle_pending) == 1 and
+        slots_in_stage(h, .route_prefetch_pending) == 1;
+}
+
+test "sidecar: a violation fails its request, ends the others, the next process serves" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    // A read on one trip, and a request on two, both waiting on the
+    // one process.
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"q\":\"anything\"}");
+    h.run_server_until(read_and_two_trips_pending);
+
+    // The sidecar answers the read alone, with a RESULT too short to
+    // hold a status, and nothing more.
+    const region = h.server.shm_bus.region.?;
+    for (h.server.pipeline_slots, 0..) |*slot, index| {
+        if (slot.stage != .route_prefetch_pending) continue;
+        const seq = @atomicLoad(u32, &region.slots[index].header.server_seq, .acquire);
+        h.sidecar.last_seen_server_seq[index] = seq;
+    }
+    h.sidecar.handle_result_cut_short = true;
+    const mark = marks.check("sidecar: protocol violation by .");
+    h.sidecar.tick();
+    h.sidecar.enabled = false;
+    h.sidecar.handle_result_cut_short = false;
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resps.a.expect_failure(.failed);
+    try resps.b.expect_failure(.nothing_applied);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expect(!h.server.sidecar_any_ready());
+    try std.testing.expect(h.primary_closed());
+
+    h.sidecar_replace_closed();
+    h.prepare_next_request();
+    h.inject_post();
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try next.expect_ok();
 }

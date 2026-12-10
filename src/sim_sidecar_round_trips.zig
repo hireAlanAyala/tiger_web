@@ -238,6 +238,8 @@ fn expect_failure_flag_failed(h: *TestHarness, calls: u32, datastar: bool) !void
     }
     try std.testing.expectEqual(calls, h.sidecar.calls_processed);
     for (h.server.pipeline_slots) |*slot| try std.testing.expect(slot.stage == .idle);
+    // Not a violation: the sidecar stays connected.
+    try std.testing.expect(h.server.sidecar_any_ready());
 }
 
 test "sidecar: failure flag to a one-trip handle_render → failed" {
@@ -664,6 +666,9 @@ test "body limits: a two-trip route body of body_max is served, one more is refu
     try refused.expect_failure(.failed);
     try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    // The SDK's limit is its build's, which READY does not check is
+    // this one: not a violation, and the sidecar stays connected.
+    try std.testing.expect(h.server.sidecar_any_ready());
 }
 
 test "2-RT: a declared parameter that runs past the RESULT is refused" {
@@ -684,8 +689,10 @@ test "2-RT: a declared parameter that runs past the RESULT is refused" {
     try mark.expect_hit();
     try resp.expect_failure(.failed);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expect(!h.server.sidecar_any_ready());
 
     h.sidecar.route_query_param_cut = false;
+    h.sidecar_replace_closed();
     h.prepare_next_request();
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -715,6 +722,8 @@ test "2-RT: a prefetch query that fails fails the request" {
     // The one CALL was route_prefetch; no handle_render followed.
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    // The database refused it, not the protocol: the sidecar stays.
+    try std.testing.expect(h.server.sidecar_any_ready());
 
     // A query that runs is served, rows and all.
     h.sidecar.route_query_sql = "SELECT email FROM login_codes";
@@ -774,8 +783,11 @@ test "sidecar: a handle RESULT cut short is refused → failed" {
 
     try resp.expect_failure(.failed);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    // No correct sidecar sends it: its connection is closed.
+    try std.testing.expect(!h.server.sidecar_any_ready());
 
     h.sidecar.handle_result_cut_short = false;
+    h.sidecar_replace_closed();
     h.prepare_next_request();
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
