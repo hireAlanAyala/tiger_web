@@ -32,6 +32,8 @@ const time_mod = @import("framework/time.zig");
 const init_time = time_mod.init_time;
 const auth = @import("framework/auth.zig");
 const SimIO = @import("sim_io.zig").SimIO;
+const build_wire_frame = @import("sim_io.zig").build_wire_frame;
+const build_wire_frame_into = @import("sim_io.zig").build_wire_frame_into;
 const shm_layout = @import("framework/shm_layout.zig");
 const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
@@ -866,36 +868,6 @@ const SimSidecar = struct {
         return pos;
     }
 };
-
-// =====================================================================
-// CRC wire frame helpers
-// =====================================================================
-
-fn build_wire_frame_into(buf: []u8, payload: []const u8) usize {
-    const len: u32 = @intCast(payload.len);
-    const total = 8 + payload.len;
-    assert(total <= buf.len);
-
-    std.mem.writeInt(u32, buf[0..4], len, .big);
-    stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
-
-    // CRC pre-image is the LE-encoded length followed by payload, matching
-    // `shm_layout.crc_frame` and the TS sidecar's `shm_layout.crcFrame`.
-    // The wire format keeps the length BE; only the CRC pre-image is LE.
-    var len_le_bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_le_bytes, len, .little);
-    var crc = Crc32.init();
-    crc.update(&len_le_bytes);
-    crc.update(buf[8..][0..payload.len]);
-    std.mem.writeInt(u32, buf[4..8], crc.final(), .little);
-
-    return total;
-}
-
-fn build_wire_frame(buf: []u8, payload: []const u8) []const u8 {
-    const total = build_wire_frame_into(buf, payload);
-    return buf[0..total];
-}
 
 test "project: the server under test is a TypeScript project's" {
     // Nothing forces a request to the sidecar: but for one operation

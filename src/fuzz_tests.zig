@@ -42,7 +42,17 @@ pub const std_options: std.Options = .{
 // some seeds (tests CI failure handling), smoke is the aggregate runner.
 const fuzzer_registry = @import("fuzzers.zig");
 
-const Fuzzers = .{
+/// Which binary this is (`build_fuzz` in `build.zig`): `tiger-fuzz`,
+/// compiled with the shop, or `tiger-fuzz-sidecar`, compiled with the
+/// sidecar simulation's project. Only the fuzzers of the one compiled
+/// are imported: the others are written against the other project.
+const sidecar = @import("fuzz_options").sidecar;
+
+const Fuzzers = if (sidecar) .{
+    .sidecar_answer = @import("sidecar_answer_fuzz.zig"),
+    // Quickly run all fuzzers as a smoke test
+    .smoke = {},
+} else .{
     .state_machine = @import("fuzz.zig"),
     .replay = @import("replay_fuzz.zig"),
     .wal_recovery = @import("wal_recovery_fuzz.zig"),
@@ -57,15 +67,41 @@ const Fuzzers = .{
     .smoke = {},
 };
 
-// Comptime: every name in `fuzzers.zig` must have a matching field
-// here. Catches drift if `fuzzers.zig` adds a new entry without the
-// `@import` line above (would otherwise compile-fail later in main_smoke).
+/// The events each fuzzer runs in smoke mode, under ten seconds each.
+const smoke_events_max = .{
+    .state_machine = 10_000,
+    .replay = 5_000,
+    .wal_recovery = 1_000,
+    .message_bus = 10_000,
+    .row_format = 10_000,
+    .worker_dispatch = 10_000,
+    .codec = 10_000,
+    .render = 10_000,
+    .sidecar_answer = 5_000,
+};
+
+// Comptime: every name of this binary in `fuzzers.zig` must have a
+// matching field here, and every field a name: catches drift if
+// `fuzzers.zig` adds a new entry without the `@import` line above, or
+// the other way round. Every fuzzer has a smoke event count.
 comptime {
-    for (fuzzer_registry.names) |name| {
+    const names = if (sidecar) fuzzer_registry.names_sidecar else fuzzer_registry.names;
+    for (names) |name| {
         if (!@hasField(@TypeOf(Fuzzers), name)) {
             @compileError("fuzzers.zig lists '" ++ name ++
                 "' but fuzz_tests.zig:Fuzzers has no matching @import");
         }
+        if (!@hasField(@TypeOf(smoke_events_max), name)) {
+            @compileError("fuzz_tests.zig: no smoke event count for '" ++ name ++ "'");
+        }
+    }
+    outer: for (std.meta.fieldNames(@TypeOf(Fuzzers))) |field| {
+        if (std.mem.eql(u8, field, "canary") or std.mem.eql(u8, field, "smoke")) continue;
+        for (names) |name| {
+            if (std.mem.eql(u8, field, name)) continue :outer;
+        }
+        @compileError("fuzz_tests.zig:Fuzzers has '" ++ field ++
+            "' but fuzzers.zig does not list it for this binary");
     }
 }
 
@@ -132,18 +168,10 @@ pub fn main() !void {
 fn main_smoke(gpa: std.mem.Allocator) !void {
     var timer_all = try std.time.Timer.start();
     inline for (comptime std.enums.values(FuzzersEnum)) |fuzzer| {
-        const events_max: ?usize = switch (fuzzer) {
-            .smoke => continue,
-            .canary => continue,
-            .state_machine => 10_000,
-            .replay => 5_000,
-            .wal_recovery => 1_000,
-            .message_bus => 10_000,
-            .row_format => 10_000,
-            .worker_dispatch => 10_000,
-            .codec => 10_000,
-            .render => 10_000,
-        };
+        const name = @tagName(fuzzer);
+        if (comptime std.mem.eql(u8, name, "smoke")) continue;
+        if (comptime std.mem.eql(u8, name, "canary")) continue;
+        const events_max: ?usize = @field(smoke_events_max, name);
 
         var timer_single = try std.time.Timer.start();
         try @field(Fuzzers, @tagName(fuzzer)).main(gpa, .{
@@ -170,17 +198,18 @@ fn main_single(gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
     var timer = try std.time.Timer.start();
     switch (cli_args.fuzzer) {
         .smoke => unreachable,
-        .canary => {
+        inline else => |fuzzer| if (comptime std.mem.eql(u8, @tagName(fuzzer), "canary")) {
             // Intentionally fails ~1% of seeds. Tests fuzzing infrastructure
             // (CI failure handling, seed reporting). Matches TB's canary.
             if (seed % 100 == 0) {
                 std.process.exit(1);
             }
+        } else {
+            try @field(Fuzzers, @tagName(fuzzer)).main(gpa, .{
+                .seed = seed,
+                .events_max = cli_args.events_max,
+            });
         },
-        inline else => |fuzzer| try @field(Fuzzers, @tagName(fuzzer)).main(gpa, .{
-            .seed = seed,
-            .events_max = cli_args.events_max,
-        }),
     }
     log.info("done in {}", .{std.fmt.fmtDuration(timer.lap())});
 }

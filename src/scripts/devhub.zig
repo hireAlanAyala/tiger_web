@@ -624,6 +624,15 @@ fn devhub_coverage(shell: *Shell) !void {
             .{ .kcov = kcov },
         );
     }
+    // The fuzzers of the sidecar's project (`tiger-fuzz-sidecar`, also
+    // installed by `build install`). Each event is a request through
+    // the whole server: fewer of them.
+    inline for (fuzzer_registry.names_sidecar) |name| {
+        try shell.exec(
+            "{kcov} ./zig-out/bin/tiger-fuzz-sidecar --events-max=10000 " ++ name ++ " 92",
+            .{ .kcov = kcov },
+        );
+    }
 
     var coverage_dir = try shell.cwd.openDir("./coverage", .{ .iterate = true });
     defer coverage_dir.close();

@@ -767,3 +767,32 @@ pub fn format_u32(buf: *[10]u8, val: u32) []const u8 {
     }
     return buf[pos..10];
 }
+
+/// A frame as a sidecar sends it over its control socket (READY):
+/// `[len: u32 BE][crc: u32 LE][payload]`, the CRC over the length in
+/// little endian and the payload (`shm_layout.crc_frame`, the TS
+/// sidecar's `shm_layout.crcFrame`). The wire length stays big endian:
+/// only the CRC pre-image is little endian. Returns the bytes written.
+/// Shared by the simulations that play a sidecar.
+pub fn build_wire_frame_into(buf: []u8, payload: []const u8) usize {
+    const len: u32 = @intCast(payload.len);
+    const total = 8 + payload.len;
+    assert(total <= buf.len);
+
+    std.mem.writeInt(u32, buf[0..4], len, .big);
+    stdx.copy_disjoint(.exact, u8, buf[8..][0..payload.len], payload);
+
+    var len_le_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le_bytes, len, .little);
+    var crc = std.hash.crc.Crc32.init();
+    crc.update(&len_le_bytes);
+    crc.update(buf[8..][0..payload.len]);
+    std.mem.writeInt(u32, buf[4..8], crc.final(), .little);
+
+    return total;
+}
+
+pub fn build_wire_frame(buf: []u8, payload: []const u8) []const u8 {
+    const total = build_wire_frame_into(buf, payload);
+    return buf[0..total];
+}

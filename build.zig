@@ -308,6 +308,10 @@ pub fn build(b: *std.Build) void {
         .test_sidecar = b.step("test-sidecar", "Run sidecar simulation tests"),
         .fuzz = b.step("fuzz", "Run fuzz tests"),
         .fuzz_build = b.step("fuzz:build", "Build fuzz test binary"),
+        .fuzz_sidecar_build = b.step(
+            "fuzz-sidecar:build",
+            "Build the fuzz binary of the sidecar's project (tiger-fuzz-sidecar)",
+        ),
         .cli = b.step("cli", "Run the tiger-web CLI (new, build, dev)"),
         .scripts = b.step("scripts", "Run automation scripts"),
         .scan = b.step("scan", "Scan handlers for annotation and status exhaustiveness"),
@@ -376,12 +380,14 @@ pub fn build(b: *std.Build) void {
             .install = steps.install,
             .fuzz = steps.fuzz,
             .fuzz_build = steps.fuzz_build,
+            .fuzz_sidecar_build = steps.fuzz_sidecar_build,
         },
         .{
             .target = target,
             .optimize = optimize,
             .stdx_module = stdx_module,
             .build_options = main_options,
+            .sidecar_build_options = sidecar_sim_options,
             .print_exe = print_exe,
         },
     );
@@ -667,21 +673,7 @@ fn build_sidecar_sim(
         .target = options.target,
         .optimize = options.optimize,
     });
-    sidecar_sim.root_module.addImport("stdx", options.stdx_module);
-    // The example's generated file is a named import of the project's
-    // root, which is in `src/` and cannot reach it by path.
-    const sidecar_sim_project = b.createModule(.{
-        .root_source_file = b.path("src/sim_sidecar_project.zig"),
-    });
-    sidecar_sim_project.addImport("stdx", options.stdx_module);
-    sidecar_sim_project.addImport("host", sidecar_sim.root_module);
-    sidecar_sim_project.addAnonymousImport("project_generated", .{
-        .root_source_file = b.path("examples/ecommerce-ts/tigerweb/project.generated.zig"),
-    });
-    sidecar_sim.root_module.addImport("project", sidecar_sim_project);
-    sidecar_sim.root_module.addAnonymousImport("project_schema", .{
-        .root_source_file = b.path("examples/ecommerce-ts/schema.sql"),
-    });
+    sidecar_sim_project_add(b, sidecar_sim, options.stdx_module);
     sidecar_sim.root_module.addOptions("build_options", options.build_options);
     link_sqlite(sidecar_sim);
     const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
@@ -689,22 +681,62 @@ fn build_sidecar_sim(
     steps.test_sidecar.dependOn(&run_sidecar_sim.step);
 }
 
-/// `tiger-fuzz` binary + populates `fuzz` and `fuzz:build` steps.
-/// `fuzz:build` (used by CFO) prints the executable path so CFO can
-/// spawn the binary directly, separating build time from fuzzer
-/// runtime.
+/// Give a binary the sidecar simulation's project
+/// (`src/sim_sidecar_project.zig`, the TypeScript example's) and that
+/// example's schema, which the binary applies to its own databases.
+/// For the sidecar simulation and for the fuzz binary whose fuzzers
+/// drive a server that sends its requests to a sidecar.
+fn sidecar_sim_project_add(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    stdx_module: *std.Build.Module,
+) void {
+    compile.root_module.addImport("stdx", stdx_module);
+    // The example's generated file is a named import of the project's
+    // root, which is in `src/` and cannot reach it by path.
+    const project = b.createModule(.{
+        .root_source_file = b.path("src/sim_sidecar_project.zig"),
+    });
+    project.addImport("stdx", stdx_module);
+    project.addImport("host", compile.root_module);
+    project.addAnonymousImport("project_generated", .{
+        .root_source_file = b.path("examples/ecommerce-ts/tigerweb/project.generated.zig"),
+    });
+    compile.root_module.addImport("project", project);
+    compile.root_module.addAnonymousImport("project_schema", .{
+        .root_source_file = b.path("examples/ecommerce-ts/schema.sql"),
+    });
+}
+
+/// The fuzz binaries + populates `fuzz`, `fuzz:build` and
+/// `fuzz-sidecar:build`. Two binaries from one dispatcher
+/// (`src/fuzz_tests.zig`), because a binary has one project:
+///   - `tiger-fuzz`: the shop's (`fuzzers.names`);
+///   - `tiger-fuzz-sidecar`: the sidecar simulation's, the TypeScript
+///     example's (`fuzzers.names_sidecar`). Its requests go to a
+///     sidecar, which the shop's never do: a fuzzer of what the server
+///     does with a sidecar's answers needs this server. As TigerBeetle
+///     builds its VOPR against another state machine
+///     (`-Dvopr-state-machine`).
+/// `zig build fuzz -- <fuzzer> [seed]` runs the binary that holds the
+/// fuzzer; `zig build fuzz -- smoke` runs both, one after the other.
+/// `fuzz:build` and `fuzz-sidecar:build` (used by CFO) print the
+/// executable's path so CFO can spawn it directly, separating build
+/// time from fuzzer runtime.
 fn build_fuzz(
     b: *std.Build,
     steps: struct {
         install: *std.Build.Step,
         fuzz: *std.Build.Step,
         fuzz_build: *std.Build.Step,
+        fuzz_sidecar_build: *std.Build.Step,
     },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
         stdx_module: *std.Build.Module,
         build_options: *std.Build.Step.Options,
+        sidecar_build_options: *std.Build.Step.Options,
         print_exe: bool,
     },
 ) void {
@@ -719,15 +751,65 @@ fn build_fuzz(
     fuzz_exe.root_module.addImport("stdx", options.stdx_module);
     project_add(b, fuzz_exe, options.stdx_module);
     fuzz_exe.root_module.addOptions("build_options", options.build_options);
+    fuzz_exe.root_module.addOptions("fuzz_options", fuzz_options_for(b, false));
     link_sqlite(fuzz_exe);
     steps.install.dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
 
-    const fuzz_cmd = b.addRunArtifact(fuzz_exe);
-    fuzz_cmd.step.dependOn(steps.install);
-    if (b.args) |args| fuzz_cmd.addArgs(args);
-    steps.fuzz.dependOn(&fuzz_cmd.step);
+    const fuzz_sidecar_exe = b.addExecutable(.{
+        .name = "tiger-fuzz-sidecar",
+        .root_source_file = b.path("src/fuzz_tests.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    sidecar_sim_project_add(b, fuzz_sidecar_exe, options.stdx_module);
+    fuzz_sidecar_exe.root_module.addOptions("build_options", options.sidecar_build_options);
+    fuzz_sidecar_exe.root_module.addOptions("fuzz_options", fuzz_options_for(b, true));
+    link_sqlite(fuzz_sidecar_exe);
+    steps.install.dependOn(&b.addInstallArtifact(fuzz_sidecar_exe, .{}).step);
+
+    const binaries = fuzz_binaries_for(b.args);
+    var fuzz_cmd_previous: ?*std.Build.Step = null;
+    for ([_]struct { bool, *std.Build.Step.Compile }{
+        .{ binaries.shop, fuzz_exe },
+        .{ binaries.sidecar, fuzz_sidecar_exe },
+    }) |binary| {
+        const runs, const exe = binary;
+        if (!runs) continue;
+        const fuzz_cmd = b.addRunArtifact(exe);
+        fuzz_cmd.step.dependOn(steps.install);
+        // One at a time: smoke times each fuzzer.
+        if (fuzz_cmd_previous) |previous| fuzz_cmd.step.dependOn(previous);
+        if (b.args) |args| fuzz_cmd.addArgs(args);
+        steps.fuzz.dependOn(&fuzz_cmd.step);
+        fuzz_cmd_previous = &fuzz_cmd.step;
+    }
 
     steps.fuzz_build.dependOn(print_or_install(b, fuzz_exe, options.print_exe));
+    steps.fuzz_sidecar_build.dependOn(
+        print_or_install(b, fuzz_sidecar_exe, options.print_exe),
+    );
+}
+
+/// Which fuzz binary `zig build fuzz -- <args>` runs: the one whose
+/// registry (`src/fuzzers.zig`) names the fuzzer in the arguments, the
+/// shop's when none does (`canary`, or no arguments: its usage error),
+/// and both for `smoke`.
+fn fuzz_binaries_for(args: ?[]const []const u8) struct { shop: bool, sidecar: bool } {
+    const fuzzers = @import("src/fuzzers.zig");
+    for (args orelse &.{}) |arg| {
+        if (std.mem.eql(u8, arg, "smoke")) return .{ .shop = true, .sidecar = true };
+        for (fuzzers.names_sidecar) |name| {
+            if (std.mem.eql(u8, arg, name)) return .{ .shop = false, .sidecar = true };
+        }
+    }
+    return .{ .shop = true, .sidecar = false };
+}
+
+/// Which of the fuzz binaries `src/fuzz_tests.zig` is compiled as.
+fn fuzz_options_for(b: *std.Build, sidecar: bool) *std.Build.Step.Options {
+    const fuzz_options = b.addOptions();
+    fuzz_options.addOption(bool, "sidecar", sidecar);
+    return fuzz_options;
 }
 
 /// Project tests scaffold a project with the installed `tiger-web` CLI and

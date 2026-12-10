@@ -1,0 +1,2347 @@
+//! Sidecar answer fuzzer: whatever bytes a sidecar sends as a RESULT,
+//! through the real server.
+//!
+//! The server reads two answers from bytes a sidecar controls: the
+//! handle answer (status, session action, writes, dispatches, page;
+//! `parse_combined_result_into_slot` in `framework/server.zig`) and a
+//! two-trip prefetch's route result (operation, id, body, declarations;
+//! `parse_route_prefetch_result_into_slot`). Both are private to the
+//! server, so this fuzzer reaches them as a sidecar does: a whole server
+//! (`ServerType` over `SimIO`, SQLite in memory, a write-ahead log on
+//! disk) is sent HTTP requests, and a simulated sidecar answers every
+//! CALL with bytes made here: for a request of either runtime (one trip
+//! or two, read or mutation, Datastar or full page) and for a worker's
+//! completion. Its binary is compiled with the sidecar simulation's
+//! project, the TypeScript example's (`build_fuzz` in `build.zig`).
+//!
+//! The property, for any bytes and any flag: the server does not stop,
+//! and each RESULT is refused whole (no row changed, no log entry, no
+//! dispatch, no large buffer held) or applied exactly (every write it
+//! carried in the database and in the log, the page sent byte for
+//! byte). Nothing is applied in part and nothing in it is cut.
+//!
+//! The oracle. The generator knows what it built: for every answer but
+//! random bytes it says, from the construction, whether the server must
+//! accept it, refuse it, fail it (a write the database refuses), answer
+//! the request as unmapped, or may do either; the server must agree. A
+//! limit answer one byte over is built over the limit, and the server
+//! must refuse it; one at the limit, and it must take it. For random
+//! bytes, and for a mutation whose outcome depends on how shifted bytes
+//! read, the server's choice is checked whole: refused, nothing
+//! changed; taken, every byte of the answer is accounted for by the
+//! log entry and the page.
+//!
+//! The database and the log are read right before each RESULT is
+//! written and right after the server took it: the server applies an
+//! answer in the poll that reads it. The response is checked when the
+//! client has it.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const stdx = @import("stdx");
+const PRNG = stdx.PRNG;
+const fuzz = @import("fuzz_lib.zig");
+const protocol = @import("framework/protocol.zig");
+const constants = @import("framework/constants.zig");
+const shm_layout = @import("framework/shm_layout.zig");
+const auth = @import("framework/auth.zig");
+const time_mod = @import("framework/time.zig");
+const wal_mod = @import("framework/wal.zig");
+const App = @import("app.zig");
+const sim_io = @import("sim_io.zig");
+const SimIO = sim_io.SimIO;
+const Trace = @import("trace.zig");
+
+const Storage = App.Storage;
+const Server = @import("framework/server.zig").ServerType(App, SimIO, Storage);
+const StateMachine = App.StateMachineWithType(Storage);
+
+const log = std.log.scoped(.fuzz);
+
+/// The example's tables: a project without Zig code gives the server no
+/// schema, so the database is made from the example's file.
+const project_schema: [:0]const u8 = @embedFile("project_schema");
+
+/// Whether a request's answer may carry a session action (1, sign in;
+/// 2, sign out). Off while the server stops on one: a sidecar's request
+/// has no identity resolved (`commit_render_sidecar` passes
+/// `msg.user_id`, which is zero for a request without a cookie and for
+/// every request a route result named), and the cookie it then formats
+/// asserts a user id (`format_cookie_header`). Seed 7 stops there with
+/// this on. Off, every byte the server reads as the session action is
+/// one it takes as none.
+const session_actions_sent = false;
+
+const test_key: *const [auth.key_length]u8 = "tiger-web-fuzz-key-0123456789ab!";
+
+/// Comptime: the checksum walks the operations' names.
+const registry_checksum = protocol.registry_checksum(App.Operation);
+
+const sidecar_client: usize = 0;
+const http_client: usize = 1;
+const http_listen_fd: SimIO.fd_t = 1;
+const sidecar_listen_fd: SimIO.fd_t = 2;
+
+/// The most data a RESULT carries: a frame less its tag, id and flag.
+const answer_max: u32 = Server.handle_answer_max;
+
+/// What one request may take, in ticks, before the server is stuck: a
+/// sidecar response timeout, which an answer the server ignores waits
+/// out, and as long again for the rest.
+const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 200;
+
+/// The most bytes of page a response carries, worked out here as the
+/// simulation's tests work it out, and checked against the server's
+/// own numbers in `main`: a connection's send buffer (65,536) or a large
+/// one (131,072), less the full page's header reserve (384), or less the
+/// event stream's headers with room for a cookie (352) and one patch
+/// event's framing (48).
+fn page_max(buffer: enum { connection, large }, datastar: bool) u32 {
+    const size: u32 = switch (buffer) {
+        .connection => 65_536,
+        .large => 131_072,
+    };
+    return if (datastar) size - 352 - 48 else size - 384;
+}
+
+const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
+const datastar_event_tail = "\n\n";
+const unmapped_body = "invalid request\n";
+
+/// The write every built answer makes: one row of `login_codes`, whose
+/// email is the primary key. `taken` is there from the start, so a
+/// write of it fails.
+const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
+const taken_email = "taken";
+
+/// The same row, from a statement of `parameters_max` placeholders: the
+/// email, the code, and 253 nulls the statement reads.
+const insert_sql_parameters_max = sql: {
+    @setEvalBranchQuota(100_000);
+    var sql: []const u8 = "INSERT INTO login_codes (email, code, expires_at) " ++
+        "SELECT ?1, ?2, 1 WHERE coalesce(?3";
+    for (4..protocol.parameters_max + 1) |n| sql = sql ++ std.fmt.comptimePrint(", ?{d}", .{n});
+    break :sql sql ++ ") IS NULL;";
+};
+
+comptime {
+    assert(insert_sql_parameters_max.len <= protocol.sql_max);
+    assert(insert_sql.len < protocol.sql_max);
+}
+
+/// A prefetch query a two-trip declaration makes: rows of `login_codes`,
+/// one text parameter.
+const declaration_sql = "SELECT email FROM login_codes WHERE email = ?1";
+
+/// The operations a sidecar's `route` may name: those of a route, but
+/// the one this project gives a native handler.
+const route_operations = operations: {
+    var list: []const App.Operation = &.{};
+    for (App.routes) |route| {
+        if (route.operation == @import("project").native_operation) continue;
+        for (list) |seen| {
+            if (seen == route.operation) break;
+        } else list = list ++ .{route.operation};
+    }
+    break :operations list;
+};
+
+const worker_operations = operations: {
+    var list: []const App.Operation = &.{};
+    for (std.enums.values(App.Operation)) |operation| {
+        if (operation.is_worker()) list = list ++ .{operation};
+    }
+    break :operations list;
+};
+
+comptime {
+    assert(route_operations.len > 0);
+    assert(worker_operations.len > 0);
+}
+
+fn route_operation(value: u16) bool {
+    for (route_operations) |operation| {
+        if (@intFromEnum(operation) == value) return true;
+    }
+    return false;
+}
+
+// =====================================================================
+// What the generator chooses.
+// =====================================================================
+
+/// What the server must do with a RESULT, as its construction says.
+const Verdict = enum {
+    accept,
+    refuse,
+    /// Taken, and a write of it fails: rolled back, nothing kept (500).
+    fail,
+    /// The handler's `route` declined: answered as a request no route
+    /// matches.
+    unmapped,
+    /// Either way; checked whole, not by the construction.
+    either,
+};
+
+const RequestKind = enum { one_trip_mutation, one_trip_read, two_trip };
+
+const FlagMode = enum {
+    success,
+    failure,
+    route_declined,
+    rerouted,
+    /// A frame the server cannot read as a RESULT: a flag that is none,
+    /// a tag that is not a RESULT's, or too short. Ignored, and the
+    /// request waits out the sidecar response timeout.
+    unreadable,
+};
+
+const AnswerMode = enum { valid, mutated, limit, truncated, random, write_fails };
+
+const RouteMode = enum { valid, mutated, limit, truncated, random };
+
+const HandleLimit = enum {
+    writes_at,
+    writes_over,
+    sql_at,
+    sql_over,
+    sql_empty,
+    parameters_max,
+    cell_value_max,
+    dispatches_at,
+    dispatches_over,
+    page_connection_at,
+    page_connection_over,
+    page_large_at,
+    page_large_over,
+    frame_full,
+};
+
+const RouteLimit = enum {
+    queries_at,
+    queries_over,
+    declarations_at,
+    declarations_over,
+    body_at,
+    body_over,
+    sql_at,
+    sql_over,
+    sql_empty,
+    keys_fewer,
+    keys_more,
+    key_mode,
+    trailing,
+    no_query_count,
+};
+
+const HandleField = enum {
+    status_len,
+    write_count,
+    sql_len,
+    param_count,
+    param_tag,
+    param_len,
+    dispatch_count,
+    name_len,
+    args_len,
+    count_dropped,
+    byte_inserted,
+};
+
+const RouteField = enum {
+    operation,
+    body_len,
+    query_count,
+    query_mode,
+    sql_len,
+    param_count,
+    param_len,
+    key_count,
+    key_len,
+    key_mode,
+    trailing,
+};
+
+const Weights = struct {
+    request: PRNG.EnumWeightsType(RequestKind),
+    flag: PRNG.EnumWeightsType(FlagMode),
+    answer: PRNG.EnumWeightsType(AnswerMode),
+    route: PRNG.EnumWeightsType(RouteMode),
+    handle_limit: PRNG.EnumWeightsType(HandleLimit),
+    route_limit: PRNG.EnumWeightsType(RouteLimit),
+    handle_field: PRNG.EnumWeightsType(HandleField),
+    route_field: PRNG.EnumWeightsType(RouteField),
+
+    /// Swarm weights, as the other fuzzers draw them, but for a few
+    /// kept on: without a successful flag or a valid answer nothing is
+    /// ever taken, and the property's other half goes unchecked; an
+    /// unreadable frame costs a response timeout, so it stays rare.
+    fn init(prng: *PRNG) Weights {
+        var weights: Weights = .{
+            .request = fuzz.random_enum_weights(prng, RequestKind),
+            .flag = fuzz.random_enum_weights(prng, FlagMode),
+            .answer = fuzz.random_enum_weights(prng, AnswerMode),
+            .route = fuzz.random_enum_weights(prng, RouteMode),
+            .handle_limit = fuzz.random_enum_weights(prng, HandleLimit),
+            .route_limit = fuzz.random_enum_weights(prng, RouteLimit),
+            .handle_field = fuzz.random_enum_weights(prng, HandleField),
+            .route_field = fuzz.random_enum_weights(prng, RouteField),
+        };
+        weights.flag.success = @max(weights.flag.success, 50);
+        weights.flag.unreadable = @min(weights.flag.unreadable, 1);
+        weights.answer.valid = @max(weights.answer.valid, 1);
+        weights.route.valid = @max(weights.route.valid, 1);
+        return weights;
+    }
+};
+
+// =====================================================================
+// Encoding.
+// =====================================================================
+
+const Encoder = struct {
+    buf: []u8,
+    len: u32 = 0,
+
+    fn int(encoder: *Encoder, comptime T: type, value: T) void {
+        std.mem.writeInt(T, encoder.buf[encoder.len..][0..@sizeOf(T)], value, .big);
+        encoder.len += @sizeOf(T);
+    }
+
+    fn bytes(encoder: *Encoder, value: []const u8) void {
+        stdx.copy_disjoint(.exact, u8, encoder.buf[encoder.len..][0..value.len], value);
+        encoder.len += @intCast(value.len);
+    }
+
+    /// `count` letters, which a test can tell apart from any framing.
+    fn letters(encoder: *Encoder, prng: *PRNG, count: u32) void {
+        for (encoder.buf[encoder.len..][0..count]) |*byte| {
+            byte.* = 'a' + prng.int_inclusive(u8, 25);
+        }
+        encoder.len += count;
+    }
+
+    fn room(encoder: *const Encoder) u32 {
+        return @intCast(encoder.buf.len - encoder.len);
+    }
+};
+
+/// The handle answer a request or a completion is given, as far as its
+/// verdict depends on them.
+const HandleContext = struct {
+    mutation: bool,
+    /// The request's kind of response; null for a worker's completion,
+    /// whose page is not sent.
+    datastar: ?bool,
+    pool_free: u8,
+    /// The dispatches the pending index has room for.
+    dispatch_room: u8,
+};
+
+/// How a built handle answer is made: valid but for what is named.
+const HandleShape = struct {
+    writes: u8 = 0,
+    /// One write whose SQL is this many bytes (spaces after the insert;
+    /// zero is none at all).
+    sql_len_index: ?u8 = null,
+    sql_len: u16 = 0,
+    parameters_max_index: ?u8 = null,
+    code_len_index: ?u8 = null,
+    code_len: u32 = 0,
+    /// One write of an email that is taken: the database refuses it.
+    fails_index: ?u8 = null,
+    dispatches: u8 = 0,
+    page_len: u32 = 0,
+    /// The last write's code makes the answer exactly `answer_max`
+    /// bytes, with a page of `page_len`.
+    frame_full: bool = false,
+};
+
+const writes_built_max = protocol.writes_max + 1;
+const dispatches_built_max = constants.dispatches_per_handle_max + 1;
+
+/// A row a taken answer must leave in the database: its email and code,
+/// where they are in the answer.
+const Row = struct { email_at: u32, email_len: u32, code_at: u32, code_len: u32 };
+
+/// Where the sections of a built handle answer are.
+const HandleRecord = struct {
+    verdict: Verdict,
+    len: u32,
+    writes_start: u32,
+    write_count: u8,
+    /// The dispatch count's byte: where the writes end.
+    dispatch_count_at: u32,
+    dispatch_count: u8,
+    page_start: u32,
+    rows: [writes_built_max]Row = undefined,
+    /// Each write's SQL length, and each dispatch's name length.
+    write_at: [writes_built_max]u32 = undefined,
+    dispatch_at: [dispatches_built_max]u32 = undefined,
+
+    fn page_len(record: *const HandleRecord) u32 {
+        return record.len - record.page_start;
+    }
+};
+
+/// Where the sections of a built route result are.
+const RouteRecord = struct {
+    verdict: Verdict,
+    len: u32,
+    operation: u16,
+    body_len: u32,
+    query_count: u8,
+    /// Each declaration's mode byte, and each key's length byte.
+    query_at: [queries_built_max]u32 = undefined,
+    key_count_at: u32,
+    key_at: [queries_built_max]u32 = undefined,
+};
+
+const queries_built_max = protocol.queries_max + 1;
+
+const route_body_at = 2 + 16 + 2;
+
+const RouteShape = struct {
+    operation: u16,
+    body_len: u32,
+    queries: u8,
+    /// Each query's text parameter: `text_len` bytes, or, for the
+    /// declarations at their limit, the three of `text_lens`.
+    text_len: u32,
+    text_lens: ?[3]u32 = null,
+    sql_len_index: ?u8 = null,
+    sql_len: u16 = 0,
+    /// Keys written past (or short of) one per query.
+    keys_delta: i8 = 0,
+    key_mode_wrong_index: ?u8 = null,
+    trailing: u8 = 0,
+    /// No declarations at all: the route result ends with its body.
+    no_query_count: bool = false,
+};
+
+// =====================================================================
+// The environment: a server, a sidecar, a client.
+// =====================================================================
+
+const Expect = enum {
+    /// The request waits for a RESULT that decides its response.
+    pending,
+    page,
+    refused,
+    failed,
+    unmapped,
+    /// A handle answer either way: its bytes are kept to account for
+    /// the page sent against the log entry made.
+    either_handle,
+    /// A route result either way: refused, or a handle_render CALL
+    /// comes whose operation, body and row set count are the route
+    /// result's own bytes.
+    either_route,
+};
+
+/// The request in flight, and what its response must be.
+const Request = struct {
+    active: bool = false,
+    kind: RequestKind = undefined,
+    datastar: bool = false,
+    ticks: u32 = 0,
+    expect: Expect = .pending,
+    /// The page of `.page`, or the answer of `.either_handle`, or the
+    /// route result of `.either_route`, or one a handle_render CALL must
+    /// follow (`route_follows`).
+    saved_len: u32 = 0,
+    /// A route result was taken: the next CALL is its handle_render.
+    route_follows: bool = false,
+    /// What `.either_handle` changed when it was taken.
+    either_entry_len: u32 = 0,
+    either_rows_delta: i64 = 0,
+    either_changes_delta: i64 = 0,
+};
+
+const Stats = struct {
+    requests: u64 = 0,
+    results: u64 = 0,
+    accepted: u64 = 0,
+    refused: u64 = 0,
+    failed: u64 = 0,
+    unmapped: u64 = 0,
+    either_accepted: u64 = 0,
+    routes_accepted: u64 = 0,
+    completions: u64 = 0,
+    completions_accepted: u64 = 0,
+    pages_large: u64 = 0,
+    timeouts: u64 = 0,
+};
+
+const Env = struct {
+    allocator: std.mem.Allocator,
+    prng: PRNG,
+    weights: Weights,
+    /// How often, each tick, a worker CALL is answered: rarely enough,
+    /// for some seeds, that workers miss their deadline and dispatches
+    /// fill the pending index.
+    worker_answer: PRNG.Ratio,
+
+    io: SimIO,
+    time_sim: time_mod.TimeSim,
+    storage: Storage,
+    sm: StateMachine,
+    tracer: Trace.Tracer,
+    wal: App.Wal,
+    server: Server,
+    /// The log, opened to read what the server appends (the server's
+    /// descriptor is write-only).
+    wal_read_fd: std.posix.fd_t,
+
+    /// The simulated sidecar process: its id, and the last CALL it saw
+    /// in each slot.
+    process: u64,
+    seen: [Server.pipeline_slots_max]u32,
+
+    answer: []u8,
+    saved: []u8,
+    entry: []u8,
+    request: Request,
+    email_next: u32,
+    post_next: u32,
+    stats: Stats,
+
+    dir_buf: [128]u8,
+    dir_len: usize,
+    wal_path_buf: [160]u8,
+};
+
+pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
+    comptime_check_budgets();
+    const events_max = args.events_max orelse 2_000;
+
+    const env = try allocator.create(Env);
+    defer allocator.destroy(env);
+
+    try env_init(env, allocator, args.seed);
+    defer env_deinit(env);
+
+    sidecar_connect(env);
+    while (env.stats.results < events_max) step(env);
+    request_finish(env);
+    drain(env);
+
+    log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
+        "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
+        "completions={d} completions_accepted={d} pages_large={d} timeouts={d}", .{
+        env.stats.requests,             env.stats.results,         env.stats.accepted,
+        env.stats.refused,              env.stats.failed,          env.stats.unmapped,
+        env.stats.either_accepted,      env.stats.routes_accepted, env.stats.completions,
+        env.stats.completions_accepted, env.stats.pages_large,     env.stats.timeouts,
+    });
+    assert(env.stats.results >= events_max);
+    if (events_max >= 500) {
+        // The run reached both halves of the property.
+        assert(env.stats.accepted > 0);
+        assert(env.stats.refused > 0);
+    }
+}
+
+const FuzzArgs = fuzz.FuzzArgs;
+
+fn comptime_check_budgets() void {
+    // The budgets worked out here are the server's.
+    for ([_]bool{ false, true }) |datastar| {
+        assert(App.response_body_max(.connection, datastar) == page_max(.connection, datastar));
+        assert(App.response_body_max(.large, datastar) == page_max(.large, datastar));
+    }
+}
+
+fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
+    env.allocator = allocator;
+    env.prng = PRNG.from_seed(seed);
+    env.weights = Weights.init(&env.prng);
+    env.worker_answer = switch (env.prng.int_inclusive(u8, 3)) {
+        0 => PRNG.ratio(1, 1),
+        1 => PRNG.ratio(1, 8),
+        2 => PRNG.ratio(1, 100),
+        3 => PRNG.ratio(1, 2_000),
+        else => unreachable,
+    };
+    env.request = .{};
+    env.email_next = 0;
+    env.post_next = 0;
+    env.stats = .{};
+    env.process = 0x5100;
+    env.seen = @splat(0);
+
+    env.answer = try allocator.alloc(u8, answer_max);
+    errdefer allocator.free(env.answer);
+    env.saved = try allocator.alloc(u8, answer_max);
+    errdefer allocator.free(env.saved);
+    env.entry = try allocator.alloc(u8, @sizeOf(wal_mod.EntryHeader) + wal_mod.body_max);
+    errdefer allocator.free(env.entry);
+
+    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_sidecar_answer_fuzz.{d}.{x}", .{
+        std.os.linux.getpid(),
+        seed,
+    });
+    env.dir_len = dir.len;
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    const wal_path = try std.fmt.bufPrintZ(&env.wal_path_buf, "{s}/app.db.wal", .{dir});
+
+    env.storage = try Storage.init(":memory:");
+    env.storage.script_execute(project_schema);
+    const taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('taken', 'x', 1);";
+    assert(env.storage.execute(taken, .{}));
+
+    env.io = SimIO.init(env.prng.int(u64));
+    env.io.send_now_fault_probability = PRNG.ratio(env.prng.int_inclusive(u64, 3), 4);
+    env.time_sim = time_mod.init_time(.{});
+    env.sm = StateMachine.init(&env.storage, 0, test_key);
+    env.tracer = try Trace.Tracer.init(allocator, env.time_sim.time(), .{});
+
+    var pending_index = App.Wal.PendingIndex{};
+    env.wal = try App.Wal.open(wal_path, &pending_index, &env.storage, env.prng.int(u128) | 1);
+    env.wal_read_fd = try std.posix.open(wal_path, .{ .ACCMODE = .RDONLY }, 0);
+    env.server = try Server.init(
+        allocator,
+        &env.io,
+        &env.sm,
+        &env.tracer,
+        http_listen_fd,
+        env.time_sim.time(),
+        &env.wal,
+        pending_index,
+    );
+    env.server.wire_connections();
+    try env.server.wire_sidecar_test(allocator);
+    env.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+    client_connect(env);
+}
+
+fn env_deinit(env: *Env) void {
+    if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
+    for (0..request_ticks_max) |_| {
+        if (bus_connections_closed(env)) break;
+        tick(env);
+    } else @panic("sidecar answer fuzz: the sidecar's connection did not close");
+    env.server.deinit(env.allocator);
+    env.tracer.deinit(env.allocator);
+    std.posix.close(env.wal_read_fd);
+    env.wal.deinit();
+    env.storage.deinit();
+    std.fs.cwd().deleteTree(env.dir_buf[0..env.dir_len]) catch {};
+    env.allocator.free(env.entry);
+    env.allocator.free(env.saved);
+    env.allocator.free(env.answer);
+}
+
+fn bus_connections_closed(env: *Env) bool {
+    for (&env.server.sidecar_bus.connections) |*connection| {
+        if (connection.state != .closed) return false;
+    }
+    return true;
+}
+
+fn tick(env: *Env) void {
+    env.server.tick();
+    env.io.run_for_ns(constants.tick_ms * std.time.ns_per_ms);
+}
+
+fn client_connect(env: *Env) void {
+    env.io.connect_client(http_client, http_listen_fd);
+    for (0..request_ticks_max) |_| {
+        tick(env);
+        if (env.io.clients[http_client].accepted) return;
+    }
+    @panic("sidecar answer fuzz: the client's connection was not accepted");
+}
+
+/// A sidecar process connects and says READY. A new process each time:
+/// it has seen no CALL.
+fn sidecar_connect(env: *Env) void {
+    assert(!env.server.sidecar_any_ready());
+    env.process += 0x1_0000;
+    env.seen = @splat(0);
+    env.io.connect_client(sidecar_client, sidecar_listen_fd);
+    for (0..request_ticks_max) |_| {
+        tick(env);
+        if (env.io.clients[sidecar_client].accepted) break;
+    } else @panic("sidecar answer fuzz: the sidecar's connection was not accepted");
+
+    var ready: [protocol.ready_frame_size]u8 = undefined;
+    protocol.build_ready_frame(&ready, registry_checksum, env.process);
+    var wire: [8 + protocol.ready_frame_size]u8 = undefined;
+    env.io.inject_bytes(sidecar_client, sim_io.build_wire_frame(&wire, &ready));
+    for (0..request_ticks_max) |_| {
+        tick(env);
+        if (env.server.sidecar_any_ready()) return;
+    }
+    @panic("sidecar answer fuzz: READY was not taken");
+}
+
+/// The server closed the sidecar's connection (it waited out a RESULT
+/// it could not read): the process is gone, and another starts.
+fn sidecar_ensure(env: *Env) void {
+    if (env.server.sidecar_any_ready()) return;
+    if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
+    for (0..request_ticks_max) |_| {
+        if (bus_connections_closed(env)) break;
+        tick(env);
+    } else @panic("sidecar answer fuzz: the sidecar's connection did not close");
+    sidecar_connect(env);
+}
+
+// =====================================================================
+// The driver.
+// =====================================================================
+
+fn step(env: *Env) void {
+    if (!env.request.active) request_start(env);
+    tick(env);
+    sidecar_ensure(env);
+    calls_answer(env);
+    worker_answer_maybe(env);
+    request_poll(env);
+}
+
+fn calls_answer(env: *Env) void {
+    // Each answer may bring the next CALL (a route result's
+    // handle_render, a worker's completion): at most one per slot,
+    // twice over, in one step.
+    for (0..2 * Server.pipeline_slots_max) |_| {
+        const call = call_next(env) orelse return;
+        call_answer(env, call);
+    }
+}
+
+/// The request in flight is done when its client has the response: then
+/// it is checked.
+fn request_poll(env: *Env) void {
+    if (!env.request.active) return;
+    env.request.ticks += 1;
+    if (env.request.ticks > request_ticks_max) {
+        std.debug.panic("sidecar answer fuzz: a request took over {d} ticks " ++
+            "(kind={s} expect={s})", .{
+            request_ticks_max,
+            @tagName(env.request.kind),
+            @tagName(env.request.expect),
+        });
+    }
+    const response = response_complete(env) orelse return;
+    response_check(env, response);
+    request_end(env);
+}
+
+fn request_start(env: *Env) void {
+    const kind = env.prng.enum_weighted(RequestKind, env.weights.request);
+    const datastar = env.prng.boolean();
+    env.request = .{ .active = true, .kind = kind, .datastar = datastar };
+    env.stats.requests += 1;
+    switch (kind) {
+        .one_trip_mutation => {
+            env.post_next += 1;
+            var body_buf: [128]u8 = undefined;
+            const body = std.fmt.bufPrint(
+                &body_buf,
+                "{{\"id\":\"{x:0>32}\",\"name\":\"Widget\",\"price_cents\":100}}",
+                .{@as(u128, env.post_next)},
+            ) catch unreachable;
+            if (datastar) {
+                env.io.inject_post_datastar(http_client, "/products", body);
+            } else {
+                env.io.inject_post(http_client, "/products", body);
+            }
+        },
+        .one_trip_read => if (datastar) {
+            env.io.inject_get_datastar(http_client, "/products");
+        } else {
+            env.io.inject_get(http_client, "/products");
+        },
+        .two_trip => if (datastar) {
+            env.io.inject_post_datastar(http_client, "/orders", "{}");
+        } else {
+            env.io.inject_post(http_client, "/orders", "{}");
+        },
+    }
+}
+
+fn request_end(env: *Env) void {
+    assert(env.request.active);
+    env.request.active = false;
+    const client = &env.io.clients[http_client];
+    client.recv_len = 0;
+    // Every large buffer is back: the response is sent, and no other
+    // response is being sent.
+    assert(env.server.response_pool.free_count() == constants.response_large_buffers_max);
+    if (client.server_closed) client_connect(env);
+}
+
+/// Finish the request in flight, answering what comes, but with no new
+/// request.
+fn request_finish(env: *Env) void {
+    for (0..request_ticks_max + 1) |_| {
+        if (!env.request.active) return;
+        tick(env);
+        sidecar_ensure(env);
+        calls_answer(env);
+        worker_answer_maybe(env);
+        request_poll(env);
+    }
+    unreachable;
+}
+
+/// Every worker answered and every completion run to its end: then
+/// nothing is pending, no slot is held, no buffer is out.
+fn drain(env: *Env) void {
+    assert(!env.request.active);
+    env.worker_answer = PRNG.ratio(1, 1);
+    const ticks_max = 8 * constants.worker_deadline_ticks;
+    for (0..ticks_max) |_| {
+        if (drained(env)) break;
+        tick(env);
+        sidecar_ensure(env);
+        calls_answer(env);
+        worker_answer_maybe(env);
+    } else @panic("sidecar answer fuzz: the workers did not drain");
+    assert(env.server.mutation_turn == null);
+    assert(env.server.response_pool.free_count() == constants.response_large_buffers_max);
+}
+
+fn drained(env: *Env) bool {
+    if (env.server.pending_index.len != 0) return false;
+    for (&env.server.worker_dispatch.entries) |*entry| {
+        if (entry.state != .free) return false;
+    }
+    return pipeline_idle(env);
+}
+
+fn pipeline_idle(env: *Env) bool {
+    for (env.server.pipeline_slots) |*slot| {
+        if (slot.stage != .idle) return false;
+    }
+    return true;
+}
+
+/// The response, once the client has all of it and the server is done
+/// with the connection: closed, or waiting for the next request.
+fn response_complete(env: *Env) ?SimIO.HttpResponse {
+    const client = &env.io.clients[http_client];
+    if (client.server_closed) return env.io.read_close_response(http_client);
+    const response = env.io.read_response(http_client) orelse return null;
+    for (env.server.connections) |*connection| {
+        if (connection.fd == client.fd) {
+            return if (connection.state == .receiving) response else null;
+        }
+    }
+    return null;
+}
+
+// =====================================================================
+// The sidecar: CALLs in, RESULTs out.
+// =====================================================================
+
+const CallKind = enum { handle_render, route_prefetch, worker_completion };
+
+const Call = struct {
+    slot: u8,
+    server_seq: u32,
+    request_id: u64,
+    kind: CallKind,
+    args: []const u8,
+};
+
+fn call_next(env: *Env) ?Call {
+    const region = env.server.shm_bus.region orelse return null;
+    for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
+        const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
+        if (server_seq <= seen.*) continue;
+        seen.* = server_seq;
+        if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
+        // A CRC of zero: no CALL here, or one withdrawn.
+        if (slot.header.request_crc == 0) continue;
+        const request_len = slot.header.request_len;
+        assert(request_len <= protocol.frame_max);
+        assert(shm_layout.crc_frame(request_len, &slot.request) == slot.header.request_crc);
+
+        // [tag][request_id: u64 BE][name_len: u16 BE][name][args]
+        const payload = slot.request[0..request_len];
+        assert(payload[0] == @intFromEnum(protocol.CallTag.call));
+        const name_len = std.mem.readInt(u16, payload[9..11], .big);
+        const name = payload[11..][0..name_len];
+        const kind = std.meta.stringToEnum(CallKind, name) orelse
+            @panic("sidecar answer fuzz: a CALL for a function no sidecar has");
+        return .{
+            .slot = @intCast(index),
+            .server_seq = server_seq,
+            .request_id = std.mem.readInt(u64, payload[1..9], .big),
+            .kind = kind,
+            .args = payload[11 + name_len ..],
+        };
+    }
+    return null;
+}
+
+/// Write a RESULT into the CALL's slot: `[tag][request_id][flag][data]`,
+/// or, for `frame`, exactly these bytes.
+fn result_write(env: *Env, call: Call, flag: u8, data: []const u8) void {
+    const slot = &env.server.shm_bus.region.?.slots[call.slot];
+    slot.response[0] = @intFromEnum(protocol.CallTag.result);
+    std.mem.writeInt(u64, slot.response[1..9], call.request_id, .big);
+    slot.response[9] = flag;
+    stdx.copy_disjoint(.exact, u8, slot.response[protocol.result_prefix_size..][0..data.len], data);
+    result_publish(slot, @intCast(protocol.result_prefix_size + data.len));
+}
+
+fn result_publish(slot: anytype, response_len: u32) void {
+    assert(response_len <= protocol.frame_max);
+    slot.header.response_len = response_len;
+    slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
+    slot.header.slot_state = .result_written;
+    const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
+    @atomicStore(u32, &slot.header.sidecar_seq, current +% 1, .release);
+}
+
+/// A frame the server reads and cannot use: it is not waited for again,
+/// and the request waits out the response timeout.
+fn result_write_unreadable(env: *Env, call: Call) void {
+    const slot = &env.server.shm_bus.region.?.slots[call.slot];
+    var len: u32 = protocol.result_prefix_size;
+    slot.response[0] = @intFromEnum(protocol.CallTag.result);
+    std.mem.writeInt(u64, slot.response[1..9], call.request_id, .big);
+    switch (env.prng.int_inclusive(u8, 2)) {
+        // A flag that is none.
+        0 => slot.response[9] = env.prng.range_inclusive(u8, 4, 255),
+        // A tag that is not a RESULT's.
+        1 => slot.response[0] = if (env.prng.boolean())
+            @intFromEnum(protocol.CallTag.query)
+        else
+            env.prng.range_inclusive(u8, 0x14, 255),
+        // Too short to be one.
+        2 => len = env.prng.range_inclusive(u32, 1, 4),
+        else => unreachable,
+    }
+    result_publish(slot, len);
+}
+
+fn worker_answer_maybe(env: *Env) void {
+    if (!env.prng.chance(env.worker_answer)) return;
+    const dispatch = &env.server.worker_dispatch;
+    const region = dispatch.region orelse return;
+    for (&dispatch.entries, 0..) |*entry, index| {
+        if (entry.state != .in_flight) continue;
+        const slot = &region.slots[index];
+        if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
+        const answered = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
+        if (answered == dispatch.server_seqs[index]) continue;
+
+        const failure = env.prng.chance(PRNG.ratio(1, 5));
+        const pos = protocol.build_result(
+            &slot.response,
+            entry.request_id,
+            if (failure) .failure else .success,
+            if (failure) "worker failed" else "{\"ok\":true}",
+        ).?;
+        const response_len: u32 = @intCast(pos);
+        slot.header.response_len = response_len;
+        slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
+        @atomicStore(u32, &slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+        return;
+    }
+}
+
+// =====================================================================
+// One CALL: an answer made, written, taken, and checked.
+// =====================================================================
+
+/// What a CALL's answer must do, and what it is checked against.
+const Answered = struct {
+    verdict: Verdict,
+    /// A handle answer (record valid when `verdict != .either`), or a
+    /// route result.
+    handle: ?HandleRecord = null,
+    route: ?RouteRecord = null,
+    /// The answer's operation, for the log entry it makes.
+    operation: u16,
+    /// For a completion: the dispatch it ends.
+    completes: ?@import("framework/pending_dispatch.zig").DispatchId = null,
+};
+
+fn call_answer(env: *Env, call: Call) void {
+    if (call.kind == .worker_completion) return completion_answer(env, call);
+    // Every CALL but a completion's is for the request in flight.
+    assert(env.request.active);
+    switch (call.kind) {
+        .handle_render => handle_render_answer(env, call),
+        .route_prefetch => route_prefetch_answer(env, call),
+        .worker_completion => unreachable,
+    }
+}
+
+/// The handle_render CALL's operation, route section and body:
+///   [operation u16][id 16][route_len u16][route][params_len u16]
+///   [params][body_len u16][body][row_set_count u8][rows]
+const HandleRenderSeen = struct {
+    operation: u16,
+    routed: bool,
+    body: []const u8,
+    row_set_count: u8,
+
+    fn parse(args: []const u8) HandleRenderSeen {
+        const operation = std.mem.readInt(u16, args[0..2], .big);
+        const route_len = std.mem.readInt(u16, args[18..20], .big);
+        const params_at = 20 + @as(usize, route_len);
+        const params_len = std.mem.readInt(u16, args[params_at..][0..2], .big);
+        const body_at = params_at + 2 + params_len;
+        const body_len = std.mem.readInt(u16, args[body_at..][0..2], .big);
+        const body = args[body_at + 2 ..][0..body_len];
+        return .{
+            .operation = operation,
+            .routed = route_len > 0,
+            .body = body,
+            .row_set_count = args[body_at + 2 + body_len],
+        };
+    }
+};
+
+fn handle_render_answer(env: *Env, call: Call) void {
+    const seen = HandleRenderSeen.parse(call.args);
+    if (env.request.route_follows) route_follows_check(env, seen);
+    env.request.route_follows = false;
+    const operation: App.Operation = @enumFromInt(seen.operation);
+    assert(!operation.is_worker() or env.request.expect == .either_route);
+
+    const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
+    var answered: Answered = .{ .verdict = .refuse, .operation = seen.operation };
+    var data: []const u8 = &.{};
+    switch (flag) {
+        .success => {
+            const context = request_context(env, operation.is_mutation());
+            const record = handle_make(env, context);
+            answered.verdict = record.verdict;
+            answered.handle = record;
+            data = env.answer[0..record.len];
+        },
+        .failure, .unreadable => data = noise_make(env),
+        .route_declined => {
+            answered.verdict = if (seen.routed) .unmapped else .refuse;
+            data = noise_make(env);
+        },
+        .rerouted => if (seen.routed) {
+            const record = route_make(env);
+            answered.verdict = record.verdict;
+            answered.route = record;
+            data = env.answer[0..record.len];
+        } else {
+            data = noise_make(env);
+        },
+    }
+    result_check(env, call, flag, data, answered);
+}
+
+fn route_prefetch_answer(env: *Env, call: Call) void {
+    const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
+    var answered: Answered = .{ .verdict = .refuse, .operation = 0 };
+    var data: []const u8 = &.{};
+    switch (flag) {
+        .success => {
+            const record = route_make(env);
+            answered.verdict = record.verdict;
+            answered.route = record;
+            data = env.answer[0..record.len];
+        },
+        .failure, .rerouted, .unreadable => data = noise_make(env),
+        .route_declined => {
+            answered.verdict = .unmapped;
+            data = noise_make(env);
+        },
+    }
+    result_check(env, call, flag, data, answered);
+}
+
+fn completion_answer(env: *Env, call: Call) void {
+    const operation = std.mem.readInt(u16, call.args[0..2], .big);
+    assert(@as(App.Operation, @enumFromInt(operation)).is_worker());
+    const slot = &env.server.pipeline_slots[call.slot];
+    assert(slot.sidecar.request_id == call.request_id);
+    assert(slot.connection == null);
+    env.stats.completions += 1;
+
+    // Never unreadable: waiting it out would take the request in
+    // flight down with it, past what its own answer decides.
+    var flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
+    if (flag == .unreadable) flag = .success;
+    var answered: Answered = .{
+        .verdict = .refuse,
+        .operation = operation,
+        .completes = .{
+            .op = slot.sidecar.worker_completes_op,
+            .index = slot.sidecar.worker_completes_index,
+        },
+    };
+    var data: []const u8 = &.{};
+    if (flag == .success) {
+        const record = handle_make(env, .{
+            .mutation = @as(App.Operation, @enumFromInt(operation)).is_mutation(),
+            .datastar = null,
+            .pool_free = env.server.response_pool.free_count(),
+            .dispatch_room = dispatch_room(env, 1),
+        });
+        answered.verdict = record.verdict;
+        answered.handle = record;
+        data = env.answer[0..record.len];
+    } else {
+        data = noise_make(env);
+    }
+    result_check(env, call, flag, data, answered);
+}
+
+fn request_context(env: *Env, mutation: bool) HandleContext {
+    return .{
+        .mutation = mutation,
+        .datastar = env.request.datastar,
+        .pool_free = env.server.response_pool.free_count(),
+        .dispatch_room = dispatch_room(env, 0),
+    };
+}
+
+/// The dispatches the pending index takes, once `completes` of those
+/// waiting have ended.
+fn dispatch_room(env: *Env, completes: u8) u8 {
+    const index = &env.server.pending_index;
+    assert(index.len >= completes);
+    return @intCast(index.entries.len - (index.len - completes));
+}
+
+/// Bytes for a RESULT the server reads no data of: a failure's reason,
+/// a declined route, a flag it does not take.
+fn noise_make(env: *Env) []const u8 {
+    const len = switch (env.prng.int_inclusive(u8, 3)) {
+        0 => 0,
+        1, 2 => env.prng.int_inclusive(u32, 64),
+        3 => env.prng.int_inclusive(u32, answer_max),
+        else => unreachable,
+    };
+    env.prng.fill(env.answer[0..len]);
+    return env.answer[0..len];
+}
+
+/// What the server changed: read before a RESULT is written, and after
+/// it is taken.
+const Snapshot = struct {
+    changes: i64,
+    rows: i64,
+    wal_size: u64,
+    pending: u8,
+};
+
+const Count = struct { n: i64 };
+
+fn snapshot(env: *Env) Snapshot {
+    const changes = env.storage.query(Count, "SELECT total_changes() AS n;", .{}).?.n;
+    const rows = env.storage.query(Count, "SELECT count(*) AS n FROM login_codes;", .{}).?.n;
+    const stat = std.posix.fstat(env.wal_read_fd) catch unreachable;
+    return .{
+        .changes = changes,
+        .rows = rows,
+        .wal_size = @intCast(stat.size),
+        .pending = env.server.pending_index.len,
+    };
+}
+
+/// The bytes the log gained since `before`: none, or one entry, whole.
+fn entry_appended(env: *Env, before: Snapshot, after: Snapshot) ?[]const u8 {
+    assert(after.wal_size >= before.wal_size);
+    if (after.wal_size == before.wal_size) return null;
+    const len: usize = @intCast(after.wal_size - before.wal_size);
+    assert(len >= @sizeOf(wal_mod.EntryHeader));
+    assert(len <= env.entry.len);
+    const read = std.posix.pread(env.wal_read_fd, env.entry[0..len], before.wal_size) catch
+        unreachable;
+    assert(read == len);
+    const header = entry_header(env.entry[0..len]);
+    // One entry: what one RESULT appends.
+    assert(header.entry_len == len);
+    return env.entry[0..len];
+}
+
+fn entry_header(entry: []const u8) wal_mod.EntryHeader {
+    return std.mem.bytesToValue(wal_mod.EntryHeader, entry[0..@sizeOf(wal_mod.EntryHeader)]);
+}
+
+fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answered: Answered) void {
+    env.stats.results += 1;
+    if (flag == .unreadable) {
+        result_write_unreadable(env, call);
+        env.stats.timeouts += 1;
+        request_expect(env, .refused);
+        return;
+    }
+    const before = snapshot(env);
+    const flag_value: protocol.ResultFlag = switch (flag) {
+        .success => .success,
+        .failure => .failure,
+        .route_declined => .route_declined,
+        .rerouted => .rerouted,
+        .unreadable => unreachable,
+    };
+    result_write(env, call, @intFromEnum(flag_value), data);
+    env.server.poll();
+
+    // Taken: the slot's CALL is over, or the slot has the next one.
+    const slot = &env.server.shm_bus.region.?.slots[call.slot];
+    assert(!env.server.shm_bus.call_outstanding[call.slot] or
+        @atomicLoad(u32, &slot.header.server_seq, .acquire) != call.server_seq);
+
+    const after = snapshot(env);
+    const entry = entry_appended(env, before, after);
+    if (answered.route != null) return route_checked(env, answered, before, after, entry);
+    if (answered.completes != null) {
+        return completion_checked(env, answered, data, before, after, entry);
+    }
+    handle_checked(env, answered, data, before, after, entry);
+}
+
+fn request_expect(env: *Env, expect: Expect) void {
+    assert(env.request.active);
+    env.request.expect = expect;
+}
+
+/// A route result was answered: a route changes nothing, and decides
+/// what comes next.
+fn route_checked(
+    env: *Env,
+    answered: Answered,
+    before: Snapshot,
+    after: Snapshot,
+    entry: ?[]const u8,
+) void {
+    assert(entry == null);
+    assert(after.changes == before.changes);
+    assert(after.pending == before.pending);
+    const record = answered.route.?;
+    switch (answered.verdict) {
+        .accept => {
+            env.stats.routes_accepted += 1;
+            request_expect(env, .pending);
+            env.request.route_follows = true;
+            // The route result, to hold the handle_render CALL to.
+            stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
+            env.request.saved_len = record.len;
+        },
+        .refuse => request_expect(env, .refused),
+        .either => {
+            request_expect(env, .either_route);
+            env.request.route_follows = true;
+            stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
+            env.request.saved_len = record.len;
+        },
+        .fail, .unmapped => unreachable,
+    }
+}
+
+/// The handle_render CALL that follows a taken route result carries what
+/// the route result said: its operation, its body whole, and a row set
+/// for each query it declared.
+fn route_follows_check(env: *Env, seen: HandleRenderSeen) void {
+    const route = env.saved[0..env.request.saved_len];
+    assert(!seen.routed);
+    assert(route.len >= route_body_at);
+    assert(seen.operation == std.mem.readInt(u16, route[0..2], .big));
+    const body_len = std.mem.readInt(u16, route[18..20], .big);
+    assert(route.len > route_body_at + @as(usize, body_len));
+    assert(std.mem.eql(u8, seen.body, route[route_body_at..][0..body_len]));
+    assert(seen.row_set_count == route[route_body_at + body_len]);
+    if (env.request.expect == .either_route) env.stats.either_accepted += 1;
+}
+
+/// A request's handle answer, taken or not, as its verdict says.
+fn handle_checked(
+    env: *Env,
+    answered: Answered,
+    data: []const u8,
+    before: Snapshot,
+    after: Snapshot,
+    entry: ?[]const u8,
+) void {
+    switch (answered.verdict) {
+        .accept => {
+            const record = answered.handle.?;
+            entry_check(env, answered, record, entry, false);
+            rows_check(env, record, before, after);
+            assert(after.pending == before.pending + record.dispatch_count);
+            const page = env.answer[record.page_start..record.len];
+            stdx.copy_disjoint(.exact, u8, env.saved[0..page.len], page);
+            env.request.saved_len = @intCast(page.len);
+            if (page.len > page_max(.connection, env.request.datastar)) {
+                env.stats.pages_large += 1;
+            }
+            request_expect(env, .page);
+        },
+        .refuse, .unmapped => {
+            nothing_changed(before, after, entry);
+            request_expect(env, if (answered.verdict == .refuse) .refused else .unmapped);
+        },
+        .fail => {
+            assert(entry == null);
+            assert(after.rows == before.rows);
+            assert(after.pending == before.pending);
+            request_expect(env, .failed);
+        },
+        .either => {
+            stdx.copy_disjoint(.exact, u8, env.saved[0..data.len], data);
+            env.request.saved_len = @intCast(data.len);
+            env.request.either_entry_len = 0;
+            if (entry) |bytes| {
+                // Kept past the next RESULT: the entry buffer is reused.
+                assert(data.len + bytes.len <= env.saved.len or bytes.len == 0);
+                env.request.either_entry_len = @intCast(bytes.len);
+                entry_account(answered, data, bytes);
+            }
+            env.request.either_rows_delta = after.rows - before.rows;
+            env.request.either_changes_delta = after.changes - before.changes;
+            assert(after.pending >= before.pending);
+            request_expect(env, .either_handle);
+        },
+    }
+}
+
+fn nothing_changed(before: Snapshot, after: Snapshot, entry: ?[]const u8) void {
+    assert(entry == null);
+    assert(after.changes == before.changes);
+    assert(after.rows == before.rows);
+    assert(after.pending == before.pending);
+}
+
+/// Every row the answer wrote is there, every byte, and no other.
+fn rows_check(env: *Env, record: HandleRecord, before: Snapshot, after: Snapshot) void {
+    assert(after.rows == before.rows + record.write_count);
+    for (record.rows[0..record.write_count]) |row| {
+        const email = env.answer[row.email_at..][0..row.email_len];
+        const code = env.answer[row.code_at..][0..row.code_len];
+        const held = env.storage.query(
+            Count,
+            "SELECT count(*) AS n FROM login_codes WHERE email = ?1 AND code = ?2;",
+            .{ email, code },
+        ).?.n;
+        assert(held == 1);
+    }
+}
+
+/// The log entry a taken handle answer made: one if it wrote, dispatched
+/// or completed a worker, none otherwise; and its body is the answer's
+/// writes and dispatches, byte for byte.
+fn entry_check(
+    env: *Env,
+    answered: Answered,
+    record: HandleRecord,
+    entry: ?[]const u8,
+    completion: bool,
+) void {
+    const logged = completion or record.write_count > 0 or record.dispatch_count > 0;
+    if (!logged) {
+        assert(entry == null);
+        return;
+    }
+    const bytes = entry.?;
+    const header = entry_header(bytes);
+    assert(header.operation == answered.operation);
+    assert(header.write_count == record.write_count);
+    assert(header.dispatch_count == record.dispatch_count);
+    if (completion) {
+        assert(header.entry_flags == .completion);
+        assert(header.completes_op == answered.completes.?.op);
+        assert(header.completes_index == answered.completes.?.index);
+    } else {
+        assert(header.entry_flags == .normal);
+    }
+    entry_body_check(env, record, bytes);
+}
+
+/// A taken answer whose sections the construction does not tell: its
+/// log entry must be its own bytes. The answer is
+///   [status_len][status][session][write_count] writes [dispatch_count]
+///   dispatches page
+/// and the entry's body is the writes and the dispatches; where the
+/// writes end is read from the entry, which the log can always read.
+fn entry_account(answered: Answered, answer: []const u8, entry: []const u8) void {
+    const header = entry_header(entry);
+    assert(header.operation == answered.operation);
+    const status_len = std.mem.readInt(u16, answer[0..2], .big);
+    const writes_start = 2 + @as(usize, status_len) + 2;
+    assert(answer[writes_start - 1] == header.write_count);
+    const body = entry[@sizeOf(wal_mod.EntryHeader)..];
+    const writes_len = App.Wal.skip_writes_section(body, header.write_count).?;
+    const writes = answer[writes_start..][0..writes_len];
+    assert(std.mem.eql(u8, writes, body[0..writes_len]));
+    const count_at = writes_start + writes_len;
+    assert(answer[count_at] == header.dispatch_count);
+    const dispatches = body[writes_len..];
+    assert(std.mem.eql(u8, answer[count_at + 1 ..][0..dispatches.len], dispatches));
+}
+
+fn completion_checked(
+    env: *Env,
+    answered: Answered,
+    data: []const u8,
+    before: Snapshot,
+    after: Snapshot,
+    entry: ?[]const u8,
+) void {
+    const completes = answered.completes.?;
+    // A completion that did not commit ends as dead, once its deliveries
+    // are spent: then the log says so, and nothing else changed.
+    const dead = if (entry) |bytes| entry_header(bytes).entry_flags == .dead_dispatch else false;
+    if (dead) {
+        const header = entry_header(entry.?);
+        assert(header.completes_op == completes.op);
+        assert(header.completes_index == completes.index);
+        assert(after.rows == before.rows);
+        assert(after.pending + 1 == before.pending);
+    }
+    switch (answered.verdict) {
+        .accept => {
+            const record = answered.handle.?;
+            assert(!dead);
+            entry_check(env, answered, record, entry, true);
+            rows_check(env, record, before, after);
+            assert(after.pending + 1 == before.pending + record.dispatch_count);
+            env.stats.completions_accepted += 1;
+        },
+        .refuse, .unmapped => if (!dead) nothing_changed(before, after, entry),
+        // A write of the completion failed: rolled back, and the
+        // dispatch ends dead.
+        .fail => assert(dead),
+        .either => if (!dead) {
+            if (entry) |bytes| {
+                assert(entry_header(bytes).entry_flags == .completion);
+                entry_account(answered, data, bytes);
+                env.stats.completions_accepted += 1;
+            } else {
+                nothing_changed(before, after, entry);
+            }
+        },
+    }
+}
+
+/// The body of the entry a built answer made is its writes section and
+/// its dispatches, without the count between them.
+fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
+    const body = entry[@sizeOf(wal_mod.EntryHeader)..];
+    const writes = env.answer[record.writes_start..record.dispatch_count_at];
+    const dispatches = env.answer[record.dispatch_count_at + 1 .. record.page_start];
+    assert(body.len == writes.len + dispatches.len);
+    assert(std.mem.eql(u8, body[0..writes.len], writes));
+    assert(std.mem.eql(u8, body[writes.len..], dispatches));
+}
+
+fn response_check(env: *Env, response: SimIO.HttpResponse) void {
+    const request = &env.request;
+    switch (request.expect) {
+        .pending => std.debug.panic(
+            "sidecar answer fuzz: a response ({d}) before the RESULT that decides it",
+            .{response.status_code},
+        ),
+        .page => {
+            assert(response.status_code == 200);
+            page_check(env, response.body, env.saved[0..request.saved_len]);
+            env.stats.accepted += 1;
+        },
+        .refused => {
+            assert(response.status_code == 503);
+            env.stats.refused += 1;
+        },
+        .failed => {
+            assert(response.status_code == 500);
+            env.stats.failed += 1;
+        },
+        .unmapped => {
+            assert(response.status_code == 200);
+            assert(std.mem.eql(u8, response.body, unmapped_body));
+            env.stats.unmapped += 1;
+        },
+        .either_handle => either_handle_check(env, response),
+        .either_route => {
+            // Taken, the route result is followed by a handle_render
+            // CALL, which sets another expectation; refused, or its
+            // queries failed.
+            assert(response.status_code == 503 or response.status_code == 500);
+            env.stats.refused += 1;
+        },
+    }
+}
+
+/// The page the client was sent is the page the answer carried, every
+/// byte: as is, or in one patch event for Datastar (none for no page).
+fn page_check(env: *Env, body: []const u8, page: []const u8) void {
+    if (!env.request.datastar) {
+        assert(std.mem.eql(u8, body, page));
+        return;
+    }
+    if (page.len == 0) {
+        assert(body.len == 0);
+        return;
+    }
+    const head = datastar_event_head;
+    const tail = datastar_event_tail;
+    assert(body.len == head.len + page.len + tail.len);
+    assert(std.mem.eql(u8, body[0..head.len], head));
+    assert(std.mem.eql(u8, body[head.len..][0..page.len], page));
+    assert(std.mem.eql(u8, body[head.len + page.len ..], tail));
+}
+
+/// An answer the server could take or not: refused, nothing changed;
+/// taken, the page sent is the answer's last bytes, and what comes
+/// before it is the header, the writes and dispatches the log entry
+/// holds (`entry_account`, checked when it was taken), and the
+/// dispatch count; none of it cut.
+fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
+    const request = &env.request;
+    const answer = env.saved[0..request.saved_len];
+    switch (response.status_code) {
+        503 => {
+            assert(request.either_entry_len == 0);
+            assert(request.either_changes_delta == 0);
+            assert(request.either_rows_delta == 0);
+            env.stats.refused += 1;
+        },
+        500 => {
+            assert(request.either_entry_len == 0);
+            assert(request.either_rows_delta == 0);
+            env.stats.failed += 1;
+        },
+        200 => {
+            const page_len = if (!request.datastar or response.body.len == 0)
+                response.body.len
+            else
+                response.body.len - datastar_event_head.len - datastar_event_tail.len;
+            assert(page_len <= answer.len);
+            const page = answer[answer.len - page_len ..];
+            page_check(env, response.body, page);
+            // What is not page: the header, then the log entry's body
+            // and the dispatch count between its two sections.
+            const status_len = std.mem.readInt(u16, answer[0..2], .big);
+            const header_len = 2 + @as(usize, status_len) + 2;
+            const middle = answer.len - page_len - header_len;
+            const body_len = if (request.either_entry_len == 0)
+                0
+            else
+                request.either_entry_len - @sizeOf(wal_mod.EntryHeader);
+            assert(middle == body_len + 1);
+            env.stats.either_accepted += 1;
+            env.stats.accepted += 1;
+        },
+        else => std.debug.panic("sidecar answer fuzz: status {d}", .{response.status_code}),
+    }
+}
+
+// =====================================================================
+// Handle answers.
+// =====================================================================
+
+fn handle_make(env: *Env, context: HandleContext) HandleRecord {
+    const record = handle_make_any(env, context);
+    if (!session_actions_sent and context.datastar != null) {
+        // The byte the server reads as the session action, wherever the
+        // status length puts it.
+        const answer = env.answer[0..record.len];
+        if (answer.len >= 2) {
+            const at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
+            if (at < answer.len and (answer[at] == 1 or answer[at] == 2)) answer[at] = 0;
+        }
+    }
+    return record;
+}
+
+fn handle_make_any(env: *Env, context: HandleContext) HandleRecord {
+    const mode = env.prng.enum_weighted(AnswerMode, env.weights.answer);
+    var encoder: Encoder = .{ .buf = env.answer };
+    return switch (mode) {
+        .valid => handle_build(env, &encoder, context, handle_shape_valid(env, context)),
+        .write_fails => handle_build(env, &encoder, context, handle_shape_fails(env, context)),
+        .limit => handle_build(env, &encoder, context, handle_shape_limit(env, context)),
+        .mutated => handle_mutate(env, &encoder, context),
+        .truncated => handle_truncate(env, &encoder, context),
+        .random => handle_random(env, &encoder),
+    };
+}
+
+fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
+    const prng = &env.prng;
+    var shape: HandleShape = .{ .page_len = page_len_random(env, context) };
+    if (context.mutation) {
+        if (!prng.chance(PRNG.ratio(1, 4))) {
+            shape.writes = if (prng.chance(PRNG.ratio(1, 8)))
+                prng.range_inclusive(u8, 1, protocol.writes_max)
+            else
+                prng.range_inclusive(u8, 1, 4);
+        }
+        const room = @min(context.dispatch_room, constants.dispatches_per_handle_max);
+        if (room > 0 and prng.chance(PRNG.ratio(1, 4))) {
+            shape.dispatches = prng.range_inclusive(u8, 1, room);
+        }
+    }
+    return shape;
+}
+
+fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
+    var shape = handle_shape_valid(env, context);
+    shape.writes = @max(shape.writes, 1);
+    shape.fails_index = env.prng.int_inclusive(u8, shape.writes - 1);
+    // Now and then with a page in a large buffer, which the failure
+    // must give back.
+    if (context.datastar) |datastar| {
+        if (env.prng.boolean()) {
+            shape.page_len = env.prng.range_inclusive(
+                u32,
+                page_max(.connection, datastar) + 1,
+                page_max(.large, datastar),
+            );
+        }
+    }
+    return shape;
+}
+
+/// A page under the response's budgets, mostly short, now and then at
+/// or past what a connection's own buffer holds.
+fn page_len_random(env: *Env, context: HandleContext) u32 {
+    const prng = &env.prng;
+    const datastar = context.datastar orelse {
+        // A completion's page is not sent: no budget.
+        return if (prng.chance(PRNG.ratio(1, 8)))
+            prng.int_inclusive(u32, 150_000)
+        else
+            prng.int_inclusive(u32, 300);
+    };
+    const connection_max = page_max(.connection, datastar);
+    const large_max = page_max(.large, datastar);
+    return switch (prng.int_inclusive(u8, 9)) {
+        0 => 0,
+        1...5 => prng.int_inclusive(u32, 300),
+        6 => connection_max,
+        7 => prng.range_inclusive(u32, connection_max - 16, connection_max + 16),
+        8 => prng.range_inclusive(u32, connection_max + 1, large_max),
+        9 => large_max,
+        else => unreachable,
+    };
+}
+
+fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
+    const prng = &env.prng;
+    const limit = prng.enum_weighted(HandleLimit, env.weights.handle_limit);
+    var shape: HandleShape = .{ .page_len = prng.int_inclusive(u32, 64) };
+    const datastar = context.datastar orelse prng.boolean();
+    switch (limit) {
+        .writes_at => shape.writes = protocol.writes_max,
+        .writes_over => shape.writes = protocol.writes_max + 1,
+        .sql_at, .sql_over, .sql_empty => {
+            shape.writes = prng.range_inclusive(u8, 1, 3);
+            shape.sql_len_index = prng.int_inclusive(u8, shape.writes - 1);
+            shape.sql_len = switch (limit) {
+                .sql_at => protocol.sql_max,
+                .sql_over => protocol.sql_max + 1,
+                .sql_empty => 0,
+                else => unreachable,
+            };
+        },
+        .parameters_max => {
+            shape.writes = prng.range_inclusive(u8, 1, 3);
+            shape.parameters_max_index = prng.int_inclusive(u8, shape.writes - 1);
+        },
+        .cell_value_max => {
+            shape.writes = prng.range_inclusive(u8, 1, 3);
+            shape.code_len_index = prng.int_inclusive(u8, shape.writes - 1);
+            shape.code_len = protocol.cell_value_max;
+        },
+        .dispatches_at => shape.dispatches = constants.dispatches_per_handle_max,
+        .dispatches_over => shape.dispatches = constants.dispatches_per_handle_max + 1,
+        .page_connection_at => shape.page_len = page_max(.connection, datastar),
+        .page_connection_over => shape.page_len = page_max(.connection, datastar) + 1,
+        .page_large_at => shape.page_len = page_max(.large, datastar),
+        .page_large_over => shape.page_len = page_max(.large, datastar) + 1,
+        .frame_full => {
+            // A mutation's rows fill the frame; a read's page does,
+            // over every budget.
+            shape.frame_full = true;
+            shape.writes = if (context.mutation) 4 else 0;
+            shape.page_len = if (context.mutation)
+                prng.range_inclusive(u32, 1_000, 2_000)
+            else
+                answer_max;
+        },
+    }
+    return shape;
+}
+
+/// What the server must do with an answer built from `shape`, with a
+/// page of `page_len`: the limits, then what the request can take.
+fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Verdict {
+    if (shape.writes > protocol.writes_max) return .refuse;
+    if (shape.sql_len_index != null) {
+        if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
+    }
+    if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
+    if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0)) return .refuse;
+    if (context.datastar) |datastar| {
+        if (page_len > page_max(.large, datastar)) return .refuse;
+    }
+    if (shape.dispatches > context.dispatch_room) return .refuse;
+    if (context.datastar) |datastar| {
+        if (page_len > page_max(.connection, datastar) and context.pool_free == 0) {
+            return .refuse;
+        }
+    }
+    if (shape.fails_index != null) return .fail;
+    return .accept;
+}
+
+fn handle_build(
+    env: *Env,
+    encoder: *Encoder,
+    context: HandleContext,
+    shape: HandleShape,
+) HandleRecord {
+    const prng = &env.prng;
+    // The status: "ok", or one the project does not have, which the
+    // server takes as `storage_error`.
+    const status: []const u8 = if (prng.chance(PRNG.ratio(1, 8))) "zz" else "ok";
+    encoder.int(u16, @intCast(status.len));
+    encoder.bytes(status);
+    // The session action: none, or any byte (past 2, none as well).
+    encoder.int(u8, if (prng.chance(PRNG.ratio(1, 8))) prng.int(u8) else 0);
+    encoder.int(u8, shape.writes);
+    var record: HandleRecord = .{
+        .verdict = undefined,
+        .len = 0,
+        .writes_start = encoder.len,
+        .write_count = shape.writes,
+        .dispatch_count_at = 0,
+        .dispatch_count = shape.dispatches,
+        .page_start = 0,
+    };
+    for (0..shape.writes) |index| {
+        record.write_at[index] = encoder.len;
+        record.rows[index] = write_build(env, encoder, shape, @intCast(index));
+    }
+    record.dispatch_count_at = encoder.len;
+    encoder.int(u8, shape.dispatches);
+    for (0..shape.dispatches) |index| {
+        record.dispatch_at[index] = encoder.len;
+        dispatch_build(env, encoder);
+    }
+    record.page_start = encoder.len;
+    const page_len = @min(shape.page_len, encoder.room());
+    encoder.letters(prng, page_len);
+    if (shape.frame_full) assert(encoder.len == answer_max);
+    record.len = encoder.len;
+    record.verdict = handle_verdict(context, shape, page_len);
+    return record;
+}
+
+/// `[sql_len][sql][param_count][params]`: the insert of one row, its
+/// email new (or taken, for the write that fails).
+fn write_build(env: *Env, encoder: *Encoder, shape: HandleShape, index: u8) Row {
+    const prng = &env.prng;
+    const parameters_max = shape.parameters_max_index == index;
+    const sql: []const u8 = if (parameters_max) insert_sql_parameters_max else insert_sql;
+    const sql_len: usize = if (shape.sql_len_index == index) shape.sql_len else sql.len;
+    encoder.int(u16, @intCast(sql_len));
+    if (sql_len >= sql.len) {
+        encoder.bytes(sql);
+        @memset(encoder.buf[encoder.len..][0 .. sql_len - sql.len], ' ');
+        encoder.len += @intCast(sql_len - sql.len);
+    } else {
+        // Shorter than the insert: none at all.
+        assert(sql_len == 0);
+    }
+    const parameters: u8 = if (parameters_max) protocol.parameters_max else 2;
+    encoder.int(u8, parameters);
+
+    var email_buf: [16]u8 = undefined;
+    const email = if (shape.fails_index == index)
+        taken_email
+    else
+        std.fmt.bufPrint(&email_buf, "f{d}", .{env.email_next}) catch unreachable;
+    env.email_next += 1;
+    encoder.int(u8, @intFromEnum(protocol.TypeTag.text));
+    encoder.int(u16, @intCast(email.len));
+    const email_at = encoder.len;
+    encoder.bytes(email);
+
+    const code_len: u32 = if (shape.code_len_index == index)
+        shape.code_len
+    else if (shape.frame_full and index + 1 == shape.writes)
+        frame_full_code_len(encoder, shape, index)
+    else if (shape.frame_full)
+        65_300
+    else
+        prng.int_inclusive(u32, 24);
+    assert(code_len <= protocol.cell_value_max);
+    encoder.int(u8, @intFromEnum(protocol.TypeTag.text));
+    encoder.int(u16, @intCast(code_len));
+    const code_at = encoder.len;
+    encoder.letters(prng, code_len);
+    if (parameters_max) {
+        for (2..protocol.parameters_max) |_| encoder.int(u8, @intFromEnum(protocol.TypeTag.null));
+    }
+    return .{
+        .email_at = email_at,
+        .email_len = @intCast(email.len),
+        .code_at = code_at,
+        .code_len = code_len,
+    };
+}
+
+/// The code of the last write of a full frame: what is left once the
+/// dispatch count and the page are kept room for.
+fn frame_full_code_len(encoder: *const Encoder, shape: HandleShape, index: u8) u32 {
+    _ = index;
+    // Written so far of this write: SQL length, SQL, parameter count,
+    // the email's tag, length and bytes; to come: the code's tag and
+    // length, then the dispatch count and the page.
+    const after = 1 + 2 + 1 + shape.page_len;
+    assert(encoder.room() >= after);
+    return encoder.room() - after;
+}
+
+/// `[name_len][name][args_len][args]`: a worker of this project, with an
+/// id and a JSON body.
+fn dispatch_build(env: *Env, encoder: *Encoder) void {
+    const prng = &env.prng;
+    const name = @tagName(worker_operations[prng.index(worker_operations)]);
+    encoder.int(u8, @intCast(name.len));
+    encoder.bytes(name);
+    const body = "{\"n\":1}";
+    encoder.int(u16, 16 + body.len);
+    var id: [16]u8 = undefined;
+    prng.fill(&id);
+    encoder.bytes(&id);
+    encoder.bytes(body);
+}
+
+fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
+    const prng = &env.prng;
+    const len = switch (prng.int_inclusive(u8, 9)) {
+        0...4 => prng.int_inclusive(u32, 16),
+        5...7 => prng.int_inclusive(u32, 256),
+        8 => prng.int_inclusive(u32, 8_192),
+        9 => prng.int_inclusive(u32, answer_max),
+        else => unreachable,
+    };
+    prng.fill(encoder.buf[0..len]);
+    // Now and then a header the server reads past: a short status, no
+    // session action, a few writes.
+    if (len >= 6 and prng.boolean()) {
+        const status_len = prng.int_inclusive(u16, 2);
+        std.mem.writeInt(u16, encoder.buf[0..2], status_len, .big);
+        encoder.buf[2 + status_len] = 0;
+        encoder.buf[3 + status_len] = prng.int_inclusive(u8, 3);
+    }
+    encoder.len = len;
+    return .{
+        .verdict = .either,
+        .len = len,
+        .writes_start = 0,
+        .write_count = 0,
+        .dispatch_count_at = 0,
+        .dispatch_count = 0,
+        .page_start = len,
+    };
+}
+
+/// A valid answer cut at one byte: before its page, refused (a header,
+/// write or dispatch cut short, or no dispatch count); in its page, the
+/// shorter page taken.
+fn handle_truncate(env: *Env, encoder: *Encoder, context: HandleContext) HandleRecord {
+    const prng = &env.prng;
+    const shape = handle_shape_valid(env, context);
+    var record = handle_build(env, encoder, context, shape);
+    if (record.len == 0) return record;
+    // Mostly at or around a section's edge.
+    const edges = [_]u32{ 0, 2, record.writes_start, record.dispatch_count_at, record.page_start };
+    const cut = if (prng.boolean())
+        prng.int_inclusive(u32, record.len - 1)
+    else
+        @min(record.len - 1, edges[prng.index(&edges)] +| prng.int_inclusive(u32, 2) -| 1);
+    record.len = cut;
+    if (cut < record.page_start) {
+        record.verdict = .refuse;
+    } else {
+        record.verdict = handle_verdict(context, shape, cut - record.page_start);
+    }
+    return record;
+}
+
+/// A valid answer with one field changed. The verdict is the server's
+/// to choose unless the change refuses the answer whatever follows it.
+fn handle_mutate(env: *Env, encoder: *Encoder, context: HandleContext) HandleRecord {
+    const prng = &env.prng;
+    var shape = handle_shape_valid(env, context);
+    if (context.mutation) {
+        shape.writes = @max(shape.writes, 1);
+        if (context.dispatch_room > 0) shape.dispatches = @max(shape.dispatches, 1);
+    }
+    var record = handle_build(env, encoder, context, shape);
+    var field = prng.enum_weighted(HandleField, env.weights.handle_field);
+    const writes_fields = field == .sql_len or field == .param_count or
+        field == .param_tag or field == .param_len;
+    if (writes_fields and record.write_count == 0) field = .write_count;
+    const dispatch_fields = field == .name_len or field == .args_len;
+    if (dispatch_fields and record.dispatch_count == 0) field = .dispatch_count;
+    record.verdict = handle_field_mutate(env, encoder, context, &record, field);
+    record.len = encoder.len;
+    return record;
+}
+
+fn handle_field_mutate(
+    env: *Env,
+    encoder: *Encoder,
+    context: HandleContext,
+    record: *HandleRecord,
+    field: HandleField,
+) Verdict {
+    const prng = &env.prng;
+    const buf = encoder.buf;
+    const len = record.len;
+    switch (field) {
+        .status_len => {
+            const value = value_mutate(prng, 2, u16, len);
+            std.mem.writeInt(u16, buf[0..2], value, .big);
+            if (value == 2) return record.verdict;
+            return if (2 + @as(u32, value) + 3 > len) .refuse else .either;
+        },
+        .write_count => {
+            const at = record.writes_start - 1;
+            const value = value_mutate(prng, record.write_count, u8, 255);
+            buf[at] = value;
+            if (value == record.write_count) return record.verdict;
+            if (value > protocol.writes_max) return .refuse;
+            if (!context.mutation and value > 0) return .refuse;
+            return .either;
+        },
+        .sql_len => {
+            const at = record.write_at[prng.int_inclusive(u8, record.write_count - 1)];
+            const actual = std.mem.readInt(u16, buf[at..][0..2], .big);
+            const value = value_mutate(prng, actual, u16, len - @as(u32, @intCast(at)));
+            std.mem.writeInt(u16, buf[at..][0..2], value, .big);
+            if (value == actual) return record.verdict;
+            if (value == 0 or value > protocol.sql_max) return .refuse;
+            return if (at + 2 + @as(u32, value) + 1 > len) .refuse else .either;
+        },
+        .param_count => {
+            const at = record.write_at[prng.int_inclusive(u8, record.write_count - 1)];
+            const count_at = at + 2 + std.mem.readInt(u16, buf[at..][0..2], .big);
+            buf[count_at] = value_mutate(prng, buf[count_at], u8, 255);
+            return if (buf[count_at] == 2) record.verdict else .either;
+        },
+        .param_tag => {
+            const row = record.rows[prng.int_inclusive(u8, record.write_count - 1)];
+            const tag_at = (if (prng.boolean()) row.email_at else row.code_at) - 3;
+            buf[tag_at] = prng.int(u8);
+            if (buf[tag_at] == @intFromEnum(protocol.TypeTag.text)) return record.verdict;
+            _ = std.meta.intToEnum(protocol.TypeTag, buf[tag_at]) catch return .refuse;
+            return .either;
+        },
+        .param_len => {
+            const row = record.rows[prng.int_inclusive(u8, record.write_count - 1)];
+            const len_at = (if (prng.boolean()) row.email_at else row.code_at) - 2;
+            const actual = std.mem.readInt(u16, buf[len_at..][0..2], .big);
+            const value = value_mutate(prng, actual, u16, len - len_at);
+            std.mem.writeInt(u16, buf[len_at..][0..2], value, .big);
+            return if (value == actual) record.verdict else .either;
+        },
+        else => return handle_dispatch_mutate(env, encoder, context, record, field),
+    }
+}
+
+fn handle_dispatch_mutate(
+    env: *Env,
+    encoder: *Encoder,
+    context: HandleContext,
+    record: *HandleRecord,
+    field: HandleField,
+) Verdict {
+    const prng = &env.prng;
+    const buf = encoder.buf;
+    const len = record.len;
+    switch (field) {
+        .dispatch_count => {
+            const at = record.dispatch_count_at;
+            const value = value_mutate(prng, record.dispatch_count, u8, 255);
+            buf[at] = value;
+            if (value == record.dispatch_count) return record.verdict;
+            if (value > constants.dispatches_per_handle_max) return .refuse;
+            if (!context.mutation and value > 0) return .refuse;
+            return .either;
+        },
+        .name_len => {
+            const at = record.dispatch_at[prng.int_inclusive(u8, record.dispatch_count - 1)];
+            const actual = buf[at];
+            buf[at] = value_mutate(prng, actual, u8, 255);
+            if (buf[at] == actual) return record.verdict;
+            if (buf[at] == 0 or buf[at] > constants.worker_name_max) return .refuse;
+            return .either;
+        },
+        .args_len => {
+            const at = record.dispatch_at[prng.int_inclusive(u8, record.dispatch_count - 1)];
+            const args_at = at + 1 + buf[at];
+            const actual = std.mem.readInt(u16, buf[args_at..][0..2], .big);
+            const value = value_mutate(prng, actual, u16, len - args_at);
+            std.mem.writeInt(u16, buf[args_at..][0..2], value, .big);
+            if (value == actual) return record.verdict;
+            if (value < 16 or value > constants.worker_args_max) return .refuse;
+            return if (args_at + 2 + @as(u32, value) > len) .refuse else .either;
+        },
+        .count_dropped => {
+            // The dispatch count's byte taken out: the writes run on
+            // into the dispatches.
+            const at = record.dispatch_count_at;
+            stdx.copy_left(.inexact, u8, buf[at .. len - 1], buf[at + 1 .. len]);
+            encoder.len = len - 1;
+            return .either;
+        },
+        .byte_inserted => {
+            if (len == answer_max) return record.verdict;
+            const edges = [_]u32{
+                record.writes_start,
+                record.dispatch_count_at,
+                record.page_start,
+            };
+            const at = edges[prng.index(&edges)];
+            stdx.copy_right(.inexact, u8, buf[at + 1 .. len + 1], buf[at..len]);
+            buf[at] = prng.int(u8);
+            encoder.len = len + 1;
+            return .either;
+        },
+        else => unreachable,
+    }
+}
+
+/// A length or count changed as the generator's modes say: one off
+/// either way, zero, the type's most, past the end of what is there,
+/// or any value.
+fn value_mutate(prng: *PRNG, actual: anytype, comptime T: type, left: u32) T {
+    const max = std.math.maxInt(T);
+    return switch (prng.int_inclusive(u8, 5)) {
+        0 => actual +| 1,
+        1 => actual -| 1,
+        2 => 0,
+        3 => max,
+        4 => @intCast(@min(max, left +| 1)),
+        5 => prng.int(T),
+        else => unreachable,
+    };
+}
+
+// =====================================================================
+// Route results.
+// =====================================================================
+
+fn route_make(env: *Env) RouteRecord {
+    const mode = env.prng.enum_weighted(RouteMode, env.weights.route);
+    var encoder: Encoder = .{ .buf = env.answer };
+    return switch (mode) {
+        .valid => route_build(env, &encoder, route_shape_valid(env)),
+        .limit => route_build(env, &encoder, route_shape_limit(env)),
+        .mutated => route_mutate(env, &encoder),
+        .truncated => route_truncate(env, &encoder),
+        .random => route_random(env, &encoder),
+    };
+}
+
+fn route_shape_valid(env: *Env) RouteShape {
+    const prng = &env.prng;
+    const queries = if (prng.chance(PRNG.ratio(1, 8)))
+        prng.int_inclusive(u8, protocol.queries_max)
+    else
+        prng.int_inclusive(u8, 3);
+    return .{
+        .operation = @intFromEnum(route_operations[prng.index(route_operations)]),
+        .body_len = if (prng.chance(PRNG.ratio(1, 8)))
+            prng.int_inclusive(u32, App.body_max)
+        else
+            prng.int_inclusive(u32, 64),
+        .queries = queries,
+        .text_len = prng.int_inclusive(u32, 32),
+    };
+}
+
+fn route_shape_limit(env: *Env) RouteShape {
+    const prng = &env.prng;
+    var shape = route_shape_valid(env);
+    shape.body_len = prng.int_inclusive(u32, 16);
+    shape.queries = @max(shape.queries, 1);
+    switch (prng.enum_weighted(RouteLimit, env.weights.route_limit)) {
+        .queries_at => shape.queries = protocol.queries_max,
+        .queries_over => shape.queries = protocol.queries_max + 1,
+        .declarations_at => return route_shape_declarations(shape, false),
+        .declarations_over => return route_shape_declarations(shape, true),
+        .body_at => shape.body_len = App.body_max,
+        .body_over => shape.body_len = App.body_max + 1,
+        .sql_at, .sql_over, .sql_empty => |limit| {
+            shape.sql_len_index = prng.int_inclusive(u8, shape.queries - 1);
+            shape.sql_len = switch (limit) {
+                .sql_at => protocol.sql_max,
+                .sql_over => protocol.sql_max + 1,
+                .sql_empty => 0,
+                else => unreachable,
+            };
+        },
+        .keys_fewer => shape.keys_delta = -1,
+        .keys_more => shape.keys_delta = 1,
+        .key_mode => shape.key_mode_wrong_index = prng.int_inclusive(u8, shape.queries - 1),
+        .trailing => shape.trailing = prng.range_inclusive(u8, 1, 8),
+        .no_query_count => shape.no_query_count = true,
+    }
+    return shape;
+}
+
+/// Three queries whose text parameters make the declarations exactly
+/// `declarations_max` bytes, or one more:
+///   [query_count] 3 × ([mode][sql_len][sql][param_count][tag][len][text])
+///   [key_count] 3 × ([key_len][key][mode]), keys of one byte.
+fn route_shape_declarations(shape_in: RouteShape, over: bool) RouteShape {
+    var shape = shape_in;
+    const query_fixed = 1 + 2 + declaration_sql.len + 1 + 1 + 2;
+    const fixed = 1 + 3 * query_fixed + 1 + 3 * (1 + 1 + 1);
+    const texts: u32 = protocol.declarations_max + @as(u32, @intFromBool(over)) - @as(u32, fixed);
+    shape.queries = 3;
+    shape.keys_delta = 0;
+    shape.text_lens = .{ texts / 3, texts / 3, texts - 2 * (texts / 3) };
+    for (shape.text_lens.?) |text_len| assert(text_len <= protocol.cell_value_max);
+    return shape;
+}
+
+/// What the server must do with a route result built from `shape`, its
+/// declarations `declarations_len` bytes.
+fn route_verdict(shape: RouteShape, declarations_len: u32) Verdict {
+    if (shape.no_query_count) return .refuse;
+    if (shape.body_len > App.body_max) return .refuse;
+    if (declarations_len > protocol.declarations_max) return .refuse;
+    if (shape.queries > protocol.queries_max) return .refuse;
+    if (shape.sql_len_index != null) {
+        if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
+    }
+    if (shape.keys_delta != 0) return .refuse;
+    if (shape.key_mode_wrong_index != null) return .refuse;
+    if (shape.trailing > 0) return .refuse;
+    return .accept;
+}
+
+fn route_build(env: *Env, encoder: *Encoder, shape: RouteShape) RouteRecord {
+    const prng = &env.prng;
+    encoder.int(u16, shape.operation);
+    var id: [16]u8 = undefined;
+    prng.fill(&id);
+    encoder.bytes(&id);
+    encoder.int(u16, @intCast(shape.body_len));
+    encoder.letters(prng, shape.body_len);
+    var record: RouteRecord = .{
+        .verdict = undefined,
+        .len = 0,
+        .operation = shape.operation,
+        .body_len = shape.body_len,
+        .query_count = shape.queries,
+        .key_count_at = 0,
+    };
+    const declarations_at = encoder.len;
+    if (!shape.no_query_count) {
+        encoder.int(u8, shape.queries);
+        var modes: [queries_built_max]protocol.QueryMode = undefined;
+        for (modes[0..shape.queries], 0..) |*mode, index| {
+            record.query_at[index] = encoder.len;
+            mode.* = if (prng.boolean()) .query else .query_all;
+            declaration_build(env, encoder, shape, @intCast(index), mode.*);
+        }
+        record.key_count_at = encoder.len;
+        const keys: u8 = @intCast(@as(i16, shape.queries) + shape.keys_delta);
+        encoder.int(u8, keys);
+        for (0..keys) |index| {
+            record.key_at[index] = encoder.len;
+            const mode: protocol.QueryMode = if (index < shape.queries) modes[index] else .query;
+            const wrong = shape.key_mode_wrong_index == @as(u8, @intCast(index));
+            encoder.int(u8, 1);
+            encoder.bytes("k");
+            encoder.int(u8, @intFromEnum(mode) ^ @intFromBool(wrong));
+        }
+        encoder.letters(prng, shape.trailing);
+    }
+    record.len = encoder.len;
+    record.verdict = route_verdict(shape, encoder.len - declarations_at);
+    return record;
+}
+
+/// `[mode][sql_len][sql][param_count][params]`: a query of
+/// `login_codes` by one text parameter.
+fn declaration_build(
+    env: *Env,
+    encoder: *Encoder,
+    shape: RouteShape,
+    index: u8,
+    mode: protocol.QueryMode,
+) void {
+    encoder.int(u8, @intFromEnum(mode));
+    const sql_len: u32 = if (shape.sql_len_index == index) shape.sql_len else declaration_sql.len;
+    encoder.int(u16, @intCast(sql_len));
+    if (sql_len > 0) {
+        assert(sql_len >= declaration_sql.len);
+        encoder.bytes(declaration_sql);
+        @memset(encoder.buf[encoder.len..][0 .. sql_len - declaration_sql.len], ' ');
+        encoder.len += sql_len - @as(u32, declaration_sql.len);
+    }
+    encoder.int(u8, 1);
+    const text_len = if (shape.text_lens) |lens| lens[index] else shape.text_len;
+    encoder.int(u8, @intFromEnum(protocol.TypeTag.text));
+    encoder.int(u16, @intCast(text_len));
+    encoder.letters(&env.prng, text_len);
+}
+
+/// A valid route result cut at one byte: refused, wherever the cut is
+/// (nothing may follow the keys, so nothing may be missing either).
+fn route_truncate(env: *Env, encoder: *Encoder) RouteRecord {
+    var record = route_build(env, encoder, route_shape_valid(env));
+    assert(record.verdict == .accept);
+    const prng = &env.prng;
+    const edges = [_]u32{
+        2,
+        18,
+        route_body_at,
+        route_body_at + record.body_len,
+        record.key_count_at,
+    };
+    record.len = if (prng.boolean())
+        prng.int_inclusive(u32, record.len - 1)
+    else
+        @min(record.len - 1, edges[prng.index(&edges)] +| prng.int_inclusive(u32, 2) -| 1);
+    record.verdict = .refuse;
+    return record;
+}
+
+fn route_random(env: *Env, encoder: *Encoder) RouteRecord {
+    const prng = &env.prng;
+    const len = switch (prng.int_inclusive(u8, 3)) {
+        0, 1 => prng.int_inclusive(u32, 64),
+        2 => prng.int_inclusive(u32, 1_024),
+        3 => prng.int_inclusive(u32, 140_000),
+        else => unreachable,
+    };
+    prng.fill(encoder.buf[0..len]);
+    // Now and then an operation and a short body the server reads past.
+    if (len >= route_body_at and prng.boolean()) {
+        const operation = route_operations[prng.index(route_operations)];
+        std.mem.writeInt(u16, encoder.buf[0..2], @intFromEnum(operation), .big);
+        std.mem.writeInt(u16, encoder.buf[18..20], prng.int_inclusive(u16, 8), .big);
+    }
+    encoder.len = len;
+    return .{
+        .verdict = .either,
+        .len = len,
+        .operation = 0,
+        .body_len = 0,
+        .query_count = 0,
+        .key_count_at = 0,
+    };
+}
+
+/// A valid route result with one field changed. Refused whatever follows
+/// when the change is to a value the server refuses on sight, or to a
+/// mode or a key count, which the keys must repeat; otherwise the
+/// server's to choose.
+fn route_mutate(env: *Env, encoder: *Encoder) RouteRecord {
+    const prng = &env.prng;
+    var shape = route_shape_valid(env);
+    shape.queries = @max(shape.queries, 1);
+    var record = route_build(env, encoder, shape);
+    assert(record.verdict == .accept);
+    const field = prng.enum_weighted(RouteField, env.weights.route_field);
+    record.verdict = route_field_mutate(env, encoder, &record, field);
+    record.len = encoder.len;
+    return record;
+}
+
+fn route_field_mutate(
+    env: *Env,
+    encoder: *Encoder,
+    record: *RouteRecord,
+    field: RouteField,
+) Verdict {
+    const prng = &env.prng;
+    const buf = encoder.buf;
+    const len = record.len;
+    const query = prng.int_inclusive(u8, record.query_count - 1);
+    switch (field) {
+        .operation => {
+            const value: u16 = switch (prng.int_inclusive(u8, 2)) {
+                0 => prng.int(u16),
+                1 => @intFromEnum(prng.enum_uniform(App.Operation)),
+                2 => @intFromEnum(App.Operation.root),
+                else => unreachable,
+            };
+            std.mem.writeInt(u16, buf[0..2], value, .big);
+            const operation = std.meta.intToEnum(App.Operation, value) catch return .refuse;
+            if (operation == .root) return .refuse;
+            return if (route_operation(value)) .accept else .either;
+        },
+        .body_len => {
+            const actual: u16 = @intCast(record.body_len);
+            const value = value_mutate(prng, actual, u16, len - route_body_at);
+            std.mem.writeInt(u16, buf[18..20], value, .big);
+            if (value == record.body_len) return .accept;
+            if (route_body_at + @as(u32, value) > len) return .refuse;
+            if (value > App.body_max) return .refuse;
+            return .either;
+        },
+        .query_count => {
+            const at = route_body_at + record.body_len;
+            buf[at] = value_mutate(prng, record.query_count, u8, 255);
+            if (buf[at] == record.query_count) return .accept;
+            if (buf[at] > protocol.queries_max) return .refuse;
+            return .either;
+        },
+        .query_mode => {
+            const at = record.query_at[query];
+            const actual = buf[at];
+            buf[at] = value_mutate(prng, actual, u8, 255);
+            return if (buf[at] == actual) .accept else .refuse;
+        },
+        .sql_len => {
+            const at = record.query_at[query] + 1;
+            const actual = std.mem.readInt(u16, buf[at..][0..2], .big);
+            const value = value_mutate(prng, actual, u16, len - @as(u32, @intCast(at)));
+            std.mem.writeInt(u16, buf[at..][0..2], value, .big);
+            if (value == actual) return .accept;
+            if (value == 0 or value > protocol.sql_max) return .refuse;
+            return .either;
+        },
+        .param_count => {
+            const at = record.query_at[query] + 1 + 2 + declaration_sql.len;
+            buf[at] = value_mutate(prng, buf[at], u8, 255);
+            return if (buf[at] == 1) .accept else .either;
+        },
+        .param_len => {
+            const at = record.query_at[query] + 1 + 2 + declaration_sql.len + 1 + 1;
+            const actual = std.mem.readInt(u16, buf[at..][0..2], .big);
+            const value = value_mutate(prng, actual, u16, len - @as(u32, @intCast(at)));
+            std.mem.writeInt(u16, buf[at..][0..2], value, .big);
+            return if (value == actual) .accept else .either;
+        },
+        .key_count => {
+            const at = record.key_count_at;
+            buf[at] = value_mutate(prng, record.query_count, u8, 255);
+            return if (buf[at] == record.query_count) .accept else .refuse;
+        },
+        .key_len => {
+            const at = record.key_at[query];
+            buf[at] = value_mutate(prng, buf[at], u8, 255);
+            return if (buf[at] == 1) .accept else .either;
+        },
+        .key_mode => {
+            const at = record.key_at[query] + 2;
+            const actual = buf[at];
+            buf[at] = value_mutate(prng, actual, u8, 255);
+            return if (buf[at] == actual) .accept else .refuse;
+        },
+        .trailing => {
+            const count = prng.range_inclusive(u32, 1, 16);
+            encoder.letters(prng, count);
+            return .refuse;
+        },
+    }
+}

@@ -98,11 +98,15 @@ const Fuzzer = enum {
     worker_dispatch,
     codec,
     render,
+    sidecar_answer,
+
+    /// Every fuzzer of both binaries (`fuzzers.zig`).
+    const names_all = fuzzer_registry.names ++ fuzzer_registry.names_sidecar;
 
     comptime {
         // Cross-check against fuzzers.zig. Drift in either direction
         // breaks the build instead of silently dropping coverage.
-        outer1: for (fuzzer_registry.names) |name| {
+        outer1: for (names_all) |name| {
             for (@typeInfo(Fuzzer).@"enum".fields) |f| {
                 if (std.mem.eql(u8, f.name, name)) continue :outer1;
             }
@@ -111,12 +115,21 @@ const Fuzzer = enum {
         }
         outer2: for (@typeInfo(Fuzzer).@"enum".fields) |f| {
             if (std.mem.eql(u8, f.name, "canary")) continue;
-            for (fuzzer_registry.names) |name| {
+            for (names_all) |name| {
                 if (std.mem.eql(u8, f.name, name)) continue :outer2;
             }
             @compileError("cfo.zig:Fuzzer has '" ++ f.name ++
                 "' but fuzzers.zig is missing it");
         }
+    }
+
+    /// Whether the fuzzer is in `tiger-fuzz-sidecar`, the binary
+    /// compiled with the sidecar simulation's project, not the shop's.
+    fn sidecar(comptime fuzzer: Fuzzer) bool {
+        for (fuzzer_registry.names_sidecar) |name| {
+            if (std.mem.eql(u8, @tagName(fuzzer), name)) return true;
+        }
+        return false;
     }
 
     const weights = std.enums.EnumArray(Fuzzer, u32).init(.{
@@ -129,13 +142,21 @@ const Fuzzer = enum {
         .worker_dispatch = 2,
         .codec = 2,
         .render = 2,
+        // Every request through the whole server, with SQLite: the
+        // slowest per event, and the boundary every sidecar answer
+        // crosses.
+        .sidecar_answer = 3,
     });
 
-    // All fuzzers go through one binary (tiger-fuzz) via fuzz_tests.zig.
-    // No per-fuzzer build variants, no -Drelease, no separate targets.
+    // Fuzzers go through two binaries, both built from fuzz_tests.zig:
+    // tiger-fuzz (the shop's) and tiger-fuzz-sidecar (the sidecar
+    // simulation's project; `build_fuzz` in build.zig says why), as TB
+    // builds its VOPR apart. No -Drelease. `zig build fuzz -- <name>`
+    // runs whichever holds the fuzzer, so the command shown on devhub
+    // is the same shape for both.
 
     fn args_build(comptime fuzzer: Fuzzer) []const []const u8 {
-        _ = fuzzer;
+        if (comptime fuzzer.sidecar()) return &.{"fuzz-sidecar:build"};
         return &.{"fuzz:build"};
     }
 
