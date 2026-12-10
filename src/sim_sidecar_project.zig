@@ -72,7 +72,7 @@ pub const native_insert_name = "native";
 pub const native_update_sql = "UPDATE collections SET name = ?2 WHERE id = ?1;";
 
 /// The text an update writes: one byte more than a parameter may be.
-const native_update_text = [_]u8{'b'} ** (tiger_web.app.Storage.WriteView.value_size_max + 1);
+const native_update_text = [_]u8{'b'} ** (tiger_web.protocol.cell_value_max + 1);
 
 /// What every dispatch carries when it has no text: the id and the
 /// body the simulated sidecar's handler dispatches, so that the two

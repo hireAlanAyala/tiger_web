@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
-  buildCallFrame, declarations_max, frame_max, queries_max, ResultFlag, sql_max, writes_max,
+  buildCallFrame, cell_value_max, declarations_max, frame_max, queries_max, ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -91,6 +91,15 @@ const modules: Record<string, any> = {
   },
   ctx_params_over: {
     handle: (ctx: any) => { ctx.write([insert, ...new Array(256).fill(1)]); return "ok"; },
+  },
+  value_over: {
+    handle: (_ctx: any, db: any) => {
+      db.execute(insert, id, "v".repeat(cell_value_max + 1));
+      return "ok";
+    },
+  },
+  value_at_limit: {
+    handle: (_ctx: any, db: any) => { db.execute(insert, id, "v".repeat(cell_value_max)); return "ok"; },
   },
   params_at_limit: {
     handle: (_ctx: any, db: any) => { db.execute(insert, ...new Array(255).fill(1)); return "ok"; },
@@ -260,16 +269,16 @@ function rowSetInteger(name: string, value: number): Buffer {
   return set;
 }
 
-/** A row set of one row whose text is longer than a value may be. */
+/** A row set of one row whose value has a tag that is no type. (A
+ *  value longer than a value may be can no longer be said: the limit
+ *  is what its two-byte length can say.) */
 function rowSetUnreadable(): Buffer {
-  const text = 5000;
-  const set = Buffer.alloc(2 + 2 + 1 + 4 + 1 + 2 + text, 0x61);
+  const set = Buffer.alloc(2 + 2 + 1 + 4 + 1 + 8, 0x61);
   let pos = set.writeUInt16BE(1, 0);
   pos = set.writeUInt16BE(1, pos);
   pos += set.write("t", pos);
   pos = set.writeUInt32BE(1, pos);
-  set[pos] = 0x03; pos += 1;
-  set.writeUInt16BE(text, pos);
+  set[pos] = 0x09;
   return set;
 }
 
@@ -343,6 +352,18 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("255 parameters are answered, and counted 255",
     atLimit.flag === ResultFlag.success && atLimit.data[countAt] === 255,
     `flag ${atLimit.flag}, count ${atLimit.data[countAt]}`);
+}
+
+// --- A value: at most cell_value_max bytes, the one limit read or written.
+{
+  const over = failure(await handle("value_over"));
+  check("a text parameter one byte over the limit fails the request at the call",
+    over.includes(`db.execute: parameter 2 is text of ${cell_value_max + 1} bytes; ` +
+      `the most is ${cell_value_max}`), over);
+  check("from the handler's own line", over.includes(thisFile), over);
+  const atLimit = await handle("value_at_limit");
+  check("a text parameter at the limit is answered", atLimit.flag === ResultFlag.success,
+    `flag ${atLimit.flag}`);
 }
 
 // --- The page: whole, or the request fails.

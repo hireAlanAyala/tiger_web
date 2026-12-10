@@ -15,7 +15,7 @@
 
 import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
-  queries_max, declarations_max,
+  queries_max, declarations_max, cell_value_max,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { assert } from "./types.ts";
@@ -42,11 +42,23 @@ export const route_body_max = 0xFFFF;
 export const prefetch_key_max = 0xFF;
 
 /// What is wrong with a statement, for the server's limits, or null.
-/// `sql` is the statement as it is sent.
-export function statementRefusal(sql: string, paramCount: number): string | null {
+/// `sql` is the statement as it is sent. A text or blob parameter is
+/// at most `cell_value_max` bytes, the one limit of a value, read or
+/// written (protocol.zig): what a write stores, a read returns.
+export function statementRefusal(sql: string, params: unknown[]): string | null {
   const bytes = Buffer.byteLength(sql, "utf8");
   if (bytes === 0 || bytes > sql_max) return `the SQL is ${bytes} bytes; it is 1 to ${sql_max}`;
-  if (paramCount > params_max) return `${paramCount} parameters; the most is ${params_max}`;
+  if (params.length > params_max) return `${params.length} parameters; the most is ${params_max}`;
+  for (let i = 0; i < params.length; i++) {
+    const param = params[i];
+    let size = 0;
+    if (typeof param === "string") size = Buffer.byteLength(param, "utf8");
+    else if (param instanceof Uint8Array) size = param.length;
+    if (size > cell_value_max) {
+      const kind = typeof param === "string" ? "text" : "a blob";
+      return `parameter ${i + 1} is ${kind} of ${size} bytes; the most is ${cell_value_max}`;
+    }
+  }
   return null;
 }
 
@@ -65,7 +77,7 @@ export interface Write {
 
 /// Record a write of a handle, or refuse it: more than `writes_max`
 /// writes, SQL that is empty or over `sql_max`, more than `params_max`
-/// parameters. `call` names the call in the error ("db.execute") and
+/// parameters, a parameter over `cell_value_max`. `call` names the call in the error ("db.execute") and
 /// is the function the developer called, left off the error's stack.
 export function writeRecord(
   writes: Write[], name: string, call: Function, sql: unknown, params: unknown[],
@@ -76,7 +88,7 @@ export function writeRecord(
       `${writes.length + 1}. Do the rest in a worker.`), call);
   }
   const text = String(sql);
-  const refusal = statementRefusal(text, params.length);
+  const refusal = statementRefusal(text, params);
   if (refusal !== null) throw thrownAt(new Error(`${name}: ${refusal}`), call);
   writes.push({ sql: text, params });
 }

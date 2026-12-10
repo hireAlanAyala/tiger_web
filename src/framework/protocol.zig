@@ -150,15 +150,41 @@ pub const queries_max = 16;
 /// `server.zig`).
 pub const declarations_max = 128 * 1024;
 
-/// Maximum column name length.
+/// The most bytes of a column's name in a row set: what a query's
+/// `AS` gives it, or SQLite's own text for the expression. A longer
+/// name read from the database fails the query (`Storage.query_raw`),
+/// as a value over `cell_value_max` does; the readers refuse one.
 pub const column_name_max = 128;
 
-/// Maximum columns per row set.
+/// The most columns of a row set. A query of more fails
+/// (`Storage.query_raw`); the readers refuse a row set of more.
 pub const columns_max = 32;
 
-/// Maximum text/blob value length in a single cell.
-/// Must hold the largest domain string field.
-pub const cell_value_max = 4096;
+/// The most bytes of one text or blob value, anywhere a value goes: a
+/// row's cell read from the database, and a parameter of a query or a
+/// write (a prefetch's, a handle's, a worker's).
+///
+/// What it bounds: the bytes of the value itself, behind its length,
+/// which is two bytes everywhere a value is carried: on the wire
+/// (`[tag][len u16 BE][bytes]`, `write_value`) and in the log, which
+/// records a write's parameters in the same format.
+/// Why 65,535: that length. And one limit for reading and writing, so
+/// that anything a write stores, a read returns.
+/// What a value over it gets, never a cut value:
+/// - read: the query fails, and with it the request, with nothing
+///   applied (a prefetch's, one trip or two), or the worker's query
+///   (`Storage.query_raw`, a warning naming the column and the size);
+/// - a sidecar's parameter: an error at the call that made the
+///   statement (`statementRefusal` in `answer.ts`), and the encoders
+///   refuse it again (`serde.ts`); the server cannot be sent one, its
+///   length cannot be encoded;
+/// - a Zig handler's write parameter: the write is not run and the
+///   request fails (`WriteView.execute` in `storage.zig`).
+/// Who checks: `Storage.query_raw` for a value read; the SDK and
+/// `WriteView` for a value written; `write_value` asserts it, behind
+/// those checks; the readers here and in `serde.ts` refuse a longer
+/// length.
+pub const cell_value_max = std.math.maxInt(u16);
 
 /// Maximum frame payload size.
 ///
@@ -167,8 +193,9 @@ pub const cell_value_max = 4096;
 /// bytes per row ≈ 115KB. create_order — 20 queries × 1 row ≈ 15KB.
 ///
 /// 256KB handles all current handlers with margin. If a handler exceeds
-/// this, the prefetch declared too many queries or the rows are too wide.
-/// The framework asserts at the serialization boundary.
+/// this, the prefetch declared too many queries or the rows are too wide:
+/// the query whose rows do not fit fails, and the request with it
+/// (`sidecar_dispatch.handle_render_rows_max`).
 pub const frame_max = 256 * 1024;
 
 comptime {
@@ -471,7 +498,11 @@ pub const Column = struct {
 
 comptime {
     assert(column_name_max <= std.math.maxInt(u16));
-    assert(cell_value_max <= std.math.maxInt(u16));
+    // The one limit is the length's own: what it can say.
+    assert(cell_value_max == std.math.maxInt(u16));
+    // A value at the limit, with its tag and length, fits a frame
+    // several times over: a row set of one fits any CALL's rows.
+    assert(1 + 2 + cell_value_max < frame_max / 2);
 }
 
 /// A typed value in a row.
@@ -959,8 +990,16 @@ test "cross-language test vector — write to /tmp for TS reader" {
     // Row 1: id=42, name="Widget", price=-1, data=[0xDE,0xAD], score=3.14, note=NULL
     // Row 2: id=0, name="", price=999, data=[], score=-0.0, note="b"
     // Row 3: id=7, name=NULL, price=2.5, data=NULL, score=NULL, note=NULL
+    // Row 4: id=8, name=NULL, price=NULL, data=NULL, score=NULL, note=a
+    //   text of exactly `cell_value_max` bytes, byte i = 'a' + i % 26.
 
-    var buf: [4096]u8 = undefined;
+    const buf = try std.testing.allocator.alloc(u8, 1024 + cell_value_max);
+    defer std.testing.allocator.free(buf);
+
+    const note_at_limit = try std.testing.allocator.alloc(u8, cell_value_max);
+    defer std.testing.allocator.free(note_at_limit);
+
+    for (note_at_limit, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
     const columns = [_]Column{
         .{ .name = "id" },
         .{ .name = "name" },
@@ -985,12 +1024,17 @@ test "cross-language test vector — write to /tmp for TS reader" {
             .{ .float = 2.5 }, .{ .null = {} },
             .{ .null = {} },   .{ .null = {} },
         },
+        .{
+            .{ .integer = 8 }, .{ .null = {} },
+            .{ .null = {} },   .{ .null = {} },
+            .{ .null = {} },   .{ .text = note_at_limit },
+        },
     };
 
-    var pos = write_row_set_header(&buf, &columns) orelse unreachable;
-    pos = write_row_count(&buf, pos, rows.len) orelse unreachable;
+    var pos = write_row_set_header(buf, &columns) orelse unreachable;
+    pos = write_row_count(buf, pos, rows.len) orelse unreachable;
     for (rows) |row| {
-        for (row) |value| pos = write_value(&buf, pos, value) orelse unreachable;
+        for (row) |value| pos = write_value(buf, pos, value) orelse unreachable;
     }
 
     // Write to file.

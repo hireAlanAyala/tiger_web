@@ -44,8 +44,8 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   assertEq(result.columns[4].name, "score", "rowset: col 4");
   assertEq(result.columns[5].name, "note", "rowset: col 5");
 
-  // 3 rows
-  assertEq(result.rows.length, 3, "rowset: row count");
+  // 4 rows
+  assertEq(result.rows.length, 4, "rowset: row count");
 
   // Row 1: id=42, name="Widget", price=-1, data=[0xDE,0xAD], score=3.14, note=NULL
   assertEq(result.rows[0].id, 42, "rowset: r0 id");
@@ -75,6 +75,18 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   assertEq(result.rows[2].data, null, "rowset: r2 data is NULL");
   assertEq(result.rows[2].score, null, "rowset: r2 score is NULL");
   assertEq(result.rows[2].note, null, "rowset: r2 note is NULL");
+
+  // Row 4: id=8, note = text of exactly cell_value_max bytes, byte i =
+  // 'a' + i % 26; everything else NULL.
+  assertEq(result.rows[3].id, 8, "rowset: r3 id");
+  assertEq(result.rows[3].name, null, "rowset: r3 name is NULL");
+  const note = result.rows[3].note as string;
+  assertEq(note.length, cell_value_max, "rowset: r3 note is a value at the limit");
+  let noteIntact = true;
+  for (let i = 0; i < note.length; i++) {
+    if (note.charCodeAt(i) !== 0x61 + (i % 26)) { noteIntact = false; break; }
+  }
+  assert(noteIntact, "rowset: r3 note, every byte");
 
   // Every byte read.
   const { offset } = readRowSet(buf, 0);

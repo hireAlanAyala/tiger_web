@@ -102,7 +102,9 @@ function readTypedValue(buf: DataView, pos: number): [unknown, number] {
     case TypeTag.text: {
       const len = buf.getUint16(pos, false);
       pos += 2;
-      if (len > cell_value_max) throw new Error("text value exceeds max: " + len);
+      if (len > cell_value_max) {
+        throw new Error(`a text value of ${len} bytes; the most is ${cell_value_max}`);
+      }
       const val = _decoder.decode(new Uint8Array(buf.buffer, buf.byteOffset + pos, len));
       pos += len;
       return [val, pos];
@@ -110,7 +112,9 @@ function readTypedValue(buf: DataView, pos: number): [unknown, number] {
     case TypeTag.blob: {
       const len = buf.getUint16(pos, false);
       pos += 2;
-      if (len > cell_value_max) throw new Error("blob value exceeds max: " + len);
+      if (len > cell_value_max) {
+        throw new Error(`a blob value of ${len} bytes; the most is ${cell_value_max}`);
+      }
       const val = new Uint8Array(buf.buffer, buf.byteOffset + pos, len).slice();
       pos += len;
       return [val, pos];
@@ -163,7 +167,7 @@ export function writeText16(buf: DataView, pos: number, text: string, what: stri
   const { read, written } = _encoder.encodeInto(text, window);
   if (read < text.length) {
     if (room < 0xFFFF) throw new RangeError(what + " does not fit the buffer");
-    throw new Error(what + " exceeds u16 max length: " + _encoder.encode(text).length);
+    throw new Error(`${what} is ${_encoder.encode(text).length} bytes; the most is 65535`);
   }
   buf.setUint16(pos, written, false);
   return start + written;
@@ -224,6 +228,9 @@ export function writeTypedParam(buf: DataView, pos: number, val: unknown): numbe
   }
 
   if (typeof val === "string") {
+    // Its limit, `cell_value_max`, is the length's own (65535): the
+    // window `writeText16` encodes into. A shorter one is checked
+    // where the statement is made (`statementRefusal`, answer.ts).
     buf.setUint8(pos, TypeTag.text);
     return writeText16(buf, pos + 1, val, "text param");
   }
@@ -231,8 +238,8 @@ export function writeTypedParam(buf: DataView, pos: number, val: unknown): numbe
   if (val instanceof Uint8Array) {
     buf.setUint8(pos, TypeTag.blob);
     pos += 1;
-    if (val.length > 0xFFFF) {
-      throw new Error("blob param exceeds u16 max length: " + val.length);
+    if (val.length > cell_value_max) {
+      throw new Error(`blob param is ${val.length} bytes; the most is ${cell_value_max}`);
     }
     buf.setUint16(pos, val.length, false);
     pos += 2;

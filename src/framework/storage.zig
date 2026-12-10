@@ -79,7 +79,7 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
 pub const WriteRefusal = enum {
     /// One write past `protocol.writes_max`.
     writes_too_many,
-    /// A text or blob parameter past `WriteView.value_size_max`.
+    /// A text or blob parameter past `protocol.cell_value_max`.
     value_too_large,
     /// The writes, as the log records them, past
     /// `WriteView.writes_size_max`.
@@ -190,22 +190,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// the handle, and the server fails the request with nothing of
         /// it kept (`refused`; `commit_handle` in `server.zig`). The
         /// handler's call stays `void`, as `worker.<name>(...)` does.
+        /// A text or blob parameter is held to `protocol.cell_value_max`,
+        /// the one limit of a value, read or written: what it stores,
+        /// a read returns.
         pub const WriteView = struct {
-            /// The most bytes of one text or blob parameter of a write.
-            /// What it bounds: the value as the log records it, whose
-            /// length is a u16 (`[tag][len u16 BE][bytes]`, the
-            /// protocol's value format); a longer one cannot be logged.
-            /// Why 65,535: that u16, which is also the one limit the
-            /// limits decision sets for a value, read or written
-            /// (`docs/plans/limits.md`). What a write over it gets: it
-            /// is not run, and the request fails with nothing of it
-            /// applied. Who checks: `execute`, before it runs the
-            /// write; a sidecar's write cannot carry more (the wire's
-            /// own u16). Not `protocol.cell_value_max`, which is still
-            /// the 4,096 of a value read: the step that raises that to
-            /// the one 65,535 limit folds this constant into it.
-            pub const value_size_max: usize = std.math.maxInt(u16);
-
             /// The most bytes a handle's writes take as the log records
             /// them (`[sql_len u16 BE][sql][param_count u8][params]`
             /// each). What it bounds: the writes section of the
@@ -315,7 +303,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                     const value = @field(args, field.name);
                     if (comptime is_text(@TypeOf(value))) {
                         const text: []const u8 = value;
-                        if (text.len > value_size_max) {
+                        if (text.len > proto.cell_value_max) {
                             return self.refuse(.value_too_large, write, text.len);
                         }
                     }
@@ -422,7 +410,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// Serialize a single param value into the WAL recording buffer.
         /// Same binary format as the sidecar protocol (protocol.zig TypeTag).
         /// The room for it was counted (`param_size`), and a text's
-        /// length checked against `WriteView.value_size_max`.
+        /// length checked against `protocol.cell_value_max`.
         fn record_param(buf: []u8, pos_in: usize, val: anytype) usize {
             const T = @TypeOf(val);
             var pos = pos_in;
@@ -854,18 +842,22 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         // =================================================================
 
         /// Execute a runtime SQL query and write results into the binary
-        /// row format. Returns the used portion of buf, or null on error
-        /// (bad SQL, prepare failure, step error).
+        /// row format. Returns the used portion of buf, or null when
+        /// the query failed: bad SQL, prepare failure, step error, or
+        /// rows the row format or `out_buf` cannot hold whole (more
+        /// than `protocol.columns_max` columns, a column's name over
+        /// `protocol.column_name_max`, a value over
+        /// `protocol.cell_value_max`, rows past the end of `out_buf`).
+        /// Never a part of the rows: a cut value, or a row set without
+        /// its last rows, would reach a handler as the answer.
         ///
         /// SQL is `[]const u8` (length-prefixed from wire), not null-terminated.
         /// `mode`: .query = at most 1 row, .query_all = up to list_max rows.
         /// `params_buf`: binary params from the sidecar wire format.
         /// `params_count`: number of params in params_buf.
         ///
-        /// Column types in the header: set from the first row's actual types.
-        /// For empty results (0 rows), types are `.null` — a SQLite limitation
-        /// (column_type is per-row, not per-schema). The TS reader handles
-        /// this: 0 rows means no values to interpret, so types don't matter.
+        /// Each value carries its own type (SQLite's types belong to
+        /// values, not columns); a column carries only its name.
         pub fn query_raw(
             self: *Storage,
             sql: []const u8,
@@ -896,29 +888,100 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
             if (!bind_raw_params(real_stmt, params_buf, params_count)) return null;
 
-            // Read column metadata.
-            const col_count_raw = c.sqlite3_column_count(real_stmt);
-            if (col_count_raw <= 0 or col_count_raw > proto.columns_max) return null;
-            const col_count: u16 = @intCast(col_count_raw);
-
             var columns: [proto.columns_max]proto.Column = undefined;
-            for (0..col_count) |i| {
-                const ci: c_int = @intCast(i);
-                const name_ptr = c.sqlite3_column_name(real_stmt, ci);
-                if (name_ptr == null) return null;
-                const name = std.mem.sliceTo(name_ptr, 0);
-                columns[i] = .{ .name = name };
-            }
+            const col_count = query_raw_columns(real_stmt, &columns) orelse return null;
 
             // Write header + placeholder row count.
-            var pos = proto.write_row_set_header(out_buf, columns[0..col_count]) orelse return null;
-            const row_count_pos = pos;
-            pos = proto.write_row_count(out_buf, pos, 0) orelse return null;
+            // A header that does not fit leaves no room for the count.
+            const row_count_pos =
+                proto.write_row_set_header(out_buf, columns[0..col_count]) orelse out_buf.len;
+            var pos = proto.write_row_count(out_buf, row_count_pos, 0) orelse {
+                log.mark.warn("query_raw: rows do not fit in {d} bytes: the columns alone", .{
+                    out_buf.len,
+                });
+                return null;
+            };
 
-            // `query` takes the first row. `query_all` takes every row
-            // the statement yields: the buffer is the bound (each row
-            // writes at least one byte), and how many rows a list holds is
-            // the query's own LIMIT, not a number the framework picks.
+            const row_count = self.query_raw_rows(
+                real_stmt,
+                columns[0..col_count],
+                mode,
+                out_buf,
+                &pos,
+            ) orelse return null;
+
+            // Backfill row count.
+            std.mem.writeInt(u32, out_buf[row_count_pos..][0..4], row_count, .big);
+            return out_buf[0..pos];
+        }
+
+        /// The statement's columns, by name, into `columns`, and their
+        /// count; null, with a warning, when the row format cannot
+        /// carry them: more than `protocol.columns_max`, or a name over
+        /// `protocol.column_name_max`. The SQL is the sidecar's: both
+        /// are what it asked for, checked, never asserted
+        /// (`write_row_set_header` asserts them, behind this).
+        fn query_raw_columns(
+            stmt: *c.sqlite3_stmt,
+            columns: *[proto.columns_max]proto.Column,
+        ) ?u16 {
+            const col_count_raw = c.sqlite3_column_count(stmt);
+            // A statement that reads has a column: `sqlite3_stmt_readonly`
+            // was asked first, and only a query answers rows.
+            if (col_count_raw <= 0) {
+                log.mark.warn("query_raw: the statement returns no columns", .{});
+                return null;
+            }
+            if (col_count_raw > proto.columns_max) {
+                log.mark.warn("query_raw: {d} columns, the limit is {d}", .{
+                    col_count_raw,
+                    proto.columns_max,
+                });
+                return null;
+            }
+            const col_count: u16 = @intCast(col_count_raw);
+            for (columns[0..col_count], 0..) |*column, i| {
+                const name_ptr = c.sqlite3_column_name(stmt, @intCast(i));
+                if (name_ptr == null) {
+                    // Only when SQLite has no memory for the name.
+                    log.mark.warn("query_raw: column {d} has no name", .{i});
+                    return null;
+                }
+                const name = std.mem.sliceTo(name_ptr, 0);
+                if (name.len > proto.column_name_max) {
+                    log.mark.warn("query_raw: a column's name of {d} bytes, the limit is " ++
+                        "{d}: \"{s}...\"", .{
+                        name.len,
+                        proto.column_name_max,
+                        name[0..32],
+                    });
+                    return null;
+                }
+                column.* = .{ .name = name };
+            }
+            assert(col_count >= 1);
+            assert(col_count <= proto.columns_max);
+            return col_count;
+        }
+
+        /// Step the statement and write each row's values at `pos`:
+        /// the number of rows, or null, with a warning, when a step
+        /// fails, a value is over `protocol.cell_value_max`, or a value
+        /// does not fit `out_buf`. `query` takes the first row.
+        /// `query_all` takes every row the statement yields: the buffer
+        /// is the bound (each row writes at least one byte), and how
+        /// many rows a list holds is the query's own LIMIT, not a
+        /// number the framework picks.
+        fn query_raw_rows(
+            self: *Storage,
+            stmt: *c.sqlite3_stmt,
+            columns: []const proto.Column,
+            mode: proto.QueryMode,
+            out_buf: []u8,
+            pos: *usize,
+        ) ?u32 {
+            assert(columns.len >= 1);
+            assert(pos.* <= out_buf.len);
             var row_count: u32 = 0;
             const rows_max: u32 = switch (mode) {
                 .query => 1,
@@ -926,7 +989,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             };
 
             while (row_count < rows_max) {
-                switch (step_result(real_stmt)) {
+                switch (step_result(stmt)) {
                     .row => {},
                     .done => break,
                     // Not the end of the rows: the rows so far are
@@ -938,26 +1001,47 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                         return null;
                     },
                 }
-                // Each value with its own type: SQLite's types belong to
-                // values, not columns.
-                for (0..col_count) |i| {
+                for (columns, 0..) |column, i| {
                     const ci: c_int = @intCast(i);
-                    const sqlite_type = c.sqlite3_column_type(real_stmt, ci);
-                    pos = proto.write_value(
-                        out_buf,
-                        pos,
-                        read_sqlite_value(real_stmt, ci, sqlite_type),
-                    ) orelse {
-                        log.mark.warn("query_raw: rows do not fit in {d} bytes", .{out_buf.len});
-                        return null;
-                    };
+                    const value = read_sqlite_value(stmt, ci, c.sqlite3_column_type(stmt, ci));
+                    pos.* = query_raw_value(out_buf, pos.*, column, value) orelse return null;
                 }
                 row_count += 1;
             }
+            return row_count;
+        }
 
-            // Backfill row count.
-            std.mem.writeInt(u32, out_buf[row_count_pos..][0..4], row_count, .big);
-            return out_buf[0..pos];
+        /// Write one value read from the database at `pos`: the
+        /// position after it, or null, with a warning, when it is over
+        /// `protocol.cell_value_max` (the query fails: a value is never
+        /// cut) or does not fit `out_buf`.
+        fn query_raw_value(
+            out_buf: []u8,
+            pos: usize,
+            column: proto.Column,
+            value: proto.Value,
+        ) ?usize {
+            const size: usize = switch (value) {
+                .integer, .float => 1 + 8,
+                .text, .blob => |bytes| blk: {
+                    if (bytes.len > proto.cell_value_max) {
+                        log.mark.warn("query_raw: column \"{s}\": a value of {d} bytes, " ++
+                            "the limit is {d}", .{ column.name, bytes.len, proto.cell_value_max });
+                        return null;
+                    }
+                    break :blk 1 + 2 + bytes.len;
+                },
+                .null => 1,
+            };
+            const end = proto.write_value(out_buf, pos, value) orelse {
+                log.mark.warn("query_raw: rows do not fit in {d} bytes: {d} at least", .{
+                    out_buf.len,
+                    pos + size,
+                });
+                return null;
+            };
+            assert(end == pos + size);
+            return end;
         }
 
         /// Execute a runtime SQL write statement with binary params.
@@ -2317,7 +2401,7 @@ test "WriteView: limits hold without recording; the first refusal stops every la
     const Count = struct { n: i64 };
     const count_sql = "SELECT count(*) AS n FROM lim_t;";
     const WriteView = SqliteStorage.WriteView;
-    const text = try std.testing.allocator.alloc(u8, WriteView.value_size_max + 1);
+    const text = try std.testing.allocator.alloc(u8, proto.cell_value_max + 1);
     defer std.testing.allocator.free(text);
 
     @memset(text, 'a');
@@ -2345,7 +2429,7 @@ test "WriteView: limits hold without recording; the first refusal stops every la
         wv.execute("INSERT INTO lim_t VALUES (?1, ?2);", .{ @as(i64, 1), @as([]const u8, text) });
         try std.testing.expectEqual(WriteRefusal.value_too_large, wv.refused.?);
         try std.testing.expectEqual(@as(u8, 1), wv.refused_write);
-        try std.testing.expectEqual(WriteView.value_size_max + 1, wv.refused_size);
+        try std.testing.expectEqual(proto.cell_value_max + 1, wv.refused_size);
         wv.execute("INSERT INTO lim_t VALUES (?1, ?2);", .{ @as(i64, 2), "x" });
         try std.testing.expectEqual(@as(u8, 0), wv.record_count);
         try std.testing.expectEqual(@as(i64, 0), s.query(Count, count_sql, .{}).?.n);
@@ -2354,7 +2438,7 @@ test "WriteView: limits hold without recording; the first refusal stops every la
     // Values at the limit, until the writes are past the budget.
     {
         var wv = WriteView.init(&s);
-        const value = text[0..WriteView.value_size_max];
+        const value = text[0..proto.cell_value_max];
         const sql = "INSERT INTO lim_t VALUES (?1, ?2);";
         const write_size = 2 + sql.len + 1 + 9 + 3 + value.len;
         const writes_fit = WriteView.writes_size_max / write_size;
@@ -2399,6 +2483,64 @@ test "query_raw: mode all returns every row, bounded by the buffer" {
     var small_buf: [64]u8 = undefined;
     try std.testing.expect(s.query_raw(sql, &[_]u8{}, 0, .query_all, &small_buf) == null);
     try mark.expect_hit();
+}
+
+test "query_raw: a value of cell_value_max is read whole; one byte more fails the query" {
+    // Once the limit was 4,096 and a longer value was asserted against:
+    // a `group_concat`, or a description a write stored, stopped the
+    // server.
+    var s = try SqliteStorage.init(":memory:");
+    defer s.deinit();
+
+    const out_buf = try std.testing.allocator.alloc(u8, proto.frame_max);
+    defer std.testing.allocator.free(out_buf);
+
+    const at = "SELECT printf('%.*c', 65535, 'x') AS v, zeroblob(65535) AS b;";
+    comptime assert(proto.cell_value_max == 65535);
+    const result = s.query_raw(at, &[_]u8{}, 0, .query, out_buf) orelse unreachable;
+    const header = proto.read_row_set_header(result, 0) orelse unreachable;
+    const count = proto.read_row_count(result, header.pos) orelse unreachable;
+    try std.testing.expectEqual(@as(u32, 1), count.count);
+    const text = proto.read_value(result, count.pos) orelse unreachable;
+    try std.testing.expectEqual(@as(usize, proto.cell_value_max), text.value.text.len);
+    try std.testing.expectEqual(@as(u8, 'x'), text.value.text[proto.cell_value_max - 1]);
+    const blob = proto.read_value(result, text.pos) orelse unreachable;
+    try std.testing.expectEqual(@as(usize, proto.cell_value_max), blob.value.blob.len);
+    try std.testing.expectEqual(result.len, blob.pos);
+
+    const over = [_][]const u8{
+        "SELECT printf('%.*c', 65536, 'x') AS v;",
+        "SELECT zeroblob(65536) AS v;",
+    };
+    for (over) |sql| {
+        const mark = marks.check("query_raw: column \"{s}\": a value of {d} bytes");
+        try std.testing.expect(s.query_raw(sql, &[_]u8{}, 0, .query, out_buf) == null);
+        try mark.expect_hit();
+    }
+}
+
+test "query_raw: columns the row format cannot carry fail the query" {
+    // Once a name over the limit was asserted against: an alias a
+    // sidecar's SQL gave stopped the server.
+    var s = try SqliteStorage.init(":memory:");
+    defer s.deinit();
+
+    var out_buf: [4096]u8 = undefined;
+    const columns_at = "SELECT " ++ ("1," ** (proto.columns_max - 1)) ++ "1;";
+    const columns_over = "SELECT " ++ ("1," ** proto.columns_max) ++ "1;";
+    const at = s.query_raw(columns_at, &[_]u8{}, 0, .query, &out_buf) orelse unreachable;
+    const header = proto.read_row_set_header(at, 0) orelse unreachable;
+    try std.testing.expectEqual(@as(u16, proto.columns_max), header.count);
+    const mark_columns = marks.check("query_raw: {d} columns, the limit is {d}");
+    try std.testing.expect(s.query_raw(columns_over, &[_]u8{}, 0, .query, &out_buf) == null);
+    try mark_columns.expect_hit();
+
+    const name_at = "SELECT 1 AS " ++ ("n" ** proto.column_name_max) ++ ";";
+    const name_over = "SELECT 1 AS " ++ ("n" ** (proto.column_name_max + 1)) ++ ";";
+    _ = s.query_raw(name_at, &[_]u8{}, 0, .query, &out_buf) orelse unreachable;
+    const mark_name = marks.check("query_raw: a column's name of {d} bytes");
+    try std.testing.expect(s.query_raw(name_over, &[_]u8{}, 0, .query, &out_buf) == null);
+    try mark_name.expect_hit();
 }
 
 fn test_count(storage: anytype, comptime sql: []const u8) i64 {

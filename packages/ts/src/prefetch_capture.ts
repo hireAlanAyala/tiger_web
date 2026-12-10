@@ -86,7 +86,7 @@ export function capturePrefetch(
       // query is declared: the error's stack starts at the line that
       // declared it.
       const text = String(sql);
-      const refusal = statementRefusal(text, params.length);
+      const refusal = statementRefusal(text, params);
       if (refusal !== null) {
         throw thrownAt(new PrefetchCaptureError(`db.${mode}: ${refusal}`), declare);
       }

@@ -910,7 +910,7 @@ async function workerQuery(
   const respOffset = hdr + 64 + frameMax; // response area.
 
   const sqlText = String(sql);
-  const refusal = statementRefusal(sqlText, params.length);
+  const refusal = statementRefusal(sqlText, params);
   if (refusal !== null) throw new Error(`db.${mode}: ${refusal}`);
   const sqlBytes = _encoder.encode(sqlText);
 

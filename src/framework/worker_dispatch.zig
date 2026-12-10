@@ -574,6 +574,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 return null;
             }
             const QueryMode = @TypeOf(storage.*).QueryMode;
+            // Null when the database refuses the SQL, a value is over
+            // `protocol.cell_value_max`, or the rows do not fit what a
+            // QUERY_RESULT carries (`buffer`): never a part of them.
             return storage.query_raw(
                 query.sql,
                 query.params_buf,
@@ -583,7 +586,14 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .query_all => @as(QueryMode, .query_all),
                 },
                 buffer,
-            );
+            ) orelse {
+                log.mark.warn("worker slot {d}: query failed, its rows given {d} bytes: " ++
+                    "answered as a failed query; the warning before this one says why", .{
+                    slot_index,
+                    buffer.len,
+                });
+                return null;
+            };
         }
 
         /// Return the first completed entry, or null.

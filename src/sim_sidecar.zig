@@ -196,6 +196,10 @@ const SimSidecar = struct {
     /// how many of its prefetch's queries the server ran and sent.
     row_sets_seen: ?u8,
 
+    /// The row sets of that CALL, after their count: a slice of the
+    /// CALL in its SHM slot, good until the slot carries another CALL.
+    rows_seen: ?[]const u8,
+
     /// When set, a handle_render RESULT is one byte long: too short to
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
@@ -300,6 +304,7 @@ const SimSidecar = struct {
             .route_declarations = null,
             .route_search = false,
             .row_sets_seen = null,
+            .rows_seen = null,
             .handle_result_cut_short = false,
             .handle_result_data = null,
             .handle_fails = false,
@@ -428,6 +433,7 @@ const SimSidecar = struct {
             self.route_seen = route_section(args);
             const routed = self.route_seen != null;
             self.row_sets_seen = handle_render_row_set_count(args);
+            self.rows_seen = handle_render_rows(args);
             flag = switch (self.route_decline) {
                 .never => .success,
                 .routed => if (routed) .route_declined else .success,
@@ -669,6 +675,14 @@ const SimSidecar = struct {
         const body_end = @intFromPtr(body.ptr) - @intFromPtr(args.ptr) + body.len;
         assert(body_end < args.len);
         return args[body_end];
+    }
+
+    /// The row sets of a handle_render CALL, after their count.
+    fn handle_render_rows(args: []const u8) []const u8 {
+        const body = handle_render_body(args);
+        const body_end = @intFromPtr(body.ptr) - @intFromPtr(args.ptr) + body.len;
+        assert(body_end < args.len);
+        return args[body_end + 1 ..];
     }
 
     /// The keys of one query (mode `query_all`), named "k":
@@ -5743,19 +5757,19 @@ test "native writes: a text parameter past 65,535 bytes fails the request; at it
     h.connect_http();
     native_script.dispatch_count = 0;
 
-    const over = [_]usize{NativeWriteView.value_size_max + 1};
+    const over = [_]usize{protocol.cell_value_max + 1};
     native_script.update_text_lens = &over;
     try native_refused(&h, "a text or blob parameter of {d} bytes", 500);
 
-    const at = [_]usize{NativeWriteView.value_size_max};
+    const at = [_]usize{protocol.cell_value_max};
     native_script.update_text_lens = &at;
-    try native_applied(&h, NativeWriteView.value_size_max, 0);
+    try native_applied(&h, protocol.cell_value_max, 0);
 }
 
 /// Updates whose records, with the row's, come to `writes_size` bytes:
 /// as many of the largest value as fit, and one of what is left.
 fn native_updates_sized(buf: *[4]usize, writes_size: usize) []const usize {
-    const full = NativeWriteView.value_size_max;
+    const full = protocol.cell_value_max;
     const writes_full = native_insert_size + 3 * native_update_size(full);
     const last = writes_size - writes_full - native_update_size(0);
     assert(last <= full);
@@ -6034,4 +6048,275 @@ test "worker: a query whose SQL cannot be run as given is answered as a failed q
     h.inject_post();
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 200), next.status_code);
+}
+
+// =====================================================================
+// A text or blob value, read or written: at most
+// `protocol.cell_value_max` (65,535) bytes, one limit. A value read
+// over it, a column the row format cannot carry, or rows that do not
+// fit what the CALL (or a worker's QUERY_RESULT) carries fail the query
+// through the failure each path already has: never a cut value, never
+// a part of the rows. Before, a value over 4,096 bytes read by any of
+// these queries stopped the server, as did a column's name over 128.
+// =====================================================================
+
+/// A value over the limit: 65,536 bytes of text.
+const sql_value_over = "SELECT printf('%.*c', 65536, 'x') AS v";
+/// The same, a blob.
+const sql_blob_over = "SELECT zeroblob(65536) AS v";
+/// Five values of 60,000 bytes: each under the limit, together more
+/// than a CALL's rows (`handle_render_rows_max`) or a QUERY_RESULT
+/// carries.
+const sql_rows_over = "SELECT printf('%.*c', 60000, 'x') AS v " ++
+    "FROM (VALUES (1), (2), (3), (4), (5))";
+/// 33 columns.
+const sql_columns_over = "SELECT " ++ ("1, " ** protocol.columns_max) ++ "1";
+/// A column's name of 129 bytes.
+const sql_name_over = "SELECT 1 AS " ++ ("n" ** (protocol.column_name_max + 1));
+
+const mark_value_over = "query_raw: column \"{s}\": a value of {d} bytes";
+const mark_rows_over = "query_raw: rows do not fit in {d} bytes: {d} at least";
+const mark_columns_over = "query_raw: {d} columns, the limit is {d}";
+const mark_name_over = "query_raw: a column's name of {d} bytes";
+
+/// The one value of the first row of the row set at `rows[0..]`.
+fn row_set_first_value(rows: []const u8) protocol.Value {
+    const header = protocol.read_row_set_header(rows, 0).?;
+    assert(header.count >= 1);
+    const count = protocol.read_row_count(rows, header.pos).?;
+    assert(count.count >= 1);
+    return protocol.read_value(rows, count.pos).?.value;
+}
+
+test "values: one of 65,535 bytes a handle answer wrote reaches a two-trip prefetch whole" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const code_lens = [_]usize{protocol.cell_value_max};
+    var answer = try answer_with_inserts(code_lens.len, &code_lens);
+    defer answer.deinit();
+
+    answer.int(u8, 0); // dispatch_count
+    answer.bytes("<div>sim</div>");
+    h.sidecar.handle_result_data = answer.data();
+    h.inject_post();
+    const written = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), written.status_code);
+    try expect_rows_inserted(&h, &code_lens);
+    h.sidecar.handle_result_data = null;
+    h.prepare_next_request();
+
+    h.sidecar.route_query_sql = "SELECT code FROM login_codes";
+    h.sidecar.rows_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const read = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), read.status_code);
+    try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
+
+    // Every byte, as written.
+    var expected: [protocol.cell_value_max]u8 = undefined;
+    fill(&expected, 0);
+    const value = row_set_first_value(h.sidecar.rows_seen.?);
+    try std.testing.expectEqualSlices(u8, &expected, value.text);
+}
+
+test "values: a value read over the limit fails a two-trip prefetch; the next is served" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try expect_declaration_fails(&h, sql_value_over, mark_value_over);
+    try expect_declaration_fails(&h, sql_blob_over, mark_value_over);
+
+    // Values a write stored, each under the limit, put together by the
+    // query: `group_concat` of two codes of 40,000 bytes.
+    const code_lens = [_]usize{ 40_000, 40_000 };
+    var answer = try answer_with_inserts(code_lens.len, &code_lens);
+    defer answer.deinit();
+
+    answer.int(u8, 0); // dispatch_count
+    answer.bytes("<div>sim</div>");
+    h.sidecar.handle_result_data = answer.data();
+    h.inject_post();
+    const written = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), written.status_code);
+    h.sidecar.handle_result_data = null;
+    h.prepare_next_request();
+    const sql_concat = "SELECT group_concat(code) AS codes FROM login_codes";
+    try expect_declaration_fails(&h, sql_concat, mark_value_over);
+}
+
+test "values: rows that do not fit the CALL fail a two-trip prefetch whole" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // One query whose rows do not fit.
+    try expect_declaration_fails(&h, sql_rows_over, mark_rows_over);
+
+    // Two queries that fit alone and not together: the first's rows
+    // are not sent without the second's.
+    const sql_three = "SELECT printf('%.*c', 60000, ?1) AS v FROM (VALUES (1), (2), (3))";
+    const sql_two = "SELECT printf('%.*c', 60000, ?1) AS v FROM (VALUES (1), (2))";
+    var declarations = try Declarations.init(2);
+    defer declarations.deinit();
+
+    declarations.query(sql_three, "x");
+    declarations.query(sql_two, "y");
+    declarations.keys(2);
+    try expect_declarations_fail(&h, declarations.data(), mark_rows_over);
+}
+
+test "values: columns the row format cannot carry fail a two-trip prefetch" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try expect_declaration_fails(&h, sql_columns_over, mark_columns_over);
+    try expect_declaration_fails(&h, sql_name_over, mark_name_over);
+}
+
+/// The sim sidecar answers the next route_prefetch CALL with
+/// `declarations`, which are taken and fail when they run: the request
+/// fails (500) with the warning that names `mark_text`, no
+/// handle_render CALL follows (no rows of the queries that ran are
+/// sent), the turn is given back, and the next request is served.
+fn expect_declarations_fail(
+    h: *TestHarness,
+    declarations: []const u8,
+    mark_text: []const u8,
+) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.route_declarations = declarations;
+    const mark = marks.check(mark_text);
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.route_declarations = null;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    h.prepare_next_request();
+}
+
+/// `GET /products` (`list_products`, one trip: the server runs its
+/// query before the CALL) with the products the test stored: the guess
+/// fails with the warning that names `mark_text`, and no rows of it
+/// reach the handler. The request goes to two trips, where the sim
+/// sidecar declares no queries of its own, so it is served with none.
+fn expect_one_trip_fails(h: *TestHarness, mark_text: []const u8) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.row_sets_seen = null;
+    const mark = marks.check(mark_text);
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(calls_before + 2, h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+    try std.testing.expectEqual(@as(?u8, 0), h.sidecar.row_sets_seen);
+    h.prepare_next_request();
+}
+
+test "values: a value at the limit reaches a one-trip CALL whole; over it, no rows are sent" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const insert = "INSERT INTO products (id, name, description) " ++
+        "VALUES (randomblob(16), 'p', printf('%.*c', 65535, 'd'));";
+    try std.testing.expect(h.storage.execute(insert, .{}));
+    h.sidecar.rows_seen = null;
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(h.sidecar.route_seen != null);
+    try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
+    const rows = h.sidecar.rows_seen.?;
+    const header = protocol.read_row_set_header(rows, 0).?;
+    const count = protocol.read_row_count(rows, header.pos).?;
+    try std.testing.expectEqual(@as(u32, 1), count.count);
+    const id = protocol.read_value(rows, count.pos).?;
+    const name = protocol.read_value(rows, id.pos).?;
+    const description = protocol.read_value(rows, name.pos).?.value.text;
+    try std.testing.expectEqual(@as(usize, protocol.cell_value_max), description.len);
+    try std.testing.expect(std.mem.allEqual(u8, description, 'd'));
+    h.prepare_next_request();
+
+    const update = "UPDATE products SET description = description || 'd';";
+    try std.testing.expect(h.storage.execute(update, .{}));
+    try expect_one_trip_fails(&h, mark_value_over);
+}
+
+test "values: rows that do not fit a one-trip CALL send no rows of the query" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // Four values at the limit: more than a CALL carries
+    // (`handle_render_rows_max` has room for three).
+    for (0..4) |_| {
+        const insert = "INSERT INTO products (id, name, description) " ++
+            "VALUES (randomblob(16), 'p', printf('%.*c', 65535, 'd'));";
+        try std.testing.expect(h.storage.execute(insert, .{}));
+    }
+    try expect_one_trip_fails(&h, mark_rows_over);
+}
+
+test "values: a worker's query over a limit is answered as a failed query" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    const cases = [_]struct { sql: []const u8, mark: []const u8 }{
+        .{ .sql = sql_value_over, .mark = mark_value_over },
+        .{ .sql = sql_blob_over, .mark = mark_value_over },
+        .{ .sql = sql_rows_over, .mark = mark_rows_over },
+        .{ .sql = sql_columns_over, .mark = mark_columns_over },
+        .{ .sql = sql_name_over, .mark = mark_name_over },
+    };
+    for (cases, 0..) |case, query_id| {
+        const mark = marks.check(case.mark);
+        try std.testing.expect(!worker_query(&h, @intCast(query_id), case.sql));
+        try mark.expect_hit();
+        try std.testing.expect(h.worker_in_flight());
+    }
+
+    // A value at the limit is answered whole.
+    const at = "SELECT printf('%.*c', 65535, 'x') AS v";
+    try std.testing.expect(worker_query(&h, cases.len, at));
+    const index = h.worker_unanswered_index().?;
+    const shm_slot = &h.server.worker_dispatch.region.?.slots[index];
+    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    const value = row_set_first_value(answer[1 + 8 + 2 ..]);
+    try std.testing.expectEqual(@as(usize, protocol.cell_value_max), value.text.len);
+    try std.testing.expect(std.mem.allEqual(u8, value.text, 'x'));
 }

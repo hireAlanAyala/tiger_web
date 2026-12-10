@@ -13,5 +13,5 @@
   "call_tags": {"call":16,"result":17,"query":18,"query_result":19,"ready":32},
   "result_flags": {"success":0,"failure":1,"route_declined":2,"rerouted":3},
   "query_modes": {"query":0,"query_all":1},
-  "constants": {"frame_max":262144,"columns_max":32,"column_name_max":128,"cell_value_max":4096,"sql_max":4096,"writes_max":21,"protocol_version":9,"ready_frame_size":15,"dispatches_per_handle_max":4,"worker_name_max":64,"worker_args_max":4096,"worker_result_max":4096,"worker_queries_max":64,"failure_text_max":1024,"queries_max":16,"declarations_max":131072}
+  "constants": {"frame_max":262144,"columns_max":32,"column_name_max":128,"cell_value_max":65535,"sql_max":4096,"writes_max":21,"protocol_version":9,"ready_frame_size":15,"dispatches_per_handle_max":4,"worker_name_max":64,"worker_args_max":4096,"worker_result_max":4096,"worker_queries_max":64,"failure_text_max":1024,"queries_max":16,"declarations_max":131072}
 }

@@ -51,9 +51,28 @@ const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
 const handle_render_args_fixed_max = 2 + 16 + 2 + 1 + http.max_header_size +
     2 + handle_render_params_max + 2 + http.body_max + 1;
 
-/// The most row-set bytes a handle_render CALL can carry. Prefetch
-/// serializes into a buffer of exactly this size, so a frame built
-/// from it always fits the SHM slot.
+/// The most row-set bytes a handle_render CALL can carry: every row
+/// set of a request's prefetch, one trip or two, together.
+/// What it bounds: the rows the server reads for a request before the
+/// sidecar's `handle`; prefetch serializes into a buffer of exactly
+/// this size (`rows_buf` in `server.zig`), so a frame built from it
+/// always fits the SHM slot.
+/// Why this number: what is left of a frame (`protocol.frame_max`,
+/// 262,144) after the CALL's header (24) and the rest of its args at
+/// their largest (13,338: a path of a whole header, a body of
+/// `http.body_max`, the parameters the 1-RT check carries):
+/// 248,782 bytes. Three values of `protocol.cell_value_max` fit, with
+/// their tags and lengths; four do not.
+/// What rows over it get: the query whose rows reach past it fails,
+/// and the request with it, with nothing applied; never a row set cut
+/// short, nor a query left out. On one trip that query was a guess
+/// run before `route`: the request goes to two trips, where the
+/// handler's own declaration runs and its failure is final.
+/// Who checks: `Storage.query_raw`, given what is left of the buffer,
+/// with a warning of the bytes it needed at least; then the server,
+/// naming the operation and the room (`execute_prefetch_query`,
+/// `execute_prefetch_queries` in `server.zig`). A worker's query has
+/// its own room, a QUERY_RESULT's frame, checked the same way.
 pub const handle_render_rows_max = protocol.frame_max -
     handle_render_header_size - handle_render_args_fixed_max;
 
@@ -67,6 +86,13 @@ comptime {
     assert(http.body_max <= std.math.maxInt(u16));
     assert(handle_render_params_max <= std.math.maxInt(u16));
     assert(handle_render_rows_max > protocol.frame_max / 2);
+    // The arithmetic beside `handle_render_rows_max`.
+    assert(handle_render_header_size == 24);
+    assert(handle_render_args_fixed_max == 13_338);
+    assert(handle_render_rows_max == 248_782);
+    const value_max_encoded = 1 + 2 + protocol.cell_value_max;
+    assert(3 * value_max_encoded < handle_render_rows_max);
+    assert(4 * value_max_encoded > handle_render_rows_max);
     assert(handle_render_header_size + handle_render_args_max == protocol.frame_max);
 }
 

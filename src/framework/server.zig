@@ -1346,8 +1346,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 );
 
                 const rows = result orelse {
-                    log.mark.warn("1-RT: prefetch query failed: \"{s}\" (params={d}). " ++
-                        "Falling back to two round trips.", .{ query.sql, params.count });
+                    log.mark.warn("1-RT: prefetch query failed: .{s}: \"{s}\" (params={d}), " ++
+                        "its rows given {d} of the CALL's {d} bytes. Falling back to two " ++
+                        "round trips.", .{
+                        @tagName(msg.operation),
+                        query.sql,
+                        params.count,
+                        rows_buf.len - rows_pos,
+                        rows_buf.len,
+                    });
                     return null;
                 };
                 rows_pos += rows.len;
@@ -1726,13 +1733,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// declaration and `rows_pos` past the appended rows. The
         /// declarations were checked whole when the RESULT was read
         /// (`declarations_check`): this reads them as given. Returns
-        /// false if the query fails (SQL the database refuses, rows
-        /// that do not fit): the caller fails the request. A failed
-        /// query is never passed on as an empty row set: a handler
-        /// cannot tell that from an empty table.
+        /// false if the query fails (SQL the database refuses, a value
+        /// over `protocol.cell_value_max`, rows that do not fit what is
+        /// left of the CALL's `handle_render_rows_max`): the caller
+        /// fails the request. A failed query is never passed on as an
+        /// empty row set, nor a row set cut short: a handler cannot
+        /// tell those from the database's answer.
         /// Params are already in wire format (matches storage.bind_raw_params).
         fn execute_prefetch_query(
             server: *Server,
+            operation: App.Operation,
             data: []const u8,
             pos: *usize,
             rows_buf: []u8,
@@ -1740,6 +1750,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) bool {
             assert(pos.* < data.len);
             assert(rows_pos.* <= rows_buf.len);
+            assert(operation != .root);
 
             // Pair assertion: `declarations_check` read these bytes.
             const declaration = parse_prefetch_declaration(data, pos) catch unreachable;
@@ -1751,9 +1762,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 rows_buf[rows_pos.*..],
             );
             const rows = result orelse {
-                log.mark.warn("prefetch query failed: \"{s}\" (params={d}). The request " ++
-                    "fails. Check param placeholders (?1, ?2) and table " ++
-                    "names.", .{ declaration.sql, declaration.param_count });
+                log.mark.warn("prefetch query failed: .{s}: \"{s}\" (params={d}), its rows " ++
+                    "given {d} of the CALL's {d} bytes. The request fails; the warning " ++
+                    "before this one says why.", .{
+                    @tagName(operation),
+                    declaration.sql,
+                    declaration.param_count,
+                    rows_buf.len - rows_pos.*,
+                    rows_buf.len,
+                });
                 return false;
             };
             rows_pos.* += rows.len;
@@ -2922,7 +2939,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     @tagName(operation),
                     write_view.refused_write,
                     write_view.refused_size,
-                    Storage.WriteView.value_size_max,
+                    proto_limits.cell_value_max,
                 }),
                 .writes_too_large => log.mark.warn("handle refused: .{s}: write {d}: " ++
                     "the writes come to {d} bytes, the limit is {d}", .{
@@ -3854,8 +3871,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var rows_buf: [sd.handle_render_rows_max]u8 = undefined;
             var rows_pos: usize = 0;
             var pos: usize = 1;
+            const operation = slot.msg.?.operation;
             for (0..query_count) |_| {
-                if (!server.execute_prefetch_query(data, &pos, &rows_buf, &rows_pos)) {
+                if (!server.execute_prefetch_query(operation, data, &pos, &rows_buf, &rows_pos)) {
                     // The handler is not called with rows that
                     // are not its queries' answers.
                     server.cancel_slot(slot, .in_dispatch, .failed);

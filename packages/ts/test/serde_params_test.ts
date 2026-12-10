@@ -6,7 +6,8 @@
 //
 // Run: npx tsx packages/ts/test/serde_params_test.ts
 
-import { writeParams, writeText16 } from "../src/serde.ts";
+import { writeParams, writeText16, readRowSet, cell_value_max } from "../src/serde.ts";
+import { statementRefusal } from "../src/answer.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -78,13 +79,19 @@ check("parameters follow one another",
     length === 3 + 0xffff && bytes[1] === 0xff && bytes[2] === 0xff && bytes[3 + 0xfffe] === 0x61);
 
   const over = throws(() => writeParams(new DataView(bytes.buffer), 0, [most + "a"]));
-  check("text of 65536 bytes is refused", over.includes("exceeds u16 max length"), over);
+  check("text of 65536 bytes is refused, naming its size and the limit",
+    over === "Error: text param is 65536 bytes; the most is 65535", over);
 
   // 21846 characters of three bytes each: under the limit counted in
   // characters, over it counted in bytes.
   const wide = throws(() => writeParams(new DataView(bytes.buffer), 0, ["€".repeat(21846)]));
   check("and so is text that is too long only in bytes",
-    wide.includes("exceeds u16 max length"), wide);
+    wide === "Error: text param is 65538 bytes; the most is 65535", wide);
+
+  const blobOver = throws(() => writeParams(new DataView(bytes.buffer), 0,
+    [new Uint8Array(0x10000)]));
+  check("a blob of 65536 bytes is refused",
+    blobOver === "Error: blob param is 65536 bytes; the most is 65535", blobOver);
 
   const small = new DataView(new ArrayBuffer(8));
   const full = throws(() => writeParams(small, 0, ["abcdef"]));
@@ -120,12 +127,50 @@ check("parameters follow one another",
   const big = new DataView(new ArrayBuffer(0x10010));
   const long = throws(() => writeText16(big, 0, "a".repeat(0x10000), "write SQL"));
   check("65536 bytes are refused, and the error says of what",
-    long === "Error: write SQL exceeds u16 max length: 65536", long);
+    long === "Error: write SQL is 65536 bytes; the most is 65535", long);
   const full = throws(() => writeText16(new DataView(new ArrayBuffer(6)), 0, "abcde", "status"));
   check("text that does not fit the buffer is refused, not cut",
     full === "RangeError: status does not fit the buffer", full);
   const none = throws(() => writeText16(new DataView(new ArrayBuffer(4)), 3, "", "status"));
   check("as is one with no room for its length", none.startsWith("RangeError"), none);
+}
+
+// --- One limit for a value, read or written: `cell_value_max`.
+{
+  check("the limit of a value is the length's own", cell_value_max === 0xffff);
+
+  // A row set of one column and one row whose value is at the limit,
+  // as the server writes it: [cols][name_len]["v"][rows][tag][len][bytes].
+  for (const [tag, kind] of [[0x03, "text"], [0x04, "blob"]] as const) {
+    const bytes = new Uint8Array(2 + 2 + 1 + 4 + 1 + 2 + cell_value_max);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(0, 1, false);
+    view.setUint16(2, 1, false);
+    bytes[4] = 0x76;
+    view.setUint32(5, 1, false);
+    bytes[9] = tag;
+    view.setUint16(10, cell_value_max, false);
+    bytes.fill(0x61, 12);
+    const { result, offset } = readRowSet(view, 0);
+    const value = result.rows[0].v as string | Uint8Array;
+    check(`a ${kind} value of 65535 bytes is read whole`,
+      offset === bytes.length && value.length === cell_value_max);
+  }
+
+  // Refused at the call that made the statement, naming the parameter,
+  // its size and the limit; at the limit, taken.
+  const most = "a".repeat(cell_value_max);
+  check("a text parameter of 65535 bytes is taken",
+    statementRefusal("SELECT ?1", [most]) === null);
+  const text = statementRefusal("UPDATE t SET a = ?1 WHERE id = ?2", [1, most + "a"]);
+  check("a text parameter of 65536 bytes is refused at the call",
+    text === "parameter 2 is text of 65536 bytes; the most is 65535", String(text));
+  const blob = statementRefusal("SELECT ?1", [new Uint8Array(cell_value_max + 1)]);
+  check("a blob parameter of 65536 bytes is refused at the call",
+    blob === "parameter 1 is a blob of 65536 bytes; the most is 65535", String(blob));
+  const wide = statementRefusal("SELECT ?1", ["€".repeat(21846)]);
+  check("text is counted in bytes at the call too",
+    wide === "parameter 1 is text of 65538 bytes; the most is 65535", String(wide));
 }
 
 if (failed > 0) {

@@ -349,6 +349,70 @@ const big_page_source =
     \\
 ;
 
+/// A handler that stores a name of `size` bytes, built in the handler:
+/// a value far over the 4,096 bytes a value once was, and under the
+/// limit of one, `cell_value_max` (65,535).
+const store_long_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\
+    \\// [route] .store_long
+    \\// match POST /long
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  const id = String(parsed.id || "");
+    \\  if (!id) return null;
+    \\  return { id, body: { id, size: Number(parsed.size || 0) } };
+    \\}
+    \\
+    \\// [prefetch] .store_long
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .store_long
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  const name = "t".repeat(ctx.body.size);
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id, name);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .store_long
+    \\export function render(): string {
+    \\  return "<p>Stored.</p>";
+    \\}
+    \\
+;
+
+/// A handler that reads that name back (its query the server reads
+/// from the source and runs itself: the rows go in the one CALL) and
+/// renders its length, not the name: a page is at most 64 KiB.
+const read_long_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\
+    \\// [route] .read_long
+    \\// match GET /long/:id
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  return { id: req.params.id };
+    \\}
+    \\
+    \\// [prefetch] .read_long
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  return { item: db.query("SELECT name FROM items WHERE id = ?1", msg.id) };
+    \\}
+    \\
+    \\// [handle] .read_long
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .read_long
+    \\export function render(ctx: RenderContext): string {
+    \\  const item = ctx.prefetched.item as { name: string } | null;
+    \\  const whole = item !== null && /^t*$/.test(item.name);
+    \\  return `<p>length=${item ? item.name.length : "none"} whole=${whole}</p>`;
+    \\}
+    \\
+;
+
 /// A handler added while `dev` runs: a new operation and route, which
 /// are compiled into the server.
 const ping_source =
@@ -570,6 +634,35 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
     for (&threads) |*thread| thread.join();
     if (failures.load(.monotonic) != 0) dev.log_print();
     try std.testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+}
+
+test "scaffolded project: a value of 60,000 bytes is written and read back whole" {
+    // Once a value read was at most 4,096 bytes: the server stopped on
+    // a longer one, and the SDK refused it. The limit is one, 65,535,
+    // for a value written and read.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    const long_id = "0123456789abcdef0123456789abc0de";
+    const stored = try dev.request(.POST, "/long", "{\"id\":\"" ++ long_id ++ "\",\"size\":60000}");
+    if (stored.status != .ok) dev.log_print();
+    try std.testing.expectEqual(std.http.Status.ok, stored.status);
+    try std.testing.expect(std.mem.indexOf(u8, stored.body, "Stored.") != null);
+
+    const read = try dev.request(.GET, "/long/" ++ long_id, null);
+    if (read.status != .ok) dev.log_print();
+    try std.testing.expectEqual(std.http.Status.ok, read.status);
+    try std.testing.expect(std.mem.indexOf(u8, read.body, "length=60000 whole=true<") != null);
 }
 
 /// One client of several: asks for the items named `name` both ways,
@@ -1054,6 +1147,8 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     try dir.writeFile(.{ .sub_path = "src/request_stamp.ts", .data = stamp_request_source });
     try dir.writeFile(.{ .sub_path = "src/stamp_item.ts", .data = stamp_item_source });
     try dir.writeFile(.{ .sub_path = "src/big_page.ts", .data = big_page_source });
+    try dir.writeFile(.{ .sub_path = "src/store_long.ts", .data = store_long_source });
+    try dir.writeFile(.{ .sub_path = "src/read_long.ts", .data = read_long_source });
 
     try shell.pushd(project);
     defer shell.popd();
