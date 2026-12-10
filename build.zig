@@ -19,11 +19,33 @@ const NativePlatform = enum {
 
     const all: []const NativePlatform = std.enums.values(NativePlatform);
 
+    /// The target the addon is compiled for. The tag names the directory
+    /// the addon is installed to and looked up by (`${arch}-${platform}`
+    /// in sidecar.ts, `native_platform` in cli.zig); the Linux targets
+    /// name the ABI, as TigerBeetle's `Platform` does for its Node client
+    /// (`x86_64-linux-gnu.2.27`). A bare `x86_64-linux` resolves to musl,
+    /// whose dynamic libc is `libc.so`: the addon then needed `libc.so`,
+    /// which glibc systems do not have as a shared object (on Arch it is
+    /// a linker script, and `dlopen` refuses it). It was renamed after
+    /// the link with `patchelf` (f33a8ed), a Linux tool the build then
+    /// needed on every host, macOS too. Linked against glibc 2.27, the
+    /// addon needs `libc.so.6` and nothing renames it.
+    fn target(platform: NativePlatform) []const u8 {
+        return switch (platform) {
+            .@"aarch64-linux" => "aarch64-linux-gnu.2.27",
+            .@"x86_64-linux" => "x86_64-linux-gnu.2.27",
+            .@"aarch64-macos", .@"x86_64-macos" => @tagName(platform),
+        };
+    }
+
     fn target_resolved(platform: NativePlatform, b: *std.Build) std.Build.ResolvedTarget {
         const query = std.Target.Query.parse(.{
-            .arch_os_abi = @tagName(platform),
+            .arch_os_abi = platform.target(),
         }) catch unreachable;
-        return b.resolveTargetQuery(query);
+        const resolved = b.resolveTargetQuery(query);
+        if (resolved.result.os.tag == .linux) assert(resolved.result.abi == .gnu);
+        if (resolved.result.os.tag != .linux) assert(resolved.result.os.tag == .macos);
+        return resolved;
     }
 };
 
@@ -64,26 +86,6 @@ fn build_native_addon(b: *std.Build) *std.Build.Step {
             b.fmt("packages/ts/native/dist/{s}/shm.node", .{@tagName(platform)}),
         );
         step.dependOn(&usf.step);
-
-        // Linux-only post-build fix: Zig's linkLibC() emits
-        // `NEEDED: libc.so` in the dynamic section. On Arch Linux (and
-        // any modern glibc distro) `/usr/lib/libc.so` is an ASCII linker
-        // script, not a shared object — `dlopen` rejects it with
-        // "invalid ELF header". The actual library is `libc.so.6`. We
-        // rewrite the NEEDED entry with `patchelf` so the addon loads
-        // on these systems. macOS doesn't use NEEDED entries; the
-        // platform-specific subdirs for darwin are skipped.
-        if (platform == .@"x86_64-linux" or platform == .@"aarch64-linux") {
-            const patch = b.addSystemCommand(&.{
-                "patchelf",
-                "--replace-needed",
-                "libc.so",
-                "libc.so.6",
-                b.fmt("packages/ts/native/dist/{s}/shm.node", .{@tagName(platform)}),
-            });
-            patch.step.dependOn(&usf.step);
-            step.dependOn(&patch.step);
-        }
     }
 
     return step;

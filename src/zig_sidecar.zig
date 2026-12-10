@@ -213,10 +213,11 @@ pub fn main() !void {
 const server_gone_check_interval = 4096;
 
 /// Whether the server closed the control socket. It sends nothing on
-/// it, so anything but "nothing to read yet" is the end.
+/// it, so anything but "nothing to read yet" is the end. The socket
+/// is non-blocking (`connect_and_ready`).
 fn server_gone(sock_fd: posix.fd_t) bool {
     var byte: [1]u8 = undefined;
-    const n = posix.recv(sock_fd, &byte, posix.MSG.DONTWAIT) catch |err| switch (err) {
+    const n = posix.recv(sock_fd, &byte, 0) catch |err| switch (err) {
         error.WouldBlock => return false,
         else => return true,
     };
@@ -346,5 +347,14 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
     stdx.copy_disjoint(.exact, u8, wire_buf[8..], &ready_payload);
 
     _ = try posix.write(fd, &wire_buf);
+
+    // From here the socket is only looked at (`server_gone`), never
+    // waited on. Non-blocking on the descriptor, not per call: the
+    // per-call flag (MSG_DONTWAIT) is Linux's, and Zig's darwin
+    // `posix.MSG` is void, so it does not compile for macOS. Every
+    // other flag of a fresh socket is clear.
+    const flags_before = try posix.fcntl(fd, posix.F.GETFL, 0);
+    assert(flags_before & @as(u32, @bitCast(posix.O{ .NONBLOCK = true })) == 0);
+    _ = try posix.fcntl(fd, posix.F.SETFL, @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
     return fd;
 }

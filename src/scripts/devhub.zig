@@ -575,6 +575,33 @@ fn upload_nyrkio(shell: *Shell, batch: *const MetricBatch) !bool {
 ///     repo root; CI uploads it to Pages via
 ///     `actions/upload-pages-artifact` alongside `devhub/data.json`
 ///     (see `.github/workflows/ci.yml`).
+/// The events each fuzzer runs under kcov, one count per fuzzer, as
+/// TigerBeetle's devhub names each coverage command's count. Each
+/// command has `shell.exec`'s 10-minute limit; a count is sized to end
+/// well inside it, not the limit raised for all. Times measured
+/// 2026-12-10 on a 28-thread workstation with kcov 43, ReleaseSafe,
+/// seed 92; CI's runner (4 vCPU, kcov 38) is slower by a factor not
+/// measured, so each count leaves room of more than ten times.
+const coverage_events_max = .{
+    .state_machine = 100_000, // 2.6 s.
+    .replay = 100_000, // 3.0 s.
+    // A fuzzer's work grows faster than its events: its log and its
+    // transactions grow with the run, and each restart reads the
+    // whole log and checks every transaction. Without kcov: 2,000
+    // events 0.2 s, 10,000 7.5 s, 20,000 22.7 s; at 100,000 it passed
+    // 10 minutes under kcov on CI (run 48523276263). 10,000 under kcov:
+    // 8.7 s. Its own default is 2,000; its generator-coverage gate
+    // holds from 1,000.
+    .wal_recovery = 10_000,
+    .message_bus = 100_000, // 2.3 s.
+    .row_format = 100_000, // 39.7 s: the slowest left at 100,000.
+    .worker_dispatch = 100_000, // 2.4 s.
+    .codec = 100_000, // 2.3 s.
+    .render = 100_000, // 5.8 s.
+    // Each event is a request through the whole server: fewer of them.
+    .sidecar_answer = 10_000, // 3.7 s.
+};
+
 fn devhub_coverage(shell: *Shell) !void {
     var section = try shell.open_section("coverage");
     defer section.close();
@@ -620,21 +647,28 @@ fn devhub_coverage(shell: *Shell) !void {
         try shell.exec(command, .{ .kcov = kcov });
     }
     // Fuzzer set comes from `src/fuzzers.zig` (single source of truth
-    // shared with fuzz_tests.zig + cfo.zig). Adding a fuzzer there
-    // automatically lands here — no manual sync.
+    // shared with fuzz_tests.zig + cfo.zig). A fuzzer added there does
+    // not compile here until it has a count in `coverage_events_max`.
     const fuzzer_registry = @import("../fuzzers.zig");
+    comptime assert(std.meta.fields(@TypeOf(coverage_events_max)).len ==
+        fuzzer_registry.names.len + fuzzer_registry.names_sidecar.len);
     inline for (fuzzer_registry.names) |name| {
         try shell.exec(
-            "{kcov} ./zig-out/bin/tiger-fuzz --events-max=100000 " ++ name ++ " 92",
+            std.fmt.comptimePrint(
+                "{{kcov}} ./zig-out/bin/tiger-fuzz --events-max={d} {s} 92",
+                .{ @field(coverage_events_max, name), name },
+            ),
             .{ .kcov = kcov },
         );
     }
     // The fuzzers of the sidecar's project (`tiger-fuzz-sidecar`, also
-    // installed by `build install`). Each event is a request through
-    // the whole server: fewer of them.
+    // installed by `build install`).
     inline for (fuzzer_registry.names_sidecar) |name| {
         try shell.exec(
-            "{kcov} ./zig-out/bin/tiger-fuzz-sidecar --events-max=10000 " ++ name ++ " 92",
+            std.fmt.comptimePrint(
+                "{{kcov}} ./zig-out/bin/tiger-fuzz-sidecar --events-max={d} {s} 92",
+                .{ @field(coverage_events_max, name), name },
+            ),
             .{ .kcov = kcov },
         );
     }

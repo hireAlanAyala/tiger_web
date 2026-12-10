@@ -877,7 +877,7 @@ Found 2026-12-10, with the failure page (da17a4c,
     freshness check, now ordered after the scan), and `bench`. What CI
     still runs beyond the gates is listed at the top of
     `src/scripts/gates.sh`.
-- [ ] **`devhub` on main fails after 21 minutes: the coverage run of
+- [x] **`devhub` on main fails after 21 minutes: the coverage run of
   the `wal_recovery` fuzzer passes the script's 10-minute limit**
   (run 48514195400). Metrics ran and were uploaded (6 minutes);
   coverage then ran every fuzzer under kcov at
@@ -885,8 +885,66 @@ Found 2026-12-10, with the failure page (da17a4c,
   wal_recovery 92` was stopped by `shell.exec`'s default timeout
   (`ExecTimeout`, `devhub.zig` `devhub_coverage`). The fuzzer was
   added on 2026-12-05 and never ran in devhub before this push. Pages
-  was not deployed. Open: fewer events for that fuzzer under kcov, or
-  a longer limit for that call.
+  was not deployed. Done: each fuzzer has its own count under kcov
+  (`coverage_events_max` in `devhub.zig`, as TigerBeetle's devhub
+  names one per command), with its measured time; a fuzzer without one
+  does not compile. `wal_recovery` runs 10,000 events: its work grows
+  faster than its events (the log and its transactions grow; each
+  restart reads all of it), 8.7 s under kcov here, 24.4 s at 20,000.
+  The others stay as they were; the slowest is `row_format`, 39.7 s at
+  100,000. `sidecar_answer` (10,000 events, 3.7 s here) runs after
+  `wal_recovery` and so has never run in devhub on CI. Measured on this
+  workstation (kcov 43); CI's times are not known until the next push.
+- [x] **`clients` on macOS (run 48523276263, once `macos-15` linked):
+  `./zig/zig build` failed twice.**
+  - [x] `run patchelf failure ... FileNotFound` in `native-addon`. The
+    Linux addons were built for a bare `x86_64-linux`, which Zig
+    resolves to musl, whose dynamic libc is `libc.so`; f33a8ed
+    (2026-05-04) renamed that entry to `libc.so.6` with `patchelf` after
+    the link, on every host, so a Mac (or any machine without patchelf)
+    could not build the repository. CI's Linux runners passed only
+    because their image happens to carry patchelf: no workflow installs
+    it. Done: the Linux addons are built for `-linux-gnu.2.27`, as
+    TigerBeetle's Node client is; they need `libc.so.6` (and
+    `libpthread.so.0`, `librt.so.1`) from the link, and nothing runs
+    after it. `tiger-web build` on a user's machine never needed
+    patchelf (the CLI carries the addon; the server build does not
+    touch it). Not done: no musl addon, so the sidecar does not load on
+    Alpine (the musl build it used to be was renamed to glibc's anyway).
+  - [x] `src/zig_sidecar.zig:219: type 'void' has no members`: 576a000
+    (2026-12-05) checked the control socket with `MSG.DONTWAIT`, which
+    Zig's darwin `posix.MSG` does not have. Done: the socket is made
+    non-blocking (`fcntl`) after READY, and `recv` takes no flags.
+  - Cross-compiled from Linux for `aarch64-macos` and `x86_64-macos`,
+    after both fixes, everything clean: `zig build` (install: the CLI,
+    `tiger-web`, fuzzers, scripts, `zig-sidecar`), `native-addon`, the
+    TypeScript example's server through `build_project.zig` (Debug and
+    ReleaseSafe), `unit-test-build`, and the `test-project` binary
+    (compiles; cannot run here).
+- [ ] **macOS: what only a Mac can tell** (read, not run):
+  - Every test in `src/project_tests.zig` skips on anything but Linux,
+    with no reason given, so on macOS `test-project` runs nothing. The
+    macOS leg checks only the build, the example's build, the addon
+    rebuild, a scaffold and `tiger-web dev --timeout=3` with `sleep` as
+    the sidecar: the real sidecar never loads the addon there, and no
+    request reaches a server on a Mac in CI.
+  - The SHM regions (`shm_bus.zig`, `worker_dispatch.zig`, the addon):
+    `shm_open` + one `ftruncate` + `mmap`, which macOS allows once per
+    object (a second `ftruncate` fails there; none is made). Names are
+    `/tiger-<port>[-workers]`, under macOS's 31-byte limit; the addon
+    gets the same leading slash. Unverified.
+  - The server's IO is kqueue (`io/darwin.zig`, TigerBeetle's); our own
+    additions in `io.zig` (`try_accept`, `run_once_for_ns`) compile for
+    darwin and have never run on it.
+  - The sidecar's process group (`supervisor.zig`, `pgid = 0`,
+    `kill(-pgid)`): POSIX, unverified on macOS.
+  - `tiger-web dev` watches by polling `stat` on macOS (inotify on
+    Linux); `dev` reloading on a Mac has never run.
+  - Clocks (`time.zig`): darwin path is TigerBeetle's.
+  - Linux only, outside the macOS leg: `message_bus.zig`'s test IO
+    (`MSG.DONTWAIT | MSG.NOSIGNAL`), `wal_recovery_fuzz.zig`
+    (`/dev/full`, `std.os.linux.getpid`), `sidecar_limits_test.ts`
+    (loads `${arch}-linux` only).
 
 ## Tickets
 
