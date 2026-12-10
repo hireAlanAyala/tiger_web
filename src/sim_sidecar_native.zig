@@ -1,0 +1,464 @@
+//! Sidecar simulation tests: the one operation with a Zig handle. Its
+//! worker dispatches and writes, held to what a sidecar's are.
+
+const std = @import("std");
+const sidecar_harness = @import("sim_sidecar_harness.zig");
+const builtin = @import("builtin");
+const tiger_web = @import("tiger_web.zig");
+const assert = std.debug.assert;
+const protocol = @import("framework/protocol.zig");
+const App = @import("app.zig");
+const Storage = App.Storage;
+const SimIO = @import("sim_io.zig").SimIO;
+const marks = @import("framework/marks.zig");
+const constants = @import("framework/constants.zig");
+const worker_operation = sidecar_harness.worker_operation;
+const worker_name = sidecar_harness.worker_name;
+const worker_dispatch_id = sidecar_harness.worker_dispatch_id;
+const worker_dispatch_args = sidecar_harness.worker_dispatch_args;
+const native_project = @import("project");
+const native_script = sidecar_harness.native_script;
+const native_path = sidecar_harness.native_path;
+const TestHarness = sidecar_harness.TestHarness;
+const fill_pending_index = sidecar_harness.fill_pending_index;
+
+// =====================================================================
+// Native worker dispatch: `worker.<name>(id, body)` in a Zig handle
+// =====================================================================
+//
+// One operation of the simulation's project has a native handler whose
+// handle writes a row and dispatches the worker the simulated
+// sidecar's handler dispatches, with the same id and body. Each test
+// here has a twin above in which the dispatch comes from the sidecar:
+// the server has to do the same with both.
+
+/// Send the request whose handle is native. The sidecar is not asked
+/// anything for it.
+fn native_request(h: *TestHarness) !SimIO.HttpResponse {
+    const calls_before = h.sidecar.calls_processed;
+    h.io.inject_post(TestHarness.http_slot, native_path, "");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(calls_before, h.sidecar.calls_processed);
+    return resp;
+}
+
+/// Whether the row the last run of the native handle wrote is in the
+/// database.
+fn native_row_committed(h: *TestHarness) bool {
+    const id: u128 = native_project.native_run;
+    assert(id > 0);
+    const probe = "INSERT INTO collections (id, name) VALUES (?1, 'probe');";
+    if (!h.storage.execute(probe, .{id})) return true;
+    assert(h.storage.execute("DELETE FROM collections WHERE id = ?1;", .{id}));
+    return false;
+}
+
+test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes" {
+    // The whole lifecycle: logged with the handle's write, run by the
+    // sidecar, read back from the log by a restart in the middle, and
+    // completed in the worker's own handler with the id it was given.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const op_before = h.wal.?.op;
+    const resp = try native_request(&h);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>cancelled</div>") != null);
+    try std.testing.expect(native_row_committed(&h));
+
+    // One entry, and one dispatch known by that entry's place.
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    const pending = &h.server.pending_index.entries[0];
+    try std.testing.expectEqual(op_before, pending.id.op);
+    try std.testing.expectEqual(@as(u8, 0), pending.id.index);
+    try std.testing.expectEqualStrings(worker_name, pending.name_slice());
+    try std.testing.expectEqualSlices(u8, worker_dispatch_args, pending.args_slice());
+
+    // The log holds it: another process finds the same dispatch.
+    h.run_until(TestHarness.worker_in_flight);
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    const recovered = &h.server.pending_index.entries[0];
+    try std.testing.expectEqual(op_before, recovered.id.op);
+    try std.testing.expectEqualStrings(worker_name, recovered.name_slice());
+    try std.testing.expectEqualSlices(u8, worker_dispatch_args, recovered.args_slice());
+
+    // The worker runs (its CALL carries the id and the body:
+    // `complete_worker_call`), and its completion handler is told.
+    h.connect_sidecar();
+    h.run_until(TestHarness.worker_in_flight);
+    const result = "{\"charge_id\":\"ch_1\"}";
+    h.complete_worker(.success, result);
+    try std.testing.expect(h.worker_lifecycle_settles());
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(worker_operation, seen.operation);
+    try std.testing.expectEqual(worker_dispatch_id, seen.id);
+    try std.testing.expectEqualStrings(result, seen.body());
+    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "native worker: the server dies at the COMMIT of a Zig handle; its worker never runs" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const committed = try native_request(&h);
+    try std.testing.expectEqual(@as(u16, 200), committed.status_code);
+    h.run_until(TestHarness.worker_in_flight);
+    const op_committed = h.wal.?.op - 1;
+
+    h.prepare_next_request();
+    h.storage.test_die_at_commit = true;
+    h.io.inject_post(TestHarness.http_slot, native_path, "");
+    h.run_until(TestHarness.server_died);
+    const op_died = h.wal.?.op - 1;
+    try std.testing.expectEqual(op_committed + 1, op_died);
+
+    const aside = marks.check("set aside");
+    try h.restart_after_death();
+    try aside.expect_hit();
+    try std.testing.expectEqual(op_died, h.wal.?.recovery.aside_op);
+    try std.testing.expect(!native_row_committed(&h));
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(op_committed, h.server.pending_index.entries[0].id.op);
+
+    // Only the committed dispatch's worker runs, and it completes.
+    h.connect_sidecar();
+    h.connect_http();
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+}
+
+/// A request to the native handle that must be refused whole: no row,
+/// no entry, no dispatch, and the next request served.
+fn native_refused(h: *TestHarness, mark_text: []const u8, status_code: u16) !void {
+    const op_before = h.wal.?.op;
+    const pending_before = h.server.pending_index.len;
+    const mark = marks.check(mark_text);
+    const resp = try native_request(h);
+    try mark.expect_hit();
+    try std.testing.expectEqual(status_code, resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "cancelled") == null);
+    try std.testing.expect(!native_row_committed(h));
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+    try std.testing.expectEqual(pending_before, h.server.pending_index.len);
+
+    // The turn was given back: a mutation of the sidecar's is served.
+    h.prepare_next_request();
+    h.inject_post();
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    h.prepare_next_request();
+}
+
+test "native worker: one dispatch too many fails the request; at the limit all run" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    native_script.dispatch_count = constants.dispatches_per_handle_max + 1;
+    try native_refused(&h, "a handle dispatches at most", 500);
+
+    native_script.dispatch_count = constants.dispatches_per_handle_max;
+    const resp = try native_request(&h);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(native_row_committed(&h));
+    try std.testing.expectEqual(
+        @as(usize, constants.dispatches_per_handle_max),
+        @as(usize, h.server.pending_index.len),
+    );
+    // Each has its own place in the one entry, as recovery numbers them.
+    for (h.server.pending_index.entries[0..h.server.pending_index.len], 0..) |*pending, index| {
+        try std.testing.expectEqual(h.wal.?.op - 1, pending.id.op);
+        try std.testing.expectEqual(index, @as(usize, pending.id.index));
+    }
+    try h.restart();
+    try std.testing.expectEqual(
+        @as(usize, constants.dispatches_per_handle_max),
+        @as(usize, h.server.pending_index.len),
+    );
+}
+
+test "native worker: a body past the limit fails the request; at the limit it is logged whole" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // {"text":"..."}: 11 bytes around the text.
+    const text_max = tiger_web.worker.body_max - 11;
+    native_script.body_text_len = text_max + 1;
+    try native_refused(&h, "bytes of JSON", 500);
+
+    native_script.body_text_len = text_max;
+    const resp = try native_request(&h);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(
+        @as(usize, constants.worker_args_max),
+        h.server.pending_index.entries[0].args_slice().len,
+    );
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(
+        @as(usize, constants.worker_args_max),
+        h.server.pending_index.entries[0].args_slice().len,
+    );
+}
+
+test "native worker: a dispatch there is no room for is refused before it is logged" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try fill_pending_index(&h);
+    const pending_max = h.server.pending_index.len;
+    const wal_op_full = h.wal.?.op;
+
+    const mark = marks.check("handle refused: no room");
+    const resp = try native_request(&h);
+    try mark.expect_hit();
+    // As from a sidecar's handle: try again later.
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expect(!native_row_committed(&h));
+    try std.testing.expectEqual(wal_op_full, h.wal.?.op);
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+
+    try h.restart();
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+    try std.testing.expectEqual(wal_op_full, h.wal.?.op);
+}
+
+test "native worker: a marker the database refuses fails the request, and nothing is dispatched" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.storage.script_execute("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
+        "BEGIN SELECT RAISE(FAIL, 'no room'); END;");
+    const op_before = h.wal.?.op;
+    const mark = marks.check("log marker: write refused");
+    const resp = try native_request(&h);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expect(!native_row_committed(&h));
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+
+    // With the marker writable again the same request dispatches.
+    h.storage.script_execute("DROP TRIGGER refuse;");
+    h.prepare_next_request();
+    const resp_next = try native_request(&h);
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+}
+
+test "native worker: when the log cannot be written, a Zig handle's dispatch still runs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try h.wal_break();
+    const op_before = h.wal.?.op;
+
+    const mark = marks.check("the server keeps running without its log");
+    const resp = try native_request(&h);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(h.wal.?.disabled);
+    try std.testing.expect(native_row_committed(&h));
+
+    // It has the place its entry would have had, and is counted as
+    // one the log does not hold.
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(op_before, h.server.pending_index.entries[0].id.op);
+    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
+
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+}
+
+// =====================================================================
+// A Zig handle's writes: held to the limits a sidecar's answer is
+// =====================================================================
+//
+// The native handle writes its row, then updates it once per entry of
+// `native_script.update_text_lens`. A refused handle must leave what
+// `native_refused` checks: the request failed, no row, no log entry,
+// no dispatch, and the next request served.
+
+const NativeWriteView = Storage.WriteView;
+
+/// The bytes the log records of the native handle's row:
+/// `[sql_len u16][sql][param_count u8]`, the id (a 19-byte blob) and
+/// the name (3 bytes and its text).
+const native_insert_size = 2 + native_project.native_insert_sql.len + 1 + 19 + 3 +
+    native_project.native_insert_name.len;
+
+/// The same of one update of it to `text_len` bytes of text.
+fn native_update_size(text_len: usize) usize {
+    return 2 + native_project.native_update_sql.len + 1 + 19 + 3 + text_len;
+}
+
+/// The bytes the log records of one dispatch of the native handle.
+const native_dispatch_size = 1 + worker_name.len + 2 + worker_dispatch_args.len;
+
+/// The length of the name of the row the last run wrote.
+fn native_row_name_len(h: *TestHarness) ?i64 {
+    const Row = struct { name_len: i64 };
+    const row = h.storage.query(
+        Row,
+        "SELECT length(name) AS name_len FROM collections WHERE id = ?1;",
+        .{@as(u128, native_project.native_run)},
+    ) orelse return null;
+    return row.name_len;
+}
+
+/// A native request within the limits: applied and logged, and the
+/// log read back by another process.
+fn native_applied(h: *TestHarness, name_len: usize, dispatch_count: u8) !void {
+    const op_before = h.wal.?.op;
+    const resp = try native_request(h);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(?i64, @intCast(name_len)), native_row_name_len(h));
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
+    try h.restart();
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
+}
+
+test "native writes: the 22nd write fails the request; at the limit all are applied" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    // The row and 21 updates of it.
+    const updates = [_]usize{1} ** protocol.writes_max;
+    native_script.update_text_lens = &updates;
+    try native_refused(&h, "a handle makes at most {d} writes", 500);
+
+    native_script.update_text_lens = updates[0 .. protocol.writes_max - 1];
+    try native_applied(&h, 1, 0);
+}
+
+test "native writes: a text parameter past 65,535 bytes fails the request; at it, applied" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    const over = [_]usize{protocol.cell_value_max + 1};
+    native_script.update_text_lens = &over;
+    try native_refused(&h, "a text or blob parameter of {d} bytes", 500);
+
+    const at = [_]usize{protocol.cell_value_max};
+    native_script.update_text_lens = &at;
+    try native_applied(&h, protocol.cell_value_max, 0);
+}
+
+/// Updates whose records, with the row's, come to `writes_size` bytes:
+/// as many of the largest value as fit, and one of what is left.
+fn native_updates_sized(buf: *[4]usize, writes_size: usize) []const usize {
+    const full = protocol.cell_value_max;
+    const writes_full = native_insert_size + 3 * native_update_size(full);
+    const last = writes_size - writes_full - native_update_size(0);
+    assert(last <= full);
+    buf.* = .{ full, full, full, last };
+    return buf;
+}
+
+test "native writes: writes past a log entry's body fail the request; at it, applied" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    var updates: [4]usize = undefined;
+    native_script.update_text_lens =
+        native_updates_sized(&updates, NativeWriteView.writes_size_max + 1);
+    try native_refused(&h, "the writes come to {d} bytes", 500);
+
+    native_script.update_text_lens =
+        native_updates_sized(&updates, NativeWriteView.writes_size_max);
+    try native_applied(&h, updates[3], 0);
+}
+
+test "native writes: writes that fit alone but not with the dispatches fail the request" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 1;
+
+    const writes_with_dispatch = NativeWriteView.writes_size_max - native_dispatch_size;
+    var updates: [4]usize = undefined;
+    native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch + 1);
+    try native_refused(&h, "bytes) come to {d} bytes", 500);
+
+    native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch);
+    try native_applied(&h, updates[3], 1);
+}

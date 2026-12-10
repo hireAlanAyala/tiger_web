@@ -344,7 +344,15 @@ Both handler sets implement the same operations and render the same HTML shapes.
 |---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
 | `src/sim_io.zig` | Simulated IO — deterministic replacement for the real IO, shared with sim_sidecar |
-| `src/sim_sidecar.zig` | Sidecar simulation — builds CALL/RESULT frames in Zig for sim tests. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: every request goes to the simulated sidecar, but for one operation |
+| `src/sim_sidecar.zig` | Sidecar simulation's test root — imports the subject files below. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: every request goes to the simulated sidecar, but for one operation |
+| `src/sim_sidecar_harness.zig` | The simulated sidecar (builds CALL/RESULT frames in Zig), `TestHarness`, and the helpers more than one subject's tests use |
+| `src/sim_sidecar_lifecycle.zig` | Sidecar sim tests: the sidecar's connection and processes — READY, disconnects, restarts, timeouts, pacing |
+| `src/sim_sidecar_round_trips.zig` | Sidecar sim tests: 1-RT predictions and reroutes, 2-RT declarations, body limits, prefetch queries that fail |
+| `src/sim_sidecar_concurrency.zig` | Sidecar sim tests: requests in flight at once — slots, the mutation turn |
+| `src/sim_sidecar_answers.zig` | Sidecar sim tests: the handle answer — writes, its limits, pages and the large-response pool |
+| `src/sim_sidecar_workers.zig` | Sidecar sim tests: workers a sidecar's handle dispatches — lifecycle, recovery from the log, deadlines, processes |
+| `src/sim_sidecar_native.zig` | Sidecar sim tests: the one operation with a Zig handle — its worker dispatches and writes, held to a sidecar's rules |
+| `src/sim_sidecar_sql_values.zig` | Sidecar sim tests: SQL a sidecar sends that cannot be run as given, values over the row format's limits |
 | `src/sim_sidecar_project.zig` | That project's root: the example's generated names, with one operation (`cancel_order`) given a native handler that dispatches a worker, for the "native worker" tests |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |

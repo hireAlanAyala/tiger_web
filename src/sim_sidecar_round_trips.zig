@@ -1,0 +1,715 @@
+//! Sidecar simulation tests: routes and round trips. What a one-trip
+//! CALL predicts and carries, reroutes, two-trip declarations, body
+//! limits, and prefetch queries that fail.
+
+const std = @import("std");
+const sidecar_harness = @import("sim_sidecar_harness.zig");
+const stdx = @import("stdx");
+const assert = std.debug.assert;
+const protocol = @import("framework/protocol.zig");
+const sidecar_dispatch = @import("framework/sidecar_dispatch.zig");
+const App = @import("app.zig");
+const marks = @import("framework/marks.zig");
+const http = @import("framework/http.zig");
+const two_trips_path = sidecar_harness.two_trips_path;
+const TestHarness = sidecar_harness.TestHarness;
+const Declarations = sidecar_harness.Declarations;
+const expect_declarations_refused = sidecar_harness.expect_declarations_refused;
+
+/// One 1-RT request; returns the params section the sidecar was given.
+fn test_params_seen(
+    h: *TestHarness,
+    path: []const u8,
+    body: []const u8,
+    params_buf: *[256]u8,
+) ![]const u8 {
+    h.io.inject_post(TestHarness.http_slot, path, body);
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    const seen = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
+    const params = seen.params();
+    stdx.copy_disjoint(.exact, u8, params_buf[0..params.len], params);
+    return params_buf[0..params.len];
+}
+
+test "1-RT: an id the handler's route takes from the body is predicted from the body" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const text = @intFromEnum(protocol.TypeTag.text);
+    var params_buf: [256]u8 = undefined;
+    const params = try test_params_seen(
+        &h,
+        "/products",
+        "{\"id\":\"aabbccdd11223344aabbccdd11223344\",\"name\":\"Widget\"}",
+        &params_buf,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        [_]u8{ 1, 1, text, 0, 32 } ++ "aabbccdd11223344aabbccdd11223344",
+        params,
+    );
+}
+
+test "1-RT: a body without the id predicts what the handler's route falls back to" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const text = @intFromEnum(protocol.TypeTag.text);
+    var params_buf: [256]u8 = undefined;
+    const params = try test_params_seen(&h, "/products", "{\"name\":\"Widget\"}", &params_buf);
+    try std.testing.expectEqualSlices(u8, [_]u8{ 1, 1, text, 0, 32 } ++ "0" ** 32, params);
+}
+
+test "1-RT: a parameter the handler's route takes from the path is predicted from the path" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const text = @intFromEnum(protocol.TypeTag.text);
+    var params_buf: [256]u8 = undefined;
+    const params = try test_params_seen(
+        &h,
+        "/products/aabbccdd11223344aabbccdd11223344/transfer-inventory/" ++
+            "11112222333344445555666677778888",
+        "{\"quantity\":1}",
+        &params_buf,
+    );
+    // Two queries: the source by the request's id, the target by the
+    // path's second parameter.
+    try std.testing.expectEqualSlices(
+        u8,
+        [_]u8{ 2, 1, text, 0, 32 } ++ "aabbccdd11223344aabbccdd11223344" ++
+            [_]u8{ 1, text, 0, 32 } ++ "11112222333344445555666677778888",
+        params,
+    );
+}
+
+test "1-RT: a predicted parameter too long to send falls back to two round trips" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The path's second parameter is a query's parameter; the params
+    // section holds `handle_render_params_max` bytes.
+    const path = "/products/aabbccdd11223344aabbccdd11223344/transfer-inventory/" ++
+        "a" ** (sidecar_dispatch.handle_render_params_max + 1);
+    h.io.inject_post(TestHarness.http_slot, path, "{\"quantity\":1}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+}
+
+test "2-RT: the second CALL carries no route, it was already run" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+}
+
+test "1-RT: the named operation's route declines, another's accepts → rerouted" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The server guesses update_product from PUT /products/:id, a
+    // mutation, and prefetches for it. The sidecar answers that
+    // list_products' route is the one that accepted: a read.
+    assert(App.Operation.update_product.is_mutation());
+    assert(!App.Operation.list_products.is_mutation());
+    h.sidecar.route_decline = .reroute;
+    // A write returned for the rerouted operation must be judged
+    // against that operation, not the guess: list_products is a read.
+    h.sidecar.write_sql = "DELETE FROM login_codes";
+
+    const mark = marks.check("sidecar: rerouted from");
+    const path = "/products/aabbccdd11223344aabbccdd11223344";
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    // The second CALL going out proves the server took the reroute.
+    try wait_until_calls(&h, 2);
+    try mark.expect_hit();
+
+    // The guess gave back its place in the mutation order, while the
+    // request is still in flight as a read.
+    try std.testing.expect(h.server.mutation_turn == null);
+
+    const refused = marks.check("sidecar: read operation");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try refused.expect_hit();
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+
+    // Two round trips: the rerouted CALL, then handle_render with no
+    // route section, as after route_prefetch.
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+    try std.testing.expect(h.server.mutation_turn == null);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+}
+
+test "1-RT: rerouted to an operation that renders → 200 in two round trips" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .reroute;
+
+    // GET /products is list_products or search_products; only the
+    // handlers' `route` functions can tell.
+    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+
+    // Without a reroute the same request is one round trip.
+    h.sidecar.route_decline = .never;
+    h.prepare_next_request();
+    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.calls_processed);
+}
+
+test "sidecar: rerouting a CALL that carried no route is a failure → 503" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .reroute_unrouted;
+
+    const mark = marks.check("sidecar: rerouted from");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_not_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+}
+
+/// Tick until the sidecar has answered `count` CALLs.
+fn wait_until_calls(h: *TestHarness, count: u32) !void {
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.sidecar.calls_processed >= count) return;
+        h.tick_all();
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "1-RT: a request the handler's route declines is answered as unmapped" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // A mutation, so the declined CALL also has to give back its place
+    // in the mutation order.
+    assert(App.Operation.update_product.is_mutation());
+    h.sidecar.route_decline = .routed;
+
+    const mark = marks.check("sidecar: route declined");
+    const path = "/products/aabbccdd11223344aabbccdd11223344";
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    // The same answer a request with no matching pattern gets: the
+    // sidecar is healthy, the request is not one the app accepts.
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqualStrings("invalid request\n", resp.body);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    try std.testing.expect(h.server.mutation_turn == null);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+
+    // The slot and channel are free again.
+    h.sidecar.route_decline = .never;
+    h.prepare_next_request();
+    h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp_next.body, "<div>sim</div>") != null);
+}
+
+test "2-RT: a request no handler's route accepts is answered as unmapped" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .routed;
+
+    const mark = marks.check("sidecar: route declined");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqualStrings("invalid request\n", resp.body);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+    }
+}
+
+test "sidecar: declining a route it was never given is a failure → 503" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .unrouted_handle_render;
+
+    // 2-RT: the route already ran and accepted. A second CALL answered
+    // with `route_declined` is a sidecar defect, not a bad request.
+    const mark = marks.check("sidecar: route declined");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"q\":\"anything\"}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_not_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+}
+
+test "sidecar: response timeout → terminate → 503" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.inject_post();
+
+    // Tick server (not sidecar) until the pipeline is pending.
+    h.run_server_until(TestHarness.handler_pending);
+
+    // Tick past the 500-tick timeout WITHOUT ticking the sidecar.
+    // The sidecar is "stuck" — never responds to the CALL.
+    h.run_server_until(TestHarness.sidecar_disconnected);
+
+    // The original request's connection was closed during timeout.
+    // Reconnect and verify 503 (sidecar is disconnected).
+    h.prepare_next_request();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+}
+
+/// The sim sidecar answers the next route_prefetch CALL with
+/// `declarations`, and they are run: the handle_render CALL carries
+/// `row_sets` row sets, and the handler's page is served.
+fn expect_declarations_run(h: *TestHarness, declarations: []const u8, row_sets: u8) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.route_declarations = declarations;
+    h.sidecar.row_sets_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(calls_before + 2, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, row_sets), h.sidecar.row_sets_seen);
+    h.sidecar.route_declarations = null;
+    h.prepare_next_request();
+}
+
+test "2-RT: declarations of declarations_max bytes are run, one byte more is refused" {
+    // Two queries whose parameters fill the declarations to the byte.
+    // Before the limit the buffer held 4,113 bytes, sized by accident
+    // for a route result.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const fixed = 1 + 2 * Declarations.query_size + 1 + 2 * Declarations.key_size;
+    const texts_size = protocol.declarations_max - fixed;
+    const text = try std.testing.allocator.alloc(u8, texts_size + 1);
+    defer std.testing.allocator.free(text);
+
+    @memset(text, 'w');
+    const first = texts_size / 2;
+    for ([_]usize{ 0, 1 }) |over| {
+        var declarations = try Declarations.init(2);
+        defer declarations.deinit();
+
+        declarations.query(Declarations.sql, text[0..first]);
+        declarations.query(Declarations.sql, text[first .. texts_size + over]);
+        declarations.keys(2);
+        try std.testing.expectEqual(protocol.declarations_max + over, declarations.len);
+        if (over == 0) try expect_declarations_run(&h, declarations.data(), 2);
+        if (over == 1) try expect_declarations_refused(
+            &h,
+            declarations.data(),
+            "route_prefetch: declarations of .{s} are {d} bytes, limit {d}",
+        );
+    }
+}
+
+test "2-RT: a prefetch of queries_max queries is run, one more is refused before any runs" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var at_limit = try Declarations.init(protocol.queries_max);
+    defer at_limit.deinit();
+
+    for (0..protocol.queries_max) |_| at_limit.query(Declarations.sql, "a@example.com");
+    at_limit.keys(protocol.queries_max);
+    try expect_declarations_run(&h, at_limit.data(), protocol.queries_max);
+
+    // The first query cannot run: had any run, the request would have
+    // failed as a failed query (500), not been refused (503).
+    var over = try Declarations.init(protocol.queries_max + 1);
+    defer over.deinit();
+
+    over.query("SELECT email FROM no_such_table WHERE email = ?1", "a@example.com");
+    for (0..protocol.queries_max) |_| over.query(Declarations.sql, "a@example.com");
+    over.keys(protocol.queries_max + 1);
+    try expect_declarations_refused(
+        &h,
+        over.data(),
+        "route_prefetch: .{s} declares {d} queries, limit {d}",
+    );
+}
+
+test "2-RT: declarations whose keys are not one whole key per query are refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // No key for the query.
+    var no_key = try Declarations.init(1);
+    defer no_key.deinit();
+
+    no_key.query(Declarations.sql, "a@example.com");
+    no_key.keys(0);
+    try expect_declarations_refused(&h, no_key.data(), "names {d} keys for {d} queries");
+
+    // A key whose name says five bytes and has two.
+    var cut = try Declarations.init(1);
+    defer cut.deinit();
+
+    cut.query(Declarations.sql, "a@example.com");
+    cut.int(u8, 1); // key_count
+    cut.int(u8, 5); // key_len
+    cut.bytes("ab");
+    try expect_declarations_refused(&h, cut.data(), "keys cut short at byte");
+
+    // No key count at all.
+    var no_count = try Declarations.init(1);
+    defer no_count.deinit();
+
+    no_count.query(Declarations.sql, "a@example.com");
+    try expect_declarations_refused(&h, no_count.data(), "names {d} keys for {d} queries");
+
+    // A key whose mode is not its query's.
+    var mode = try Declarations.init(1);
+    defer mode.deinit();
+
+    mode.query(Declarations.sql, "a@example.com");
+    mode.int(u8, 1); // key_count
+    mode.int(u8, 1); // key_len
+    mode.bytes("k");
+    mode.int(u8, @intFromEnum(protocol.QueryMode.query));
+    try expect_declarations_refused(&h, mode.data(), "mode {d}, its query's {d}");
+
+    // Bytes after the keys.
+    var after = try Declarations.init(1);
+    defer after.deinit();
+
+    after.query(Declarations.sql, "a@example.com");
+    after.keys(1);
+    after.bytes("xyz");
+    try expect_declarations_refused(&h, after.data(), "bytes after the keys");
+}
+
+test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
+    // `GET /products?q=` with 4,000 characters: the server guesses
+    // list_products (one trip), its `route` declines, and search's
+    // accepts. Its declarations are about 4,160 bytes: refused before
+    // the limit (4,113), run now. The body {"query":q} is 4,012 bytes,
+    // under the default body limit (4,096), and under this project's.
+    comptime assert(4_012 <= http.body_max);
+    comptime assert(4_012 <= App.body_max);
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_decline = .reroute;
+    h.sidecar.route_search = true;
+
+    const prefix = "/products?q=";
+    var path: [prefix.len + 4_000]u8 = undefined;
+    stdx.copy_disjoint(.exact, u8, path[0..prefix.len], prefix);
+    @memset(path[prefix.len..], 'w');
+    h.sidecar.row_sets_seen = null;
+    h.io.inject_get(TestHarness.http_slot, &path);
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
+}
+
+/// A JSON object of `len` bytes: `{"id":"..."}` and spaces.
+fn body_padded(buf: []u8, len: usize) []const u8 {
+    const json = "{\"id\":\"" ++ ("ab" ** 16) ++ "\"}";
+    assert(len >= json.len);
+    assert(len <= buf.len);
+    stdx.copy_disjoint(.exact, u8, buf[0..json.len], json);
+    @memset(buf[json.len..len], ' ');
+    return buf[0..len];
+}
+
+fn http_server_closed(h: *TestHarness) bool {
+    return h.io.clients[TestHarness.http_slot].server_closed;
+}
+
+test "body limits: this project's are not the default, nor a multiple of 16" {
+    // `sim_sidecar_project.zig` declares them, so every test here runs
+    // with them; the two differ so that one taken for the other fails.
+    comptime assert(App.request_body_max == 5_000);
+    comptime assert(App.body_max == 5_003);
+    comptime assert(App.request_body_max != http.body_max);
+    comptime assert(App.body_max % 16 != 0);
+    comptime assert(App.request_body_max % 16 != 0);
+}
+
+test "body limits: an HTTP body of request_body_max reaches the CALL whole, one more closes" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var buf: [App.request_body_max + 1]u8 = undefined;
+    const body = body_padded(&buf, App.request_body_max);
+
+    // One trip: `POST /products` (the server runs its prefetch and
+    // sends the request for `route` to run).
+    h.sidecar.body_seen = null;
+    h.io.inject_post(TestHarness.http_slot, "/products", body);
+    const one = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), one.status_code);
+    try std.testing.expect(h.sidecar.route_seen != null);
+    try std.testing.expectEqualSlices(u8, body, h.sidecar.body_seen.?);
+    h.prepare_next_request();
+
+    // Two trips: `POST /orders`; the sim's `route` returns the request's
+    // body as its own.
+    h.sidecar.body_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, body);
+    const two = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), two.status_code);
+    try std.testing.expect(h.sidecar.route_seen == null);
+    try std.testing.expectEqualSlices(u8, body, h.sidecar.body_seen.?);
+    h.prepare_next_request();
+
+    // One byte more: the connection is closed, unanswered, and the
+    // sidecar is not asked.
+    const calls_before = h.sidecar.calls_processed;
+    const over = body_padded(&buf, App.request_body_max + 1);
+    const mark = marks.check("invalid HTTP");
+    h.io.inject_post(TestHarness.http_slot, "/products", over);
+    h.run_until(http_server_closed);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 0), h.io.clients[TestHarness.http_slot].recv_len);
+    try std.testing.expectEqual(calls_before, h.sidecar.calls_processed);
+}
+
+test "body limits: a two-trip route body of body_max is served, one more is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var route_body: [App.body_max + 1]u8 = undefined;
+    @memset(&route_body, 'r');
+
+    h.sidecar.route_body = route_body[0..App.body_max];
+    h.sidecar.body_seen = null;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const served = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), served.status_code);
+    try std.testing.expectEqualSlices(u8, route_body[0..App.body_max], h.sidecar.body_seen.?);
+    h.prepare_next_request();
+
+    // One byte more: refused whole, never cut, and the handler is not
+    // called.
+    h.sidecar.route_body = &route_body;
+    const calls_before = h.sidecar.calls_processed;
+    const mark = marks.check("route body is {d} bytes, the most is {d} (body_max)");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), refused.status_code);
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+}
+
+test "2-RT: a declared parameter that runs past the RESULT is refused" {
+    // Its length says more bytes than the RESULT holds. Read as given,
+    // the parameters ran past the end of the declarations.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
+    h.sidecar.route_query_param = "a@example.com";
+    h.sidecar.route_query_param_cut = true;
+    const mark = marks.check("declaration malformed at byte");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+
+    h.sidecar.route_query_param_cut = false;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+}
+
+test "2-RT: a prefetch query that fails fails the request" {
+    // The handler's `prefetch` declared a query the database cannot
+    // run. The handler must not be handed "no rows", which it cannot
+    // tell from an empty table: it is never called, and the mutation's
+    // turn is given back.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.route_query_sql = "SELECT id FROM no_such_table";
+    const mark = marks.check("prefetch query failed");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
+    // The one CALL was route_prefetch; no handle_render followed.
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    // A query that runs is served, rows and all.
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes";
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp_next.body, "<div>sim</div>") != null);
+}
+
+test "1-RT: a prefetch query that fails is not sent as an empty table" {
+    // The server runs the handler's queries itself before the one
+    // CALL, with parameters it predicted. That run is a guess: the
+    // handler's `route` has not run, and a query can fail on a wrong
+    // guess (a parameter that is not the JSON the query parses) and
+    // succeed on what `route` really gives. So a failure here decides
+    // nothing. The CALL does not go out with rows the handler would
+    // read as "nothing there"; the request takes two round trips,
+    // where the handler's own declaration runs and a failure is final
+    // (the test above).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    try std.testing.expect(h.storage.execute("DROP TABLE products;", .{}));
+    const mark = marks.check("1-RT: prefetch query failed");
+    h.io.inject_post(TestHarness.http_slot, "/products", "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    // route_prefetch, then handle_render with no route section. The
+    // sim sidecar declares no queries of its own, so it is served.
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen == null);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+}
+
+test "sidecar: a handle RESULT cut short is refused → 503" {
+    // Too short to hold a status: nothing in it can be trusted, so no
+    // page is made up for it.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.sidecar.handle_result_cut_short = true;
+    const mark = marks.check("sidecar: handle RESULT refused");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.handle_result_cut_short = false;
+    h.prepare_next_request();
+    h.inject_post();
+    const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+}

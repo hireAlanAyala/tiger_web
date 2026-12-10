@@ -1,0 +1,1704 @@
+//! The sidecar simulation's harness, for the test files `sim_sidecar.zig`
+//! imports: the simulated sidecar, `TestHarness`, and the helpers the
+//! tests of more than one subject use.
+
+const std = @import("std");
+const stdx = @import("stdx");
+const assert = std.debug.assert;
+const Crc32 = std.hash.crc.Crc32;
+const protocol = @import("framework/protocol.zig");
+const App = @import("app.zig");
+const Storage = App.Storage;
+const ServerType = @import("framework/server.zig").ServerType;
+const PRNG = @import("stdx").PRNG;
+const time_mod = @import("framework/time.zig");
+const init_time = time_mod.init_time;
+const auth = @import("framework/auth.zig");
+const SimIO = @import("sim_io.zig").SimIO;
+const build_wire_frame = @import("sim_io.zig").build_wire_frame;
+const shm_layout = @import("framework/shm_layout.zig");
+const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
+const marks = @import("framework/marks.zig");
+const http = @import("framework/http.zig");
+
+/// The example's tables. A project without Zig code gives the server
+/// no schema: `tiger-web schema apply` creates its tables in the
+/// database file. These databases are in memory, so each test applies
+/// the same file itself.
+const project_schema: [:0]const u8 = @embedFile("project_schema");
+
+/// A request that takes two round trips: `POST /orders`, whose handler
+/// builds its queries from the request (the order's items), so the
+/// project file has no queries the server could run ahead of it. A
+/// mutation. A path the route table does not hold never reaches a
+/// sidecar: the server answers it as unmapped.
+pub const two_trips_path = "/orders";
+
+comptime {
+    const operation = App.Operation.create_order;
+    assert(App.prefetch_specs[@intFromEnum(operation)] == null);
+    assert(operation.is_mutation());
+}
+
+/// What the server under test expects in READY.
+pub const registry_checksum_compiled = protocol.registry_checksum(App.Operation);
+
+pub const Server = ServerType(App, SimIO, Storage);
+const constants = @import("framework/constants.zig");
+const StateMachine = App.StateMachineWithType(Storage);
+const Trace = @import("trace.zig");
+
+const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
+
+// =====================================================================
+// SimSidecar — deterministic sidecar process simulator
+// =====================================================================
+
+const ShmBus = @import("framework/shm_bus.zig").SharedMemoryBusType(.{
+    .slot_count = @import("build_options").pipeline_slots,
+});
+
+/// The worker the lifecycle tests dispatch. Its completion runs as the
+/// operation of the same name, so the SimSidecar recognises a
+/// completion CALL by this operation.
+pub const worker_operation: App.Operation = .charge_payment;
+pub const worker_name = @tagName(worker_operation);
+/// A second worker, for a handler that dispatches two and for a
+/// completion handler that dispatches another.
+pub const worker_operation_second: App.Operation = .send_order_email;
+pub const worker_name_second = @tagName(worker_operation_second);
+
+comptime {
+    assert(worker_operation.is_worker());
+    assert(worker_operation_second.is_worker());
+    assert(worker_operation != worker_operation_second);
+}
+/// What the simulated handler dispatches: an id and a JSON body
+/// (`pending_dispatch.dispatch_args_id_size`).
+pub const worker_dispatch_id: u128 = 0x0f0e0d0c0b0a09080706050403020100;
+const worker_dispatch_body = "{\"amount\":1299}";
+pub const worker_dispatch_args =
+    std.mem.toBytes(std.mem.nativeToLittle(u128, worker_dispatch_id)) ++ worker_dispatch_body;
+
+/// The one operation with a native handler, which dispatches the same
+/// worker with the same id and body from Zig.
+const native_project = @import("project");
+pub const native_operation: App.Operation = native_project.native_operation;
+pub const native_script = native_project.native_script;
+pub const native_path = "/orders/aabbccdd11223344aabbccdd11223344/cancel";
+
+comptime {
+    assert(native_project.native_worker_operation == worker_operation);
+    assert(native_project.native_dispatch_id == worker_dispatch_id);
+    assert(std.mem.eql(
+        u8,
+        std.fmt.comptimePrint("{{\"amount\":{d}}}", .{native_project.native_amount}),
+        worker_dispatch_body,
+    ));
+}
+
+/// A worker_completion CALL as the simulated sidecar received it.
+const CompletionSeen = struct {
+    operation: App.Operation,
+    id: u128,
+    outcome: protocol.WorkerOutcome,
+    body_buf: [constants.worker_result_max]u8,
+    body_len: u16,
+
+    pub fn body(seen: *const CompletionSeen) []const u8 {
+        return seen.body_buf[0..seen.body_len];
+    }
+};
+
+const SimSidecar = struct {
+    io: *SimIO,
+    shm_bus: *ShmBus,
+    slot: usize,
+    listen_fd: SimIO.fd_t,
+
+    /// Track server_seq per SHM slot to detect new CALLs.
+    last_seen_server_seq: [ShmBus.slot_count]u32,
+
+    /// Enabled — cleared on disconnect, set on connect.
+    /// When disabled, tick is a no-op (simulates dead sidecar).
+    enabled: bool,
+
+    /// Count of CALLs processed. Tests use this to detect pipeline
+    /// progress (e.g., wait until handle CALL is done before
+    /// injecting a fault during render).
+    calls_processed: u32,
+
+    /// When set, a handle_render RESULT for a request (not for a worker
+    /// completion) carries one worker dispatch with this name.
+    dispatch_worker_name: ?[]const u8,
+
+    /// When set along with `dispatch_worker_name`, the RESULT carries a
+    /// second dispatch, after the first.
+    dispatch_worker_name_second: ?[]const u8,
+
+    /// When set, the next worker completion's RESULT dispatches this
+    /// worker. Once: cleared when used, or two workers that dispatch
+    /// each other would never end.
+    completion_dispatch_name: ?[]const u8,
+
+    /// When set, every handle_render RESULT carries this one SQL write,
+    /// whatever the operation.
+    write_sql: ?[]const u8,
+
+    /// When set along with `write_sql`, the RESULT carries this as a
+    /// second SQL write, after the first.
+    write_sql_second: ?[]const u8,
+
+    /// When set, a route_prefetch RESULT declares this one prefetch
+    /// query (mode `query_all`), with no parameters unless
+    /// `route_query_param` is set.
+    route_query_sql: ?[]const u8,
+
+    /// When set along with `route_query_sql`, the query declared has
+    /// this one text parameter.
+    route_query_param: ?[]const u8,
+
+    /// When set, the parameter's length says 100 bytes more than
+    /// follow it. No correct sidecar does this.
+    route_query_param_cut: bool,
+
+    /// When set, a route_prefetch RESULT carries exactly these bytes as
+    /// its declarations (queries and keys), after the body: a test's
+    /// own (`Declarations`), correct or not.
+    route_declarations: ?[]const u8,
+
+    /// When set, a route result for `GET /products?q=...` is the
+    /// TypeScript example's search: `search_products`, the body its
+    /// `route` returns, and the one query its `prefetch` declares.
+    route_search: bool,
+
+    /// When set, a route_prefetch RESULT (not a search's) returns
+    /// these bytes as the body `route` built, in place of the request's.
+    route_body: ?[]const u8,
+
+    /// The body of the last handle_render CALL for a request: a slice
+    /// of the CALL in its SHM slot, good until the slot carries another
+    /// CALL.
+    body_seen: ?[]const u8,
+
+    /// The row set count of the last handle_render CALL for a request:
+    /// how many of its prefetch's queries the server ran and sent.
+    row_sets_seen: ?u8,
+
+    /// The row sets of that CALL, after their count: a slice of the
+    /// CALL in its SHM slot, good until the slot carries another CALL.
+    rows_seen: ?[]const u8,
+
+    /// When set, a handle_render RESULT is one byte long: too short to
+    /// hold a status. No correct sidecar does this.
+    handle_result_cut_short: bool,
+
+    /// When set, a handle_render RESULT (for a request, not a worker
+    /// completion) carries exactly these bytes as its data, in place
+    /// of the answer this sidecar builds: a test's own answer, correct
+    /// or not (`Answer`).
+    handle_result_data: ?[]const u8,
+
+    /// The id this process gives in READY. Its own, and another one
+    /// each time it is restarted as a new process.
+    process: u64,
+
+    /// When set, a handle_render RESULT is flagged a failure, as when
+    /// the handler threw, and still carries everything a success
+    /// would: the writes and the dispatches. A correct sidecar sends
+    /// none of that with a failure; the server must not read it.
+    handle_fails: bool,
+
+    /// When set, a dispatch carries these bytes as its args in place
+    /// of `worker_dispatch_args`. No correct sidecar sends args
+    /// without an id.
+    dispatch_args_override: ?[]const u8,
+
+    /// Count of worker_completion CALLs. Tests use this to prove the
+    /// completion handler ran.
+    completion_calls_processed: u32,
+    /// The last of them.
+    completion_last: ?CompletionSeen,
+    /// The operations of those CALLs, in order (the first few).
+    completion_operations: [4]App.Operation,
+
+    /// Which CALLs this sidecar answers with `route_declined`, as a
+    /// handler whose `route` returned null would.
+    route_decline: RouteDecline,
+
+    /// The route section of the last handle_render CALL: the request's
+    /// method and path when the server asks the sidecar to run the
+    /// handler's `route`, null when the route was already applied.
+    route_seen: ?RouteSeen,
+
+    const process_first: u64 = 0x5100;
+    const process_step: u64 = 0x1_0000;
+
+    const RouteDecline = enum {
+        never,
+        /// Every CALL that asks for `route`: route_prefetch, and a
+        /// handle_render that carries a route section.
+        routed,
+        /// A handle_render that carries no route section. No correct
+        /// sidecar does this: there is no route to decline.
+        unrouted_handle_render,
+        /// A handle_render that carries a route section is answered
+        /// `rerouted`: the named operation's route declined, and the
+        /// operation `build_route_result` picks accepted.
+        reroute,
+        /// A CALL that carries no route (route_prefetch, or the 2-RT
+        /// handle_render) is answered `rerouted`. No correct sidecar
+        /// does this.
+        reroute_unrouted,
+    };
+
+    const RouteSeen = struct {
+        method: http.Method,
+        path_buf: [path_max]u8,
+        path_len: u16,
+        /// What the server gave its own prefetch queries.
+        params_buf: [params_max]u8,
+        params_len: u16,
+
+        /// A request line's path is at most a header's size.
+        const path_max = http.max_header_size;
+        const params_max = 256;
+
+        pub fn params(seen: *const RouteSeen) []const u8 {
+            return seen.params_buf[0..seen.params_len];
+        }
+
+        pub fn path(seen: *const RouteSeen) []const u8 {
+            return seen.path_buf[0..seen.path_len];
+        }
+    };
+
+    fn init(io: *SimIO, shm_bus: *ShmBus, slot: usize, listen_fd: SimIO.fd_t) SimSidecar {
+        return .{
+            .io = io,
+            .shm_bus = shm_bus,
+            .slot = slot,
+            .listen_fd = listen_fd,
+            .last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count,
+            .enabled = false,
+            .calls_processed = 0,
+            .dispatch_worker_name = null,
+            .dispatch_worker_name_second = null,
+            .completion_dispatch_name = null,
+            .write_sql = null,
+            .write_sql_second = null,
+            .route_query_sql = null,
+            .route_query_param = null,
+            .route_query_param_cut = false,
+            .route_declarations = null,
+            .route_search = false,
+            .route_body = null,
+            .body_seen = null,
+            .row_sets_seen = null,
+            .rows_seen = null,
+            .handle_result_cut_short = false,
+            .handle_result_data = null,
+            .handle_fails = false,
+            .process = process_first + slot,
+            .dispatch_args_override = null,
+            .completion_calls_processed = 0,
+            .completion_last = null,
+            .completion_operations = undefined,
+            .route_decline = .never,
+            .route_seen = null,
+        };
+    }
+
+    /// Connect the sidecar to the server's sidecar bus (control channel).
+    /// Also enables SHM polling. The caller must run ticks for the
+    /// accept to complete, then call inject_ready().
+    pub fn connect(self: *SimSidecar) void {
+        assert(!self.io.clients[self.slot].connected);
+        self.io.connect_client(self.slot, self.listen_fd);
+        self.enabled = true;
+    }
+
+    /// Inject the READY handshake frame over the Unix socket.
+    /// Call after the bus has accepted the connection.
+    pub fn inject_ready(self: *SimSidecar) void {
+        self.inject_ready_with_checksum(registry_checksum_compiled);
+    }
+
+    /// READY as sent by a sidecar built from the registry with this
+    /// checksum.
+    pub fn inject_ready_with_checksum(self: *SimSidecar, registry_checksum: u32) void {
+        self.inject_ready_with(registry_checksum, protocol.protocol_version);
+    }
+
+    /// READY as sent by a sidecar built from the registry with this
+    /// checksum, announcing this protocol version.
+    pub fn inject_ready_with(self: *SimSidecar, registry_checksum: u32, version: u16) void {
+        var ready_payload: [protocol.ready_frame_size]u8 = undefined;
+        protocol.build_ready_frame(&ready_payload, registry_checksum, self.process);
+        std.mem.writeInt(u16, ready_payload[1..3], version, .big);
+        var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
+        const wire = build_wire_frame(&wire_buf, &ready_payload);
+        self.io.inject_bytes(self.slot, wire);
+    }
+
+    pub fn disconnect(self: *SimSidecar) void {
+        self.io.disconnect_client(self.slot);
+        self.enabled = false;
+    }
+
+    /// The process died and another was started in its place. Unlike a
+    /// connection that drops, a new process remembers nothing: it has
+    /// seen no CALL, so whatever CALL the shared memory still holds
+    /// looks new to it. The real sidecar keeps what it has seen in
+    /// process memory (`lastSeenSeqs`, shm_client.ts).
+    pub fn restart_as_new_process(self: *SimSidecar) void {
+        assert(!self.enabled);
+        assert(!self.io.clients[self.slot].connected);
+        self.last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count;
+        self.process += process_step;
+    }
+
+    /// Process one tick. Scans SHM slots for new CALLs (server_seq
+    /// changed), parses them, builds RESULTs, writes back to SHM.
+    /// Same model as the real TS sidecar: poll SHM, not Unix socket.
+    pub fn tick(self: *SimSidecar) void {
+        if (!self.enabled) return;
+        const region = self.shm_bus.region orelse return;
+
+        for (&region.slots, &self.last_seen_server_seq, 0..) |*shm_slot, *last_seq, slot_idx| {
+            const server_seq = @atomicLoad(u32, &shm_slot.header.server_seq, .acquire);
+            if (server_seq <= last_seq.*) continue;
+            last_seq.* = server_seq;
+
+            // A CALL is run by the process its slot names, as the
+            // real sidecar does (shm.c, pollDispatch).
+            if (@atomicLoad(u64, &shm_slot.header.owner, .acquire) != self.process) continue;
+
+            // A CRC of zero is the server saying "no CALL here": one
+            // not written yet, or one withdrawn. Skipped, likewise.
+            if (shm_slot.header.request_crc == 0) continue;
+
+            // Validate CRC.
+            const request_len = shm_slot.header.request_len;
+            assert(request_len <= protocol.frame_max);
+            var crc = Crc32.init();
+            crc.update(std.mem.asBytes(&request_len));
+            crc.update(shm_slot.request[0..request_len]);
+            assert(crc.final() == shm_slot.header.request_crc);
+
+            // Parse and respond.
+            const payload = shm_slot.request[0..request_len];
+            self.process_call(payload, shm_slot, @intCast(slot_idx));
+        }
+    }
+
+    fn process_call(
+        self: *SimSidecar,
+        payload: []const u8,
+        shm_slot: *ShmBus.SlotPair,
+        slot_idx: u8,
+    ) void {
+        // CALL format: [tag=0x10][request_id: u64 BE][name_len: u16 BE][name][args...]
+        assert(payload.len >= 11);
+        assert(payload[0] == @intFromEnum(protocol.CallTag.call));
+        const request_id = std.mem.readInt(u64, payload[1..9], .big);
+        const name_len = std.mem.readInt(u16, payload[9..11], .big);
+        assert(11 + name_len <= payload.len);
+        const name = payload[11..][0..name_len];
+        const args = payload[11 + name_len ..];
+
+        // Build RESULT data based on function name. As large as a
+        // RESULT can be: some tests send more than the server holds.
+        var data_buf: [protocol.frame_max]u8 = undefined;
+        var data_pos: usize = 0;
+        var flag: protocol.ResultFlag = .success;
+
+        if (std.mem.eql(u8, name, "handle_render")) {
+            // 1-RT combined: [status][session][writes][dispatches][html]
+            // Args start with the operation. A worker's operation is
+            // never run by this CALL: it has worker_completion.
+            assert(args.len >= 2);
+            const operation: App.Operation =
+                @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
+            assert(!operation.is_worker());
+            self.route_seen = route_section(args);
+            const routed = self.route_seen != null;
+            self.row_sets_seen = handle_render_row_set_count(args);
+            self.rows_seen = handle_render_rows(args);
+            self.body_seen = handle_render_body(args);
+            flag = switch (self.route_decline) {
+                .never => .success,
+                .routed => if (routed) .route_declined else .success,
+                .unrouted_handle_render => if (routed) .success else .route_declined,
+                .reroute => if (routed) .rerouted else .success,
+                .reroute_unrouted => if (routed) .success else .rerouted,
+            };
+            if (flag == .rerouted and routed) {
+                const seen = &self.route_seen.?;
+                const body = handle_render_body(args);
+                data_pos = build_route_result(
+                    &data_buf,
+                    seen.method,
+                    seen.path(),
+                    body,
+                    self.route_search,
+                );
+            }
+            const dispatch_names = [2]?[]const u8{
+                self.dispatch_worker_name,
+                self.dispatch_worker_name_second,
+            };
+            if (dispatch_names[0] == null) assert(dispatch_names[1] == null);
+            if (self.handle_fails) {
+                assert(flag == .success);
+                flag = .failure;
+            }
+            if (self.handle_result_data) |answer| {
+                assert(flag == .success);
+                assert(!self.handle_fails);
+                assert(data_pos == 0);
+                stdx.copy_disjoint(.exact, u8, data_buf[0..answer.len], answer);
+                data_pos = answer.len;
+            } else if (flag == .success or self.handle_fails) {
+                data_pos += build_handle_result(
+                    data_buf[data_pos..],
+                    dispatch_names,
+                    self.dispatch_args_override orelse worker_dispatch_args,
+                    self.write_sql,
+                    self.write_sql_second,
+                );
+                const html = "<div>sim</div>";
+                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
+                data_pos += html.len;
+                if (self.handle_result_cut_short) data_pos = 1;
+            }
+        } else if (std.mem.eql(u8, name, "worker_completion")) {
+            // Args: [operation: u16 BE][id: 16 LE][outcome: u8]
+            //   [body_len: u16 BE][body]. The RESULT is a handle_render
+            // RESULT.
+            self.completion_last = completion_parse(args);
+            const seen = &self.completion_last.?;
+            if (self.completion_calls_processed < self.completion_operations.len) {
+                self.completion_operations[self.completion_calls_processed] = seen.operation;
+            }
+            self.completion_calls_processed += 1;
+
+            const dispatch_names = [2]?[]const u8{ self.completion_dispatch_name, null };
+            self.completion_dispatch_name = null;
+            data_pos += build_handle_result(
+                data_buf[data_pos..],
+                dispatch_names,
+                worker_dispatch_args,
+                self.write_sql,
+                self.write_sql_second,
+            );
+            const html = "<div>sim</div>";
+            stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
+            data_pos += html.len;
+            if (self.handle_result_cut_short) data_pos = 1;
+        } else if (std.mem.eql(u8, name, "route_prefetch")) {
+            // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
+            assert(args.len >= 5);
+            const path_len = std.mem.readInt(u16, args[1..3], .big);
+            const path = args[3..][0..path_len];
+            const body_len = std.mem.readInt(u16, args[3 + path_len ..][0..2], .big);
+            const body = args[3 + path_len + 2 ..][0..body_len];
+            data_pos += build_route_result(
+                &data_buf,
+                @enumFromInt(args[0]),
+                path,
+                self.route_body orelse body,
+                self.route_search,
+            );
+            if (self.route_declarations) |declarations| {
+                // In place of the two zero counts `build_route_result`
+                // ends with.
+                assert(self.route_query_sql == null);
+                data_pos -= 2;
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    data_buf[data_pos..][0..declarations.len],
+                    declarations,
+                );
+                data_pos += declarations.len;
+            }
+            if (self.route_query_sql) |sql| {
+                // Replace the two zero counts `build_route_result` ends
+                // with: one query declaration, then its one key (none
+                // after a cut parameter, which claims the rest).
+                // [mode: 1][sql_len: u16 BE][sql][param_count: 1][params]
+                data_pos -= 2;
+                data_buf[data_pos] = 1; // query_count
+                data_buf[data_pos + 1] = 0x01; // mode = query_all
+                std.mem.writeInt(u16, data_buf[data_pos + 2 ..][0..2], @intCast(sql.len), .big);
+                data_pos += 4;
+                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..sql.len], sql);
+                data_pos += sql.len;
+                if (self.route_query_param) |param| {
+                    data_buf[data_pos] = 1; // param_count
+                    data_buf[data_pos + 1] = @intFromEnum(protocol.TypeTag.text);
+                    const past_the_end: usize = if (self.route_query_param_cut) 100 else 0;
+                    const said: u16 = @intCast(param.len + past_the_end);
+                    std.mem.writeInt(u16, data_buf[data_pos + 2 ..][0..2], said, .big);
+                    data_pos += 4;
+                    stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..param.len], param);
+                    data_pos += param.len;
+                    if (!self.route_query_param_cut) {
+                        data_pos += write_one_key(data_buf[data_pos..]);
+                    }
+                } else {
+                    data_buf[data_pos] = 0; // param_count
+                    data_pos += 1;
+                    data_pos += write_one_key(data_buf[data_pos..]);
+                }
+            }
+            flag = switch (self.route_decline) {
+                .routed => .route_declined,
+                .reroute_unrouted => .rerouted,
+                .never, .unrouted_handle_render, .reroute => .success,
+            };
+        } else {
+            @panic("sim sidecar: a CALL for a function no sidecar has");
+        }
+
+        // Build RESULT frame using protocol helper, write to SHM.
+        const pos = protocol.build_result(
+            &shm_slot.response,
+            request_id,
+            flag,
+            if (flag == .route_declined) "" else data_buf[0..data_pos],
+        ) orelse return;
+
+        // Set response metadata + CRC + state.
+        const response_len: u32 = @intCast(pos);
+        shm_slot.header.response_len = response_len;
+
+        var crc = Crc32.init();
+        crc.update(std.mem.asBytes(&response_len));
+        crc.update(shm_slot.response[0..response_len]);
+        shm_slot.header.response_crc = crc.final();
+        shm_slot.header.slot_state = .result_written;
+
+        // Bump sidecar_seq — release store so server's acquire load
+        // sees all response writes.
+        const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
+
+        _ = slot_idx;
+        self.calls_processed += 1;
+    }
+
+    fn completion_parse(args: []const u8) CompletionSeen {
+        const fixed = 2 + 16 + 1 + 2;
+        assert(args.len >= fixed);
+        const operation: App.Operation =
+            @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
+        assert(operation.is_worker());
+        const body_len = std.mem.readInt(u16, args[19..21], .big);
+        // Nothing after the body: no route, no rows.
+        assert(args.len == fixed + body_len);
+        var seen: CompletionSeen = .{
+            .operation = operation,
+            .id = std.mem.readInt(u128, args[2..18], .little),
+            .outcome = @enumFromInt(args[18]),
+            .body_buf = undefined,
+            .body_len = body_len,
+        };
+        stdx.copy_disjoint(.exact, u8, seen.body_buf[0..body_len], args[fixed..]);
+        return seen;
+    }
+
+    /// Where the route section's method byte is in handle_render args:
+    /// after the operation, the id and the section's length.
+    const route_at = 2 + 16 + 2;
+
+    fn route_len_read(args: []const u8) u16 {
+        return std.mem.readInt(u16, args[route_at - 2 ..][0..2], .big);
+    }
+
+    /// The route section of handle_render args:
+    ///   [operation: u16 BE][id: 16 bytes LE][route_len: u16 BE]
+    ///   [method: u8][path: route_len - 1 bytes]
+    /// Null when route_len is 0.
+    fn route_section(args: []const u8) ?RouteSeen {
+        assert(args.len >= route_at);
+        const route_len = route_len_read(args);
+        if (route_len == 0) return null;
+        assert(route_len >= 2); // Method and a path of at least "/".
+        assert(args.len >= route_at + route_len);
+        const path = args[route_at + 1 ..][0 .. route_len - 1];
+        assert(path[0] == '/');
+        const params = handle_render_params(args);
+        var seen: RouteSeen = .{
+            .method = @enumFromInt(args[route_at]),
+            .path_buf = undefined,
+            .path_len = @intCast(path.len),
+            .params_buf = undefined,
+            .params_len = @intCast(params.len),
+        };
+        stdx.copy_disjoint(.exact, u8, seen.path_buf[0..path.len], path);
+        stdx.copy_disjoint(.exact, u8, seen.params_buf[0..params.len], params);
+        return seen;
+    }
+
+    /// The query parameters of handle_render args, after the route
+    /// section: what the server gave its own prefetch queries.
+    fn handle_render_params(args: []const u8) []const u8 {
+        const route_len = route_len_read(args);
+        const params_at = route_at + route_len;
+        const params_len = std.mem.readInt(u16, args[params_at..][0..2], .big);
+        if (route_len == 0) assert(params_len == 0);
+        if (route_len > 0) assert(params_len > 0);
+        return args[params_at + 2 ..][0..params_len];
+    }
+
+    /// The request body of handle_render args, after the parameters.
+    fn handle_render_body(args: []const u8) []const u8 {
+        const route_len = route_len_read(args);
+        const body_at = route_at + route_len + 2 + handle_render_params(args).len;
+        const body_len = std.mem.readInt(u16, args[body_at..][0..2], .big);
+        return args[body_at + 2 ..][0..body_len];
+    }
+
+    /// The row set count of handle_render args, after the body.
+    fn handle_render_row_set_count(args: []const u8) u8 {
+        const body = handle_render_body(args);
+        const body_end = @intFromPtr(body.ptr) - @intFromPtr(args.ptr) + body.len;
+        assert(body_end < args.len);
+        return args[body_end];
+    }
+
+    /// The row sets of a handle_render CALL, after their count.
+    fn handle_render_rows(args: []const u8) []const u8 {
+        const body = handle_render_body(args);
+        const body_end = @intFromPtr(body.ptr) - @intFromPtr(args.ptr) + body.len;
+        assert(body_end < args.len);
+        return args[body_end + 1 ..];
+    }
+
+    /// The keys of one query (mode `query_all`), named "k":
+    /// [key_count: 1][key_len: 1]["k"][mode: 1].
+    fn write_one_key(buf: []u8) usize {
+        buf[0] = 1; // key_count
+        buf[1] = 1; // key_len
+        buf[2] = 'k';
+        buf[3] = @intFromEnum(protocol.QueryMode.query_all);
+        return 4;
+    }
+
+    /// The TypeScript example's search (`handlers/search_products.ts`):
+    /// its prefetch's one query and the name it is returned under.
+    const search_sql = "SELECT id, name, description, price_cents, inventory, version, " ++
+        "active FROM products WHERE active = 1 AND name LIKE ?1 ORDER BY id LIMIT 50";
+    const search_key = "results";
+
+    /// Build route RESULT data matching parse_route_prefetch_result:
+    ///   [operation: u16 BE][id: 16 bytes LE][body_len: u16 BE][body]
+    ///   [query_count: u8 = 0][key_count: u8 = 0] — sim has no prefetch SQL
+    /// but for `search`, a `GET /products?q=...` the TypeScript
+    /// example's search accepts (`build_search_result`).
+    fn build_route_result(
+        buf: []u8,
+        method: http.Method,
+        path: []const u8,
+        body: []const u8,
+        search: bool,
+    ) usize {
+        assert(path.len > 0);
+        // The path up to the query string picks the operation.
+        const query_start = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
+        const path_only = path[0..query_start];
+        const query = path[query_start..];
+        if (search and method == .get and std.mem.eql(u8, path_only, "/products") and
+            std.mem.startsWith(u8, query, "?q="))
+        {
+            return build_search_result(buf, query["?q=".len..]);
+        }
+
+        const op: App.Operation =
+            if (method == .post and std.mem.eql(u8, path_only, "/products"))
+                .create_product
+            else if (method == .post and std.mem.eql(u8, path_only, "/orders"))
+                .create_order
+            else
+                .list_products;
+
+        var pos: usize = 0;
+        std.mem.writeInt(protocol.OperationValue, buf[pos..][0..2], @intFromEnum(op), .big);
+        pos += 2;
+        @memset(buf[pos..][0..16], 0); // zero UUID
+        pos += 16;
+        // body_len prefix — parse_route_prefetch_result reads this.
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(body.len), .big);
+        pos += 2;
+        if (body.len > 0) {
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..body.len], body);
+            pos += body.len;
+        }
+        // No SQL declarations — sim renders without prefetch. The
+        // counts are still written, as the real sidecar writes them.
+        buf[pos] = 0; // query_count
+        pos += 1;
+        buf[pos] = 0; // key_count
+        pos += 1;
+        return pos;
+    }
+
+    /// What the TypeScript example's search answers for `q` (taken as
+    /// given, no percent-decoding): its `route` returns the zero id and
+    /// the body {"query":q}, and its `prefetch` declares one query of
+    /// all rows, with `%q%`, returned as "results".
+    fn build_search_result(buf: []u8, q: []const u8) usize {
+        var pos: usize = 0;
+        std.mem.writeInt(
+            protocol.OperationValue,
+            buf[pos..][0..2],
+            @intFromEnum(App.Operation.search_products),
+            .big,
+        );
+        pos += 2;
+        @memset(buf[pos..][0..16], 0);
+        pos += 16;
+        const body_head = "{\"query\":\"";
+        const body_tail = "\"}";
+        const body_len = body_head.len + q.len + body_tail.len;
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(body_len), .big);
+        pos += 2;
+        for ([_][]const u8{ body_head, q, body_tail }) |part| {
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        buf[pos] = 1; // query_count
+        buf[pos + 1] = @intFromEnum(protocol.QueryMode.query_all);
+        std.mem.writeInt(u16, buf[pos + 2 ..][0..2], search_sql.len, .big);
+        pos += 4;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..search_sql.len], search_sql);
+        pos += search_sql.len;
+        buf[pos] = 1; // param_count
+        buf[pos + 1] = @intFromEnum(protocol.TypeTag.text);
+        std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intCast(q.len + 2), .big);
+        pos += 4;
+        for ([_][]const u8{ "%", q, "%" }) |part| {
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        buf[pos] = 1; // key_count
+        buf[pos + 1] = search_key.len;
+        pos += 2;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..search_key.len], search_key);
+        pos += search_key.len;
+        buf[pos] = @intFromEnum(protocol.QueryMode.query_all);
+        pos += 1;
+        return pos;
+    }
+
+    /// Build handle RESULT data:
+    /// [status_name_len: u16 BE]["ok"][session_action: 0]
+    /// [write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
+    /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
+    fn build_handle_result(
+        buf: []u8,
+        dispatch_names: [2]?[]const u8,
+        dispatch_args: []const u8,
+        write_sql: ?[]const u8,
+        write_sql_second: ?[]const u8,
+    ) usize {
+        var pos: usize = 0;
+        const status_name = "ok";
+        std.mem.writeInt(u16, buf[pos..][0..2], status_name.len, .big);
+        pos += 2;
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_name.len], status_name);
+        pos += status_name.len;
+        buf[pos] = 0; // session_action = none
+        pos += 1;
+        if (write_sql == null) assert(write_sql_second == null);
+        const write_count_pos = pos;
+        buf[write_count_pos] = 0;
+        pos += 1;
+        for ([_]?[]const u8{ write_sql, write_sql_second }) |write| {
+            const sql = write orelse continue;
+            assert(sql.len > 0);
+            buf[write_count_pos] += 1;
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql.len), .big);
+            pos += 2;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
+            pos += sql.len;
+            buf[pos] = 0; // param_count = 0
+            pos += 1;
+        }
+        const dispatch_count_pos = pos;
+        buf[dispatch_count_pos] = 0;
+        pos += 1;
+        for (dispatch_names) |dispatch_name| {
+            const name = dispatch_name orelse continue;
+            assert(name.len > 0);
+            buf[dispatch_count_pos] += 1;
+            buf[pos] = @intCast(name.len);
+            pos += 1;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
+            pos += name.len;
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(dispatch_args.len), .big);
+            pos += 2;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..dispatch_args.len], dispatch_args);
+            pos += dispatch_args.len;
+        }
+        return pos;
+    }
+};
+
+// =====================================================================
+// Test harness — shared setup/teardown for all sidecar sim tests
+// =====================================================================
+
+pub const TestHarness = struct {
+    io: SimIO,
+    /// The clock the server and the tracer read. A field, because both
+    /// keep a pointer to it for as long as they live.
+    time_sim: time_mod.TimeSim,
+    storage: Storage,
+    sm: StateMachine,
+    tracer: Trace.Tracer,
+    server: Server,
+    sidecar: SimSidecar,
+    sidecar_b: SimSidecar, // standby (hot standby tests)
+    allocator: std.mem.Allocator,
+    post_count: u8,
+    /// Present only for worker tests: dispatches are recorded in the
+    /// WAL, so without one the server never queues a worker.
+    wal: ?App.Wal,
+
+    const wal_path = "/tmp/tiger_sim_sidecar_worker_test.wal";
+    pub const http_listen_fd: SimIO.fd_t = 1;
+    const sidecar_listen_fd: SimIO.fd_t = 2;
+    const sidecar_slot: usize = 0;
+    const sidecar_slot_b: usize = 2; // second sidecar connection
+    pub const http_slot: usize = 1;
+    pub const http_slot_b: usize = 3; // second HTTP client (concurrent tests)
+    /// Max ticks for run_until/run_server_until before panic.
+    /// 500 ticks = 5s at 10ms/tick. Tight enough to catch slow
+    /// convergence, generous enough for partial delivery + timeout.
+    pub const max_wait_ticks: usize = 600;
+
+    /// In-place init — the harness must be at its final address
+    /// before init because Server stores &io and &sm pointers.
+    /// Caller: `var h: TestHarness = undefined; try h.init();`
+    pub fn init(h: *TestHarness) !void {
+        try h.init_options(.{ .wal = false });
+    }
+
+    pub fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
+        h.allocator = std.testing.allocator;
+        h.storage = try Storage.init(":memory:");
+        h.storage.script_execute(project_schema);
+        h.post_count = 0;
+        h.wal = null;
+        // A stale file from a crashed run would be recovered as state.
+        if (options.wal) std.posix.unlink(wal_path) catch {};
+        try h.server_start(options.wal);
+        assert(h.server.pending_index.len == 0);
+    }
+
+    /// Start a server on the harness's database, and on its log when
+    /// `wal` is set: whatever the log holds is recovered, as at any
+    /// start.
+    fn server_start(h: *TestHarness, wal: bool) !void {
+        var seed_prng = PRNG.from_seed_testing();
+        h.io = SimIO.init(seed_prng.int(u64));
+
+        h.time_sim = init_time(.{});
+        h.sm = StateMachine.init(&h.storage, 0, test_key);
+        h.tracer = try Trace.Tracer.init(h.allocator, h.time_sim.time(), .{});
+
+        var pending_index = App.Wal.PendingIndex{};
+        assert(h.wal == null);
+        if (wal) {
+            h.wal = try App.Wal.open(wal_path, &pending_index, &h.storage, seed_prng.int(u128) | 1);
+        }
+
+        h.server = try Server.init(
+            h.allocator,
+            &h.io,
+            &h.sm,
+            &h.tracer,
+            http_listen_fd,
+            h.time_sim.time(),
+            if (h.wal) |*log_file| log_file else null,
+            pending_index,
+        );
+        h.server.wire_connections();
+        try h.server.wire_sidecar_test(h.allocator);
+        h.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+
+        h.sidecar = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot, sidecar_listen_fd);
+        h.sidecar_b = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot_b, sidecar_listen_fd);
+    }
+
+    /// Everything of the running server but its database and the log
+    /// file on disk.
+    fn server_stop(h: *TestHarness) void {
+        // Disconnect both sidecars and drain until bus connections close.
+        if (h.io.clients[sidecar_slot].connected) {
+            h.sidecar.disconnect();
+        }
+        if (h.io.clients[sidecar_slot_b].connected) {
+            h.sidecar_b.disconnect();
+        }
+        if (!all_bus_connections_closed(h)) {
+            h.run_server_until(all_bus_connections_closed);
+        }
+        h.server.deinit(h.allocator);
+        h.tracer.deinit(h.allocator);
+        if (h.wal) |*wal| wal.deinit();
+        h.wal = null;
+    }
+
+    /// The server process ends and another starts on the same database
+    /// and log. Nothing in memory survives: the pending index is
+    /// whatever recovery reads from the log, and the sidecar and the
+    /// clients are new too.
+    pub fn restart(h: *TestHarness) !void {
+        assert(h.wal != null);
+        h.server_stop();
+        try h.server_start(true);
+    }
+
+    pub fn deinit(h: *TestHarness) void {
+        const wal = h.wal != null;
+        h.server_stop();
+        h.storage.deinit();
+        if (wal) std.posix.unlink(wal_path) catch {};
+    }
+
+    pub fn all_bus_connections_closed(h: *TestHarness) bool {
+        for (&h.server.sidecar_bus.connections) |*conn| {
+            if (conn.state != .closed) return false;
+        }
+        return true;
+    }
+
+    /// Connect primary sidecar and complete READY handshake.
+    pub fn connect_sidecar(h: *TestHarness) void {
+        h.sidecar.connect();
+        h.run_until(sidecar_accepted);
+        h.sidecar.inject_ready();
+        h.run_until(sidecar_connected);
+    }
+
+    /// Connect standby sidecar and complete READY handshake.
+    pub fn connect_standby(h: *TestHarness) void {
+        h.sidecar_b.connect();
+        h.run_until(standby_accepted);
+        h.sidecar_b.inject_ready();
+        h.run_until(standby_ready);
+    }
+
+    pub fn sidecar_accepted(h: *TestHarness) bool {
+        return h.io.clients[sidecar_slot].accepted;
+    }
+
+    pub fn standby_accepted(h: *TestHarness) bool {
+        return h.io.clients[sidecar_slot_b].accepted;
+    }
+
+    fn standby_ready(h: *TestHarness) bool {
+        // Standby is ready when its slot has completed READY.
+        // It won't be active (primary was first).
+        return h.server.sidecar_channels[1].ready;
+    }
+
+    pub fn standby_closed(h: *TestHarness) bool {
+        return h.server.sidecar_bus.connections[1].state == .closed;
+    }
+
+    pub fn primary_closed(h: *TestHarness) bool {
+        return h.server.sidecar_bus.connections[0].state == .closed;
+    }
+
+    pub fn sidecar_connected(h: *TestHarness) bool {
+        return h.server.sidecar_any_ready();
+    }
+
+    pub fn sidecar_disconnected(h: *TestHarness) bool {
+        return !h.server.sidecar_any_ready();
+    }
+
+    pub fn handler_pending(h: *TestHarness) bool {
+        // Check if any pipeline slot is awaiting a sidecar response.
+        for (h.server.pipeline_slots) |*slot| {
+            if (slot.stage == .handle_pending or
+                slot.stage == .route_prefetch_pending) return true;
+        }
+        return false;
+    }
+
+    /// 1-RT: a combined CALL has been processed by the sidecar.
+    pub fn call_done(h: *TestHarness) bool {
+        return h.sidecar.calls_processed >= 1;
+    }
+
+    /// Connect HTTP client on http_slot.
+    pub fn connect_http(h: *TestHarness) void {
+        h.io.connect_client(http_slot, http_listen_fd);
+        h.run_until(http_accepted);
+    }
+
+    fn http_accepted(h: *TestHarness) bool {
+        return h.io.clients[http_slot].accepted;
+    }
+
+    /// Prepare for next HTTP request. Waits for the server to finish
+    /// the current response cycle, then either reuses (keep-alive)
+    /// or reconnects (Connection: close).
+    pub fn prepare_next_request(h: *TestHarness) void {
+        h.io.clear_response(http_slot);
+        // Wait for the server to settle — explicit condition, not timing.
+        h.run_until(http_slot_idle);
+        if (h.io.clients[http_slot].server_closed) {
+            h.io.connect_client(http_slot, http_listen_fd);
+            h.run_until(http_accepted);
+        }
+    }
+
+    /// HTTP connection is idle: server closed it (Connection: close)
+    /// or returned to .receiving (keep-alive). Checks actual server
+    /// connection state — no heuristics.
+    fn http_slot_idle(h: *TestHarness) bool {
+        const client = &h.io.clients[http_slot];
+        if (client.server_closed) return true;
+        // Keep-alive: find the server connection by fd, check .receiving.
+        for (h.server.connections) |*conn| {
+            if (conn.fd == client.fd and conn.state == .receiving) return true;
+        }
+        return false;
+    }
+
+    /// Inject a POST to /products with a unique UUID.
+    /// Each call uses a different ID to avoid duplicate key errors.
+    pub fn inject_post(h: *TestHarness) void {
+        var body_buf: [128]u8 = undefined;
+        h.io.inject_post(http_slot, "/products", h.post_body(&body_buf));
+    }
+
+    /// The same POST, made by Datastar: its answer is an event stream.
+    pub fn inject_post_datastar(h: *TestHarness) void {
+        var body_buf: [128]u8 = undefined;
+        h.io.inject_post_datastar(http_slot, "/products", h.post_body(&body_buf));
+    }
+
+    pub fn post_body(h: *TestHarness, body_buf: *[128]u8) []const u8 {
+        h.post_count += 1;
+        var id_buf: [32]u8 = "aabbccdd11223344aabbccdd11223300".*;
+        // Vary the last two hex chars by post_count.
+        const hex = "0123456789abcdef";
+        id_buf[30] = hex[h.post_count / 16];
+        id_buf[31] = hex[h.post_count % 16];
+
+        return std.fmt.bufPrint(
+            body_buf,
+            "{{\"id\":\"{s}\",\"name\":\"Widget\",\"price_cents\":100}}",
+            .{id_buf},
+        ) catch unreachable;
+    }
+
+    /// Tick server + sidecar + IO until predicate is true.
+    /// Panics if max_ticks exceeded — the condition should always
+    /// be reachable. No magic tick counts, no hope.
+    pub fn run_until(h: *TestHarness, comptime predicate: fn (*TestHarness) bool) void {
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (predicate(h)) return;
+        }
+        @panic("run_until: condition not reached");
+    }
+
+    /// Tick server + IO only (sidecar not ticked). For simulating
+    /// stuck sidecar or advancing server state without sidecar
+    /// processing.
+    pub fn run_server_until(h: *TestHarness, comptime predicate: fn (*TestHarness) bool) void {
+        for (0..max_wait_ticks) |_| {
+            h.server.tick();
+            h.io.run_for_ns(10 * std.time.ns_per_ms);
+            if (predicate(h)) return;
+        }
+        @panic("run_server_until: condition not reached");
+    }
+
+    /// One tick of everything.
+    pub fn tick_all(h: *TestHarness) void {
+        h.server.tick();
+        h.sidecar.tick();
+        h.sidecar_b.tick();
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+    }
+
+    /// Run until HTTP response arrives. Tries both keep-alive and
+    /// close responses (503 uses Connection: close).
+    pub fn wait_response(h: *TestHarness) ?SimIO.HttpResponse {
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (h.io.read_response(http_slot)) |resp| return resp;
+            if (h.io.read_close_response(http_slot)) |resp| return resp;
+        }
+        return null;
+    }
+
+    // --- Worker helpers ---
+
+    /// Index of the worker SHM slot holding an in-flight worker CALL.
+    pub fn worker_in_flight_index(h: *TestHarness) ?u8 {
+        for (&h.server.worker_dispatch.entries, 0..) |*entry, index| {
+            if (entry.state == .in_flight) return @intCast(index);
+        }
+        return null;
+    }
+
+    pub fn worker_in_flight(h: *TestHarness) bool {
+        return h.worker_in_flight_index() != null;
+    }
+
+    /// A worker CALL that is out and that `complete_worker` has not
+    /// answered yet: an answered one stays in flight until the server
+    /// next looks.
+    pub fn worker_unanswered_index(h: *TestHarness) ?u8 {
+        const dispatch = &h.server.worker_dispatch;
+        for (&dispatch.entries, 0..) |*entry, index| {
+            if (entry.state != .in_flight) continue;
+            const header = &dispatch.region.?.slots[index].header;
+            const answered = @atomicLoad(u32, &header.sidecar_seq, .acquire);
+            if (answered != dispatch.server_seqs[index]) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// Play the worker: check the CALL the server wrote names our
+    /// worker, then write its RESULT into the worker SHM slot.
+    pub fn complete_worker(h: *TestHarness, flag: ResultFlag, data: []const u8) void {
+        const index = h.worker_unanswered_index().?;
+        const request_id = h.server.worker_dispatch.entries[index].request_id;
+        h.complete_worker_call(index, request_id, flag, data);
+    }
+
+    /// The RESULT of the CALL `request_id`, which the worker slot
+    /// `index` holds: the server may have given up on it since.
+    pub fn complete_worker_call(
+        h: *TestHarness,
+        index: u8,
+        request_id: u64,
+        flag: ResultFlag,
+        data: []const u8,
+    ) void {
+        const dispatch = &h.server.worker_dispatch;
+        const shm_slot = &dispatch.region.?.slots[index];
+
+        // CALL: [tag][request_id: u64 BE][name_len: u16 BE][name][args]
+        const call = shm_slot.request[0..shm_slot.header.request_len];
+        assert(call[0] == @intFromEnum(protocol.CallTag.call));
+        assert(std.mem.readInt(u64, call[1..9], .big) == request_id);
+        const call_name_len = std.mem.readInt(u16, call[9..11], .big);
+        const call_name = call[11..][0..call_name_len];
+        assert(App.Operation.from_string(call_name).?.is_worker());
+        // The worker is given what the handler dispatched: id and body.
+        assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
+
+        // RESULT: [tag][request_id: u64 BE][flag][data]
+        const pos = protocol.build_result(
+            &shm_slot.response,
+            request_id,
+            @enumFromInt(@intFromEnum(flag)),
+            data,
+        ).?;
+
+        const response_len: u32 = @intCast(pos);
+        shm_slot.header.response_len = response_len;
+        shm_slot.header.response_crc = shm_layout.crc_frame(response_len, &shm_slot.response);
+        const server_seq = dispatch.server_seqs[index];
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
+    }
+
+    /// The dispatch is resolved and nothing of it is left behind: no
+    /// pending entry, no worker slot, no pipeline slot.
+    pub fn worker_lifecycle_settled(h: *TestHarness) bool {
+        if (h.server.pending_index.len != 0) return false;
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state != .free) return false;
+        }
+        for (h.server.pipeline_slots) |*slot| {
+            if (slot.stage != .idle) return false;
+        }
+        return true;
+    }
+
+    /// The request whose handler dispatches the worker, up to the
+    /// worker's CALL being out. Returns the log's next op.
+    pub fn dispatch_worker(h: *TestHarness) !u64 {
+        h.sidecar.dispatch_worker_name = worker_name;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.sidecar.dispatch_worker_name = null;
+        h.run_until(worker_in_flight);
+        try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+        return h.wal.?.op;
+    }
+
+    /// The server process has died at a COMMIT (`Storage.commit`,
+    /// `test_die_at_commit`): its transaction was rolled back, as
+    /// SQLite does for one that was open when its process ended. The
+    /// code after that COMMIT has run all the same, in a process that
+    /// in truth no longer exists; nothing it does may reach the log,
+    /// and nothing does. Another process starts on the same database
+    /// and log.
+    pub fn restart_after_death(h: *TestHarness) !void {
+        assert(h.wal != null);
+        assert(h.storage.test_died);
+        const size_at_death = (try std.fs.cwd().statFile(wal_path)).size;
+        h.server_stop();
+        try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(wal_path)).size);
+        h.storage.test_died = false;
+        try h.server_start(true);
+    }
+
+    pub fn server_died(h: *TestHarness) bool {
+        return h.storage.test_died;
+    }
+
+    /// From here on every write to the log fails, as on a full disk:
+    /// its descriptor is made to name `/dev/full`.
+    pub fn wal_break(h: *TestHarness) !void {
+        const full = try std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0);
+        defer std.posix.close(full);
+
+        try std.posix.dup2(full, h.wal.?.fd);
+    }
+
+    /// The sidecar process the worker slot `index` names, 0 for none:
+    /// what a sidecar process reads to know whether a CALL is its own.
+    pub fn worker_slot_owner(h: *TestHarness, index: u8) u64 {
+        return h.server.worker_dispatch.region.?.slots[index].header.owner;
+    }
+
+    /// No request slot names any process: nothing for one to run.
+    pub fn request_slots_unowned(h: *TestHarness) bool {
+        for (&h.server.shm_bus.region.?.slots) |*slot| {
+            if (slot.header.owner != 0) return false;
+        }
+        return true;
+    }
+
+    /// No worker slot names any process: nothing for one to run.
+    pub fn worker_slots_unowned(h: *TestHarness) bool {
+        for (0..h.server.worker_dispatch.entries.len) |index| {
+            if (h.worker_slot_owner(@intCast(index)) != 0) return false;
+        }
+        return true;
+    }
+
+    /// The primary sidecar process ends and another takes its place.
+    pub fn sidecar_replace(h: *TestHarness) void {
+        h.sidecar.disconnect();
+        h.run_server_until(TestHarness.sidecar_disconnected);
+        h.sidecar.restart_as_new_process();
+        h.connect_sidecar();
+    }
+
+    pub fn workers_in_flight_count(h: *TestHarness) u8 {
+        var count: u8 = 0;
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state == .in_flight) count += 1;
+        }
+        return count;
+    }
+
+    pub fn three_workers_in_flight(h: *TestHarness) bool {
+        return h.workers_in_flight_count() == 3;
+    }
+
+    pub fn two_workers_in_flight(h: *TestHarness) bool {
+        var count: u8 = 0;
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state == .in_flight) count += 1;
+        }
+        return count == 2;
+    }
+
+    pub fn one_completion_processed(h: *TestHarness) bool {
+        return h.sidecar.completion_calls_processed == 1 and h.pipeline_idle();
+    }
+
+    /// The first worker's completion has run and the worker it
+    /// dispatched is out.
+    pub fn first_completed_second_in_flight(h: *TestHarness) bool {
+        return h.sidecar.completion_calls_processed == 1 and
+            h.server.pending_index.len == 1 and
+            h.worker_in_flight() and
+            h.pipeline_idle();
+    }
+
+    /// A completion CALL is out and not yet answered.
+    pub fn completion_in_flight(h: *TestHarness) bool {
+        for (h.server.pipeline_slots) |*slot| {
+            if (slot.stage == .handle_pending and slot.sidecar.worker_completes_op != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn pipeline_idle(h: *TestHarness) bool {
+        for (h.server.pipeline_slots) |*slot| {
+            if (slot.stage != .idle) return false;
+        }
+        return true;
+    }
+
+    /// `worker_lifecycle_settled` within the usual wait, as a result
+    /// and not a panic: these tests are about lifecycles that hang.
+    pub fn worker_lifecycle_settles(h: *TestHarness) bool {
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (h.worker_lifecycle_settled()) return true;
+        }
+        return false;
+    }
+
+    /// One full lifecycle: a request whose handler dispatches the
+    /// worker, the worker's RESULT, then the completion handler.
+    pub fn run_worker_lifecycle(h: *TestHarness, flag: ResultFlag, data: []const u8) !void {
+        const completions_before = h.sidecar.completion_calls_processed;
+
+        h.sidecar.dispatch_worker_name = worker_name;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.sidecar.dispatch_worker_name = null;
+
+        // The dispatch is recorded and the worker CALL goes out. The
+        // completion must not run before the worker answers.
+        h.run_until(worker_in_flight);
+        try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+        try std.testing.expectEqual(completions_before, h.sidecar.completion_calls_processed);
+        const wal_op_dispatched = h.wal.?.op;
+
+        h.complete_worker(flag, data);
+        h.run_until(worker_lifecycle_settled);
+
+        // The completion handler ran once and committed one WAL entry.
+        try std.testing.expectEqual(
+            completions_before + 1,
+            h.sidecar.completion_calls_processed,
+        );
+        try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+        h.prepare_next_request();
+    }
+
+    // --- Concurrent dispatch helpers ---
+
+    /// Connect second HTTP client.
+    pub fn connect_http_b(h: *TestHarness) void {
+        h.io.connect_client(http_slot_b, http_listen_fd);
+        h.run_until(http_b_accepted);
+    }
+
+    pub fn http_b_accepted(h: *TestHarness) bool {
+        return h.io.clients[http_slot_b].accepted;
+    }
+
+    /// Inject POST on second HTTP client.
+    pub fn inject_post_b(h: *TestHarness) void {
+        h.post_count += 1;
+        var id_buf: [32]u8 = "bbccddee22334455bbccddee22334400".*;
+        const hex = "0123456789abcdef";
+        id_buf[30] = hex[h.post_count / 16];
+        id_buf[31] = hex[h.post_count % 16];
+
+        var body_buf: [128]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"id\":\"{s}\",\"name\":\"Gadget\",\"price_cents\":200}}",
+            .{id_buf},
+        ) catch unreachable;
+        h.io.inject_post(http_slot_b, "/products", body);
+    }
+
+    /// Wait until BOTH HTTP clients have responses.
+    pub fn wait_both_responses(
+        h: *TestHarness,
+    ) ?struct { a: SimIO.HttpResponse, b: SimIO.HttpResponse } {
+        var resp_a: ?SimIO.HttpResponse = null;
+        var resp_b: ?SimIO.HttpResponse = null;
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (resp_a == null) {
+                resp_a = h.io.read_response(http_slot) orelse h.io.read_close_response(http_slot);
+            }
+            if (resp_b == null) {
+                resp_b = h.io.read_response(http_slot_b) orelse
+                    h.io.read_close_response(http_slot_b);
+            }
+            if (resp_a != null and resp_b != null) return .{ .a = resp_a.?, .b = resp_b.? };
+        }
+        return null;
+    }
+};
+
+pub fn two_slots_handle_pending(h: *TestHarness) bool {
+    comptime assert(@import("build_options").pipeline_slots == 2);
+    assert(h.server.pipeline_slots.len == 2);
+    for (h.server.pipeline_slots) |*slot| {
+        if (slot.stage != .handle_pending) return false;
+    }
+    return true;
+}
+
+pub fn slots_in_stage(h: *TestHarness, stage: anytype) u32 {
+    var count: u32 = 0;
+    for (h.server.pipeline_slots) |*slot| {
+        if (slot.stage == stage) count += 1;
+    }
+    return count;
+}
+
+pub fn one_slot_handle_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .handle_pending) == 1;
+}
+
+/// Tick the server alone: the sidecar answers nothing meanwhile.
+pub fn run_server_ticks(h: *TestHarness, ticks: u32) void {
+    for (0..ticks) |_| {
+        h.server.tick();
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+    }
+}
+
+pub fn one_slot_waits_for_the_turn(h: *TestHarness) bool {
+    return slots_in_stage(h, .handle_pending) == 1 and
+        slots_in_stage(h, .execute_route_prefetch) == 1;
+}
+
+/// A two-trip prefetch's declarations, as a test writes them for the
+/// sim sidecar to send (`route_declarations`):
+///   [query_count][queries: [mode][sql_len][sql][param_count][params]]
+///   [key_count][keys: [key_len][key][mode]]
+/// Correct or not, as the test says.
+pub const Declarations = struct {
+    buf: []u8,
+    len: usize,
+
+    /// A query of all rows the test's database can run, with one
+    /// text parameter.
+    pub const sql = "SELECT email FROM login_codes WHERE email = ?1";
+    /// The bytes `query(sql, text)` adds, the text aside.
+    pub const query_size = 1 + 2 + sql.len + 1 + 1 + 2;
+    /// The bytes `key` adds for a one-byte name.
+    pub const key_size = 1 + 1 + 1;
+
+    pub fn init(query_count: u8) !Declarations {
+        var declarations: Declarations = .{
+            .buf = try std.testing.allocator.alloc(u8, protocol.frame_max),
+            .len = 0,
+        };
+        declarations.int(u8, query_count);
+        return declarations;
+    }
+
+    pub fn deinit(declarations: *Declarations) void {
+        std.testing.allocator.free(declarations.buf);
+    }
+
+    pub fn data(declarations: *const Declarations) []const u8 {
+        return declarations.buf[0..declarations.len];
+    }
+
+    pub fn int(declarations: *Declarations, comptime T: type, value: T) void {
+        std.mem.writeInt(T, declarations.buf[declarations.len..][0..@sizeOf(T)], value, .big);
+        declarations.len += @sizeOf(T);
+    }
+
+    pub fn bytes(declarations: *Declarations, value: []const u8) void {
+        const target = declarations.buf[declarations.len..][0..value.len];
+        stdx.copy_disjoint(.exact, u8, target, value);
+        declarations.len += value.len;
+    }
+
+    /// One query of all rows, `query_sql` with this one text parameter.
+    pub fn query(declarations: *Declarations, query_sql: []const u8, text: []const u8) void {
+        declarations.int(u8, @intFromEnum(protocol.QueryMode.query_all));
+        declarations.int(u16, @intCast(query_sql.len));
+        declarations.bytes(query_sql);
+        declarations.int(u8, 1);
+        declarations.int(u8, @intFromEnum(protocol.TypeTag.text));
+        declarations.int(u16, @intCast(text.len));
+        declarations.bytes(text);
+    }
+
+    /// The key count, then `count` keys of one query of all rows each.
+    pub fn keys(declarations: *Declarations, count: u8) void {
+        declarations.int(u8, count);
+        for (0..count) |_| {
+            declarations.int(u8, 1);
+            declarations.bytes("k");
+            declarations.int(u8, @intFromEnum(protocol.QueryMode.query_all));
+        }
+    }
+};
+
+/// The sim sidecar answers the next route_prefetch CALL with
+/// `declarations`: refused at the RESULT (503) with the warning that
+/// names `mark_text`, the one CALL was route_prefetch, and the next
+/// request is served.
+pub fn expect_declarations_refused(
+    h: *TestHarness,
+    declarations: []const u8,
+    mark_text: []const u8,
+) !void {
+    const calls_before = h.sidecar.calls_processed;
+    h.sidecar.route_declarations = declarations;
+    const mark = marks.check(mark_text);
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    h.sidecar.route_declarations = null;
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    h.prepare_next_request();
+}
+/// A handle answer built by a test, byte by byte, for the simulated
+/// sidecar to send as its RESULT's data (`handle_result_data`).
+pub const Answer = struct {
+    buf: []u8,
+    len: usize,
+
+    /// The status "ok", no session action, and the write count.
+    pub const header_size = 2 + "ok".len + 1 + 1;
+    /// The write each test makes: one row of `login_codes`.
+    pub const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
+
+    pub fn init(write_count: u8) !Answer {
+        var answer: Answer = .{
+            .buf = try std.testing.allocator.alloc(u8, Server.handle_answer_max),
+            .len = 0,
+        };
+        answer.int(u16, "ok".len);
+        answer.bytes("ok");
+        answer.int(u8, 0); // session_action = none
+        answer.int(u8, write_count);
+        assert(answer.len == header_size);
+        return answer;
+    }
+
+    pub fn deinit(answer: *Answer) void {
+        std.testing.allocator.free(answer.buf);
+    }
+
+    pub fn data(answer: *const Answer) []const u8 {
+        return answer.buf[0..answer.len];
+    }
+
+    pub fn int(answer: *Answer, comptime T: type, value: T) void {
+        std.mem.writeInt(T, answer.buf[answer.len..][0..@sizeOf(T)], value, .big);
+        answer.len += @sizeOf(T);
+    }
+
+    pub fn bytes(answer: *Answer, value: []const u8) void {
+        stdx.copy_disjoint(.exact, u8, answer.buf[answer.len..][0..value.len], value);
+        answer.len += value.len;
+    }
+
+    /// `[sql_len][sql][param_count][params]`, every parameter text.
+    pub fn write(answer: *Answer, sql: []const u8, texts: []const []const u8) void {
+        answer.int(u16, @intCast(sql.len));
+        answer.bytes(sql);
+        answer.int(u8, @intCast(texts.len));
+        for (texts) |text| {
+            answer.int(u8, @intFromEnum(protocol.TypeTag.text));
+            answer.int(u16, @intCast(text.len));
+            answer.bytes(text);
+        }
+    }
+
+    /// The bytes `write` adds for `insert_sql` with these parameters.
+    pub fn insert_size(email_len: usize, code_len: usize) usize {
+        return 2 + insert_sql.len + 1 + (1 + 2 + email_len) + (1 + 2 + code_len);
+    }
+
+    pub fn page(answer: *Answer, page_len: usize) void {
+        fill(answer.buf[answer.len..][0..page_len], 'p');
+        answer.len += page_len;
+    }
+};
+
+/// Bytes a test can tell apart: letters that run on from `seed`.
+pub fn fill(target: []u8, seed: u8) void {
+    for (target, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast((seed + index) % 26));
+}
+
+/// The email of the test's `index`th row.
+pub fn row_email(buf: *[8]u8, index: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "w{d:0>3}", .{index}) catch unreachable;
+}
+
+/// How many rows of `login_codes` hold this email and code, every byte.
+pub fn rows_holding(h: *TestHarness, email: []const u8, code: []const u8) i64 {
+    const Count = struct { n: i64 };
+    const sql = "SELECT count(*) AS n FROM login_codes WHERE email = ?1 AND code = ?2;";
+    return (h.storage.query(Count, sql, .{ email, code }) orelse unreachable).n;
+}
+
+pub fn rows_count(h: *TestHarness) i64 {
+    const Count = struct { n: i64 };
+    return (h.storage.query(Count, "SELECT count(*) AS n FROM login_codes;", .{}) orelse
+        unreachable).n;
+}
+
+/// `count` inserts of `login_codes`, row `index` with a code of
+/// `code_len(index)` bytes.
+pub fn answer_with_inserts(count: u8, code_lens: []const usize) !Answer {
+    assert(code_lens.len == count);
+    var answer = try Answer.init(count);
+    var code_buf: [65_535]u8 = undefined;
+    for (code_lens, 0..) |code_len, index| {
+        var email_buf: [8]u8 = undefined;
+        const code = code_buf[0..code_len];
+        fill(code, @intCast(index));
+        answer.write(Answer.insert_sql, &.{ row_email(&email_buf, index), code });
+    }
+    return answer;
+}
+
+/// Every row `answer_with_inserts` wrote, every byte of it.
+pub fn expect_rows_inserted(h: *TestHarness, code_lens: []const usize) !void {
+    var code_buf: [65_535]u8 = undefined;
+    for (code_lens, 0..) |code_len, index| {
+        var email_buf: [8]u8 = undefined;
+        const code = code_buf[0..code_len];
+        fill(code, @intCast(index));
+        const email = row_email(&email_buf, index);
+        try std.testing.expectEqual(@as(i64, 1), rows_holding(h, email, code));
+    }
+    try std.testing.expectEqual(@as(i64, @intCast(code_lens.len)), rows_count(h));
+}
+
+/// Requests whose handlers dispatch two workers each, until the table
+/// of pending dispatches is full.
+pub fn fill_pending_index(h: *TestHarness) !void {
+    const pending_max = h.server.pending_index.entries.len;
+    comptime assert(constants.in_flight_workers_max % 2 == 0);
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.dispatch_worker_name_second = worker_name_second;
+    for (0..pending_max / 2) |_| {
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        h.prepare_next_request();
+    }
+    h.sidecar.dispatch_worker_name = null;
+    h.sidecar.dispatch_worker_name_second = null;
+    try std.testing.expectEqual(pending_max, @as(usize, h.server.pending_index.len));
+}

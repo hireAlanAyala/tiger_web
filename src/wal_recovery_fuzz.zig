@@ -29,7 +29,7 @@
 //! This is `docs/internal/selective-marker-model.py` on the real
 //! implementation. It drives `wal.zig` and `storage.zig`; that the
 //! server makes its transactions in the same order is what
-//! `sim_sidecar.zig` tests.
+//! `sim_sidecar_workers.zig` tests.
 
 const std = @import("std");
 const assert = std.debug.assert;

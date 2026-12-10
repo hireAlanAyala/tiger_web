@@ -358,7 +358,7 @@ holds.
   outside, a marker SQLite refuses. Setting aside is stopped after
   each of its steps and started again (the process died), and again
   with what a machine failure could take at that step removed by hand.
-- **The server's own commit path** (`src/sim_sidecar.zig`): the server
+- **The server's own commit path** (`src/sim_sidecar_workers.zig`): the server
   dies at the COMMIT of a dispatching request and of a completion; a
   refused marker fails the request; a log that cannot be written is
   reported at the next start.

@@ -5,7 +5,7 @@
 //! Same seed → same faults → fully reproducible.
 //!
 //! Extracted from sim.zig so both sim.zig (native handler tests) and
-//! sim_sidecar.zig (sidecar handler tests) can import it without
+//! sim_sidecar_harness.zig (sidecar handler tests) can import it without
 //! pulling in each other's test code.
 
 const std = @import("std");

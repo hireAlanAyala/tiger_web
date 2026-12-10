@@ -621,7 +621,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// should **suspend**, not 503 — the next tick's
         /// `tick_connections` drains any pending READY, then
         /// `resume_suspended` re-dispatches. Reproducibly exercised
-        /// by `sim_sidecar.zig`'s "HTTP before READY → suspend then
+        /// by `sim_sidecar_lifecycle.zig`'s "HTTP before READY → suspend then
         /// succeed" and "startup race" tests.
         pub fn sidecar_any_connection_in_handshake(server: *const Server) bool {
             comptime assert(App.sidecar_count > 0);
@@ -875,7 +875,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             //   b) No channel READY but a Unix socket is mid-handshake
             //      → suspend. Next tick's `tick_connections` may
             //      complete the handshake, then `resume_suspended`
-            //      re-dispatches. (sim_sidecar's "HTTP before READY"
+            //      re-dispatches. (sim_sidecar_lifecycle's "HTTP before READY"
             //      tests exercise this.)
             //   c) No channel READY and none mid-handshake → 503
             //      immediately. Caller should retry after supervisor
@@ -2292,7 +2292,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Test-only: wire sidecar with anonymous mmap (no /dev/shm).
-        /// Used by sim_sidecar.zig to avoid filesystem dependencies.
+        /// Used by sim_sidecar_harness.zig to avoid filesystem dependencies.
         pub fn wire_sidecar_test(server: *Server, allocator: std.mem.Allocator) !void {
             comptime assert(App.sidecar_count > 0);
             server.shm_bus.create_test(shm_on_frame, @ptrCast(server));

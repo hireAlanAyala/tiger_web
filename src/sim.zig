@@ -34,7 +34,7 @@ test {
     limit_address_space();
 }
 
-// SimIO extracted to sim_io.zig — shared with sim_sidecar.zig.
+// SimIO extracted to sim_io.zig — shared with sim_sidecar_harness.zig.
 // Re-exported above as `pub const SimIO = sim_io.SimIO;`
 // Keep format_u32 and write_cookie_header available for test code below.
 const format_u32 = sim_io.format_u32;

@@ -1,0 +1,474 @@
+//! Sidecar simulation tests: requests in flight at once. Slots, and
+//! the mutation turn.
+
+const std = @import("std");
+const sidecar_harness = @import("sim_sidecar_harness.zig");
+const assert = std.debug.assert;
+const App = @import("app.zig");
+const marks = @import("framework/marks.zig");
+const two_trips_path = sidecar_harness.two_trips_path;
+const TestHarness = sidecar_harness.TestHarness;
+const two_slots_handle_pending = sidecar_harness.two_slots_handle_pending;
+const slots_in_stage = sidecar_harness.slots_in_stage;
+const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
+const run_server_ticks = sidecar_harness.run_server_ticks;
+const one_slot_waits_for_the_turn = sidecar_harness.one_slot_waits_for_the_turn;
+
+test "mutation turn: a second mutation's rows are not read while the first is in flight" {
+    // A handler computes its writes from the rows prefetched for it.
+    // Two mutations in flight at once both read the rows as they were,
+    // and the second to commit overwrites the first: 2,000 concurrent
+    // transfers of 1 were all answered ok and 500 were applied
+    // (four slots, measured 2026-12-04).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    assert(App.Operation.update_product.is_mutation());
+    const mark = marks.check("mutation turn: connection waits");
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.io.inject_put(
+        TestHarness.http_slot_b,
+        "/products/bbccddee22334455bbccddee22334455",
+        "{\"name\":\"B\"}",
+    );
+
+    // The sidecar is not ticked. One mutation goes out; the other
+    // waits without a slot, however long the first takes.
+    h.run_server_until(one_slot_handle_pending);
+    run_server_ticks(&h, 20);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .handle_pending));
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
+    try std.testing.expect(h.server.mutation_turn != null);
+
+    // The first one's answer is what lets the second go.
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expect(h.server.mutation_turn == null);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
+}
+
+test "mutation turn: a read does not wait for a mutation in flight" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.run_server_until(one_slot_handle_pending);
+    try std.testing.expect(h.server.mutation_turn != null);
+
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
+fn two_slots_route_prefetch_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .route_prefetch_pending) == 2;
+}
+
+test "mutation turn: on two round trips the second mutation waits in its slot" {
+    // The operation is only known once the sidecar has run `route`, so
+    // both requests hold a slot by then. The one that finds the turn
+    // taken keeps its slot and runs its queries when the turn is free.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    const mark = marks.check("mutation turn: slot waits");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
+    h.run_server_until(two_slots_route_prefetch_pending);
+    try std.testing.expect(h.server.mutation_turn == null);
+
+    // The sidecar answers both route CALLs, then nothing more.
+    h.sidecar.tick();
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    h.run_server_until(one_slot_waits_for_the_turn);
+    run_server_ticks(&h, 20);
+    try mark.expect_hit();
+    try std.testing.expect(one_slot_waits_for_the_turn(&h));
+
+    // The request that reached the sidecar first has the turn.
+    const holder = &h.server.pipeline_slots[h.server.mutation_turn.?];
+    try std.testing.expect(holder.stage == .handle_pending);
+    for (h.server.pipeline_slots) |*slot| {
+        if (slot != holder) try std.testing.expect(holder.sidecar.sequence < slot.sidecar.sequence);
+    }
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try std.testing.expectEqual(@as(u32, 4), h.sidecar.calls_processed);
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
+test "mutation turn: the sidecar closing answers the mutation in flight and the one waiting" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_put(
+        TestHarness.http_slot,
+        "/products/aabbccdd11223344aabbccdd11223344",
+        "{\"name\":\"A\"}",
+    );
+    h.io.inject_put(
+        TestHarness.http_slot_b,
+        "/products/bbccddee22334455bbccddee22334455",
+        "{\"name\":\"B\"}",
+    );
+    h.run_server_until(one_slot_handle_pending);
+    run_server_ticks(&h, 2);
+
+    h.sidecar.disconnect();
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try std.testing.expect(h.server.mutation_turn == null);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
+}
+
+/// Two mutations on two round trips, both routed by the sidecar: the
+/// one in `first_slot` has the turn and waits for its handle RESULT,
+/// the other waits in its slot for the turn. The sidecar then answers
+/// nothing more.
+fn two_trip_mutation_waits_in_its_slot(h: *TestHarness, first_slot: u8) !void {
+    assert(first_slot < 2);
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
+    h.run_server_until(two_slots_route_prefetch_pending);
+
+    // The sidecar answers the route CALLs in slot order. To answer the
+    // second slot's first, it is made to pass over the first's.
+    const region = h.server.shm_bus.region.?;
+    const other_slot = 1 - first_slot;
+    const other_seq = @atomicLoad(u32, &region.slots[other_slot].header.server_seq, .acquire);
+    h.sidecar.last_seen_server_seq[other_slot] = other_seq;
+    h.sidecar.tick();
+    h.run_server_until(one_slot_handle_pending);
+    try std.testing.expectEqual(@as(?u8, first_slot), h.server.mutation_turn);
+
+    const first_seq = @atomicLoad(u32, &region.slots[first_slot].header.server_seq, .acquire);
+    h.sidecar.last_seen_server_seq[first_slot] = first_seq;
+    h.sidecar.last_seen_server_seq[other_slot] = other_seq - 1;
+    h.sidecar.tick();
+    h.sidecar.enabled = false;
+    h.run_server_until(one_slot_waits_for_the_turn);
+    run_server_ticks(h, 2);
+    try std.testing.expect(one_slot_waits_for_the_turn(h));
+    try std.testing.expect(h.server.pipeline_slots[other_slot].stage == .execute_route_prefetch);
+}
+
+fn expect_both_unavailable(h: *TestHarness) !void {
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try std.testing.expect(h.server.mutation_turn == null);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(h, .idle));
+}
+
+test "mutation turn: the sidecar closing answers a two-trip mutation waiting in its slot" {
+    // Cancelling the mutation in flight gives the turn back. Woken
+    // then, the slot waiting for it would send its CALL to the
+    // process that ended.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try two_trip_mutation_waits_in_its_slot(&h, 0);
+    h.sidecar.disconnect();
+    try expect_both_unavailable(&h);
+}
+
+test "mutation turn: the sidecar closing answers a two-trip mutation waiting in a lower slot" {
+    // The slot waiting for the turn is found before the mutation in
+    // flight.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try two_trip_mutation_waits_in_its_slot(&h, 1);
+    h.sidecar.disconnect();
+    try expect_both_unavailable(&h);
+}
+
+test "mutation turn: the response timeout answers a two-trip mutation waiting in its slot" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try two_trip_mutation_waits_in_its_slot(&h, 0);
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    try expect_both_unavailable(&h);
+}
+
+test "concurrent: the sidecar closing cancels every request in flight to it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+
+    h.sidecar.disconnect();
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+        try std.testing.expect(slot.channel == null);
+    }
+}
+
+test "concurrent: the sidecar closing also answers a request queued behind it" {
+    // Cancelling a slot hands it to the next queued connection, in the
+    // middle of the close. That request must not be given the sidecar
+    // that is going away.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const http_slot_c: usize = 4;
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.connect_client(http_slot_c, TestHarness.http_listen_fd);
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+
+    h.io.inject_get(http_slot_c, "/products/ccddeeff33445566ccddeeff33445566");
+    h.run_server_until(one_connection_suspended);
+
+    h.sidecar.disconnect();
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    const resp_c = h.io.read_response(http_slot_c) orelse
+        h.io.read_close_response(http_slot_c) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 503), resp_c.status_code);
+    try std.testing.expect(h.server.suspended_head == null);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+        try std.testing.expect(slot.channel == null);
+    }
+}
+
+fn one_connection_suspended(h: *TestHarness) bool {
+    return h.server.suspended_head != null;
+}
+
+test "concurrent: two requests to two SHM slots, both succeed" {
+    // Two HTTP clients, one sidecar. Each request dispatches to a
+    // different SHM entry. The sidecar polls all slots and responds
+    // to both. Exercises concurrent SHM dispatch without dual sidecars.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+
+    h.connect_http();
+    h.connect_http_b();
+    h.inject_post();
+    h.inject_post_b();
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+}
+
+test "concurrent: slot recovery — one times out, other succeeds" {
+    // Two concurrent requests. Disable the sidecar after the first
+    // CALL so both entries are pending. Then re-enable — the sidecar
+    // responds to whichever slot it sees first. The timeout test
+    // verifies one slot can time out independently.
+    //
+    // Simplified from the old dual-sidecar version: with one SHM
+    // region, both requests go through the same sidecar. Testing
+    // independent slot recovery requires the timeout path.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.inject_post();
+
+    // First request succeeds.
+    const resp1 = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp1.status_code);
+
+    // Second request also succeeds (same sidecar, different SHM entry).
+    h.prepare_next_request();
+    h.inject_post();
+    const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
+}
+
+test "concurrent: two-slot mutations both succeed" {
+    // Two concurrent mutations. handle_lock ensures only one executes
+    // writes at a time. If two slots enter .write_pending simultaneously,
+    // the server's invariants (checked every tick via defer) catch it.
+    // Reaching the end without crash = serialization works.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+
+    h.connect_http();
+    h.connect_http_b();
+    h.inject_post();
+    h.inject_post_b();
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
+    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+
+    // handle_lock must be free after all requests complete.
+    try std.testing.expectEqual(@as(?u8, null), h.server.handle_lock);
+}
+
+test "2-RT: a single request succeeds" {
+    // The operation has no queries the server can run ahead of the
+    // handler, so the server sends a route_prefetch CALL first. The
+    // sim sidecar answers with the operation + id + body_len + body
+    // and no SQL declarations.
+    //
+    // Exercises: route_prefetch_pending → RESULT → route_prefetch_complete
+    // → handle_render CALL → combined_pending → combined_complete.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const body = "{\"q\":\"anything\"}";
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, body);
+
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    // The handler's page, after two CALLs: a 200 alone is also what
+    // an unmapped request gets.
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+}
+
+test "concurrent: throughput scales with slot count" {
+    // Verify that pipeline_slots_max > 1 enables overlapping IO.
+    // One sidecar processing N SHM slots should complete N requests
+    // faster than N sequential requests on 1 slot.
+    const request_count = 6;
+
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // --- Phase 1: sequential requests (baseline) ---
+    const single_start = h.server.tick_count;
+    for (0..request_count) |_| {
+        h.prepare_next_request();
+        h.inject_post();
+        _ = h.wait_response() orelse @panic("sequential request failed");
+    }
+    const single_ticks = h.server.tick_count - single_start;
+
+    // --- Phase 2: concurrent requests (two HTTP clients) ---
+    h.connect_http_b();
+    const dual_start = h.server.tick_count;
+
+    var completed: u32 = 0;
+    while (completed < request_count) {
+        h.prepare_next_request();
+        h.inject_post();
+
+        h.io.clear_response(TestHarness.http_slot_b);
+        if (h.io.clients[TestHarness.http_slot_b].server_closed) {
+            h.io.connect_client(TestHarness.http_slot_b, TestHarness.http_listen_fd);
+            h.run_until(TestHarness.http_b_accepted);
+        }
+        h.inject_post_b();
+
+        const resps = h.wait_both_responses() orelse @panic("concurrent request failed");
+        if (resps.a.status_code == 200) completed += 1;
+        if (resps.b.status_code == 200) completed += 1;
+    }
+    const dual_ticks = h.server.tick_count - dual_start;
+
+    const single_tpr = single_ticks / request_count;
+    const dual_tpr = dual_ticks / request_count;
+
+    if (dual_tpr >= single_tpr) {
+        std.debug.panic(
+            "concurrent pipeline not faster: single={d} tpr, dual={d} tpr",
+            .{ single_tpr, dual_tpr },
+        );
+    }
+}
+
+test "sidecar: response contains rendered HTML" {
+    // End-to-end content test: POST a product through the sidecar
+    // pipeline, then verify the response body contains expected HTML.
+    // This catches data flow bugs where the protocol delivers status 200
+    // but the rendered content is wrong (e.g., wrong operation, missing
+    // fields, byte offset errors in RESULT parsing).
+    //
+    // The SimSidecar returns hardcoded HTML ("<div>sim</div>") for all
+    // render CALLs. This test verifies that HTML actually appears in
+    // the HTTP response body — proving the full pipeline from CALL
+    // "render" → RESULT → encode_response → send_buf → HTTP response
+    // is intact.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.inject_post();
+
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    // The SimSidecar renders "<div>sim</div>" for all operations.
+    // Verify the HTML appears in the response body.
+    try std.testing.expect(resp.body.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+}

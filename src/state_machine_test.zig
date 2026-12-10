@@ -83,7 +83,7 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     var dispatches = tiger_worker.DispatchScope.init(&dispatches_buf);
     const handle_result = handler.handler_execute(cache, msg, fw, &write_view, &dispatches);
     // The shop's handlers keep to the write limits; the server's
-    // refusal of a handler that does not is tested in `sim_sidecar.zig`.
+    // refusal of a handler that does not is tested in `sim_sidecar_native.zig`.
     assert(write_view.refused == null);
     sm.commit_batch();
 

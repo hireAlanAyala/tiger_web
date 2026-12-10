@@ -175,6 +175,14 @@ const excluded_files = [_][]const u8{
     // Simulation entry (sim.zig imports its own deps).
     "src/sim.zig",
     "src/sim_sidecar.zig",
+    "src/sim_sidecar_answers.zig",
+    "src/sim_sidecar_concurrency.zig",
+    "src/sim_sidecar_harness.zig",
+    "src/sim_sidecar_lifecycle.zig",
+    "src/sim_sidecar_native.zig",
+    "src/sim_sidecar_round_trips.zig",
+    "src/sim_sidecar_sql_values.zig",
+    "src/sim_sidecar_workers.zig",
     "src/sim_io.zig",
     // Benchmark files — compiled as separate binaries by build.zig.
     "src/aegis_checksum_benchmark.zig",
