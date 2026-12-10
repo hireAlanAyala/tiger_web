@@ -280,7 +280,7 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
 
     // Read and parse .tigerweb file.
     const dot_tigerweb = read_dot_tigerweb(allocator) orelse std.process.exit(1);
-    const build_hook = parse_hook(dot_tigerweb, "build") orelse {
+    const build_hook = dot_tigerweb.values.get(.build) orelse {
         stderr.print("error: .tigerweb file missing 'build' hook\n", .{}) catch {};
         std.process.exit(1);
     };
@@ -364,7 +364,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
         null;
 
     const hooks = try read_dev_hooks(gpa);
-    defer gpa.free(hooks.dot_tigerweb);
+    defer gpa.free(hooks.dot_tigerweb.content);
 
     try project_generate(gpa, path, false);
     try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
@@ -405,7 +405,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
 
 /// Hooks read from .tigerweb — the three fields cmd_dev needs, parsed once.
 const DevHooks = struct {
-    dot_tigerweb: []const u8, // owned by caller; holds the backing storage
+    dot_tigerweb: DotTigerweb, // owned by caller; holds the backing storage
     start_hook: []const u8,
     db_name: []const u8,
 };
@@ -414,12 +414,12 @@ fn read_dev_hooks(gpa: std.mem.Allocator) !DevHooks {
     // The same reader as the build's (`project_generate`, which `dev`
     // runs next and which reads `body_max`).
     const dot_tigerweb = read_dot_tigerweb(gpa) orelse std.process.exit(1);
-    const start_hook = parse_hook(dot_tigerweb, "start") orelse {
-        gpa.free(dot_tigerweb);
+    const start_hook = dot_tigerweb.values.get(.start) orelse {
+        gpa.free(dot_tigerweb.content);
         stderr.print("error: .tigerweb file missing 'start' hook\n", .{}) catch {};
         std.process.exit(1);
     };
-    const db_name = parse_hook(dot_tigerweb, "db") orelse "tiger_web.db";
+    const db_name = dot_tigerweb.values.get(.db) orelse "tiger_web.db";
     return .{ .dot_tigerweb = dot_tigerweb, .start_hook = start_hook, .db_name = db_name };
 }
 
@@ -759,9 +759,32 @@ fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Rel
 // .tigerweb file parsing
 // =============================================================
 
+/// The keys of a .tigerweb file: the one list. The file is read into a
+/// value per key (`DotTigerweb.values`), so a key the code reads is
+/// named by this enum and cannot be missing from it, and a key the
+/// file has that is not here stops the command that reads it: a
+/// misspelt key would otherwise do nothing and tell nobody.
+const DotTigerwebKey = enum { build, start, db, body_max };
+
+/// "build, start, db, body_max", for the message about an unknown key.
+const dot_tigerweb_keys_text = keys: {
+    var text: []const u8 = "";
+    for (std.meta.fieldNames(DotTigerwebKey), 0..) |name, index| {
+        text = text ++ (if (index == 0) "" else ", ") ++ name;
+    }
+    break :keys text;
+};
+
+/// A .tigerweb file, read and checked. The values are slices of
+/// `content`, which the caller frees.
+const DotTigerweb = struct {
+    content: []const u8,
+    values: std.EnumArray(DotTigerwebKey, ?[]const u8),
+};
+
 /// Read .tigerweb file from cwd. Returns null and prints error on failure.
-fn read_dot_tigerweb(allocator: std.mem.Allocator) ?[]const u8 {
-    return std.fs.cwd().readFileAlloc(allocator, ".tigerweb", 4096) catch {
+fn read_dot_tigerweb(allocator: std.mem.Allocator) ?DotTigerweb {
+    const content = std.fs.cwd().readFileAlloc(allocator, ".tigerweb", 4096) catch {
         stderr.print(
             "error: no .tigerweb file — run 'tiger-web new' or create one with:\n" ++
                 "  build = <your build command>\n" ++
@@ -770,13 +793,137 @@ fn read_dot_tigerweb(allocator: std.mem.Allocator) ?[]const u8 {
         ) catch {};
         return null;
     };
+    const values = dot_tigerweb_parse(content) orelse {
+        allocator.free(content);
+        return null;
+    };
+    return .{ .content = content, .values = values };
+}
+
+/// The lines of a .tigerweb file. A line is blank, a comment (`#` in
+/// its first column), or `key = value`: the key in the first column,
+/// one of `DotTigerwebKey`, at most once in the file, and a value that
+/// is not empty. Spaces around `=` and at the end of the line are not
+/// part of the key or the value; a `\r` before the newline is dropped.
+/// Anything else prints the file, the line and what is wrong with it,
+/// and returns null.
+fn dot_tigerweb_parse(content: []const u8) ?std.EnumArray(DotTigerwebKey, ?[]const u8) {
+    var values = std.EnumArray(DotTigerwebKey, ?[]const u8).initFill(null);
+    var lines_given = std.EnumArray(DotTigerwebKey, u32).initFill(0);
+    var line_number: u32 = 0;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line_raw| {
+        line_number += 1;
+        const line = std.mem.trimRight(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '#') continue;
+
+        const equals = std.mem.indexOfScalar(u8, line, '=') orelse {
+            dot_tigerweb_line_refuse(line_number, "the line is not `key = value`: `{s}`", .{line});
+            return null;
+        };
+        const key_text = std.mem.trimRight(u8, line[0..equals], " \t");
+        const value = std.mem.trimLeft(u8, line[equals + 1 ..], " \t");
+        if (key_text.len == 0 or line[0] == ' ' or line[0] == '\t') {
+            dot_tigerweb_line_refuse(
+                line_number,
+                "the line is not `key = value` with the key in the first column: `{s}`",
+                .{line},
+            );
+            return null;
+        }
+        const key = std.meta.stringToEnum(DotTigerwebKey, key_text) orelse {
+            if (dot_tigerweb_key_near(key_text)) |near| {
+                dot_tigerweb_line_refuse(
+                    line_number,
+                    "unknown key `{s}`; did you mean `{s}`? The keys are: " ++
+                        dot_tigerweb_keys_text,
+                    .{ key_text, @tagName(near) },
+                );
+            } else {
+                dot_tigerweb_line_refuse(
+                    line_number,
+                    "unknown key `{s}`. The keys are: " ++ dot_tigerweb_keys_text,
+                    .{key_text},
+                );
+            }
+            return null;
+        };
+        if (values.get(key) != null) {
+            dot_tigerweb_line_refuse(line_number, "`{s}` is given twice, first on line {d}", .{
+                key_text,
+                lines_given.get(key),
+            });
+            return null;
+        }
+        if (value.len == 0) {
+            dot_tigerweb_line_refuse(line_number, "`{s}` has no value", .{key_text});
+            return null;
+        }
+        values.set(key, value);
+        lines_given.set(key, line_number);
+    }
+    return values;
+}
+
+fn dot_tigerweb_line_refuse(line_number: u32, comptime format: []const u8, args: anytype) void {
+    assert(line_number > 0);
+    stderr.print("error: .tigerweb:{d}: " ++ format ++ "\n", .{line_number} ++ args) catch {};
+}
+
+/// The one key `key_text` is a misspelling of: the key at the least
+/// edit distance (insert, delete or replace a character), if that is at
+/// most 2 and no other key is as near. Null otherwise.
+fn dot_tigerweb_key_near(key_text: []const u8) ?DotTigerwebKey {
+    // Longer than any key by more than the distance asked for: not near.
+    const key_length_max = 8 + 2;
+    comptime for (std.meta.fieldNames(DotTigerwebKey)) |name| {
+        assert(name.len + 2 <= key_length_max);
+    };
+    if (key_text.len > key_length_max) return null;
+
+    var near: ?DotTigerwebKey = null;
+    var near_distance: usize = 2 + 1;
+    var near_tied = false;
+    for (std.enums.values(DotTigerwebKey)) |key| {
+        const distance = edit_distance(key_length_max, key_text, @tagName(key));
+        if (distance < near_distance) {
+            near = key;
+            near_distance = distance;
+            near_tied = false;
+        } else if (distance == near_distance) {
+            near_tied = true;
+        }
+    }
+    if (near_tied) return null;
+    return near;
+}
+
+/// Levenshtein distance of two strings of at most `length_max` bytes,
+/// one row at a time.
+fn edit_distance(comptime length_max: usize, a: []const u8, b: []const u8) usize {
+    assert(a.len <= length_max);
+    assert(b.len <= length_max);
+    var row: [length_max + 1]usize = undefined;
+    for (row[0 .. b.len + 1], 0..) |*cell, index| cell.* = index;
+    for (a, 0..) |a_byte, a_index| {
+        var diagonal = row[0];
+        row[0] = a_index + 1;
+        for (b, 0..) |b_byte, b_index| {
+            const above = row[b_index + 1];
+            const replace = diagonal + @intFromBool(a_byte != b_byte);
+            row[b_index + 1] = @min(replace, @min(above, row[b_index]) + 1);
+            diagonal = above;
+        }
+    }
+    return row[b.len];
 }
 
 /// `body_max` in .tigerweb, as given to the scanner: null when the line
 /// is absent (the framework's default). Prints the error and returns
 /// null when the value is not a number of bytes in the range.
-fn parse_body_max(content: []const u8) ?struct { value: ?u32 } {
-    const text = parse_hook(content, "body_max") orelse return .{ .value = null };
+fn parse_body_max(dot_tigerweb: DotTigerweb) ?struct { value: ?u32 } {
+    const text = dot_tigerweb.values.get(.body_max) orelse return .{ .value = null };
     const range_text = std.fmt.comptimePrint(
         "it is a number of bytes from {d} to {d} (the most bytes of a request's " ++
             "body, and of the body a route returns; the default is {d})",
@@ -795,40 +942,6 @@ fn parse_body_max(content: []const u8) ?struct { value: ?u32 } {
         return null;
     }
     return .{ .value = value };
-}
-
-/// Parse a hook value from .tigerweb file content.
-/// Format: "key = value" (one per line). Lines starting with # are comments.
-/// Trailing whitespace stripped. Key matching is exact (won't match "builder" for "build").
-fn parse_hook(content: []const u8, key: []const u8) ?[]const u8 {
-    var iter = std.mem.splitScalar(u8, content, '\n');
-    while (iter.next()) |raw_line| {
-        // Strip trailing \r (Windows line endings).
-        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
-            raw_line[0 .. raw_line.len - 1]
-        else
-            raw_line;
-
-        if (line.len == 0) continue;
-        if (line[0] == '#') continue; // comment line
-
-        if (std.mem.startsWith(u8, line, key)) {
-            const rest = line[key.len..];
-            // Match "key = value" or "key=value".
-            const value = if (rest.len > 2 and rest[0] == ' ' and rest[1] == '=' and rest[2] == ' ')
-                rest[3..]
-            else if (rest.len > 0 and rest[0] == '=')
-                rest[1..]
-            else
-                continue; // not a match (e.g. "builder" when looking for "build")
-
-            // Strip trailing whitespace.
-            const trimmed = std.mem.trimRight(u8, value, " \t");
-            if (trimmed.len == 0) continue;
-            return trimmed;
-        }
-    }
-    return null;
 }
 
 // =============================================================

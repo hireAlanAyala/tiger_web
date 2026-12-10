@@ -761,6 +761,31 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         try std.testing.expect(std.mem.indexOf(u8, build.stderr, "from 1024 to 65535") != null);
     }
 
+    // A misspelt key is not ignored: it stops the build, naming the
+    // file, the line, the key as written and the one it resembles.
+    {
+        try dir.writeFile(.{
+            .sub_path = ".tigerweb",
+            .data = try shell.fmt("{s}body_mx = 20000\n", .{dot_tigerweb}),
+        });
+        try shell.pushd(project);
+        defer shell.popd();
+
+        const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try std.testing.expect(build.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
+        const line = std.mem.count(u8, dot_tigerweb, "\n") + 1;
+        const said = try shell.fmt(
+            ".tigerweb:{d}: unknown key `body_mx`; did you mean `body_max`? " ++
+                "The keys are: build, start, db, body_max",
+            .{line},
+        );
+        if (std.mem.indexOf(u8, build.stderr, said) == null) {
+            std.debug.print("stderr: {s}\n", .{build.stderr});
+            return error.TestUnexpectedResult;
+        }
+    }
+
     // The default: the connection is closed, nothing answered.
     try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb });
     {
