@@ -4176,6 +4176,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 log.mark.warn("sidecar: protocol violation by .{s}: closing the connection of " ++
                     "its process", .{@tagName(slot.sidecar.operation)});
             }
+            // A completion's answer refused is refused again: its
+            // dispatch ends here, before the reset would deliver it again.
+            if (slot.sidecar.worker_entry) |index| switch (outcome) {
+                .failed, .violation => {
+                    slot.sidecar.worker_entry = null;
+                    server.worker_resolve_dead(
+                        &server.worker_dispatch.entries[index],
+                        "its completion's answer was refused, not delivered again",
+                    );
+                },
+                .unmapped, .nothing_applied, .saved_not_shown => {},
+            };
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     switch (outcome) {
@@ -4775,9 +4787,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// A completion handler was given this worker's result and did
-        /// not commit: its sidecar died, its answer was refused, or the
-        /// answer never came. The result is delivered again, a bounded
-        /// number of times.
+        /// not commit, for a cause asking again can mend: its sidecar
+        /// died, or its answer never came (a refused answer is dead at
+        /// once, `cancel_slot`). Delivered again, a bounded number of
+        /// times.
         fn worker_completion_abandoned(server: *Server, entry: *WorkerDispatch.Entry) void {
             assert(entry.state == .delivering);
             assert(entry.dispatch_op > 0);
@@ -4800,16 +4813,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn worker_resolve_dead(
             server: *Server,
             entry: *WorkerDispatch.Entry,
-            reason: []const u8,
+            comptime reason: []const u8,
         ) void {
             assert(entry.state != .free);
             const dispatch_id = entry.dispatch_id();
             assert(dispatch_id.valid());
 
-            if (server.wal) |wal| {
-                if (server.pending_index.find(dispatch_id)) |pd_entry| {
+            var completion: ?App.Operation = null;
+            if (server.pending_index.find(dispatch_id)) |pd_entry| {
+                completion = @enumFromInt(pd_entry.operation);
+                if (server.wal) |wal| {
                     wal.append_dead_dispatch(
-                        @enumFromInt(pd_entry.operation),
+                        completion.?,
                         server.state_machine.now,
                         dispatch_id,
                         &server.wal_scratch,
@@ -4820,10 +4835,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             server.pending_index.resolve(dispatch_id, .dead);
             server.worker_dispatch.release(entry);
-            log.mark.warn("worker dispatch dead: op={d} index={d}: {s}", .{
+            // The reason is in the format, where a mark can find it.
+            log.mark.warn("worker dispatch dead: .{s} op={d} index={d}: " ++ reason, .{
+                if (completion) |operation| @tagName(operation) else "(not pending)",
                 dispatch_id.op,
                 dispatch_id.index,
-                reason,
             });
         }
 

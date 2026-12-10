@@ -111,14 +111,19 @@ The developer gets the detail in the log; the page never shows it.
   - a two-trip route body over `body_max`: the SDK checks the same
     comparison against its build's `bodyMax`, and READY does not check
     that it is the server's `App.body_max`.
+- **(c) A worker completion whose answer is refused is not delivered
+  again.** Its failure flag, an answer that breaks the protocol, or
+  one refused in a gap: the same handler would answer the same result
+  the same way, so its dispatch is dead at once (`cancel_slot`), as a
+  completion whose write fails already was. Dead writes one entry to
+  the log so a restart does not run the worker again, calls nothing of
+  the project, and logs once (`worker dispatch dead`). A violation also
+  closes the process's connection; the completion is not given to the
+  process that replaces it. A completion cut off by a cause asking
+  again can mend (its process gone, no answer in time, no room) is
+  still delivered again, up to `worker_completion_deliveries_max` (3).
 
 ### Not built
-- **(c) A worker completion refused for a limit is still delivered
-  three times.** A refused answer ends the slot, and `pipeline_reset`
-  hands the result back (`worker_completion_abandoned`), which delivers
-  it again up to `worker_completion_deliveries_max` (3) before the
-  dispatch is dead. Only a completion whose write fails is dead at
-  once (`commit_execute_writes`).
 - **(d) No reference ties a page to a failure record.** It belongs to
   `docs/plans/developer-primitives.md`.
 - **(e) Outcomes and failures are not counted per operation.** The

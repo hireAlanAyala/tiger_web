@@ -21,10 +21,14 @@ hidden state and hide failures. Every dispatch ends once: the worker
 returned, it threw, or it missed its deadline (`worker_deadline_ms`),
 and in each case its completion handler runs and is told which
 (`ctx.worker_failed`). What is tried again is the delivery of a result
-the server already holds: a completion handler that did not commit is
-given it again, up to `worker_completion_deliveries_max` times, and
-then the dispatch is recorded dead. A restart of the server runs again
-every worker whose completion is not in the log.
+the server already holds: a completion handler cut off before it
+committed (its process gone, no answer in time) is given it again, up
+to `worker_completion_deliveries_max` times, and then the dispatch is
+recorded dead. One that answered and was refused (its failure flag, an
+answer the server cannot accept, a write that failed) would be refused
+again: its dispatch is recorded dead at once, delivered once. A restart
+of the server runs again every worker whose completion is not in the
+log.
 
 **The server owns which worker runs where.** A sidecar process is
 somewhere to run a worker; it decides nothing. Each process gives

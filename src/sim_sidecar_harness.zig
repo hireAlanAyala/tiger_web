@@ -212,6 +212,9 @@ const SimSidecar = struct {
     /// none of that with a failure; the server must not read it.
     handle_fails: bool,
 
+    /// As `handle_fails`, for a worker_completion RESULT.
+    completion_fails: bool,
+
     /// When set, a route_prefetch RESULT is flagged a failure, as when
     /// a prefetch threw, and still carries the route result. The
     /// server must not read it.
@@ -307,6 +310,7 @@ const SimSidecar = struct {
             .handle_result_cut_short = false,
             .handle_result_data = null,
             .handle_fails = false,
+            .completion_fails = false,
             .route_prefetch_fails = false,
             .process = process_first + slot,
             .dispatch_args_override = null,
@@ -505,6 +509,7 @@ const SimSidecar = struct {
             stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
             data_pos += html.len;
             if (self.handle_result_cut_short) data_pos = 1;
+            if (self.completion_fails) flag = .failure;
         } else if (std.mem.eql(u8, name, "route_prefetch")) {
             // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
             assert(args.len >= 5);

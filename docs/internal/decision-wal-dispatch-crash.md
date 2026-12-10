@@ -546,7 +546,7 @@ mutations, like the marker.
 Guarantee 3 has one limit. The handler runs for a worker that answered,
 one that failed, and one that missed its deadline (`outcome = dead`).
 What ends a dispatch without its handler's writes is that handler
-itself: one whose write is refused, or that does not commit in
-`worker_completion_deliveries_max` deliveries. Running it again would
-fail the same way, so the dispatch's end is written to the log as dead
-and a warning names it.
+itself: one whose answer or write is refused (at once: running it
+again would fail the same way), or one cut off before it answered in
+`worker_completion_deliveries_max` deliveries. The dispatch's end is
+written to the log as dead and a warning names it.

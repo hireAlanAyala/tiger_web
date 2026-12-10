@@ -118,10 +118,12 @@ to the handler.
   Write so that the second time changes nothing (`WHERE id = ?1 AND
   payment_status != 'paid'`).
 - **A handler that cannot finish ends the work.** If the worker's
-  handler throws it is tried again, three times in all. If the
-  database refuses one of its writes it is not tried again: the same
-  write would be refused the same way. Either way the server then
-  writes a warning to its log (`worker dispatch dead`) and stops. The
+  handler throws, answers over a limit, or the database refuses one of
+  its writes, it is not tried again: the same result would fail the
+  same way. Only a handler cut off before it answered (its process
+  ended, or it ran past its time) is given the result again, three
+  times in all. Either way the server then writes a warning to its log
+  (`worker dispatch dead`) and stops. The
   row stays as the first handler left it (`'charging'`), which is why
   that first write is worth making.
 - **The build knows the names.** `worker.charge_paymnet(...)` with no

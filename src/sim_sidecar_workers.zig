@@ -407,12 +407,72 @@ test "worker: a completion whose write fails resolves the dispatch as dead, once
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
-test "worker: a completion that cannot be delivered is given up after a fixed number of tries" {
-    // A sidecar that answers the completion with a RESULT the server
-    // refuses does so every time. Redelivery is bounded: after
-    // `worker_completion_deliveries_max` tries the dispatch is dead.
-    // The answer breaks the protocol, so each try closes the process's
-    // connection, and the next try goes to the process replacing it.
+test "worker: a completion cut off by its sidecar's end is delivered again, three times" {
+    // A process that ended can be replaced, so the result goes to the
+    // next one. Redelivery is bounded: a completion never answered is
+    // given up after `worker_completion_deliveries_max` deliveries.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    for (1..constants.worker_completion_deliveries_max + 1) |delivery| {
+        h.run_server_until(TestHarness.completion_in_flight);
+        try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state == .delivering) try std.testing.expectEqual(delivery, entry.deliveries);
+        }
+        h.sidecar.disconnect();
+        h.run_server_until(TestHarness.pipeline_idle);
+        h.sidecar.restart_as_new_process();
+        h.connect_sidecar();
+    }
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: a completion whose handler fails is delivered once, and its dispatch is dead" {
+    // The sidecar ran the completion and refused: the same result
+    // fails the same way. The dispatch ends in the log, so a restart
+    // does not run the worker again either.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+
+    h.sidecar.completion_fails = true;
+    const mark = marks.check("its completion's answer was refused, not delivered again");
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+    // A failure is no violation: the process keeps its connection.
+    try std.testing.expect(h.server.sidecar_channels[0].ready);
+
+    for (0..50) |_| h.tick_all();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+
+    try h.restart();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
+test "worker: a completion whose answer breaks the protocol is not delivered to the replacement" {
+    // The answer cannot be read, so the process that sent it is
+    // replaced. The process replacing it runs the same handler, which
+    // would answer the same way: the dispatch is dead at once.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -422,16 +482,17 @@ test "worker: a completion that cannot be delivered is given up after a fixed nu
     const wal_op_dispatched = try h.dispatch_worker();
 
     h.sidecar.handle_result_cut_short = true;
+    const mark = marks.check("its completion's answer was refused, not delivered again");
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
-    for (1..constants.worker_completion_deliveries_max) |_| {
-        h.run_until(TestHarness.sidecar_disconnected);
-        h.sidecar_replace_closed();
-    }
-    try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(
-        @as(u32, constants.worker_completion_deliveries_max),
-        h.sidecar.completion_calls_processed,
-    );
+    h.run_until(TestHarness.sidecar_disconnected);
+    try mark.expect_hit();
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+
+    h.sidecar.handle_result_cut_short = false;
+    h.sidecar_replace_closed();
+    for (0..50) |_| h.tick_all();
+    try std.testing.expect(h.worker_lifecycle_settled());
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
 
     try h.restart();

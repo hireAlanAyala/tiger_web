@@ -227,7 +227,9 @@ carry the index.
 
 The server keeps the worker's result until the completion handler's
 writes are committed. If the sidecar dies in between, the completion is
-delivered again.
+delivered again, up to `worker_completion_deliveries_max` (3) times. A
+completion handler that answers and is refused (it threw, or its answer
+is over a limit) is not: its dispatch is dead at once (2026-12-10).
 
 - **Safety.** Today the result is released when the completion CALL is
   sent. If that CALL is lost, the dispatch is stuck until restart, and

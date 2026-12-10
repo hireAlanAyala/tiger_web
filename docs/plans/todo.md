@@ -824,6 +824,9 @@ Found 2026-12-10, with the failure page (da17a4c,
 - [x] **A protocol violation did not restart the sidecar** (read). Done:
   the server closes the connection of the process that sent it
   (`docs/plans/limits.md`, (b)).
+- [x] **A worker completion whose answer is refused was delivered three
+  times** (read). Done: it is dead at once, not delivered again, to the
+  same process or to one replacing it (`docs/plans/limits.md`, (c)).
 - [ ] **Four refusals the SDK does not make at the call** (read), so
   they fail their request and keep the sidecar instead of closing it:
   a dispatch naming no worker (`worker.<name>` takes any name at run

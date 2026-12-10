@@ -1473,8 +1473,9 @@ fn completion_checked(
     entry: ?[]const u8,
 ) void {
     const completes = answered.completes.?;
-    // A completion that did not commit ends as dead, once its deliveries
-    // are spent: then the log says so, and nothing else changed.
+    // A completion that did not commit ends as dead: at once when its
+    // answer was refused, once its deliveries are spent when nothing
+    // was applied. Then the log says so, and nothing else changed.
     const dead = if (entry) |bytes| entry_header(bytes).entry_flags == .dead_dispatch else false;
     if (dead) {
         const header = entry_header(entry.?);
@@ -1492,12 +1493,10 @@ fn completion_checked(
             assert(after.pending + 1 == before.pending + record.dispatch_count);
             env.stats.completions_accepted += 1;
         },
-        .refuse, .refuse_kept, .refuse_any, .nothing_applied, .unmapped => {
-            if (!dead) nothing_changed(before, after, entry);
-        },
-        // A write of the completion failed: rolled back, and the
-        // dispatch ends dead.
-        .fail => assert(dead),
+        .nothing_applied, .unmapped => if (!dead) nothing_changed(before, after, entry),
+        // Refused, or a write of it failed (rolled back): the same
+        // answer would come again, so the dispatch ends dead.
+        .refuse, .refuse_kept, .refuse_any, .fail => assert(dead),
         .either => if (!dead) {
             if (entry) |bytes| {
                 assert(entry_header(bytes).entry_flags == .completion);
