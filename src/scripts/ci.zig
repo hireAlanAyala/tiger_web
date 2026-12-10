@@ -80,9 +80,9 @@ fn run_tests(shell: *Shell) !void {
             try shell.exec("npm run build", .{});
             try shell.exec("test -x tigerweb/bin/tiger-web", .{});
 
-            // The example is the shop over again in TypeScript, on the
-            // same tables. Its schema is a copy; keep it one.
-            try shell.exec("cmp schema.sql ../ecommerce-zig/storage/schema.sql", .{});
+            // That the example's schema is the shop's, byte for byte, is
+            // checked by `ci -- smoke` (`build_ci` in build.zig), which
+            // needs no `npm install` and so is in the gates too.
 
             // Freshness: the build above rewrote the example's
             // generated files; the committed ones must be what it

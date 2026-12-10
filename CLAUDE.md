@@ -117,7 +117,13 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 # The pre-commit hook refuses a commit whose files are not that tree
 # (install: see the top of src/scripts/gates.sh). --docs: tidy only,
 # accepted for a commit of Markdown files only. A failing gate's output
-# is kept in .git/tiger-gates/failures/.
+# is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
+# check of both projects, tidy, scripts --help, the two shops' schemas
+# the same), ci -- scan (canonical scan + freshness of generated/),
+# unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
+# test-integration, test-project. What CI runs beyond them (npm
+# install, the example's own build, the seeded fuzz run): the top of
+# gates.sh.
 bash src/scripts/gates.sh
 bash src/scripts/gates.sh --docs
 #

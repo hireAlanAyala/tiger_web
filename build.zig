@@ -1342,13 +1342,18 @@ fn build_ci(
         @"test", // Main test suite: scan, unit tests, sim tests, fuzz smoke.
         fuzz, // Fuzz smoke + commit-SHA seeded fuzz run.
         clients, // Example project tests (adapter + integration).
+        // The canonical scan and its freshness check, alone: part of
+        // `test`, and run by `src/scripts/gates.sh`, which runs the
+        // rest of `test` gate by gate.
+        scan,
         default, // smoke + test + clients.
         all,
     };
 
     const mode: CIMode = if (b.args) |args| mode: {
         if (args.len != 1) {
-            step_ci.dependOn(&b.addFail("ci: expected 1 argument (smoke|test|fuzz|clients)").step);
+            const usage = "ci: expected 1 argument (smoke|test|fuzz|clients|scan)";
+            step_ci.dependOn(&b.addFail(usage).step);
             return;
         }
         if (std.meta.stringToEnum(CIMode, args[0])) |m| {
@@ -1380,16 +1385,32 @@ fn build_ci(
         });
         build_ci_step(b, step_ci, &.{"tidy"});
         build_ci_script(b, step_ci, options.scripts, &.{"--help"}, options.zig_exe);
+        // The TypeScript example is the shop over again, on the same
+        // tables: its schema is a copy, kept byte for byte. Here and not
+        // in `ci.zig`'s example section, which runs only after
+        // `npm install`, so that the gates run it too (the two went
+        // apart on 2026-12-05 and only CI saw it, five days later).
+        const schema_same = b.addSystemCommand(&.{
+            "cmp",
+            "examples/ecommerce-ts/schema.sql",
+            "examples/ecommerce-zig/storage/schema.sql",
+        });
+        schema_same.setName("schema: the two shops' are the same");
+        step_ci.dependOn(&schema_same.step);
     }
 
-    if (default or mode == .@"test") {
+    if (default or mode == .@"test" or mode == .scan) {
         // Scan annotations — regenerate what the scanner writes for the
         // reference app: its project file and manifest. `--registry-check`:
         // a new operation must arrive as a committed registry change.
         // (The TypeScript example's files, which the sidecar simulation
         // is built from, are regenerated and compared by `ci.zig` after
         // the example's own build.)
-        build_ci_step(b, step_ci, &.{
+        // A command of its own rather than `build_ci_step`, so that the
+        // freshness check below can be ordered after it.
+        const scan = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build",
             "scan",
             "--",
             "examples/ecommerce-zig/handlers/",
@@ -1398,6 +1419,9 @@ fn build_ci(
             "--registry=examples/ecommerce-zig/generated/operations.json",
             "--registry-check",
         });
+        scan.setName("scan examples/ecommerce-zig/handlers/");
+        scan.has_side_effects = true;
+        step_ci.dependOn(&scan.step);
         // Freshness check — committed codegen outputs must match the scanner.
         // The manifest no longer embeds source line numbers (they polluted
         // the diff on every unrelated handler edit), so it is stable under
@@ -1413,7 +1437,13 @@ fn build_ci(
             "examples/ecommerce-zig/generated/operations.json",
         });
         freshness.setName("freshness check: generated/");
+        // The scan writes the files the diff reads: in order, not side
+        // by side.
+        freshness.step.dependOn(&scan.step);
         step_ci.dependOn(&freshness.step);
+    }
+
+    if (default or mode == .@"test") {
         // Unit tests.
         build_ci_step(b, step_ci, &.{"unit-test"});
         // Benchmark pipeline probe — runs every primitive + pipeline

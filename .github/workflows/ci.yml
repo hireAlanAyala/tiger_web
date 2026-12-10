@@ -23,6 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        # Fetch full history for tidy: its "no large blobs" test reads
+        # every blob in history and refuses a shallow clone. The default
+        # depth is 1, and a developer's clone is never shallow, so the
+        # local gates cannot catch a job that loses this (found
+        # 2026-12-10). The number is TigerBeetle's.
+        with: { fetch-depth: 2147483647 }
       - run: shellcheck ./zig/download.sh
       - run: sh zig/download.sh
       - run: ./zig/zig build ci -- smoke
@@ -48,7 +54,13 @@ jobs:
         include:
           - { os: 'ubuntu-latest', node: '22' }
           # macOS: test native addon loading on real hardware.
-          - { os: 'macos-latest', node: '22' }
+          # Pinned to macos-15: from the macOS 26.4 SDK on, libSystem's
+          # stub lists only arm64e-macos, and Zig 0.14.1 does not match
+          # it, so the build runner fails to link (undefined symbol:
+          # _abort, __availability_version_check). Fixed in Zig by PR
+          # #31673 (master, 2026-03-27). Return to macos-latest when
+          # zig/download.sh moves past that fix.
+          - { os: 'macos-15', node: '22' }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

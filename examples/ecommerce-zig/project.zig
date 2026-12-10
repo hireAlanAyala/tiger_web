@@ -27,11 +27,18 @@ pub const body_max = message.body_max;
 /// The shop's tables, created when a fresh database is opened.
 pub const schema: tiger_web.storage.Schema = .{
     .sql = @embedFile("storage/schema.sql"),
-    .version = 3,
-    // v3: collections can be deactivated, members removed.
+    .version = 4,
+    // v4: the columns the TypeScript example's workers write, so that
+    // the two shops keep one schema (`ci.zig` compares them byte for
+    // byte). The shop here does not use them. The v3 migration
+    // (collections deactivated, members removed) is in `sql` now.
     .migration =
-    \\ALTER TABLE collections ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
-    \\ALTER TABLE collection_members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
+    \\ALTER TABLE products ADD COLUMN image_status TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE products ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE products ADD COLUMN image_url TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE orders ADD COLUMN charge_id TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE orders ADD COLUMN email_status TEXT NOT NULL DEFAULT '';
     ,
 };
 

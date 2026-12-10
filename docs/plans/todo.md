@@ -733,12 +733,13 @@ Found 2026-12-09, putting the limits in (`docs/plans/limits.md`):
   `encode_response`, so its panic is no longer reached. Open: a page
   past its render buffer (65,152 bytes for a navigation, 65,536 for
   Datastar) still stops the server at the HTML writer's assertion.
-- [ ] **The CI example script stops before its freshness check** (run:
+- [x] **The CI example script stops before its freshness check** (run:
   the two files differ): `src/scripts/ci.zig` compares
   `examples/ecommerce-ts/schema.sql` with
   `examples/ecommerce-zig/storage/schema.sql` before it checks the
   generated files, and the TypeScript schema has six worker columns
-  the shop's lacks.
+  the shop's lacks. Fixed 2026-12-10: see "CI on the 2026-12-10 push"
+  below.
 - [ ] **`cli.zig` has no test** (read): no test block and no test
   binary, so the `.tigerweb` parser is tested only through
   `test-project`.
@@ -847,6 +848,45 @@ Found 2026-12-10, with the failure page (da17a4c,
   (`src/toolchain.zig`) had the same single source, so a new user's
   first build failed too. Done: both try the mirror, then ziglang.org,
   and check the same SHA-256 whichever answered.
+- [x] **CI on the 2026-12-10 push, once the compiler downloaded
+  (run 48514195400), failed for three more causes.**
+  - [x] `smoke`: tidy's "no large blobs" test reads the whole history
+    and refuses a shallow clone; the job checked out at depth 1. Done:
+    the checkout fetches the full history (TigerBeetle's
+    `fetch-depth: 2147483647`). No other job runs tidy. A developer's
+    clone is never shallow, so the gates cannot see this; the comment
+    in `ci.yml` says why the depth is there.
+  - [x] `clients` on macOS: `macos-latest` is now macOS 26 (Xcode
+    26.6). From the 26.4 SDK on, libSystem's stub lists only
+    arm64e-macos, and Zig 0.14.1 does not match it (fixed in Zig by PR
+    #31673, after 0.14.1), so the build runner fails to link
+    (`undefined symbol: _abort`). Done: the job is pinned to
+    `macos-15`; back to `macos-latest` when Zig is upgraded past the
+    fix. Not tested here (no Mac): the next push is the test.
+  - [x] `clients` on Linux: the two shops' schemas differed (bf4f105,
+    2026-12-05, added six worker columns to the TypeScript one only).
+    Done: the shop's `storage/schema.sql` is the TypeScript one's,
+    byte for byte, at schema version 4 with a migration adding the six
+    columns (the v3 migration, from v2, is dropped: one slot, as
+    `decision-database.md` has it). Nothing in the shop names a
+    column by position; it does not use the new ones.
+  - [x] The gates did not catch the schema. Done: the comparison moved
+    from `ci.zig`'s example section (after `npm install`) to
+    `ci -- smoke`, and the gates run `ci -- smoke`, a new
+    `ci -- scan` (the canonical scan with `--registry-check` and its
+    freshness check, now ordered after the scan), and `bench`. What CI
+    still runs beyond the gates is listed at the top of
+    `src/scripts/gates.sh`.
+- [ ] **`devhub` on main fails after 21 minutes: the coverage run of
+  the `wal_recovery` fuzzer passes the script's 10-minute limit**
+  (run 48514195400). Metrics ran and were uploaded (6 minutes);
+  coverage then ran every fuzzer under kcov at
+  `--events-max=100000`, and `kcov ... tiger-fuzz --events-max=100000
+  wal_recovery 92` was stopped by `shell.exec`'s default timeout
+  (`ExecTimeout`, `devhub.zig` `devhub_coverage`). The fuzzer was
+  added on 2026-12-05 and never ran in devhub before this push. Pages
+  was not deployed. Open: fewer events for that fuzzer under kcov, or
+  a longer limit for that call.
 
 ## Tickets
 

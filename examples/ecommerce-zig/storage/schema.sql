@@ -6,7 +6,11 @@ CREATE TABLE products (
     inventory INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
-    weight_grams INTEGER NOT NULL DEFAULT 0
+    weight_grams INTEGER NOT NULL DEFAULT 0,
+    -- Written by the process_image worker's handler.
+    image_status TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE collections (
@@ -28,7 +32,11 @@ CREATE TABLE orders (
     items_len INTEGER NOT NULL,
     status INTEGER NOT NULL DEFAULT 1,
     timeout_at INTEGER NOT NULL DEFAULT 0,
-    payment_ref TEXT NOT NULL DEFAULT ''
+    payment_ref TEXT NOT NULL DEFAULT '',
+    -- Written by the charge_payment and send_order_email workers' handlers.
+    payment_status TEXT NOT NULL DEFAULT '',
+    charge_id TEXT NOT NULL DEFAULT '',
+    email_status TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE order_items (
