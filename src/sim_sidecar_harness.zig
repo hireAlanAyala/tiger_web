@@ -15,6 +15,9 @@ const time_mod = @import("framework/time.zig");
 const init_time = time_mod.init_time;
 const auth = @import("framework/auth.zig");
 const SimIO = @import("sim_io.zig").SimIO;
+/// What a failure page says is known (`framework/failure_page.zig`):
+/// the tests assert it from the response (`SimIO.HttpResponse.failure`).
+pub const FailureOutcome = @import("framework/failure_page.zig").Outcome;
 const build_wire_frame = @import("sim_io.zig").build_wire_frame;
 const shm_layout = @import("framework/shm_layout.zig");
 const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
@@ -1132,8 +1135,8 @@ pub const TestHarness = struct {
         h.io.run_for_ns(10 * std.time.ns_per_ms);
     }
 
-    /// Run until HTTP response arrives. Tries both keep-alive and
-    /// close responses (503 uses Connection: close).
+    /// Run until HTTP response arrives. Tries both a response with a
+    /// length and one ended by the close (a Datastar answer).
     pub fn wait_response(h: *TestHarness) ?SimIO.HttpResponse {
         for (0..max_wait_ticks) |_| {
             h.tick_all();
@@ -1235,7 +1238,7 @@ pub const TestHarness = struct {
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try resp.expect_ok();
         h.sidecar.dispatch_worker_name = null;
         h.run_until(worker_in_flight);
         try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
@@ -1370,7 +1373,7 @@ pub const TestHarness = struct {
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try resp.expect_ok();
         h.sidecar.dispatch_worker_name = null;
 
         // The dispatch is recorded and the worker CALL goes out. The
@@ -1544,7 +1547,8 @@ pub const Declarations = struct {
 };
 
 /// The sim sidecar answers the next route_prefetch CALL with
-/// `declarations`: refused at the RESULT (503) with the warning that
+/// `declarations`: refused at the RESULT (the failure page, `.failed`:
+/// declarations over a limit or that do not parse) with the warning that
 /// names `mark_text`, the one CALL was route_prefetch, and the next
 /// request is served.
 pub fn expect_declarations_refused(
@@ -1558,7 +1562,7 @@ pub fn expect_declarations_refused(
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
 
@@ -1566,7 +1570,7 @@ pub fn expect_declarations_refused(
     h.prepare_next_request();
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    try next.expect_ok();
     h.prepare_next_request();
 }
 /// A handle answer built by a test, byte by byte, for the simulated
@@ -1695,7 +1699,7 @@ pub fn fill_pending_index(h: *TestHarness) !void {
     for (0..pending_max / 2) |_| {
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try resp.expect_ok();
         h.prepare_next_request();
     }
     h.sidecar.dispatch_worker_name = null;

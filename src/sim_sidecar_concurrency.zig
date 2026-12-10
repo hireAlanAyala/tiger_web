@@ -51,8 +51,8 @@ test "mutation turn: a second mutation's rows are not read while the first is in
 
     // The first one's answer is what lets the second go.
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expect(h.server.mutation_turn == null);
     try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
@@ -78,8 +78,8 @@ test "mutation turn: a read does not wait for a mutation in flight" {
     h.run_server_until(two_slots_handle_pending);
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     try std.testing.expect(h.server.mutation_turn == null);
 }
 
@@ -120,8 +120,8 @@ test "mutation turn: on two round trips the second mutation waits in its slot" {
     }
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     try std.testing.expectEqual(@as(u32, 4), h.sidecar.calls_processed);
     try std.testing.expect(h.server.mutation_turn == null);
 }
@@ -149,8 +149,8 @@ test "mutation turn: the sidecar closing answers the mutation in flight and the 
 
     h.sidecar.disconnect();
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try resps.a.expect_failure(.nothing_applied);
+    try resps.b.expect_failure(.nothing_applied);
     try std.testing.expect(h.server.mutation_turn == null);
     try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
 }
@@ -189,10 +189,10 @@ fn two_trip_mutation_waits_in_its_slot(h: *TestHarness, first_slot: u8) !void {
     try std.testing.expect(h.server.pipeline_slots[other_slot].stage == .execute_route_prefetch);
 }
 
-fn expect_both_unavailable(h: *TestHarness) !void {
+fn expect_both_nothing_applied(h: *TestHarness) !void {
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try resps.a.expect_failure(.nothing_applied);
+    try resps.b.expect_failure(.nothing_applied);
     try std.testing.expect(h.server.mutation_turn == null);
     try std.testing.expectEqual(@as(u32, 2), slots_in_stage(h, .idle));
 }
@@ -207,7 +207,7 @@ test "mutation turn: the sidecar closing answers a two-trip mutation waiting in 
 
     try two_trip_mutation_waits_in_its_slot(&h, 0);
     h.sidecar.disconnect();
-    try expect_both_unavailable(&h);
+    try expect_both_nothing_applied(&h);
 }
 
 test "mutation turn: the sidecar closing answers a two-trip mutation waiting in a lower slot" {
@@ -219,7 +219,7 @@ test "mutation turn: the sidecar closing answers a two-trip mutation waiting in 
 
     try two_trip_mutation_waits_in_its_slot(&h, 1);
     h.sidecar.disconnect();
-    try expect_both_unavailable(&h);
+    try expect_both_nothing_applied(&h);
 }
 
 test "mutation turn: the response timeout answers a two-trip mutation waiting in its slot" {
@@ -229,7 +229,7 @@ test "mutation turn: the response timeout answers a two-trip mutation waiting in
 
     try two_trip_mutation_waits_in_its_slot(&h, 0);
     h.run_server_until(TestHarness.sidecar_disconnected);
-    try expect_both_unavailable(&h);
+    try expect_both_nothing_applied(&h);
 }
 
 test "concurrent: the sidecar closing cancels every request in flight to it" {
@@ -246,8 +246,8 @@ test "concurrent: the sidecar closing cancels every request in flight to it" {
 
     h.sidecar.disconnect();
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try resps.a.expect_failure(.nothing_applied);
+    try resps.b.expect_failure(.nothing_applied);
     for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
         try std.testing.expect(slot.channel == null);
@@ -276,11 +276,11 @@ test "concurrent: the sidecar closing also answers a request queued behind it" {
 
     h.sidecar.disconnect();
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 503), resps.b.status_code);
+    try resps.a.expect_failure(.nothing_applied);
+    try resps.b.expect_failure(.nothing_applied);
     const resp_c = h.io.read_response(http_slot_c) orelse
         h.io.read_close_response(http_slot_c) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp_c.status_code);
+    try resp_c.expect_failure(.nothing_applied);
     try std.testing.expect(h.server.suspended_head == null);
     for (h.server.pipeline_slots) |*slot| {
         try std.testing.expect(slot.stage == .idle);
@@ -308,8 +308,8 @@ test "concurrent: two requests to two SHM slots, both succeed" {
     h.inject_post_b();
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
 }
 
 test "concurrent: slot recovery — one times out, other succeeds" {
@@ -331,13 +331,13 @@ test "concurrent: slot recovery — one times out, other succeeds" {
 
     // First request succeeds.
     const resp1 = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp1.status_code);
+    try resp1.expect_ok();
 
     // Second request also succeeds (same sidecar, different SHM entry).
     h.prepare_next_request();
     h.inject_post();
     const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
+    try resp2.expect_ok();
 }
 
 test "concurrent: two-slot mutations both succeed" {
@@ -357,8 +357,8 @@ test "concurrent: two-slot mutations both succeed" {
     h.inject_post_b();
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
 
     // handle_lock must be free after all requests complete.
     try std.testing.expectEqual(@as(?u8, null), h.server.handle_lock);
@@ -383,7 +383,7 @@ test "2-RT: a single request succeeds" {
     h.io.inject_post(TestHarness.http_slot, two_trips_path, body);
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     // The handler's page, after two CALLs: a 200 alone is also what
     // an unmapped request gets.
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
@@ -429,8 +429,8 @@ test "concurrent: throughput scales with slot count" {
         h.inject_post_b();
 
         const resps = h.wait_both_responses() orelse @panic("concurrent request failed");
-        if (resps.a.status_code == 200) completed += 1;
-        if (resps.b.status_code == 200) completed += 1;
+        if (resps.a.is_ok()) completed += 1;
+        if (resps.b.is_ok()) completed += 1;
     }
     const dual_ticks = h.server.tick_count - dual_start;
 
@@ -466,7 +466,7 @@ test "sidecar: response contains rendered HTML" {
     h.inject_post();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     // The SimSidecar renders "<div>sim</div>" for all operations.
     // Verify the HTML appears in the response body.
     try std.testing.expect(resp.body.len > 0);

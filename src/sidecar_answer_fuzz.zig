@@ -49,6 +49,7 @@ const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
 const App = @import("app.zig");
 const sim_io = @import("sim_io.zig");
+const FailureOutcome = @import("framework/failure_page.zig").Outcome;
 const SimIO = sim_io.SimIO;
 const Trace = @import("trace.zig");
 
@@ -173,8 +174,15 @@ fn route_operation(value: u16) bool {
 /// What the server must do with a RESULT, as its construction says.
 const Verdict = enum {
     accept,
+    /// Refused whole: over a limit or not readable. The same answer
+    /// would be refused again (the failure page, `.failed`).
     refuse,
-    /// Taken, and a write of it fails: rolled back, nothing kept (500).
+    /// Refused whole for what the server lacks now (room in the pending
+    /// index, a large response buffer), or the sidecar said it failed:
+    /// asking again can work (the failure page, `.nothing_applied`).
+    nothing_applied,
+    /// Taken, and a write of it fails: rolled back, nothing kept (the
+    /// failure page, `.failed`).
     fail,
     /// The handler's `route` declined: answered as a request no route
     /// matches.
@@ -427,7 +435,11 @@ const Expect = enum {
     /// The request waits for a RESULT that decides its response.
     pending,
     page,
+    /// The failure page, `.failed`: its answer was refused.
     refused,
+    /// The failure page, `.nothing_applied`.
+    nothing_applied,
+    /// The failure page, `.failed`: a write of its answer failed.
     failed,
     unmapped,
     /// A handle answer either way: its bytes are kept to account for
@@ -1019,7 +1031,11 @@ fn handle_render_answer(env: *Env, call: Call) void {
             answered.handle = record;
             data = env.answer[0..record.len];
         },
-        .failure, .unreadable => data = noise_make(env),
+        .failure => {
+            answered.verdict = .nothing_applied;
+            data = noise_make(env);
+        },
+        .unreadable => data = noise_make(env),
         .route_declined => {
             answered.verdict = if (seen.routed) .unmapped else .refuse;
             data = noise_make(env);
@@ -1047,7 +1063,11 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
             answered.route = record;
             data = env.answer[0..record.len];
         },
-        .failure, .rerouted, .unreadable => data = noise_make(env),
+        .failure => {
+            answered.verdict = .nothing_applied;
+            data = noise_make(env);
+        },
+        .rerouted, .unreadable => data = noise_make(env),
         .route_declined => {
             answered.verdict = .unmapped;
             data = noise_make(env);
@@ -1171,7 +1191,7 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     if (flag == .unreadable) {
         result_write_unreadable(env, call);
         env.stats.timeouts += 1;
-        request_expect(env, .refused);
+        request_expect(env, .nothing_applied);
         return;
     }
     const before = snapshot(env);
@@ -1233,7 +1253,7 @@ fn route_checked(
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
             env.request.saved_len = record.len;
         },
-        .fail, .unmapped => unreachable,
+        .nothing_applied, .fail, .unmapped => unreachable,
     }
 }
 
@@ -1275,9 +1295,14 @@ fn handle_checked(
             }
             request_expect(env, .page);
         },
-        .refuse, .unmapped => {
+        .refuse, .nothing_applied, .unmapped => {
             nothing_changed(before, after, entry);
-            request_expect(env, if (answered.verdict == .refuse) .refused else .unmapped);
+            request_expect(env, switch (answered.verdict) {
+                .refuse => .refused,
+                .nothing_applied => .nothing_applied,
+                .unmapped => .unmapped,
+                else => unreachable,
+            });
         },
         .fail => {
             assert(entry == null);
@@ -1405,7 +1430,7 @@ fn completion_checked(
             assert(after.pending + 1 == before.pending + record.dispatch_count);
             env.stats.completions_accepted += 1;
         },
-        .refuse, .unmapped => if (!dead) nothing_changed(before, after, entry),
+        .refuse, .nothing_applied, .unmapped => if (!dead) nothing_changed(before, after, entry),
         // A write of the completion failed: rolled back, and the
         // dispatch ends dead.
         .fail => assert(dead),
@@ -1441,15 +1466,20 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
         ),
         .page => {
             assert(response.status_code == 200);
+            assert(response.failure() == null);
             page_check(env, response.body, env.saved[0..request.saved_len]);
             env.stats.accepted += 1;
         },
         .refused => {
-            assert(response.status_code == 503);
+            failure_check(env, response, .failed);
+            env.stats.refused += 1;
+        },
+        .nothing_applied => {
+            failure_check(env, response, .nothing_applied);
             env.stats.refused += 1;
         },
         .failed => {
-            assert(response.status_code == 500);
+            failure_check(env, response, .failed);
             env.stats.failed += 1;
         },
         .unmapped => {
@@ -1461,11 +1491,24 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
         .either_route => {
             // Taken, the route result is followed by a handle_render
             // CALL, which sets another expectation; refused, or its
-            // queries failed.
-            assert(response.status_code == 503 or response.status_code == 500);
+            // queries failed: the same request fails the same way.
+            failure_check(env, response, .failed);
             env.stats.refused += 1;
         },
     }
+}
+
+/// The framework's failure page for `outcome`, answered 200, of the kind
+/// the request is: a whole document, or one event for Datastar.
+fn failure_check(
+    env: *const Env,
+    response: SimIO.HttpResponse,
+    outcome: FailureOutcome,
+) void {
+    assert(response.status_code == 200);
+    assert(response.failure() == outcome);
+    const event = "event: datastar-patch-elements\n";
+    assert(std.mem.startsWith(u8, response.body, event) == env.request.datastar);
 }
 
 /// The page the client was sent is the page the answer carried, every
@@ -1495,41 +1538,43 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
 fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
     const answer = env.saved[0..request.saved_len];
-    switch (response.status_code) {
-        503 => {
-            assert(request.either_entry_len == 0);
-            assert(request.either_changes_delta == 0);
-            assert(request.either_rows_delta == 0);
-            env.stats.refused += 1;
-        },
-        500 => {
-            assert(request.either_entry_len == 0);
-            assert(request.either_rows_delta == 0);
-            env.stats.failed += 1;
-        },
-        200 => {
-            const page_len = if (!request.datastar or response.body.len == 0)
-                response.body.len
-            else
-                response.body.len - datastar_event_head.len - datastar_event_tail.len;
-            assert(page_len <= answer.len);
-            const page = answer[answer.len - page_len ..];
-            page_check(env, response.body, page);
-            // What is not page: the header, then the log entry's body
-            // and the dispatch count between its two sections.
-            const status_len = std.mem.readInt(u16, answer[0..2], .big);
-            const header_len = 2 + @as(usize, status_len) + 2;
-            const middle = answer.len - page_len - header_len;
-            const body_len = if (request.either_entry_len == 0)
-                0
-            else
-                request.either_entry_len - @sizeOf(wal_mod.EntryHeader);
-            assert(middle == body_len + 1);
-            env.stats.either_accepted += 1;
-            env.stats.accepted += 1;
-        },
-        else => std.debug.panic("sidecar answer fuzz: status {d}", .{response.status_code}),
+    assert(response.status_code == 200);
+    if (response.failure()) |outcome| {
+        failure_check(env, response, outcome);
+        assert(request.either_entry_len == 0);
+        assert(request.either_rows_delta == 0);
+        switch (outcome) {
+            // Refused whole: nothing of it ran.
+            .nothing_applied => {
+                assert(request.either_changes_delta == 0);
+                env.stats.refused += 1;
+            },
+            // Refused whole, or taken and a write of it failed and was
+            // rolled back: the page cannot say which.
+            .failed => env.stats.failed += 1,
+            .saved_not_shown => unreachable,
+        }
+        return;
     }
+    const page_len = if (!request.datastar or response.body.len == 0)
+        response.body.len
+    else
+        response.body.len - datastar_event_head.len - datastar_event_tail.len;
+    assert(page_len <= answer.len);
+    const page = answer[answer.len - page_len ..];
+    page_check(env, response.body, page);
+    // What is not page: the header, then the log entry's body
+    // and the dispatch count between its two sections.
+    const status_len = std.mem.readInt(u16, answer[0..2], .big);
+    const header_len = 2 + @as(usize, status_len) + 2;
+    const middle = answer.len - page_len - header_len;
+    const body_len = if (request.either_entry_len == 0)
+        0
+    else
+        request.either_entry_len - @sizeOf(wal_mod.EntryHeader);
+    assert(middle == body_len + 1);
+    env.stats.either_accepted += 1;
+    env.stats.accepted += 1;
 }
 
 // =====================================================================
@@ -1682,10 +1727,10 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
     if (context.datastar) |datastar| {
         if (page_len > page_max(.large, datastar)) return .refuse;
     }
-    if (shape.dispatches > context.dispatch_room) return .refuse;
+    if (shape.dispatches > context.dispatch_room) return .nothing_applied;
     if (context.datastar) |datastar| {
         if (page_len > page_max(.connection, datastar) and context.pool_free == 0) {
-            return .refuse;
+            return .nothing_applied;
         }
     }
     if (shape.fails_index != null) return .fail;

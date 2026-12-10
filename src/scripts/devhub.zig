@@ -259,6 +259,7 @@ fn devhub_metrics(shell: *Shell, cli_args: CLIArgs) !void {
             .{ .name = "benchmark_latency_p99", .value = sla.p99, .unit = "ms" },
             .{ .name = "benchmark_latency_p100", .value = sla.p100, .unit = "ms" },
             .{ .name = "benchmark_errors", .value = sla.errors, .unit = "count" },
+            .{ .name = "benchmark_failure_pages", .value = sla.failure_pages, .unit = "count" },
             // Build signals + log-volume. Audit 2026-04-23 retrofit
             // (H.2). TB emits these; we dropped them at E ship time
             // and re-added under the "don't omit what TB has" bias.
@@ -347,6 +348,9 @@ const SlaMetrics = struct {
     p99: u64,
     p100: u64,
     errors: u64,
+    /// Answers that were the framework's failure page: every answer is
+    /// 200, so they are counted apart from the requests served.
+    failure_pages: u64,
     /// Count of newlines in the benchmark's stderr. Analog of TB's
     /// `replica log lines` (TB `devhub.zig:193`). Silent spikes here
     /// flag hot-path logging regressions — e.g., someone adds a
@@ -410,6 +414,7 @@ fn run_sla_benchmark(shell: *Shell) !SlaMetrics {
         .p99 = try get_measurement(bench_stdout, "benchmark_latency_p99", "ms"),
         .p100 = try get_measurement(bench_stdout, "benchmark_latency_p100", "ms"),
         .errors = try get_measurement(bench_stdout, "benchmark_errors", "count"),
+        .failure_pages = try get_measurement(bench_stdout, "benchmark_failure_pages", "count"),
         .log_lines = log_lines,
     };
 }

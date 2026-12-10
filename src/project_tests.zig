@@ -13,9 +13,10 @@
 //! operation set, which is how a server that only knew that set went
 //! unnoticed (`docs/internal/decision-project-compile.md`).
 //!
-//! The test drives processes and reads files. The one framework type it
-//! shares is the WAL entry header, so that the on-disk layout has a
-//! single definition.
+//! The test drives processes and reads files. The framework types it
+//! shares are the WAL entry header, so that the on-disk layout has a
+//! single definition, and the failure page's outcome, read from a page
+//! as any tool reads it (`failure_page.outcome_of`).
 //!
 //! Needs `node` and `npm` on PATH. The CLI is given the repository's
 //! own compiler (`TIGERWEB_ZIG`), so nothing is downloaded, and a cache
@@ -27,6 +28,7 @@ const assert = std.debug.assert;
 
 const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
+const failure_page = @import("framework/failure_page.zig");
 
 const cli_exe: []const u8 = @import("test_options").cli_exe;
 const zig_exe: []const u8 = @import("test_options").zig_exe;
@@ -491,7 +493,7 @@ test "scaffolded project: its own operations are executed and recorded" {
 
     // The project's read operation.
     const list_empty = try dev.request(.GET, "/", null);
-    try std.testing.expectEqual(std.http.Status.ok, list_empty.status);
+    try list_empty.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, list_empty.body, "No items yet") != null);
 
     // The project's write operation.
@@ -500,11 +502,11 @@ test "scaffolded project: its own operations are executed and recorded" {
         "/",
         "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
     );
-    try std.testing.expectEqual(std.http.Status.ok, created.status);
+    try created.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, created.body, "Created.") != null);
 
     const list_one = try dev.request(.GET, "/", null);
-    try std.testing.expectEqual(std.http.Status.ok, list_one.status);
+    try list_one.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, list_one.body, item_name) != null);
 
     // An operation that takes two round trips: the sidecar says which
@@ -516,7 +518,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     );
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .find_item") != null);
     const found = try dev.request(.GET, "/find?q=test-it", null);
-    try std.testing.expectEqual(std.http.Status.ok, found.status);
+    try found.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, found.body, "found=" ++ item_name) != null);
     // Its prefetch declares two queries. Both are read, each under
     // its name.
@@ -527,7 +529,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     // the same id and what the worker returned, and writes it.
     const stamp = "{\"id\":\"" ++ item_id ++ "\"}";
     const stamped = try dev.request(.POST, "/stamp", stamp);
-    try std.testing.expectEqual(std.http.Status.ok, stamped.status);
+    try stamped.expect_ok();
     try dev.wait_until_body(
         .GET,
         "/",
@@ -539,13 +541,13 @@ test "scaffolded project: its own operations are executed and recorded" {
     // it read as "no rows".
     const stamp_types = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"types\"}";
     const typed = try dev.request(.POST, "/stamp", stamp_types);
-    try std.testing.expectEqual(std.http.Status.ok, typed.status);
+    try typed.expect_ok();
     try dev.wait_until_body(.GET, "/", "types:2.5:1:query-threw:1:1.5:limit");
 
     // A worker that throws: its handler is told so, with no body.
     const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}";
     const refused = try dev.request(.POST, "/stamp", stamp_fail);
-    try std.testing.expectEqual(std.http.Status.ok, refused.status);
+    try refused.expect_ok();
     try dev.wait_until_body(.GET, "/", "failed:boolean:{}");
 
     // A handle that throws after it dispatched: the request fails and
@@ -553,9 +555,12 @@ test "scaffolded project: its own operations are executed and recorded" {
     // below, holds neither the request nor a completion for it).
     const stamp_throw = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}";
     const thrown = try dev.request(.POST, "/stamp", stamp_throw);
-    try std.testing.expectEqual(std.http.Status.service_unavailable, thrown.status);
-    // The client is told that it failed, and no more. Why is in the
-    // server's log, with the function and the operation that threw.
+    // A throw reaches the server as the sidecar's failure flag, which
+    // does not say whether the handler threw or the sidecar could not
+    // answer: the client is told only that nothing was applied. Why is
+    // in the server's log, with the function and the operation that
+    // threw.
+    try thrown.expect_failure(.nothing_applied);
     try std.testing.expect(std.mem.indexOf(u8, thrown.body, "handle failed") == null);
     try dev.wait_until_log_count(
         "sidecar failed: .request_stamp (handle_pending): " ++
@@ -571,7 +576,7 @@ test "scaffolded project: its own operations are executed and recorded" {
         "/big",
         "{\"id\":\"" ++ large_id ++ "\",\"size\":100000}",
     );
-    try std.testing.expectEqual(std.http.Status.ok, large.status);
+    try large.expect_ok();
     try std.testing.expectEqual(@as(usize, "<p></p>".len + 100_000), large.body.len);
     try std.testing.expect(std.mem.startsWith(u8, large.body, "<p>xxx"));
     try std.testing.expect(std.mem.endsWith(u8, large.body, "xxx</p>"));
@@ -586,19 +591,20 @@ test "scaffolded project: its own operations are executed and recorded" {
         "/big",
         "{\"id\":\"" ++ big_id ++ "\",\"size\":307200}",
     );
-    try std.testing.expectEqual(std.http.Status.service_unavailable, big.status);
+    // The SDK's refusal comes back as the same failure flag.
+    try big.expect_failure(.nothing_applied);
     try dev.wait_until_log_count(
         "[render] .big_page: the page is 307207 bytes; the most a response carries is 130688",
         1,
     );
     const list_after_big = try dev.request(.GET, "/", null);
-    try std.testing.expectEqual(std.http.Status.ok, list_after_big.status);
+    try list_after_big.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-100000") != null);
     try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-307200") == null);
 
     // A status only this project defines reaches its render.
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
-    try std.testing.expectEqual(std.http.Status.ok, archived.status);
+    try archived.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, archived.body, "status=archived") != null);
 
     dev.stop();
@@ -649,7 +655,7 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
             "{{\"id\":\"{x:0>32}\",\"name\":\"{s}\"}}",
             .{ index + 1, name },
         ));
-        try std.testing.expectEqual(std.http.Status.ok, created.status);
+        try created.expect_ok();
     }
 
     // One trip: the server reads both queries from the source and runs
@@ -662,7 +668,7 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_items") == null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_named") != null);
     const all = try dev.request(.GET, "/count", null);
-    try std.testing.expectEqual(std.http.Status.ok, all.status);
+    try all.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, all.body, "all first=apple count=6<") != null);
 
     // The same pattern with `by`: the first operation's `route`
@@ -670,7 +676,7 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
     // queries, and the server runs them (two trips). One row, many
     // rows, one row: each under its own name.
     const named = try dev.request(.GET, "/count?by=ap", null);
-    try std.testing.expectEqual(std.http.Status.ok, named.status);
+    try named.expect_ok();
     try std.testing.expect(
         std.mem.indexOf(u8, named.body, "named lowest=apple names=apple,apricot n=2<") != null,
     );
@@ -708,13 +714,13 @@ test "scaffolded project: a value of 60,000 bytes is written and read back whole
 
     const long_id = "0123456789abcdef0123456789abc0de";
     const stored = try dev.request(.POST, "/long", "{\"id\":\"" ++ long_id ++ "\",\"size\":60000}");
-    if (stored.status != .ok) dev.log_print();
-    try std.testing.expectEqual(std.http.Status.ok, stored.status);
+    if (stored.status != .ok or stored.failure() != null) dev.log_print();
+    try stored.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, stored.body, "Stored.") != null);
 
     const read = try dev.request(.GET, "/long/" ++ long_id, null);
-    if (read.status != .ok) dev.log_print();
-    try std.testing.expectEqual(std.http.Status.ok, read.status);
+    if (read.status != .ok or read.failure() != null) dev.log_print();
+    try read.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, read.body, "length=60000 whole=true<") != null);
 }
 
@@ -802,7 +808,7 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         try dev.wait_until_log_count("invalid HTTP request", 1);
 
         const short = try dev.request(.POST, "/echo", "{\"text\":\"abc\"}");
-        try std.testing.expectEqual(std.http.Status.ok, short.status);
+        try short.expect_ok();
         try std.testing.expect(std.mem.indexOf(u8, short.body, "<p>echoed=3</p>") != null);
     }
 
@@ -817,8 +823,8 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
 
         try dev.wait_until_serving();
         const long = try dev.request(.POST, "/echo", body);
-        if (long.status != .ok) dev.log_print();
-        try std.testing.expectEqual(std.http.Status.ok, long.status);
+        if (long.status != .ok or long.failure() != null) dev.log_print();
+        try long.expect_ok();
         try std.testing.expect(std.mem.indexOf(u8, long.body, echoed) != null);
     }
 }
@@ -878,6 +884,7 @@ fn prefetch_request(allocator: std.mem.Allocator, port: u16, path: []const u8) !
         .response_storage = .{ .dynamic = &body },
     });
     if (result.status != .ok) return error.NotOk;
+    if (failure_page.outcome_of(body.items) != null) return error.FailurePage;
     return body.items;
 }
 
@@ -904,7 +911,7 @@ test "example shop: workers charge an order, send its email and make a product's
     const product = "{\"id\":\"" ++ product_id ++
         "\",\"name\":\"Widget\",\"price_cents\":250,\"inventory\":5}";
     const created = try dev.request(.POST, "/products", product);
-    try std.testing.expectEqual(std.http.Status.ok, created.status);
+    try created.expect_ok();
 
     // create_order dispatches charge_payment. The worker reads the
     // order, "charges" it, and its handler marks the order paid with
@@ -912,7 +919,7 @@ test "example shop: workers charge an order, send its email and make a product's
     const order = "{\"id\":\"" ++ order_id ++
         "\",\"items\":[{\"product_id\":\"" ++ product_id ++ "\",\"quantity\":2}]}";
     const ordered = try dev.request(.POST, "/orders", order);
-    try std.testing.expectEqual(std.http.Status.ok, ordered.status);
+    try ordered.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, ordered.body, "Order created") != null);
     const order_path = "/orders/" ++ order_id;
     try dev.wait_until_body(.GET, order_path, "payment: paid (ch_" ++ order_id[0..12] ++ ")");
@@ -924,7 +931,7 @@ test "example shop: workers charge an order, send its email and make a product's
         order_path ++ "/complete",
         "{\"result\":\"confirmed\",\"email\":\"buyer@example.com\"}",
     );
-    try std.testing.expectEqual(std.http.Status.ok, completed.status);
+    try completed.expect_ok();
     try dev.wait_until_body(.GET, order_path, "email: sent");
 
     // update_product dispatches process_image when it is given an
@@ -937,7 +944,7 @@ test "example shop: workers charge an order, send its email and make a product's
         "{\"name\":\"Widget\",\"price_cents\":250,\"inventory\":3,\"version\":2," ++
             "\"image_url\":\"https://example.com/widget.png\"}",
     );
-    try std.testing.expectEqual(std.http.Status.ok, updated.status);
+    try updated.expect_ok();
     try dev.wait_until_body(
         .GET,
         product_path,
@@ -1045,11 +1052,11 @@ test "scaffolded project: a sidecar restart reruns a running worker, not a finis
         "/",
         "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
     );
-    try std.testing.expectEqual(std.http.Status.ok, created.status);
+    try created.expect_ok();
 
     // One worker runs and finishes.
     const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
-    try std.testing.expectEqual(std.http.Status.ok, stamped.status);
+    try stamped.expect_ok();
     try dev.wait_until_body(.GET, "/", "-stamped&quot;}");
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
 
@@ -1059,7 +1066,7 @@ test "scaffolded project: a sidecar restart reruns a running worker, not a finis
     const slow_done = "}-stamped&quot;}";
     const slow = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"slow\"}";
     const slow_response = try dev.request(.POST, "/stamp", slow);
-    try std.testing.expectEqual(std.http.Status.ok, slow_response.status);
+    try slow_response.expect_ok();
     try worker_runs_wait(shell, dir, "slow", 1);
 
     // A third runs beside it and finishes, without a query: its slot
@@ -1071,10 +1078,10 @@ test "scaffolded project: a sidecar restart reruns a running worker, not a finis
         "/",
         "{\"id\":\"" ++ other_id ++ "\",\"name\":\"other\"}",
     );
-    try std.testing.expectEqual(std.http.Status.ok, other.status);
+    try other.expect_ok();
     const failing = "{\"id\":\"" ++ other_id ++ "\",\"mode\":\"fail\"}";
     const failing_response = try dev.request(.POST, "/stamp", failing);
-    try std.testing.expectEqual(std.http.Status.ok, failing_response.status);
+    try failing_response.expect_ok();
     try dev.wait_until_body(.GET, "/", "failed:");
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
 
@@ -1356,6 +1363,26 @@ fn toolchain_cache(shell: *Shell) ![]const u8 {
 const Response = struct {
     status: std.http.Status,
     body: []const u8,
+
+    /// The outcome when this is the framework's failure page, null for
+    /// a handler's page. Every answer is 200: the page says which.
+    fn failure(response: Response) ?failure_page.Outcome {
+        return failure_page.outcome_of(response.body);
+    }
+
+    /// A handler's page, not the framework's failure page.
+    fn expect_ok(response: Response) !void {
+        try std.testing.expectEqual(std.http.Status.ok, response.status);
+        try std.testing.expectEqual(@as(?failure_page.Outcome, null), response.failure());
+    }
+
+    /// The framework's failure page for `outcome`, as a navigation gets
+    /// it.
+    fn expect_failure(response: Response, outcome: failure_page.Outcome) !void {
+        try std.testing.expectEqual(std.http.Status.ok, response.status);
+        try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), response.failure());
+        try std.testing.expect(std.mem.startsWith(u8, response.body, "<!DOCTYPE html>"));
+    }
 };
 
 /// The project being served, by a process started in its directory:
@@ -1520,13 +1547,14 @@ const ProjectServer = struct {
         return error.ProjectServerNeverListened;
     }
 
-    /// The server answers 503 until a sidecar has paired with it.
+    /// The server answers the failure page (nothing applied) until a
+    /// sidecar has paired with it.
     fn wait_until_serving(dev: *const ProjectServer) !void {
         var status_last: ?std.http.Status = null;
         for (0..ready_poll_count_max) |_| {
             if (dev.request(.GET, "/", null)) |response| {
                 status_last = response.status;
-                if (response.status == .ok) return;
+                if (response.status == .ok and response.failure() == null) return;
             } else |_| {}
             std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
         }
@@ -1535,7 +1563,8 @@ const ProjectServer = struct {
         return error.ProjectNeverServed;
     }
 
-    /// A reload takes the sidecar away for a moment (503) and a rebuild
+    /// A reload takes the sidecar away for a moment (the failure page,
+    /// nothing applied) and a rebuild
     /// takes the server away (connection refused): poll until the
     /// request is answered 200 with `expected` in its body.
     fn wait_until_body(
@@ -1549,7 +1578,7 @@ const ProjectServer = struct {
         for (0..ready_poll_count_max) |_| {
             if (dev.request(method, path, null)) |response| {
                 status_last = response.status;
-                if (response.status == .ok and
+                if (response.status == .ok and response.failure() == null and
                     std.mem.indexOf(u8, response.body, expected) != null) return;
             } else |_| {}
             std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);

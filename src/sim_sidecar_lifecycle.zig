@@ -107,10 +107,10 @@ test "sidecar: basic request-response" {
     h.inject_post();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
-test "sidecar: down at startup → 503" {
+test "sidecar: down at startup → nothing applied" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -122,10 +122,26 @@ test "sidecar: down at startup → 503" {
     h.inject_post();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
 }
 
-test "sidecar: disconnect mid-request → 503" {
+test "sidecar: down at startup, a Datastar request gets the failure as an event" {
+    // Answered before any slot exists: the kind of request is known
+    // from the request itself, set where it is first parsed.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try std.testing.expect(!h.server.sidecar_any_ready());
+
+    h.connect_http();
+    h.inject_post_datastar();
+
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_failure_datastar(.nothing_applied);
+}
+
+test "sidecar: disconnect mid-request → nothing applied" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -141,9 +157,9 @@ test "sidecar: disconnect mid-request → 503" {
     h.sidecar.disconnect();
     h.run_server_until(TestHarness.sidecar_disconnected);
 
-    // Server should return 503 (pipeline was reset).
+    // The failure page, nothing applied (the pipeline was reset).
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
 }
 
 test "sidecar: reconnect after disconnect → 200" {
@@ -157,7 +173,7 @@ test "sidecar: reconnect after disconnect → 200" {
     // First request succeeds.
     h.inject_post();
     const resp1 = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp1.status_code);
+    try resp1.expect_ok();
 
     // Disconnect sidecar.
     h.sidecar.disconnect();
@@ -171,7 +187,7 @@ test "sidecar: reconnect after disconnect → 200" {
     h.prepare_next_request();
     h.inject_post();
     const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
+    try resp2.expect_ok();
 }
 
 test "sidecar restart: a new process does not run a request that was already answered" {
@@ -188,7 +204,7 @@ test "sidecar restart: a new process does not run a request that was already ans
 
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
 
     h.sidecar.disconnect();
@@ -203,7 +219,7 @@ test "sidecar restart: a new process does not run a request that was already ans
         h.prepare_next_request();
         h.inject_post();
         const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+        try resp_next.expect_ok();
     }
     try std.testing.expectEqual(
         @as(u32, 1 + constants.pipeline_slots_max + 1),
@@ -212,8 +228,8 @@ test "sidecar restart: a new process does not run a request that was already ans
 }
 
 test "sidecar restart: a request cancelled when its sidecar died is withdrawn" {
-    // The sidecar dies with a CALL unanswered. The client gets its
-    // 503. The CALL must not be left for the next process to run, and
+    // The sidecar dies with a CALL unanswered. The client is told
+    // nothing was applied. The CALL must not be left for the next process to run, and
     // the slot must be usable again.
     var h: TestHarness = undefined;
     try h.init();
@@ -231,7 +247,7 @@ test "sidecar restart: a request cancelled when its sidecar died is withdrawn" {
     h.sidecar.disconnect();
     h.run_server_until(TestHarness.sidecar_disconnected);
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
 
     h.sidecar.restart_as_new_process();
     h.connect_sidecar();
@@ -242,7 +258,7 @@ test "sidecar restart: a request cancelled when its sidecar died is withdrawn" {
         h.prepare_next_request();
         h.inject_post();
         const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+        try resp_next.expect_ok();
     }
 }
 
@@ -260,7 +276,7 @@ test "sidecar: a RESULT written into a free slot does not stop the slot being us
 
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 
     const region = h.server.shm_bus.region.?;
     for (&region.slots) |*shm_slot| {
@@ -274,7 +290,7 @@ test "sidecar: a RESULT written into a free slot does not stop the slot being us
         h.prepare_next_request();
         h.inject_post();
         const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+        try resp_next.expect_ok();
     }
 }
 
@@ -323,11 +339,11 @@ test "sidecar: a RESULT for another request is ignored and the right one still s
     // The sidecar now answers the CALL itself.
     h.sidecar.enabled = true;
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
 }
 
-test "sidecar: multiple requests during disconnect → all 503" {
+test "sidecar: multiple requests during disconnect → all nothing applied" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -335,19 +351,19 @@ test "sidecar: multiple requests during disconnect → all 503" {
     // Don't connect sidecar.
     h.connect_http();
 
-    // First request → 503.
+    // First request → nothing applied.
     h.inject_post();
     const resp1 = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp1.status_code);
+    try resp1.expect_failure(.nothing_applied);
 
-    // Second request → 503 (reconnect because Connection: close).
+    // Second request → nothing applied (reconnect because Connection: close).
     h.prepare_next_request();
     h.inject_post();
     const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp2.status_code);
+    try resp2.expect_failure(.nothing_applied);
 }
 
-test "sidecar: connect then disconnect before READY → 503" {
+test "sidecar: connect then disconnect before READY → nothing applied" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -364,10 +380,10 @@ test "sidecar: connect then disconnect before READY → 503" {
     h.connect_http();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
 }
 
-test "sidecar: READY from a different operation registry is refused → 503" {
+test "sidecar: READY from a different operation registry is refused → nothing applied" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -388,11 +404,11 @@ test "sidecar: READY from a different operation registry is refused → 503" {
     h.connect_http();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
 }
 
-test "sidecar: READY from a sidecar of the previous protocol version is refused → 503" {
+test "sidecar: READY from a sidecar of the previous protocol version is refused → nothing applied" {
     // Version 9 lowered `queries_max` and added `declarations_max`: a
     // sidecar of version 8 would declare what the server refuses.
     var h: TestHarness = undefined;
@@ -412,7 +428,7 @@ test "sidecar: READY from a sidecar of the previous protocol version is refused 
     h.connect_http();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
 }
 
@@ -437,8 +453,8 @@ test "sidecar: a read operation that returns a write is refused" {
     try mark.expect_hit();
 
     // The handler's page is not served as if the write had happened,
-    // and no page is made up in its place.
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    // and no page is made up in its place: the answer is refused.
+    try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
 
     // The write was not applied: the row is still there, so inserting
@@ -459,7 +475,7 @@ test "sidecar: normal request completes before sidecar disconnect is possible" {
     h.inject_post();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     if (std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null) {
         std.debug.print("DEBUG body: '{s}'\n", .{resp.body[0..@min(resp.body.len, 200)]});
         return error.TestUnexpectedResult;
@@ -499,11 +515,11 @@ test "sidecar: bad CRC in SHM → response ignored, request times out" {
     // Eventually the timeout fires and terminates the sidecar.
     h.run_server_until(TestHarness.sidecar_disconnected);
 
-    // Next request gets 503.
+    // Next request: nothing applied.
     h.prepare_next_request();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
 }
 
 // =====================================================================
@@ -618,8 +634,8 @@ test "concurrent: one sidecar has two requests in flight at once" {
     try std.testing.expect(h.server.pipeline_slots[1].channel.? == channel);
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
 }
 
@@ -628,7 +644,7 @@ test "sidecar: handle RESULT payload preserved through pipeline" {
     // flows correctly through handler_execute → pipeline response.
     // The SimSidecar returns status="ok", session_action=none, 0 writes.
     // If the RESULT parsing is wrong, the status would be garbage and
-    // the response would either be a 503 or contain wrong content.
+    // the response would either be the failure page or contain wrong content.
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -642,15 +658,16 @@ test "sidecar: handle RESULT payload preserved through pipeline" {
         h.prepare_next_request();
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try resp.expect_ok();
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
     }
 }
 
-test "sidecar: crash mid-RESULT — CRC mismatch yields 503, no corruption" {
+test "sidecar: crash mid-RESULT — CRC mismatch yields nothing applied, no corruption" {
     // Simulates sidecar writing partial/corrupted RESULT to SHM.
     // The server must detect the CRC mismatch, NOT deliver corrupted
-    // data to the HTTP client, and eventually return 503 via timeout.
+    // data to the HTTP client, and eventually answer the failure page
+    // (nothing applied) via timeout.
     //
     // This is the safety proof: "it is far better to stop operating
     // than to continue operating in an incorrect state."
@@ -666,7 +683,7 @@ test "sidecar: crash mid-RESULT — CRC mismatch yields 503, no corruption" {
     h.inject_post();
     {
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try resp.expect_ok();
     }
 
     // Second: inject a request, then write corrupted RESULT.
@@ -707,32 +724,33 @@ test "sidecar: crash mid-RESULT — CRC mismatch yields 503, no corruption" {
     const early_resp = h.io.read_response(TestHarness.http_slot);
     const early_close = h.io.read_close_response(TestHarness.http_slot);
     if (early_resp) |resp| {
-        // If we got a response, it MUST be a 503 (never 200 with garbage).
-        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
-        return; // test passes — 503 is correct
+        // If we got a response, it MUST be the failure page (never garbage).
+        try resp.expect_failure(.nothing_applied);
+        return; // test passes — the failure page is correct
     }
     if (early_close) |resp| {
-        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+        try resp.expect_failure(.nothing_applied);
         return; // test passes
     }
 
     // No response yet — disconnect sidecar to trigger sidecar_on_close.
     // This is the normal recovery path: sidecar dies (Unix socket EOF),
-    // server cleans up all pending entries with 503.
+    // server answers all pending entries with the failure page.
     h.sidecar.disconnect();
     for (0..50) |_| {
         h.server.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
     }
 
-    // NOW we should get a 503.
+    // NOW we should get the failure page.
     const final_resp = h.io.read_close_response(TestHarness.http_slot) orelse
         h.io.read_response(TestHarness.http_slot) orelse
         return error.TestUnexpectedResult;
 
-    try std.testing.expectEqual(@as(u16, 503), final_resp.status_code);
-    // Assert: no garbage in body (it's the framework's 503 message, not corrupted RESULT).
-    try std.testing.expect(final_resp.body.len < 200); // framework 503 is short
+    try final_resp.expect_failure(.nothing_applied);
+    // Assert: no garbage in body (it's the framework's failure page,
+    // not the corrupted RESULT).
+    try std.testing.expect(std.mem.indexOfScalar(u8, final_resp.body, 0xDE) == null);
 }
 
 test "sidecar: liveness — normal request completes within bounded ticks" {
@@ -761,12 +779,12 @@ test "sidecar: liveness — normal request completes within bounded ticks" {
     while (ticks < liveness_budget) : (ticks += 1) {
         h.tick_all();
         if (h.io.read_response(TestHarness.http_slot)) |resp| {
-            try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+            try resp.expect_ok();
             // LIVENESS PROVED: response arrived within budget.
             return;
         }
         if (h.io.read_close_response(TestHarness.http_slot)) |resp| {
-            try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+            try resp.expect_ok();
             return;
         }
     }
@@ -782,10 +800,11 @@ test "sidecar: startup race — HTTP arrives same tick as READY" {
     //
     // The server must either:
     // (a) Process READY first → dispatch request normally → 200
-    // (b) Process request first → sidecar not ready → suspend (NOT 503)
+    // (b) Process request first → sidecar not ready → suspend (NOT the
+    //     failure page)
     //     → then on next tick, sidecar is ready → resume → 200
     //
-    // Must NEVER: return 503 for a request that arrives while READY
+    // Must NEVER: answer the failure page for a request that arrives while READY
     // is in-flight. The sidecar IS connected — just hasn't been
     // acknowledged yet.
     var h: TestHarness = undefined;
@@ -804,18 +823,19 @@ test "sidecar: startup race — HTTP arrives same tick as READY" {
     h.sidecar.inject_ready();
     h.inject_post();
 
-    // Step 4: Run until we get a response. Must be 200 (not 503).
+    // Step 4: Run until we get a response. Must be the handler's page.
     // The server may need multiple ticks to process READY then dispatch.
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
 
-    // ASSERT: never 503 when sidecar is connected and READY is in-flight.
-    // If we get 503 here, the production race condition is confirmed.
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    // ASSERT: never the failure page when sidecar is connected and READY
+    // is in-flight. If we get one here, the production race condition
+    // is confirmed.
+    try resp.expect_ok();
 }
 
 test "sidecar: HTTP before READY → suspend then succeed" {
     // Even more adversarial: HTTP arrives BEFORE READY is sent.
-    // Server should suspend (not 503) because sidecar IS connected
+    // Server should suspend (not answer the failure page) because sidecar IS connected
     // on the Unix socket — it just hasn't sent READY yet.
     //
     // After READY arrives, the suspended request should be resumed.
@@ -836,33 +856,34 @@ test "sidecar: HTTP before READY → suspend then succeed" {
         h.server.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
     }
-    // Should NOT have a response yet (suspended, not 503'd).
+    // Should NOT have a response yet (suspended, not answered).
     const early_resp = h.io.read_response(TestHarness.http_slot);
     const early_close = h.io.read_close_response(TestHarness.http_slot);
 
     if (early_resp) |resp| {
-        // If we got a response, it should be 503 (sidecar not ready).
-        // This is the CURRENT behavior. Ideally it would suspend and
-        // succeed after READY arrives, but 503 is acceptable here
+        // If we got a response, it should be the failure page, nothing
+        // applied (sidecar not ready). This is the CURRENT behavior.
+        // Ideally it would suspend and succeed after READY arrives, but
+        // the failure page is acceptable here
         // because the sidecar hasn't sent READY — it's genuinely not ready.
-        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+        try resp.expect_failure(.nothing_applied);
         // Now send READY, inject another request — that one must succeed.
         h.sidecar.inject_ready();
         h.run_until(TestHarness.sidecar_connected);
         h.prepare_next_request();
         h.inject_post();
         const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
+        try resp2.expect_ok();
         return;
     }
     if (early_close) |resp| {
-        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+        try resp.expect_failure(.nothing_applied);
         h.sidecar.inject_ready();
         h.run_until(TestHarness.sidecar_connected);
         h.prepare_next_request();
         h.inject_post();
         const resp2 = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp2.status_code);
+        try resp2.expect_ok();
         return;
     }
 
@@ -870,17 +891,17 @@ test "sidecar: HTTP before READY → suspend then succeed" {
     h.sidecar.inject_ready();
     // Tick until response arrives — should now succeed.
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
-test "sidecar: try_dispatch during handshake window suspends (not 503)" {
+test "sidecar: try_dispatch during handshake window suspends (not the failure page)" {
     // Deterministic regression for the race where:
     //   - Sidecar Unix socket has been accepted (Connection.state == .connected)
     //   - READY frame has NOT yet been processed
     //     (server.sidecar_channels[0].ready == false)
     //   - An HTTP request arrives and reaches try_dispatch.
     //
-    // Pre-fix, try_dispatch returned 503 because sidecar_any_ready()
+    // Pre-fix, try_dispatch answered at once because sidecar_any_ready()
     // conflated "Unix accepted but handshake pending" with "sidecar
     // genuinely unavailable." Post-fix, server.sidecar_any_connection_in_handshake()
     // distinguishes the two, and the dispatch path suspends instead.
@@ -907,7 +928,7 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
     h.inject_post();
 
     // Tick until try_dispatch has decided one way or the other —
-    // either the response has appeared (bug case: 503 emitted) or
+    // either the response has appeared (bug case: failure page) or
     // the connection has landed on the suspended queue (fix case).
     // `suspended_head` is private-by-convention but Zig allows field
     // access across files; reading it here is the cleanest way to
@@ -923,7 +944,7 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
     }.check;
     h.run_until(dispatched);
 
-    // Invariant: dispatch decision was "suspend", not "503". A
+    // Invariant: dispatch decision was "suspend", not "answer". A
     // response here means the fix is reverted.
     if (h.io.read_response(TestHarness.http_slot)) |resp| {
         std.debug.panic(
@@ -943,7 +964,7 @@ test "sidecar: try_dispatch during handshake window suspends (not 503)" {
     // and succeed with 200.
     h.sidecar.inject_ready();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
 // TB-audit Finding 3 follow-up:
@@ -987,7 +1008,7 @@ test "worker: dispatch → worker RESULT → completion commits and releases the
     // Liveness: the server still serves requests afterwards.
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
 test "request: a second sidecar process takes its share of the requests" {
@@ -1013,8 +1034,8 @@ test "request: a second sidecar process takes its share of the requests" {
     h.sidecar.enabled = true;
     h.sidecar_b.enabled = true;
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar_b.calls_processed);
     try std.testing.expect(h.request_slots_unowned());
@@ -1051,7 +1072,7 @@ test "sidecar: the response timeout closes the process that does not answer, not
     // slot 0 and goes to the process with fewer requests: connection 1's.
     h.sidecar.enabled = true;
     const first = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), first.status_code);
+    try first.expect_ok();
     h.prepare_next_request();
     h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
     h.run_server_until(two_slots_handle_pending);
@@ -1061,8 +1082,8 @@ test "sidecar: the response timeout closes the process that does not answer, not
     // Connection 0's process answers the request it held back.
     h.sidecar.last_seen_server_seq[1] = held_seq - 1;
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_failure(.nothing_applied);
+    try resps.b.expect_ok();
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(u32, 0), h.sidecar_b.calls_processed);
     try std.testing.expect(h.server.sidecar_bus.connections[0].state == .connected);
@@ -1109,8 +1130,8 @@ test "sidecar: a mutation that waited behind a stuck one is timed from its own C
     run_server_ticks(&h, 50);
     h.sidecar_b.enabled = true;
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 503), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_failure(.nothing_applied);
+    try resps.b.expect_ok();
     try std.testing.expect(h.server.sidecar_bus.connections[0].state == .closed);
     try std.testing.expect(h.server.sidecar_bus.connections[1].state == .connected);
     try std.testing.expect(h.server.sidecar_channels[1].ready);

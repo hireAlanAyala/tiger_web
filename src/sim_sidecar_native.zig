@@ -20,6 +20,7 @@ const native_project = @import("project");
 const native_script = sidecar_harness.native_script;
 const native_path = sidecar_harness.native_path;
 const TestHarness = sidecar_harness.TestHarness;
+const FailureOutcome = sidecar_harness.FailureOutcome;
 const fill_pending_index = sidecar_harness.fill_pending_index;
 
 // =====================================================================
@@ -67,7 +68,7 @@ test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes
 
     const op_before = h.wal.?.op;
     const resp = try native_request(&h);
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>cancelled</div>") != null);
     try std.testing.expect(native_row_committed(&h));
 
@@ -115,7 +116,7 @@ test "native worker: the server dies at the COMMIT of a Zig handle; its worker n
     h.connect_sidecar();
     h.connect_http();
     const committed = try native_request(&h);
-    try std.testing.expectEqual(@as(u16, 200), committed.status_code);
+    try committed.expect_ok();
     h.run_until(TestHarness.worker_in_flight);
     const op_committed = h.wal.?.op - 1;
 
@@ -147,15 +148,16 @@ test "native worker: the server dies at the COMMIT of a Zig handle; its worker n
     }
 }
 
-/// A request to the native handle that must be refused whole: no row,
-/// no entry, no dispatch, and the next request served.
-fn native_refused(h: *TestHarness, mark_text: []const u8, status_code: u16) !void {
+/// A request to the native handle that must be refused whole, answered
+/// with the failure page for `outcome`: no row, no entry, no dispatch,
+/// and the next request served.
+fn native_refused(h: *TestHarness, mark_text: []const u8, outcome: FailureOutcome) !void {
     const op_before = h.wal.?.op;
     const pending_before = h.server.pending_index.len;
     const mark = marks.check(mark_text);
     const resp = try native_request(h);
     try mark.expect_hit();
-    try std.testing.expectEqual(status_code, resp.status_code);
+    try resp.expect_failure(outcome);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "cancelled") == null);
     try std.testing.expect(!native_row_committed(h));
     try std.testing.expectEqual(op_before, h.wal.?.op);
@@ -165,7 +167,7 @@ fn native_refused(h: *TestHarness, mark_text: []const u8, status_code: u16) !voi
     h.prepare_next_request();
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try resp_next.expect_ok();
     h.prepare_next_request();
 }
 
@@ -179,11 +181,11 @@ test "native worker: one dispatch too many fails the request; at the limit all r
     h.connect_http();
 
     native_script.dispatch_count = constants.dispatches_per_handle_max + 1;
-    try native_refused(&h, "a handle dispatches at most", 500);
+    try native_refused(&h, "a handle dispatches at most", .failed);
 
     native_script.dispatch_count = constants.dispatches_per_handle_max;
     const resp = try native_request(&h);
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(native_row_committed(&h));
     try std.testing.expectEqual(
         @as(usize, constants.dispatches_per_handle_max),
@@ -213,11 +215,11 @@ test "native worker: a body past the limit fails the request; at the limit it is
     // {"text":"..."}: 11 bytes around the text.
     const text_max = tiger_web.worker.body_max - 11;
     native_script.body_text_len = text_max + 1;
-    try native_refused(&h, "bytes of JSON", 500);
+    try native_refused(&h, "bytes of JSON", .failed);
 
     native_script.body_text_len = text_max;
     const resp = try native_request(&h);
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     try std.testing.expectEqual(
         @as(usize, constants.worker_args_max),
@@ -246,8 +248,8 @@ test "native worker: a dispatch there is no room for is refused before it is log
     const mark = marks.check("handle refused: no room");
     const resp = try native_request(&h);
     try mark.expect_hit();
-    // As from a sidecar's handle: try again later.
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    // As from a sidecar's handle: nothing applied, try again later.
+    try resp.expect_failure(.nothing_applied);
     try std.testing.expect(!native_row_committed(&h));
     try std.testing.expectEqual(wal_op_full, h.wal.?.op);
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
@@ -272,7 +274,7 @@ test "native worker: a marker the database refuses fails the request, and nothin
     const mark = marks.check("log marker: write refused");
     const resp = try native_request(&h);
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expect(!native_row_committed(&h));
     try std.testing.expectEqual(op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
@@ -285,7 +287,7 @@ test "native worker: a marker the database refuses fails the request, and nothin
     h.storage.script_execute("DROP TRIGGER refuse;");
     h.prepare_next_request();
     const resp_next = try native_request(&h);
-    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try resp_next.expect_ok();
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     h.run_until(TestHarness.worker_in_flight);
     h.complete_worker(.success, "{}");
@@ -308,7 +310,7 @@ test "native worker: when the log cannot be written, a Zig handle's dispatch sti
     const mark = marks.check("the server keeps running without its log");
     const resp = try native_request(&h);
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(h.wal.?.disabled);
     try std.testing.expect(native_row_committed(&h));
 
@@ -366,7 +368,7 @@ fn native_row_name_len(h: *TestHarness) ?i64 {
 fn native_applied(h: *TestHarness, name_len: usize, dispatch_count: u8) !void {
     const op_before = h.wal.?.op;
     const resp = try native_request(h);
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqual(@as(?i64, @intCast(name_len)), native_row_name_len(h));
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
     try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
@@ -388,7 +390,7 @@ test "native writes: the 22nd write fails the request; at the limit all are appl
     // The row and 21 updates of it.
     const updates = [_]usize{1} ** protocol.writes_max;
     native_script.update_text_lens = &updates;
-    try native_refused(&h, "a handle makes at most {d} writes", 500);
+    try native_refused(&h, "a handle makes at most {d} writes", .failed);
 
     native_script.update_text_lens = updates[0 .. protocol.writes_max - 1];
     try native_applied(&h, 1, 0);
@@ -406,7 +408,7 @@ test "native writes: a text parameter past 65,535 bytes fails the request; at it
 
     const over = [_]usize{protocol.cell_value_max + 1};
     native_script.update_text_lens = &over;
-    try native_refused(&h, "a text or blob parameter of {d} bytes", 500);
+    try native_refused(&h, "a text or blob parameter of {d} bytes", .failed);
 
     const at = [_]usize{protocol.cell_value_max};
     native_script.update_text_lens = &at;
@@ -437,7 +439,7 @@ test "native writes: writes past a log entry's body fail the request; at it, app
     var updates: [4]usize = undefined;
     native_script.update_text_lens =
         native_updates_sized(&updates, NativeWriteView.writes_size_max + 1);
-    try native_refused(&h, "the writes come to {d} bytes", 500);
+    try native_refused(&h, "the writes come to {d} bytes", .failed);
 
     native_script.update_text_lens =
         native_updates_sized(&updates, NativeWriteView.writes_size_max);
@@ -457,8 +459,89 @@ test "native writes: writes that fit alone but not with the dispatches fail the 
     const writes_with_dispatch = NativeWriteView.writes_size_max - native_dispatch_size;
     var updates: [4]usize = undefined;
     native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch + 1);
-    try native_refused(&h, "bytes) come to {d} bytes", 500);
+    try native_refused(&h, "bytes) come to {d} bytes", .failed);
 
     native_script.update_text_lens = native_updates_sized(&updates, writes_with_dispatch);
     try native_applied(&h, updates[3], 1);
+}
+
+test "native page: a Datastar page over the response's limit says the writes were saved" {
+    // A native render for a Datastar request is made in a scratch
+    // buffer longer than the event a connection's buffer carries. A page
+    // between the two is made after the mutation's commit: the writes
+    // stand, and the client is told so, with no page made up for it.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+    const page_max = @import("framework/http_response.zig").page_max(.connection, true);
+
+    // At the limit: the page, whole, in one event.
+    native_script.render_len = page_max;
+    const op_at = h.wal.?.op;
+    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    const resp_at = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_at.expect_ok();
+    const elements = "data: elements ";
+    const page_start = (std.mem.indexOf(u8, resp_at.body, elements) orelse
+        return error.TestUnexpectedResult) + elements.len;
+    try std.testing.expectEqual(page_start + page_max + "\n\n".len, resp_at.body.len);
+    try std.testing.expectEqual(page_max, std.mem.count(u8, resp_at.body[page_start..], "p"));
+    try std.testing.expectEqual(op_at + 1, h.wal.?.op);
+    h.prepare_next_request();
+
+    // One byte over.
+    native_script.render_len = page_max + 1;
+    const op_before = h.wal.?.op;
+    const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
+    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    const resp_over = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp_over.expect_failure_datastar(.saved_not_shown);
+    try std.testing.expect(std.mem.indexOf(u8, resp_over.body, "ppp") == null);
+    try std.testing.expect(native_row_committed(&h));
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    h.prepare_next_request();
+
+    // The server goes on serving.
+    native_script.render_len = 0;
+    const resp_next = try native_request(&h);
+    try resp_next.expect_ok();
+}
+
+test "native page: a mutation that changed nothing, its page over the limit, has failed" {
+    // A mutation's handle may return and write nothing, as a refusal
+    // does. Its commit keeps no write and no dispatch: the page may
+    // not say that changes were saved. Nothing was changed, and the
+    // same request makes the same page.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+    native_script.write_row = false;
+    const page_max = @import("framework/http_response.zig").page_max(.connection, true);
+
+    native_script.render_len = page_max + 1;
+    const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
+    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp.expect_failure_datastar(.failed);
+    try std.testing.expect(!native_row_committed(&h));
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    h.prepare_next_request();
+
+    // The server goes on serving.
+    native_script.render_len = 0;
+    const resp_next = try native_request(&h);
+    try resp_next.expect_ok();
 }

@@ -2,15 +2,21 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 
+/// The status line and the headers every SSE answer carries, without
+/// the blank line that ends them: a Set-Cookie header may follow. Public
+/// for the framework's failure page (`failure_page.zig`), which answers
+/// a Datastar request with the same headers.
+pub const status_and_headers = "HTTP/1.1 200 OK\r\n" ++
+    "Content-Type: text/event-stream\r\n" ++
+    "Cache-Control: no-cache\r\n" ++
+    "Connection: close\r\n";
+
 /// SSE response headers — Content-Type: text/event-stream, Connection: close.
 /// Optionally includes a Set-Cookie header.
 pub fn encode_headers(buf: []u8, set_cookie_header: ?[]const u8) usize {
     var pos: usize = 0;
 
-    const status_line = "HTTP/1.1 200 OK\r\n" ++
-        "Content-Type: text/event-stream\r\n" ++
-        "Cache-Control: no-cache\r\n" ++
-        "Connection: close\r\n";
+    const status_line = status_and_headers;
     stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_line.len], status_line);
     pos += status_line.len;
 
@@ -142,11 +148,7 @@ pub const signal_event_overhead = ("event: datastar-patch-signals\n" ++
     "data: signals " ++
     "\n\n").len;
 
-pub const headers_max = ("HTTP/1.1 200 OK\r\n" ++
-    "Content-Type: text/event-stream\r\n" ++
-    "Cache-Control: no-cache\r\n" ++
-    "Connection: close\r\n" ++
-    "\r\n").len + 256; // room for Set-Cookie
+pub const headers_max = (status_and_headers ++ "\r\n").len + 256; // room for Set-Cookie
 
 // =====================================================================
 // Tests

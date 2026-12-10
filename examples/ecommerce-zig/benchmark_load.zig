@@ -67,6 +67,13 @@
 //! (connect, send, recv, parse) terminates bounded — one error
 //! recorded, no reconnect, the connection drops out of the active
 //! set. Failures surface as `errors = N count` in output.
+//!
+//! **Failure pages are not successes.** Every answer the server gives
+//! is 200; when it could not carry a request out, the page is the
+//! framework's failure page (`failure_page.zig`), told apart by its
+//! marker. Each is counted on its own (`benchmark_failure_pages`), kept
+//! out of the throughput and the latency histogram, and ends its
+//! connection, which the server closes after one.
 
 const std = @import("std");
 const posix = std.posix;
@@ -80,6 +87,7 @@ const BoundedArrayType = stdx.BoundedArrayType;
 const tiger_web = @import("host").tiger_web;
 const framework_io = tiger_web.io;
 const IO = framework_io.IO;
+const failure_page = tiger_web.failure_page;
 
 const BenchmarkArgs = tiger_web.main.BenchmarkArgs;
 const message = @import("message.zig");
@@ -260,6 +268,7 @@ pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
             .state = .connecting,
             .remaining = requests_per_client,
             .errors = 0,
+            .failure_pages = 0,
             .write_len = 0,
             .write_offset = 0,
             .read_len = 0,
@@ -291,15 +300,21 @@ pub fn run(gpa: std.mem.Allocator, cli: BenchmarkArgs) !void {
     var total_hist = [_]u64{0} ** histogram_buckets;
     var total_samples: u64 = 0;
     var total_errors: u64 = 0;
+    var total_failure_pages: u64 = 0;
     for (clients, histograms) |*client, *hist| {
         for (hist, 0..) |count, bucket| {
             total_hist[bucket] += count;
             total_samples += count;
         }
         total_errors += client.errors;
+        total_failure_pages += client.failure_pages;
     }
 
-    report(cli, elapsed_ns, total_samples, total_errors, &total_hist);
+    report(cli, elapsed_ns, .{
+        .samples = total_samples,
+        .errors = total_errors,
+        .failure_pages = total_failure_pages,
+    }, &total_hist);
 }
 
 // --- `--ops` parser ---
@@ -422,6 +437,8 @@ const Client = struct {
     state: State,
     remaining: u32,
     errors: u64,
+    /// Answers that were the framework's failure page.
+    failure_pages: u64,
 
     // Write path.
     write_buf: [write_buf_size]u8,
@@ -552,6 +569,14 @@ fn on_recv(ctx_raw: *anyopaque, result: i32) void {
             assert(status >= 100);
             assert(status < 600);
 
+            const body = client.read_buf[body_start..body_end];
+            if (status == 200 and failure_page.outcome_of(body) != null) {
+                // Not a success, and the server closes the connection
+                // after it: this client ends here.
+                client.failure_pages += 1;
+                terminate(client, .failed);
+                return;
+            }
             const is_success = status >= 200 and status < 300;
             if (is_success) {
                 const duration_ns: u64 = client.runner.timer.read() - client.request_start_ns;
@@ -749,11 +774,18 @@ fn probe_server(port: u16) !void {
 
 // --- Output ---
 
+/// What the clients counted, summed.
+const Totals = struct {
+    /// Answers that were a handler's page: the histogram's samples.
+    samples: u64,
+    errors: u64,
+    failure_pages: u64,
+};
+
 fn report(
     cli: BenchmarkArgs,
     elapsed_ns: u64,
-    samples: u64,
-    errors: u64,
+    totals: Totals,
     histogram: *const [histogram_buckets]u64,
 ) void {
     assert(elapsed_ns > 0);
@@ -761,16 +793,24 @@ fn report(
 
     const stdout = std.io.getStdOut().writer();
 
-    // Transplanted shape from TB `benchmark_load.zig:556-572`.
-    const rate: u64 = @divTrunc(samples * std.time.ns_per_s, elapsed_ns);
+    // Transplanted shape from TB `benchmark_load.zig:556-572`, with one
+    // line of ours: the failure pages, which are not requests served.
+    const rate: u64 = @divTrunc(totals.samples * std.time.ns_per_s, elapsed_ns);
     stdout.print(
         \\benchmark_connections = {d} count
         \\benchmark_requests = {d} count
         \\benchmark_errors = {d} count
+        \\benchmark_failure_pages = {d} count
         \\benchmark_throughput = {d} req/s
         \\closed_loop = 1 count
         \\
-    , .{ cli.connections, samples, errors, rate }) catch return;
+    , .{
+        cli.connections,
+        totals.samples,
+        totals.errors,
+        totals.failure_pages,
+        rate,
+    }) catch return;
 
     print_percentiles_histogram(stdout, "benchmark_latency", histogram);
 

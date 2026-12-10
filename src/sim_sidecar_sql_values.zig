@@ -43,9 +43,10 @@ fn sql_over_limit(buf: *[protocol.sql_max + 1]u8) []const u8 {
 }
 
 /// A two-trip prefetch declares `sql`, with no parameters: the request
-/// fails (500, the existing failure of a prefetch), with the warning
-/// that names `mark_text`; the handler is never called, the turn is
-/// given back, and the next request is served.
+/// fails (the failure page, `.failed`: the existing failure of a
+/// prefetch), with the warning that names `mark_text`; the handler is
+/// never called, the turn is given back, and the next request is
+/// served.
 fn expect_declaration_fails(h: *TestHarness, sql: []const u8, mark_text: []const u8) !void {
     const calls_before = h.sidecar.calls_processed;
     h.sidecar.route_query_sql = sql;
@@ -53,7 +54,7 @@ fn expect_declaration_fails(h: *TestHarness, sql: []const u8, mark_text: []const
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
     // The one CALL was route_prefetch; no handle_render followed.
     try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
@@ -63,7 +64,7 @@ fn expect_declaration_fails(h: *TestHarness, sql: []const u8, mark_text: []const
     h.prepare_next_request();
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    try next.expect_ok();
     h.prepare_next_request();
 }
 
@@ -108,9 +109,9 @@ test "2-RT: a declaration whose SQL is empty or over sql_max is refused" {
 
 /// A handle answer of two writes: a row of `login_codes`, then `sql`
 /// with these text parameters. The second fails as a write the
-/// database refused: the request fails (500) with the warning that
-/// names `mark_text`, the first write is rolled back, and the next
-/// request is served.
+/// database refused: the request fails (the failure page, `.failed`)
+/// with the warning that names `mark_text`, the first write is rolled
+/// back, and the next request is served.
 fn expect_second_write_fails(
     h: *TestHarness,
     sql: []const u8,
@@ -132,7 +133,7 @@ fn expect_second_write_fails(
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
     try std.testing.expectEqual(rows_before, rows_count(h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
@@ -141,7 +142,7 @@ fn expect_second_write_fails(
     h.prepare_next_request();
     h.inject_post();
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    try next.expect_ok();
     h.prepare_next_request();
 }
 
@@ -250,7 +251,7 @@ test "worker: a query whose SQL cannot be run as given is answered as a failed q
     h.prepare_next_request();
     h.inject_post();
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    try next.expect_ok();
 }
 
 // =====================================================================
@@ -308,7 +309,7 @@ test "values: one of 65,535 bytes a handle answer wrote reaches a two-trip prefe
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
     const written = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), written.status_code);
+    try written.expect_ok();
     try expect_rows_inserted(&h, &code_lens);
     h.sidecar.handle_result_data = null;
     h.prepare_next_request();
@@ -317,7 +318,7 @@ test "values: one of 65,535 bytes a handle answer wrote reaches a two-trip prefe
     h.sidecar.rows_seen = null;
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const read = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), read.status_code);
+    try read.expect_ok();
     try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
 
     // Every byte, as written.
@@ -349,7 +350,7 @@ test "values: a value read over the limit fails a two-trip prefetch; the next is
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
     const written = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), written.status_code);
+    try written.expect_ok();
     h.sidecar.handle_result_data = null;
     h.prepare_next_request();
     const sql_concat = "SELECT group_concat(code) AS codes FROM login_codes";
@@ -394,9 +395,10 @@ test "values: columns the row format cannot carry fail a two-trip prefetch" {
 
 /// The sim sidecar answers the next route_prefetch CALL with
 /// `declarations`, which are taken and fail when they run: the request
-/// fails (500) with the warning that names `mark_text`, no
-/// handle_render CALL follows (no rows of the queries that ran are
-/// sent), the turn is given back, and the next request is served.
+/// fails (the failure page, `.failed`) with the warning that names
+/// `mark_text`, no handle_render CALL follows (no rows of the queries
+/// that ran are sent), the turn is given back, and the next request is
+/// served.
 fn expect_declarations_fail(
     h: *TestHarness,
     declarations: []const u8,
@@ -408,7 +410,7 @@ fn expect_declarations_fail(
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
 
@@ -416,7 +418,7 @@ fn expect_declarations_fail(
     h.prepare_next_request();
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), next.status_code);
+    try next.expect_ok();
     h.prepare_next_request();
 }
 
@@ -432,7 +434,7 @@ fn expect_one_trip_fails(h: *TestHarness, mark_text: []const u8) !void {
     h.io.inject_get(TestHarness.http_slot, "/products");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqual(calls_before + 2, h.sidecar.calls_processed);
     try std.testing.expect(h.sidecar.route_seen == null);
     try std.testing.expectEqual(@as(?u8, 0), h.sidecar.row_sets_seen);
@@ -453,7 +455,7 @@ test "values: a value at the limit reaches a one-trip CALL whole; over it, no ro
     h.sidecar.rows_seen = null;
     h.io.inject_get(TestHarness.http_slot, "/products");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(h.sidecar.route_seen != null);
     try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
     const rows = h.sidecar.rows_seen.?;

@@ -151,7 +151,7 @@ test "deterministic replay — same seed same result" {
         io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Widget\",\"price_cents\":100}");
         const create_resp = run_until_response(&server, &io, 0, 500) orelse
             return error.TestUnexpectedResult;
-        try std.testing.expectEqual(create_resp.status_code, 200);
+        try create_resp.expect_ok();
         clear_and_reconnect(&io, &server, 0);
 
         io.inject_get(0, "/products/" ++ test_uuid1);
@@ -196,13 +196,13 @@ test "pipelining — back-to-back requests on one connection" {
     io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"PipeWidget\",\"price_cents\":100}");
     const create_resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(create_resp.status_code, 200);
+    try create_resp.expect_ok();
     clear_and_reconnect(&io, &server, 0);
 
     io.inject_get(0, "/products/" ++ test_uuid1);
     const get_resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(get_resp.status_code, 200);
+    try get_resp.expect_ok();
     try std.testing.expect(body_contains(get_resp.body, "PipeWidget"));
 }
 
@@ -237,7 +237,7 @@ test "connection drops and reconnects — state machine survives" {
     io.inject_post(0, "/products", "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Survivor\",\"price_cents\":100}");
     const create_resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(create_resp.status_code, 200);
+    try create_resp.expect_ok();
     io.clear_response(0);
 
     // Drop the connection.
@@ -252,7 +252,7 @@ test "connection drops and reconnects — state machine survives" {
     io.inject_get(1, "/products/" ++ test_uuid1);
     const get_resp = run_until_response(&server, &io, 1, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(get_resp.status_code, 200);
+    try get_resp.expect_ok();
     try std.testing.expect(body_contains(get_resp.body, "Survivor"));
 }
 
@@ -562,7 +562,7 @@ test "request body: the shop's limit is the default, 4,096 bytes" {
         if (body_len == http.body_max) {
             const resp = run_until_response(&server, &io, 0, 500) orelse
                 return error.TestUnexpectedResult;
-            try std.testing.expectEqual(resp.status_code, 200);
+            try resp.expect_ok();
             try mark.expect_not_hit();
         } else {
             run_ticks(&server, &io, 100);
@@ -646,7 +646,7 @@ test "first request without cookie gets identity + Set-Cookie" {
     io.inject_bytes(0, "GET / HTTP/1.1\r\n\r\n");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp.status_code, 200);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "<!DOCTYPE html>"));
     // Response headers should include Set-Cookie with tiger_id.
     const full = io.clients[0].recv_buf[0..io.clients[0].recv_len];
@@ -684,7 +684,7 @@ test "request with valid cookie — no Set-Cookie header" {
     io.inject_get(0, "/");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp.status_code, 200);
+    try resp.expect_ok();
     const full = io.clients[0].recv_buf[0..io.clients[0].recv_len];
     assert(std.mem.indexOf(u8, full, "Set-Cookie:") == null);
 }
@@ -781,7 +781,7 @@ test "storage busy fault — prefetch retries next tick then succeeds" {
     App.fault_busy_ratio = PRNG.Ratio.zero();
     const resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp.status_code, 200);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Widget"));
 }
 
@@ -829,7 +829,7 @@ test "storage err fault — renders dashboard page" {
     App.fault_busy_ratio = PRNG.Ratio.zero();
     const resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp.status_code, 200);
+    try resp.expect_ok();
 }
 
 test "concurrent connections — busy client deferred, ready client served" {
@@ -882,11 +882,11 @@ test "concurrent connections — busy client deferred, ready client served" {
     App.fault_busy_ratio = PRNG.Ratio.zero();
 
     const resp0 = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp0.status_code, 200);
+    try resp0.expect_ok();
     try std.testing.expect(body_contains(resp0.body, "Widget"));
 
     const resp1 = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp1.status_code, 200);
+    try resp1.expect_ok();
     try std.testing.expect(body_contains(resp1.body, "Widget"));
 }
 
@@ -933,11 +933,11 @@ test "interleaved writes — update and delete same entity across connections" {
     // Both should succeed — the product exists when each is prefetched.
     const update_resp = run_until_response(&server, &io, 0, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(update_resp.status_code, 200);
+    try update_resp.expect_ok();
 
     const delete_resp = run_until_response(&server, &io, 1, 500) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(delete_resp.status_code, 200);
+    try delete_resp.expect_ok();
 
     // Check final state: whichever ran last determines the outcome.
     clear_and_reconnect(&io, &server, 0);
@@ -1007,7 +1007,7 @@ test "two-phase order — create on client 0, complete on client 1" {
         "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":5}]}",
     );
     const create_resp = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(create_resp.status_code, 200);
+    try create_resp.expect_ok();
     try std.testing.expect(body_contains(create_resp.body, "Pending"));
     clear_and_reconnect(&io, &server, 0);
 
@@ -1018,14 +1018,14 @@ test "two-phase order — create on client 0, complete on client 1" {
         "{\"result\":\"confirmed\"}",
     );
     const complete_resp = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(complete_resp.status_code, 200);
+    try complete_resp.expect_ok();
     try std.testing.expect(body_contains(complete_resp.body, "Confirmed"));
     io.clear_response(1);
 
     // Verify inventory stayed decremented (confirmed = keep reservation).
     io.inject_get(0, "/products/" ++ test_product_uuid ++ "/inventory");
     const inv_resp = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(inv_resp.status_code, 200);
+    try inv_resp.expect_ok();
     try std.testing.expect(body_contains(inv_resp.body, "inventory: 45"));
 }
 
@@ -1080,7 +1080,7 @@ test "two-phase order — failed completion restores inventory" {
         "{\"result\":\"failed\"}",
     );
     const resp = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp.status_code, 200);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Failed"));
     io.clear_response(1);
 
@@ -1144,7 +1144,7 @@ test "two-phase order — completion after timeout expires" {
         "{\"result\":\"confirmed\"}",
     );
     const resp = run_until_close_response(&server, &io, 1, 2000) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp.status_code, 200);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Order Expired"));
     io.clear_response(1);
 
@@ -1205,7 +1205,7 @@ test "two-phase order — idempotent same-result retry" {
         "{\"result\":\"confirmed\"}",
     );
     const resp1 = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp1.status_code, 200);
+    try resp1.expect_ok();
     clear_and_reconnect(&io, &server, 1);
 
     // Same-result retry is idempotent — returns OK (worker crash recovery).
@@ -1215,7 +1215,7 @@ test "two-phase order — idempotent same-result retry" {
         "{\"result\":\"confirmed\"}",
     );
     const resp2 = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(resp2.status_code, 200);
+    try resp2.expect_ok();
     io.clear_response(1);
 
     // Inventory unchanged by idempotent retry.
@@ -1271,7 +1271,7 @@ test "two-phase order — poll pending then complete (worker pattern)" {
     // Worker polls GET /orders — should see the pending order.
     io.inject_get(1, "/orders");
     const list_resp = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(list_resp.status_code, 200);
+    try list_resp.expect_ok();
     try std.testing.expect(body_contains(list_resp.body, "Pending"));
     assert(body_contains(list_resp.body, test_order_uuid));
     clear_and_reconnect(&io, &server, 1);
@@ -1288,7 +1288,7 @@ test "two-phase order — poll pending then complete (worker pattern)" {
     // Worker polls again — order should now be confirmed, not pending.
     io.inject_get(1, "/orders");
     const list_resp2 = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(list_resp2.status_code, 200);
+    try list_resp2.expect_ok();
     try std.testing.expect(body_contains(list_resp2.body, "Confirmed"));
 }
 
@@ -1344,7 +1344,7 @@ test "cancel order — client cancels, worker completion rejected" {
     // Client cancels.
     io.inject_post(0, "/orders/" ++ test_order_uuid ++ "/cancel", "");
     const cancel_resp = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(cancel_resp.status_code, 200);
+    try cancel_resp.expect_ok();
     try std.testing.expect(body_contains(cancel_resp.body, "Order cancelled"));
     clear_and_reconnect(&io, &server, 0);
 
@@ -1355,7 +1355,7 @@ test "cancel order — client cancels, worker completion rejected" {
         "{\"result\":\"confirmed\"}",
     );
     const complete_resp = run_until_close_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(complete_resp.status_code, 200);
+    try complete_resp.expect_ok();
     try std.testing.expect(body_contains(complete_resp.body, "Order is not pending"));
     io.clear_response(1);
 
@@ -1421,7 +1421,7 @@ test "cancel order — cancel already confirmed is rejected" {
     // Client tries to cancel — too late (order not pending, error in SSE fragment).
     io.inject_post_datastar(0, "/orders/" ++ test_order_uuid ++ "/cancel", "");
     const cancel_resp = run_until_close_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(cancel_resp.status_code, 200);
+    try cancel_resp.expect_ok();
     try std.testing.expect(body_contains(cancel_resp.body, "Order is not pending"));
     clear_and_reconnect(&io, &server, 0);
 
@@ -2280,7 +2280,7 @@ test "search_products — empty database returns no matches" {
     io.inject_get(0, "/products?q=widget");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
 test "search_products — finds matching product by name" {
@@ -2317,7 +2317,7 @@ test "search_products — finds matching product by name" {
     io.inject_get(0, "/products?q=Searchable");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Searchable Widget"));
 }
 
@@ -2351,7 +2351,7 @@ test "list_collections — empty database returns 200" {
     io.inject_get(0, "/collections");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
 test "list_collections — created collection appears in list" {
@@ -2388,7 +2388,7 @@ test "list_collections — created collection appears in list" {
     io.inject_get(0, "/collections");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Featured"));
 }
 
@@ -2424,7 +2424,7 @@ test "get_collection — missing renders not-found body (always-200)" {
         return error.TestUnexpectedResult;
     // Framework convention is always-200; the missing case renders the
     // not-found body string (see decision-always-200.md).
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Collection not found"));
 }
 
@@ -2462,7 +2462,7 @@ test "get_collection — happy path returns 200 with collection name" {
     io.inject_get(0, "/collections/" ++ test_uuid_c1);
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Spring Lineup"));
 }
 
@@ -2496,7 +2496,7 @@ test "list_orders — empty database returns 200" {
     io.inject_get(0, "/orders");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 }
 
 test "page_load_login — GET /login returns 200 with form" {
@@ -2529,7 +2529,7 @@ test "page_load_login — GET /login returns 200 with form" {
     io.inject_get(0, "/login");
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Send Login Code"));
 }
 
@@ -2577,7 +2577,7 @@ test "add_collection_member — product added appears in collection" {
     io.inject_post(0, "/collections/" ++ test_uuid_c1 ++ "/products/" ++ test_uuid_p1, "");
     const add_resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), add_resp.status_code);
+    try add_resp.expect_ok();
 }
 
 test "PRNG fuzz — full stack seed 1" {

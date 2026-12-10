@@ -12,6 +12,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const http = @import("framework/http.zig");
+const failure_page = @import("framework/failure_page.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const PRNG = @import("stdx").PRNG;
@@ -370,17 +371,54 @@ pub const SimIO = struct {
             return std.mem.indexOf(u8, self.body, "<div class=\"error\">") != null;
         }
 
+        /// The outcome when this is the framework's failure page
+        /// (`failure_page.zig`), null for any other page.
+        pub fn failure(self: HttpResponse) ?failure_page.Outcome {
+            return failure_page.outcome_of(self.body);
+        }
+
         /// Whether the operation succeeded — works for both HTTP and SSE.
-        /// HTTP: status 200. SSE follow-up: status 200 and no error fragment.
+        /// Status 200 is every answer: a handler's page, not the
+        /// framework's failure page, and no error fragment.
         pub fn is_ok(self: HttpResponse) bool {
-            return self.status_code == 200 and !self.sse_has_error();
+            return self.status_code == 200 and self.failure() == null and
+                !self.sse_has_error();
+        }
+
+        /// A handler's page, not the framework's failure page.
+        pub fn expect_ok(self: HttpResponse) !void {
+            try std.testing.expectEqual(@as(u16, 200), self.status_code);
+            try std.testing.expectEqual(@as(?failure_page.Outcome, null), self.failure());
+        }
+
+        /// The framework's failure page for `outcome`, answered 200, as
+        /// a navigation gets it: a whole document.
+        pub fn expect_failure(self: HttpResponse, outcome: failure_page.Outcome) !void {
+            try std.testing.expectEqual(@as(u16, 200), self.status_code);
+            try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), self.failure());
+            try std.testing.expect(std.mem.startsWith(u8, self.body, "<!DOCTYPE html>"));
+        }
+
+        /// The framework's failure page for `outcome`, answered 200, as
+        /// a Datastar request gets it: one event that appends a notice.
+        pub fn expect_failure_datastar(
+            self: HttpResponse,
+            outcome: failure_page.Outcome,
+        ) !void {
+            try std.testing.expectEqual(@as(u16, 200), self.status_code);
+            try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), self.failure());
+            try std.testing.expect(std.mem.startsWith(
+                u8,
+                self.body,
+                "event: datastar-patch-elements\ndata: selector body\ndata: mode append\n",
+            ));
         }
     };
 
     /// Read an HTTP response with Content-Length (keep-alive).
-    /// For Connection: close responses (e.g., 503), use
-    /// read_close_response instead — it waits for server_closed.
-    /// Sidecar sim tests use both: 200 is keep-alive, 503 is close.
+    /// For Connection: close responses without a length (a Datastar
+    /// answer), use read_close_response instead — it waits for
+    /// server_closed. Sidecar sim tests use both.
     pub fn read_response(self: *SimIO, client_index: usize) ?HttpResponse {
         assert(client_index < max_clients);
         const client = &self.clients[client_index];
@@ -420,7 +458,7 @@ pub const SimIO = struct {
 
     /// Read a Connection: close response. Waits until the server
     /// has closed the fd (server_closed = true), then returns the
-    /// full body. Used for 503 and SSE responses.
+    /// full body. Used for SSE responses, the failure page's included.
     pub fn read_close_response(self: *SimIO, client_index: usize) ?HttpResponse {
         assert(client_index < max_clients);
         const client = &self.clients[client_index];

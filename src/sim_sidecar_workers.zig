@@ -45,7 +45,7 @@ test "worker: a dispatch that names no worker is refused with the whole request"
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
         try mark.expect_hit();
 
-        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+        try resp.expect_failure(.failed);
         try std.testing.expectEqual(wal_op_before, h.wal.?.op);
         try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
         // The write was not applied: its row can still be inserted.
@@ -60,7 +60,7 @@ test "worker: a dispatch that names no worker is refused with the whole request"
     // The turn was given back: the next mutation is served.
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try resp_next.expect_ok();
 }
 
 test "worker: a handle that fails dispatches nothing, whatever its RESULT carries" {
@@ -89,7 +89,9 @@ test "worker: a handle that fails dispatches nothing, whatever its RESULT carrie
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    // The failure flag cannot say whether the handler threw or the
+    // sidecar could not answer: nothing applied is all that is known.
+    try resp.expect_failure(.nothing_applied);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "INSERT") == null);
     try std.testing.expectEqual(wal_op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
@@ -140,7 +142,7 @@ test "worker: when the log cannot be written, every dispatch still runs, under i
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try resp.expect_ok();
         h.sidecar.dispatch_worker_name = null;
     }
     try mark.expect_hit();
@@ -296,7 +298,7 @@ test "worker: a marker the database refuses fails the request, and nothing is di
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expect(resp.status_code != 200);
+    try resp.expect_failure(.failed);
     h.sidecar.dispatch_worker_name = null;
     try std.testing.expectEqual(op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
@@ -321,7 +323,7 @@ test "worker: a dispatch recovered from the log completes in the worker's own ha
     h.sidecar.dispatch_worker_name = worker_name;
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     h.run_until(TestHarness.worker_in_flight);
     const live = h.server.pending_index.entries[0];
     try std.testing.expectEqual(@intFromEnum(worker_operation), live.operation);
@@ -445,7 +447,7 @@ test "worker: two dispatches from one handler both run and both complete" {
     h.sidecar.dispatch_worker_name_second = worker_name_second;
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     h.sidecar.dispatch_worker_name = null;
     h.sidecar.dispatch_worker_name_second = null;
     const wal_op_dispatched = h.wal.?.op;
@@ -526,7 +528,7 @@ test "worker: a dispatch there is no room for is refused before it is logged" {
     h.sidecar.dispatch_worker_name = null;
     h.sidecar.write_sql = null;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.nothing_applied);
     try std.testing.expectEqual(wal_op_full, h.wal.?.op);
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
     try std.testing.expect(h.storage.execute(row, .{}));
@@ -583,7 +585,7 @@ test "mutation turn: a worker completion waits for the mutation in flight, then 
     h.sidecar.dispatch_worker_name = worker_name;
     h.inject_post();
     const dispatched = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), dispatched.status_code);
+    try dispatched.expect_ok();
     h.sidecar.dispatch_worker_name = null;
     h.run_until(TestHarness.worker_in_flight);
     h.prepare_next_request();
@@ -617,8 +619,8 @@ test "mutation turn: a worker completion waits for the mutation in flight, then 
     try std.testing.expectEqual(completions_before, h.sidecar.completion_calls_processed);
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     h.run_until(TestHarness.worker_lifecycle_settled);
     try std.testing.expectEqual(completions_before + 1, h.sidecar.completion_calls_processed);
     try std.testing.expect(h.server.mutation_turn == null);
@@ -771,7 +773,7 @@ test "worker: a result of exactly the size limit is given whole" {
     try std.testing.expectEqualStrings(result, seen.body());
 }
 
-test "sidecar: a dispatch whose args hold no id is refused → 503" {
+test "sidecar: a dispatch whose args hold no id is refused → failed" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -786,7 +788,7 @@ test "sidecar: a dispatch whose args hold no id is refused → 503" {
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expectEqual(wal_op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
@@ -942,7 +944,7 @@ test "request: with two sidecar processes, a CALL is run by one of them" {
 
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     for (0..10) |_| h.tick_all();
     try std.testing.expectEqual(
         @as(u32, 1),

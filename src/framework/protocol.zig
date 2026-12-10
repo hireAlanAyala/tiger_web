@@ -300,7 +300,8 @@ pub const CallTag = enum(u8) {
 //
 // Sent once after unix socket connect. The server must receive and
 // validate this before marking the sidecar as connected. Until then,
-// all HTTP requests get 503.
+// every HTTP request for a sidecar gets the failure page, nothing
+// applied (`failure_page.zig`).
 //
 // Layout: [tag: 0x20][version: u16 BE][registry_checksum: u32 BE]
 //

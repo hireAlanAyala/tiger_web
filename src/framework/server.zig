@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
+const failure_page = @import("failure_page.zig");
 const ConnectionType = @import("connection.zig").ConnectionType;
 const ResponsePool = @import("response_pool.zig").ResponsePool;
 const Time = @import("time.zig").Time;
@@ -380,6 +381,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// interval is one dispatch: between dispatches no slot
             /// holds one (`invariants`).
             response_large: ?*ResponsePool.Buffer = null,
+            /// A native handle's commit kept at least one write or
+            /// dispatched at least one worker: set where the commit
+            /// succeeds (`commit_handle`), read by the render, which
+            /// may say the changes were saved only when this is true.
+            /// A mutation's handle can return an outcome and write
+            /// nothing (a refusal, a not-found). False again at
+            /// `pipeline_reset` (`reset` takes the defaults).
+            native_applied: bool = false,
 
             /// Reset pipeline state to idle. Uses struct default init —
             /// total by construction, can't miss a field when new ones are added.
@@ -596,12 +605,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ///
         /// The control channel gates dispatch because it's the only way
         /// to detect sidecar liveness. A process that opens SHM but
-        /// never sends READY is treated as not connected (returns 503).
+        /// never sends READY is treated as not connected (its requests
+        /// get the failure page, nothing applied).
         /// The supervisor enforces the startup sequence: sidecar connects
         /// via Unix socket, sends READY, then starts polling SHM.
         ///
         /// Read by main.zig for supervisor wiring and by
-        /// process_inbox for 503 gating.
+        /// `dispatch_sidecar` to gate dispatch.
         pub fn sidecar_any_ready(server: *const Server) bool {
             comptime assert(App.sidecar_count > 0);
             if (!server.sidecar_bus_wired) return false;
@@ -619,7 +629,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ///
         /// Distinguishes transient startup races from permanent
         /// unavailability. A request arriving during this window
-        /// should **suspend**, not 503 — the next tick's
+        /// should **suspend**, not get the failure page — the next tick's
         /// `tick_connections` drains any pending READY, then
         /// `resume_suspended` re-dispatches. Reproducibly exercised
         /// by `sim_sidecar_lifecycle.zig`'s "HTTP before READY → suspend then
@@ -803,6 +813,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
+            // Set before anything can answer the request: a failure page
+            // is a whole document for a navigation and a Datastar event
+            // for a Datastar request (`failure_page.zig`), and some are
+            // given before a slot exists (`dispatch_sidecar`).
+            conn.is_datastar_request = parsed.is_datastar_request;
 
             if (native_route(parsed.method, parsed.path)) |route_result| {
                 const handlers_gen = App.handler_dispatch;
@@ -854,15 +869,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// dispatch (native route + prefetch SQL + combined CALL).
         /// On 1-RT success: slot.stage = .handle_pending, awaiting RESULT.
         /// On 1-RT miss: send route_prefetch CALL, slot.stage =
-        /// .route_prefetch_pending. On overload: 503 immediately.
+        /// .route_prefetch_pending. On overload: the failure page
+        /// (`.nothing_applied`) immediately.
         /// Replaces try_shm_dispatch + try_dispatch_1rt + all_slots_stuck.
         /// Sidecar dispatch: acquire an idle slot AND a ready channel,
         /// attempt 1-RT, fall back to 2-RT. The readiness gate that
         /// used to live at the top of `try_dispatch` moved here so
         /// native dispatch isn't blocked by sidecar-pairing state.
         ///
-        /// On slot+channel acquisition failure, suspends or 503s per
-        /// `all_sidecar_slots_stuck` heuristic. The channel is held
+        /// On slot+channel acquisition failure, suspends or answers the
+        /// failure page per the `all_sidecar_slots_stuck` heuristic. The channel is held
         /// in `slot.channel` until `pipeline_reset` releases it.
         ///
         /// `route` is the entry of the project's route table the
@@ -878,25 +894,25 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             //      complete the handshake, then `resume_suspended`
             //      re-dispatches. (sim_sidecar_lifecycle's "HTTP before READY"
             //      tests exercise this.)
-            //   c) No channel READY and none mid-handshake → 503
-            //      immediately. Caller should retry after supervisor
-            //      restart.
+            //   c) No channel READY and none mid-handshake → the failure
+            //      page, nothing applied, immediately. Asking again can
+            //      work once the supervisor has restarted the sidecar.
+            //
+            // Both answers here are given before a slot exists:
+            // `try_dispatch` set `conn.is_datastar_request` from the
+            // parsed request, so the page is the one for its kind.
             if (!server.sidecar_any_ready()) {
                 if (server.sidecar_any_connection_in_handshake()) {
                     server.suspend_connection(conn);
                     return;
                 }
-                const resp = sidecar_unavailable_response(conn);
-                conn.keep_alive = false;
-                conn.set_response(resp.offset, resp.len);
+                failure_respond(conn, .nothing_applied);
                 return;
             }
 
             const slot = server.acquire_idle_slot() orelse {
                 if (server.all_sidecar_slots_stuck()) {
-                    const resp = sidecar_unavailable_response(conn);
-                    conn.keep_alive = false;
-                    conn.set_response(resp.offset, resp.len);
+                    failure_respond(conn, .nothing_applied);
                     return;
                 }
                 if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
@@ -914,7 +930,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
-            conn.is_datastar_request = parsed.is_datastar_request;
+            // Pair: `try_dispatch` set it from the same request.
+            assert(conn.is_datastar_request == parsed.is_datastar_request);
 
             slot.connection = conn;
             slot.channel = channel;
@@ -963,7 +980,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// True iff every pipeline slot has been pending longer than
         /// half the response timeout. Signals overload — new requests
-        /// 503 immediately rather than queueing.
+        /// get the failure page immediately rather than queueing.
         fn all_sidecar_slots_stuck(server: *Server) bool {
             comptime assert(sidecar_response_timeout_ticks > 1);
             const half_timeout = sidecar_response_timeout_ticks / 2;
@@ -1930,7 +1947,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .success => server.shm_on_success(slot, result.data),
                 .failure => {
                     shm_failure_log(slot, result.data);
-                    server.cancel_slot_with_503(slot, .out_of_dispatch);
+                    // A handler that threw, a limit the SDK refused, and
+                    // a CALL the sidecar could not read all come back as
+                    // this one flag with free text: the server cannot
+                    // tell the application's failure from the
+                    // infrastructure's, so it claims no more than that
+                    // nothing was applied. Telling them apart is a
+                    // protocol change (`docs/plans/limits.md`).
+                    server.cancel_slot(slot, .out_of_dispatch, .nothing_applied);
                 },
                 .route_declined => server.shm_on_route_declined(slot),
                 .rerouted => server.shm_on_rerouted(slot, result.data),
@@ -1938,7 +1962,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Why a sidecar could not answer, as it said. The client is
-        /// told only that its request failed (503); the reason is for
+        /// told only that nothing was applied (`failure_page.zig`); the
+        /// reason is for
         /// whoever runs the server, and this log is where the reasons
         /// of every process are read together. A sidecar's own output
         /// may go nowhere.
@@ -1964,8 +1989,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .slot = slot_idx,
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
-                    if (!server.parse_combined_result_into_slot(slot, data)) {
-                        server.cancel_slot_with_503(slot, .out_of_dispatch);
+                    if (server.parse_combined_result_into_slot(slot, data)) |refused| {
+                        server.cancel_slot(slot, .out_of_dispatch, refused);
                         return;
                     }
                     slot.stage = .execute_writes;
@@ -1996,7 +2021,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!slot.sidecar.is_mutation);
             assert(!slot.sidecar.route_requested);
             if (!server.parse_route_prefetch_result_into_slot(slot, data)) {
-                server.cancel_slot_with_503(slot, .out_of_dispatch);
+                // An answer that does not parse or is over a limit: the
+                // same request gets the same answer.
+                server.cancel_slot(slot, .out_of_dispatch, .failed);
                 return;
             }
             slot.stage = .execute_route_prefetch;
@@ -2026,7 +2053,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "sidecar: rerouted a CALL that carried no route, slot={d} stage={s}",
                     .{ server.slot_index(slot), @tagName(slot.stage) },
                 );
-                server.cancel_slot_with_503(slot, .out_of_dispatch);
+                // An answer the CALL did not allow: refused, as one that
+                // does not parse is.
+                server.cancel_slot(slot, .out_of_dispatch, .failed);
                 return;
             }
             assert(slot.connection != null);
@@ -2057,7 +2086,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The sidecar ran the handler's `route` and it returned null.
         /// That is the handler's answer, not a fault: respond as for a
         /// request no pattern matches. A sidecar that declines a route
-        /// it was never given is faulty, and gets the 503.
+        /// it was never given is faulty: its answer is refused, as one
+        /// that does not parse is (`.failed`).
         fn shm_on_route_declined(server: *Server, slot: *PipelineSlot) void {
             const route_requested = switch (slot.stage) {
                 .route_prefetch_pending => true,
@@ -2069,7 +2099,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "sidecar: declined a route it was not given, .{s}",
                     .{@tagName(slot.sidecar.operation)},
                 );
-                server.cancel_slot_with_503(slot, .out_of_dispatch);
+                server.cancel_slot(slot, .out_of_dispatch, .failed);
                 return;
             }
             // A worker completion is never routed.
@@ -2260,8 +2290,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // The socket first: it is the step an operator's mistake
             // fails (a directory that is not there), and failing it
             // before anything is mapped leaves nothing behind. A server
-            // whose sidecar can never reach it would answer 503 to
-            // everything: it is not started at all instead. No sidecar
+            // whose sidecar can never reach it would answer every
+            // request that nothing was applied: it is not started at
+            // all instead. No sidecar
             // is accepted before the first tick, so none can find the
             // socket and not the shared memory.
             try server.sidecar_bus.init_pool(
@@ -2666,9 +2697,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Route: parse HTTP and resolve to a typed Message. On unmapped
-        /// request, synthesize an error response and close. (The 503
-        /// "sidecar not connected" case is handled in process_inbox
-        /// before the pipeline starts.)
+        /// request, synthesize an error response and close.
         fn commit_route(server: *Server, slot: *PipelineSlot) bool {
             // Per-op fork in `try_dispatch` routes sidecar-runtime ops
             // through `dispatch_sidecar` before they reach this
@@ -2686,7 +2715,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
-            conn.is_datastar_request = parsed.is_datastar_request;
+            // Pair: `try_dispatch` set it from the same request.
+            assert(conn.is_datastar_request == parsed.is_datastar_request);
 
             var msg = handler.handler_route(parsed.method, parsed.path, parsed.body) orelse {
                 if (handler.is_handler_pending()) return false;
@@ -2851,19 +2881,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     refused = .failed;
                 }
             }
-            if (refused) |response| {
+            if (refused) |outcome| {
                 if (is_mutation) {
                     if (server.wal) |wal| assert(wal.op == wal_op_before);
                     if (server.wal) |wal| wal.transaction_rolled_back();
                     sm.rollback_batch();
                     server.handle_lock = null;
                 }
-                server.cancel_slot(slot, .in_dispatch, response);
+                server.cancel_slot(slot, .in_dispatch, outcome);
                 return false;
             }
             if (is_mutation) {
                 sm.commit_batch();
                 if (server.wal) |wal| wal.transaction_committed();
+                assert(!slot.native_applied);
+                slot.native_applied = write_view.record_count > 0 or dispatches.count > 0;
                 // After the commit, as for a sidecar's handle: derived
                 // state does not run ahead of the transaction.
                 if (dispatches.count > 0 and wal_op_before > 0) {
@@ -2925,7 +2957,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             operation: App.Operation,
             write_view: *const Storage.WriteView,
             dispatches: *const fw_worker.DispatchScope,
-        ) ?CancelResponse {
+        ) ?CancelOutcome {
             const wal_body_max = @import("wal.zig").body_max;
             assert(write_view.record_count <= proto_limits.writes_max);
             assert(write_view.record_pos <= Storage.WriteView.writes_size_max);
@@ -2987,7 +3019,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// otherwise what its client is told, with a warning. The calls
         /// were within the limits, the operation is one that writes
         /// (else the request failed: the handler has to change), and
-        /// the pending index has room (else unavailable: retry). Pair:
+        /// the pending index has room (else nothing was applied, and
+        /// asking again can work). Pair:
         /// a sidecar's handle is held to the same three, with the same
         /// answers: the first where its `worker` call throws, the others
         /// when its RESULT is parsed (`dispatches_have_room`).
@@ -2995,7 +3028,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server: *const Server,
             operation: App.Operation,
             dispatches: *const fw_worker.DispatchScope,
-        ) ?CancelResponse {
+        ) ?CancelOutcome {
             assert(dispatches.count <= constants.dispatches_per_handle_max);
             if (dispatches.refused) |refusal| {
                 assert(dispatches.refused_name.len > 0);
@@ -3031,7 +3064,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pending_index.len,
                 server.pending_index.entries.len,
             });
-            return .unavailable;
+            return .nothing_applied;
         }
 
         /// Append what a native mutation's handle did to the WAL: its
@@ -3126,6 +3159,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 ro,
             ) orelse return false; // sidecar render in-flight
 
+            // A Datastar page is rendered into a scratch buffer the size
+            // of a connection's send buffer, which holds less once the
+            // event's framing is added: a page between the two is made
+            // and cannot be sent. (A full page is rendered into the send
+            // buffer behind the room for its headers, and fits.) This is
+            // after the commit: when it kept a write or a dispatch, they
+            // stand, and the client is told so. When it kept nothing (a
+            // read, or a mutation whose handle wrote nothing), nothing
+            // was changed, and the same request makes the same page.
+            const page_max = App.response_body_max(.connection, conn.is_datastar_request);
+            if (html.len > page_max) {
+                log.mark.warn("render: the page of .{s} is {d} bytes, the limit is {d}{s}", .{
+                    @tagName(msg.operation),
+                    html.len,
+                    page_max,
+                    if (conn.is_datastar_request) " for a Datastar request" else "",
+                });
+                if (slot.native_applied) assert(msg.operation.is_mutation());
+                const outcome: CancelOutcome =
+                    if (slot.native_applied) .saved_not_shown else .failed;
+                server.cancel_slot(slot, .in_dispatch, outcome);
+                return false;
+            }
+
             server.encode_and_respond(slot, conn, msg, pipeline_resp, html);
             return false;
         }
@@ -3187,19 +3244,25 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         //
         // Stage transitions are NOT performed here — the caller
         // (shm_on_frame, post-flip) decides. A RESULT that is refused
-        // returns false and the caller cancels the slot (503): nothing
-        // of it is applied and no page is made up for it.
+        // is answered with the failure page (`cancel_slot`): nothing of
+        // it is applied and no page is made up for it.
         //
         // Self-refs at the bottom of this section satisfy tidy's dead-
         // code detector during the 2.3b-1 → 2.3b-3 migration window.
         // Removed when the dispatch flip lands.
         // =============================================================
 
+        /// Null when the handle answer is accepted; otherwise what its
+        /// client is told, with a warning. Nothing of a refused answer
+        /// is applied. An answer that does not parse or is over a limit
+        /// fails (the same answer would come again); one refused for
+        /// room the server lacks now (the pending index, the large
+        /// response buffers) applied nothing, and asking again can work.
         fn parse_combined_result_into_slot(
             server: *Server,
             slot: *PipelineSlot,
             data: []const u8,
-        ) bool {
+        ) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             // Pair: a bus delivers at most `frame_max` bytes of RESULT
             // (`handle_answer_max` asserts it at comptime).
@@ -3215,12 +3278,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const header_end = parse_combined_header_into_slot(slot, answer) orelse {
                 log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
                     "a status, session action and write count", .{data.len});
-                return false;
+                return .failed;
             };
             const writes_end = parse_writes_section_into_slot(slot, answer, header_end) orelse
-                return false;
+                return .failed;
             const dispatches_end =
-                parse_dispatches_section_into_slot(slot, answer, writes_end) orelse return false;
+                parse_dispatches_section_into_slot(slot, answer, writes_end) orelse return .failed;
             assert(dispatches_end <= answer.len);
             sidecar.html_offset = dispatches_end;
             sidecar.html_len = @intCast(answer.len - dispatches_end);
@@ -3240,15 +3303,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         write_count,
                         dispatch_count,
                     });
-                    return false;
+                    return .failed;
                 }
             }
-            if (!page_fits_response(slot)) return false;
-            if (!server.dispatches_have_room(slot)) return false;
+            if (!page_fits_response(slot)) return .failed;
+            if (!server.dispatches_have_room(slot)) return .nothing_applied;
             // Last: every check that can refuse the answer has passed,
             // so a buffer taken here is used by the render.
-            if (!server.page_buffer_reserve(slot)) return false;
-            return true;
+            if (!server.page_buffer_reserve(slot)) return .nothing_applied;
+            return null;
         }
 
         /// Whether the page of a parsed answer fits the response it is
@@ -3957,8 +4020,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Send handle_render CALL for a slot whose route+prefetch
         /// completed. Bumps request_id, sends, transitions to
-        /// .handle_pending. On send failure: synthesize a 503 and
-        /// reset the slot. Returns false in both cases — terminal
+        /// .handle_pending. On send failure: answer the failure page
+        /// (nothing applied) and reset the slot. Returns false in both cases — terminal
         /// or awaiting callback, the dispatch loop exits either way.
         fn send_handle_render_for_slot(
             server: *Server,
@@ -3990,7 +4053,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const slot_idx = server.slot_index(slot);
 
             if (!server.shm_bus.ready) {
-                cancel_slot_with_503(server, slot, .in_dispatch);
+                server.cancel_slot(slot, .in_dispatch, .nothing_applied);
                 return false;
             }
             const bus = &server.shm_bus;
@@ -4003,7 +4066,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 args_buf[0..pos],
                 request_id,
             )) {
-                cancel_slot_with_503(server, slot, .in_dispatch);
+                server.cancel_slot(slot, .in_dispatch, .nothing_applied);
                 return false;
             }
             slot.sidecar.request_id = request_id;
@@ -4026,7 +4089,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
-        /// Caller's dispatch context for cancel_slot_with_503.
+        /// Caller's dispatch context for `cancel_slot`.
         /// Per TB-audit Finding 4: caller passes the context as an
         /// explicit enum so the function can pair-assert against
         /// `commit_dispatch_entered` instead of reading it as a
@@ -4041,40 +4104,36 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             out_of_dispatch_caller_drains,
         };
 
-        /// Cancel a slot with a 503 response. Caller declares whether
-        /// it's calling from inside `commit_dispatch` (where the
-        /// re-entrancy guard is set) or from a callback after dispatch
-        /// returned. The function asserts the declared context matches
-        /// the actual `commit_dispatch_entered` state — catches the
-        /// "future wrong caller" failure mode.
-        fn cancel_slot_with_503(
-            server: *Server,
-            slot: *PipelineSlot,
-            ctx: CancelContext,
-        ) void {
-            server.cancel_slot(slot, ctx, .unavailable);
-        }
-
-        /// What the client is told when its slot is cancelled.
-        const CancelResponse = enum {
-            /// 503: the sidecar could not answer. Retry.
-            unavailable,
+        /// What is known about a request whose slot is cancelled, and
+        /// so what its client is told. Every answer is 200; the page
+        /// says what happened.
+        const CancelOutcome = enum {
             /// The app does not accept this request. Same response as a
             /// request no route pattern matches.
             unmapped,
-            /// 500: a query or write of the handler's failed. Nothing
-            /// of the request was applied. Retrying gives the same
-            /// answer until the handler is fixed.
+            /// The failure page: nothing was applied, and asking again
+            /// can work (`failure_page.Outcome.nothing_applied`).
+            nothing_applied,
+            /// The failure page: nothing was applied, and the request
+            /// as it is cannot succeed (`failure_page.Outcome.failed`).
             failed,
+            /// The failure page: the writes committed and the page could
+            /// not be produced (`failure_page.Outcome.saved_not_shown`).
+            saved_not_shown,
         };
 
         /// Give up on a slot's request: answer the client, release the
-        /// slot's mutation turn if it has it, reset the slot.
+        /// slot's mutation turn if it has it, reset the slot. The caller
+        /// declares whether it's calling from inside `commit_dispatch`
+        /// (where the re-entrancy guard is set) or from a callback after
+        /// dispatch returned; the declared context is asserted against
+        /// `commit_dispatch_entered`, which catches a future wrong
+        /// caller.
         fn cancel_slot(
             server: *Server,
             slot: *PipelineSlot,
             ctx: CancelContext,
-            response: CancelResponse,
+            outcome: CancelOutcome,
         ) void {
             // Pair-assert: caller's declared context must match the
             // actual dispatch state. If a future caller picks the
@@ -4092,20 +4151,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage != .idle);
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
-                    conn.keep_alive = false;
-                    switch (response) {
-                        .unavailable => {
-                            const resp = sidecar_unavailable_response(conn);
-                            conn.set_response(resp.offset, resp.len);
-                        },
+                    switch (outcome) {
                         .unmapped => {
+                            conn.keep_alive = false;
                             const resp = unmapped_response(conn);
                             conn.set_response(resp.offset, resp.len);
                         },
-                        .failed => {
-                            const resp = request_failed_response(conn);
-                            conn.set_response(resp.offset, resp.len);
-                        },
+                        .nothing_applied => failure_respond(conn, .nothing_applied),
+                        .failed => failure_respond(conn, .failed),
+                        .saved_not_shown => failure_respond(conn, .saved_not_shown),
                     }
                 }
             }
@@ -4290,7 +4344,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// independently. Every refusal is an operating error (a sidecar
         /// that does not belong to this binary), so it is handled: the
         /// channel stays not ready, the connection is terminated, and
-        /// requests get 503 until a matching sidecar pairs.
+        /// requests get the failure page (nothing applied) until a
+        /// matching sidecar pairs.
         fn sidecar_on_ready_frame(server: *Server, connection_index: u8, frame: []const u8) void {
             assert(connection_index < App.sidecar_count);
             assert(!server.sidecar_channels[connection_index].ready);
@@ -4322,7 +4377,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 log.mark.warn("sidecar: operation registry mismatch on slot {d}: " ++
                     "this binary was built with registry checksum 0x{x:0>8}, " ++
                     "the sidecar with 0x{x:0>8}. Refusing to pair; requests " ++
-                    "get 503. Rebuild the project against this binary.", .{
+                    "are answered that nothing was applied. Rebuild the project " ++
+                    "against this binary.", .{
                     connection_index,
                     registry_checksum_expected,
                     ready.registry_checksum,
@@ -4362,10 +4418,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Called when the sidecar bus connection closes.
         ///
-        /// Stage-aware recovery: entries that haven't committed get 503.
-        /// Entries whose writes already committed to SQLite get 200
-        /// (fallback or actual HTML). This preserves the invariant:
-        /// if the database was mutated, the client sees success.
+        /// Every request waiting on the sidecar is answered with the
+        /// failure page, nothing applied: none of them has committed.
+        /// The stages that write and render (`.execute_writes`,
+        /// `.render`) begin and end in one dispatch, so no request is
+        /// between its commit and its page when a connection closes.
         ///
         /// Ordering guarantee: write_pending entries have NOT committed
         /// when this fires. Proof: execute_shm_writes runs in tick()
@@ -4396,7 +4453,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (process_ended != 0) server.workers_of_ended_process(process_ended);
 
             // Every request whose next step is a CALL to the process
-            // that ended is answered 503. Between dispatches a slot on
+            // that ended is answered that nothing was applied. Between
+            // dispatches a slot on
             // a channel waits for that process's RESULT
             // (`.route_prefetch_pending`, `.handle_pending`) or, a
             // mutation on two round trips with its queries declared,
@@ -4427,7 +4485,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .render,
                     => unreachable,
                 }
-                server.cancel_slot_with_503(slot, .out_of_dispatch_caller_drains);
+                server.cancel_slot(slot, .out_of_dispatch_caller_drains, .nothing_applied);
                 cancelled += 1;
             }
             // As many drains as slots freed, as when each cancel
@@ -4509,7 +4567,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Sidecar response timeout — terminate the connection if the SHM
         /// dispatch has been pending for too long. A stuck handler (infinite
         /// loop, deadlocked await, long GC) blocks the pipeline.
-        /// Uses existing recovery: kill → on_close → 503 or render fallback.
+        /// Uses existing recovery: kill → on_close → the failure page,
+        /// nothing applied.
         /// The connection closed is the one of the process the CALL was
         /// given to: a process that answers is not cut off for one that
         /// does not.
@@ -4783,37 +4842,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return .{ .offset = 0, .len = response.len };
         }
 
-        /// 503-equivalent: sidecar not connected. Distinct from
-        /// unmapped (404-like). Connection: close — client should retry.
-        fn sidecar_unavailable_response(conn: *Connection) struct { offset: u32, len: u32 } {
-            const body = "service unavailable\n";
-            const response = "HTTP/1.1 503 Service Unavailable\r\n" ++
-                "Content-Type: text/plain\r\n" ++
-                "Content-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n" ++
-                "Connection: close\r\n" ++
-                "\r\n" ++
-                body;
-            assert(response.len <= conn.send_buf.len);
-            stdx.copy_disjoint(.exact, u8, conn.send_buf[0..response.len], response);
-            return .{ .offset = 0, .len = response.len };
-        }
-
-        /// Fixed 500 for a request whose query or write failed. Not the
-        /// 503 above: the sidecar answered, and asking again gives the
-        /// same failure. The handler's own outcomes stay 200 (see
-        /// docs/internal/decision-always-200.md); this is the server
-        /// failing to carry one out.
-        fn request_failed_response(conn: *Connection) struct { offset: u32, len: u32 } {
-            const body = "internal server error\n";
-            const response = "HTTP/1.1 500 Internal Server Error\r\n" ++
-                "Content-Type: text/plain\r\n" ++
-                "Content-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n" ++
-                "Connection: close\r\n" ++
-                "\r\n" ++
-                body;
-            assert(response.len <= conn.send_buf.len);
-            stdx.copy_disjoint(.exact, u8, conn.send_buf[0..response.len], response);
-            return .{ .offset = 0, .len = response.len };
+        /// Answer the framework's failure page for `outcome` and close
+        /// the connection after it (`failure_page.zig`). The page is the
+        /// one for the request's kind: `try_dispatch` set
+        /// `conn.is_datastar_request` before anything could answer.
+        fn failure_respond(conn: *Connection, outcome: failure_page.Outcome) void {
+            assert(conn.state == .ready);
+            comptime assert(failure_page.response_size_max <= http.send_buf_max);
+            const len = failure_page.write(&conn.send_buf, outcome, conn.is_datastar_request);
+            assert(len > 0);
+            // Before set_response, which may send at once and reads it.
+            conn.keep_alive = false;
+            conn.set_response(0, len);
         }
 
         /// Cross-check structural invariants after every tick.

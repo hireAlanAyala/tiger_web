@@ -66,11 +66,21 @@ pub const native_script = struct {
     /// that row's name to this many bytes of text
     /// (`native_update_sql`), to hold a handle to the write limits.
     pub var update_text_lens: []const usize = &.{};
+    /// Bytes of page the render makes; zero for its usual short page.
+    /// A page longer than a response carries is made after the commit,
+    /// for the failure page that says the writes were saved.
+    pub var render_len: usize = 0;
+    /// Whether the handle writes its row (and the updates). False for
+    /// a mutation whose handle returns and changes nothing, as a
+    /// refusal does: its commit keeps no write.
+    pub var write_row: bool = true;
 
     pub fn reset() void {
         dispatch_count = 1;
         body_text_len = 0;
         update_text_lens = &.{};
+        render_len = 0;
+        write_row = true;
     }
 };
 
@@ -136,6 +146,10 @@ const native_handler = struct {
             }
         }
         _ = ctx;
+        if (!native_script.write_row) {
+            assert(native_script.update_text_lens.len == 0);
+            return .{};
+        }
         db.execute(native_insert_sql, .{ @as(u128, native_run), native_insert_name });
         for (native_script.update_text_lens) |text_len| {
             db.execute(native_update_sql, .{
@@ -147,8 +161,10 @@ const native_handler = struct {
     }
 
     pub fn render(ctx: Context) []const u8 {
-        _ = ctx;
-        return "<div>cancelled</div>";
+        if (native_script.render_len == 0) return "<div>cancelled</div>";
+        assert(native_script.render_len <= ctx.render_buf.len);
+        @memset(ctx.render_buf[0..native_script.render_len], 'p');
+        return ctx.render_buf[0..native_script.render_len];
     }
 };
 

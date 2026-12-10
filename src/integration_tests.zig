@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const Shell = @import("shell.zig");
+const failure_page = @import("framework/failure_page.zig");
 
 const tiger_web: []const u8 = @import("test_options").tiger_web_exe;
 
@@ -82,6 +83,9 @@ test "start smoke" {
 
     try std.testing.expectEqual(std.http.Status.ok, response.status);
     try std.testing.expect(response_body.items.len > 0);
+    // Every answer is 200: the page says whether it is the handler's.
+    const failure = failure_page.outcome_of(response_body.items);
+    try std.testing.expectEqual(@as(?failure_page.Outcome, null), failure);
 
     // The write-ahead log is this database's, beside it.
     try std.fs.cwd().access(try shell.fmt("{s}.wal", .{db_file}), .{});
@@ -113,9 +117,10 @@ test "start: a sidecar socket that cannot be made stops the server" {
     const shell = try Shell.create(std.testing.allocator);
     defer shell.destroy();
 
-    // The server went on without it and answered 503 to every request
-    // for a sidecar, with one warning in its log. And it must leave no
-    // shared memory behind: it never got as far as serving.
+    // The server went on without it and answered every request for a
+    // sidecar that nothing was applied, with one warning in its log.
+    // And it must leave no shared memory behind: it never got as far as
+    // serving.
     try std.fs.cwd().makePath("./.zig-cache/tmp");
     const db_file = "./.zig-cache/tmp/tiger-web-int-no-socket.db";
     defer inline for (.{ "", "-wal", "-shm", ".wal" }) |suffix| {

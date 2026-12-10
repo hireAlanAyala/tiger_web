@@ -29,6 +29,9 @@ pub const http_response = @import("framework/http_response.zig");
 pub const message = @import("framework/message.zig");
 pub const parse = @import("framework/parse.zig");
 pub const protocol = @import("framework/protocol.zig");
+// A project's load generator tells the framework's failure page from a
+// handler's page by it (`examples/ecommerce-zig/benchmark_load.zig`).
+pub const failure_page = @import("framework/failure_page.zig");
 
 // Release engineering (Phase 1+ — landed across commits 6013ea2..d6e0e7e).
 // Only re-export what consumers outside the framework/ module actually use;

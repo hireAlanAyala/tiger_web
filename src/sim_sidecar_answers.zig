@@ -14,6 +14,7 @@ const Server = sidecar_harness.Server;
 const constants = @import("framework/constants.zig");
 const worker_name = sidecar_harness.worker_name;
 const TestHarness = sidecar_harness.TestHarness;
+const FailureOutcome = sidecar_harness.FailureOutcome;
 const Answer = sidecar_harness.Answer;
 const row_email = sidecar_harness.row_email;
 const rows_holding = sidecar_harness.rows_holding;
@@ -47,7 +48,7 @@ test "sidecar: a write that fails rolls the request back and fails it" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
 
     // The first write was rolled back: its row can still be inserted.
@@ -68,7 +69,7 @@ test "sidecar: a write that fails rolls the request back and fails it" {
     h.prepare_next_request();
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try resp_next.expect_ok();
     try std.testing.expect(!h.storage.execute(row_new, .{}));
     try std.testing.expectEqual(wal_op_before + 1, h.wal.?.op);
 
@@ -92,7 +93,7 @@ test "1-RT: the combined CALL carries the request's method and path" {
     const path = "/products/aabbccdd11223344aabbccdd11223344?tab=stock";
     h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
 
     // One round trip.
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
@@ -116,13 +117,14 @@ test "1-RT: the combined CALL carries the request's method and path" {
 // the RESULT is refused whole: nothing of it is applied.
 // =====================================================================
 
-/// Send `answer` for a POST and expect it refused (503), with the warning
-/// that names `mark_text`, nothing of it applied, and the server serving
-/// the next request.
+/// Send `answer` for a POST and expect it refused with the failure page
+/// for `outcome`, with the warning that names `mark_text`, nothing of it
+/// applied, and the server serving the next request.
 fn expect_answer_refused(
     h: *TestHarness,
     answer: []const u8,
     comptime mark_text: []const u8,
+    outcome: FailureOutcome,
 ) !void {
     const rows_before = rows_count(h);
     h.sidecar.handle_result_data = answer;
@@ -130,7 +132,7 @@ fn expect_answer_refused(
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure(outcome);
     try std.testing.expectEqual(rows_before, rows_count(h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
 
@@ -138,7 +140,7 @@ fn expect_answer_refused(
     h.prepare_next_request();
     h.inject_post();
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp_next.status_code);
+    try resp_next.expect_ok();
     h.prepare_next_request();
 }
 
@@ -162,7 +164,7 @@ test "handle answer: writes of more than 64 KiB commit whole" {
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqualStrings("<div>sim</div>", resp.body);
     try expect_rows_inserted(&h, &code_lens);
 }
@@ -180,7 +182,7 @@ test "handle answer: more writes than the limit are refused, the limit is applie
     defer answer_over.deinit();
 
     answer_over.int(u8, 0);
-    try expect_answer_refused(&h, answer_over.data(), "returned {d} writes, the limit is");
+    try expect_answer_refused(&h, answer_over.data(), "returned {d} writes, the limit is", .failed);
 
     const at = [_]usize{8} ** protocol.writes_max;
     var answer_at = try answer_with_inserts(at.len, &at);
@@ -190,7 +192,7 @@ test "handle answer: more writes than the limit are refused, the limit is applie
     h.sidecar.handle_result_data = answer_at.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try expect_rows_inserted(&h, &at);
 }
 
@@ -202,7 +204,12 @@ test "handle answer: a write cut short is refused, and the server keeps running"
 
     h.connect_sidecar();
     h.connect_http();
-    try expect_answer_refused(&h, &.{ 0, 0, 0, 1, 0 }, "write {d} of {d} from .{s} is cut short");
+    try expect_answer_refused(
+        &h,
+        &.{ 0, 0, 0, 1, 0 },
+        "write {d} of {d} from .{s} is cut short",
+        .failed,
+    );
 }
 
 test "handle answer: an answer that ends after its writes, with no dispatch count, is refused" {
@@ -217,7 +224,7 @@ test "handle answer: an answer that ends after its writes, with no dispatch coun
     var answer = try answer_with_inserts(code_lens.len, &code_lens);
     defer answer.deinit();
 
-    try expect_answer_refused(&h, answer.data(), "ends before its dispatch count");
+    try expect_answer_refused(&h, answer.data(), "ends before its dispatch count", .failed);
 }
 
 test "handle answer: SQL over the limit is refused; SQL at the limit is applied" {
@@ -240,7 +247,12 @@ test "handle answer: SQL over the limit is refused; SQL at the limit is applied"
 
     answer_over.write(sql_buf[0 .. protocol.sql_max + 1], &.{ email, "code" });
     answer_over.int(u8, 0);
-    try expect_answer_refused(&h, answer_over.data(), "has SQL of {d} bytes, the limit is");
+    try expect_answer_refused(
+        &h,
+        answer_over.data(),
+        "has SQL of {d} bytes, the limit is",
+        .failed,
+    );
 
     var answer_at = try Answer.init(1);
     defer answer_at.deinit();
@@ -250,7 +262,7 @@ test "handle answer: SQL over the limit is refused; SQL at the limit is applied"
     h.sidecar.handle_result_data = answer_at.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, email, "code"));
 }
 
@@ -267,7 +279,7 @@ test "handle answer: a write with no SQL is refused" {
 
     answer.write("", &.{});
     answer.int(u8, 0);
-    try expect_answer_refused(&h, answer.data(), "write {d} of {d} from .{s} has no SQL");
+    try expect_answer_refused(&h, answer.data(), "write {d} of {d} from .{s} has no SQL", .failed);
 }
 
 /// The most bytes of page a response carries, worked out here and not
@@ -299,7 +311,12 @@ test "handle answer: a page one byte over the large budget is refused with nothi
     var page_over = try answer_with_page("a", page_large_max_full + 1);
     defer page_over.deinit();
 
-    try expect_answer_refused(&h, page_over.data(), "the page of .{s} is {d} bytes, the limit");
+    try expect_answer_refused(
+        &h,
+        page_over.data(),
+        "the page of .{s} is {d} bytes, the limit",
+        .failed,
+    );
 
     // A Datastar request's page has less room: the event's framing.
     var datastar_over = try answer_with_page("b", page_large_max_datastar + 1);
@@ -310,7 +327,7 @@ test "handle answer: a page one byte over the large budget is refused with nothi
     h.inject_post_datastar();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure_datastar(.failed);
     try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "b", "code"));
     try std.testing.expectEqual(pool_count, pool_free(&h));
 }
@@ -330,7 +347,7 @@ test "handle answer: a page at the response's limit is delivered whole" {
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqualSlices(u8, answer.data()[answer.len - page_max ..], resp.body);
     try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
     h.prepare_next_request();
@@ -343,7 +360,7 @@ test "handle answer: a page at the response's limit is delivered whole" {
     h.sidecar.handle_result_data = datastar.data();
     h.inject_post_datastar();
     const resp_datastar = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp_datastar.status_code);
+    try resp_datastar.expect_ok();
     const event_head = "event: datastar-patch-elements\ndata: elements ";
     try std.testing.expectEqual(event_head.len + datastar_max + 2, resp_datastar.body.len);
     try std.testing.expectEqualStrings(event_head, resp_datastar.body[0..event_head.len]);
@@ -398,7 +415,7 @@ fn expect_page_delivered(
     if (datastar) h.inject_post_datastar() else h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.handle_result_data = null;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     const page = answer.data()[answer.len - page_len ..];
     if (datastar) {
         const head = datastar_event_head;
@@ -442,7 +459,7 @@ fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     var over = try answer_with_page(emails[2], page_large_max_full + 1);
     defer over.deinit();
 
-    try expect_answer_refused(h, over.data(), "the page of .{s} is {d} bytes, the limit");
+    try expect_answer_refused(h, over.data(), "the page of .{s} is {d} bytes, the limit", .failed);
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[2], "code"));
 
     var datastar_over = try answer_with_page(emails[3], page_large_max_datastar + 1);
@@ -454,7 +471,7 @@ fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.handle_result_data = null;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+    try resp.expect_failure_datastar(.failed);
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[3], "code"));
     h.prepare_next_request();
     try std.testing.expectEqual(pool_count, pool_free(h));
@@ -599,7 +616,12 @@ test "large page: with every buffer held, a large page is refused and an ordinar
     var refused = try answer_with_page("x", 100_000);
     defer refused.deinit();
 
-    try expect_answer_refused(&h, refused.data(), "large response buffers are in use");
+    try expect_answer_refused(
+        &h,
+        refused.data(),
+        "large response buffers are in use",
+        .nothing_applied,
+    );
     try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "x", "code"));
     try std.testing.expectEqual(@as(u8, 0), pool_free(&h));
 
@@ -656,7 +678,7 @@ test "large page: a request that fails after its buffer is reserved frees it" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.handle_result_data = null;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u16, 500), resp.status_code);
+    try resp.expect_failure(.failed);
     try std.testing.expectEqual(pool_count, pool_free(&h));
     h.prepare_next_request();
     try expect_page_delivered(&h, "b", 100_000, false);
@@ -824,7 +846,7 @@ test "handle answer: an answer of the full frame is taken or refused by rule, wh
     h.sidecar.handle_result_data = writes.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try resp.expect_ok();
     try std.testing.expectEqual(@as(usize, page_len), resp.body.len);
     try expect_rows_inserted(&h, &code_lens);
     h.prepare_next_request();
@@ -836,7 +858,7 @@ test "handle answer: an answer of the full frame is taken or refused by rule, wh
     page.int(u8, 0);
     page.page(Server.handle_answer_max - page.len);
     try std.testing.expectEqual(@as(usize, Server.handle_answer_max), page.len);
-    try expect_answer_refused(&h, page.data(), "the page of .{s} is {d} bytes");
+    try expect_answer_refused(&h, page.data(), "the page of .{s} is {d} bytes", .failed);
 }
 
 test "2-RT concurrent: two requests succeed" {
@@ -860,8 +882,8 @@ test "2-RT concurrent: two requests succeed" {
     h.io.inject_post(TestHarness.http_slot_b, two_trips_path, body_b);
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u16, 200), resps.a.status_code);
-    try std.testing.expectEqual(@as(u16, 200), resps.b.status_code);
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, resps.a.body, "<div>sim</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, resps.b.body, "<div>sim</div>") != null);
 }
