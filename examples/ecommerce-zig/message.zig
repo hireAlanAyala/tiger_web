@@ -493,8 +493,13 @@ const order_row_rendered_max = 232;
 
 comptime {
     // A list renders as a whole page or as a Datastar fragment: the
-    // smaller of the two budgets holds either. A native handler renders
-    // into the connection's own buffer: it never borrows a large one.
+    // smaller of the two budgets holds either, for a fragment of one
+    // line. Each line break in a fragment takes 15 more bytes once
+    // encoded (a data line of its own), so a fragment whose text holds
+    // many line breaks can still not fit: the server checks the encoded
+    // size and refuses that page whole (`http_response.page_fits`,
+    // `commit_render`). A native handler renders into the connection's
+    // own buffer: it never borrows a large one.
     const app = tiger_web.app;
     const response_body_max = @min(
         app.response_body_max(.connection, false),

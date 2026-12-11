@@ -23,6 +23,7 @@ const shm_layout = @import("framework/shm_layout.zig");
 const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
+const sse = @import("framework/sse.zig");
 const wal_framework = @import("framework/wal.zig");
 const EntryHeader = wal_framework.EntryHeader;
 
@@ -1984,7 +1985,31 @@ pub const Answer = struct {
         fill(answer.buf[answer.len..][0..page_len], 'p');
         answer.len += page_len;
     }
+
+    /// A page of exactly `content`: one with line breaks, for a
+    /// Datastar request's event.
+    pub fn page_bytes(answer: *Answer, content: []const u8) void {
+        stdx.copy_disjoint(.exact, u8, answer.buf[answer.len..][0..content.len], content);
+        answer.len += content.len;
+    }
 };
+
+/// A Datastar response's body carries `page` whole: its one
+/// patch-elements event, read back as the browser reads it
+/// (`sse.read_event_value`), is the page with each line break (CR LF,
+/// CR or LF) as LF. Every line of the page is a data line of its own.
+pub fn expect_datastar_page(body: []const u8, page: []const u8) !void {
+    const read_buf = try std.testing.allocator.alloc(u8, body.len);
+    defer std.testing.allocator.free(read_buf);
+
+    const expected = try std.testing.allocator.alloc(u8, page.len);
+    defer std.testing.allocator.free(expected);
+
+    const read = sse.read_event_value(body, "datastar-patch-elements", "elements", read_buf) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(sse.line_breaks_as_lf(page, expected), read);
+    try std.testing.expectEqual(sse.patch_event_size(page), body.len);
+}
 
 /// Bytes a test can tell apart: letters that run on from `seed`.
 pub fn fill(target: []u8, seed: u8) void {

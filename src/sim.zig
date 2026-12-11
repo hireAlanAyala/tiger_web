@@ -426,8 +426,10 @@ test "mark: disconnected client triggers recv close" {
     run_ticks(&server, &io, 10);
 
     // Disconnect — recv callback gets 0 bytes → do_close.
-    // TB pattern: no application-level timeout scanning.
-    // Kernel TCP_USER_TIMEOUT handles real idle connections.
+    // TB pattern: no application-level timeout scanning. A live client
+    // that sent half a request and stopped is not closed: only a peer
+    // that vanished is, by the kernel's TCP timeouts
+    // (`docs/internal/send-stall-findings.md`).
     const mark = marks.check("recv: peer closed");
     io.disconnect_client(0);
     run_ticks(&server, &io, 10);

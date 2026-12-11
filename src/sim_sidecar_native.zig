@@ -548,6 +548,50 @@ test "native page: a Datastar page over the response's limit says the writes wer
     try resp_next.expect_ok();
 }
 
+test "native page: a Datastar page of many lines arrives with every line" {
+    // A Zig render's page goes through the same encoder as a sidecar's:
+    // each line of it a data line of its own. A page of only line
+    // breaks is the worst case (16 bytes each once encoded): 4,071 of
+    // them fit a connection's buffer, and one more is not sent, the
+    // writes saved and the client told so.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+
+    const page = "<div id=\"cancelled\">\n  <p>one</p>\r\n  <p>two</p>\r\ndata: x\n\n</div>\n";
+    native_script.render_page = page;
+    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try sidecar_harness.expect_datastar_page(resp.body, page);
+    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, resp.body, "data: elements "));
+    h.prepare_next_request();
+
+    var breaks: [4_072]u8 = undefined;
+    @memset(&breaks, '\n');
+    native_script.render_page = breaks[0..4_071];
+    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    const resp_at = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_at.expect_ok();
+    try sidecar_harness.expect_datastar_page(resp_at.body, breaks[0..4_071]);
+    h.prepare_next_request();
+
+    native_script.render_page = &breaks;
+    const op_before = h.wal.?.op;
+    const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
+    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    const resp_over = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp_over.expect_failure_datastar(.saved_not_shown);
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+}
+
 test "native page: a mutation that changed nothing, its page over the limit, has failed" {
     // A mutation's handle may return and write nothing, as a refusal
     // does. Its commit keeps no write and no dispatch: the page may

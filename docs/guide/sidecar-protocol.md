@@ -411,8 +411,9 @@ please try again). So an adapter must refuse at the call everything
 the server would refuse here. Three refusals do not close the
 connection, because an adapter cannot always see them coming: a
 dispatch naming no worker, writes or dispatches from an operation that
-does not write, and a Datastar request's page between its budget and a
-full page's. The same holds for a route result: one that does not parse
+does not write, and a Datastar request's page within a full page's
+budget that does not fit once encoded (each line of it is a data line of
+its own, 15 bytes more per line break). The same holds for a route result: one that does not parse
 or whose declarations are over a limit closes the connection; a route
 body over `body_max` does not. So does a `route_declined` or `rerouted`
 answer to a CALL that carried no route.

@@ -88,6 +88,10 @@ pub const native_script = struct {
     /// A page longer than a response carries is made after the commit,
     /// for the failure page that says the writes were saved.
     pub var render_len: usize = 0;
+    /// When set, the page the render makes, written into its buffer
+    /// (`render_len` is then unused): a page with line breaks, for a
+    /// Datastar request's event.
+    pub var render_page: ?[]const u8 = null;
     /// Whether the handle writes its row (and the updates). False for
     /// a mutation whose handle returns and changes nothing, as a
     /// refusal does: its commit keeps no write.
@@ -102,6 +106,7 @@ pub const native_script = struct {
         body_text_len = 0;
         update_text_lens = &.{};
         render_len = 0;
+        render_page = null;
         write_row = true;
         session = .none;
         identity_seen = null;
@@ -185,6 +190,11 @@ const native_handler = struct {
     }
 
     pub fn render(ctx: Context) []const u8 {
+        if (native_script.render_page) |page| {
+            assert(page.len <= ctx.render_buf.len);
+            stdx.copy_disjoint(.exact, u8, ctx.render_buf[0..page.len], page);
+            return ctx.render_buf[0..page.len];
+        }
         if (native_script.render_len == 0) return "<div>cancelled</div>";
         assert(native_script.render_len <= ctx.render_buf.len);
         @memset(ctx.render_buf[0..native_script.render_len], 'p');

@@ -137,6 +137,26 @@ pub const IO = struct {
     /// Matches TigerBeetle's io/common.zig: Linux-specific options
     /// (KEEPIDLE, KEEPINTVL, KEEPCNT, USER_TIMEOUT, NODELAY) are
     /// guarded — macOS doesn't expose the same TCP constants.
+    ///
+    /// These are the only timeouts an HTTP connection has; what each
+    /// bounds was measured (`docs/internal/send-stall-findings.md`):
+    /// - USER_TIMEOUT, 90 s: how long sent data may stay unacknowledged,
+    ///   or wait untransmitted behind a zero receive window. A client
+    ///   that stops reading, or vanishes, is aborted after it (92.5 to
+    ///   94 s measured); the pending send fails and the connection
+    ///   closes, giving back a borrowed large buffer. Progress, a byte
+    ///   taken, starts it again: a client that trickles is not closed.
+    ///   90 s is TigerBeetle's formula over our keepalive values
+    ///   (`tcp_user_timeout_ms = (keepidle + keepintvl * keepcnt)` in
+    ///   TB's `constants.zig`): 60 + 10 × 3. TB's own, 5 + 4 × 3 = 17 s,
+    ///   are for replicas on one network; a browser's link stalls
+    ///   longer. It is also how long a stalled client holds a large
+    ///   response buffer (`constants.response_large_buffers_max`).
+    /// - KEEPALIVE after 60 s idle, every 10 s, 3 probes: finds a peer
+    ///   that vanished while nothing was being sent (USER_TIMEOUT
+    ///   decides when it is given up). A live peer answers them, so an
+    ///   idle connection, or one that sent half a request, stays open.
+    /// A failure to set one is ignored: the connection works without.
     pub fn set_tcp_options(fd: fd_t) void {
         posix.setsockopt(
             fd,

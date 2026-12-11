@@ -75,10 +75,19 @@ comptime {
 /// from 1 to 32. A client that reads slowly holds its buffer until its
 /// response is sent, and 8 covers about 4 of them mid-page at once;
 /// with 16 slow clients on a 20 ms link 71% of large pages were
-/// refused (43% at 16 buffers, none at 32). No count is safe from that many stalled
-/// clients: what closes it is a deadline on a send, which the server
-/// does not have. The count is to be revisited with that deadline
-/// (owner, 2026-12-10), not before. Varied for measuring by
+/// refused (43% at 16 buffers, none at 32).
+///
+/// The bound behind the number: a client that stops reading holds its
+/// buffer at most about 92 s. The kernel aborts a connection whose
+/// response has made no progress for 90 s (`TCP_USER_TIMEOUT`, set on
+/// every accepted connection in `io.zig`), the pending send fails, and
+/// the connection gives the buffer back (measured 2026-12-11,
+/// `docs/internal/send-stall-findings.md`). The owner held the count at
+/// 8 until there was a deadline on a send (2026-12-10); that is the
+/// deadline, so 8 stands. What it does not bound: a client that keeps
+/// taking a few bytes, each of which starts the 90 s again, holds its
+/// buffer as long as it reads. No count is safe from as many such
+/// clients as buffers; a larger count only raises that number. Varied for measuring by
 /// `-Dresponse-large-buffers` (an option of this repository's build
 /// only, as `-Dpipeline-slots` is: a user's project build takes the
 /// default).
@@ -264,9 +273,17 @@ comptime {
 pub const sidecar_response_timeout_ms: u32 = protocol.sidecar_response_timeout_ms;
 pub const sidecar_response_timeout_ticks: u32 = sidecar_response_timeout_ms / tick_ms;
 
-// HTTP connection idle timeout: handled by kernel TCP_USER_TIMEOUT
-// (set in io.zig set_tcp_options: 90s). No application-level scanning.
-// TB pattern: kernel handles idle detection, not the tick loop.
+// The server has no timeout of its own on an HTTP connection; the
+// kernel's are set on each one (`io.zig`, `set_tcp_options`), and what
+// they close was measured (`docs/internal/send-stall-findings.md`):
+// - A response that makes no progress for 90 s (`TCP_USER_TIMEOUT`: the
+//   client stopped reading, or vanished): the connection is aborted,
+//   92.5 to 94 s measured, its send fails and a borrowed large buffer
+//   is given back. A client that keeps reading, however slowly, is not.
+// - A connection idle between requests, or one that sent half a request
+//   and stopped, is never closed while its peer lives: keepalive probes
+//   are answered. One whose peer vanished is closed by the same 90 s.
+// TB pattern: the kernel's TCP timeouts, not the tick loop.
 
 /// Log metrics emission interval. Documented in ms; ticks derived.
 pub const metrics_interval_ms: u32 = 100_000;

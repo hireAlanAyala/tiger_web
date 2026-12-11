@@ -107,6 +107,7 @@ fn page_max(buffer: enum { connection, large }, datastar: bool) u32 {
 
 const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
 const datastar_event_tail = "\n\n";
+const sse = @import("framework/sse.zig");
 const unmapped_body = "invalid request\n";
 
 /// The write every built answer makes: one row of `login_codes`, whose
@@ -561,6 +562,10 @@ const Env = struct {
     answer: []u8,
     saved: []u8,
     entry: []u8,
+    /// A Datastar page read back from its event, and the page as the
+    /// browser gets it (`page_check`): each the size of a response.
+    read_buf: []u8,
+    expected_buf: []u8,
     request: Request,
     email_next: u32,
     post_next: u32,
@@ -640,6 +645,10 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     errdefer allocator.free(env.saved);
     env.entry = try allocator.alloc(u8, @sizeOf(wal_mod.EntryHeader) + wal_mod.body_max);
     errdefer allocator.free(env.entry);
+    env.read_buf = try allocator.alloc(u8, 131_072);
+    errdefer allocator.free(env.read_buf);
+    env.expected_buf = try allocator.alloc(u8, 131_072);
+    errdefer allocator.free(env.expected_buf);
 
     const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_sidecar_answer_fuzz.{d}.{x}", .{
         std.os.linux.getpid(),
@@ -692,6 +701,8 @@ fn env_deinit(env: *Env) void {
     env.wal.deinit();
     env.storage.deinit();
     std.fs.cwd().deleteTree(env.dir_buf[0..env.dir_len]) catch {};
+    env.allocator.free(env.expected_buf);
+    env.allocator.free(env.read_buf);
     env.allocator.free(env.entry);
     env.allocator.free(env.saved);
     env.allocator.free(env.answer);
@@ -1873,10 +1884,24 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
     }
     const head = datastar_event_head;
     const tail = datastar_event_tail;
-    assert(body.len == head.len + page.len + tail.len);
-    assert(std.mem.eql(u8, body[0..head.len], head));
-    assert(std.mem.eql(u8, body[head.len..][0..page.len], page));
-    assert(std.mem.eql(u8, body[head.len + page.len ..], tail));
+    if (std.mem.indexOfAny(u8, page, "\r\n") == null) {
+        assert(body.len == head.len + page.len + tail.len);
+        assert(std.mem.eql(u8, body[0..head.len], head));
+        assert(std.mem.eql(u8, body[head.len..][0..page.len], page));
+        assert(std.mem.eql(u8, body[head.len + page.len ..], tail));
+        return;
+    }
+    // A page of many lines (an `either` answer's random bytes): a data
+    // line for each, read back as the browser reads it.
+    assert(body.len == sse.patch_event_size(page));
+    const read = sse.read_event_value(
+        body,
+        "datastar-patch-elements",
+        "elements",
+        env.read_buf[0..body.len],
+    ).?;
+    const expected = sse.line_breaks_as_lf(page, env.expected_buf[0..page.len]);
+    assert(std.mem.eql(u8, read, expected));
 }
 
 /// An answer the server could take or not: refused, nothing changed;
@@ -1905,22 +1930,20 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
         }
         return;
     }
-    const page_len = if (!request.datastar or response.body.len == 0)
-        response.body.len
-    else
-        response.body.len - datastar_event_head.len - datastar_event_tail.len;
-    assert(page_len <= answer.len);
-    const page = answer[answer.len - page_len ..];
-    page_check(env, response.body, page);
     // What is not page: the header, then the log entry's body
-    // and the dispatch count between its two sections.
+    // and the dispatch count between its two sections. The page is
+    // what is left: its size in a Datastar response depends on its
+    // line breaks, so it is not read off the response.
     const header_len = answer_header_len(answer);
-    const middle = answer.len - page_len - header_len;
     const body_len = if (request.either_entry_len == 0)
         0
     else
         request.either_entry_len - @sizeOf(wal_mod.EntryHeader);
-    assert(middle == body_len + 1);
+    assert(header_len + body_len + 1 <= answer.len);
+    const page_len = answer.len - header_len - body_len - 1;
+    if (!request.datastar) assert(page_len == response.body.len);
+    const page = answer[answer.len - page_len ..];
+    page_check(env, response.body, page);
     env.stats.either_accepted += 1;
     env.stats.accepted += 1;
 }

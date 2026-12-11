@@ -65,9 +65,13 @@ pub const ResponseBuffer = enum {
 ///   the longest headers with a cookie).
 /// - A Datastar request: the event stream's headers with room for the
 ///   longest cookie (`sse.headers_max`, 352), then one patch event's
-///   framing around the page (`sse.patch_event_overhead`, 48).
+///   framing around the page (`sse.patch_event_overhead`, 48). That is
+///   for a page of one line: every line break in it adds a data line's
+///   prefix (`sse.patch_event_line_overhead`, 15 bytes; 14 for a CR LF),
+///   so a Datastar page's room depends on what it holds, and
+///   `page_fits` is the check. This bound is the necessary half of it.
 ///
-/// The largest page, in bytes, for each:
+/// The largest page, in bytes, for each (for Datastar, of one line):
 ///
 /// | buffer                 | full page            | Datastar                  |
 /// |------------------------|----------------------|---------------------------|
@@ -83,15 +87,16 @@ pub const ResponseBuffer = enum {
 /// benchmarked decision) and `http.response_large_max` (128 KiB,
 /// borrowed by a sidecar's page over 64 KiB) say why.
 ///
-/// What a page over it gets, and who checks: a sidecar's page over the
-/// large budget is refused with its whole handle answer when the
-/// server reads the RESULT, before any of its writes are applied
-/// (`server.zig`, `page_fits_response`); between the two budgets it
-/// borrows a large buffer, or is refused the same way when all are
-/// held. The SDK refuses at the render a page over the large full-page
-/// budget (`answer.ts`, `page_max` in the vectors): the CALL does not
-/// say whether the request is Datastar's, so the 16 bytes between the
-/// two budgets are the server's to refuse alone.
+/// What a page over it gets, and who checks (`page_fits` for each): a
+/// sidecar's page that does not fit a large buffer is refused with its
+/// whole handle answer when the server reads the RESULT, before any of
+/// its writes are applied (`server.zig`, `page_refused`); one that fits
+/// a large buffer and not the connection's borrows one, or is refused
+/// the same way when all are held. The SDK refuses at the render a
+/// page over the large full-page budget (`answer.ts`, `page_max` in the
+/// vectors): the CALL does not say whether the request is Datastar's,
+/// so a Datastar page within that budget that does not fit once
+/// encoded is the server's to refuse alone.
 ///
 /// Native handlers have the connection's budget only, and borrow
 /// nothing: a native page is rendered straight into the connection's
@@ -107,6 +112,30 @@ pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
         buffer.size() - header_reserve;
 }
 
+/// Whether `page` fits the response it is for, in `buffer`, once
+/// encoded: a full page within `page_max`; a Datastar page as its
+/// patch event (`sse.patch_event_size`, one data line per line of the
+/// page) within what the event stream's headers leave of the buffer.
+///
+/// The worst case is a Datastar page of only line breaks (LF or CR),
+/// each byte a line of its own, 16 bytes in the event: such a page fits
+/// up to 4,071 bytes in a connection's buffer and 8,167 in a large one,
+/// where a page of one line fits up to 65,136 and 130,672. A page that
+/// does not fit is refused whole, as any page over its budget is (the
+/// callers: `server.zig`, `commit_render` for a native page,
+/// `page_refused` and `page_buffer_reserve` for a sidecar's), never cut:
+/// `encode_response` (`src/app.zig`) stops the server on one.
+///
+/// What it costs: a Datastar page is read once to count its line
+/// breaks, at most 128 KiB, per check. A full page is not read.
+pub fn page_fits(buffer: ResponseBuffer, is_datastar_request: bool, page: []const u8) bool {
+    if (!is_datastar_request) return page.len <= page_max(buffer, false);
+    // A page longer than the one-line bound cannot fit: no need to read it.
+    if (page.len > page_max(buffer, true)) return false;
+    const event_max = buffer.size() - sse.headers_max;
+    return sse.patch_event_size(page) <= event_max;
+}
+
 comptime {
     // Each subtrahend fits, so a budget regression fails to build
     // rather than underflowing at runtime (TB's `message_buffer.zig`
@@ -119,6 +148,15 @@ comptime {
     assert(page_max(.large, true) == 130_672);
     // A large page is one a connection's buffer cannot hold.
     assert(page_max(.large, true) > page_max(.connection, false));
+    // The worst case of `page_fits`: a Datastar page of only line
+    // breaks, 16 bytes each in the event. The largest such page that
+    // fits, and one byte more that does not.
+    const line_break_event_bytes = sse.patch_event_line_overhead + 1;
+    for ([_]ResponseBuffer{ .connection, .large }, [_]u32{ 4_071, 8_167 }) |buffer, breaks_max| {
+        const event_max = buffer.size() - sse.headers_max;
+        assert(sse.patch_event_overhead + line_break_event_bytes * breaks_max <= event_max);
+        assert(sse.patch_event_overhead + line_break_event_bytes * (breaks_max + 1) > event_max);
+    }
     // The event stream's headers keep 256 bytes for a cookie
     // (`sse.headers_max`): the longest the server writes fits.
     const sse_headers_without_cookie = sse.headers_max - 256;

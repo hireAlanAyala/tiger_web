@@ -428,12 +428,24 @@ rest is deferred, each with why and what would start it.
   protocol 11. The assertion a sidecar's session answer could reach is
   gone, and the fuzzer sends session changes and checks the cookie
   (`docs/internal/decision-sessions.md`).
-- [ ] **A deadline on sending a response**, counted as time without
+- [x] **A deadline on sending a response**, counted as time without
   progress, not the life of the connection (a live stream stays open),
   and **the Datastar multi-line framing** (item below, "Multi-line
   HTML in a Datastar response"). Live updates holds connections open;
   a client that stops reading must not hold a buffer for good. The
-  response pool's count (8) is revisited then.
+  response pool's count (8) is revisited then. Done 2026-12-11. The
+  deadline already existed: the kernel's `TCP_USER_TIMEOUT` (90 s, set
+  on every connection in `io.zig`) aborts a response that makes no
+  progress, the send fails and the buffer is given back; measured 92.5
+  to 94 s for a client that stops reading and one that vanishes, with
+  all 8 buffers held and freed (`docs/internal/send-stall-findings.md`).
+  The count stays 8. Not bounded, and not built: a client that keeps
+  taking a few bytes (each restarts the 90 s), an idle keep-alive
+  connection and one that sent half a request (a live peer answers
+  keepalive); they hold a connection, and the first a buffer. The
+  framing: each line of a page is its own `data: elements` line, and a
+  Datastar page is checked by its size once encoded (`sse.zig`,
+  `http_response.page_fits`).
 - [ ] **Failure outcomes counted**: how many requests ended in each
   framework failure page, by outcome, in the metrics the server
   already emits. With every answer a 200, this is the only signal.
@@ -772,11 +784,19 @@ An item ticked off was fixed after; how is said at its end.
   no pointer). The cross-language vector has NULLs before and after
   values and a float in a column of integers; `query_raw` has a test
   through SQLite; `row_format_fuzz` gives each cell a type of its own.
-- [ ] **Multi-line HTML in a Datastar response arrives cut to its
+- [x] **Multi-line HTML in a Datastar response arrives cut to its
   first line** (read): `encode_patch_event` writes one `data: elements`
   line before the whole fragment (`src/framework/sse.zig`), and in the
   SSE format every line needs its own `data:`. No page in the
-  repository sends a Datastar request yet.
+  repository sends a Datastar request yet. Done 2026-12-11: one
+  `data: elements` line per line, at CR LF, CR or LF (the signals
+  event likewise), as Datastar's client reads them (its `fetch.ts`).
+  A line break costs 15 bytes in the event, so a Datastar page fits by
+  its encoded size (`http_response.page_fits`); the worst case, a page
+  of only line breaks, fits up to 4,071 bytes in a connection's buffer
+  and 8,167 in a large one, and over that is refused whole like any
+  page over its limit. Sim tests on both paths, encoder unit tests,
+  and an encode-then-read round trip in `render_fuzz`.
 - [x] **TypeScript projects have no sessions** (read). Done
   2026-12-11 (`docs/internal/decision-sessions.md`): every CALL names
   the visitor and the user, a handle signs in or out, and a person's

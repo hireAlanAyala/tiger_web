@@ -21,11 +21,17 @@
 //!     so they abut the body, see http_response.backfill_headers.)
 //!   - For Datastar responses: offset is zero (SSE writes from the
 //!     start of the buffer), `keep_alive == false`, and the wire
-//!     begins with the HTTP status line.
+//!     begins with the HTTP status line. The event, read back as the
+//!     browser reads it (`sse.read_event_value`), is the page with each
+//!     line break (CR LF, CR or LF) as LF, and its size is the one this
+//!     file works out on its own (`patch_event_size_model`).
 //!
 //! HTML shapes are bounded to the body budget — generating html
 //! larger than the budget is a separate, panicking contract that
-//! `sim` already covers (handlers must not over-render).
+//! `sim` already covers (handlers must not over-render). A Datastar
+//! page's budget depends on its line breaks: a page rolled that does
+//! not fit once encoded is checked to be refused (`page_fits` false,
+//! and the model agrees), then cut shorter until it fits, and encoded.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -33,6 +39,7 @@ const message = @import("project").message;
 const app = @import("app.zig");
 const http = @import("framework/http.zig");
 const auth = @import("framework/auth.zig");
+const sse = @import("framework/sse.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const PRNG = @import("stdx").PRNG;
 
@@ -44,6 +51,10 @@ const Counters = struct {
     fullpage_count: u64 = 0,
     large_count: u64 = 0,
     with_cookie: u64 = 0,
+    /// Datastar pages that did not fit once encoded (`page_fits` false).
+    datastar_refused: u64 = 0,
+    /// Datastar pages encoded with more than one line.
+    datastar_multi_line: u64 = 0,
 };
 
 pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
@@ -62,9 +73,11 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
         iteration(&prng, &send_buf, &html_buf, &key, &counters);
     }
 
-    log.info("Render fuzz done: iterations={d} datastar={d} fullpage={d} cookie={d}", .{
-        counters.iterations,     counters.datastar_count,
-        counters.fullpage_count, counters.with_cookie,
+    log.info("Render fuzz done: iterations={d} datastar={d} fullpage={d} cookie={d} " ++
+        "datastar_refused={d} datastar_multi_line={d}", .{
+        counters.iterations,       counters.datastar_count,
+        counters.fullpage_count,   counters.with_cookie,
+        counters.datastar_refused, counters.datastar_multi_line,
     });
     assert(counters.iterations == events_max);
     // Generator-coverage gate — see codec_fuzz for rationale. At
@@ -73,6 +86,8 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
         assert(counters.datastar_count > 0);
         assert(counters.fullpage_count > 0);
         assert(counters.large_count > 0);
+        assert(counters.datastar_refused > 0);
+        assert(counters.datastar_multi_line > 0);
     }
 }
 
@@ -105,14 +120,27 @@ fn generate_input(
         max_html_len
     else
         prng.range_inclusive(usize, 0, max_html_len);
-    for (html_buf[0..html_len]) |*b| b.* = prng.int(u8);
+    // Line breaks matter to a Datastar page (each line is a data line
+    // of its own): one page in four is made mostly of them and of the
+    // bytes beside them in an event (`d`, `:`, space), the rest random.
+    // Such a page is at most 16 KiB: a Datastar page of only line
+    // breaks fits up to 4,071 and 8,167 bytes (`page_fits`), so this
+    // rolls both sides of either, and keeps smoke fast.
+    var page_len = html_len;
+    if (prng.chance(.{ .numerator = 1, .denominator = 4 })) {
+        page_len = @min(html_len, 16 * 1024);
+        const alphabet = "\r\n\r\n\r\nda: <>";
+        for (html_buf[0..page_len]) |*b| b.* = alphabet[prng.index(alphabet)];
+    } else {
+        prng.fill(html_buf[0..page_len]);
+    }
     for (key) |*b| b.* = prng.int(u8);
     return .{
         .status = random_status(prng),
         .session = random_session(prng),
         .is_datastar = is_datastar,
         .identity = random_identity(prng),
-        .html_len = html_len,
+        .html_len = page_len,
     };
 }
 
@@ -130,7 +158,11 @@ fn iteration(
     const large = prng.chance(.{ .numerator = 1, .denominator = 4 });
     const send_buf = if (large) send_buf_large[0..] else send_buf_large[0..http.send_buf_max];
     if (large) counters.large_count += 1;
-    const input = generate_input(prng, key, html_buf, send_buf.len);
+    var input = generate_input(prng, key, html_buf, send_buf.len);
+    const buffer: app.ResponseBuffer = if (large) .large else .connection;
+    if (input.is_datastar) {
+        input.html_len = datastar_page_fitted(buffer, html_buf[0..input.html_len], counters);
+    }
 
     const result = app.encode_response(
         input.status,
@@ -153,8 +185,10 @@ fn iteration(
     const wire = send_buf[wire_start..wire_end];
 
     if (input.is_datastar) {
-        assert_datastar_response(wire, result);
+        assert_datastar_response(wire, html_buf[0..input.html_len], result);
         counters.datastar_count += 1;
+        const page = html_buf[0..input.html_len];
+        if (std.mem.indexOfAny(u8, page, "\r\n") != null) counters.datastar_multi_line += 1;
     } else {
         assert_full_page_response(wire, html_buf[0..input.html_len], result);
         counters.fullpage_count += 1;
@@ -186,8 +220,55 @@ fn iteration(
     counters.iterations += 1;
 }
 
-/// Datastar/SSE response wire-shape assertions.
-fn assert_datastar_response(wire: []const u8, result: app.CommitResult) void {
+/// The length of a Datastar page that fits its response once encoded.
+/// A page rolled that does not fit is refused (`page_fits` false, and
+/// this file's own model of the event's size agrees it is over), then
+/// cut to half until it fits.
+fn datastar_page_fitted(
+    buffer: app.ResponseBuffer,
+    page: []const u8,
+    counters: *Counters,
+) usize {
+    const event_max = buffer.size() - sse.headers_max;
+    var page_len = page.len;
+    if (!app.response_page_fits(buffer, true, page)) {
+        counters.datastar_refused += 1;
+        assert(page.len > app.response_body_max(buffer, true) or
+            patch_event_size_model(page) > event_max);
+        while (!app.response_page_fits(buffer, true, page[0..page_len])) page_len /= 2;
+    }
+    assert(patch_event_size_model(page[0..page_len]) <= event_max);
+    return page_len;
+}
+
+/// The size of a page's patch event, worked out byte by byte apart
+/// from `sse.zig`: the head (31), then for each line the prefix (15),
+/// its bytes and an LF, then the blank line. A line ends at CR LF, CR
+/// or LF.
+fn patch_event_size_model(page: []const u8) usize {
+    const head = "event: datastar-patch-elements\n".len;
+    const prefix = "data: elements ".len;
+    var size: usize = head + prefix;
+    var index: usize = 0;
+    while (index < page.len) : (index += 1) {
+        switch (page[index]) {
+            '\r' => {
+                if (index + 1 < page.len and page[index + 1] == '\n') index += 1;
+                size += 1 + prefix;
+            },
+            '\n' => size += 1 + prefix,
+            else => size += 1,
+        }
+    }
+    return size + "\n\n".len;
+}
+
+/// Datastar/SSE response wire-shape assertions, and the page read back.
+fn assert_datastar_response(
+    wire: []const u8,
+    page: []const u8,
+    result: app.CommitResult,
+) void {
     // SSE writes from offset 0 (Connection: close, no header reserve).
     assert(result.response.offset == 0);
     assert(!result.response.keep_alive);
@@ -195,7 +276,32 @@ fn assert_datastar_response(wire: []const u8, result: app.CommitResult) void {
     // Header terminator must exist — otherwise the client never sees
     // a header block end and assert_no_header_injection silently
     // no-ops (returns early when `\r\n\r\n` isn't found).
-    assert(std.mem.indexOf(u8, wire, "\r\n\r\n") != null);
+    const term = std.mem.indexOf(u8, wire, "\r\n\r\n").?;
+    const stream = wire[term + 4 ..];
+    // An empty page sends no event.
+    if (page.len == 0) {
+        assert(stream.len == 0);
+        return;
+    }
+    assert(stream.len == patch_event_size_model(page));
+
+    // Read back as the browser reads it: the page, each line break LF.
+    var read_buf: [http.response_large_max]u8 = undefined;
+    const read = sse.read_event_value(
+        stream,
+        "datastar-patch-elements",
+        "elements",
+        &read_buf,
+    ).?;
+    var read_index: usize = 0;
+    var page_index: usize = 0;
+    while (page_index < page.len) : (page_index += 1) {
+        const byte = page[page_index];
+        if (byte == '\r' and page_index + 1 < page.len and page[page_index + 1] == '\n') continue;
+        assert(read[read_index] == if (byte == '\r') '\n' else byte);
+        read_index += 1;
+    }
+    assert(read_index == read.len);
 }
 
 /// Full-page response wire-shape assertions.

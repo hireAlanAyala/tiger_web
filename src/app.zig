@@ -549,6 +549,10 @@ const sse = @import("framework/sse.zig");
 /// response and who checks are beside it, in the framework
 /// (`http_response.page_max`), where the protocol's vectors read it too.
 pub const response_body_max = http_response.page_max;
+/// Whether a page fits its response once encoded: for a Datastar
+/// request its size in the response depends on its line breaks
+/// (`http_response.page_fits`).
+pub const response_page_fits = http_response.page_fits;
 pub const ResponseBuffer = http_response.ResponseBuffer;
 
 // commit_and_encode removed — inlined into server.commit_dispatch.
@@ -579,16 +583,21 @@ pub fn encode_response(
     const buffer: ResponseBuffer =
         if (send_buf.len == http.response_large_max) .large else .connection;
     assert(send_buf.len == buffer.size());
-    if (html.len > response_body_max(buffer, is_datastar_request)) {
-        @panic("render output exceeded send buffer (" ++
-            std.fmt.comptimePrint("{}KB", .{http.send_buf_max / 1024}) ++
-            ") — reduce items per page or shrink templates");
+    // The callers checked the page (`server.zig`: `commit_render`,
+    // `page_refused`, `page_buffer_reserve`) and refused one that does
+    // not fit: past them, one is a bug, and is not cut.
+    if (!response_page_fits(buffer, is_datastar_request, html)) {
+        @panic("render output exceeded its response's buffer once encoded");
     }
     if (is_datastar_request) {
         var pos: usize = 0;
         pos += sse.encode_headers(send_buf[pos..], set_cookie);
         if (html.len > 0) {
-            pos += sse.encode_render_result(send_buf[pos..], html);
+            const event_len = sse.encode_render_result(send_buf[pos..], html);
+            // Pair: the size `response_page_fits` checked is the size
+            // written. A second walk of the page: under `verify` only.
+            if (constants.verify) assert(event_len == sse.patch_event_size(html));
+            pos += event_len;
         }
         return .{
             .status = status,

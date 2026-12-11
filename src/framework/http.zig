@@ -43,7 +43,8 @@ pub const send_buf_max = 64 * 1024;
 /// What it bounds: the bytes of one HTTP response, headers and page,
 /// of a sidecar's handler. The most page each kind of response carries
 /// is `http_response.page_max`: 130,688 for a full page, 130,672 for a
-/// Datastar request.
+/// Datastar request's page of one line (less with line breaks:
+/// `http_response.page_fits`).
 ///
 /// Why 128 KiB: twice a connection's own. A sidecar's handle answer is
 /// 256 KiB at most (`Server.handle_answer_max`, 262,134 bytes),

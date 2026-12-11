@@ -2804,20 +2804,25 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // A Datastar page is rendered into a scratch buffer the size
             // of a connection's send buffer, which holds less once the
-            // event's framing is added: a page between the two is made
-            // and cannot be sent. (A full page is rendered into the send
-            // buffer behind the room for its headers, and fits.) This is
-            // after the commit: when it kept a write or a dispatch, they
-            // stand, and the client is told so. When it kept nothing (a
-            // read, or a mutation whose handle wrote nothing), nothing
-            // was changed, and the same request makes the same page.
-            const page_max = App.response_body_max(.connection, conn.is_datastar_request);
-            if (html.len > page_max) {
+            // event's framing is added, and less again for each line
+            // break the page holds (each line is a data line of its own,
+            // `http_response.page_fits`): a page that fits the one and
+            // not the other is made and cannot be sent. (A full page is
+            // rendered into the send buffer behind the room for its
+            // headers, and fits.) This is after the commit: when it kept
+            // a write or a dispatch, they stand, and the client is told
+            // so. When it kept nothing (a read, or a mutation whose
+            // handle wrote nothing), nothing was changed, and the same
+            // request makes the same page.
+            if (!App.response_page_fits(.connection, conn.is_datastar_request, html)) {
                 log.mark.warn("render: the page of .{s} is {d} bytes, the limit is {d}{s}", .{
                     @tagName(msg.operation),
                     html.len,
-                    page_max,
-                    if (conn.is_datastar_request) " for a Datastar request" else "",
+                    App.response_body_max(.connection, conn.is_datastar_request),
+                    if (conn.is_datastar_request)
+                        " for a Datastar request of one line (each line break takes 15 more)"
+                    else
+                        "",
                 });
                 if (slot.native_applied) assert(msg.operation.is_mutation());
                 const outcome: CancelOutcome =
@@ -2906,12 +2911,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Null when the page of a parsed answer fits the response it
-        /// is for, in a large buffer if not in the connection's own
-        /// (`App.response_body_max(.large, ...)`); otherwise, with a
-        /// warning, a violation when the SDK refuses the same page
-        /// (`answer.ts`, `handleAnswerEncode`). It checks a full page's
-        /// budget, not knowing whether a request is Datastar's: a
-        /// Datastar page between the two budgets just fails. Checked
+        /// is for once encoded, in a large buffer if not in the
+        /// connection's own (`App.response_page_fits(.large, ...)`: a
+        /// Datastar page by its size as an event, a data line for each
+        /// of its lines); otherwise, with a warning, a violation when
+        /// the SDK refuses the same page (`answer.ts`,
+        /// `handleAnswerEncode`). The SDK checks a full page's budget,
+        /// not knowing whether a request is Datastar's: a Datastar page
+        /// within that budget that does not fit just fails. Checked
         /// here, before `.execute_writes`, so a page that cannot be
         /// sent fails the request with none of its writes applied. A
         /// worker completion's page or a cron's is not sent: no limit.
@@ -2924,14 +2931,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(slot.kind == .worker_completion or slot.kind == .cron);
                 return null;
             };
-            const page_max = App.response_body_max(.large, conn.is_datastar_request);
-            if (html_len <= page_max) return null;
+            const datastar = conn.is_datastar_request;
+            if (App.response_page_fits(.large, datastar, slot.sidecar.html())) return null;
             log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
                 "the limit is {d}{s}", .{
                 @tagName(slot.sidecar.operation),
                 html_len,
-                page_max,
-                if (conn.is_datastar_request) " for a Datastar request" else "",
+                App.response_body_max(.large, datastar),
+                if (datastar)
+                    " for a Datastar request of one line (each line break takes 15 more)"
+                else
+                    "",
             });
             const sdk_page_max = comptime App.response_body_max(.large, false);
             comptime assert(App.response_body_max(.large, true) < sdk_page_max);
@@ -2950,11 +2960,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.response_large == null);
             const conn = slot.connection orelse return true;
             const html_len = slot.sidecar.html_len;
-            // Pair: `page_refused` refused a page over this.
-            assert(html_len <= App.response_body_max(.large, conn.is_datastar_request));
-            if (html_len <= App.response_body_max(.connection, conn.is_datastar_request)) {
-                return true;
-            }
+            const html = slot.sidecar.html();
+            const datastar = conn.is_datastar_request;
+            // Pair: `page_refused` refused a page that does not fit this.
+            assert(html_len <= App.response_body_max(.large, datastar));
+            if (constants.verify) assert(App.response_page_fits(.large, datastar, html));
+            if (App.response_page_fits(.connection, datastar, html)) return true;
             slot.response_large = server.response_pool.acquire() orelse {
                 log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
                     "over a connection's {d}, and all {d} large response buffers are in use", .{
@@ -3726,6 +3737,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const buffer = slot.response_large;
             const buffer_kind: App.ResponseBuffer = if (buffer == null) .connection else .large;
             assert(html.len <= App.response_body_max(buffer_kind, conn.is_datastar_request));
+            if (constants.verify) {
+                assert(App.response_page_fits(buffer_kind, conn.is_datastar_request, html));
+            }
             const send_buf: []u8 = if (buffer) |large| large else &conn.send_buf;
 
             const commit_result = App.encode_response(

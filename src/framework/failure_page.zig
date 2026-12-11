@@ -126,7 +126,13 @@ fn datastar_response(comptime outcome: Outcome) []const u8 {
         "padding:0.75rem 1rem;background:#fff4f4;color:#222;" ++
         "border-bottom:1px solid #d99;font-family:system-ui,sans-serif;cursor:pointer\">" ++
         "<strong>" ++ words.heading ++ "</strong> " ++ words.paragraph ++ "</div>";
-    comptime assert(std.mem.indexOfScalar(u8, element, '\n') == null);
+    // One data line: the element holds no line break, LF or CR, each
+    // of which would end the line and leave the rest out of the event
+    // (`sse.zig`).
+    comptime {
+        @setEvalBranchQuota(8 * element.len);
+        assert(std.mem.indexOfAny(u8, element, "\r\n") == null);
+    }
     return sse.status_and_headers ++
         "\r\n" ++
         "event: datastar-patch-elements\n" ++

@@ -20,6 +20,7 @@ const rows_holding = sidecar_harness.rows_holding;
 const rows_count = sidecar_harness.rows_count;
 const answer_with_inserts = sidecar_harness.answer_with_inserts;
 const expect_rows_inserted = sidecar_harness.expect_rows_inserted;
+const expect_datastar_page = sidecar_harness.expect_datastar_page;
 
 test "sidecar: a write that fails rolls the request back and fails it" {
     // A handler returned two writes and a worker dispatch. The second
@@ -395,6 +396,88 @@ test "handle answer: a page at the response's limit is delivered whole" {
     try std.testing.expectEqual(@as(i64, 2), rows_count(&h));
 }
 
+/// A POST whose answer inserts the row of `email` and renders `page`.
+fn answer_with_page_bytes(email: []const u8, page: []const u8) !Answer {
+    var answer = try Answer.init(1);
+    answer.write(Answer.insert_sql, &.{ email, "code" });
+    answer.int(u8, 0);
+    answer.page_bytes(page);
+    return answer;
+}
+
+test "Datastar: a page of many lines arrives with every line" {
+    // Each line of the page is a data line of its own: the browser
+    // keeps only data lines, so a page behind one prefix would arrive
+    // cut to its first line. Line breaks of every kind, an empty line,
+    // a line that begins with `data:`, a final line break.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const page = "<ul id=\"list\">\n  <li>one</li>\r\n  <li>two</li>\r" ++
+        "data: selector #elsewhere\n\n</ul>\n";
+    var answer = try answer_with_page_bytes("a", page);
+    defer answer.deinit();
+
+    h.sidecar.handle_result_data = answer.data();
+    h.inject_post_datastar();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try expect_datastar_page(resp.body, page);
+    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, resp.body, "data: elements "));
+    try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
+}
+
+test "Datastar: a page of only line breaks fits by its size once encoded" {
+    // The worst case: each byte a line, 16 bytes in the event
+    // (`http_response.page_fits`). 4,071 fit a connection's buffer;
+    // one more borrows a large buffer; 8,167 fit that; one more is
+    // refused whole, nothing applied, though it is far under the
+    // budget of a page of one line.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const breaks = try std.testing.allocator.alloc(u8, 8_168);
+    defer std.testing.allocator.free(breaks);
+
+    @memset(breaks, '\n');
+
+    const emails = [_][]const u8{ "a", "b", "c" };
+    for ([_]usize{ 4_071, 4_072, 8_167 }, emails) |page_len, email| {
+        var answer = try answer_with_page_bytes(email, breaks[0..page_len]);
+        defer answer.deinit();
+
+        h.sidecar.handle_result_data = answer.data();
+        h.inject_post_datastar();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        h.sidecar.handle_result_data = null;
+        try resp.expect_ok();
+        try expect_datastar_page(resp.body, breaks[0..page_len]);
+        try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, email, "code"));
+        h.prepare_next_request();
+        try std.testing.expectEqual(pool_count, pool_free(&h));
+    }
+
+    var over = try answer_with_page_bytes("d", breaks);
+    defer over.deinit();
+
+    h.sidecar.handle_result_data = over.data();
+    const mark = marks.check("the page of .{s} is {d} bytes, the limit");
+    h.inject_post_datastar();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp.expect_failure_datastar(.failed);
+    try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "d", "code"));
+    try std.testing.expectEqual(pool_count, pool_free(&h));
+}
+
 // =====================================================================
 // Large pages: a page over a connection's own send buffer borrows a
 // 128 KiB buffer from the pool allocated at startup
@@ -676,8 +759,9 @@ test "large page: a send error frees the buffer" {
 
     try pool_hold_all(&h, answers);
     // The sends waiting on the clients fail: a connection the kernel
-    // gave up on (its TCP_USER_TIMEOUT, the server's idle timeout) ends
-    // the same way, in a send that fails.
+    // gave up on (its TCP_USER_TIMEOUT, 90 s without the client taking
+    // any of the response, `io.zig` `set_tcp_options`) ends the same
+    // way, in a send that fails (`docs/internal/finding-stalled-reader.md`).
     const mark = marks.check("send: error");
     h.io.send_fault_probability = PRNG.ratio(1, 1);
     tick_until(&h, pool_count, response_sending);

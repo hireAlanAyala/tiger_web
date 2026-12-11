@@ -175,4 +175,8 @@ req/s, TypeScript 2 KB pages 51,271 → 54,544 req/s. The pool's size is 8,
 measured on 2026-12-09 (`docs/plans/limits.md`): it covers about 4
 slow clients. Owner, 2026-12-10 (7ae820c): it stays 8 until the server
 has a deadline on a send, and the count is decided with that
-(`constants.response_large_buffers_max`).
+(`constants.response_large_buffers_max`). Measured 2026-12-11
+(`send-stall-findings.md`): the deadline is the kernel's, the 90 s
+`TCP_USER_TIMEOUT` set on every connection, which aborts a response
+that makes no progress and so gives its buffer back; the count stays 8.
+A client that keeps reading slowly is not bounded by it.
