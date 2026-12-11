@@ -78,6 +78,7 @@ comptime {
     _ = @import("framework/auth.zig");
     _ = @import("framework/checksum.zig");
     _ = @import("framework/cron.zig");
+    _ = @import("framework/live.zig");
 
     // NOTE: framework/stdx/* files are intentionally NOT imported
     // here. tiger_unit_tests.zig has `stdx` wired as a module (via

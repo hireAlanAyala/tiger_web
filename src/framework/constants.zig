@@ -328,6 +328,135 @@ comptime {
 }
 
 // ---------------------------------------------------------------------------
+// Live updates — the streams' bookkeeping (`live.zig`).
+// `docs/plans/live-updates.md` gives the rules. The server's own limits,
+// not a sidecar's: nothing here crosses the wire to it.
+// ---------------------------------------------------------------------------
+
+/// The most streams open at once. What it bounds: the streams' table
+/// (`live.Streams`, a fixed array allocated with the server), the
+/// connections streams may hold, and the scans of it (which stream is
+/// re-rendered next, a session change). Why 64: half the connections
+/// (`connections_max`), so streams can never shut out the requests
+/// the pages themselves make; and at 2 ms a render, 64 streams each
+/// re-rendered every `live_render_gap_ms` cost a quarter of the
+/// sidecar's time. What a stream request past it gets: no place,
+/// refused before any handler runs, told to retry later
+/// (`live_retry_*`). Who checks: `Streams.open`.
+pub const live_streams_max: u8 = 64;
+
+/// The most streams one visitor may hold. Why 4: a browser opens at
+/// most 6 connections to a host, and 2 are left for the page's own
+/// requests, so a visitor's streams can never starve its own page.
+/// What a fifth gets: refused as for no place. Who checks:
+/// `Streams.open`.
+pub const live_streams_per_visitor_max: u8 = 4;
+
+/// The least time between the end of one render of a stream and the
+/// start of its next. What it bounds: the sidecar time one stream can
+/// take, whatever the rate of writes to the tables it reads. Why
+/// 500 ms: 64 streams at 2 ms a render cost 64 × 2 / 500, 25% of the
+/// sidecar. Counted from a render's end, so a slow render never brings
+/// its stream's next one forward. Who checks: `Streams.next`.
+pub const live_render_gap_ms: u32 = 500;
+
+/// The wait after a re-render that failed: the least, doubled per
+/// failure in a row, up to the most. Why a backoff: a page whose
+/// handler throws would otherwise take a render every gap for as long
+/// as its tables change. Why 1 s to 30 s: the first retry is soon
+/// enough that a passing cause (a sidecar restarting) is not seen by
+/// the reader, and 30 s is the heartbeat's period, the longest a reader
+/// waits for any sign of the stream. Who checks: `Streams.next`.
+pub const live_backoff_min_ms: u32 = 1_000;
+pub const live_backoff_max_ms: u32 = 30_000;
+
+/// How long a stream must have been due before it is re-rendered while
+/// a connection waits for a pipeline slot. Why 5 s: a re-render only
+/// delays a request (one sidecar runs handlers in turn), so waiting
+/// requests go first; but a page left stale for longer than a reader
+/// thinks a page takes to load reads as broken. Who checks:
+/// `Streams.next`.
+pub const live_overdue_ms: u32 = 5_000;
+
+/// A stream's lifetime before the server ends it, moved up to
+/// `live_spread_percent` either way at random so that streams opened
+/// together do not all reopen together. Why it ends at all: places
+/// rotate, and the visitor's cookie is read again when it reopens (a
+/// signed-out cookie stops being honoured). Why 10 minutes: a reopen
+/// costs one render, so 64 streams reopening every 10 minutes is about
+/// one render each 9 s, nothing beside their updates. Who checks:
+/// `Streams.expired_next`.
+pub const live_lifetime_ms: u32 = 600_000;
+
+/// How long a stream may send nothing before it is sent an SSE
+/// comment. Why: proxies close a connection idle for long (nginx's
+/// default is 60 s), and a dead peer is only found when a send fails.
+/// 30 s is half the shortest common idle limit. Who checks:
+/// `Streams.heartbeat_next`.
+pub const live_heartbeat_ms: u32 = 30_000;
+
+/// The retry a refused stream request is told (`retry: N`): 50 ms for
+/// each refusal in the last 5 s, at least 5 s and at most 60 s, moved
+/// up to `live_spread_percent` either way at random. Why it grows with
+/// refusals: browsers refused together come back together, and a
+/// longer wait under more refusals spreads them out. Why at least 5 s:
+/// a place is freed only when a stream ends or its tab closes, rarely
+/// sooner, so asking again sooner is mostly refused again. Why at most
+/// 60 s: past a minute, a page that should be live reads as stale. What
+/// the count covers past the window: `live_refusal_bucket_ms`. Who
+/// computes it: `Streams.open`; the browser is told it in `retry: N`.
+pub const live_refusal_window_ms: u32 = 5_000;
+pub const live_retry_per_refusal_ms: u32 = 50;
+pub const live_retry_min_ms: u32 = 5_000;
+pub const live_retry_max_ms: u32 = 60_000;
+
+/// The width of one bucket of the refusal count (`live.Refusals`): the
+/// count covers the last `live_refusal_window_ms` and at most one
+/// bucket more. Why 500 ms: a count up to 10% too high moves the retry
+/// less than its own spread does, for 11 counters of two bytes.
+pub const live_refusal_bucket_ms: u32 = 500;
+
+/// How far the lifetime and the retry are moved at random, either
+/// way, in percent of their value.
+pub const live_spread_percent: u32 = 20;
+
+pub const live_render_gap_ticks: u32 = live_render_gap_ms / tick_ms;
+pub const live_backoff_min_ticks: u32 = live_backoff_min_ms / tick_ms;
+pub const live_backoff_max_ticks: u32 = live_backoff_max_ms / tick_ms;
+pub const live_overdue_ticks: u32 = live_overdue_ms / tick_ms;
+pub const live_lifetime_ticks: u32 = live_lifetime_ms / tick_ms;
+pub const live_heartbeat_ticks: u32 = live_heartbeat_ms / tick_ms;
+pub const live_refusal_bucket_ticks: u32 = live_refusal_bucket_ms / tick_ms;
+
+comptime {
+    assert(live_streams_max >= 1);
+    assert(live_streams_max <= connections_max / 2);
+    // A set of streams is one u64 (`live.Streams`, `StreamSet`).
+    assert(live_streams_max <= 64);
+    assert(live_streams_per_visitor_max >= 1);
+    assert(live_streams_per_visitor_max <= live_streams_max);
+    // Every duration is a whole number of ticks.
+    assert(live_render_gap_ticks * tick_ms == live_render_gap_ms);
+    assert(live_backoff_min_ticks * tick_ms == live_backoff_min_ms);
+    assert(live_backoff_max_ticks * tick_ms == live_backoff_max_ms);
+    assert(live_overdue_ticks * tick_ms == live_overdue_ms);
+    assert(live_lifetime_ticks * tick_ms == live_lifetime_ms);
+    assert(live_heartbeat_ticks * tick_ms == live_heartbeat_ms);
+    assert(live_refusal_bucket_ticks * tick_ms == live_refusal_bucket_ms);
+    assert(live_render_gap_ticks >= 1);
+    // A backoff is never shorter than the gap it replaces.
+    assert(live_backoff_min_ms >= live_render_gap_ms);
+    assert(live_backoff_min_ms <= live_backoff_max_ms);
+    assert(live_refusal_window_ms % live_refusal_bucket_ms == 0);
+    assert(live_retry_min_ms <= live_retry_max_ms);
+    assert(live_retry_max_ms % live_retry_per_refusal_ms == 0);
+    assert(live_spread_percent < 100);
+    // The longest countdown, a lifetime moved up, is far below half the
+    // range of the tick counter, which wraps.
+    assert(live_lifetime_ticks * (100 + live_spread_percent) / 100 < (1 << 31) / 100);
+}
+
+// ---------------------------------------------------------------------------
 // Workers — background dispatch.
 // ---------------------------------------------------------------------------
 

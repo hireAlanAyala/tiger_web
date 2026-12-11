@@ -1,6 +1,6 @@
 dev.env
 .claude/
-.zig-cache/
+.zig-cache
 zig-out/
 zig/
 # Build artifact: scripts/ci.zig symlinks zig-out/dist/tiger-web to repo root so

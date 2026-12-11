@@ -99,6 +99,7 @@ const Fuzzer = enum {
     codec,
     render,
     cron,
+    live,
     sidecar_answer,
     mutation_turn,
 
@@ -147,6 +148,9 @@ const Fuzzer = enum {
         // One pure state machine against its model: cheap per event,
         // a small surface.
         .cron = 1,
+        // The streams' bookkeeping against its model: as cheap per
+        // event as cron, with more rules and more state to cover.
+        .live = 2,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.
