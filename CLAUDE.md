@@ -298,6 +298,9 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | File | Role |
 |---|---|
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
+| `src/framework/server_workers.zig` | `ServerWorkersType(App, Server)` — the server's workers and crons, as functions that take the server (`Server.Workers`). It checks that a handle's dispatches can be taken and recorded, adds them to the pending index, sends their CALLs and their completions, and ends a worker that is dead. It also starts and ends the crons' runs. Its own file because `server.zig` is near the blob limit |
+| `src/framework/server_streams.zig` | `ServerStreamsType(Connection)` — the server's side of live updates (`Server.live`): the streams' bookkeeping bound to the connections that carry them. It opens or refuses a stream, ends its first render, and ends a stream when its client goes, its visitor's session changes or it has lived its time. Each tick it sends heartbeats. The glue that needs the pipeline stays in `server.zig` |
+| `src/framework/live.zig` | `Streams` — the streams of live updates as a pure state machine, as `cron.zig`'s schedule is. It decides which places are taken, which stream is re-rendered next and when, which needs a heartbeat, which has lived its time, and the retry a refused request is told. The server gives it its tick, the storage's commit counters and a random value; `docs/plans/live-updates.md` |
 | `src/framework/connection.zig` | `ConnectionType(IO, request_body_max)` — per-connection state machine (accepting → receiving → ready → sending); its receive buffer is sized by the project's body limit, and it holds a large response buffer while sending one |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser, given the project's `request_body_max` (pure parser, no response encoding — see decisions/always-200.md); the send and large response buffer sizes |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `peer_pid` (the process on the other end of a Unix socket, from the kernel), `run_once_for_ns` (ours) |
@@ -378,6 +381,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 |---|---|
 | `src/sim.zig` | Simulation tests (addTest) — `SimIO` + `SqliteStorage(:memory:)` with PRNG-driven fault injection, seeded via `from_seed_testing()` |
 | `src/sim_io.zig` | Simulated IO — deterministic replacement for the real IO, shared with sim_sidecar |
+| `src/sim_connection_streams.zig` | The connection's side of a stream, driven with `SimIO` and no server: its chunked events and heartbeats, the receive it keeps armed, its end from either side, and a refusal. After every stream the connection is free, told closed once, and holds no completion |
 | `src/sim_sidecar.zig` | Sidecar simulation's test root — imports the subject files below. Its project is the TypeScript example's (`examples/ecommerce-ts/tigerweb/project.generated.zig`), not the shop: every request goes to the simulated sidecar, but for one operation |
 | `src/sim_sidecar_harness.zig` | The simulated sidecar (builds CALL/RESULT frames in Zig), `TestHarness`, and the helpers more than one subject's tests use |
 | `src/sim_sidecar_lifecycle.zig` | Sidecar sim tests: the sidecar's connection and processes — READY, disconnects, restarts, timeouts, pacing |
@@ -389,6 +393,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/sim_sidecar_sessions.zig` | Sidecar sim tests: sessions — the visitor and user each CALL names, new visitors and forged cookies, sign-in and sign-out set after the commit and not on failure, refusals (user zero, a completion's or cron's), the identity kept across a wait for the mutation turn |
 | `src/sim_sidecar_native.zig` | Sidecar sim tests: the one operation with a Zig handle — its worker dispatches and writes, held to a sidecar's rules |
 | `src/sim_sidecar_sql_values.zig` | Sidecar sim tests: SQL a sidecar sends that cannot be run as given, values over the row format's limits |
+| `src/sim_sidecar_streams.zig` | Sidecar sim tests: streams of live updates, up to the first event. A Datastar GET to a live operation takes a place or is refused with a retry, and its request is the first render. The stream is kept with heartbeats until it lives its time, its client goes away or its visitor's session changes. Its clients are `SimIO`'s small ones |
 | `src/sim_sidecar_project.zig` | That project's root: the example's generated names, with one operation (`cancel_order`) given a native handler that dispatches a worker, for the "native worker" tests, a second cron (`list_items`, every 2 minutes) beside the example's, for the cron tests, and a read-modify-write mode of the native handler for `mutation_turn_fuzz.zig` |
 | `src/annotation_scanner_test.zig` | The annotation scanner's tests, apart from the scanner (`state_machine_test.zig`'s shape): together they passed the 256 KiB blob limit |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
@@ -409,6 +414,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/row_format_fuzz.zig` | Row format fuzzer — random row sets through serialize/deserialize round-trip |
 | `src/message_bus_fuzz.zig` | Message bus transport fuzzer |
 | `src/cron_fuzz.zig` | Cron schedule fuzzer — `cron.zig`'s schedule against a model in absolute 64-bit time, random ticks and outcomes, starting near the tick counter's wrap |
+| `src/live_fuzz.zig` | Live streams fuzzer — `live.zig`'s bookkeeping against a model of the plan's rules in absolute 64-bit time, starting near the tick counter's wrap. Each step opens, closes, commits, renders, sends or ends streams, and the machine's state must equal the model's after it |
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
 | `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly; each request sends a valid, forged or no cookie, and the CALLs' visitor and user and the response's cookie are checked |
