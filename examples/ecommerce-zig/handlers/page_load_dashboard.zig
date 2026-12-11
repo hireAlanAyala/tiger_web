@@ -18,8 +18,8 @@ pub const Context = t.HandlerContextType(
     Status,
 );
 
-pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
-    return t.Message.init(.page_load_dashboard, 0, prng.int(u128) | 1, {});
+pub fn gen_fuzz_message(_: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    return t.Message.init(.page_load_dashboard, 0, {});
 }
 
 // [route] .page_load_dashboard
@@ -27,7 +27,7 @@ pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = params;
     _ = body;
-    return t.Message.init(.page_load_dashboard, 0, 0, {});
+    return t.Message.init(.page_load_dashboard, 0, {});
 }
 
 // [prefetch] .page_load_dashboard

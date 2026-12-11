@@ -29,7 +29,6 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .transfer_inventory,
         pools.product_ids[src_idx],
-        prng.int(u128) | 1,
         transfer,
     );
 }
@@ -52,7 +51,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     if (body.len == 0) return null;
     const quantity = t.parse.json_u32_field(body, "quantity") orelse return null;
     if (quantity == 0) return null;
-    return t.Message.init(.transfer_inventory, id, 0, t.InventoryTransfer{
+    return t.Message.init(.transfer_inventory, id, t.InventoryTransfer{
         .target_id = sub_id,
         .quantity = quantity,
         .reserved = .{0} ** 12,

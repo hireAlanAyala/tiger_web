@@ -18,7 +18,6 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .get_collection,
         fuzz.pick_or_random_id(prng, pools.collection_ids),
-        prng.int(u128) | 1,
         {},
     );
 }
@@ -28,7 +27,7 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = body;
     const id = t.stdx.parse_uuid(params.get("id") orelse return null) orelse return null;
-    return t.Message.init(.get_collection, id, 0, {});
+    return t.Message.init(.get_collection, id, {});
 }
 
 // [prefetch] .get_collection

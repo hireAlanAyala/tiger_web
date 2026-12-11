@@ -19,7 +19,7 @@ const PRNG = @import("stdx").PRNG;
 
 pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
     const fuzz = t.fuzz;
-    return t.Message.init(.create_product, 0, prng.int(u128) | 1, fuzz.gen_product(prng));
+    return t.Message.init(.create_product, 0, fuzz.gen_product(prng));
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -41,7 +41,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     if (body.len == 0) return null;
     const product = parse_product_json(body) orelse return null;
     if (product.id == 0) return null;
-    return t.Message.init(.create_product, product.id, 0, product);
+    return t.Message.init(.create_product, product.id, product);
 }
 
 // [prefetch] .create_product

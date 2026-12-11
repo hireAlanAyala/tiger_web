@@ -115,14 +115,15 @@ pub fn StateMachineType(comptime Storage: type) type {
             self.storage.rollback();
         }
 
-        /// Resolve cookie credential → identity. Cross-cutting auth concern
-        /// owned by the SM, not the handlers. Returns the identity — caller
+        /// Resolve the request's cookie (`tiger_id`'s value, null when
+        /// it sent none) → identity. Cross-cutting auth concern owned by
+        /// the SM, not the handlers. Returns the identity — caller
         /// stores it per-slot.
         pub fn resolve_credential(
             self: *StateMachine,
-            msg: App.Message,
+            cookie: ?[]const u8,
         ) App.PrefetchIdentity {
-            if (msg.credential_slice()) |cv| {
+            if (cookie) |cv| {
                 if (auth.verify_cookie(cv, self.secret_key)) |verified| {
                     return .{
                         .user_id = verified.user_id,

@@ -19,7 +19,6 @@ pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .request_login_code,
         0,
-        prng.int(u128) | 1,
         fuzz.gen_login_code_request(prng),
     );
 }
@@ -43,7 +42,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     var req = std.mem.zeroes(t.LoginCodeRequest);
     stdx.copy_disjoint(.exact, u8, req.email[0..email.len], email);
     req.email_len = @intCast(email.len);
-    return t.Message.init(.request_login_code, 0, 0, req);
+    return t.Message.init(.request_login_code, 0, req);
 }
 
 // [prefetch] .request_login_code

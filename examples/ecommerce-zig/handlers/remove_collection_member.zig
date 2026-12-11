@@ -17,7 +17,6 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .remove_collection_member,
         pools.collection_ids[prng.int_inclusive(usize, pools.collection_ids.len - 1)],
-        prng.int(u128) | 1,
         pools.product_ids[prng.int_inclusive(usize, pools.product_ids.len - 1)],
     );
 }
@@ -28,7 +27,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = body;
     const id = t.stdx.parse_uuid(params.get("id") orelse return null) orelse return null;
     const sub_id = t.stdx.parse_uuid(params.get("sub_id") orelse return null) orelse return null;
-    return t.Message.init(.remove_collection_member, id, 0, sub_id);
+    return t.Message.init(.remove_collection_member, id, sub_id);
 }
 
 // [prefetch] .remove_collection_member

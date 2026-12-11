@@ -22,7 +22,6 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .update_product,
         id,
-        prng.int(u128) | 1,
         fuzz.gen_product_with_id(prng, id),
     );
 }
@@ -46,7 +45,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     if (id == 0) return null;
     if (body.len == 0) return null;
     const product = parse_update_json(body, id) orelse return null;
-    return t.Message.init(.update_product, id, 0, product);
+    return t.Message.init(.update_product, id, product);
 }
 
 // [prefetch] .update_product

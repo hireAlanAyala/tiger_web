@@ -7,8 +7,8 @@ pub const Prefetch = struct {};
 
 pub const Context = t.HandlerContextType(Prefetch, void, t.Identity, Status);
 
-pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
-    return t.Message.init(.logout, 0, prng.int(u128) | 1, {});
+pub fn gen_fuzz_message(_: *PRNG, _: t.fuzz.IdPools) ?t.Message {
+    return t.Message.init(.logout, 0, {});
 }
 
 // [route] .logout
@@ -16,7 +16,7 @@ pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = params;
     _ = body;
-    return t.Message.init(.logout, 0, 0, {});
+    return t.Message.init(.logout, 0, {});
 }
 
 // [prefetch] .logout

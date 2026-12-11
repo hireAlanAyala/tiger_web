@@ -126,9 +126,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // Framework contracts on App types.
         // Status must have .ok — framework uses it for control flow (render vs close).
         assert(@hasField(App.Status, "ok"));
-        // Message must have .operation field and .set_credential method.
+        // Message must have .operation field.
         assert(@hasField(App.Message, "operation"));
-        assert(@hasDecl(App.Message, "set_credential"));
         // Operation must have .is_mutation() — framework uses it for WAL decisions.
         assert(@hasDecl(App.Operation, "is_mutation"));
     }
@@ -2311,7 +2310,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: `try_dispatch` set it from the same request.
             assert(conn.is_datastar_request == parsed.is_datastar_request);
 
-            var msg = handler.handler_route(parsed.method, parsed.path, parsed.body) orelse {
+            const msg = handler.handler_route(parsed.method, parsed.path, parsed.body) orelse {
                 if (handler.is_handler_pending()) return false;
                 log.mark.warn(
                     "unmapped request: {s} {s} fd={d}",
@@ -2327,7 +2326,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pipeline_reset(slot);
                 return false;
             };
-            msg.set_credential(parsed.identity_cookie);
+            // The cookie is read here, where the request's bytes are:
+            // the identity is kept on the slot to the request's end.
+            assert(slot.identity == null);
+            slot.identity = server.state_machine.resolve_credential(parsed.identity_cookie);
 
             slot.msg = msg;
             slot.stage = .prefetch;
@@ -2372,9 +2374,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
 
-            if (slot.identity == null) {
-                slot.identity = sm.resolve_credential(msg);
-            }
+            // Pair: `commit_route` resolved it from the request's cookie.
+            assert(slot.identity != null);
 
             slot.cache = handler.handler_prefetch(sm.storage, &msg);
             // Prefetch result is null when the row doesn't exist (404)
@@ -3687,7 +3688,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 send_buf,
                 conn.is_datastar_request,
                 slot.sidecar.handle_session_action,
-                msg.user_id,
+                // No identity on the sidecar path: no cookie is read
+                // for it (docs/plans/todo.md, "TypeScript projects have
+                // no sessions").
+                0,
                 false, // sidecar doesn't materialize is_authenticated
                 false, // sidecar doesn't materialize is_new_visitor
                 sm.secret_key,

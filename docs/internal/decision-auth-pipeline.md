@@ -26,10 +26,11 @@ secret_key field.
 
 ## Implementation
 
-`resolve_credential()` in state_machine.zig prefetch phase:
-- Reads raw credential bytes from message
+`resolve_credential()` in state_machine.zig, called by the server's
+route step (`commit_route`) with the request's cookie value, where the
+request's bytes are; the message carries no cookie:
 - Verifies cookie HMAC via auth.zig
-- Stores resolved identity on `prefetch_identity` field
+- The server keeps the resolved identity on the slot (`slot.identity`)
 - If no credential or invalid: mints anonymous visitor ID
 
 `apply_auth_response()` post-execute:

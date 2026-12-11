@@ -16,7 +16,7 @@ pub const Context = t.HandlerContextType(
 
 pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
     const fuzz = t.fuzz;
-    return t.Message.init(.create_collection, 0, prng.int(u128) | 1, fuzz.gen_collection(prng));
+    return t.Message.init(.create_collection, 0, fuzz.gen_collection(prng));
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -37,7 +37,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     if (body.len == 0) return null;
     const col = parse_collection_json(body) orelse return null;
     if (col.id == 0) return null;
-    return t.Message.init(.create_collection, col.id, 0, col);
+    return t.Message.init(.create_collection, col.id, col);
 }
 
 // [prefetch] .create_collection

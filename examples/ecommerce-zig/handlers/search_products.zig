@@ -17,7 +17,7 @@ pub const Context = t.HandlerContextType(
 
 pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
     const fuzz = t.fuzz;
-    return t.Message.init(.search_products, 0, prng.int(u128) | 1, fuzz.gen_search_query(prng));
+    return t.Message.init(.search_products, 0, fuzz.gen_search_query(prng));
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -41,7 +41,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     var sq = std.mem.zeroes(t.SearchQuery);
     stdx.copy_disjoint(.exact, u8, sq.query[0..q.len], q);
     sq.query_len = @intCast(q.len);
-    return t.Message.init(.search_products, 0, 0, sq);
+    return t.Message.init(.search_products, 0, sq);
 }
 
 // [prefetch] .search_products

@@ -157,7 +157,7 @@ pub const Prefetch = struct {
 
 pub fn route(_: t.RouteParams, body: []const u8) ?t.Message {
     const order = parse_order_json(body) orelse return null;
-    return t.Message.init(.create_order, order.id, 0, order);
+    return t.Message.init(.create_order, order.id, order);
 }
 
 pub fn prefetch(db: anytype, msg: *const t.Message) Prefetch {

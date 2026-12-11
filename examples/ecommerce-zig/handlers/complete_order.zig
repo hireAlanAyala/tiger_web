@@ -34,7 +34,6 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .complete_order,
         fuzz.pick_or_random_id(prng, pools.order_ids),
-        prng.int(u128) | 1,
         completion,
     );
 }
@@ -56,7 +55,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     const id = t.stdx.parse_uuid(params.get("id") orelse return null) orelse return null;
     if (body.len == 0) return null;
     const completion = parse_completion_json(body) orelse return null;
-    return t.Message.init(.complete_order, id, 0, completion);
+    return t.Message.init(.complete_order, id, completion);
 }
 
 // [prefetch] .complete_order

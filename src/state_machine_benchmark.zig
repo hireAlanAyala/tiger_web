@@ -47,7 +47,7 @@ const bench_test_key: *const [auth.key_length]u8 = "tiger-web-test-key-012345678
 /// Test pipeline helper — runs the full prefetch + commit pipeline for native handlers.
 fn pipeline_execute(sm: *StateMachine, msg: message.Message) message.Status {
     var handler: App.HandlersType(App.Storage) = .{};
-    const identity = sm.resolve_credential(msg);
+    const identity = sm.resolve_credential(null);
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse unreachable;
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);
@@ -92,7 +92,7 @@ test "benchmark: state machine" {
     for (0..entity_count * 2) |_| {
         if (product_count >= entity_count) break;
         const p = fuzz.gen_product(&prng);
-        const msg = message.Message.init(.create_product, 0, 1, p);
+        const msg = message.Message.init(.create_product, 0, p);
         if (!state_machine.input_valid(msg)) continue;
         const status = pipeline_execute(&sm, msg);
         if (status == .ok) {
@@ -117,7 +117,6 @@ test "benchmark: state machine" {
                 const msg = message.Message.init(
                     .get_product,
                     product_ids[i % product_count],
-                    1,
                     {},
                 );
                 const status = pipeline_execute(&sm, msg);
@@ -138,7 +137,7 @@ test "benchmark: state machine" {
         for (&durations) |*dur| {
             bench.start();
             for (0..ops) |_| {
-                const msg = message.Message.init(.list_products, 0, 1, params);
+                const msg = message.Message.init(.list_products, 0, params);
                 const status = pipeline_execute(&sm, msg);
                 checksum +%= @intFromEnum(status);
             }
@@ -165,7 +164,6 @@ test "benchmark: state machine" {
                 const msg = message.Message.init(
                     .update_product,
                     update_payload.id,
-                    1,
                     update_payload,
                 );
                 const status = pipeline_execute(&sm, msg);

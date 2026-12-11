@@ -133,14 +133,14 @@ const native_handler = struct {
     /// Asked of every native handler; nothing fuzzes this project.
     pub fn gen_fuzz_message(prng: *stdx.PRNG, pools: anytype) ?Message {
         _ = pools;
-        return Message.init(native_operation, prng.int(u128) | 1, 0, {});
+        return Message.init(native_operation, prng.int(u128) | 1, {});
     }
 
     pub fn route(params: tiger_web.parse.RouteParams, body: []const u8) ?Message {
         _ = body;
         const id = stdx.parse_uuid(params.get("id") orelse return null) orelse
             return null;
-        return Message.init(native_operation, id, 0, {});
+        return Message.init(native_operation, id, {});
     }
 
     pub fn prefetch(storage: anytype, msg: *const Message) ?Prefetch {

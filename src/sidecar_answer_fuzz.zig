@@ -67,10 +67,9 @@ const project_schema: [:0]const u8 = @embedFile("project_schema");
 
 /// Whether a request's answer may carry a session action (1, sign in;
 /// 2, sign out). Off while the server stops on one: a sidecar's request
-/// has no identity resolved (`commit_render_sidecar` passes
-/// `msg.user_id`, which is zero for a request without a cookie and for
-/// every request a route result named), and the cookie it then formats
-/// asserts a user id (`format_cookie_header`). Seed 7 stops there with
+/// has no identity resolved (`commit_render_sidecar` passes a user id
+/// of zero), and the cookie it then formats asserts a user id
+/// (`format_cookie_header`). Seed 7 stops there with
 /// this on. Off, every byte the server reads as the session action is
 /// one it takes as none.
 const session_actions_sent = false;

@@ -19,7 +19,6 @@ pub fn gen_fuzz_message(prng: *PRNG, pools: t.fuzz.IdPools) ?t.Message {
     return t.Message.init(
         .create_order,
         0,
-        prng.int(u128) | 1,
         fuzz.gen_order(prng, pools.product_ids),
     );
 }
@@ -43,7 +42,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = params;
     if (body.len == 0) return null;
     const order = parse_order_json(body) orelse return null;
-    return t.Message.init(.create_order, order.id, 0, order);
+    return t.Message.init(.create_order, order.id, order);
 }
 
 // [prefetch] .create_order

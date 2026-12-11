@@ -124,10 +124,9 @@ pub fn gen_order(prng: *PRNG, product_ids: []const u128) message.OrderRequest {
 /// Generate a message with random fields — likely invalid, exercises input_valid.
 pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Message {
     const id = prng.int(u128);
-    const user_id = prng.int(u128) | 1;
     const M = message.Message;
     return switch (message.event_tag(operation)) {
-        .product => M.init(operation, id, user_id, blk: {
+        .product => M.init(operation, id, blk: {
             var p = std.mem.zeroes(message.Product);
             p.id = prng.int(u128);
             p.name_len = prng.int(u8);
@@ -140,7 +139,7 @@ pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Mes
             prng.fill(&p.description);
             break :blk p;
         }),
-        .collection => M.init(operation, id, user_id, blk: {
+        .collection => M.init(operation, id, blk: {
             var col = std.mem.zeroes(message.ProductCollection);
             col.id = prng.int(u128);
             col.name_len = prng.int(u8);
@@ -148,7 +147,7 @@ pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Mes
             prng.fill(&col.name);
             break :blk col;
         }),
-        .order => M.init(operation, id, user_id, blk: {
+        .order => M.init(operation, id, blk: {
             var o = std.mem.zeroes(message.OrderRequest);
             o.id = prng.int(u128);
             o.items_len = prng.int(u8);
@@ -162,26 +161,26 @@ pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Mes
             }
             break :blk o;
         }),
-        .transfer => M.init(operation, id, user_id, message.InventoryTransfer{
+        .transfer => M.init(operation, id, message.InventoryTransfer{
             .target_id = prng.int(u128),
             .quantity = prng.int(u32),
             .reserved = .{0} ** 12,
         }),
-        .completion => M.init(operation, id, user_id, blk: {
+        .completion => M.init(operation, id, blk: {
             var comp = std.mem.zeroes(message.OrderCompletion);
             comp.result = prng.enum_uniform(message.OrderCompletion.OrderCompletionResult);
             comp.payment_ref_len = prng.int(u8);
             prng.fill(&comp.payment_ref);
             break :blk comp;
         }),
-        .search => M.init(operation, id, user_id, blk: {
+        .search => M.init(operation, id, blk: {
             var sq = std.mem.zeroes(message.SearchQuery);
             sq.query_len = prng.int(u8);
             prng.fill(&sq.query);
             break :blk sq;
         }),
-        .member_id => M.init(operation, id, user_id, prng.int(u128)),
-        .list => M.init(operation, id, user_id, blk: {
+        .member_id => M.init(operation, id, prng.int(u128)),
+        .list => M.init(operation, id, blk: {
             var lp = std.mem.zeroes(message.ListParams);
             lp.active_filter = prng.enum_uniform(message.ListParams.ActiveFilter);
             lp.price_min = prng.int(u32);
@@ -190,9 +189,9 @@ pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Mes
             prng.fill(&lp.name_prefix);
             break :blk lp;
         }),
-        .login_request => M.init(operation, id, user_id, gen_login_code_request(prng)),
-        .login_verify => M.init(operation, id, user_id, gen_login_verification(prng)),
-        .none => M.init(operation, id, user_id, {}),
+        .login_request => M.init(operation, id, gen_login_code_request(prng)),
+        .login_verify => M.init(operation, id, gen_login_verification(prng)),
+        .none => M.init(operation, id, {}),
     };
 }
 

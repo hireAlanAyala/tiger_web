@@ -31,7 +31,7 @@ const Handlers = App.HandlersType(App.Storage);
 /// Returns null if prefetch was busy (fault injection).
 fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     var handler: Handlers = .{};
-    const identity = sm.resolve_credential(msg);
+    const identity = sm.resolve_credential(null);
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse return null;
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);
@@ -171,7 +171,6 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
                     const probe = message.Message.init(
                         .get_product,
                         msg.body_as(message.Product).id,
-                        1,
                         {},
                     );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
@@ -182,7 +181,6 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
                     const probe = message.Message.init(
                         .get_collection,
                         msg.body_as(message.ProductCollection).id,
-                        1,
                         {},
                     );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
@@ -193,7 +191,6 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
                     const probe = message.Message.init(
                         .get_order,
                         msg.body_as(message.OrderRequest).id,
-                        1,
                         {},
                     );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
@@ -460,15 +457,13 @@ pub fn gen_message(prng: *PRNG, operation: message.Operation, pools: IdPools) ?m
             const H = comptime handlers.HandlerModuleType(comptime_op);
             if (H == void) {
                 // Sidecar-only — void body, random ID.
-                const user_id = prng.int(u128) | 1;
-                return message.Message.init(operation, prng.int(u128) | 1, user_id, {});
+                return message.Message.init(operation, prng.int(u128) | 1, {});
             }
             if (@hasDecl(H, "gen_fuzz_message")) {
                 return H.gen_fuzz_message(prng, pools);
             }
             // No custom generation — default with void body.
-            const user_id = prng.int(u128) | 1;
-            return message.Message.init(operation, prng.int(u128) | 1, user_id, {});
+            return message.Message.init(operation, prng.int(u128) | 1, {});
         },
     };
 }

@@ -13,7 +13,7 @@ pub const Context = t.HandlerContextType(Prefetch, t.ListParams, t.Identity, Sta
 
 pub fn gen_fuzz_message(prng: *PRNG, _: t.fuzz.IdPools) ?t.Message {
     const fuzz = t.fuzz;
-    return t.Message.init(.list_products, 0, prng.int(u128) | 1, fuzz.gen_list_params(prng));
+    return t.Message.init(.list_products, 0, fuzz.gen_list_params(prng));
 }
 
 pub fn input_valid(msg: t.Message) bool {
@@ -40,7 +40,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     if (params.get("cursor")) |c| {
         lp.cursor = t.stdx.parse_uuid(c) orelse return null;
     }
-    return t.Message.init(.list_products, 0, 0, lp);
+    return t.Message.init(.list_products, 0, lp);
 }
 
 // [prefetch] .list_products

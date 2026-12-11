@@ -37,7 +37,7 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
         0;
     var lp = std.mem.zeroes(t.ListParams);
     lp.cursor = cursor;
-    return t.Message.init(.list_products, 0, 0, lp);
+    return t.Message.init(.list_products, 0, lp);
 }
 ```
 

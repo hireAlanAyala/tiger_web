@@ -68,7 +68,7 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     if (sm.now_ms == 0) sm.now_ms = 1_700_000_000_000;
 
     var handler: App.HandlersType(App.Storage) = .{};
-    const identity = sm.resolve_credential(msg);
+    const identity = sm.resolve_credential(null);
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse unreachable;
 
     sm.begin_batch();
@@ -106,10 +106,10 @@ test "create and get" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xaabbccdd11223344aabbccdd11223344;
-    const create_resp = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "Widget", 999)));
+    const create_resp = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "Widget", 999)));
     try std.testing.expectEqual(create_resp.status, .ok);
 
-    const get_resp = test_execute(&sm, message.Message.init(.get_product, test_id, 1, {}));
+    const get_resp = test_execute(&sm, message.Message.init(.get_product, test_id, {}));
     try std.testing.expectEqual(get_resp.status, .ok);
 }
 
@@ -119,7 +119,7 @@ test "get missing" {
 
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
-    const resp = test_execute(&sm, message.Message.init(.get_product, 0x00000000000000000000000000000063, 1, {}));
+    const resp = test_execute(&sm, message.Message.init(.get_product, 0x00000000000000000000000000000063, {}));
     try std.testing.expectEqual(resp.status, .not_found);
 }
 
@@ -130,9 +130,9 @@ test "update" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x11111111111111111111111111111111;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "Old Name", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "Old Name", 100)));
 
-    const update_resp = test_execute(&sm, message.Message.init(.update_product, test_id, 1, make_test_product(0, "New Name", 200)));
+    const update_resp = test_execute(&sm, message.Message.init(.update_product, test_id, make_test_product(0, "New Name", 200)));
     try std.testing.expectEqual(update_resp.status, .ok);
 }
 
@@ -143,12 +143,12 @@ test "delete" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x22222222222222222222222222222222;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "Doomed", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "Doomed", 100)));
 
-    const del_resp = test_execute(&sm, message.Message.init(.delete_product, test_id, 1, {}));
+    const del_resp = test_execute(&sm, message.Message.init(.delete_product, test_id, {}));
     try std.testing.expectEqual(del_resp.status, .ok);
 
-    const get_resp = test_execute(&sm, message.Message.init(.get_product, test_id, 1, {}));
+    const get_resp = test_execute(&sm, message.Message.init(.get_product, test_id, {}));
     try std.testing.expectEqual(get_resp.status, .not_found);
 }
 
@@ -158,7 +158,7 @@ test "delete missing" {
 
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
-    const resp = test_execute(&sm, message.Message.init(.delete_product, 0x00000000000000000000000000000063, 1, {}));
+    const resp = test_execute(&sm, message.Message.init(.delete_product, 0x00000000000000000000000000000063, {}));
     try std.testing.expectEqual(resp.status, .not_found);
 }
 
@@ -169,21 +169,21 @@ test "soft delete preserves product in storage" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x33333333333333333333333333333333;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "SoftDel", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "SoftDel", 100)));
 
     // Delete (soft).
-    const del_resp = test_execute(&sm, message.Message.init(.delete_product, test_id, 1, {}));
+    const del_resp = test_execute(&sm, message.Message.init(.delete_product, test_id, {}));
     try std.testing.expectEqual(del_resp.status, .ok);
 
     // GET returns 404.
-    const get_resp = test_execute(&sm, message.Message.init(.get_product, test_id, 1, {}));
+    const get_resp = test_execute(&sm, message.Message.init(.get_product, test_id, {}));
     try std.testing.expectEqual(get_resp.status, .not_found);
 
     // Default list (active_only) excludes it.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params(.active_only)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params(.active_only)));
 
     // List with inactive_only shows it.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params(.inactive_only)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params(.inactive_only)));
 }
 
 test "list" {
@@ -192,10 +192,10 @@ test "list" {
 
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0xaaaa0000000000000000000000000001, "A", 100)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0xaaaa0000000000000000000000000002, "B", 200)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0xaaaa0000000000000000000000000001, "A", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0xaaaa0000000000000000000000000002, "B", 200)));
 
-    const resp = test_execute(&sm, message.Message.init(.list_products, 0, 1, std.mem.zeroes(message.ListParams)));
+    const resp = test_execute(&sm, message.Message.init(.list_products, 0, std.mem.zeroes(message.ListParams)));
     try std.testing.expectEqual(resp.status, .ok);
 }
 
@@ -210,11 +210,11 @@ test "list returns results sorted by ID regardless of insertion order" {
     const id_mid: u128 = 0x80;
     const id_low: u128 = 0x01;
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id_high, "High", 300)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id_low, "Low", 100)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id_mid, "Mid", 200)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id_high, "High", 300)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id_low, "Low", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id_mid, "Mid", 200)));
 
-    const resp = test_execute(&sm, message.Message.init(.list_products, 0, 1, std.mem.zeroes(message.ListParams)));
+    const resp = test_execute(&sm, message.Message.init(.list_products, 0, std.mem.zeroes(message.ListParams)));
     try std.testing.expectEqual(resp.status, .ok);
     // Must be sorted by ID, not insertion order.
 }
@@ -230,15 +230,15 @@ test "list pagination returns the smallest IDs when more than list_max exist" {
     const total = message.list_max + 10;
     for (0..total) |i| {
         const id: u128 = total - i; // descending insertion: total, total-1, ..., 1
-        _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id, "P", 100)));
+        _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id, "P", 100)));
     }
 
-    const resp = test_execute(&sm, message.Message.init(.list_products, 0, 1, std.mem.zeroes(message.ListParams)));
+    const resp = test_execute(&sm, message.Message.init(.list_products, 0, std.mem.zeroes(message.ListParams)));
     try std.testing.expectEqual(resp.status, .ok);
     // First page must be IDs 1..list_max, in order.
 
     // Second page (cursor = list_max) must be the remaining 10.
-    const resp2 = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_cursor(message.list_max)));
+    const resp2 = test_execute(&sm, message.Message.init(.list_products, 0, list_params_cursor(message.list_max)));
     try std.testing.expectEqual(resp2.status, .ok);
 }
 
@@ -252,19 +252,19 @@ test "list with cursor skips earlier items" {
     const id2: u128 = 0x00000000000000000000000000000002;
     const id3: u128 = 0x00000000000000000000000000000003;
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id1, "A", 100)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id2, "B", 200)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id3, "C", 300)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id1, "A", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id2, "B", 200)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id3, "C", 300)));
 
     // List with cursor = id1 should skip A, return B and C.
-    const resp = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_cursor(id1)));
+    const resp = test_execute(&sm, message.Message.init(.list_products, 0, list_params_cursor(id1)));
     try std.testing.expectEqual(resp.status, .ok);
 
     // List with cursor = id2 should return only C.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_cursor(id2)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params_cursor(id2)));
 
     // List with cursor = id3 should return empty.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_cursor(id3)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params_cursor(id3)));
 }
 
 test "list filters by active status" {
@@ -278,17 +278,17 @@ test "list filters by active status" {
     var inactive = make_test_product(0x02, "Inactive", 200);
     inactive.flags.active = false;
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, active));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, inactive));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, active));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, inactive));
 
     // Filter active only.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params(.active_only)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params(.active_only)));
 
     // Filter inactive only.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params(.inactive_only)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params(.inactive_only)));
 
     // No filter — both returned.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, std.mem.zeroes(message.ListParams)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, std.mem.zeroes(message.ListParams)));
 }
 
 test "list filters by price range" {
@@ -297,18 +297,18 @@ test "list filters by price range" {
 
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x01, "Cheap", 500)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x02, "Mid", 1500)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x03, "Expensive", 5000)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0x01, "Cheap", 500)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0x02, "Mid", 1500)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0x03, "Expensive", 5000)));
 
     // price_min only.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_price(1000, 0)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params_price(1000, 0)));
 
     // price_max only.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_price(0, 1000)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params_price(0, 1000)));
 
     // Both min and max.
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, list_params_price(1000, 2000)));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, list_params_price(1000, 2000)));
 }
 
 test "list filters by name prefix" {
@@ -317,16 +317,16 @@ test "list filters by name prefix" {
 
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x01, "Widget A", 100)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x02, "Widget B", 200)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(0x03, "Gadget", 300)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0x01, "Widget A", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0x02, "Widget B", 200)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(0x03, "Gadget", 300)));
 
     var params = std.mem.zeroes(message.ListParams);
     const prefix = "Widget";
     stdx.copy_disjoint(.exact, u8, params.name_prefix[0..prefix.len], prefix);
     params.name_prefix_len = prefix.len;
 
-    _ = test_execute(&sm, message.Message.init(.list_products, 0, 1, params));
+    _ = test_execute(&sm, message.Message.init(.list_products, 0, params));
 }
 
 test "client-provided IDs" {
@@ -337,8 +337,8 @@ test "client-provided IDs" {
 
     const id1: u128 = 0xaabbccddaabbccddaabbccddaabbccd1;
     const id2: u128 = 0xaabbccddaabbccddaabbccddaabbccd2;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id1, "A", 1)));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id2, "B", 2)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id1, "A", 1)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id2, "B", 2)));
 }
 
 test "transfer inventory — success" {
@@ -355,16 +355,16 @@ test "transfer inventory — success" {
     var prod_b = make_test_product(id_b, "Target", 0);
     prod_b.inventory = 20;
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_b));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_b));
 
-    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, id_a, 1, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = id_b, .quantity = 30 }));
+    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, id_a, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = id_b, .quantity = 30 }));
     try std.testing.expectEqual(resp.status, .ok);
     // Response contains both updated products.
 
     // Verify storage was actually updated.
-    _ = test_execute(&sm, message.Message.init(.get_product, id_a, 1, {}));
-    _ = test_execute(&sm, message.Message.init(.get_product, id_b, 1, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_a, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_b, {}));
 }
 
 test "transfer inventory — insufficient stock" {
@@ -378,14 +378,14 @@ test "transfer inventory — insufficient stock" {
 
     var prod_a = make_test_product(id_a, "Low", 0);
     prod_a.inventory = 5;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id_b, "Other", 0)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id_b, "Other", 0)));
 
-    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, id_a, 1, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = id_b, .quantity = 10 }));
+    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, id_a, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = id_b, .quantity = 10 }));
     try std.testing.expectEqual(resp.status, .insufficient_inventory);
 
     // Verify neither product was modified.
-    _ = test_execute(&sm, message.Message.init(.get_product, id_a, 1, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_a, {}));
 }
 
 test "transfer inventory — source not found" {
@@ -395,9 +395,9 @@ test "transfer inventory — source not found" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const id_b: u128 = 0xcccc0000000000000000000000000002;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id_b, "Target", 0)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id_b, "Target", 0)));
 
-    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, 0xcccc0000000000000000000000000001, 1, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = id_b, .quantity = 1 }));
+    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, 0xcccc0000000000000000000000000001, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = id_b, .quantity = 1 }));
     try std.testing.expectEqual(resp.status, .not_found);
 }
 
@@ -410,9 +410,9 @@ test "transfer inventory — target not found" {
     const id_a: u128 = 0xdddd0000000000000000000000000001;
     var prod_a = make_test_product(id_a, "Source", 0);
     prod_a.inventory = 50;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
 
-    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, id_a, 1, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = 0xdddd0000000000000000000000000002, .quantity = 1 }));
+    const resp = test_execute(&sm, message.Message.init(.transfer_inventory, id_a, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = 0xdddd0000000000000000000000000002, .quantity = 1 }));
     try std.testing.expectEqual(resp.status, .not_found);
 }
 
@@ -442,11 +442,11 @@ test "create order — success" {
     var prod_b = make_test_product(id_b, "Gadget", 2500);
     prod_b.inventory = 30;
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_b));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_b));
 
     const order_id: u128 = 0xeeee0000000000000000000000000001;
-    const resp = test_execute(&sm, message.Message.init(.create_order, order_id, 1, make_order_request(order_id, &.{
+    const resp = test_execute(&sm, message.Message.init(.create_order, order_id, make_order_request(order_id, &.{
         .{ .id = id_a, .qty = 2 },
         .{ .id = id_b, .qty = 3 },
     })));
@@ -454,8 +454,8 @@ test "create order — success" {
     try std.testing.expectEqual(resp.status, .ok);
 
     // Verify inventories were decremented.
-    _ = test_execute(&sm, message.Message.init(.get_product, id_a, 1, {}));
-    _ = test_execute(&sm, message.Message.init(.get_product, id_b, 1, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_a, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_b, {}));
 }
 
 test "create order — insufficient inventory rolls back all" {
@@ -472,10 +472,10 @@ test "create order — insufficient inventory rolls back all" {
     var prod_b = make_test_product(id_b, "Scarce", 200);
     prod_b.inventory = 2;
 
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_b));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_b));
 
-    const resp = test_execute(&sm, message.Message.init(.create_order, 0xeeee0000000000000000000000000002, 1, make_order_request(0xeeee0000000000000000000000000002, &.{
+    const resp = test_execute(&sm, message.Message.init(.create_order, 0xeeee0000000000000000000000000002, make_order_request(0xeeee0000000000000000000000000002, &.{
         .{ .id = id_a, .qty = 5 },
         .{ .id = id_b, .qty = 10 }, // insufficient
     })));
@@ -483,8 +483,8 @@ test "create order — insufficient inventory rolls back all" {
     try std.testing.expectEqual(resp.status, .insufficient_inventory);
 
     // Verify neither product was modified.
-    _ = test_execute(&sm, message.Message.init(.get_product, id_a, 1, {}));
-    _ = test_execute(&sm, message.Message.init(.get_product, id_b, 1, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_a, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, id_b, {}));
 }
 
 test "create order — product not found" {
@@ -496,9 +496,9 @@ test "create order — product not found" {
     const id_a: u128 = 0xcccc0000000000000000000000000001;
     var prod_a = make_test_product(id_a, "Exists", 100);
     prod_a.inventory = 10;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
 
-    const resp = test_execute(&sm, message.Message.init(.create_order, 0xeeee0000000000000000000000000003, 1, make_order_request(0xeeee0000000000000000000000000003, &.{
+    const resp = test_execute(&sm, message.Message.init(.create_order, 0xeeee0000000000000000000000000003, make_order_request(0xeeee0000000000000000000000000003, &.{
         .{ .id = id_a, .qty = 1 },
         .{ .id = 0xcccc0000000000000000000000000099, .qty = 1 }, // doesn't exist
     })));
@@ -515,20 +515,20 @@ test "create order — persisted and retrievable" {
     const id_a: u128 = 0xaaaa0000000000000000000000000001;
     var prod_a = make_test_product(id_a, "Widget", 1000);
     prod_a.inventory = 50;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, prod_a));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, prod_a));
 
     const order_id: u128 = 0xeeee0000000000000000000000000010;
-    const create_resp = test_execute(&sm, message.Message.init(.create_order, order_id, 1, make_order_request(order_id, &.{
+    const create_resp = test_execute(&sm, message.Message.init(.create_order, order_id, make_order_request(order_id, &.{
         .{ .id = id_a, .qty = 3 },
     })));
     try std.testing.expectEqual(create_resp.status, .ok);
 
     // Retrieve by ID.
-    const get_resp = test_execute(&sm, message.Message.init(.get_order, order_id, 1, {}));
+    const get_resp = test_execute(&sm, message.Message.init(.get_order, order_id, {}));
     try std.testing.expectEqual(get_resp.status, .ok);
 
     // List orders.
-    const list_resp = test_execute(&sm, message.Message.init(.list_orders, 0, 1, std.mem.zeroes(message.ListParams)));
+    const list_resp = test_execute(&sm, message.Message.init(.list_orders, 0, std.mem.zeroes(message.ListParams)));
     try std.testing.expectEqual(list_resp.status, .ok);
 }
 
@@ -538,7 +538,7 @@ test "get order — not found" {
 
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
-    const resp = test_execute(&sm, message.Message.init(.get_order, 0x00000000000000000000000000000099, 1, {}));
+    const resp = test_execute(&sm, message.Message.init(.get_order, 0x00000000000000000000000000000099, {}));
     try std.testing.expectEqual(resp.status, .not_found);
 }
 
@@ -549,7 +549,7 @@ test "create sets version to 1" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000001;
-    const resp = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "Versioned", 100)));
+    const resp = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "Versioned", 100)));
     try std.testing.expectEqual(resp.status, .ok);
 }
 
@@ -560,12 +560,12 @@ test "update increments version" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000002;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "V1", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "V1", 100)));
 
     // Update with correct version.
     var update = make_test_product(0, "V2", 200);
     update.version = 1;
-    const resp = test_execute(&sm, message.Message.init(.update_product, test_id, 1, update));
+    const resp = test_execute(&sm, message.Message.init(.update_product, test_id, update));
     try std.testing.expectEqual(resp.status, .ok);
 }
 
@@ -576,16 +576,16 @@ test "update with wrong version returns conflict" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000003;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "Original", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "Original", 100)));
 
     // Update with stale version.
     var update = make_test_product(0, "Stale", 999);
     update.version = 5; // current is 1
-    const resp = test_execute(&sm, message.Message.init(.update_product, test_id, 1, update));
+    const resp = test_execute(&sm, message.Message.init(.update_product, test_id, update));
     try std.testing.expectEqual(resp.status, .version_conflict);
 
     // Verify product was not modified.
-    _ = test_execute(&sm, message.Message.init(.get_product, test_id, 1, {}));
+    _ = test_execute(&sm, message.Message.init(.get_product, test_id, {}));
 }
 
 test "update with version 0 skips check" {
@@ -595,12 +595,12 @@ test "update with version 0 skips check" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0xffff0000000000000000000000000004;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "NoCheck", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "NoCheck", 100)));
 
     // Update without version (defaults to 0) — should succeed.
     var update = make_test_product(0, "Updated", 200);
     update.version = 0;
-    const resp = test_execute(&sm, message.Message.init(.update_product, test_id, 1, update));
+    const resp = test_execute(&sm, message.Message.init(.update_product, test_id, update));
     try std.testing.expectEqual(resp.status, .ok);
 }
 
@@ -611,9 +611,9 @@ test "duplicate ID rejected" {
     var sm = TestStateMachine.init(&storage, 0, sm_test_key);
 
     const test_id: u128 = 0x33333333333333333333333333333333;
-    const r1 = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "A", 1)));
+    const r1 = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "A", 1)));
     try std.testing.expectEqual(r1.status, .ok);
-    const r2 = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "B", 2)));
+    const r2 = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "B", 2)));
     try std.testing.expectEqual(r2.status, .version_conflict);
 }
 
@@ -630,7 +630,7 @@ test "capacity exhaustion — panics (writes are infallible after prefetch)" {
     // SQLite has no fixed capacity — use a reasonable test count.
     for (0..100) |i| {
         const id: u128 = @intCast(i + 1);
-        const r = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(id, "P", 1)));
+        const r = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(id, "P", 1)));
         try std.testing.expectEqual(r.status, .ok);
     }
 }
@@ -653,34 +653,34 @@ test "delete collection cascades memberships but not products" {
     const col_id: u128 = 0xcccc0000000000000000000000000001;
 
     // Create product and collection.
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(product_id, "Widget", 100)));
-    _ = test_execute(&sm, message.Message.init(.create_collection, 0, 1, make_test_collection(col_id, "Sale")));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(product_id, "Widget", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_collection, 0, make_test_collection(col_id, "Sale")));
 
     // Add product to collection.
-    const add_resp = test_execute(&sm, message.Message.init(.add_collection_member, col_id, 1, product_id));
+    const add_resp = test_execute(&sm, message.Message.init(.add_collection_member, col_id, product_id));
     try std.testing.expectEqual(add_resp.status, .ok);
 
     // Verify product is in collection.
-    const get_col = test_execute(&sm, message.Message.init(.get_collection, col_id, 1, {}));
+    const get_col = test_execute(&sm, message.Message.init(.get_collection, col_id, {}));
     try std.testing.expectEqual(get_col.status, .ok);
 
     // Delete the collection.
-    const del_resp = test_execute(&sm, message.Message.init(.delete_collection, col_id, 1, {}));
+    const del_resp = test_execute(&sm, message.Message.init(.delete_collection, col_id, {}));
     try std.testing.expectEqual(del_resp.status, .ok);
 
     // Collection is gone.
-    const gone = test_execute(&sm, message.Message.init(.get_collection, col_id, 1, {}));
+    const gone = test_execute(&sm, message.Message.init(.get_collection, col_id, {}));
     try std.testing.expectEqual(gone.status, .not_found);
 
     // Product still exists.
-    const product = test_execute(&sm, message.Message.init(.get_product, product_id, 1, {}));
+    const product = test_execute(&sm, message.Message.init(.get_product, product_id, {}));
     try std.testing.expectEqual(product.status, .ok);
 
     // Re-create the collection — should have no members (memberships were cascaded).
-    _ = test_execute(&sm, message.Message.init(.create_collection, 0, 1, make_test_collection(col_id + 1, "New")));
+    _ = test_execute(&sm, message.Message.init(.create_collection, 0, make_test_collection(col_id + 1, "New")));
     // Add the product to the new collection to confirm memberships were cleaned.
     // (If cascade failed, the old membership slot would still be occupied.)
-    const add2 = test_execute(&sm, message.Message.init(.add_collection_member, col_id + 1, 1, product_id));
+    const add2 = test_execute(&sm, message.Message.init(.add_collection_member, col_id + 1, product_id));
     try std.testing.expectEqual(add2.status, .ok);
 }
 
@@ -701,7 +701,7 @@ test "seeded: transfer inventory conserves total" {
         var p = make_test_product(id.*, "P", 0);
         p.inventory = prng.range_inclusive(u32, 0, 1000);
         total_inventory += p.inventory;
-        const r = test_execute(&sm, message.Message.init(.create_product, 0, 1, p));
+        const r = test_execute(&sm, message.Message.init(.create_product, 0, p));
         try std.testing.expectEqual(r.status, .ok);
     }
 
@@ -712,14 +712,14 @@ test "seeded: transfer inventory conserves total" {
         if (dst_idx >= src_idx) dst_idx += 1;
 
         const qty = prng.range_inclusive(u32, 1, 200);
-        const resp = test_execute(&sm, message.Message.init(.transfer_inventory, ids[src_idx], 1, message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = ids[dst_idx], .quantity = qty }));
+        const resp = test_execute(&sm, message.Message.init(.transfer_inventory, ids[src_idx], message.InventoryTransfer{ .reserved = .{0} ** 12, .target_id = ids[dst_idx], .quantity = qty }));
 
         // Only ok or insufficient_inventory — no storage errors (no fault injection).
         assert(resp.status == .ok or resp.status == .insufficient_inventory);
 
         // Verify all products still accessible after transfers.
         for (ids) |id| {
-            const g = test_execute(&sm, message.Message.init(.get_product, id, 1, {}));
+            const g = test_execute(&sm, message.Message.init(.get_product, id, {}));
             assert(g.status == .ok);
         }
     }
@@ -741,7 +741,7 @@ test "seeded: create order arithmetic" {
         var p = make_test_product(id.*, "P", prng.range_inclusive(u32, 1, 50000));
         p.inventory = prng.range_inclusive(u32, 0, 100);
         inv.* = p.inventory;
-        const r = test_execute(&sm, message.Message.init(.create_product, 0, 1, p));
+        const r = test_execute(&sm, message.Message.init(.create_product, 0, p));
         assert(r.status == .ok);
     }
 
@@ -762,7 +762,7 @@ test "seeded: create order arithmetic" {
             order.items[i] = .{ .product_id = ids[idx], .quantity = qty, .reserved = .{0} ** 12 };
         }
 
-        const resp = test_execute(&sm, message.Message.init(.create_order, order_id, 1, order));
+        const resp = test_execute(&sm, message.Message.init(.create_order, order_id, order));
 
         if (resp.status == .insufficient_inventory) {
             continue;
@@ -798,7 +798,7 @@ test "seeded: list filters match predicate" {
         };
         var p = make_test_product(a.id, prefix, price);
         p.flags.active = active;
-        const r = test_execute(&sm, message.Message.init(.create_product, 0, 1, p));
+        const r = test_execute(&sm, message.Message.init(.create_product, 0, p));
         assert(r.status == .ok);
     }
 
@@ -833,7 +833,7 @@ test "seeded: list filters match predicate" {
             params.name_prefix_len = @intCast(prefix.len);
         }
 
-        const resp = test_execute(&sm, message.Message.init(.list_products, 0, 1, params));
+        const resp = test_execute(&sm, message.Message.init(.list_products, 0, params));
         assert(resp.status == .ok);
 
         // Count how many products should match.
@@ -866,7 +866,7 @@ test "seeded: update versioning monotonicity" {
     var prng = PRNG.from_seed_testing();
 
     const test_id: u128 = 0xffff0000000000000000000000000099;
-    _ = test_execute(&sm, message.Message.init(.create_product, 0, 1, make_test_product(test_id, "Seed", 100)));
+    _ = test_execute(&sm, message.Message.init(.create_product, 0, make_test_product(test_id, "Seed", 100)));
 
     var current_version: u32 = 1; // create sets version to 1
 
@@ -882,7 +882,7 @@ test "seeded: update versioning monotonicity" {
             else => unreachable,
         }
 
-        const resp = test_execute(&sm, message.Message.init(.update_product, test_id, 1, update));
+        const resp = test_execute(&sm, message.Message.init(.update_product, test_id, update));
 
         switch (strategy) {
             0, 2 => {
@@ -894,7 +894,7 @@ test "seeded: update versioning monotonicity" {
                 // Stale version — must be rejected.
                 try std.testing.expectEqual(resp.status, .version_conflict);
                 // Version unchanged.
-                _ = test_execute(&sm, message.Message.init(.get_product, test_id, 1, {}));
+                _ = test_execute(&sm, message.Message.init(.get_product, test_id, {}));
             },
             else => unreachable,
         }

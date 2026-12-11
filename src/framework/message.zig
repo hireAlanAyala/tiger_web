@@ -65,11 +65,8 @@ pub fn MessageType(
         const Message = @This();
 
         id: u128,
-        user_id: u128,
         operation: Operation,
-        credential: [credential_max]u8,
-        credential_len: u8,
-        reserved: [12]u8,
+        reserved: [14]u8,
         body: [body_size]u8,
 
         /// The body's buffer: `body_max` rounded up to a multiple of 16.
@@ -79,8 +76,6 @@ pub fn MessageType(
         /// have. A body is never longer than `body_max`; the bytes past it
         /// are zero (`init` zeroes the message, and nothing writes there).
         pub const body_size = std.mem.alignForward(usize, body_max, 16);
-
-        pub const credential_max = 97; // auth.cookie_value_max
 
         /// Byte offset where the body begins.
         pub const body_offset = @offsetOf(Message, "body");
@@ -98,7 +93,7 @@ pub fn MessageType(
             assert(stdx.no_padding(Message));
             // An operation is two bytes wherever it is stored.
             assert(@sizeOf(Operation) == @sizeOf(protocol.OperationValue));
-            assert(body_offset == 144);
+            assert(body_offset == 32);
             assert(@sizeOf(Message) == body_offset + body_size);
             assert(body_max > 0);
             assert(body_size >= body_max);
@@ -110,31 +105,12 @@ pub fn MessageType(
             assert(body_size % 16 == 0);
         }
 
-        /// Copy raw credential bytes (e.g. cookie value) onto the message.
-        pub fn set_credential(self: *Message, cookie_val: ?[]const u8) void {
-            if (cookie_val) |cv| {
-                assert(cv.len <= credential_max);
-                stdx.copy_disjoint(.exact, u8, self.credential[0..cv.len], cv);
-                self.credential_len = @intCast(cv.len);
-            } else {
-                self.credential_len = 0;
-            }
-        }
-
-        /// Returns the credential slice, or null if no credential is set.
-        pub fn credential_slice(self: *const Message) ?[]const u8 {
-            if (self.credential_len == 0) return null;
-            assert(self.credential_len <= credential_max);
-            return self.credential[0..self.credential_len];
-        }
-
         /// Construct a message with a typed event value copied into the body.
         /// Zeroes all fields first, so the bytes no field covers are zero.
-        pub fn init(operation: Operation, id: u128, user_id: u128, event: anytype) Message {
+        pub fn init(operation: Operation, id: u128, event: anytype) Message {
             var msg = std.mem.zeroes(Message);
             msg.operation = operation;
             msg.id = id;
-            msg.user_id = user_id;
             const T = @TypeOf(event);
             if (T != void) {
                 comptime assert(@sizeOf(T) <= body_max);
@@ -173,13 +149,13 @@ test "MessageType: a project's own operations, body limit and body types" {
     };
     const Message = MessageType(Operation, 32, handler_imports);
 
-    try std.testing.expectEqual(@as(usize, 144 + 32), @sizeOf(Message));
+    try std.testing.expectEqual(@as(usize, 32 + 32), @sizeOf(Message));
     try std.testing.expect(Message.BodyType(.put) == Entry);
     try std.testing.expect(Message.BodyType(.get) == void);
     try std.testing.expect(Message.BodyType(.root) == void);
 
     const entry = Entry{ .key = 7, .value = 9 };
-    const message = Message.init(.put, 1, 2, entry);
+    const message = Message.init(.put, 1, entry);
     try std.testing.expectEqual(Operation.put, message.operation);
     try std.testing.expectEqual(@as(u128, 9), message.body_as(Entry).value);
 }

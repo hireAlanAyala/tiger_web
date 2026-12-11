@@ -470,7 +470,7 @@ comptime {
 pub const Message = tiger_web.app.Message;
 
 comptime {
-    assert(@sizeOf(Message) == 816);
+    assert(@sizeOf(Message) == 704);
 }
 
 /// Maximum number of items returned in a single list response.
@@ -808,21 +808,20 @@ test "Status.from_string round-trip every variant" {
 test "Message extern struct layout" {
     comptime {
         assert(stdx.no_padding(Message));
-        assert(@sizeOf(Message) == 816);
+        assert(@sizeOf(Message) == 704);
     }
 }
 
 test "Message.init and body_as roundtrip" {
     const p = std.mem.zeroes(Product);
-    const msg = Message.init(.create_product, 42, 7, p);
+    const msg = Message.init(.create_product, 42, p);
     try std.testing.expectEqual(msg.operation, .create_product);
     try std.testing.expectEqual(msg.id, 42);
-    try std.testing.expectEqual(msg.user_id, 7);
     try std.testing.expectEqual(msg.body_as(Product).id, 0);
 }
 
 test "Message.init void event" {
-    const msg = Message.init(.get_product, 42, 7, {});
+    const msg = Message.init(.get_product, 42, {});
     try std.testing.expectEqual(msg.operation, .get_product);
     try std.testing.expectEqual(msg.id, 42);
     try std.testing.expect(stdx.zeroed(&msg.body));
