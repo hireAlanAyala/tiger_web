@@ -406,10 +406,11 @@ and `docs/internal/decision-runtime-topology.md`.
   every failing gate's output, with the tree it ran on.
 - **A native handler must export `gen_fuzz_message`.** Right for the
   shop. To decide when a user's project first has a native handler.
-- **`pipeline_slots_max` is 4 by reasoning.** Measure with the
-  TypeScript sidecar across 1, 2, 4, 8, 16, 32 slots and pick the knee;
-  both runtimes use the slots the same way now, so the result
-  transfers.
+- **`pipeline_slots_max` is 4, measured.** Measured with the
+  TypeScript sidecar across 1 to 32 slots on 2026-12-05 and 2026-12-06
+  (`docs/internal/concurrency-findings.md`): the knee is 2; 4 and 8 are
+  within 2% of it; 16 and more raise the mixed tail. What stays open is
+  the decision below ("Reads stop gaining at 2 slots").
 - **The per-project compile has not been run on macOS.**
 - **Shipping SQLite precompiled per platform** would take about 9 s off
   a machine's first build. Not proposed; recorded.
@@ -726,7 +727,7 @@ An item ticked off was fixed after; how is said at its end.
   failed, nothing logged. Sim tests at and over each limit
   (`src/sim_sidecar_native.zig`); against the commit before, two
   stopped the server and two answered 200 with the log wrong.
-- [ ] **An async TypeScript handle loses its writes and reports
+- [x] **An async TypeScript handle loses its writes and reports
   success** (read, 2026-12-07, found taking stock of what a developer
   has). `dispatchHandleRender` takes the Promise an async handle
   returns as an object (`packages/ts/src/sidecar.ts`): its status reads
@@ -735,6 +736,9 @@ An item ticked off was fixed after; how is said at its end.
   unhandled. The scanner refuses `async` only in a prefetch. An async
   render is sent as the text `[object Promise]`. To do: the scanner
   refuses an async handle or render, and the sidecar refuses a Promise.
+  Fixed (2026-12-10, dbdae02): an async route, prefetch, handle or
+  render is refused by the build, when the sidecar loads the handlers,
+  and a promise one returns at the call (`packages/ts/src/synchronous.ts`).
 - [ ] **A prefetch written as an arrow with an expression body is read
   with the next function's body** (found 2026-12-10). For
   `export const prefetch = (msg, db) => none;` (an expression, not
@@ -876,9 +880,7 @@ Reported by the same checks and not yet looked at again:
 Documents that contradict the code: `docs/guide/live-partial-updates.md`
 (a builder deleted in March), `docs/guide/pagination.md`,
 `docs/guide/scaling.md`, `docs/guide/sidecar-protocol.md` (8 slots; the
-code has 4), `docs/internal/framework-design.md` ("Other requests are
-unaffected" by a slow handler; a timeout fails every request on that
-sidecar), and the inbox, tick and outbox loop that CLAUDE.md still
+code has 4), and the inbox, tick and outbox loop that CLAUDE.md still
 describes, removed 2026-04-04. Seen 2026-12-09: CLAUDE.md's logging
 section names `timeout_idle` in `server.zig` and a "timed out" mark;
 neither exists, and the server has no idle timeout of its own (the

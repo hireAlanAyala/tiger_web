@@ -8,7 +8,7 @@ its constant). **The answers are in the code too, since da17a4c
 (2026-12-10):** no 503 or 500 is left. A request the framework cannot
 carry out gets 200 and the framework's own page
 (`src/framework/failure_page.zig`, sent by `failure_respond` in
-`src/framework/server.zig`). Five parts are not built; they are listed
+`src/framework/server.zig`). Two parts are not built; they are listed
 under "Answers" below. Worked out on 2026-12-07 in rounds with the
 architecture chat, checked against the code by independent reviewers
 (none of their findings was refuted).
@@ -93,11 +93,14 @@ The developer gets the detail in the log; the page never shows it.
   same request fails the same way. Failures a retry can mend (no
   sidecar, one that died, no answer in time) never come as a flag: the
   server sees them itself. No protocol change was needed.
-- **(b) A protocol violation closes the sidecar's connection.** An
-  answer that does not parse, or is over a limit the SDK refuses at the
-  call with the same constant and comparison, is refused (`failed`)
-  and its process's connection closed, as the response timeout does;
-  the process exits and the supervisor starts another. Requests still
+- **(b) A protocol violation closes the sidecar's connection and kills
+  its process.** An answer that does not parse, or is over a limit the
+  SDK refuses at the call with the same constant and comparison, is
+  refused (`failed`), its process's connection closed and the process
+  killed (SIGKILL, its process group under the supervisor), as the
+  response timeout does; the supervisor starts another. Since 1da139c
+  (2026-12-10) the process is killed; before, the close alone was
+  counted on to make it exit. Requests still
   waiting on it get `nothing_applied`. No client can cause it: where
   the SDK lets through what the server refuses, the refusal is
   `failed` and the sidecar stays. Those gaps:
@@ -147,7 +150,8 @@ exceptions, 503 and 500, are gone from the code),
 gets for each refusal), and `decision-worker-api.md` (native and
 sidecar give the same answers from the server; a TypeScript `worker`
 call refused by the SDK is (a)). `decision-sidecar-fault-model.md`
-says a violation is answered with SIGKILL; it is a close: (b).
+says a violation is answered with SIGKILL; since 1da139c (2026-12-10)
+it is: a close and a kill, (b).
 `decision-send-buffer-size.md` stands: the pool replaces raising every
 connection's buffer, and since 2026-12-09 the decision records the pool
 beside it.

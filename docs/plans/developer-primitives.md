@@ -71,15 +71,20 @@ reproduces. Neither replaces the other.
 
 ### 1. Deterministic TypeScript handlers
 
-- [ ] The handler's context carries the time, a random source seeded per
-  request, and the identity, from the framework (Zig handlers get the
-  time and identity today; the CALL frames carry neither, so this is a
-  wire change).
-- [ ] The build refuses `async`, `await`, promises, `Date.now`,
-  `new Date()` without an argument, `Math.random`, `fetch` and timers in
+- [x] The handler's context carries the time from the framework: `now`,
+  the operation's time in milliseconds, in every phase (e6f3cb0,
+  2026-12-10; on the wire since protocol version 10).
+- [ ] The handler's context carries a random source seeded per request,
+  and the identity, from the framework (Zig handlers get the identity
+  today; the CALL frames do not carry it, so this is a wire change).
+- [x] The build refuses an `async` route, prefetch, handle or render
+  (dbdae02, 2026-12-10).
+- [ ] The build refuses `await`, promises, `Date.now`, `new Date()`
+  without an argument, `Math.random`, `fetch` and timers in the body of
   handle and render, as it refuses waiting in a prefetch.
-- [ ] The sidecar refuses a promise returned by handle or render (which
-  also ends the lost-writes defect).
+- [x] The sidecar refuses a promise returned by handle or render (which
+  also ends the lost-writes defect): at load (an `async` function) and
+  at the call (dbdae02, `packages/ts/src/synchronous.ts`).
 
 ### 2. One reference, one failure record
 

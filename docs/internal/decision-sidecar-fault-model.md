@@ -8,26 +8,31 @@ killed and restarted. The hypervisor owns restart timing.
 
 ## Crash safety per pipeline stage
 
-| Stage | Crash during | Safe to retry? | Why |
-|---|---|---|---|
-| .route | CALL "route" | Yes | Stateless |
-| .prefetch | CALL "prefetch" | Yes | Read-only |
-| .prefetch | CALL "handle" | Yes | Sidecar returns writes as DATA. Server applies them. If crash before RESULT, server never got the writes. |
-| .handle | SM commit (SQL) | N/A | Synchronous, no sidecar involvement |
-| .render | CALL "render" | NO | Writes already committed. Retry re-executes handle → duplicate writes. |
+The table first written here had a separate `render` CALL after the
+writes were committed. No such CALL exists today: handle and render
+are one `handle_render` CALL, and its RESULT carries the writes and the
+page together. What happens to a request whose process ends, by the
+stage its slot is in (`sidecar_on_close` in `src/framework/server.zig`,
+which answers each with `cancel_slot(..., .nothing_applied)`):
 
-The ONLY dangerous crash is during `.render`. Everything before
-`.handle` is safe. `.handle` is synchronous. `.render` is the one
-async stage after writes.
+| Stage | Waiting on the sidecar for | When its process ends | Why |
+|---|---|---|---|
+| `.route_prefetch_pending` | two-trip route + prefetch | failure page, nothing applied | Read-only |
+| `.execute_route_prefetch` | the mutation turn (a two-trip mutation) | failure page, nothing applied | Nothing run yet |
+| `.handle_pending` | handle + render (one CALL) | failure page, nothing applied | Writes come back as data; no RESULT, no writes |
+| `.execute_writes`, `.render` | nothing | not affected | Synchronous in the server, after the RESULT; the page is already in it |
+
+The server never runs a request again: the page tells the client to
+try again. Writes, once committed, are never followed by a CALL.
 
 ## Render crash response
 
-Send 200 with degraded HTML: "Operation completed. Refresh for
-full page." This is correct — the operation succeeded and the
-server tells the user. A 503 would be a lie (the service completed
-the work). For Datastar/HTMX, the degraded HTML is swapped into
-the DOM, which is better than a silent failure (no error handler
-configured) or a misleading "service unavailable."
+Superseded: there is no render CALL after the writes (above), so a
+sidecar cannot fail between commit and page. The framework's
+`saved_not_shown` page ("your changes were saved, this page could not
+be shown", `src/framework/failure_page.zig`) is sent today only for a
+Zig handler's Datastar page that fits its render buffer and not the
+response, when the commit kept something (`docs/plans/limits.md`).
 
 Never retry the pipeline after writes are committed.
 
@@ -64,7 +69,7 @@ refusal the SDK does not make at the call fails its request and keeps
 the sidecar (the gaps are listed in `docs/plans/limits.md`, (b)). A
 frame that fails its CRC or names no request in flight is not read at
 all: its request waits out the response timeout, which closes the
-connection too. A READY that is refused (malformed, another protocol
+connection and kills the process too. A READY that is refused (malformed, another protocol
 version, another operation registry, a process id that is none or
 another's) is closed and not killed: that sidecar is healthy, and
 exits when its socket closes.
@@ -235,11 +240,19 @@ to end, with a handler in a loop, by `zig build test-project`.
 
 ## Single sidecar is acceptable
 
-One sidecar process, one bus, one connection. The sidecar's
-availability IS the system's availability for sidecar-routed
-operations. Multiple instances would require routing, shared
-state, distributed transactions — violates Safety, Determinism,
-Boundedness simultaneously.
+Superseded. The server runs `App.sidecar_count` sidecar processes (a
+build option, `-Dsidecar-count` in this repository; a project's build
+takes 1), each with its own channel in `sidecar_channels` (since
+7eba93d, 2026-05-12). The processes hold no state, so there is no
+routing of state and no distributed transaction: the server stays the
+only writer, and one mutation at a time holds across processes
+(`decision-mutation-turn.md`). A request goes to the ready process with
+the fewest requests; when a process ends, only the requests and
+workers it held are affected (above, and
+`decision-worker-architecture.md`); the others keep serving. Why one
+pipeline serves every process and runtime:
+`decision-runtime-topology.md`. More processes add no throughput
+(`concurrency-findings.md`).
 
-The hypervisor restart time is the recovery time. Keep it fast
-(Node.js cold start ~500ms-2s).
+The hypervisor restart time is the recovery time when every process is
+down. Keep it fast (Node.js cold start ~500ms-2s).

@@ -178,10 +178,15 @@ Completions get their own CALL function instead of reusing
 `handle_render` with a flag:
 
 ```
-worker_completion args := [operation: u16 BE][id: 16 bytes][outcome: u8]
-                          [body_len: u16 BE][body]
+worker_completion args := [now_ms: u64 BE][operation: u16 BE][id: 16 bytes LE]
+                          [outcome: u8][body_len: u16 BE][body]
 outcome := 0 success | 1 failure | 2 dead
 ```
+
+`now_ms` is the completion's own operation time, which begins every
+CALL's args since protocol version 10 (e6f3cb0, 2026-12-10;
+`protocol.operation_time_size`, `build_worker_completion_frame` in
+`src/framework/sidecar_dispatch.zig`).
 
 The RESULT is identical to the `handle_render` RESULT, so the server
 parses both with the same code.
@@ -328,4 +333,13 @@ dispatch comes from the sidecar.
   separate IO, CPU or memory pools: nothing in the workload asks for
   them, and each pool is another bound to size and another state space
   to fuzz.
-- No retries. Success, failure, or dead.
+- Success, failure, or dead. Two kinds of failure are tried again,
+  both machinery's, never the application's: a worker whose sidecar
+  process ends before it answers is run again on another process, up
+  to `worker_runs_max` (3) runs in all, then dead; a completion cut off
+  before its commit (its process gone, no answer in time, no room) is
+  delivered again, up to `worker_completion_deliveries_max` (3), then
+  dead (`src/framework/constants.zig`). A worker that answered (threw,
+  returned too much, ran past its deadline) is not run again, and a
+  completion handler that answered and was refused is dead at once
+  (2026-12-10, e12220b). Changed from "no retries".

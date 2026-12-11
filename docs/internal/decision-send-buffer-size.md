@@ -171,5 +171,8 @@ page is refused whole, nothing applied. A Zig handler's page does not
 borrow.
 
 Ordinary traffic was measured not slower: the shop 44,655 → 44,976
-req/s, TypeScript 2 KB pages 51,271 → 54,544 req/s. The pool's size
-(8 today, provisional) is proposed in `docs/plans/limits.md`.
+req/s, TypeScript 2 KB pages 51,271 → 54,544 req/s. The pool's size is 8,
+measured on 2026-12-09 (`docs/plans/limits.md`): it covers about 4
+slow clients. Owner, 2026-12-10 (7ae820c): it stays 8 until the server
+has a deadline on a send, and the count is decided with that
+(`constants.response_large_buffers_max`).

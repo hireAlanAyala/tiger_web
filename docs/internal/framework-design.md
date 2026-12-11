@@ -302,13 +302,17 @@ difference.
 The sidecar is a separate process. It can crash, hang, or return garbage.
 
 - **Timeout**: framework sets a deadline per request. If the sidecar doesn't
-  respond, the in-flight request fails with a timeout status. The connection
-  gets an error response. Other requests are unaffected.
+  respond, the request gets the framework's failure page, and the sidecar's
+  process is killed (SIGKILL) and restarted; requests still waiting on it get
+  the failure page too (since 1da139c, 2026-12-10;
+  `decision-sidecar-fault-model.md`).
 - **Crash**: framework detects the closed socket, restarts the sidecar, fails
   in-flight requests. The Zig process never goes down.
 - **Bad response**: framework validates the response (sequence exists, status is
-  a known variant, writes reference valid entities). Invalid responses are
-  treated as errors.
+  a known variant, writes reference valid entities). An invalid response
+  fails its request, and its process is killed and restarted as on a timeout
+  (but for the refusals an SDK cannot make at the call:
+  `docs/plans/limits.md`, (b)).
 
 The framework is the supervisor. The sidecar is the worker.
 

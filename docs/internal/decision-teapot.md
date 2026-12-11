@@ -60,8 +60,10 @@ own yet (owner, 2026-12-10). A sidecar's failure flag (a handler
 that threw, a limit the SDK refused) is answered "the operation
 failed": the sidecar ran the request, and the same request fails the
 same way. What remains (`docs/plans/limits.md`, "Not built"): the page
-carries no reference yet; outcomes and failures are not counted per operation;
-a protocol violation does not restart the sidecar.
+carries no reference yet; outcomes and failures are not counted per operation.
+A protocol violation, like a response timeout, closes the sidecar's
+connection and kills its process, which the supervisor restarts (since
+1da139c, 2026-12-10).
 
 ## The framework and its developer
 

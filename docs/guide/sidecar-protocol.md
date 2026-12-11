@@ -210,7 +210,8 @@ client to try again.
 `route`: `route_prefetch`, or `handle_render` with a route section.
 `rerouted` is valid only in answer to `handle_render` with a route
 section. In answer to anything else either breaks the protocol: the
-request fails and the sidecar's connection is closed.
+request fails, the sidecar's connection is closed and its process
+killed.
 
 ### QUERY (0x12) — sidecar → server (worker SHM only)
 
@@ -379,8 +380,8 @@ developer sees the limit where their code met it.
 
 An answer that does not parse, or is over one of these limits, breaks
 the protocol: after its request is answered the server closes the
-sidecar's control socket, the sidecar exits, and its supervisor starts
-another (requests still waiting on it are told nothing was changed,
+sidecar's control socket and kills its process (SIGKILL), and its
+supervisor starts another (requests still waiting on it are told nothing was changed,
 please try again). So an adapter must refuse at the call everything
 the server would refuse here. Three refusals do not close the
 connection, because an adapter cannot always see them coming: a

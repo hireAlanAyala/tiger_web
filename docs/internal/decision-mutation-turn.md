@@ -38,6 +38,7 @@ recorded the order but nothing waited on them; they are gone.
 | Sidecar, two trips or rerouted | before the declared queries run (`commit_execute_route_prefetch`) | the slot stays in `.execute_route_prefetch` |
 | Zig handler | before the handler's prefetch (`commit_prefetch`) | the slot is given back, the connection joins `mutation_waiting` |
 | Worker completion | before its CALL goes out (`process_worker_completions`) | left completed, retried |
+| Cron that writes | when its CALL goes out (`cron_try_start`, set in `send_combined_for_slot`) | stays due, nothing taken |
 
 Given back in `pipeline_reset` (written, cancelled, or the connection
 closed), and in `shm_on_rerouted` when the guessed operation is dropped.
@@ -48,13 +49,19 @@ closed), and in `shm_on_rerouted` when the guessed operation is dropped.
 request and on every tick:
 
 1. a worker completion, if one is ready;
-2. the waiting slot that reached the sidecar first;
-3. the head of `mutation_waiting`.
+2. a cron that is due (`cron_try_start`; since the crons, 4111954);
+3. the waiting slot that reached the sidecar first;
+4. the head of `mutation_waiting`.
+
+A poll (`poll_sidecar`) tries the same first two, in the same order:
+completions, then a due cron.
 
 Completions are first because they are only looked for on a poll, and
 under load the turn passes from waiter to waiter without being seen
 free on a poll. They cannot hold requests up for long: each completes a
-dispatch that an earlier committed request made.
+dispatch that an earlier committed request made. A cron comes before
+the requests for the same reason: one that writes would otherwise wait
+for as long as requests keep coming.
 
 A waiting connection is bounded by the mutations ahead of it, each of
 which ends within the sidecar response timeout.

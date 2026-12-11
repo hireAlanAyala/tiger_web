@@ -73,9 +73,12 @@ trip is the mutation turn (`decision-mutation-turn.md`).
 
 ## Not done, each with its trigger
 
-- **`pipeline_slots_max` is 4 by reasoning, not by measurement.** Both
-  runtimes now use the slots the same way, so the measurement the plan
-  deferred can be run (`docs/plans/todo.md`).
+- **`pipeline_slots_max` (4) was measured on 2026-12-05 and 2026-12-06**
+  with the TypeScript sidecar across 1 to 32 slots
+  (`concurrency-findings.md`): two slots reach the ceiling, four and
+  eight are within 2% of two, sixteen and more raise the slowest
+  percentile of mixed traffic. Nothing there argues for changing the
+  default. Open: the upper bound, and other hardware (`docs/plans/todo.md`).
 - **More than one sidecar runtime at once** (a supervisor for several
   runtime configurations, a version handshake per runtime). Trigger: a
   second language adapter that is used.
