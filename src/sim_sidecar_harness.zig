@@ -115,6 +115,40 @@ const CompletionSeen = struct {
     }
 };
 
+/// A cron's handle_render CALL as the simulated sidecar received it.
+pub const CronSeen = struct {
+    operation: App.Operation,
+    now_ms: i64,
+    slot: u8,
+    id: u128,
+    /// Whether the CALL carried a route section, and the bytes of its
+    /// body: a cron's has neither.
+    routed: bool,
+    body_len: u16,
+    row_set_count: u8,
+    rows_buf: [rows_max]u8,
+    rows_len: u16,
+
+    const rows_max = 512;
+
+    pub fn rows(seen: *const CronSeen) []const u8 {
+        return seen.rows_buf[0..seen.rows_len];
+    }
+};
+
+/// How the simulated sidecar answers a cron's CALL.
+pub const CronAnswer = enum {
+    /// The handle ran: status ok, with `cron_write_sql` and
+    /// `cron_dispatch_name` if set, and no page.
+    ok,
+    /// Flagged a failure, as when the handler threw.
+    fails,
+    /// One byte long, too short for a status. No correct sidecar.
+    violation,
+    /// No answer at all: the handler never returns.
+    silent,
+};
+
 const SimSidecar = struct {
     io: *SimIO,
     shm_bus: *ShmBus,
@@ -251,7 +285,36 @@ const SimSidecar = struct {
     call_times: [call_times_max]CallTime,
     call_times_count: u32,
 
+    /// Cron runs: handle_render CALLs for a cron's operation. Counted
+    /// and recorded apart from a request's CALLs (none of the fields
+    /// above sees them): the crons run once after every READY
+    /// (`TestHarness.connect_sidecar`), and from then on as their
+    /// intervals say, in tests that are not about them too.
+    cron_calls_processed: u32,
+    /// The first `cron_seen_max` of them, in the order they were run.
+    cron_seen: [cron_seen_max]CronSeen,
+    /// When set, the three below apply to this cron's CALLs only, and
+    /// another cron's are answered `.ok` with nothing in them: a test
+    /// of one cron is not disturbed by the other's runs.
+    cron_operation: ?App.Operation,
+    /// How the next cron CALLs are answered.
+    cron_answer: CronAnswer,
+    /// When set, a cron's answer carries this one SQL write.
+    cron_write_sql: ?[]const u8,
+    /// When set, a cron's answer dispatches this worker.
+    cron_dispatch_name: ?[]const u8,
+    /// The last cron CALL, past the first `cron_seen_max` too.
+    cron_last: ?CronSeen,
+    /// What each CALL was for, the first `calls_order_max` of every
+    /// kind together, in the order they were run.
+    calls_order: [calls_order_max]CallFor,
+    calls_order_count: u32,
+
     const call_times_max = 32;
+    const cron_seen_max = 8;
+    const calls_order_max = 32;
+
+    pub const CallFor = enum { request, completion, cron };
 
     pub const CallTime = struct {
         function: Function,
@@ -340,6 +403,15 @@ const SimSidecar = struct {
             .route_seen = null,
             .call_times = undefined,
             .call_times_count = 0,
+            .cron_calls_processed = 0,
+            .cron_seen = undefined,
+            .cron_operation = null,
+            .cron_answer = .ok,
+            .cron_write_sql = null,
+            .cron_dispatch_name = null,
+            .cron_last = null,
+            .calls_order = undefined,
+            .calls_order_count = 0,
         };
     }
 
@@ -444,6 +516,23 @@ const SimSidecar = struct {
         // Every CALL the sidecar runs is an operation's, and starts with
         // its time.
         const now_ms = protocol.operation_time_read(payload[11 + name_len ..]).?;
+        const cron = if (function == .handle_render) cron: {
+            const call_args = payload[11 + name_len + protocol.operation_time_size ..];
+            const operation: App.Operation =
+                @enumFromInt(std.mem.readInt(protocol.OperationValue, call_args[0..2], .big));
+            break :cron App.is_cron(operation);
+        } else false;
+        if (self.calls_order_count < calls_order_max) {
+            self.calls_order[self.calls_order_count] = if (cron)
+                .cron
+            else if (function == .worker_completion) .completion else .request;
+        }
+        self.calls_order_count += 1;
+        if (cron) {
+            const call_args = payload[11 + name_len + protocol.operation_time_size ..];
+            self.process_cron_call(request_id, call_args, now_ms, shm_slot, slot_idx);
+            return;
+        }
         if (self.call_times_count < call_times_max) {
             self.call_times[self.call_times_count] = .{
                 .function = function,
@@ -637,6 +726,77 @@ const SimSidecar = struct {
         @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
 
         self.calls_processed += 1;
+    }
+
+    /// A cron's run: recorded, and answered as `cron_answer` says.
+    fn process_cron_call(
+        self: *SimSidecar,
+        request_id: u64,
+        args: []const u8,
+        now_ms: i64,
+        shm_slot: *ShmBus.SlotPair,
+        slot_idx: u8,
+    ) void {
+        const rows = handle_render_rows(args);
+        var seen: CronSeen = .{
+            .operation = @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big)),
+            .now_ms = now_ms,
+            .slot = slot_idx,
+            .id = std.mem.readInt(u128, args[2..18], .little),
+            .routed = route_len_read(args) > 0,
+            .body_len = @intCast(handle_render_body(args).len),
+            .row_set_count = handle_render_row_set_count(args),
+            .rows_buf = undefined,
+            .rows_len = @intCast(rows.len),
+        };
+        assert(rows.len <= CronSeen.rows_max);
+        stdx.copy_disjoint(.exact, u8, seen.rows_buf[0..rows.len], rows);
+        if (self.cron_calls_processed < cron_seen_max) {
+            self.cron_seen[self.cron_calls_processed] = seen;
+        }
+        self.cron_last = seen;
+        self.cron_calls_processed += 1;
+
+        const scripted = if (self.cron_operation) |operation|
+            operation == seen.operation
+        else
+            true;
+        const answer: CronAnswer = if (scripted) self.cron_answer else .ok;
+        var data_buf: [protocol.frame_max]u8 = undefined;
+        var data_pos: usize = 0;
+        const flag: protocol.ResultFlag = switch (answer) {
+            .silent => return,
+            .fails => .failure,
+            .ok, .violation => .success,
+        };
+        data_pos += build_handle_result(
+            &data_buf,
+            .{ if (scripted) self.cron_dispatch_name else null, null },
+            worker_dispatch_args,
+            if (scripted) self.cron_write_sql else null,
+            null,
+        );
+        if (answer == .violation) data_pos = 1;
+        result_write(shm_slot, request_id, flag, data_buf[0..data_pos]);
+    }
+
+    /// Write a RESULT into the slot and tell the server.
+    fn result_write(
+        shm_slot: *ShmBus.SlotPair,
+        request_id: u64,
+        flag: protocol.ResultFlag,
+        data: []const u8,
+    ) void {
+        const pos = protocol.build_result(&shm_slot.response, request_id, flag, data).?;
+        const response_len: u32 = @intCast(pos);
+        shm_slot.header.response_len = response_len;
+        var crc = Crc32.init();
+        crc.update(std.mem.asBytes(&response_len));
+        crc.update(shm_slot.response[0..response_len]);
+        shm_slot.header.response_crc = crc.final();
+        shm_slot.header.slot_state = .result_written;
+        const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
     }
 
     fn completion_parse(args: []const u8) CompletionSeen {
@@ -1035,12 +1195,35 @@ pub const TestHarness = struct {
         return true;
     }
 
-    /// Connect primary sidecar and complete READY handshake.
+    /// Connect primary sidecar and complete READY handshake, and let
+    /// the crons that are due run: every one is due when a server
+    /// starts, and runs once its sidecar is ready. A test that is not
+    /// about crons starts after them; the next are an interval away
+    /// (`App.cron_intervals_ms`: a minute or more in this project).
     pub fn connect_sidecar(h: *TestHarness) void {
+        h.connect_sidecar_unsettled();
+        // Not a tick more than the crons need: the sidecar answers
+        // whatever else is out on every tick.
+        if (!h.crons_settled()) h.run_until(crons_settled);
+    }
+
+    /// Connect primary sidecar and complete READY handshake: the crons
+    /// that are due have not run yet.
+    pub fn connect_sidecar_unsettled(h: *TestHarness) void {
         h.sidecar.connect();
         h.run_until(sidecar_accepted);
         h.sidecar.inject_ready();
         h.run_until(sidecar_connected);
+    }
+
+    /// No cron runs and none is due.
+    pub fn crons_settled(h: *TestHarness) bool {
+        const schedule = &h.server.cron_schedule;
+        if (schedule.running != null) return false;
+        for (schedule.entries[0..schedule.count]) |*entry| {
+            if (entry.state == .due) return false;
+        }
+        return true;
     }
 
     /// Connect standby sidecar and complete READY handshake.

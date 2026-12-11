@@ -88,10 +88,10 @@ idempotent, because a restart re-runs anything in flight.
 - Give stuck states a column that makes them findable, for example an
   order in `processing` with an old `updated_at`.
 
-The framework does not yet give the developer a way to act on a stuck
-row: there is no scheduler (`docs/plans/cron.md` is unbuilt) and no way
-to tell a lost dispatch from one still running. Until then, recovery
-after a machine failure is manual.
+A cron (`docs/guide/cron.md`) can find such rows by their state and
+time and act on them. The framework still has no way to tell a lost
+dispatch from one still running: what the cron does with a row that is
+old enough is the developer's decision.
 
 ## When the log cannot be written
 

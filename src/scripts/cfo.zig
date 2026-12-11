@@ -98,6 +98,7 @@ const Fuzzer = enum {
     worker_dispatch,
     codec,
     render,
+    cron,
     sidecar_answer,
 
     /// Every fuzzer of both binaries (`fuzzers.zig`).
@@ -142,6 +143,9 @@ const Fuzzer = enum {
         .worker_dispatch = 2,
         .codec = 2,
         .render = 2,
+        // One pure state machine against its model: cheap per event,
+        // a small surface.
+        .cron = 1,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

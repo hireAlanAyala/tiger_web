@@ -36,6 +36,12 @@
    - **A worker the server gave up on can still write into its slot**
      in the window between its check and its write. Closing it needs
      the server to wait for the sidecar before it reuses a slot.
+   - [ ] **A sidecar's route result may name a worker** (found
+     2026-12-10, while refusing one that names a cron). Two-trip
+     routing (`parse_route_result`, `sidecar_answer.zig`) refuses the
+     root and a cron, not a worker's operation; the SDK never names one,
+     but the server does not check it. The request would run a
+     completion handler with no worker behind it.
    - **The scanner proves a completion handler reads
      `ctx.worker_failed`,** not that it branches on it.
    - [ ] **A worker past its timeout is not told** (found 2026-12-10,
@@ -71,7 +77,7 @@
      guide says how to copy and put back. Owner to decide on the
      candidate; nothing built.
    - Not planned (owner, 2026-04-09): fire-and-forget workers. Crons
-     (`cron.md`) dispatch workers and come after.
+     dispatch workers instead (built 2026-12-10, item 22 below).
    - TIGER_STYLE naming pass: `slot_idx` → `slot_index`, `shm_fd` →
      `shm_file_descriptor`, `buf` → `buffer`, `len` → `length` throughout
      worker files. Comment punctuation (capital, period).
@@ -80,6 +86,30 @@
    - SHM discovery: slot_count + frame_max in RegionHeader.
    - prefetchKeyMap codegen (no runtime fn.toString() hack).
    - Decision doc: `docs/internal/decision-worker-query-transport.md`.
+
+22. **Crons** — DONE (2026-12-10)
+   An operation the server runs on a schedule (`// [cron] .name`,
+   `// every 1m`): a prefetch the server runs, a handle in the sidecar,
+   committed and logged as a mutation. For users: `docs/guide/cron.md`.
+   Design and why: `docs/internal/decision-cron.md`. The plan
+   (`docs/plans/cron.md`) is deleted.
+
+   **Left open:**
+   - [ ] **Crons in native Zig handlers.** The build refuses a `[cron]`
+     in a Zig file. Needs the server to run a native handle with no
+     request; then the state-machine fuzzer (`src/fuzz.zig`, the Zig
+     shop) can run crons as it runs any operation, which the old plan
+     asked for.
+   - [ ] **Per-cron statistics for the developer**: when each last ran,
+     how late, how many failures in a row. Only logged today.
+   - [ ] **A cron's writes do not reach open pages.** Part of the
+     live-updates design, as a completion's render is.
+   - [ ] **`Date.now()` in a cron is not refused.** It reads a clock the
+     run's log entry does not hold; `ctx.now` is the run's time. The
+     same holds for every handler: one check for all.
+   - [ ] **A run does what one handle may** (21 writes, 4 dispatches).
+     A cron with more due takes it in later runs; a run larger than
+     that is not possible.
 
 3. **Session as writes** — DEFERRED
    Remove session_action from HandleResult. Session changes via

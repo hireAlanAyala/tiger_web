@@ -28,5 +28,6 @@
   "process_image": 26,
   "send_order_email": 27,
   "list_items": 28,
-  "create_item": 29
+  "create_item": 29,
+  "purge_login_codes": 30
 }

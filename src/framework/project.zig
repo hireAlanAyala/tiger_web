@@ -10,7 +10,8 @@
 //!     project.routes(RouteType(project.Operation))
 //!     project.prefetch_specs(PrefetchSpec)
 //!
-//! A table of plain numbers is a constant: `worker_timeouts_ms`.
+//! A table of plain numbers is a constant: `worker_timeouts_ms`,
+//! `cron_intervals_ms`.
 
 const std = @import("std");
 const http = @import("http.zig");
@@ -180,6 +181,91 @@ pub fn worker_timeouts_check(comptime Operation: type, comptime timeouts_ms: any
         for (@typeInfo(Operation).@"enum".fields) |field| {
             if (field.value >= timeouts_ms.len) {
                 @compileError("operation " ++ field.name ++ " has no entry in worker_timeouts_ms");
+            }
+        }
+    }
+}
+
+/// Validate a project's crons at compile time (`cron_intervals_ms` in
+/// the project file, by operation value): a cron is an operation of the
+/// project and not a worker; its interval is within the range
+/// (`protocol.cron_interval_min_ms` to `cron_interval_max_ms`) and a
+/// whole number of ticks, as the schedule counts it (`cron.zig`); there
+/// are at most `protocol.crons_max`; no route names one (a cron has no
+/// request); and the server can run its prefetch with no request: it
+/// has a one-trip spec whose every parameter is the operation's time or
+/// a number. The scanner refuses each of these; this holds the file to
+/// them whoever wrote it, and is what the server relies on when it
+/// starts a run (`cron_run_start` in `server.zig`).
+pub fn cron_intervals_check(
+    comptime Operation: type,
+    comptime intervals_ms: anytype,
+    comptime specs: anytype,
+    comptime routes: anytype,
+) void {
+    comptime {
+        var count: u32 = 0;
+        for (intervals_ms, 0..) |interval_maybe, value| {
+            const interval_ms = interval_maybe orelse continue;
+            count += 1;
+            const operation: Operation = for (@typeInfo(Operation).@"enum".fields) |field| {
+                if (field.value == value) break @enumFromInt(value);
+            } else @compileError(std.fmt.comptimePrint(
+                "value {d}: an interval is given to no operation",
+                .{value},
+            ));
+            const name = @tagName(operation);
+            if (operation.is_worker()) {
+                @compileError("operation " ++ name ++ " is a worker and a cron");
+            }
+            if (interval_ms < protocol.cron_interval_min_ms or
+                interval_ms > protocol.cron_interval_max_ms)
+            {
+                @compileError(std.fmt.comptimePrint(
+                    "operation {s}: a cron's interval is {d} ms, the range is {d} to {d}",
+                    .{
+                        name,                          interval_ms,
+                        protocol.cron_interval_min_ms, protocol.cron_interval_max_ms,
+                    },
+                ));
+            }
+            if (interval_ms % constants.tick_ms != 0) {
+                @compileError(std.fmt.comptimePrint(
+                    "operation {s}: a cron's interval is {d} ms, not a whole number of ticks",
+                    .{ name, interval_ms },
+                ));
+            }
+            for (routes) |route| {
+                if (route.operation == operation) {
+                    @compileError("route " ++ route.pattern ++ " names ." ++ name ++
+                        ", a cron: a cron has no request");
+                }
+            }
+            if (value >= specs.len) @compileError("cron " ++ name ++ " has no prefetch spec");
+            const spec = specs[value] orelse @compileError("cron " ++ name ++
+                " has no prefetch the server runs: a cron's prefetch takes one round trip");
+            for (spec.queries) |query| {
+                for (query.params) |param| {
+                    switch (param.source) {
+                        .now, .literal_int => {},
+                        else => @compileError("cron " ++ name ++ ": a prefetch parameter " ++
+                            "from ." ++ @tagName(param.source) ++ "; a cron has no request, " ++
+                            "only the operation's time and numbers"),
+                    }
+                }
+            }
+        }
+        if (count > protocol.crons_max) {
+            @compileError(std.fmt.comptimePrint(
+                "{d} crons, the most is {d}",
+                .{ count, protocol.crons_max },
+            ));
+        }
+        // Every operation has an entry: the table is as long as the
+        // highest operation value.
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= intervals_ms.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in cron_intervals_ms");
             }
         }
     }

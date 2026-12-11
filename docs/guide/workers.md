@@ -263,7 +263,8 @@ What it cannot do, and you should plan for:
   server knows that something is missing and says so at every start.
   It cannot run those workers. Their rows stay as the first handler
   left them, so give such rows a state and a time you can search for
-  (`payment_status = 'charging'` and older than a minute).
+  (`payment_status = 'charging'` and older than a minute), and let a
+  [cron](cron.md) look for them.
 - **Keep what the machine lost.** The server does not force each
   request to disk before it answers. A process that dies loses
   nothing. A machine that loses power, or whose kernel crashes, can

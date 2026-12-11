@@ -38,7 +38,9 @@ No delayed jobs in the queue. Delays are domain data — a `send_at`
 column in the developer's table, checked by a cron. Queryable,
 cancellable, visible, owned by the developer.
 
-See `docs/plans/worker.md` and `docs/plans/cron.md`.
+Both are built: `docs/guide/workers.md` and `docs/guide/cron.md`;
+the design in `docs/internal/decision-cron.md` and the worker
+decisions beside it. What is left is in `docs/plans/todo.md`.
 
 ### JSON API responses
 The only missing response primitive. Everything else is covered:

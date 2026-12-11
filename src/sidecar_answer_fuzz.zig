@@ -10,9 +10,11 @@
 //! (`ServerType` over `SimIO`, SQLite in memory, a write-ahead log on
 //! disk) is sent HTTP requests, and a simulated sidecar answers every
 //! CALL with bytes made here: for a request of either runtime (one trip
-//! or two, read or mutation, Datastar or full page) and for a worker's
-//! completion. Its binary is compiled with the sidecar simulation's
-//! project, the TypeScript example's (`build_fuzz` in `build.zig`).
+//! or two, read or mutation, Datastar or full page), for a worker's
+//! completion and for a cron's run (the project's crons run from the
+//! sidecar's READY on, as their schedule says). Its binary is compiled
+//! with the sidecar simulation's project, the TypeScript example's
+//! (`build_fuzz` in `build.zig`).
 //!
 //! The property, for any bytes and any flag: the server does not stop,
 //! and each RESULT is refused whole (no row changed, no log entry, no
@@ -500,6 +502,8 @@ const Stats = struct {
     routes_accepted: u64 = 0,
     completions: u64 = 0,
     completions_accepted: u64 = 0,
+    crons: u64 = 0,
+    crons_accepted: u64 = 0,
     pages_large: u64 = 0,
     timeouts: u64 = 0,
     violations: u64 = 0,
@@ -561,13 +565,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
-        "completions={d} completions_accepted={d} pages_large={d} timeouts={d} " ++
-        "violations={d} kills={d}", .{
+        "completions={d} completions_accepted={d} crons={d} crons_accepted={d} " ++
+        "pages_large={d} timeouts={d} violations={d} kills={d}", .{
         env.stats.requests,             env.stats.results,         env.stats.accepted,
         env.stats.refused,              env.stats.failed,          env.stats.unmapped,
         env.stats.either_accepted,      env.stats.routes_accepted, env.stats.completions,
-        env.stats.completions_accepted, env.stats.pages_large,     env.stats.timeouts,
-        env.stats.violations,           env.stats.kills,
+        env.stats.completions_accepted, env.stats.crons,           env.stats.crons_accepted,
+        env.stats.pages_large,          env.stats.timeouts,        env.stats.violations,
+        env.stats.kills,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 500) {
@@ -1027,10 +1032,16 @@ const Answered = struct {
     operation: u16,
     /// For a completion: the dispatch it ends.
     completes: ?@import("framework/pending_dispatch.zig").DispatchId = null,
+    /// A cron's run: no request, no page sent.
+    cron: bool = false,
 };
 
 fn call_answer(env: *Env, call: Call) void {
     if (call.kind == .worker_completion) return completion_answer(env, call);
+    if (call.kind == .handle_render) {
+        const operation: App.Operation = @enumFromInt(std.mem.readInt(u16, call.args[0..2], .big));
+        if (App.is_cron(operation)) return cron_answer(env, call);
+    }
     // Every CALL but a completion's is for the request in flight, and
     // carries the one time it was given, on one trip or two.
     assert(env.request.active);
@@ -1172,6 +1183,81 @@ fn completion_answer(env: *Env, call: Call) void {
     result_check(env, call, flag, data, answered);
 }
 
+/// A cron's run: a handle_render CALL with no route and no body, whose
+/// page is not sent. Answered as a completion is, any flag but one the
+/// server cannot read (waiting it out would take the request in flight
+/// down with it).
+fn cron_answer(env: *Env, call: Call) void {
+    const seen = HandleRenderSeen.parse(call.args);
+    const operation: App.Operation = @enumFromInt(seen.operation);
+    assert(!seen.routed);
+    assert(seen.body.len == 0);
+    const slot = &env.server.pipeline_slots[call.slot];
+    assert(slot.sidecar.request_id == call.request_id);
+    assert(slot.connection == null);
+    assert(slot.cron_index != null);
+    env.stats.crons += 1;
+
+    var flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
+    if (flag == .unreadable) flag = .success;
+    var answered: Answered = .{ .verdict = .refuse, .operation = seen.operation, .cron = true };
+    var data: []const u8 = &.{};
+    if (flag == .failure) answered.verdict = .refuse_kept;
+    if (flag == .success) {
+        const record = handle_make(env, .{
+            .mutation = operation.is_mutation(),
+            .datastar = null,
+            .pool_free = env.server.response_pool.free_count(),
+            .dispatch_room = dispatch_room(env, 0),
+        });
+        answered.verdict = record.verdict;
+        answered.handle = record;
+        data = env.answer[0..record.len];
+    } else {
+        data = noise_make(env);
+    }
+    result_check(env, call, flag, data, answered);
+}
+
+/// A cron's answer taken applied exactly, or nothing of it: it has no
+/// response to check later.
+fn cron_checked(
+    env: *Env,
+    answered: Answered,
+    data: []const u8,
+    before: Snapshot,
+    after: Snapshot,
+    entry: ?[]const u8,
+) void {
+    switch (answered.verdict) {
+        .accept => {
+            const record = answered.handle.?;
+            entry_check(env, answered, record, entry, false);
+            rows_check(env, record, before, after);
+            assert(after.pending == before.pending + record.dispatch_count);
+            env.stats.crons_accepted += 1;
+        },
+        .refuse, .refuse_kept, .refuse_any, .nothing_applied => {
+            nothing_changed(before, after, entry);
+        },
+        .fail => {
+            assert(entry == null);
+            assert(after.rows == before.rows);
+            assert(after.pending == before.pending);
+        },
+        .either => if (entry) |bytes| {
+            assert(entry_header(bytes).entry_flags == .normal);
+            entry_account(answered, data, bytes);
+            env.stats.crons_accepted += 1;
+        } else {
+            assert(after.rows == before.rows);
+            assert(after.pending == before.pending);
+        },
+        // A cron's CALL carries no route to decline.
+        .unmapped => unreachable,
+    }
+}
+
 fn request_context(env: *Env, mutation: bool) HandleContext {
     return .{
         .mutation = mutation,
@@ -1281,6 +1367,8 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
         route_checked(env, answered, before, after, entry);
     } else if (answered.completes != null) {
         completion_checked(env, answered, data, before, after, entry);
+    } else if (answered.cron) {
+        cron_checked(env, answered, data, before, after, entry);
     } else {
         handle_checked(env, answered, data, before, after, entry);
     }

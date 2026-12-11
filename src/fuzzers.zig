@@ -30,6 +30,7 @@ pub const names = [_][]const u8{
     "worker_dispatch",
     "codec",
     "render",
+    "cron",
 };
 
 /// Run by `tiger-fuzz-sidecar`, compiled with the sidecar simulation's

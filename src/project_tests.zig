@@ -622,6 +622,52 @@ const ping_source =
     \\
 ;
 
+/// A cron, every second. Each run reads its time back through its
+/// prefetch (`msg.now`, the one parameter a cron's query may take as it
+/// is), writes an item named by that time and the handle's, and
+/// dispatches the fixture's worker for the item: its completion writes
+/// the item again, with the worker's result. The item's id is the time
+/// in hex, so that the list (ordered by id) is in the order of the runs.
+const tick_items_source =
+    \\import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+    \\import { worker } from "tigerweb-node";
+    \\
+    \\// [cron] .tick_items
+    \\// every 1s
+    \\
+    \\// [prefetch] .tick_items
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  return { clock: db.query("SELECT ?1 AS now", msg.now) };
+    \\}
+    \\
+    \\// [handle] .tick_items
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  const id = ctx.now.toString(16).padStart(32, "0");
+    \\  const name = `tick-${ctx.prefetched.clock.now}-${ctx.now}`;
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", id, name);
+    \\  worker.stamp_item(id, { suffix: "-cron" });
+    \\  return "ok";
+    \\}
+    \\
+;
+
+/// The cron with an interval the build refuses: its unit.
+const tick_items_unit_refused_source = tick_items_unit_refused: {
+    const accepted = "// every 1s\n";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_unit_refused tick_items_source[0..at] ++ "// every 2d\n" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron with arithmetic on its time in a query's parameter: the
+/// server, which runs a cron's prefetch, has no value to give it.
+const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
+    const accepted = "msg.now) };";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_arithmetic_refused tick_items_source[0..at] ++ "msg.now - 1000) };" ++
+        tick_items_source[at + accepted.len ..];
+};
+
 const item_id = "0123456789abcdef0123456789abcdef";
 const item_name = "project-test-item";
 
@@ -955,6 +1001,119 @@ fn number_after(body: []const u8, label: []const u8) !i64 {
     var end = start;
     while (end < body.len and std.ascii.isDigit(body[end])) end += 1;
     return std.fmt.parseInt(i64, body[start..end], 10);
+}
+
+test "scaffolded project: a cron runs at its interval and dispatches a worker" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    // A cron the build refuses stops it, saying why.
+    const tick_path = "src/tick_items.ts";
+    try build_refused(shell, project, tick_path, tick_items_unit_refused_source, tick_path ++
+        ":5: [cron] .tick_items every `2d` has a unit that is not s (seconds), m (minutes) " ++
+        "or h (hours).");
+    try build_refused(shell, project, tick_path, tick_items_arithmetic_refused_source, tick_path ++
+        ":7: [prefetch] .tick_items is a cron's: the server runs it with no request, so each " ++
+        "query's parameters must be exactly `msg.now` or a number. Do any arithmetic in SQL");
+    {
+        var dir = try std.fs.openDirAbsolute(project, .{});
+        defer dir.close();
+
+        try dir.writeFile(.{ .sub_path = tick_path, .data = tick_items_source });
+    }
+
+    const before_ms = std.time.milliTimestamp();
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+    const serving_ms = std.time.milliTimestamp();
+
+    // Two runs, each with its worker's completion.
+    const completed = "-cron&quot;}";
+    const page = for (0..ready_poll_count_max) |_| {
+        const list = dev.request(.GET, "/", null) catch null;
+        if (list) |response| {
+            if (std.mem.count(u8, response.body, completed) >= 2) break response.body;
+        }
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else {
+        dev.log_print();
+        return error.CronNeverRanTwice;
+    };
+
+    // Each run's prefetch read the time its handle was given. The first
+    // ran as soon as the sidecar was ready, and each began at least an
+    // interval (1 s) after the one before it: after it ended.
+    var times: [8]i64 = undefined;
+    const count = try cron_times_read(page, &times);
+    try std.testing.expect(count >= 2);
+    try expect_time_near(times[0], before_ms, serving_ms + std.time.ms_per_s);
+    for (times[0 .. count - 1], times[1..count]) |earlier, later| {
+        try std.testing.expect(later >= earlier + std.time.ms_per_s);
+    }
+
+    dev.stop();
+
+    // Each run is in the log with its write and its dispatch, and each
+    // completion with its handler's write.
+    const tick_items = try registry_value(shell, project, "tick_items");
+    const stamp_item = try registry_value(shell, project, "stamp_item");
+    try std.testing.expect(try wal_entries_count(shell, project, tick_items, 1) >= 2);
+    try std.testing.expect(try wal_entries_count(shell, project, stamp_item, 1) >= 2);
+}
+
+/// Write `refused` at `path` in the project, build, and expect the build
+/// to fail saying `said`. The file is removed afterwards.
+fn build_refused(
+    shell: *Shell,
+    project: []const u8,
+    path: []const u8,
+    refused: []const u8,
+    said: []const u8,
+) !void {
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.writeFile(.{ .sub_path = path, .data = refused });
+    defer dir.deleteFile(path) catch @panic("the refused fixture could not be removed");
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    try shell.pushd(project);
+    defer shell.popd();
+
+    const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+    try std.testing.expect(build.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
+    if (std.mem.indexOf(u8, build.stderr, said) == null) {
+        std.debug.print("stderr: {s}\n", .{build.stderr});
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// The times of the cron's runs in the list page, in its order: each
+/// item's name holds "tick-<prefetch's time>-<handle's time>", and the
+/// two must be one. Returns how many were read.
+fn cron_times_read(page: []const u8, times: []i64) !usize {
+    var count: usize = 0;
+    var rest = page;
+    while (std.mem.indexOf(u8, rest, "tick-")) |at| {
+        rest = rest[at + "tick-".len ..];
+        const prefetch_ms = try number_after(rest, "");
+        const separator = std.mem.indexOfScalar(u8, rest, '-') orelse return error.LabelMissing;
+        const handle_ms = try number_after(rest[separator..], "-");
+        try std.testing.expectEqual(prefetch_ms, handle_ms);
+        if (count == times.len) return error.CronRunsTooMany;
+        times[count] = handle_ms;
+        count += 1;
+    }
+    return count;
 }
 
 /// A server's time for a request sent between the test's two readings

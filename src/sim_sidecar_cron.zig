@@ -1,0 +1,473 @@
+//! Sidecar simulation tests: crons. When a run starts and what it is
+//! given, what it commits, how it waits for the mutation turn and a
+//! slot, and what a run that fails or is refused does to the next.
+//!
+//! The project has two crons: the example's `purge_login_codes`, every
+//! minute, and `list_items`, every two minutes (`sim_sidecar_project.zig`).
+//! The schedule's own rules, each alone, are tested in `cron.zig`; here
+//! they are held to through the server.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const sidecar_harness = @import("sim_sidecar_harness.zig");
+const App = @import("app.zig");
+const project = @import("project");
+const marks = @import("framework/marks.zig");
+const constants = @import("framework/constants.zig");
+const TestHarness = sidecar_harness.TestHarness;
+const slots_in_stage = sidecar_harness.slots_in_stage;
+const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
+const run_server_ticks = sidecar_harness.run_server_ticks;
+const fill_pending_index = sidecar_harness.fill_pending_index;
+
+const purge: App.Operation = .purge_login_codes;
+const second: App.Operation = project.cron_second;
+
+comptime {
+    // The two, in the table's order: the second's value is the lower.
+    assert(App.crons.len == 2);
+    assert(App.crons[0] == second);
+    assert(App.crons[1] == purge);
+    assert(App.cron_intervals_ticks[0] == 2 * App.cron_intervals_ticks[1]);
+}
+
+const purge_index = 1;
+const second_index = 0;
+const purge_interval_ticks = App.cron_intervals_ticks[purge_index];
+const second_interval_ticks = App.cron_intervals_ticks[second_index];
+
+/// Ticks enough for any wait of a cron here, its interval doubled
+/// once, and a response timeout besides.
+const cron_wait_ticks_max =
+    2 * second_interval_ticks + 2 * constants.sidecar_response_timeout_ticks;
+
+fn entry(h: *TestHarness, index: u8) *const @import("framework/cron.zig").Schedule.Entry {
+    return &h.server.cron_schedule.entries[index];
+}
+
+/// Tick everything until the sidecar is given a run of `operation`:
+/// the server's tick then, the run's start.
+fn cron_run_next(h: *TestHarness, operation: App.Operation) !u32 {
+    for (0..cron_wait_ticks_max) |_| {
+        const before = h.sidecar.cron_calls_processed;
+        h.tick_all();
+        if (h.sidecar.cron_calls_processed == before) continue;
+        if (h.sidecar.cron_last.?.operation == operation) return h.server.tick_count;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Tick everything until the run of the cron at `index` has ended: the
+/// tick it ended in.
+fn cron_run_ended(h: *TestHarness, index: u8) !u32 {
+    for (0..cron_wait_ticks_max) |_| {
+        if (entry(h, index).state == .waiting) return h.server.tick_count;
+        h.tick_all();
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Tick everything until the example's cron is due in `ticks` or fewer.
+fn purge_due_within(h: *TestHarness, ticks: u32) void {
+    for (0..cron_wait_ticks_max) |_| {
+        const purge_entry = entry(h, purge_index);
+        if (purge_entry.state == .waiting and purge_entry.wait_ticks <= ticks) return;
+        h.tick_all();
+    }
+    @panic("purge_due_within: the cron did not come due");
+}
+
+fn purge_due(h: *TestHarness) bool {
+    return entry(h, purge_index).state == .due;
+}
+
+test "cron: none runs before a sidecar is ready, and each runs once when one is" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // Two intervals of the longer pass with no sidecar: every cron is
+    // due, none has run, and the missed intervals are not counted.
+    run_server_ticks(&h, 2 * second_interval_ticks + 1);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.cron_calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.cron_schedule.running);
+    try std.testing.expect(entry(&h, purge_index).state == .due);
+    try std.testing.expect(entry(&h, second_index).state == .due);
+
+    h.connect_sidecar_unsettled();
+    h.run_until(TestHarness.crons_settled);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.cron_calls_processed);
+    // Due for as long as each other: the table's order.
+    try std.testing.expectEqual(second, h.sidecar.cron_seen[0].operation);
+    try std.testing.expectEqual(purge, h.sidecar.cron_seen[1].operation);
+
+    // Once each: the next run of either is an interval away.
+    for (0..purge_interval_ticks - 10) |_| h.tick_all();
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.cron_calls_processed);
+}
+
+test "cron: the next run starts an interval after the last one ended" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    // A run is held for a while before the sidecar answers it.
+    purge_due_within(&h, 5);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.server.cron_schedule.running != null) break;
+        h.tick_server();
+    }
+    try std.testing.expectEqual(@as(?u8, purge_index), h.server.cron_schedule.running);
+    const started = h.server.tick_count;
+    run_server_ticks(&h, 100);
+    const ended = try cron_run_ended(&h, purge_index);
+    try std.testing.expect(ended >= started + 100);
+
+    const next = try cron_run_next(&h, purge);
+    try std.testing.expectEqual(ended + purge_interval_ticks, next);
+    try std.testing.expect(next > started + purge_interval_ticks);
+}
+
+test "cron: intervals missed while no sidecar is ready are not made up" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.cron_calls_processed);
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    run_server_ticks(&h, 3 * second_interval_ticks);
+
+    h.sidecar.restart_as_new_process();
+    h.connect_sidecar_unsettled();
+    h.run_until(TestHarness.crons_settled);
+    // One run each, for six and three intervals missed.
+    try std.testing.expectEqual(@as(u32, 4), h.sidecar.cron_calls_processed);
+    const ended = h.server.tick_count;
+    const next = try cron_run_next(&h, purge);
+    try std.testing.expectEqual(@as(u32, 5), h.sidecar.cron_calls_processed);
+    try std.testing.expect(next - ended >= purge_interval_ticks - 1);
+}
+
+test "cron: a run is given the time, no request, and the rows its prefetch read with it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // The example's prefetch reads the codes that expired before the
+    // run's time: one long ago, and one far off.
+    try std.testing.expect(h.storage.execute(
+        "INSERT INTO login_codes (email, code, expires_at) VALUES " ++
+            "('expired@sim', '1', 1), ('kept@sim', '2', 9000000000000000);",
+        .{},
+    ));
+    h.connect_sidecar_unsettled();
+    h.run_until(TestHarness.crons_settled);
+
+    const seen = &h.sidecar.cron_seen[1];
+    try std.testing.expectEqual(purge, seen.operation);
+    try std.testing.expect(!seen.routed);
+    try std.testing.expectEqual(@as(u16, 0), seen.body_len);
+    try std.testing.expectEqual(@as(u128, 0), seen.id);
+    try std.testing.expect(seen.now_ms > 1);
+    try std.testing.expectEqual(@as(u8, 1), seen.row_set_count);
+    try std.testing.expect(std.mem.indexOf(u8, seen.rows(), "expired@sim") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.rows(), "kept@sim") == null);
+    // The second cron's prefetch has no queries.
+    try std.testing.expectEqual(@as(u8, 0), h.sidecar.cron_seen[0].row_set_count);
+}
+
+test "cron: a run's writes are committed with a log entry stamped with its time" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    const row = "INSERT INTO login_codes (email, code, expires_at) VALUES ('cron@sim', 'c', 1);";
+    h.sidecar.cron_operation = purge;
+    h.sidecar.cron_write_sql = row;
+    const op_before = h.wal.?.op;
+    h.connect_sidecar_unsettled();
+    h.run_until(TestHarness.crons_settled);
+
+    // One entry: the second cron wrote nothing, and has none.
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    const header = try h.wal_entry_last();
+    try std.testing.expectEqual(@intFromEnum(purge), header.operation);
+    try std.testing.expect(header.entry_flags == .normal);
+    try std.testing.expectEqual(@as(u8, 1), header.write_count);
+    try std.testing.expectEqual(
+        @divFloor(h.sidecar.cron_seen[1].now_ms, std.time.ms_per_s),
+        header.timestamp,
+    );
+    // Applied: the row cannot be inserted again.
+    try std.testing.expect(!h.storage.execute(row, .{}));
+
+    // A run that writes nothing makes no entry.
+    h.sidecar.cron_write_sql = null;
+    _ = try cron_run_next(&h, purge);
+    _ = try cron_run_ended(&h, purge_index);
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+}
+
+test "cron: a run's worker is dispatched with it, and its completion runs" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.sidecar.cron_operation = purge;
+    h.sidecar.cron_dispatch_name = sidecar_harness.worker_name;
+    h.connect_sidecar_unsettled();
+    h.run_until(TestHarness.crons_settled);
+    h.sidecar.cron_dispatch_name = null;
+
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    const header = try h.wal_entry_last();
+    try std.testing.expectEqual(@intFromEnum(purge), header.operation);
+    try std.testing.expectEqual(@as(u8, 1), header.dispatch_count);
+
+    h.run_until(TestHarness.worker_in_flight);
+    h.complete_worker(.success, "{\"charge_id\":\"ch_cron\"}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    const completed = h.sidecar.completion_last.?.operation;
+    try std.testing.expectEqual(sidecar_harness.worker_operation, completed);
+}
+
+test "cron: a run waits for the mutation turn, and takes no slot while it waits" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    purge_due_within(&h, 50);
+    // A mutation holds the turn, unanswered, while the cron comes due.
+    h.inject_post();
+    h.run_server_until(one_slot_handle_pending);
+    h.run_server_until(purge_due);
+    run_server_ticks(&h, 10);
+    try std.testing.expect(purge_due(&h));
+    try std.testing.expectEqual(@as(?u8, null), h.server.cron_schedule.running);
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
+
+    const calls_before = h.sidecar.calls_order_count;
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    _ = try cron_run_next(&h, purge);
+    // The request's CALL, then the cron's.
+    try std.testing.expect(h.sidecar.calls_order[calls_before] == .request);
+    try std.testing.expect(h.sidecar.calls_order[calls_before + 1] == .cron);
+}
+
+test "cron: a run waits for a free slot, and takes none while it waits" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    purge_due_within(&h, 50);
+    // Two reads hold both slots, unanswered: neither takes the turn.
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_get(TestHarness.http_slot_b, "/products");
+    h.run_server_until(sidecar_harness.two_slots_handle_pending);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    h.run_server_until(purge_due);
+    run_server_ticks(&h, 10);
+    try std.testing.expect(purge_due(&h));
+    try std.testing.expectEqual(@as(?u8, null), h.server.cron_schedule.running);
+
+    const both = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try both.a.expect_ok();
+    try both.b.expect_ok();
+    _ = try cron_run_next(&h, purge);
+}
+
+test "cron: when the turn is given back, a completion goes first, then a cron, then a request" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    purge_due_within(&h, 200);
+    _ = try h.dispatch_worker();
+    h.prepare_next_request();
+
+    // A mutation holds the turn, unanswered. Meanwhile the worker
+    // answers, another mutation arrives, and the cron comes due: all
+    // three wait for the turn.
+    h.inject_post();
+    h.run_server_until(one_slot_handle_pending);
+    h.complete_worker(.success, "{\"charge_id\":\"ch_order\"}");
+    h.inject_post_b();
+    h.run_server_until(purge_due);
+    run_server_ticks(&h, 10);
+    try std.testing.expect(h.server.mutation_waiting_head != null);
+    try std.testing.expect(purge_due(&h));
+
+    const calls_before = h.sidecar.calls_order_count;
+    const both = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try both.a.expect_ok();
+    try both.b.expect_ok();
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expect(h.sidecar.calls_order_count >= calls_before + 4);
+    const order = h.sidecar.calls_order[calls_before..][0..4];
+    try std.testing.expect(order[0] == .request);
+    try std.testing.expect(order[1] == .completion);
+    try std.testing.expect(order[2] == .cron);
+    try std.testing.expect(order[3] == .request);
+}
+
+test "cron: a run does not disturb a request on another slot" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    purge_due_within(&h, 50);
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.run_server_until(one_slot_handle_pending);
+    // The cron starts beside the read, and fails.
+    h.sidecar.cron_operation = purge;
+    h.sidecar.cron_answer = .fails;
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.server.cron_schedule.running != null) break;
+        h.tick_server();
+    }
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .handle_pending));
+
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    _ = try cron_run_ended(&h, purge_index);
+    try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
+}
+
+const Failure = enum { handler, violation, timeout, closed, write };
+
+/// Two runs of the example's cron fail as `failure` makes them, then
+/// one is answered: it waits its interval after the first failure,
+/// twice that after the second, and its interval again after the
+/// success, which resets the count.
+fn backoff_check(h: *TestHarness, failure: Failure) !void {
+    h.connect_sidecar();
+    h.sidecar.cron_operation = purge;
+    const purge_entry = entry(h, purge_index);
+    for ([_]u32{ 1, 2 }) |failures| {
+        switch (failure) {
+            .handler => h.sidecar.cron_answer = .fails,
+            .violation => h.sidecar.cron_answer = .violation,
+            .timeout, .closed => h.sidecar.cron_answer = .silent,
+            .write => {
+                const taken =
+                    "INSERT INTO login_codes (email, code, expires_at) VALUES ('taken', 'x', 1);";
+                h.sidecar.cron_write_sql = taken;
+                if (failures == 1) try std.testing.expect(h.storage.execute(taken, .{}));
+            },
+        }
+        const mark = marks.check("cron .{s}: failed");
+        _ = try cron_run_next(h, purge);
+        if (failure == .closed) {
+            h.sidecar.disconnect();
+            h.run_server_until(TestHarness.sidecar_disconnected);
+        }
+        _ = try cron_run_ended(h, purge_index);
+        try mark.expect_hit();
+        try std.testing.expectEqual(failures, purge_entry.failures);
+        const wait_expected = purge_interval_ticks << @intCast(failures - 1);
+        try std.testing.expectEqual(wait_expected, purge_entry.wait_ticks);
+        switch (failure) {
+            .handler, .write => {},
+            .violation, .timeout => h.sidecar_replace_closed(),
+            .closed => {
+                h.sidecar.restart_as_new_process();
+                h.connect_sidecar();
+            },
+        }
+    }
+    h.sidecar.cron_answer = .ok;
+    h.sidecar.cron_write_sql = null;
+    _ = try cron_run_next(h, purge);
+    _ = try cron_run_ended(h, purge_index);
+    try std.testing.expectEqual(@as(u32, 0), purge_entry.failures);
+    try std.testing.expectEqual(purge_interval_ticks, purge_entry.wait_ticks);
+}
+
+test "cron: a handler that fails backs off, and a success resets it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try backoff_check(&h, .handler);
+}
+
+test "cron: an answer that breaks the protocol backs off, and a success resets it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try backoff_check(&h, .violation);
+    try std.testing.expect(h.kills().len == 2);
+}
+
+test "cron: a run the sidecar never answers backs off, and a success resets it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try backoff_check(&h, .timeout);
+    // Each time, the process that did not answer was killed.
+    try std.testing.expect(h.kills().len == 2);
+}
+
+test "cron: a run whose sidecar's connection closes backs off, and a success resets it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try backoff_check(&h, .closed);
+    try std.testing.expect(h.kills().len == 0);
+}
+
+test "cron: a run whose write fails backs off, and a success resets it" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    const op_before = h.wal.?.op;
+    try backoff_check(&h, .write);
+    // Nothing of the failed runs is in the log.
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+}
+
+test "cron: a run refused for room waits its interval, and is not counted a failure" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.cron_operation = purge;
+    // One failure on the count, then a refusal for room.
+    h.sidecar.cron_answer = .fails;
+    _ = try cron_run_next(&h, purge);
+    _ = try cron_run_ended(&h, purge_index);
+    try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
+    h.sidecar.cron_answer = .ok;
+
+    purge_due_within(&h, 400);
+    try fill_pending_index(&h);
+    try std.testing.expect(entry(&h, purge_index).state == .waiting);
+    h.sidecar.cron_dispatch_name = sidecar_harness.worker_name;
+    const mark = marks.check("cron .{s}: its answer was refused for room");
+    _ = try cron_run_next(&h, purge);
+    _ = try cron_run_ended(&h, purge_index);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
+    try std.testing.expectEqual(purge_interval_ticks, entry(&h, purge_index).wait_ticks);
+}

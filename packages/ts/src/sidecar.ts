@@ -86,6 +86,37 @@ export interface SidecarRegistry {
    *  writes it when it is set): the most bytes of JSON a `route` may
    *  return. Absent: the framework's default, `body_max_default`. */
   bodyMax?: number;
+  /** The crons, by operation: each one's interval in milliseconds
+   *  (codegen.ts). The server runs them on its schedule; a cron's CALL
+   *  is a handle_render with no route, and nothing is rendered for it. */
+  crons?: Record<string, number>;
+}
+
+/** Refuse a cron module that is not a prefetch and a handle, or that a
+ *  route names: the build's checks, for modules from any other road. */
+export function cronModulesCheck(
+  crons: Record<string, number>,
+  modules: Record<string, any>,
+  routeTable: Array<{ operation: string }>,
+): void {
+  for (const operation of Object.keys(crons)) {
+    const mod = modules[operation];
+    for (const phase of ["prefetch", "handle"]) {
+      if (typeof mod?.[phase] !== "function") {
+        throw new Error(
+          `${operation}: a cron has a prefetch and a handle, and this one has no ${phase}`);
+      }
+    }
+    for (const phase of ["route", "render"]) {
+      if (mod[phase] !== undefined) {
+        throw new Error(
+          `${operation}: a cron cannot have a ${phase}. A cron has no request and no page`);
+      }
+    }
+    if (routeTable.some(entry => entry.operation === operation)) {
+      throw new Error(`${operation}: a route names it, and a cron has no request`);
+    }
+  }
 }
 
 /** Start the sidecar. Connects to SHM, sends READY, starts polling. */
@@ -118,6 +149,13 @@ for (const [operation, mod] of Object.entries(modules)) {
     }
   }
 }
+
+// A cron is a prefetch and a handle: the server runs it with no
+// request, so there is nothing to route and nobody to render for. The
+// build refuses any other shape; a sidecar handed modules by another
+// road refuses it here, before it serves a request.
+const crons: Record<string, number> = registry.crons ?? {};
+cronModulesCheck(crons, modules, routeTable);
 
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
@@ -499,6 +537,11 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
   // it would have been given on 2-RT. Absent (route_len 0) when `route`
   // already ran: id and body are final.
   const routeLen = dv.getUint16(pos, false); pos += 2;
+  // A cron's run has no request: the server sends no route section.
+  const cron = Object.hasOwn(crons, opName);
+  if (cron && routeLen > 0) {
+    return failureResult(requestId, `${opName} is a cron, and the server sent it a request`);
+  }
   const routeMethod = routeLen > 0 ? methodNames[args[pos]] : undefined;
   const routePath = routeLen > 0
     ? _decoder.decode(args.subarray(pos + 1, pos + routeLen)) : "";
@@ -567,7 +610,8 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
   const ctx = _handleCtx;
   ctx.operation = opName; ctx.id = id; ctx.now = nowMs; ctx.body = body;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
-  return handleRender(requestId, opName, ctx, true, startTime, t0);
+  // A cron's run is a handle_render with no route: there is no page.
+  return handleRender(requestId, opName, ctx, !cron, startTime, t0);
 }
 
 const WORKER_OUTCOME_SUCCESS = 0;

@@ -27,6 +27,7 @@ try {
     prefetchParams: gen.prefetchParams,
     OperationValues: gen.OperationValues,
     workerFunctions: gen.workerFunctions,
+    crons: gen.crons,
     bodyMax: gen.bodyMax,
   });
 } catch (e: any) {

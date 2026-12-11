@@ -161,6 +161,45 @@ pub fn worker_timeout_ticks(operation: Operation) u32 {
     return timeout_ms / constants.tick_ms;
 }
 
+/// Each cron's interval in milliseconds, by operation value: its
+/// `// every` directive's; null for what is not a cron (see
+/// `framework/project.zig`). The one record of which operations are
+/// crons: the server's schedule is built from it, and the order of the
+/// crons in it is the order ties are broken in (`cron.zig`).
+pub const cron_intervals_ms = project.cron_intervals_ms;
+
+comptime {
+    project_shapes.cron_intervals_check(Operation, &cron_intervals_ms, prefetch_specs, routes);
+}
+
+/// The project's crons, in operation value order: the schedule's index
+/// of a cron is its place here.
+pub const crons: []const Operation = crons: {
+    var list: []const Operation = &.{};
+    for (cron_intervals_ms, 0..) |interval_maybe, value| {
+        if (interval_maybe != null) list = list ++ .{@as(Operation, @enumFromInt(value))};
+    }
+    break :crons list;
+};
+
+/// The crons' intervals in ticks, as the schedule counts them, in the
+/// order of `crons`.
+pub const cron_intervals_ticks: [crons.len]u32 = ticks: {
+    var ticks: [crons.len]u32 = undefined;
+    for (crons, 0..) |operation, index| {
+        // Whole ticks, in range: `cron_intervals_check`.
+        ticks[index] = cron_intervals_ms[@intFromEnum(operation)].? / constants.tick_ms;
+    }
+    break :ticks ticks;
+};
+
+/// Whether an operation is a cron (the sidecar answer is checked
+/// against the operation its CALL named, and the slot's kind says which
+/// a run is; this is for the places that hold only the operation).
+pub fn is_cron(operation: Operation) bool {
+    return cron_intervals_ms[@intFromEnum(operation)] != null;
+}
+
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
 /// this type. It calls prefetch/execute through it. App defines the

@@ -598,6 +598,7 @@ const coverage_events_max = .{
     .worker_dispatch = 100_000, // 2.4 s.
     .codec = 100_000, // 2.3 s.
     .render = 100_000, // 5.8 s.
+    .cron = 100_000, // A pure state machine: under a second without kcov.
     // Each event is a request through the whole server: fewer of them.
     .sidecar_answer = 10_000, // 3.7 s.
 };

@@ -72,6 +72,13 @@ const timeout_directive_take = scanner.timeout_directive_take;
 const PendingTimeout = scanner.PendingTimeout;
 const emit_worker_timeouts_section = scanner.emit_worker_timeouts_section;
 const emit_manifest_worker = scanner.emit_manifest_worker;
+const parse_every_directive = scanner.parse_every_directive;
+const every_directive_take = scanner.every_directive_take;
+const PendingEvery = scanner.PendingEvery;
+const cron_check = scanner.cron_check;
+const cron_prefetch_check = scanner.cron_prefetch_check;
+const emit_cron_intervals_section = scanner.emit_cron_intervals_section;
+const emit_manifest_cron = scanner.emit_manifest_cron;
 const protocol = @import("framework/protocol.zig");
 
 test "parse_annotation valid" {
@@ -2721,4 +2728,439 @@ test "emit_worker_timeouts_section: every worker's timeout, the default written 
     stream.reset();
     try emit_manifest_worker(stream.writer(), test_annotation(.worker, "charge_payment"));
     try std.testing.expectEqualStrings(", \"timeout_ms\": 30000", stream.getWritten());
+}
+
+// --- A cron: `// [cron] .name` and `// every 1m` ---
+
+test "every directive: seconds, minutes and hours, both ends of the range" {
+    const accepted = [_]struct { line: []const u8, every_ms: u32 }{
+        .{ .line = "// every 1s", .every_ms = protocol.cron_interval_min_ms },
+        .{ .line = "// every 30s", .every_ms = 30_000 },
+        .{ .line = "  //   every 5m  ", .every_ms = 300_000 },
+        .{ .line = "// every 1h", .every_ms = 3_600_000 },
+        .{ .line = "// every 24h", .every_ms = protocol.cron_interval_max_ms },
+        .{ .line = "// every 1440m", .every_ms = protocol.cron_interval_max_ms },
+        .{ .line = "// every 86400s", .every_ms = protocol.cron_interval_max_ms },
+        .{ .line = "// every 1m\r", .every_ms = 60_000 },
+    };
+    for (accepted) |case| {
+        for ([_]bool{ true, false }) |strict| {
+            const directive = parse_every_directive(case.line, "//", strict).?;
+            try std.testing.expectEqual(case.every_ms, try directive.every_ms);
+        }
+    }
+
+    // Not a directive anywhere: another word, or not a comment.
+    for ([_]bool{ true, false }) |strict| {
+        try std.testing.expect(parse_every_directive("// everything runs", "//", strict) == null);
+        try std.testing.expect(parse_every_directive("// every_ms 5", "//", strict) == null);
+        try std.testing.expect(parse_every_directive("// runs every 1m", "//", strict) == null);
+        try std.testing.expect(parse_every_directive("every 1m", "//", strict) == null);
+    }
+    // After another annotation, a sentence that begins with "every" is
+    // a comment; after a [cron] it is the directive, and refused.
+    try std.testing.expect(parse_every_directive("// every item is read", "//", false) == null);
+    try std.testing.expect(parse_every_directive("// every", "//", false) == null);
+    const sentence = parse_every_directive("// every item is read", "//", true).?;
+    try std.testing.expectError(error.NotADuration, sentence.every_ms);
+    // Any language's comment.
+    const hash = parse_every_directive("# every 2m", "#", true).?;
+    try std.testing.expectEqual(@as(u32, 120_000), try hash.every_ms);
+}
+
+test "every directive: what is not an interval, and why" {
+    const refused = [_]struct { line: []const u8, err: scanner.EveryError }{
+        .{ .line = "// every", .err = error.NotADuration },
+        .{ .line = "// every 30", .err = error.NotADuration },
+        .{ .line = "// every 2 m", .err = error.NotADuration },
+        .{ .line = "// every 1.5m", .err = error.NotADuration },
+        .{ .line = "// every m", .err = error.NotADuration },
+        .{ .line = "// every -5s", .err = error.NotADuration },
+        .{ .line = "// every 1h30m", .err = error.NotADuration },
+        .{ .line = "// every: 2m", .err = error.NotADuration },
+        .{ .line = "// every 500ms", .err = error.Unit },
+        .{ .line = "// every 2d", .err = error.Unit },
+        .{ .line = "// every 2M", .err = error.Unit },
+        .{ .line = "// every 2min", .err = error.Unit },
+        .{ .line = "// every 0s", .err = error.Zero },
+        .{ .line = "// every 0h", .err = error.Zero },
+        .{ .line = "// every 25h", .err = error.OverMax },
+        .{ .line = "// every 1441m", .err = error.OverMax },
+        .{ .line = "// every 86401s", .err = error.OverMax },
+        .{ .line = "// every 99999999999999999999999h", .err = error.OverMax },
+    };
+    for (refused) |case| {
+        const directive = parse_every_directive(case.line, "//", true).?;
+        try std.testing.expectError(case.err, directive.every_ms);
+    }
+}
+
+fn test_every_take(
+    report: *std.ArrayList(u8),
+    phase: Phase,
+    line: []const u8,
+    pending: *PendingEvery,
+) !u32 {
+    report.clearRetainingCapacity();
+    return every_directive_take(
+        report.writer(),
+        "src/purge.ts",
+        5,
+        phase,
+        "purge",
+        parse_every_directive(line, "//", phase == .cron).?,
+        pending,
+    );
+}
+
+test "every directive: the build's errors say what is wrong and what is accepted" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const examples = "`// every 30s`, `// every 5m`, `// every 1h`\n";
+    const cases = [_]struct { line: []const u8, said: []const u8 }{
+        .{
+            .line = "// every 2 m",
+            .said = "error: src/purge.ts:5: [cron] .purge every `2 m` is not a duration. " ++
+                "Write a whole number and its unit with no space between them, from 1s to " ++
+                "24h: " ++ examples,
+        },
+        .{
+            .line = "// every 2d",
+            .said = "error: src/purge.ts:5: [cron] .purge every `2d` has a unit that is not " ++
+                "s (seconds), m (minutes) or h (hours). An interval is from 1s to 24h: " ++
+                examples,
+        },
+        .{
+            .line = "// every 0s",
+            .said = "error: src/purge.ts:5: [cron] .purge every `0s` is zero. An interval " ++
+                "is from 1s to 24h\n",
+        },
+        .{
+            .line = "// every 48h",
+            .said = "error: src/purge.ts:5: [cron] .purge every `48h` is over the most a cron " ++
+                "may have, 24 hours. The schedule is not kept across a restart: work due at " ++
+                "a time of day belongs in a table with a time column, read by a cron that " ++
+                "runs more often\n",
+        },
+    };
+    for (cases) |case| {
+        var pending: PendingEvery = .{};
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            try test_every_take(&report, .cron, case.line, &pending),
+        );
+        try std.testing.expectEqualStrings(case.said, report.items);
+        // Seen, so that the cron is not also said to have none.
+        try std.testing.expect(pending.seen);
+        try std.testing.expect(pending.every_ms == null);
+    }
+
+    // Given twice: the second is refused, and the first is kept.
+    var pending: PendingEvery = .{};
+    const first = try test_every_take(&report, .cron, "// every 1m", &pending);
+    try std.testing.expectEqual(@as(u32, 0), first);
+    try std.testing.expectEqualStrings("", report.items);
+    try std.testing.expectEqual(@as(?u32, 60_000), pending.every_ms);
+    const second = try test_every_take(&report, .cron, "// every 5m", &pending);
+    try std.testing.expectEqual(@as(u32, 1), second);
+    try std.testing.expectEqualStrings(
+        "error: src/purge.ts:5: [cron] .purge has a second `every`. A cron has one\n",
+        report.items,
+    );
+    try std.testing.expectEqual(@as(?u32, 60_000), pending.every_ms);
+
+    // After any other annotation: refused, saying what a cron is.
+    for ([_]Phase{ .translate, .prefetch, .execute, .render, .worker }) |phase| {
+        pending = .{};
+        const errors = try test_every_take(&report, phase, "// every 1m", &pending);
+        try std.testing.expectEqual(@as(u32, 1), errors);
+        try std.testing.expect(std.mem.endsWith(u8, report.items, ".purge cannot have an " ++
+            "`every`: only a [cron] can. A cron is `// [cron] .name` and `// every 1m`, above " ++
+            "the operation's [prefetch] and [handle]\n"));
+        try std.testing.expect(!pending.seen);
+    }
+    const last = "error: src/purge.ts:5: [worker] .purge";
+    try std.testing.expect(std.mem.startsWith(u8, report.items, last));
+}
+
+const TestScan = struct { annotations: std.ArrayList(Annotation), errors: u32 };
+
+fn test_scan_ts(content: []const u8) !TestScan {
+    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    const errors = try scan_file_content(allocator, content, "//", "t.ts", &annotations);
+    return .{ .annotations = annotations, .errors = errors };
+}
+
+test "scan: a cron's interval is read, and a [cron] annotates no function" {
+    {
+        var result = try test_scan_ts(
+            \\// [cron] .purge
+            \\// every 1m
+            \\
+            \\// [prefetch] .purge
+            \\export function prefetch() { return {}; }
+            \\
+            \\// [handle] .purge
+            \\// every item is read here
+            \\export function handle() { return "ok"; }
+        );
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expectEqual(@as(usize, 3), result.annotations.items.len);
+        const cron = result.annotations.items[0];
+        try std.testing.expectEqual(Phase.cron, cron.phase);
+        try std.testing.expectEqual(@as(?u32, 60_000), cron.every_ms);
+        try std.testing.expect(!cron.has_body);
+        // Only the cron has an interval.
+        try std.testing.expectEqual(@as(?u32, null), result.annotations.items[1].every_ms);
+        try std.testing.expectEqual(@as(?u32, null), result.annotations.items[2].every_ms);
+    }
+    const refused = [_][]const u8{
+        // No `every`.
+        "// [cron] .a\n// [prefetch] .a\nexport function prefetch() {}\n",
+        // A refused `every`, and a second one.
+        "// [cron] .a\n// every 2d\n// [prefetch] .a\nexport function prefetch() {}\n",
+        "// [cron] .a\n// every 1m\n// every 2m\n// [prefetch] .a\nexport function prefetch() {}\n",
+        // An `every` on another phase.
+        "// [handle] .a\n// every 1m\nexport function handle() {}\n",
+        "// [worker] .a\n// every 1m\nexport async function a() {}\n",
+        // A [cron] followed by code, by a comment, by the end of the file.
+        "// [cron] .a\n// every 1m\nexport function a() {}\n",
+        "// [cron] .a\n// every 1m\n// what follows\n\n",
+        "// [cron] .a\n// every 1m\n",
+    };
+    for (refused) |content| {
+        var result = try test_scan_ts(content);
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 1), result.errors);
+    }
+}
+
+fn test_cron(operation: []const u8, file: []const u8) Annotation {
+    return .{
+        .phase = .cron,
+        .operation = operation,
+        .file = file,
+        .line = 1,
+        .has_body = false,
+        .every_ms = 60_000,
+    };
+}
+
+fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) Annotation {
+    return .{
+        .phase = phase,
+        .operation = operation,
+        .file = file,
+        .line = line,
+        .has_body = true,
+    };
+}
+
+test "cron_check: a prefetch and a handle in its file, in TypeScript, at most crons_max" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // What a cron is.
+    try std.testing.expectEqual(@as(u32, 0), try cron_check(report.writer(), &.{
+        test_cron("purge", "src/purge.ts"),
+        test_phase(.prefetch, "purge", "src/purge.ts", 4),
+        test_phase(.execute, "purge", "src/purge.ts", 9),
+    }));
+    try std.testing.expectEqualStrings("", report.items);
+
+    const cases = [_]struct { annotations: []const Annotation, said: []const u8 }{
+        .{
+            .annotations = &.{
+                test_cron("purge", "src/purge.ts"),
+                test_phase(.prefetch, "purge", "src/purge.ts", 4),
+            },
+            .said = "error: src/purge.ts:1: cron .purge missing [handle] phase: a cron has a " ++
+                "[prefetch] and a [handle]\n",
+        },
+        .{
+            .annotations = &.{
+                test_cron("purge", "src/purge.ts"),
+                test_phase(.execute, "purge", "src/purge.ts", 9),
+            },
+            .said = "error: src/purge.ts:1: cron .purge missing [prefetch] phase: a cron has a " ++
+                "[prefetch] and a [handle]\n",
+        },
+        .{
+            .annotations = &.{
+                test_cron("purge", "src/purge.ts"),
+                test_phase(.prefetch, "purge", "src/purge.ts", 4),
+                test_phase(.execute, "purge", "src/purge.ts", 9),
+                test_phase(.render, "purge", "src/purge.ts", 14),
+            },
+            .said = "error: src/purge.ts:14: .purge is a cron: it cannot have a [render]. A " ++
+                "cron has no request and no page: it has a [prefetch] and a [handle]\n",
+        },
+        .{
+            .annotations = &.{
+                test_cron("purge", "src/purge.ts"),
+                test_phase(.translate, "purge", "src/purge.ts", 3),
+                test_phase(.prefetch, "purge", "src/purge.ts", 4),
+                test_phase(.execute, "purge", "src/purge.ts", 9),
+            },
+            .said = "error: src/purge.ts:3: .purge is a cron: it cannot have a [route]. A " ++
+                "cron has no request and no page: it has a [prefetch] and a [handle]\n",
+        },
+        .{
+            .annotations = &.{
+                test_cron("purge", "src/purge.ts"),
+                test_phase(.prefetch, "purge", "src/purge.ts", 4),
+                test_phase(.execute, "purge", "src/purge.ts", 9),
+                test_phase(.worker, "purge", "src/purge.ts", 12),
+            },
+            .said = "error: src/purge.ts:12: .purge is a cron: it cannot have a [worker]. A " ++
+                "cron has no request and no page: it has a [prefetch] and a [handle]\n",
+        },
+        .{
+            .annotations = &.{
+                test_cron("purge", "src/purge.ts"),
+                test_phase(.prefetch, "purge", "src/purge.ts", 4),
+                test_phase(.execute, "purge", "src/other.ts", 9),
+            },
+            .said = "error: src/other.ts:9: [handle] .purge is not in the file of its [cron], " ++
+                "src/purge.ts: a cron and its phases are written in one file\n",
+        },
+        .{
+            .annotations = &.{
+                test_cron("purge", "handlers/purge.zig"),
+                test_phase(.prefetch, "purge", "handlers/purge.zig", 4),
+                test_phase(.execute, "purge", "handlers/purge.zig", 9),
+            },
+            .said = "error: handlers/purge.zig:1: [cron] .purge is in a Zig handler: crons " ++
+                "are written in TypeScript for now\n",
+        },
+    };
+    for (cases) |case| {
+        report.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(u32, 1), try cron_check(report.writer(), case.annotations));
+        try std.testing.expectEqualStrings(case.said, report.items);
+    }
+
+    // At most crons_max: one more is refused, once, for the project.
+    const names = [_][]const u8{
+        "c0", "c1",  "c2",  "c3",  "c4",  "c5",  "c6",  "c7",  "c8",
+        "c9", "c10", "c11", "c12", "c13", "c14", "c15", "c16",
+    };
+    comptime assert(names.len == protocol.crons_max + 1);
+    var annotations: [names.len * 3]Annotation = undefined;
+    for (names, 0..) |name, index| {
+        annotations[index * 3 + 0] = test_cron(name, "src/c.ts");
+        annotations[index * 3 + 1] = test_phase(.prefetch, name, "src/c.ts", 2);
+        annotations[index * 3 + 2] = test_phase(.execute, name, "src/c.ts", 3);
+    }
+    report.clearRetainingCapacity();
+    const most = annotations[0 .. protocol.crons_max * 3];
+    try std.testing.expectEqual(@as(u32, 0), try cron_check(report.writer(), most));
+    try std.testing.expectEqual(@as(u32, 1), try cron_check(report.writer(), &annotations));
+    const said = "error: 17 crons: a project may have at most 16 crons. The server runs one " ++
+        "at a time, and the last of 16 due together waits for the other 15; one cron can " ++
+        "serve several kinds of work (each its own query for what is due)\n";
+    try std.testing.expectEqualStrings(said, report.items);
+}
+
+fn test_query(sql: []const u8, params: anytype) PrefetchQuery {
+    return .{ .sql = sql, .mode = .query_all, .params = params, .key = "rows" };
+}
+
+fn test_cron_prefetch(report: *std.ArrayList(u8), annotations: []const Annotation) !u32 {
+    report.clearRetainingCapacity();
+    return cron_prefetch_check(report.writer(), annotations);
+}
+
+test "cron_prefetch_check: a cron's queries take msg.now as it is, or a number" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // The scanner's parameter type, which it does not name publicly.
+    const ParamSpec = @typeInfo(@FieldType(PrefetchQuery, "params")).pointer.child;
+    const now_param = [_]ParamSpec{.{ .source = .now, .field = "", .int_val = 0 }};
+    const literal_param = [_]ParamSpec{.{ .source = .literal_int, .field = "", .int_val = 16 }};
+    const id_param = [_]ParamSpec{.{ .source = .id, .field = "", .int_val = 0 }};
+    const field_param = [_]ParamSpec{.{ .source = .body_field, .field = "since", .int_val = 0 }};
+    const runnable = [_]PrefetchQuery{
+        test_query("SELECT id FROM t WHERE at < ?1", &now_param),
+        test_query("SELECT id FROM t LIMIT ?1", &literal_param),
+        test_query("SELECT 1 AS one", &.{}),
+    };
+
+    var prefetch = test_phase(.prefetch, "purge", "src/purge.ts", 4);
+    prefetch.prefetch_queries = &runnable;
+    const cron = test_cron("purge", "src/purge.ts");
+    try std.testing.expectEqual(@as(u32, 0), try test_cron_prefetch(&report, &.{ cron, prefetch }));
+    try std.testing.expectEqualStrings("", report.items);
+
+    const said = "error: src/purge.ts:4: [prefetch] .purge is a cron's: the server runs it " ++
+        "with no request, so each query's parameters must be exactly `msg.now` or a number. " ++
+        "Do any arithmetic in SQL: `WHERE created_at < ? - 86400000`, given `msg.now`\n";
+    for ([_][]const ParamSpec{ &id_param, &field_param }) |params| {
+        const refused = [_]PrefetchQuery{
+            runnable[0],
+            test_query("SELECT x FROM t WHERE x = ?1", params),
+        };
+        prefetch.prefetch_queries = &refused;
+        report.clearRetainingCapacity();
+        const errors = try test_cron_prefetch(&report, &.{ cron, prefetch });
+        try std.testing.expectEqual(@as(u32, 1), errors);
+        try std.testing.expectEqualStrings(said, report.items);
+    }
+    // Queries the build could not read (arithmetic on `msg.now`, a
+    // computed SQL string): the sidecar would run the prefetch, and a
+    // cron's is the server's.
+    prefetch.prefetch_queries = &.{};
+    prefetch.extraction_failed = true;
+    report.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u32, 1), try test_cron_prefetch(&report, &.{ cron, prefetch }));
+    try std.testing.expectEqualStrings(said, report.items);
+
+    // The same prefetch of an operation that is not a cron: not checked.
+    report.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u32, 0), try test_cron_prefetch(&report, &.{prefetch}));
+}
+
+test "emit_cron_intervals_section: every cron's interval, null for the rest" {
+    var minute = test_cron("purge", "src/purge.ts");
+    minute.every_ms = 60_000;
+    var second = test_cron("tick", "src/tick.ts");
+    second.every_ms = 1_000;
+    const annotations = [_]Annotation{
+        minute,
+        test_annotation(.execute, "purge"),
+        second,
+        test_annotation(.execute, "create_item"),
+    };
+    var buf: [2048]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try emit_cron_intervals_section(stream.writer(), &annotations, &.{
+        .{ .name = "root", .value = 0, .mutation = false },
+        .{ .name = "create_item", .value = 1 },
+        .{ .name = "purge", .value = 2 },
+        .{ .name = "tick", .value = 4 },
+    });
+    try std.testing.expectEqualStrings(
+        \\/// Each cron's interval in milliseconds: its `// every` directive's,
+        \\/// from the end of one run to the start of the next. Indexed by
+        \\/// operation value. Null: not a cron.
+        \\pub const cron_intervals_ms = [5]?u32{
+        \\    null, // not a cron: .root
+        \\    null, // not a cron: .create_item
+        \\    60000, // .purge
+        \\    null, // unused value 3
+        \\    1000, // .tick
+        \\};
+        \\
+    , stream.getWritten());
+
+    // And the cron's manifest entry says the same.
+    stream.reset();
+    try emit_manifest_cron(stream.writer(), minute);
+    try std.testing.expectEqualStrings(", \"every_ms\": 60000", stream.getWritten());
 }

@@ -1,6 +1,6 @@
 //! The project of the sidecar simulation (`sim_sidecar.zig`): the
 //! TypeScript example's, as `tiger-web build` wrote it, with one
-//! operation given a native handler.
+//! operation given a native handler and one more operation made a cron.
 //!
 //! The one handler is here to dispatch a worker from Zig in a server
 //! that has a sidecar to run it, a log, and a harness that can end the
@@ -23,6 +23,23 @@ pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
+
+/// The crons: the example's (`purge_login_codes`, every minute), and a
+/// second for the tests of two crons (`sim_sidecar_cron.zig`):
+/// `list_items`, an operation the registry keeps with no handler and no
+/// route, so no request reaches it. Its prefetch has no queries, and it
+/// is taken for a mutation (an operation the scan has no handler for
+/// is). Every two minutes, and before the example's in the table (its
+/// operation value is lower): the two are due together at start, and
+/// the tie goes to the table's order.
+pub const cron_second: Operation = .list_items;
+pub const cron_second_interval_ms = 120_000;
+pub const cron_intervals_ms = intervals: {
+    var intervals = generated.cron_intervals_ms;
+    assert(intervals[@intFromEnum(cron_second)] == null);
+    intervals[@intFromEnum(cron_second)] = cron_second_interval_ms;
+    break :intervals intervals;
+};
 
 /// The body limits, declared as `tiger-web build` declares a `body_max`
 /// set in `.tigerweb`, but not the default (4,096), not a multiple of

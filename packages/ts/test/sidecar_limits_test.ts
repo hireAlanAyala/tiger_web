@@ -52,6 +52,8 @@ let handleSaw: unknown = null;
 // What each phase of `time_*` was given as `now`, by phase.
 const timeSeen: Record<string, unknown> = {};
 const timeQuery = "SELECT ?1 AS now";
+// What the cron's handle was given.
+let cronSaw: any = null;
 const insert = "INSERT INTO items (id, name) VALUES (?1, ?2)";
 const page = (bytes: number) => "x".repeat(bytes);
 const writesThen = (count: number, pageBytes: number) => ({
@@ -194,6 +196,11 @@ const modules: Record<string, any> = {
   time_completion: {
     handle: (ctx: any) => { timeSeen.completion = ctx.now; return "ok"; },
   },
+  // A cron: a prefetch and a handle, run by the server with no request.
+  cron_sweep: {
+    prefetch: (msg: any, db: any) => ({ due: db.query(timeQuery, msg.now) }),
+    handle: (ctx: any) => { cronSaw = { ...ctx, prefetched: { ...ctx.prefetched } }; return "ok"; },
+  },
 };
 
 const OperationValues: Record<string, number> = {};
@@ -226,6 +233,7 @@ const registry: SidecarRegistry = {
     prefetch_queries_over: Array.from({ length: queries_max + 1 }, (_, i) =>
       ({ key: `q${i}`, mode: "query" as const })),
     time_phases: [{ key: "clock", mode: "query" }],
+    cron_sweep: [{ key: "due", mode: "queryAll" }],
   },
   // `route_body` takes one trip when the server sends its route: it
   // has no queries for the server to run first. `time_phases`' one
@@ -234,6 +242,7 @@ const registry: SidecarRegistry = {
   OperationValues,
   // A project's own body limit (`body_max` in .tigerweb), not the default.
   bodyMax: 5_000,
+  crons: { cron_sweep: 60_000 },
 };
 
 // --- The region, as the server makes it: one slot of frame_max each way.
@@ -682,6 +691,67 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const after = await handle("db_writes_at_limit");
   check("a late write is not sent with the next request", writeCount(after) === writes_max,
     `count ${writeCount(after)}`);
+}
+
+// --- A cron: a handle_render with no route. Its handle is given the
+// time, an id of zeros, an empty body and the rows the server read; no
+// page is rendered.
+{
+  cronSaw = null;
+  const answer = await call("handle_render",
+    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]));
+  check("a cron's run is answered", answer.flag === ResultFlag.success, failure(answer));
+  check("with no writes and no page", answer.data.length === answerNoWrites,
+    `${answer.data.length} bytes`);
+  check("its handle is given the operation", cronSaw?.operation === "cron_sweep",
+    JSON.stringify(cronSaw));
+  check("an id of zeros", cronSaw?.id === "0".repeat(32), cronSaw?.id);
+  check("an empty body", JSON.stringify(cronSaw?.body) === "{}", JSON.stringify(cronSaw?.body));
+  check("the CALL's time as ctx.now", cronSaw?.now === callNowMs, `${cronSaw?.now}`);
+  check("the rows of its prefetch", cronSaw?.prefetched?.due?.length === 1,
+    JSON.stringify(cronSaw?.prefetched));
+  cronSaw = null;
+  const routed = failure(await call("handle_render", handleRenderRoutedArgs("cron_sweep", "/x")));
+  check("a cron's CALL with a request in it fails",
+    routed.includes("cron_sweep is a cron, and the server sent it a request"), routed);
+  check("and its handle did not run", cronSaw === null);
+}
+
+// A cron module that is not a prefetch and a handle, or that a route
+// names, is refused when the sidecar loads it.
+{
+  const prefetch = () => ({});
+  const handle = () => "ok";
+  const shapes: Array<[string, any, string]> = [
+    ["no handle", { prefetch }, "load_cron: a cron has a prefetch and a handle, and this one has no handle"],
+    ["no prefetch", { handle }, "load_cron: a cron has a prefetch and a handle, and this one has no prefetch"],
+    ["a render", { prefetch, handle, render: () => "" },
+      "load_cron: a cron cannot have a render. A cron has no request and no page"],
+    ["a route", { prefetch, handle, route: () => null },
+      "load_cron: a cron cannot have a route. A cron has no request and no page"],
+  ];
+  for (const [name, mod, expected] of shapes) {
+    let refused = "";
+    try {
+      createSidecar(`${shmName}-never`, "", {
+        ...registry, modules: { load_cron: mod }, crons: { load_cron: 60_000 },
+      });
+    } catch (e: any) {
+      refused = String(e?.message ?? e);
+    }
+    check(`a cron with ${name} is refused at load`, refused === expected, refused);
+  }
+  let named = "";
+  try {
+    createSidecar(`${shmName}-never`, "", {
+      ...registry, modules: { load_cron: { prefetch, handle } }, crons: { load_cron: 60_000 },
+      routeTable: [{ method: "get", pattern: "/c", operation: "load_cron", query_params: [] }],
+    });
+  } catch (e: any) {
+    named = String(e?.message ?? e);
+  }
+  check("a cron a route names is refused at load",
+    named === "load_cron: a route names it, and a cron has no request", named);
 }
 
 // A function written `async` is refused when the sidecar loads it,

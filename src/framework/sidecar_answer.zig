@@ -563,6 +563,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             };
             pos += 2;
             if (op == .root) return .violation;
+            // A cron has no request: no route of the SDK's names one
+            // (`cronModulesCheck` in sidecar.ts).
+            if (App.is_cron(op)) return .violation;
 
             slot.operation = op;
             var msg = std.mem.zeroes(App.Message);

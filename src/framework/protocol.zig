@@ -181,6 +181,69 @@ comptime {
     assert(in_flight_workers_max >= 1);
 }
 
+/// A cron's interval: how long the server waits, from the end of one
+/// run of the cron to the start of the next (`cron.zig`). A developer
+/// gives it after the cron's annotation, `// every 1m`: a whole number
+/// of seconds (`s`), minutes (`m`) or hours (`h`). The build refuses any
+/// other, or one outside the range below, and writes every cron's
+/// interval into the project file (`cron_intervals_ms`), which the
+/// server's build checks again (`cron_intervals_check` in `project.zig`).
+///
+/// The least: 1 second, the smallest the directive can say. A cron
+/// that must run more often is a sign the work belongs elsewhere: a
+/// handle that does it as it writes, or a worker.
+pub const cron_interval_min_ms = 1_000;
+
+/// The most: 24 hours. The schedule is not kept across a restart
+/// (every cron runs shortly after every start), so an interval longer
+/// than the time a server is likely to run between restarts would
+/// promise a period the server does not keep. Work due at a time of
+/// day, a week or a month belongs in a table with a time column that a
+/// cron with a shorter interval reads (`docs/guide/cron.md`). Also far
+/// below what the ticks the schedule counts in can hold
+/// (`constants.zig`).
+pub const cron_interval_max_ms = 86_400_000;
+
+/// The most crons a project may have. What it bounds: the scheduler's
+/// table (`cron.zig`, a fixed array of this many entries, allocated
+/// with the server) and how long a cron that is due may wait for the
+/// others. The server runs one cron at a time, and a run takes at most
+/// the sidecar's response time (`sidecar_response_timeout_ms`, 5
+/// seconds) before it is given up on. So when all are due together the
+/// last waits for the 15 others' runs: 75 seconds at the very worst,
+/// and in practice a few milliseconds each. Sixteen is far more than a
+/// project needs (each cron is a query for what is due, and one cron
+/// can serve several kinds of work), and few enough that the wait stays
+/// within a minute or so. A project with more gets a build error from
+/// the scanner (`crons_max` in `annotation_scanner.zig`), and the
+/// server's build checks the table again (`cron_intervals_check`).
+pub const crons_max = 16;
+
+/// The longest wait after a cron's run failed, unless its interval is
+/// longer (then the interval). A run that fails is followed by the
+/// interval doubled once per failure in a row after the first, up to
+/// the larger of the interval and this (`cron.zig`, `wait_ticks`).
+/// Why a backoff at all: a cron every second whose handler overruns
+/// the sidecar's response time has its sidecar process killed, and the
+/// requests in flight on that process fail with it. Retried every
+/// second, that would happen every few seconds, for as long as the
+/// handler stays broken. Why 5 minutes: it bounds that damage to one
+/// kill every five minutes, and still tries again often enough that a
+/// cron whose cause has passed (a database briefly busy, a sidecar
+/// restarted) resumes within minutes, unattended.
+pub const cron_backoff_max_ms = 300_000;
+
+comptime {
+    assert(cron_interval_min_ms > 0);
+    assert(cron_interval_min_ms < cron_interval_max_ms);
+    assert(cron_interval_min_ms % 1_000 == 0);
+    assert(cron_interval_max_ms % 3_600_000 == 0);
+    assert(cron_backoff_max_ms >= cron_interval_min_ms);
+    assert(cron_backoff_max_ms <= cron_interval_max_ms);
+    assert(crons_max >= 1);
+    assert(crons_max <= std.math.maxInt(u8));
+}
+
 /// The most queries one prefetch may declare, on every path: a native
 /// handler's, a one-trip prefetch the server runs ahead, a two-trip
 /// prefetch a sidecar declares. What it bounds: the query count, one

@@ -282,6 +282,35 @@ comptime {
 }
 
 // ---------------------------------------------------------------------------
+// Crons — scheduled handlers (`cron.zig`).
+// ---------------------------------------------------------------------------
+
+/// A cron's interval, the most crons a project may have, and the
+/// longest wait after failures: `protocol.zig` holds them and says why
+/// each (the build names them). The schedule counts in ticks, as every
+/// other timeout of the server does.
+pub const crons_max: u8 = protocol.crons_max;
+pub const cron_interval_min_ms: u32 = protocol.cron_interval_min_ms;
+pub const cron_interval_max_ms: u32 = protocol.cron_interval_max_ms;
+pub const cron_interval_min_ticks: u32 = cron_interval_min_ms / tick_ms;
+pub const cron_interval_max_ticks: u32 = cron_interval_max_ms / tick_ms;
+pub const cron_backoff_max_ticks: u32 = protocol.cron_backoff_max_ms / tick_ms;
+
+comptime {
+    // Every interval in range is a whole number of ticks: each is a
+    // whole number of seconds.
+    assert(1_000 % tick_ms == 0);
+    assert(cron_interval_min_ticks * tick_ms == cron_interval_min_ms);
+    assert(cron_interval_max_ticks * tick_ms == cron_interval_max_ms);
+    assert(cron_backoff_max_ticks * tick_ms == protocol.cron_backoff_max_ms);
+    // The longest wait the schedule computes (`cron.zig`) is far below
+    // half the range of the tick counter, which wraps: a wait is
+    // compared with `-%`, and so is every other timeout of the server.
+    assert(cron_interval_max_ticks < (1 << 31) / 100);
+    assert(cron_backoff_max_ticks <= cron_interval_max_ticks);
+}
+
+// ---------------------------------------------------------------------------
 // Workers — background dispatch.
 // ---------------------------------------------------------------------------
 

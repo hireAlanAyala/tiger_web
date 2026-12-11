@@ -3,7 +3,7 @@
 //
 // Library function — called by bin/tigerweb-codegen.ts.
 // Generates: handler imports, modules registry, route table,
-// prefetch key map, OperationValues, worker functions.
+// prefetch key map, OperationValues, worker functions, crons.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
@@ -20,7 +20,7 @@ export function runCodegen(args: CodegenArgs): void {
 const { manifestPath, outputPath, opsRegistryPath, opsOutputPath } = args;
 
 interface ManifestAnnotation {
-  phase: "translate" | "prefetch" | "execute" | "render" | "worker";
+  phase: "translate" | "prefetch" | "execute" | "render" | "worker" | "cron";
   operation: string;
   file: string;
   has_body?: boolean;
@@ -30,6 +30,8 @@ interface ManifestAnnotation {
   queries?: Array<{ params: unknown[] }>;
   /** Prefetch only: the names its queries are returned under, in order. */
   keys?: Array<{ key: string; mode: "query" | "queryAll" }>;
+  /** Cron only: its interval in milliseconds, its `// every` directive's. */
+  every_ms?: number;
 }
 
 // Read manifest. `body_max` is there only when the project sets it
@@ -230,6 +232,24 @@ export const workerFunctions: Record<string, WorkerFunction> = {\n`;
   }
   out += `};\n`;
 }
+
+// The crons, by operation, with each one's interval in milliseconds.
+// The server keeps the schedule; the sidecar needs to know only which
+// operations are crons: it runs no `render` for one, and refuses at
+// load a cron module that has a `route` or `render`, or lacks a
+// `prefetch` or `handle` (sidecar.ts).
+const cronsData: Record<string, number> = {};
+for (const ann of manifest.annotations) {
+  if (ann.phase !== "cron") continue;
+  if (!Number.isInteger(ann.every_ms)) {
+    throw new Error(`manifest: cron ${ann.operation} has no every_ms`);
+  }
+  cronsData[ann.operation] = ann.every_ms as number;
+}
+out += `
+/** The crons, by operation: each one's interval in milliseconds. */
+export const crons: Record<string, number> = ${JSON.stringify(cronsData)};
+`;
 
 writeFileSync(outputPath, out);
 console.log(`Generated: ${outputPath}`);

@@ -61,6 +61,7 @@ const Fuzzers = if (sidecar) .{
     .worker_dispatch = @import("worker_dispatch_fuzz.zig"),
     .codec = @import("codec_fuzz.zig"),
     .render = @import("render_fuzz.zig"),
+    .cron = @import("cron_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself
     .canary = {},
     // Quickly run all fuzzers as a smoke test
@@ -77,6 +78,7 @@ const smoke_events_max = .{
     .worker_dispatch = 10_000,
     .codec = 10_000,
     .render = 10_000,
+    .cron = 10_000,
     .sidecar_answer = 5_000,
 };
 

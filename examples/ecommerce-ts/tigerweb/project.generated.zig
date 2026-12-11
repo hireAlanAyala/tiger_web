@@ -2,8 +2,8 @@
 //
 // This project as its server is compiled with it: operations,
 // statuses, routes, the queries the server runs itself, the
-// workers' timeouts, and the native handlers. The framework
-// supplies the table types.
+// workers' timeouts, the crons' intervals, and the native
+// handlers. The framework supplies the table types.
 
 const std = @import("std");
 
@@ -42,6 +42,7 @@ pub const Operation = enum(u16) {
     send_order_email = 27,
     list_items = 28,
     create_item = 29,
+    purge_login_codes = 30,
 
     /// Derived by the scanner from each [handle]: an operation is a
     /// read only when its handler cannot write or dispatch. An
@@ -79,6 +80,7 @@ pub const Operation = enum(u16) {
             .send_order_email,
             .list_items,
             .create_item,
+            .purge_login_codes,
             => true,
         };
     }
@@ -119,6 +121,7 @@ pub const Operation = enum(u16) {
             .page_load_login,
             .list_items,
             .create_item,
+            .purge_login_codes,
             => false,
         };
     }
@@ -157,7 +160,7 @@ pub const Status = enum(u8) {
 /// operations.json. A sidecar reports the checksum of its registry
 /// in READY and the server refuses a different one. protocol.zig
 /// asserts at comptime that this equals the enum's own checksum.
-pub const registry_checksum: u32 = 0x78656d4b;
+pub const registry_checksum: u32 = 0xc08bb072;
 
 /// The routes, from the handlers' `// match` directives, most specific
 /// pattern first. `Route` is the framework's route type for this
@@ -196,7 +199,7 @@ pub fn routes(comptime Route: type) []const Route {
 /// [prefetch], and where each parameter is found in the request.
 /// Indexed by operation value. Null: two round trips, or a native
 /// handler. `PrefetchSpec` is the framework's type.
-pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
+pub fn prefetch_specs(comptime PrefetchSpec: type) [31]?PrefetchSpec {
     return .{
         null, // .root
         .{ .queries = &.{
@@ -379,6 +382,14 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
         .{ .queries = &.{} }, // .send_order_email — no prefetch
         .{ .queries = &.{} }, // .list_items — no prefetch
         .{ .queries = &.{} }, // .create_item — no prefetch
+        .{ .queries = &.{
+            .{
+                .sql = "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at LIMIT 16",
+                .mode = .query_all,
+                .params = &.{.{ .source = .now, .field = "", .int_val = 0 }},
+                .key = "expired",
+            },
+        } }, // .purge_login_codes
     };
 }
 
@@ -386,7 +397,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
 /// for a run of it to answer. Its `// timeout` directive's, or the
 /// default for a worker that declares none. Indexed by operation
 /// value. Null: not a worker.
-pub const worker_timeouts_ms = [30]?u32{
+pub const worker_timeouts_ms = [31]?u32{
     null, // not a worker: .root
     null, // not a worker: .create_product
     null, // not a worker: .get_product
@@ -417,6 +428,44 @@ pub const worker_timeouts_ms = [30]?u32{
     30000, // .send_order_email (the default)
     null, // not a worker: .list_items
     null, // not a worker: .create_item
+    null, // not a worker: .purge_login_codes
+};
+
+/// Each cron's interval in milliseconds: its `// every` directive's,
+/// from the end of one run to the start of the next. Indexed by
+/// operation value. Null: not a cron.
+pub const cron_intervals_ms = [31]?u32{
+    null, // not a cron: .root
+    null, // not a cron: .create_product
+    null, // not a cron: .get_product
+    null, // not a cron: .list_products
+    null, // not a cron: .update_product
+    null, // not a cron: .delete_product
+    null, // not a cron: .get_product_inventory
+    null, // not a cron: .create_collection
+    null, // not a cron: .get_collection
+    null, // not a cron: .list_collections
+    null, // not a cron: .delete_collection
+    null, // not a cron: .add_collection_member
+    null, // not a cron: .remove_collection_member
+    null, // not a cron: .transfer_inventory
+    null, // not a cron: .create_order
+    null, // not a cron: .get_order
+    null, // not a cron: .list_orders
+    null, // not a cron: .complete_order
+    null, // not a cron: .cancel_order
+    null, // not a cron: .search_products
+    null, // not a cron: .page_load_dashboard
+    null, // not a cron: .request_login_code
+    null, // not a cron: .verify_login_code
+    null, // not a cron: .logout
+    null, // not a cron: .page_load_login
+    null, // not a cron: .charge_payment
+    null, // not a cron: .process_image
+    null, // not a cron: .send_order_email
+    null, // not a cron: .list_items
+    null, // not a cron: .create_item
+    60000, // .purge_login_codes
 };
 
 /// The project's native (Zig) handlers, by operation. An operation

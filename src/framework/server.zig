@@ -10,6 +10,7 @@ const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const WorkerOutcome = @import("protocol.zig").WorkerOutcome;
 const fw_worker = @import("worker.zig");
+const cron = @import("cron.zig");
 const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
 
@@ -230,8 +231,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// dispatch that started it, so it never holds a slot across ticks.
         const PipelineSlot = struct {
             stage: CommitStage = .idle,
+            /// What the slot runs, set where it is taken, `.none` when
+            /// it is idle: a request (`connection`), a worker's
+            /// completion (`sidecar.worker_completes_op`, and
+            /// `sidecar.worker_entry` until it ends), or a run of a
+            /// cron (`cron_index`). Only a request has a client to
+            /// answer; a completion and a cron run have no page sent and
+            /// no session to change (`invariants` pairs each kind with
+            /// its field).
+            kind: Kind = .none,
             /// Which connection is currently in the pipeline.
             connection: ?*Connection = null,
+            /// With `.cron`: the cron's index in the schedule
+            /// (`App.crons`, `cron_schedule`).
+            cron_index: ?u8 = null,
             /// The message being processed — stored across ticks for async.
             msg: ?App.Message = null,
             /// Pipeline response from handle stage — persists to render stage.
@@ -294,6 +307,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(slot.response_large == null);
                 slot.* = .{};
             }
+
+            const Kind = enum { none, request, worker_completion, cron };
         };
 
         /// Log metrics every 10,000 ticks (~100s at 10ms/tick).
@@ -349,6 +364,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Worker pending dispatch index — tracks unresolved worker dispatches.
         /// Rebuilt from WAL on startup, updated on dispatch/completion/dead.
         pending_index: Wal.PendingIndex = .{},
+        /// The crons' schedule: which is due, which runs (`cron.zig`).
+        /// Built at init from `App.cron_intervals_ticks`, every cron
+        /// due; nothing of it is kept across a restart. A run is started
+        /// where a worker's completion is (`cron_try_start`), and only
+        /// with a sidecar ready.
+        cron_schedule: cron.Schedule,
 
         tick_count: u32,
         /// The pipeline slots, `pipeline_slots_max` of them: the state
@@ -651,6 +672,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .log_off_completions = 0,
                 .pending_index = pending_index,
                 .tick_count = 0,
+                .cron_schedule = cron.Schedule.init(&App.cron_intervals_ticks, 0),
             };
         }
 
@@ -767,6 +789,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
             slot.stage = .route;
             slot.pending_since = server.tick_count;
+            slot.kind = .request;
             slot.connection = conn;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
@@ -848,6 +871,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: `try_dispatch` set it from the same request.
             assert(conn.is_datastar_request == parsed.is_datastar_request);
 
+            // No route names a cron (`project.cron_intervals_check`).
+            assert(!App.is_cron(route.operation));
+            slot.kind = .request;
             slot.connection = conn;
             slot.channel = channel;
             slot.pending_since = server.tick_count;
@@ -1036,10 +1062,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .idle);
             assert(msg.operation != .root);
             assert(!slot.sidecar.route_requested);
-            // A request's CALL. A worker completion has its own
-            // (`send_worker_completion_for_slot`).
-            assert(slot.connection != null);
+            // A request's CALL, or a cron's run: the CALL of a request
+            // whose route has run, with no body. A worker completion
+            // has its own (`send_worker_completion_for_slot`).
             assert(slot.sidecar.worker_completes_op == 0);
+            switch (slot.kind) {
+                .request => assert(slot.connection != null),
+                .cron => {
+                    assert(slot.connection == null);
+                    assert(route == null);
+                    assert(slot.sidecar.body_len == 0);
+                },
+                .none, .worker_completion => unreachable,
+            }
+            assert(App.is_cron(msg.operation) == (slot.kind == .cron));
             // Whatever rows the caller read for a mutation, it read
             // them with the turn free.
             if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
@@ -1320,8 +1356,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
                 const rows = result orelse {
                     log.mark.warn("1-RT: prefetch query failed: .{s}: \"{s}\" (params={d}), " ++
-                        "its rows given {d} of the CALL's {d} bytes. Falling back to two " ++
-                        "round trips.", .{
+                        "its rows given {d} of the CALL's {d} bytes. A request takes two " ++
+                        "round trips; a cron's run fails.", .{
                         @tagName(msg.operation),
                         query.sql,
                         params.count,
@@ -1706,7 +1742,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// If the mutation turn is free, give it to the next mutation:
-        /// a worker completion, then a slot that already has its
+        /// a worker completion, then a cron that is due, then a slot
+        /// that already has its
         /// route result (it reached the sidecar before any connection
         /// still queued), then the queue, in order.
         ///
@@ -1724,6 +1761,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (server.sidecar_bus_wired) {
                 server.process_worker_completions();
+                if (server.mutation_turn != null) return;
+                // A cron next: it is due, and like a completion it is
+                // looked for only on a poll and here.
+                server.cron_try_start();
                 if (server.mutation_turn != null) return;
             }
 
@@ -1917,6 +1958,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.time.tick();
             defer if (constants.verify) server.invariants();
 
+            server.cron_schedule.advance(server.tick_count);
+
             if (server.sidecar_bus_wired) {
                 server.sidecar_bus.tick_connections();
                 server.sidecar_bus.tick_accept();
@@ -1957,6 +2000,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.sidecar_bus_wired) {
                 server.dispatch_pending_workers();
                 server.process_worker_completions();
+                server.cron_try_start();
             }
         }
 
@@ -2615,7 +2659,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pending_index.len,
                 server.pending_index.entries.len,
             });
-            return .nothing_applied;
+            return .no_room;
         }
 
         /// Append what a native mutation's handle did to the WAL: its
@@ -2804,10 +2848,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 };
             }
             if (page_refused(slot)) |refused| return refused;
-            if (!server.dispatches_have_room(slot)) return .nothing_applied;
+            if (!server.dispatches_have_room(slot)) return .no_room;
             // Last: every check that can refuse the answer has passed,
             // so a buffer taken here is used by the render.
-            if (!server.page_buffer_reserve(slot)) return .nothing_applied;
+            if (!server.page_buffer_reserve(slot)) return .no_room;
             return null;
         }
 
@@ -2820,13 +2864,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Datastar page between the two budgets just fails. Checked
         /// here, before `.execute_writes`, so a page that cannot be
         /// sent fails the request with none of its writes applied. A
-        /// worker completion's page is not sent: no limit.
+        /// worker completion's page or a cron's is not sent: no limit.
         fn page_refused(slot: *const PipelineSlot) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             const html_len = slot.sidecar.html_len;
             assert(slot.sidecar.html_offset + html_len == slot.sidecar.handle_len);
             const conn = slot.connection orelse {
-                assert(slot.sidecar.worker_completes_op != 0);
+                // A completion's or a cron's: not sent.
+                assert(slot.kind == .worker_completion or slot.kind == .cron);
                 return null;
             };
             const page_max = App.response_body_max(.large, conn.is_datastar_request);
@@ -3387,6 +3432,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The failure page: nothing was applied, and asking again
             /// can work (`failure_page.Outcome.nothing_applied`).
             nothing_applied,
+            /// As `nothing_applied`, for an answer refused for room the
+            /// server lacks now (the pending index, the large response
+            /// buffers): the client is told the same. Its own name for
+            /// a cron, whose run refused for room is not a failure and
+            /// does not back off (`cron.Outcome.no_room`).
+            no_room,
             /// The failure page: nothing was applied, and the request
             /// as it is cannot succeed (`failure_page.Outcome.failed`).
             failed,
@@ -3448,8 +3499,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         "its completion's answer was refused, not delivered again",
                     );
                 },
-                .unmapped, .nothing_applied, .saved_not_shown => {},
+                .unmapped, .nothing_applied, .no_room, .saved_not_shown => {},
             };
+            if (slot.kind == .cron) server.cron_run_end(slot, switch (outcome) {
+                .no_room => .no_room,
+                .nothing_applied, .failed, .violation => .failed,
+                // A cron has no route to decline and no page to show.
+                .unmapped, .saved_not_shown => unreachable,
+            });
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     switch (outcome) {
@@ -3458,7 +3515,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             const resp = unmapped_response(conn);
                             conn.set_response(resp.offset, resp.len);
                         },
-                        .nothing_applied => failure_respond(conn, .nothing_applied),
+                        .nothing_applied, .no_room => failure_respond(conn, .nothing_applied),
                         .failed, .violation => failure_respond(conn, .failed),
                         .saved_not_shown => failure_respond(conn, .saved_not_shown),
                     }
@@ -3492,9 +3549,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const conn_opt = slot.connection;
             if (conn_opt == null) {
-                // A completion's page is not sent: nothing was reserved.
+                // A worker completion or a cron's run: no client. Its
+                // page is not sent (nothing was reserved), and its
+                // status and session action go nowhere but the log.
+                assert(slot.kind == .worker_completion or slot.kind == .cron);
                 assert(slot.response_large == null);
-                // Worker completion — no HTTP response to deliver.
+                if (slot.kind == .cron) server.cron_run_end(slot, .applied);
                 // Cancel any open spans for this slot before reset
                 // (the .render start emitted in commit_execute_writes
                 // would otherwise leak).
@@ -3504,6 +3564,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pipeline_reset(slot);
                 return false;
             }
+            assert(slot.kind == .request);
             const conn = conn_opt.?;
             const sm = server.state_machine;
             const msg = slot.msg.?;
@@ -3574,6 +3635,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // slot's mutation is over. Whoever reset the slot wakes
             // the next (`drain_suspended_after_dispatch`, or `tick`).
             if (server.mutation_turn == idx) server.mutation_turn = null;
+            // Pair with `cron_run_end`: a cron's run is reported ended
+            // to the schedule before its slot is let go.
+            if (slot.kind == .cron) {
+                assert(server.cron_schedule.running != slot.cron_index.?);
+            }
             // A CALL still out for this request is withdrawn: nobody
             // waits for its RESULT, and the next sidecar process must
             // not find it and run it.
@@ -4058,6 +4124,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // so commit_execute_writes records a WAL completion
                 // entry (not a normal mutation) and resolves the
                 // pending index.
+                slot.kind = .worker_completion;
                 slot.connection = null;
                 slot.channel = channel;
                 slot.pending_since = server.tick_count;
@@ -4075,6 +4142,113 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     );
                     server.pipeline_reset(slot);
                 }
+            }
+        }
+
+        /// Start the cron that is due, if one is and it can run now:
+        /// a sidecar is ready, no cron runs (one at a time, server
+        /// wide), an idle slot is free and, for a cron that writes, the
+        /// mutation turn is free. Otherwise it stays due, and nothing
+        /// is taken. Tried where a worker's completion is, after it
+        /// (`poll_sidecar`, `resume_mutation_waiter`), and before the
+        /// requests that wait for the turn: a cron that writes would
+        /// otherwise wait for as long as requests keep coming.
+        fn cron_try_start(server: *Server) void {
+            assert(server.sidecar_bus_wired);
+            assert(!server.commit_dispatch_entered);
+            if (comptime App.crons.len == 0) return;
+            const index = server.cron_schedule.next(server.tick_count) orelse return;
+            const operation = App.crons[index];
+            if (operation.is_mutation() and server.mutation_turn != null) return;
+            const slot = server.acquire_idle_slot() orelse return;
+            const channel = server.ready_channel() orelse return;
+            assert(slot.stage == .idle);
+            assert(slot.kind == .none);
+            assert(slot.channel == null);
+
+            server.cron_schedule.start(index, server.tick_count);
+            slot.kind = .cron;
+            slot.cron_index = index;
+            slot.channel = channel;
+            slot.pending_since = server.tick_count;
+            assert(slot.now_ms == 0);
+            slot.now_ms = server.state_machine.now_ms;
+            server.cron_run_send(slot, operation);
+        }
+
+        /// Run a cron's prefetch, as its spec says (every parameter is
+        /// the time or a number: `project.cron_intervals_check`), and
+        /// send the handle_render CALL a request whose route has run
+        /// would have: no route, no body, an id of zeros, the rows. A
+        /// query that fails, or a CALL that cannot be sent, fails the
+        /// run, and its slot is let go.
+        fn cron_run_send(server: *Server, slot: *PipelineSlot, operation: App.Operation) void {
+            assert(slot.kind == .cron);
+            assert(slot.stage == .idle);
+            const spec = &App.prefetch_specs[@intFromEnum(operation)].?;
+            var msg = std.mem.zeroes(App.Message);
+            msg.operation = operation;
+
+            const sd = @import("sidecar_dispatch.zig");
+            var rows_buf: [HandleRender.rows_max]u8 = undefined;
+            var params_buf: [sd.handle_render_params_max]u8 = undefined;
+            const no_path_params: @import("parse.zig").RouteParams = .{};
+            const prefetched = execute_prefetch_queries(
+                server.state_machine.storage,
+                spec,
+                &msg,
+                slot.now_ms,
+                &no_path_params,
+                "",
+                &rows_buf,
+                &params_buf,
+            );
+            const sent = if (prefetched) |rows| server.send_combined_for_slot(
+                slot,
+                msg,
+                null,
+                rows_buf[0..rows.rows_len],
+                rows.row_set_count,
+            ) else false;
+            if (!sent) {
+                // Its query's failure is logged where it ran; a CALL
+                // not sent (the shared memory is not set up) is a
+                // failure as well, and it waits as one does.
+                server.cron_run_end(slot, .failed);
+                server.pipeline_reset(slot);
+            }
+        }
+
+        /// Tell the schedule a cron's run has ended, and log it: a run
+        /// that ended is debug, with its handler's status (which goes
+        /// nowhere else) and how long it took; a failure and a refusal
+        /// for room are warnings, with when it runs next. Why a run
+        /// failed is logged where it failed. Called before the slot is
+        /// let go (`pipeline_reset` asserts it).
+        fn cron_run_end(server: *Server, slot: *const PipelineSlot, outcome: cron.Outcome) void {
+            // A project with no crons has no cron slot.
+            if (comptime App.crons.len == 0) unreachable;
+            assert(slot.kind == .cron);
+            assert(slot.stage != .idle or outcome == .failed);
+            const index = slot.cron_index.?;
+            assert(server.cron_schedule.running.? == index);
+            const name = @tagName(App.crons[index]);
+            const finished = server.cron_schedule.finish(index, server.tick_count, outcome);
+            assert(server.cron_schedule.running == null);
+            const wait_ms = @as(u64, finished.wait_ticks) * constants.tick_ms;
+            switch (outcome) {
+                .applied => log.debug("cron .{s}: {s}, {d} ticks", .{
+                    name,
+                    @tagName(slot.sidecar.handle_status),
+                    finished.duration_ticks,
+                }),
+                .failed => log.mark.warn("cron .{s}: failed, {d} in a row; it runs " ++
+                    "again in {d} ms", .{ name, finished.failures, wait_ms }),
+                .no_room => log.mark.warn("cron .{s}: its answer was refused for room the " ++
+                    "server lacks now, nothing applied; it runs again in {d} ms", .{
+                    name,
+                    wait_ms,
+                }),
             }
         }
 
@@ -4247,22 +4421,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!server.commit_dispatch_entered);
             assert(server.pipeline_slots.len == pipeline_slots_max);
             var active_slots: u32 = 0;
+            var cron_slots: u32 = 0;
             for (server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) {
                     active_slots += 1;
                     // Pair: set where the operation took the slot.
                     assert(slot.now_ms > 0);
-                    // Per A/A/A audit Q-C: worker-completion slots are
-                    // framework-internal; no HTTP connection ever
-                    // existed. They are marked by a non-zero
-                    // worker_completes_op on the sidecar SlotState.
-                    if (slot.sidecar.worker_completes_op != 0) {
-                        // No connection expected — synthesized by
-                        // process_worker_completions.
-                    } else {
-                        assert(slot.connection != null);
-                    }
+                    server.invariants_slot_kind(slot);
+                    if (slot.kind == .cron) cron_slots += 1;
                 } else {
+                    assert(slot.kind == .none);
+                    assert(slot.cron_index == null);
                     assert(slot.connection == null);
                     assert(slot.msg == null);
                     assert(slot.pipeline_resp == null);
@@ -4274,6 +4443,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             // Concurrent pipeline: active_slots can be up to pipeline_slots_max.
             assert(active_slots <= pipeline_slots_max);
+            // One cron runs at a time, and the schedule knows which.
+            assert(cron_slots <= 1);
+            assert((cron_slots == 1) == (server.cron_schedule.running != null));
+            server.cron_schedule.invariants();
 
             // The mutation turn is held by a slot with a request in it,
             // and a sidecar mutation past its prefetch holds it.
@@ -4327,6 +4500,33 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
             server.invariants_response_pool();
+        }
+
+        /// An active slot's kind is paired with the field that names
+        /// what it runs, and with no other's.
+        fn invariants_slot_kind(server: *const Server, slot: *const PipelineSlot) void {
+            assert(slot.stage != .idle);
+            switch (slot.kind) {
+                .none => unreachable,
+                .request => {
+                    assert(slot.connection != null);
+                    assert(slot.sidecar.worker_completes_op == 0);
+                    assert(slot.cron_index == null);
+                },
+                .worker_completion => {
+                    assert(slot.connection == null);
+                    assert(slot.sidecar.worker_completes_op != 0);
+                    assert(slot.cron_index == null);
+                },
+                .cron => {
+                    assert(slot.connection == null);
+                    assert(slot.sidecar.worker_completes_op == 0);
+                    assert(slot.sidecar.worker_entry == null);
+                    assert(slot.channel != null);
+                    assert(server.cron_schedule.running.? == slot.cron_index.?);
+                    assert(App.is_cron(slot.sidecar.operation));
+                },
+            }
         }
 
         /// Every large response buffer is free or has exactly one

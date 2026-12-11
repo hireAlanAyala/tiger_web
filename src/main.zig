@@ -482,6 +482,14 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
         // Not "paired": that is when one connects and passes the
         // handshake, which the server logs then.
         log.info("sidecar: expected on {s}", .{opts.sidecar orelse sidecar_path_default});
+    } else if (App.crons.len > 0) {
+        // A cron runs in the sidecar, as its handlers do: without one,
+        // none runs, and nothing else would say so.
+        log.warn("{d} cron{s} and no sidecar: none runs. A cron runs in the sidecar; " ++
+            "start the server with its command after `--`", .{
+            App.crons.len,
+            if (App.crons.len == 1) "" else "s",
+        });
     }
     log.info("listening on port {d}", .{actual_port});
 }

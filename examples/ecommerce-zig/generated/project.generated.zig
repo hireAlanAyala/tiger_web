@@ -2,8 +2,8 @@
 //
 // This project as its server is compiled with it: operations,
 // statuses, routes, the queries the server runs itself, the
-// workers' timeouts, and the native handlers. The framework
-// supplies the table types.
+// workers' timeouts, the crons' intervals, and the native
+// handlers. The framework supplies the table types.
 
 const std = @import("std");
 
@@ -263,6 +263,42 @@ pub const worker_timeouts_ms = [30]?u32{
     null, // not a worker: .send_order_email
     null, // not a worker: .list_items
     null, // not a worker: .create_item
+};
+
+/// Each cron's interval in milliseconds: its `// every` directive's,
+/// from the end of one run to the start of the next. Indexed by
+/// operation value. Null: not a cron.
+pub const cron_intervals_ms = [30]?u32{
+    null, // not a cron: .root
+    null, // not a cron: .create_product
+    null, // not a cron: .get_product
+    null, // not a cron: .list_products
+    null, // not a cron: .update_product
+    null, // not a cron: .delete_product
+    null, // not a cron: .get_product_inventory
+    null, // not a cron: .create_collection
+    null, // not a cron: .get_collection
+    null, // not a cron: .list_collections
+    null, // not a cron: .delete_collection
+    null, // not a cron: .add_collection_member
+    null, // not a cron: .remove_collection_member
+    null, // not a cron: .transfer_inventory
+    null, // not a cron: .create_order
+    null, // not a cron: .get_order
+    null, // not a cron: .list_orders
+    null, // not a cron: .complete_order
+    null, // not a cron: .cancel_order
+    null, // not a cron: .search_products
+    null, // not a cron: .page_load_dashboard
+    null, // not a cron: .request_login_code
+    null, // not a cron: .verify_login_code
+    null, // not a cron: .logout
+    null, // not a cron: .page_load_login
+    null, // not a cron: .charge_payment
+    null, // not a cron: .process_image
+    null, // not a cron: .send_order_email
+    null, // not a cron: .list_items
+    null, // not a cron: .create_item
 };
 
 /// The project's native (Zig) handlers, by operation. An operation

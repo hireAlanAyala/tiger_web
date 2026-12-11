@@ -58,6 +58,11 @@ pub const Phase = enum {
     execute,
     render,
     worker,
+    /// `// [cron] .name`: the operation runs on a schedule, its
+    /// `// every` directive's, instead of for a request. It annotates
+    /// no function of its own: the operation's `[prefetch]` and
+    /// `[handle]` follow it in the file.
+    cron,
 };
 
 /// Parsed route match directive — `// match GET /products/:id`.
@@ -152,6 +157,9 @@ pub const Annotation = struct {
     /// A worker's `// timeout` directive, in milliseconds. Null: none,
     /// and the worker has the default (`worker_timeout_ms`).
     timeout_ms: ?u32 = null,
+    /// A cron's `// every` directive, in milliseconds. Null on every
+    /// other phase; a cron without one is refused when it is read.
+    every_ms: ?u32 = null,
 };
 
 /// A worker's timeout: its directive's, or the default.
@@ -216,6 +224,8 @@ pub fn parse_annotation(
         .render
     else if (std.mem.eql(u8, phase_str, "worker"))
         .worker
+    else if (std.mem.eql(u8, phase_str, "cron"))
+        .cron
     else
         return null;
 
@@ -522,6 +532,189 @@ pub const PendingTimeout = struct {
     timeout_ms: ?u32 = null,
 };
 
+// =====================================================================
+// A cron's interval: `// every 1m`
+//
+// On the line after a cron's `[cron]` annotation: a whole number and
+// its unit, `s` (seconds), `m` (minutes) or `h` (hours), with no space
+// between them, from 1 second to 24 hours (`protocol.zig` says why
+// those). Exactly one per cron. The interval counts from the end of a
+// run to the start of the next (`framework/cron.zig`).
+// =====================================================================
+
+pub const EveryError = error{ NotADuration, Unit, Zero, OverMax };
+
+/// What an `every` directive says: its text, and the interval in
+/// milliseconds or how the text is not one.
+pub const EveryDirective = struct {
+    text: []const u8,
+    every_ms: EveryError!u32,
+};
+
+/// Parse an `every` directive: a comment whose first word is `every`.
+/// Null if the line is not one. After a `[cron]` (`strict`) any such
+/// comment is the directive, so that a mistyped one is refused, not
+/// skipped. After any other annotation only `every` and one word is:
+/// a sentence that begins with "every" is a comment there, and
+/// `// every 1m` is refused as a directive that phase cannot have.
+pub fn parse_every_directive(line: []const u8, prefix: []const u8, strict: bool) ?EveryDirective {
+    const trimmed = std.mem.trimLeft(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
+    const word = "every";
+    if (!std.mem.startsWith(u8, after_prefix, word)) return null;
+    const rest = after_prefix[word.len..];
+    // `everything`, `every_ms`: another word, a comment.
+    if (rest.len > 0 and is_identifier_char(rest[0])) return null;
+    const text = std.mem.trim(u8, rest, " \t\r");
+    if (!strict) {
+        if (text.len == 0) return null;
+        if (std.mem.indexOfAny(u8, text, " \t") != null) return null;
+    }
+    return .{ .text = text, .every_ms = every_parse(text) };
+}
+
+fn every_parse(text: []const u8) EveryError!u32 {
+    var digits: usize = 0;
+    while (digits < text.len and std.ascii.isDigit(text[digits])) digits += 1;
+    const unit = text[digits..];
+    if (digits == 0 or unit.len == 0) return error.NotADuration;
+    for (unit) |c| if (!std.ascii.isAlphabetic(c)) return error.NotADuration;
+
+    const unit_ms: u64 = if (std.mem.eql(u8, unit, "s"))
+        std.time.ms_per_s
+    else if (std.mem.eql(u8, unit, "m"))
+        std.time.ms_per_min
+    else if (std.mem.eql(u8, unit, "h"))
+        std.time.ms_per_hour
+    else
+        return error.Unit;
+    // Digits only, so an error is a number too long for u64: over.
+    const count = std.fmt.parseInt(u64, text[0..digits], 10) catch return error.OverMax;
+    if (count == 0) return error.Zero;
+    if (count > protocol.cron_interval_max_ms / unit_ms) return error.OverMax;
+    const every_ms: u32 = @intCast(count * unit_ms);
+    assert(every_ms >= protocol.cron_interval_min_ms);
+    assert(every_ms <= protocol.cron_interval_max_ms);
+    return every_ms;
+}
+
+/// What the build says of an `every` directive it refuses, after
+/// "[cron] .name every `text` ". The range, in the directive's words.
+pub fn every_message(err: EveryError) []const u8 {
+    const range = std.fmt.comptimePrint("from {d}s to {d}h", .{
+        protocol.cron_interval_min_ms / std.time.ms_per_s,
+        protocol.cron_interval_max_ms / std.time.ms_per_hour,
+    });
+    const examples = "`// every 30s`, `// every 5m`, `// every 1h`";
+    return switch (err) {
+        error.NotADuration => "is not a duration. Write a whole number and its unit with " ++
+            "no space between them, " ++ range ++ ": " ++ examples,
+        error.Unit => "has a unit that is not s (seconds), m (minutes) or h (hours). An " ++
+            "interval is " ++ range ++ ": " ++ examples,
+        error.Zero => "is zero. An interval is " ++ range,
+        error.OverMax => std.fmt.comptimePrint(
+            "is over the most a cron may have, {d} hours. The schedule is not kept " ++
+                "across a restart: work due at a time of day belongs in a table with a " ++
+                "time column, read by a cron that runs more often",
+            .{protocol.cron_interval_max_ms / std.time.ms_per_hour},
+        ),
+    };
+}
+
+/// What the build says of an `every` directive after an annotation that
+/// is not a `[cron]`, after "[phase] .name ".
+pub const every_not_cron_message = "cannot have an `every`: only a [cron] can. A cron is " ++
+    "`// [cron] .name` and `// every 1m`, above the operation's [prefetch] and [handle]";
+
+/// What the build says of a `[cron]` with no `every`, after
+/// "[cron] .name ".
+pub const every_missing_message = std.fmt.comptimePrint(
+    "has no `every`. Write its interval on the line after the annotation, " ++
+        "from {d}s to {d}h: `// every 1m`",
+    .{
+        protocol.cron_interval_min_ms / std.time.ms_per_s,
+        protocol.cron_interval_max_ms / std.time.ms_per_hour,
+    },
+);
+
+/// Take an `every` directive read after the annotation `ann` into
+/// `pending`, or report why it is refused. Returns the errors found.
+pub fn every_directive_take(
+    writer: anytype,
+    path: []const u8,
+    line: u32,
+    ann_phase: Phase,
+    ann_operation: []const u8,
+    directive: EveryDirective,
+    pending: *PendingEvery,
+) !u32 {
+    if (ann_phase != .cron) {
+        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
+            path, line, user_phase_name(ann_phase), ann_operation, every_not_cron_message,
+        });
+        return 1;
+    }
+    if (pending.seen) {
+        try writer.print("error: {s}:{d}: [cron] .{s} has a second `every`. " ++
+            "A cron has one\n", .{ path, line, ann_operation });
+        return 1;
+    }
+    pending.seen = true;
+    pending.every_ms = directive.every_ms catch |err| {
+        try writer.print("error: {s}:{d}: [cron] .{s} every `{s}` {s}\n", .{
+            path, line, ann_operation, directive.text, every_message(err),
+        });
+        return 1;
+    };
+    return 0;
+}
+
+/// The `every` directive read since a `[cron]` annotation: whether
+/// there was one (also one refused), and what it said.
+pub const PendingEvery = struct {
+    seen: bool = false,
+    every_ms: ?u32 = null,
+};
+
+/// A `[cron]` annotation is complete: the next annotation follows it.
+/// Registers it, with its interval, and reports when it has none (only
+/// when no directive was read: one refused was reported already). It is
+/// registered either way, so that the operation is known to be a cron
+/// and its other phases are checked as a cron's, not as a request's;
+/// the build stops on the error before anything is written. Returns the
+/// errors found.
+pub fn cron_take(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    path: []const u8,
+    line: u32,
+    operation: []const u8,
+    pending: PendingEvery,
+    annotations: *std.ArrayList(Annotation),
+) !u32 {
+    if (pending.every_ms != null) assert(pending.seen);
+    try annotations.append(.{
+        .phase = .cron,
+        .operation = try allocator.dupe(u8, operation),
+        .file = try allocator.dupe(u8, path),
+        .line = line,
+        .has_body = false,
+        .every_ms = pending.every_ms,
+    });
+    if (pending.seen) return 0;
+    try writer.print("error: {s}:{d}: [cron] .{s} {s}\n", .{
+        path, line, operation, every_missing_message,
+    });
+    return 1;
+}
+
+/// What the build says of a `[cron]` followed by anything but its
+/// `every` and the next annotation, after "[cron] .name is followed by
+/// <what>: ".
+pub const cron_not_followed_message = "a [cron] annotates no function of its own. Write " ++
+    "`// every 1m` on the next line, then the operation's [prefetch] and [handle]";
+
 pub fn user_phase_name(phase: Phase) []const u8 {
     return switch (phase) {
         .translate => "route",
@@ -529,6 +722,7 @@ pub fn user_phase_name(phase: Phase) []const u8 {
         .execute => "handle",
         .render => "render",
         .worker => "worker",
+        .cron => "cron",
     };
 }
 
@@ -828,6 +1022,7 @@ pub fn scan_file_content(
         .{null} ** max_annotation_param_hints;
     var pending_param_count: u8 = 0;
     var pending_timeout: PendingTimeout = .{};
+    var pending_every: PendingEvery = .{};
 
     while (lines.next()) |line| {
         line_num += 1;
@@ -848,6 +1043,20 @@ pub fn scan_file_content(
                                 ann.operation,
                                 directive,
                                 &pending_timeout,
+                            );
+                            continue;
+                        }
+                        // `// every 1m` — a cron's interval.
+                        const strict = ann.phase == .cron;
+                        if (parse_every_directive(line, prefix, strict)) |directive| {
+                            errors += try every_directive_take(
+                                stderr,
+                                path,
+                                line_num,
+                                ann.phase,
+                                ann.operation,
+                                directive,
+                                &pending_every,
                             );
                             continue;
                         }
@@ -926,8 +1135,42 @@ pub fn scan_file_content(
                             prev_annotation = null;
                             pending_match = null;
                             pending_timeout = .{};
+                            pending_every = .{};
                             continue;
                         }
+                    }
+
+                    // A [cron] annotates no function: after its `every`
+                    // comes the operation's next annotation.
+                    if (ann.phase == .cron) {
+                        if (next_ann == null) {
+                            try stderr.print("error: {s}:{d}: [cron] .{s} is followed by a " ++
+                                "comment: {s}\n", .{
+                                path, ann.line, ann.operation, cron_not_followed_message,
+                            });
+                            errors += 1;
+                        } else {
+                            errors += try cron_take(
+                                allocator,
+                                stderr,
+                                path,
+                                ann.line,
+                                ann.operation,
+                                pending_every,
+                                annotations,
+                            );
+                        }
+                        prev_annotation = null;
+                        pending_timeout = .{};
+                        pending_every = .{};
+                        if (next_ann) |na| {
+                            prev_annotation = .{
+                                .phase = na.phase,
+                                .operation = na.operation,
+                                .line = line_num,
+                            };
+                        }
+                        continue;
                     }
 
                     // [handle] without function body = read-only, register it.
@@ -955,6 +1198,7 @@ pub fn scan_file_content(
                     if (pending_match) |rm| rm.deinit(allocator);
                     pending_match = null;
                     pending_timeout = .{};
+                    pending_every = .{};
 
                     if (next_ann) |na| {
                         prev_annotation = .{
@@ -963,6 +1207,14 @@ pub fn scan_file_content(
                             .line = line_num,
                         };
                     }
+                } else if (ann.phase == .cron) {
+                    try stderr.print("error: {s}:{d}: [cron] .{s} is followed by code: " ++
+                        "{s}\n", .{ path, ann.line, ann.operation, cron_not_followed_message });
+                    errors += 1;
+                    prev_annotation = null;
+                    pending_timeout = .{};
+                    pending_every = .{};
+                    continue;
                 } else {
                     // Non-empty, non-comment, non-annotation = code. Register.
                     // All annotated operations are valid — the scanner discovers
@@ -983,6 +1235,7 @@ pub fn scan_file_content(
                     prev_annotation = null;
                     pending_match = null;
                     pending_timeout = .{};
+                    pending_every = .{};
                     pending_param_count = 0;
                     pending_params = .{null} ** 4;
                     continue;
@@ -1010,7 +1263,11 @@ pub fn scan_file_content(
 
     // Handle annotation at EOF.
     if (prev_annotation) |ann| {
-        if (ann.phase == .execute) {
+        if (ann.phase == .cron) {
+            try stderr.print("error: {s}:{d}: [cron] .{s} is followed by the end of the " ++
+                "file: {s}\n", .{ path, ann.line, ann.operation, cron_not_followed_message });
+            errors += 1;
+        } else if (ann.phase == .execute) {
             try annotations.append(.{
                 .phase = ann.phase,
                 .operation = try allocator.dupe(u8, ann.operation),
@@ -1213,18 +1470,23 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // The exhaustiveness check is per-operation, not per-enum-variant,
     // because the scanner discovers operations from annotations.
 
-    // Collect all unique operation names from annotations.
-    var all_ops = std.StringHashMap(bool).init(allocator); // value = is_worker
+    // Collect all unique operation names from annotations: a cron's
+    // phases are checked by `cron_check`, a worker's and a request's
+    // below.
+    const OperationKind = enum { request, worker, cron };
+    var all_ops = std.StringHashMap(OperationKind).init(allocator);
     defer all_ops.deinit();
 
     for (annotations.items) |ann| {
-        if (ann.phase == .worker) {
-            try all_ops.put(ann.operation, true);
-        } else {
-            const existing = all_ops.get(ann.operation);
-            if (existing == null) try all_ops.put(ann.operation, false);
-        }
+        const existing = all_ops.get(ann.operation) orelse .request;
+        const kind: OperationKind = switch (ann.phase) {
+            .cron => .cron,
+            .worker => if (existing == .cron) .cron else .worker,
+            .translate, .prefetch, .execute, .render => existing,
+        };
+        try all_ops.put(ann.operation, kind);
     }
+    errors += try cron_check(stderr, annotations.items);
 
     // A worker completion is not reached by a request: a route or a
     // prefetch on it would never run.
@@ -1240,9 +1502,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     var op_iter = all_ops.iterator();
     while (op_iter.next()) |entry| {
         const op = entry.key_ptr.*;
-        const is_worker = entry.value_ptr.*;
+        const kind = entry.value_ptr.*;
 
-        if (is_worker) {
+        if (kind == .cron) continue; // `cron_check`.
+        if (kind == .worker) {
             // Worker: needs [worker] + [handle] + [render].
             const required = [_]Phase{ .worker, .execute, .render };
             for (required) |phase| {
@@ -1432,7 +1695,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         if (!ann.has_body) continue;
         switch (ann.phase) {
             .translate, .execute, .render => {},
-            .prefetch, .worker => continue,
+            .prefetch, .worker, .cron => continue,
         }
 
         const content = for (files.items) |f| {
@@ -1616,9 +1879,12 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     });
                 }
             },
-            .translate, .worker => {}, // Route/worker have no SQL.
+            .translate, .worker, .cron => {}, // Route/worker/cron have no SQL.
         }
     }
+    // What the server can run of a cron's prefetch: known only once
+    // the queries are extracted, above.
+    errors += try cron_prefetch_check(stderr, annotations.items);
 
     // Summary.
     const stdout = std.io.getStdOut().writer();
@@ -2273,7 +2539,7 @@ pub fn body_references_sql(body: []const u8, phase: Phase) bool {
         .render => std.mem.indexOf(u8, body, "sql:") != null or
             std.mem.indexOf(u8, body, "query(") != null or
             std.mem.indexOf(u8, body, "query_raw(") != null,
-        .translate, .worker => false,
+        .translate, .worker, .cron => false,
     };
 }
 
@@ -3141,7 +3407,7 @@ pub fn synchronous_message(phase: Phase) []const u8 {
             "remove `async`. Work that waits belongs in a worker",
         .render => "must not be async and returns no promise. The page is what it " ++
             "returns, when it returns: remove `async`",
-        .prefetch, .worker => unreachable,
+        .prefetch, .worker, .cron => unreachable,
     };
 }
 
@@ -3643,6 +3909,128 @@ pub fn worker_phase_misplaced(annotations: []const Annotation, ann: Annotation) 
     return false;
 }
 
+/// Whether the scan gives operation `name` a `[cron]` phase.
+pub fn cron_declared(annotations: []const Annotation, name: []const u8) bool {
+    for (annotations) |ann| {
+        if (ann.phase != .cron) continue;
+        if (std.mem.eql(u8, ann.operation, name)) return true;
+    }
+    return false;
+}
+
+/// What the build says of a project with more crons than the server's
+/// table holds.
+pub const crons_max_message = std.fmt.comptimePrint(
+    "a project may have at most {d} crons. The server runs one at a time, and the last " ++
+        "of {d} due together waits for the other {d}; one cron can serve several kinds " ++
+        "of work (each its own query for what is due)",
+    .{ protocol.crons_max, protocol.crons_max, protocol.crons_max - 1 },
+);
+
+/// Every cron against the other phases of its operation: a `[prefetch]`
+/// and a `[handle]`, in the cron's file, and no `[route]`, `[render]` or
+/// `[worker]`; in a TypeScript file; at most `protocol.crons_max` of
+/// them. Returns the errors found, each reported to `writer`. What its
+/// prefetch's queries may take is `cron_prefetch_check`'s.
+pub fn cron_check(writer: anytype, annotations: []const Annotation) !u32 {
+    var errors: u32 = 0;
+    var cron_count: u32 = 0;
+    for (annotations) |cron| {
+        if (cron.phase != .cron) continue;
+        assert(!cron.has_body);
+        cron_count += 1;
+        // Every collected annotation's file has an adapter
+        // (`scan_file_content`).
+        const adapter = find_adapter(cron.file) orelse unreachable;
+        if (adapter.runtime != .sidecar) {
+            try writer.print("error: {s}:{d}: [cron] .{s} is in a Zig handler: crons are " ++
+                "written in TypeScript for now\n", .{ cron.file, cron.line, cron.operation });
+            errors += 1;
+        }
+        var prefetch_found = false;
+        var handle_found = false;
+        for (annotations) |other| {
+            if (!std.mem.eql(u8, other.operation, cron.operation)) continue;
+            switch (other.phase) {
+                // A second [cron] is reported as a duplicate handler.
+                .cron => continue,
+                .prefetch => prefetch_found = true,
+                .execute => handle_found = true,
+                .translate, .render, .worker => {
+                    try writer.print("error: {s}:{d}: .{s} is a cron: it cannot have a " ++
+                        "[{s}]. A cron has no request and no page: it has a [prefetch] " ++
+                        "and a [handle]\n", .{
+                        other.file, other.line, other.operation, user_phase_name(other.phase),
+                    });
+                    errors += 1;
+                    continue;
+                },
+            }
+            if (!std.mem.eql(u8, other.file, cron.file)) {
+                try writer.print("error: {s}:{d}: [{s}] .{s} is not in the file of its " ++
+                    "[cron], {s}: a cron and its phases are written in one file\n", .{
+                    other.file,      other.line, user_phase_name(other.phase),
+                    other.operation, cron.file,
+                });
+                errors += 1;
+            }
+        }
+        for ([_]struct { found: bool, phase: Phase }{
+            .{ .found = prefetch_found, .phase = .prefetch },
+            .{ .found = handle_found, .phase = .execute },
+        }) |required| {
+            if (required.found) continue;
+            try writer.print("error: {s}:{d}: cron .{s} missing [{s}] phase: a cron has a " ++
+                "[prefetch] and a [handle]\n", .{
+                cron.file, cron.line, cron.operation, user_phase_name(required.phase),
+            });
+            errors += 1;
+        }
+    }
+    if (cron_count > protocol.crons_max) {
+        try writer.print("error: {d} crons: {s}\n", .{ cron_count, crons_max_message });
+        errors += 1;
+    }
+    return errors;
+}
+
+/// What the build says of a cron's prefetch whose queries the server
+/// cannot run with no request, after "[prefetch] .name ".
+pub const cron_prefetch_message = "is a cron's: the server runs it with no request, so each " ++
+    "query's parameters must be exactly `msg.now` or a number. Do any arithmetic in SQL: " ++
+    "`WHERE created_at < ? - 86400000`, given `msg.now`";
+
+/// A cron's prefetch is run by the server, always: the sidecar is called
+/// once, for the handle. So its queries must be ones the build extracted
+/// (`prefetch_plan`, one trip), and each parameter one the server has
+/// with no request: the operation's time, `msg.now` as it is, or a
+/// number. Run after the queries are extracted. Returns the errors
+/// found, each reported to `writer`.
+pub fn cron_prefetch_check(writer: anytype, annotations: []const Annotation) !u32 {
+    var errors: u32 = 0;
+    for (annotations) |prefetch| {
+        if (prefetch.phase != .prefetch) continue;
+        if (!cron_declared(annotations, prefetch.operation)) continue;
+        const runnable = if (prefetch.extraction_failed) false else for (
+            prefetch.prefetch_queries,
+        ) |query| {
+            const params_known = for (query.params) |param| {
+                switch (param.source) {
+                    .now, .literal_int => {},
+                    .id, .body_field, .body_json_array => break false,
+                }
+            } else true;
+            if (!params_known) break false;
+        } else true;
+        if (runnable) continue;
+        try writer.print("error: {s}:{d}: [prefetch] .{s} {s}\n", .{
+            prefetch.file, prefetch.line, prefetch.operation, cron_prefetch_message,
+        });
+        errors += 1;
+    }
+    return errors;
+}
+
 /// Mark as reads the operations whose scanned `[handle]` cannot write,
 /// and as workers those with a `[worker]` phase.
 pub fn registry_derive_mutations(
@@ -3997,6 +4385,7 @@ fn emit_manifest(
         }
 
         if (ann.phase == .worker) try emit_manifest_worker(w, ann);
+        if (ann.phase == .cron) try emit_manifest_cron(w, ann);
 
         // Include statuses for execute (handle) phase annotations.
         if (ann.phase == .execute) {
@@ -4029,6 +4418,15 @@ fn emit_manifest(
 pub fn emit_manifest_worker(w: anytype, ann: Annotation) !void {
     assert(ann.phase == .worker);
     try w.print(", \"timeout_ms\": {d}", .{worker_timeout_ms(ann)});
+}
+
+/// A cron's interval in its manifest entry: what the server waits from
+/// the end of one run to the start of the next (the project file holds
+/// the same, `cron_intervals_ms`).
+pub fn emit_manifest_cron(w: anytype, ann: Annotation) !void {
+    assert(ann.phase == .cron);
+    assert(!ann.has_body);
+    try w.print(", \"every_ms\": {d}", .{ann.every_ms.?});
 }
 
 fn emit_server_param(w: anytype, param: ServerParam) !void {
@@ -4267,8 +4665,8 @@ fn emit_project_zig(
         \\//
         \\// This project as its server is compiled with it: operations,
         \\// statuses, routes, the queries the server runs itself, the
-        \\// workers' timeouts, and the native handlers. The framework
-        \\// supplies the table types.
+        \\// workers' timeouts, the crons' intervals, and the native
+        \\// handlers. The framework supplies the table types.
         \\
         \\const std = @import("std");
         \\
@@ -4293,6 +4691,8 @@ fn emit_project_zig(
     try emit_prefetch_section(w, annotations, registry);
     try w.writeAll("\n");
     try emit_worker_timeouts_section(w, annotations, registry);
+    try w.writeAll("\n");
+    try emit_cron_intervals_section(w, annotations, registry);
     try w.writeAll("\n");
     const out_dir = std.fs.path.dirname(out_path) orelse ".";
     try emit_handler_imports(
@@ -4346,6 +4746,48 @@ pub fn emit_worker_timeouts_section(
         } else unreachable; // `registry_derive_mutations` found it.
         const default = if (worker.timeout_ms == null) " (the default)" else "";
         try w.print("    {d}, // .{s}{s}\n", .{ worker_timeout_ms(worker), entry.name, default });
+    }
+    assert(registry_next == registry.len);
+    try w.writeAll("};\n");
+}
+
+/// Each cron's interval, in milliseconds: its `// every` directive's.
+/// One entry per operation value, as the worker timeouts; null for an
+/// operation that is not a cron, or a value no operation has. The table
+/// is the one statement of which operations are crons: the server's
+/// build derives its schedule from it (`src/app.zig`).
+pub fn emit_cron_intervals_section(
+    w: anytype,
+    annotations: []const Annotation,
+    registry: []const OperationEntry,
+) !void {
+    assert(registry.len > 0);
+    const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+
+    try w.writeAll(
+        \\/// Each cron's interval in milliseconds: its `// every` directive's,
+        \\/// from the end of one run to the start of the next. Indexed by
+        \\/// operation value. Null: not a cron.
+        \\
+    );
+    try w.print("pub const cron_intervals_ms = [{d}]?u32{{\n", .{value_count});
+    var registry_next: usize = 0;
+    for (0..value_count) |value| {
+        // Sorted by value, no value twice (`registry_parse`).
+        if (registry[registry_next].value != value) {
+            try w.print("    null, // unused value {d}\n", .{value});
+            continue;
+        }
+        const entry = registry[registry_next];
+        registry_next += 1;
+        const cron: Annotation = for (annotations) |ann| {
+            if (ann.phase == .cron and std.mem.eql(u8, ann.operation, entry.name)) break ann;
+        } else {
+            try w.print("    null, // not a cron: .{s}\n", .{entry.name});
+            continue;
+        };
+        assert(!entry.worker); // `cron_check` refused a [worker] on a cron.
+        try w.print("    {d}, // .{s}\n", .{ cron.every_ms.?, entry.name });
     }
     assert(registry_next == registry.len);
     try w.writeAll("};\n");
