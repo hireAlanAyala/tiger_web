@@ -1352,8 +1352,12 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
         .rerouted => .rerouted,
         .unreadable => unreachable,
     };
+    // The server's clock, which only its tick moves: a poll reads it
+    // and does not change it.
+    const server_now_ms = env.server.state_machine.now_ms;
     result_write(env, call, @intFromEnum(flag_value), data);
     env.server.poll();
+    assert(env.server.state_machine.now_ms == server_now_ms);
     const killed = kills_take(env);
 
     // Taken: the slot's CALL is over, or the slot has the next one.
@@ -1363,10 +1367,15 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
 
     const after = snapshot(env);
     const entry = entry_appended(env, before, after);
-    // The entry is the operation's, stamped with its time: in seconds,
-    // the log's unit.
+    // An entry is stamped in seconds, the log's unit. The operation's
+    // entry with the operation's time, which its CALL carried; a dead
+    // dispatch's, which the server writes on its own account
+    // (`worker_resolve_dead`), with the server's time, which may have
+    // moved past the operation's into the next second.
     if (entry) |bytes| {
-        assert(entry_header(bytes).timestamp == @divFloor(call.now_ms, std.time.ms_per_s));
+        const header = entry_header(bytes);
+        const stamped_ms = if (header.entry_flags == .dead_dispatch) server_now_ms else call.now_ms;
+        assert(header.timestamp == @divFloor(stamped_ms, std.time.ms_per_s));
     }
     if (answered.route != null) {
         route_checked(env, answered, before, after, entry);
