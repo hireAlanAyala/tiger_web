@@ -85,8 +85,11 @@ const Harness = struct {
     fn on_stream_sent(context: *anyopaque, conn: *Connection) void {
         const h: *Harness = @ptrCast(@alignCast(context));
         assert(conn == &h.conn);
-        assert(conn.state == .streaming);
-        assert(!conn.stream_sending());
+        switch (conn.state) {
+            .streaming => assert(!conn.stream_sending()),
+            .refusing => assert(conn.send_len == 0),
+            else => unreachable,
+        }
         h.sent += 1;
     }
 
@@ -436,20 +439,94 @@ test "stream: bytes after the opening request end the stream before anything is 
     try std.testing.expectEqual(@as(usize, 0), h.received().len);
 }
 
-test "stream: a refusal is the headers and a retry, then the end, without the last chunk" {
+/// Refuse the request with a retry of `retry_ms`, and tick until the
+/// refusal is sent: held, its receive armed, nothing more to send.
+fn refuse_sent(h: *Harness, retry_ms: u32, cookie: ?[]const u8) !void {
+    try h.request();
+    h.sent = 0;
+    h.closed = 0;
+    h.conn.stream_refuse(retry_ms, cookie);
+    try std.testing.expectEqual(.refusing, h.conn.state);
+    for (0..ticks_max) |_| {
+        if (h.sent == 1) break;
+        h.tick();
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.refusing, h.conn.state);
+    try std.testing.expectEqual(.recv, h.conn.recv_completion.operation);
+    try std.testing.expectEqual(.none, h.conn.send_completion.operation);
+}
+
+test "stream: a refusal is the headers and a retry, held until ended, without the last chunk" {
     const h = try Harness.create(seed_testing());
     defer h.destroy();
 
-    try h.request();
-    h.closed = 0;
     const cookie = "Set-Cookie: tiger_id=abc; Path=/; HttpOnly\r\n";
-    h.conn.stream_refuse(5_250, cookie);
+    try refuse_sent(h, 5_250, cookie);
+    // Held: ticks pass, and it is neither ended nor sent anything more.
+    const sent_len = h.received().len;
+    for (0..100) |_| h.tick();
+    try std.testing.expectEqual(.refusing, h.conn.state);
+    try std.testing.expect(!h.io.clients[client].server_closed);
+    try std.testing.expectEqual(sent_len, h.received().len);
+    try std.testing.expectEqual(@as(u32, 1), h.sent);
+
+    h.conn.refusal_end();
     try h.tick_until_free();
-    try std.testing.expectEqual(@as(u32, 0), h.sent);
     const received = h.received();
     const headers = sse.stream_status_and_headers ++ cookie ++ "\r\n";
     try std.testing.expect(std.mem.startsWith(u8, received, headers));
     try expect_one_chunk(received[headers.len..], "retry: 5250\n\n");
+}
+
+test "stream: a refusal held is ended at once by a client that leaves or sends a byte" {
+    var prng = PRNG.from_seed_testing();
+    const h = try Harness.create(prng.int(u64));
+    defer h.destroy();
+
+    for (0..2) |round| {
+        try refuse_sent(h, 5_000, null);
+        const mark = marks.check("refusal: ended by the client");
+        switch (round) {
+            0 => h.io.disconnect_client(client),
+            1 => h.io.inject_bytes(client, "G"),
+            else => unreachable,
+        }
+        try h.tick_until_free();
+        try mark.expect_hit();
+        try expect_one_chunk(h.received()[stream_headers.len..], "retry: 5000\n\n");
+    }
+}
+
+test "stream: a refusal whose client sent bytes after its request ends before anything is sent" {
+    // Seeds in turn until one reads the request and the byte after it
+    // together: a ready connection reads nothing more.
+    var prng = PRNG.from_seed_testing();
+    for (0..100) |_| {
+        const h = try Harness.create(prng.int(u64));
+        defer h.destroy();
+
+        h.io.connect_client(client, listen_fd);
+        h.fd = h.io.try_accept(listen_fd).?;
+        h.conn.on_accept(h.fd);
+        h.io.inject_bytes(client, "GET /live HTTP/1.1\r\nDatastar-Request: true\r\n\r\nG");
+        for (0..ticks_max) |_| {
+            h.tick();
+            if (h.conn.state == .ready) break;
+        } else return error.TestUnexpectedResult;
+        if (h.conn.recv_pos == h.conn.request_consumed) continue;
+        h.conn.is_datastar_request = true;
+        h.conn.identity = .{ .visitor = 7, .user = 0, .is_new_visitor = false };
+        h.closed = 0;
+
+        const mark = marks.check("refusal: bytes after its request");
+        h.conn.stream_refuse(5_000, null);
+        try mark.expect_hit();
+        try h.tick_until_free();
+        try std.testing.expectEqual(@as(u32, 0), h.sent);
+        try std.testing.expectEqual(@as(usize, 0), h.received().len);
+        return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "stream: a connection is used again after a stream, and no completion of it comes back" {

@@ -98,8 +98,9 @@ killed, the time limit passed, the page does not fit) sends nothing.
 The stream stays due and is tried again after 1 s, doubling to 30 s. A
 first render that fails (the same causes, or no sidecar ready) ends
 its stream, and the request is answered as a refusal is: the stream's
-headers, one `retry: N` chunk, the connection ended without the
-terminating chunk (`stream_first_render_failed` in `server.zig`). So is
+headers, one `retry: N` chunk, the connection held and then ended
+without the terminating chunk (`stream_first_render_failed` in
+`server.zig`). So is
 a request whose stream the server ended before its first page was sent.
 N is the retry a refusal would be told at that moment
 (`Streams.retry_now`), but it is not counted as a refusal: a failing
@@ -126,16 +127,27 @@ the SDK applies to any page is a violation.
 connections to a host, and two are left for the page's own requests. A
 stream request with no place is refused before any handler runs and
 before any CALL: the stream's headers, one chunk with `retry: N`, and
-the connection closed without the terminating chunk, so the browser
-asks again after N ms. No page is rendered; the browser already has
+the connection held open for 200 ms, then ended without the
+terminating chunk, so the browser asks again after N ms. No page is rendered; the browser already has
 it. N is 50 ms for each refusal in the last 5 s (counted in 500 ms
 buckets, so up to 0.5 s more), at least 5 s and at most 60 s, moved up
-to 20% either way at random. Measured in Chromium, the retry is not
-applied: the connection ends in the same moment as the chunk, the
-browser reports a network error before Datastar reads the chunk, and
-Datastar asks again after its own interval, 1 s (Evidence). Since each
-such answer is a 200, Datastar starts its count of failures again, so
-it never gives up.
+to 20% either way at random. Each such answer is a 200, so Datastar
+starts its count of failures again: a browser being refused never
+gives up.
+
+**The hold** (`constants.live_refusal_hold_ms`, a connection state of
+its own, `.refusing`). Ended in the same moment as the chunk, the
+connection's end reaches the browser with it, and its fetch reports a
+network error before Datastar's reader is given the chunk: the retry
+is never read, and Datastar asks again after its own 1 s (Evidence).
+So a refused connection is held after its answer is sent, its receive
+armed as a stream's (a client that leaves or sends a byte ends it at
+once), nothing more sent, and holds no place. Held refusals are a list
+in the order they were sent, all held as long, so the tick looks only
+at its head (`ServerStreams.periodic`). 200 ms is two hundred times the
+measured edge. Each refusal holds one connection for it: the 64 beyond
+the streams' are used up past 320 refusals a second, and then accepts
+wait, as for any full server.
 
 **Lifetime.** A stream ends after 10 minutes, moved up to 20% either
 way at random, without the terminating chunk, so the browser opens it
@@ -218,8 +230,8 @@ from TigerBeetle's principles, changed it before it was built:
 - **A clean end when no place is free.** Measured: a stream that ends
   with the terminating chunk is finished for Datastar, which never asks
   again, and the page stays stale until reloaded. A refusal ends as an
-  error, so the browser asks again: after the retry it was told, as
-  designed; after Datastar's own second, as measured (Places).
+  error, after a hold long enough for the browser to read the retry
+  ("The hold"), so the browser asks again after the retry it was told.
 
 ## What it does not cover
 
@@ -259,8 +271,8 @@ Datastar 1.0.0-RC.7):
   error, and Datastar retries after 1, 2 and 4 s.
 - A stream that ends cleanly is not reconnected.
 - A `retry:` field is obeyed, with `retry: 'always'` and a response
-  that ends cleanly. With the default options and an abrupt end, see
-  "A first render that fails" below.
+  that ends cleanly. With the default options and an abrupt end, only
+  if the end comes after the chunk is read ("The hold", below).
 - Patching the element that opened the stream is safe when its
   `data-init` text is unchanged and the mode is not replace. Otherwise
   the stream is opened again on every patch: about 5,000 requests in
@@ -290,10 +302,8 @@ the real sidecar, its page carrying the guide's two notes
   headers and a retry chunk; no failure notice was added to the page.
   The page became live by itself about a second after the sidecar was
   back, and a later write reached it.
-- The retry told (4.4 to 5.8 s) was not applied: Datastar reported a
-  network error and asked again every second. A server that sent the
-  same bytes and closed 200 ms later had its `retry: 4000` applied; one
-  that closed at once did not. A refusal for no place ends the same way.
+- Before the hold, the retry told (4.4 to 5.8 s) was not applied:
+  Datastar reported a network error and asked again every second.
 - The "reconnecting" note appeared 2.0 s after the first `retrying`
   event, and was hidden when the next page arrived. After a sign-out
   ended the stream, the page came back in 1.0 s and the note never
@@ -301,6 +311,33 @@ the real sidecar, its page carrying the guide's two notes
 - With the server killed for good, `retries-failed` came 151 s after
   the first failure, on the tenth attempt, and the "stopped updating"
   note appeared.
+
+**The hold.** Why an end at once loses the retry: a page's own reader
+of the same response (`fetch`, `getReader`) got `TypeError: network
+error` from its first `read()` when the server closed at once, and the
+chunk `retry: 1500\n\n` then the error when it closed 200 ms later.
+Datastar 1.0.0-RC.7 reads the body with that reader (`cn`), applies a
+`retry` line as soon as the line ends, before any blank line (`un`,
+`case "retry"`, setting the interval `ie=d=$`), and on an error waits
+`d` (`setTimeout(g, N)`, `N = a?.(E) || d`); a 200 resets its count of
+failures and its wait to `ie` (`se=0, d=ie`). Our chunk is
+`d\r\nretry: N\n\n\r\n`, a whole line. Measured with a test server,
+25 attempts each, one Chromium per delay:
+
+| Close after the chunk | Retry applied |
+|---|---|
+| at once | 0 of 25 |
+| 1, 2, 5, 10, 20 ms | 25 of 25 each |
+| 50, 100, 200, 500 ms | 25 of 25 each |
+
+A retry of 20,000 ms was waited in full, three times. With the hold,
+the example in Chromium: a visitor's fifth stream was refused five
+times in a row, each next attempt the told N later plus about 207 ms
+(the hold and the request), N from 4,280 to 5,840 ms; when one of the
+four streams closed, the page was live at its next attempt. With the
+sidecar held down, four answers "first page not given" were waited the
+same way, and the page was live once the sidecar was back, with no
+failure notice.
 
 **Real sockets** (tests in `src/framework/io.zig`): after a shutdown a
 pending receive returns 0 and a pending send fails; a close with a
@@ -363,4 +400,4 @@ never reached a stream. The statement is now reset when the query ends
 Each is in `docs/plans/todo.md`: per-row invalidation; revocation of a
 copied cookie; a deadline for one event sent to a reader that trickles;
 removing the render from worker completions; live operations with a
-Zig handler; a retry the browser applies.
+Zig handler.

@@ -49,10 +49,19 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             /// buffer, untouched, for the stream's whole life: the
             /// server dispatches it again for each re-render.
             streaming,
-            /// A stream that ended, from either side: its socket is
-            /// shut down, and the kernel still owns a completion of it,
-            /// its receive, its send or both. Freed (`do_close`) when
-            /// the last comes back.
+            /// A stream request refused (`stream_refuse`): its answer,
+            /// the stream's headers and one `retry` chunk, is being
+            /// sent or was sent, and the connection is held open until
+            /// the server ends it (`refusal_end`), so that the browser
+            /// reads the chunk before it sees the end. Its receive is
+            /// armed as a stream's: a client that leaves or sends a byte
+            /// ends it at once. It is not a stream: it holds no place,
+            /// and nothing more is sent on it. Ours, not TigerBeetle's.
+            refusing,
+            /// A stream or a refusal that ended, from either side: its
+            /// socket is shut down, and the kernel still owns a
+            /// completion of it, its receive, its send or both. Freed
+            /// (`do_close`) when the last comes back.
             closing,
         };
 
@@ -232,7 +241,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.send_pos <= conn.send_len);
                     assert(conn.recv_completion.operation == .none);
                 },
-                .streaming => conn.invariants_streaming(),
+                .streaming, .refusing => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
                     // Else it would be free (`close_join`).
@@ -242,8 +251,10 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             }
         }
 
+        /// A stream's and a refusal's: both keep their request, arm a
+        /// receive and send from the connection's own buffer.
         fn invariants_streaming(conn: *const Connection) void {
-            assert(conn.state == .streaming);
+            assert(conn.state == .streaming or conn.state == .refusing);
             assert(conn.fd > 0);
             assert(conn.is_datastar_request);
             assert(conn.identity != null);
@@ -253,8 +264,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             // The receive is armed for the stream's whole life: what it
             // completes with ends the stream.
             assert(conn.recv_completion.operation == .recv);
+            assert(conn.send_buf_large == null);
             assert(conn.send_start + conn.send_len <= conn.send_buf.len);
-            if (conn.stream_sending()) {
+            if (conn.send_len > 0) {
                 assert(conn.send_pos < conn.send_len);
             } else {
                 assert(conn.send_len == 0);
@@ -280,6 +292,13 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .streaming => {
                     log.mark.debug(
                         "stream: ended by the client fd={d} result={d}",
+                        .{ conn.fd, result },
+                    );
+                    conn.terminate();
+                },
+                .refusing => {
+                    log.mark.debug(
+                        "refusal: ended by the client fd={d} result={d}",
                         .{ conn.fd, result },
                     );
                     conn.terminate();
@@ -394,7 +413,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// TB pattern: try synchronous send first (fast-path), only
         /// fall back to async if the socket would block.
         pub fn submit_send(conn: *Connection) void {
-            assert(conn.state == .sending or conn.state == .streaming);
+            assert(conn.state == .sending or conn.state == .streaming or
+                conn.state == .refusing);
             assert(conn.send_pos < conn.send_len);
             assert(conn.send_completion.operation == .none);
 
@@ -427,8 +447,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.send_completion.operation == .none);
             switch (conn.state) {
                 .sending => conn.send_complete(),
-                .streaming => {
-                    // No send in progress: the next may start.
+                // No send in progress: a stream's next may start; a
+                // refusal's hold begins.
+                .streaming, .refusing => {
                     conn.send_start = 0;
                     conn.send_len = 0;
                     conn.send_pos = 0;
@@ -493,7 +514,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             defer if (constants.verify) conn.invariants();
 
             switch (conn.state) {
-                .sending, .streaming => {},
+                .sending, .streaming, .refusing => {},
                 // The stream ended while its send was in flight: the
                 // shutdown made the kernel give it back, sent or not.
                 .closing => {
@@ -508,7 +529,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 log.mark.debug("send: error fd={d} result={d}", .{ conn.fd, result });
                 switch (conn.state) {
                     .sending => conn.do_close(),
-                    .streaming => conn.terminate(),
+                    .streaming, .refusing => conn.terminate(),
                     else => unreachable,
                 }
                 return;
@@ -615,11 +636,13 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         }
 
         /// Refuse the ready stream request, for no place or because its
-        /// first page could not be given: a stream's headers, one chunk
-        /// with the SSE retry of `retry_ms`, then the connection ended
-        /// without the terminating chunk, so that the browser asks again
-        /// after the retry. No stream is opened: the connection closes
-        /// once the refusal is sent, whatever the request asked for.
+        /// first page could not be given: a stream's headers and one
+        /// chunk with the SSE retry of `retry_ms`, then `.refusing`
+        /// until the server ends it (`refusal_end`) without the
+        /// terminating chunk, so that the browser asks again after the
+        /// retry. `on_stream_sent_fn` says when the answer is sent, the
+        /// hold's start. No stream is opened. A request that came with
+        /// bytes after it is ended at once, as a stream's is.
         pub fn stream_refuse(
             conn: *Connection,
             retry_ms: u32,
@@ -627,11 +650,42 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         ) void {
             assert(conn.state == .ready);
             assert(conn.is_datastar_request);
+            assert(conn.identity != null);
             assert(conn.send_buf_large == null);
+            assert(conn.request_consumed > 0);
+            assert(conn.request_consumed <= conn.recv_pos);
             assert(retry_ms > 0);
             const encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
             conn.keep_alive = false;
-            conn.set_response(encoded.offset, encoded.len);
+            conn.state = .refusing;
+            conn.send_start = 0;
+            conn.send_len = 0;
+            conn.send_pos = 0;
+            if (conn.recv_pos > conn.request_consumed) {
+                log.mark.debug("refusal: bytes after its request fd={d}", .{conn.fd});
+                conn.terminate();
+                return;
+            }
+            // Armed before the send starts, as a stream's.
+            conn.io.recv(
+                conn.fd,
+                &conn.stream_recv_buf,
+                &conn.recv_completion,
+                @ptrCast(conn),
+                recv_callback,
+            );
+            conn.stream_send(encoded);
+        }
+
+        /// End the held refusal: its answer is sent and its hold is
+        /// over. Without the terminating chunk, so the browser asks
+        /// again after the retry it read. `on_close_fn` says when the
+        /// connection is free.
+        pub fn refusal_end(conn: *Connection) void {
+            assert(conn.state == .refusing);
+            assert(conn.send_len == 0);
+            log.debug("refusal: held its time fd={d}", .{conn.fd});
+            conn.terminate();
         }
 
         /// Whether a send of the stream is in progress.
@@ -641,7 +695,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         }
 
         fn stream_send(conn: *Connection, encoded: sse.StreamBytes) void {
-            assert(conn.state == .streaming);
+            assert(conn.state == .streaming or conn.state == .refusing);
             assert(conn.send_len == 0);
             assert(encoded.len > 0);
             assert(encoded.offset + encoded.len <= conn.send_buf.len);
@@ -670,7 +724,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// TigerBeetle's message bus (`terminate`, `terminate_join`,
         /// `terminate_close`); `SimIO` models the kernel's side.
         fn terminate(conn: *Connection) void {
-            assert(conn.state == .streaming);
+            assert(conn.state == .streaming or conn.state == .refusing);
             conn.io.shutdown(conn.fd, .both);
             conn.state = .closing;
             conn.close_join();

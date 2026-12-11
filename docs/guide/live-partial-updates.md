@@ -102,7 +102,7 @@ table it reads.
 
 | Limit | What happens past it |
 |---|---|
-| 64 streams open on a server | The page keeps what it has and is told to ask again after 4 to 72 seconds: longer the more requests are being refused. Chromium, measured, asks again every second instead (the retry is lost when the connection ends). No handler runs for a refused request |
+| 64 streams open on a server | The page keeps what it has and asks again after 4 to 72 seconds: longer the more requests are being refused (measured in Chromium: each attempt came the told time later). It never gives up while refused. No handler runs for a refused request |
 | 4 streams for one browser | The same: a fifth tab's page is not updated until another closes, or until the server rotates its streams |
 | One send every 500 ms for a page | Changes within that time arrive together, as one update |
 | The page's size: 65,095 bytes for a page of one line; each line break costs 15 bytes more | When the stream is first opened, the browser is told to ask again, as for a refused request, and keeps asking: the page shows no notice and is not updated while its page is too long. Later, the update is not sent; the server tries again after 1 second, then 2, 4, up to 30 |

@@ -406,10 +406,12 @@ pub fn encode_stream_heartbeat(buf: []u8) StreamBytes {
     return .{ .offset = 0, .len = @intCast(write_parts(buf, &parts)) };
 }
 
-/// A stream refused for no place: a stream's headers, then one chunk
-/// holding an SSE `retry` field of `retry_ms`, which Datastar waits
-/// before it asks again. The connection is then ended (no terminating
-/// chunk: the browser asks again only after an error).
+/// A stream refused (no place, or its first page not given): a
+/// stream's headers, then one chunk holding an SSE `retry` field of
+/// `retry_ms`, a whole line, which Datastar applies as soon as it reads
+/// it and waits before it asks again. The connection is then held and
+/// ended (`Connection.refusing`): no terminating chunk, since the
+/// browser asks again only after an error.
 pub fn encode_stream_refusal(
     buf: []u8,
     set_cookie_header: ?[]const u8,

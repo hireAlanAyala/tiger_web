@@ -1898,10 +1898,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Callback: a stream's send ended.
+        /// Also a refusal's answer sent: its hold begins.
         fn on_connection_stream_sent(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
-            assert(conn.state == .streaming);
-            server.live.sent(server.connections, conn, server.tick_count);
+            switch (conn.state) {
+                .streaming => server.live.sent(server.connections, conn, server.tick_count),
+                .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
+                .free, .receiving, .ready, .sending, .closing => unreachable,
+            }
         }
 
         // =============================================================
@@ -1959,12 +1963,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 retry_ms,
             });
             server.tracer.count(.streams_first_render_failed, 1);
+            server.live.place_release_unrendered(server.connections, conn, server.tick_count);
             server.stream_retry_respond(conn, retry_ms);
         }
 
         /// Answer the ready stream request with a stream's headers and
-        /// one `retry` of `retry_ms`, then end the connection
-        /// (`Connection.stream_refuse`), with a new visitor's cookie.
+        /// one `retry` of `retry_ms`, with a new visitor's cookie, and
+        /// hold the connection until `ServerStreams.periodic` ends it
+        /// (`Connection.stream_refuse`, `constants.live_refusal_hold_ms`).
         fn stream_retry_respond(server: *Server, conn: *Connection, retry_ms: u32) void {
             assert(conn.state == .ready);
             assert(retry_ms > 0);
@@ -4372,7 +4378,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
                     .sending => connections_sending += 1,
-                    .streaming, .closing, .free => {},
+                    .streaming, .refusing, .closing, .free => {},
                 }
             }
             // Pair: the sum of by-state counters equals the total active count.

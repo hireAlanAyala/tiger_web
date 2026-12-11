@@ -328,6 +328,113 @@ test "streams: a visitor's fifth is refused with a retry, before any CALL" {
     try std.testing.expectEqual(@as(u32, 5), streams_open(&h));
 }
 
+fn holds_count(h: *const TestHarness) u32 {
+    return h.server.live.holds_count;
+}
+
+/// Open the visitor's four streams, then connect `client` and ask for a
+/// fifth: tick until its refusal is all received, and it is held.
+fn refusal_held(h: *TestHarness, client: usize) !void {
+    for (0..constants.live_streams_per_visitor_max) |index| {
+        try stream_open(h, client_first + index, order_path);
+    }
+    try client_connect(h, client);
+    h.io.inject_get_datastar(client, order_path);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (std.mem.endsWith(u8, received(h, client), "\n\n\r\n")) break;
+    } else return error.TestUnexpectedResult;
+    const conn = connection_of(h, client).?;
+    try std.testing.expectEqual(.refusing, conn.state);
+    try std.testing.expectEqual(@as(u32, 1), holds_count(h));
+    // Not a stream: it holds no place.
+    try std.testing.expectEqual(.none, h.server.live.place_of(h.server.connections, conn));
+    try std.testing.expectEqual(
+        @as(u32, constants.live_streams_per_visitor_max),
+        streams_open(h),
+    );
+}
+
+test "streams: a refusal is held for its time once sent, then ended without the last chunk" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    const refused = client_first + constants.live_streams_per_visitor_max;
+    try refusal_held(&h, refused);
+    var ticks: u32 = 0;
+    while (!h.io.clients[refused].server_closed) : (ticks += 1) {
+        if (ticks > constants.live_refusal_hold_ticks + 2) return error.TestUnexpectedResult;
+        h.tick_all();
+    }
+    try std.testing.expect(ticks + 1 >= constants.live_refusal_hold_ticks);
+    try wait_closed(&h, refused, true);
+    _ = try refusal_retry(&h, refused);
+    try std.testing.expectEqual(@as(u32, 0), holds_count(&h));
+}
+
+test "streams: a client that leaves during its refusal's hold frees its connection at once" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    const refused = client_first + constants.live_streams_per_visitor_max;
+    try refusal_held(&h, refused);
+    const mark = marks.check("refusal: ended by the client");
+    h.io.disconnect_client(refused);
+    var ticks: u32 = 0;
+    while (connection_of(&h, refused) != null) : (ticks += 1) {
+        if (ticks >= constants.live_refusal_hold_ticks / 2) return error.TestUnexpectedResult;
+        h.tick_all();
+    }
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 0), holds_count(&h));
+    // The hold it left ends nothing later.
+    for (0..constants.live_refusal_hold_ticks + 2) |_| h.tick_all();
+    try std.testing.expectEqual(
+        @as(u32, constants.live_streams_per_visitor_max),
+        streams_open(&h),
+    );
+}
+
+test "streams: refusals held fill every connection; the next connection waits to be accepted" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    for (0..constants.live_streams_per_visitor_max) |index| {
+        try stream_open(&h, client_first + index, order_path);
+    }
+    const refused_first = client_first + constants.live_streams_per_visitor_max;
+    const refused_count = constants.connections_max - constants.live_streams_per_visitor_max;
+    const waiting = refused_first + refused_count;
+    comptime assert(waiting < SimIO.max_clients);
+    for (refused_first..waiting + 1) |client| {
+        h.io.connect_client(client, TestHarness.http_listen_fd);
+        h.io.inject_get_datastar(client, order_path);
+    }
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (holds_count(&h) == refused_count) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(constants.connections_max, h.server.connections_used);
+    try std.testing.expect(!h.io.clients[waiting].accepted);
+    try std.testing.expectEqual(
+        @as(u32, constants.live_streams_per_visitor_max),
+        streams_open(&h),
+    );
+    // Their holds end, and the one waiting is accepted, and refused too.
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (h.io.clients[waiting].server_closed and holds_count(&h) == 0) break;
+    } else return error.TestUnexpectedResult;
+    for (refused_first..waiting + 1) |client| _ = try refusal_retry(&h, client);
+    try std.testing.expectEqual(@as(u64, refused_count + 1), streams_refused(&h));
+}
+
 test "streams: the 65th is refused, and a place freed is taken again" {
     var h: TestHarness = undefined;
     try h.init();
@@ -369,7 +476,7 @@ test "streams: the refusal's retry grows with the refusals of the last seconds" 
         try stream_open(&h, client_first + index, order_path);
     }
     const flood_first = client_first + constants.live_streams_per_visitor_max;
-    const flood_count = SimIO.max_clients - flood_first;
+    const flood_count: u32 = SimIO.max_clients - flood_first;
     var retry_first: ?u32 = null;
     // About 200 refusals within a second.
     for (0..3) |_| {

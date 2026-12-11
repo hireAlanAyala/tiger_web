@@ -14,8 +14,12 @@
 //! - `sent`: a stream's send ended (`on_stream_sent_fn`).
 //! - `connection_closed`: a connection is free (`on_close_fn`).
 //! - `visitor_end`: a session change committed for a visitor.
-//! - `periodic`: every tick, heartbeats, and the streams that have
-//!   lived their time.
+//! - `periodic`: every tick, heartbeats, the streams that have lived
+//!   their time, and the refusals held their time.
+//! - `refusal_sent`: a refused request's answer is sent; its hold
+//!   begins (`constants.live_refusal_hold_ms`).
+//! - `place_release_unrendered`: a request that took a place is
+//!   refused before its first render started.
 //!
 //! What a connection holds is its `Place`, kept here by the
 //! connection's index in the server's pool: the one record of which
@@ -44,6 +48,16 @@ pub fn ServerStreamsType(comptime Connection: type) type {
         /// What each connection holds, by its index in the server's
         /// pool (`Server.connections`).
         places: [connections_max]Place,
+        /// The refusals held open (`Connection.State.refusing`), by
+        /// connection index, in the order their answers were sent: a
+        /// list linked both ways, so that a client that leaves during
+        /// its hold is taken out at once, and every hold lasts the same
+        /// time, so the oldest ends first and `periodic` looks only at
+        /// the head. Ours, not TigerBeetle's.
+        holds: [connections_max]Hold,
+        hold_head: ?u8,
+        hold_tail: ?u8,
+        holds_count: u32,
 
         pub const Place = union(enum) {
             none,
@@ -56,9 +70,103 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             ended,
         };
 
+        pub const Hold = struct {
+            held: bool,
+            /// The tick its answer was sent.
+            sent: u32,
+            prev: ?u8,
+            next: ?u8,
+        };
+
+        const hold_free: Hold = .{ .held = false, .sent = 0, .prev = null, .next = null };
+
         pub fn init(server_streams: *ServerStreams, tick: u32) void {
             server_streams.streams.init(tick);
             server_streams.places = .{Place.none} ** connections_max;
+            server_streams.holds = .{hold_free} ** connections_max;
+            server_streams.hold_head = null;
+            server_streams.hold_tail = null;
+            server_streams.holds_count = 0;
+        }
+
+        /// The refused request on `conn` was told to ask again before
+        /// its stream's first render started: no sidecar was ready, or
+        /// no slot. The stream it opened is over now, so that a refusal
+        /// never holds a place. One whose render is in flight lets go
+        /// of it when that render ends (`first_render_end`).
+        pub fn place_release_unrendered(
+            server_streams: *ServerStreams,
+            connections: []const Connection,
+            conn: *const Connection,
+            tick: u32,
+        ) void {
+            const place = &server_streams.places[index(connections, conn)];
+            switch (place.*) {
+                .none, .ended => {},
+                .held => |stream| {
+                    const entry = &server_streams.streams.entries[stream];
+                    assert(!entry.rendered);
+                    if (entry.rendering) return;
+                    server_streams.streams.close(stream, tick);
+                    place.* = .none;
+                },
+            }
+        }
+
+        /// The refusal on `conn` is sent: its hold begins, last in line.
+        pub fn refusal_sent(
+            server_streams: *ServerStreams,
+            connections: []const Connection,
+            conn: *const Connection,
+            tick: u32,
+        ) void {
+            assert(conn.state == .refusing);
+            const connection_index: u8 = @intCast(index(connections, conn));
+            const hold = &server_streams.holds[connection_index];
+            assert(!hold.held);
+            // Pair: a refusal holds no place, but for a first render
+            // in flight, whose end lets go of it in the same call
+            // (`Server.cancel_slot` answers, then resets the slot).
+            switch (server_streams.places[connection_index]) {
+                .none, .ended => {},
+                .held => |stream| assert(server_streams.streams.entries[stream].rendering),
+            }
+            hold.* = .{
+                .held = true,
+                .sent = tick,
+                .prev = server_streams.hold_tail,
+                .next = null,
+            };
+            if (server_streams.hold_tail) |tail| {
+                assert(server_streams.holds[tail].next == null);
+                server_streams.holds[tail].next = connection_index;
+            } else {
+                assert(server_streams.hold_head == null);
+                server_streams.hold_head = connection_index;
+            }
+            server_streams.hold_tail = connection_index;
+            server_streams.holds_count += 1;
+            assert(server_streams.holds_count <= connections_max);
+        }
+
+        fn hold_unlink(server_streams: *ServerStreams, connection_index: u8) void {
+            const hold = &server_streams.holds[connection_index];
+            assert(hold.held);
+            assert(server_streams.holds_count > 0);
+            if (hold.prev) |prev| {
+                server_streams.holds[prev].next = hold.next;
+            } else {
+                assert(server_streams.hold_head.? == connection_index);
+                server_streams.hold_head = hold.next;
+            }
+            if (hold.next) |next| {
+                server_streams.holds[next].prev = hold.prev;
+            } else {
+                assert(server_streams.hold_tail.? == connection_index);
+                server_streams.hold_tail = hold.prev;
+            }
+            hold.* = hold_free;
+            server_streams.holds_count -= 1;
         }
 
         /// A place for the ready stream request on `conn`, or the retry
@@ -225,7 +333,8 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             tick: u32,
         ) void {
             assert(conn.state == .free);
-            const place = &server_streams.places[index(connections, conn)];
+            const connection_index: u8 = @intCast(index(connections, conn));
+            const place = &server_streams.places[connection_index];
             switch (place.*) {
                 .none, .ended => {},
                 .held => |stream| {
@@ -234,6 +343,10 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                 },
             }
             place.* = .none;
+            // A client that left during its refusal's hold.
+            if (server_streams.holds[connection_index].held) {
+                server_streams.hold_unlink(connection_index);
+            }
         }
 
         /// End `stream` from the server's side: in the bookkeeping now,
@@ -259,7 +372,8 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                 },
                 .closing => place.* = .none,
                 .ready, .sending => place.* = .ended,
-                .free, .receiving => unreachable,
+                // A refusal holds no place (`place_release_unrendered`).
+                .free, .receiving, .refusing => unreachable,
             }
         }
 
@@ -307,7 +421,26 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                         server_streams.streams.close(stream, tick_now);
                         server_streams.places[connection_index] = .none;
                     },
-                    .free, .receiving, .ready, .sending => unreachable,
+                    .free, .receiving, .ready, .sending, .refusing => unreachable,
+                }
+            } else unreachable;
+            // The refusals held their time, oldest first: every hold is
+            // as long, so the first not over ends the pass.
+            for (0..connections_max + 1) |_| {
+                const head = server_streams.hold_head orelse break;
+                const elapsed = tick_now -% server_streams.holds[head].sent;
+                // Ticks only move on, and a hold is ended within a tick
+                // of its time.
+                assert(elapsed < 1 << 31);
+                if (elapsed < constants.live_refusal_hold_ticks) break;
+                server_streams.hold_unlink(head);
+                const conn = &connections[head];
+                // A client that left is not free yet: its connection
+                // waits for the kernel's completions, and is over.
+                switch (conn.state) {
+                    .refusing => conn.refusal_end(),
+                    .closing => {},
+                    .free, .receiving, .ready, .sending, .streaming => unreachable,
                 }
             } else unreachable;
         }
@@ -343,10 +476,15 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                         assert(entry.state == .open);
                         assert(conn.state != .free);
                         assert(conn.state != .receiving);
+                        // A refusal holds no place: one refused while
+                        // its first render ran lets go of it when that
+                        // render ends, in the same call.
+                        assert(conn.state != .refusing);
                         if (conn.state == .streaming) assert(entry.rendered);
                     },
                 }
             }
+            server_streams.invariants_holds(connections);
             for (&server_streams.streams.entries, holders) |*entry, count| {
                 switch (entry.state) {
                     .free => assert(count == 0),
@@ -354,6 +492,41 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                     // Its render runs on, for no connection.
                     .ending => assert(count == 0),
                 }
+            }
+        }
+
+        /// The held refusals: a list in the order their answers were
+        /// sent, each a refusing connection (or one its client ended,
+        /// waiting for the kernel), none held past its time and a tick.
+        /// Every refusing connection whose answer is sent is in it.
+        fn invariants_holds(
+            server_streams: *const ServerStreams,
+            connections: []const Connection,
+        ) void {
+            var count: u32 = 0;
+            var prev: ?u8 = null;
+            var cursor = server_streams.hold_head;
+            while (cursor) |connection_index| {
+                const hold = &server_streams.holds[connection_index];
+                cursor = hold.next;
+                assert(hold.held);
+                assert(hold.prev == prev);
+                if (prev) |before| assert(hold.sent -% server_streams.holds[before].sent < 1 << 31);
+                const conn = &connections[connection_index];
+                assert(conn.state == .refusing or conn.state == .closing);
+                if (conn.state == .refusing) assert(conn.send_len == 0);
+                prev = connection_index;
+                count += 1;
+                assert(count <= connections_max);
+            }
+            assert(server_streams.hold_tail == prev);
+            assert(count == server_streams.holds_count);
+            for (&server_streams.holds, connections) |*hold, *conn| {
+                if (hold.held) continue;
+                assert(hold.prev == null);
+                assert(hold.next == null);
+                // Not held: its answer is still being sent.
+                if (conn.state == .refusing) assert(conn.send_len > 0);
             }
         }
 

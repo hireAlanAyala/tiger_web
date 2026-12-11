@@ -39,10 +39,13 @@ pub const SimIO = struct {
     pub const clients_large = 8;
     /// Clients of small buffers, after the large: many connections at
     /// once that each send a short request and read little, for the
-    /// streams' places (`sim_sidecar_streams.zig`, 64 of them and more).
+    /// streams' places (`sim_sidecar_streams.zig`, 64 of them and more),
+    /// and every one of the server's connections held at once by
+    /// refusals, with one more that waits to be accepted (130 after the
+    /// first 8 cover the 128 connections and one).
     /// Small so that a harness, which holds its `SimIO` on the stack,
     /// stays small: a large client is about 400 KiB.
-    const clients_small = 72;
+    const clients_small = 130;
     pub const max_clients = clients_large + clients_small;
     pub const client_small_first = clients_large;
     const client_small_send_size = 4 * 1024;
