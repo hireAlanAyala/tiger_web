@@ -9,7 +9,9 @@
 #                                      that changes only documentation
 #
 # First, in either mode: no file that differs from HEAD is over tidy's
-# blob limit (256 KiB; tidy itself sees only committed history).
+# blob limit (256 KiB; tidy itself sees only committed history). Then,
+# when the build cache is over its bound (8 GiB) and nothing else is
+# using it, it is emptied (build_cache_trim, below).
 # The gates, in order (each a `./zig/zig` command):
 #   build ci -- smoke     CI's smoke job: fmt --check, check (the shop),
 #                         check (the TypeScript example's project), tidy,
@@ -106,13 +108,66 @@ if [ $oversized -ne 0 ]; then
     exit 1
 fi
 
+# The build cache is bounded: Zig never removes anything from it, and
+# every gates run after a change to the source adds to it. It reached
+# 75 GB in six days and filled the disk (2026-12-11). Measured that day:
+# a cold full run of the gates writes 1.5 GB (of which 0.4 GB is the
+# project test's own cache, bounded by itself in src/project_tests.zig),
+# and a rerun after a one-line change to the framework adds 1.0 GB. The
+# bound is about five cold runs: emptied every five or so changed runs,
+# never much past 8 GiB plus what one run adds. A cold run takes about
+# 20 s longer than a warm one (285 s against 265 s), so emptying is cheap.
+# The Zig global cache (~/.cache/zig) did not grow across those runs.
+#
+# Emptied only when nothing else can be using it. Zig does not survive
+# its cache being removed under a running build: a build that is
+# compiling hangs, spinning, and one whose output went but whose records
+# stayed fails every later build (docs/plans/todo.md, 2026-12-11). So
+# the gates never empty it while another gates run holds the lock below
+# (each holds it shared for its whole run; the gates' children do not
+# inherit it) or while any process of this tree's compiler, or one run
+# from the cache (a build runner, a test binary), is alive. Then the
+# trim is skipped and said so. Measuring costs little: du takes 0.3 s
+# on 226 GB in 300,000 files on the same drive. The cache may be a
+# symlink to another drive: its contents are removed, never the link.
+build_cache_size_max_kib=$((8 * 1024 * 1024))
+build_cache_trim() {
+    local cache zig_exe pid exe others
+    [ -d .zig-cache ] || return 0
+    cache=$(readlink -f .zig-cache)
+    zig_exe=$(readlink -f zig/zig)
+    local size_kib
+    size_kib=$(du -sk "$cache/" | cut -f1)
+    [ "$size_kib" -gt $build_cache_size_max_kib ] || return 0
+    if ! flock -xn 9; then
+        echo "build cache: $((size_kib / 1024)) MiB, over the bound, kept: another gates run is using it"
+        return 0
+    fi
+    others=0
+    for pid in /proc/[0-9]*; do
+        exe=$(readlink "$pid/exe" 2>/dev/null) || continue
+        case "$exe" in
+            "$zig_exe" | "$zig_exe "* | "$cache"/*) others=$((others + 1)) ;;
+        esac
+    done
+    if [ $others -ne 0 ]; then
+        echo "build cache: $((size_kib / 1024)) MiB, over the bound, kept: $others process(es) of this tree's zig are running"
+        return 0
+    fi
+    find "$cache" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    echo "build cache: $((size_kib / 1024)) MiB, over $((build_cache_size_max_kib / 1024)) MiB: emptied"
+}
+exec 9>"$state/build-cache.lock"
+build_cache_trim
+flock -s 9
+
 failed=0
 for gate in "${gates[@]}"; do
     name=$(echo "$gate" | tr ' /=-' '____')
     log="$state/logs/$name.log"
     start=$(date +%s)
     # shellcheck disable=SC2086
-    GIT_INDEX_FILE=$gates_index ./zig/zig $gate >"$log" 2>&1
+    GIT_INDEX_FILE=$gates_index ./zig/zig $gate >"$log" 2>&1 9>&-
     rc=$?
     echo "$gate: rc=$rc ($(($(date +%s) - start)) s)"
     if [ $rc -ne 0 ]; then

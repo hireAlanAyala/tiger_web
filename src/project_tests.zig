@@ -20,7 +20,8 @@
 //!
 //! Needs `node` and `npm` on PATH. The CLI is given the repository's
 //! own compiler (`TIGERWEB_ZIG`), so nothing is downloaded, and a cache
-//! directory under `.zig-cache/` that later runs reuse.
+//! directory under `.zig-cache/` that later runs reuse, emptied when it
+//! is over a size (`toolchain_cache_size_max`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1995,9 +1996,86 @@ fn project_scaffold_example(shell: *Shell) ![]const u8 {
 /// Where the CLI under test keeps the framework source and what the
 /// compiler has built. Not removed afterwards: the next run then
 /// compiles only what changed.
+const toolchain_cache_path = "./.zig-cache/tmp/tigerweb-cache";
+
+/// What bounds `toolchain_cache`. Every change to the framework source
+/// gives the CLI under test a new `source-<id>` and, since the compiler
+/// keys its output on the files' paths, a new copy of everything built
+/// from it; nothing removes the old ones. It reached 24 GB in six days
+/// (2026-12-11). Measured that day: one version's cache is 416 MB
+/// (source 12 MB, build output 310 MB, the global cache 80 MB), and a
+/// one-line change to the source adds 335 MB. So this holds about five
+/// versions. Over it, at the start of a run, the cache is emptied whole
+/// (one rule bounds the stale sources, the build output and the global
+/// cache alike) and that run builds cold: a few seconds more of a
+/// test-project that takes 145 s either way.
+const toolchain_cache_size_max = 2 * 1024 * 1024 * 1024;
+
+/// Held, shared, for the life of the test process, once
+/// `toolchain_cache` was first asked for: another run emptying the
+/// cache under this one's builds is refused (`toolchain_cache_bound`).
+/// Closed by the process's exit.
+var toolchain_cache_lock: ?std.fs.File = null;
+
 fn toolchain_cache(shell: *Shell) ![]const u8 {
-    try std.fs.cwd().makePath("./.zig-cache/tmp/tigerweb-cache");
-    return std.fs.cwd().realpathAlloc(shell.arena.allocator(), "./.zig-cache/tmp/tigerweb-cache");
+    try std.fs.cwd().makePath(toolchain_cache_path);
+    if (toolchain_cache_lock == null) toolchain_cache_lock = try toolchain_cache_bound();
+    return std.fs.cwd().realpathAlloc(shell.arena.allocator(), toolchain_cache_path);
+}
+
+/// Empty the cache if it is over `toolchain_cache_size_max` and no other
+/// run uses it, then hold the lock shared. Another run (two gates at
+/// once, or an agent's test-project beside them) holds it shared too, so
+/// the exclusive lock is not had and nothing is removed; a run that
+/// takes the shared lock while another empties the cache waits for it.
+fn toolchain_cache_bound() !std.fs.File {
+    const lock = try std.fs.cwd().createFile(toolchain_cache_path ++ ".lock", .{
+        .truncate = false,
+    });
+    errdefer lock.close();
+
+    if (!try lock.tryLock(.exclusive)) {
+        try lock.lock(.shared);
+        return lock;
+    }
+    var cache = try std.fs.cwd().openDir(toolchain_cache_path, .{ .iterate = true });
+    defer cache.close();
+
+    const size = try directory_size(cache);
+    if (size > toolchain_cache_size_max) {
+        std.debug.print("{s}: {d} MiB, over {d} MiB: emptied\n", .{
+            toolchain_cache_path,
+            @divFloor(size, 1024 * 1024),
+            @divFloor(toolchain_cache_size_max, 1024 * 1024),
+        });
+        // The cache holds a handful of entries (`source-<id>` per
+        // version, `zig-cache`, `zig-global-cache`); each pass removes
+        // the first one left.
+        var removed: u32 = 0;
+        while (true) : (removed += 1) {
+            assert(removed < 1024);
+            var entries = cache.iterate();
+            const entry = try entries.next() orelse break;
+            try cache.deleteTree(entry.name);
+        }
+        assert(try directory_size(cache) == 0);
+    }
+    try lock.downgradeLock();
+    return lock;
+}
+
+/// The bytes of the files under `dir`, at any depth.
+fn directory_size(dir: std.fs.Dir) !u64 {
+    var walker = try dir.walk(std.testing.allocator);
+    defer walker.deinit();
+
+    var size: u64 = 0;
+    while (try walker.next()) |entry| {
+        if (entry.kind != .file) continue;
+        const stat = try entry.dir.statFile(entry.basename);
+        size += stat.size;
+    }
+    return size;
 }
 
 const Response = struct {

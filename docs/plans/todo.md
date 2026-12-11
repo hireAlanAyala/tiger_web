@@ -622,6 +622,35 @@ and `docs/internal/decision-runtime-topology.md`.
   `docs/internal/decision-operation-time.md`), but nothing refuses the
   system clock in a handler. The first phase of
   `docs/plans/developer-primitives.md` is where it is refused.
+- **The build cache filled the disk (2026-12-11).** The repository's
+  `.zig-cache` reached 99 GB in six days. 24 GB was the project test's
+  cache for the CLI under test: every change to the framework source
+  gives the CLI a new copy of the source and a new set of build output
+  beside the old ones, and nothing removed the old ones. 75 GB was
+  Zig's own cache, which Zig never trims and the gates never did. Two
+  bounds now: the project test empties its cache at the start of a run
+  when it is over 2 GiB (`toolchain_cache_size_max` in
+  `src/project_tests.zig`, about five versions of the source), and the
+  gates empty the whole build cache before they run when it is over 8
+  GiB (`build_cache_trim` in `src/scripts/gates.sh`, about five cold
+  runs). Neither empties a cache another run is using: Zig does not
+  survive its cache being removed under a running build. Tried on
+  2026-12-11: emptied while it compiles, the build hangs, one thread
+  spinning, with no output (three times of three, killed after 5 to 7
+  minutes); emptied while tests run, it passes; build output removed
+  with its records kept, every later build fails ("FileNotFound") until
+  the cache is emptied. Never silently wrong, but not safe either. A
+  build started in the second or two the gates take to empty the cache
+  is the one case left open.
+  `.zig-cache` is now a symlink to the SATA drive; both bounds empty
+  what is inside it and keep the link.
+- **A user's CLI cache grows the same way, more slowly.** Each CLI
+  release unpacks its own copy of the source into the user's cache and
+  builds a new set of output beside the old; nothing removes an old
+  one. The cache on the development machine held 22 copies of the
+  source (12 MB each) and 1.3 GB of build output on 2026-12-11. Not
+  fixed: to decide (for example, remove the other
+  `source-*` copies and empty `zig-cache` when the release changes).
 
 ### Investigated for the owner, 2026-12-05: nothing built
 
