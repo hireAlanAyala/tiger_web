@@ -2954,7 +2954,8 @@ fn extract_return_keys(
 /// Whether a function's declaration says it is `async` or returns a
 /// promise. `header` is `function_header`'s, read up to an arrow
 /// function's `=>`: an arrow whose body is an expression has no brace,
-/// and its header runs on into the code that follows.
+/// and its header runs on into the code that follows. A prefetch is
+/// read the same way (`prefetch_declared`).
 pub fn declaration_async(header: []const u8, line_comment: []const u8) bool {
     const declaration = header[0 .. std.mem.indexOf(u8, header, "=>") orelse header.len];
     if (body_uses_identifier(declaration, "async", line_comment)) return true;
@@ -3050,8 +3051,7 @@ pub fn prefetch_declared(
     body: []const u8,
     line_comment: []const u8,
 ) PrefetchContractError!PrefetchDeclared {
-    if (body_uses_identifier(header, "async", line_comment)) return error.Async;
-    if (body_uses_identifier(header, "Promise", line_comment)) return error.Async;
+    if (declaration_async(header, line_comment)) return error.Async;
     for ([_][]const u8{ "await", "async", "Promise", "then" }) |waits| {
         if (body_uses_identifier(body, waits, line_comment)) return error.Waits;
     }

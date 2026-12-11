@@ -2282,6 +2282,25 @@ test "prefetch_declared: async, and every other way to wait, is refused" {
     ));
 }
 
+test "prefetch_declared: an arrow's header ends at its `=>`" {
+    // A prefetch that is an arrow whose body is an expression, not the
+    // object it returns: its header runs on into the next function, an
+    // async worker. That one is not this one.
+    const content =
+        \\// [prefetch] .charge
+        \\export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => none;
+        \\
+        \\// [worker] .charge
+        \\export async function charge(ctx: WorkerContext): Promise<unknown> {
+        \\  return {};
+        \\}
+    ;
+    const header = function_header(content, 1);
+    try std.testing.expect(std.mem.indexOf(u8, header, "async function charge") != null);
+    const declared = try prefetch_declared(header, test_body(content), "//");
+    try std.testing.expectEqual(@as(u8, 0), declared.count);
+}
+
 test "prefetch_declared: what is returned is the queries, each once, in order" {
     try std.testing.expectError(error.OrderDiffers, test_prefetch_keys(
         \\  const target = db.query("SELECT 2");
