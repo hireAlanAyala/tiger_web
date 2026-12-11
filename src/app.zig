@@ -59,8 +59,8 @@ else
 /// What raising it costs: each pipeline slot holds a message
 /// (`pipeline_slots_max` of them), a byte per byte; and a handle_render
 /// CALL's room for rows loses a byte per byte
-/// (`sidecar_dispatch.HandleRenderType`: 248,782 bytes at the default,
-/// 187,343 at the ceiling).
+/// (`sidecar_dispatch.HandleRenderType`: 248,774 bytes at the default,
+/// 187,335 at the ceiling).
 pub const body_max: u32 = if (@hasDecl(project, "body_max")) project.body_max else request_body_max;
 
 comptime {

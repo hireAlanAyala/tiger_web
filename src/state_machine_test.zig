@@ -65,7 +65,7 @@ fn list_params_price(price_min: u32, price_max: u32) message.ListParams {
 }
 
 fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineResponse {
-    if (sm.now == 0) sm.now = 1_700_000_000;
+    if (sm.now_ms == 0) sm.now_ms = 1_700_000_000_000;
 
     var handler: App.HandlersType(App.Storage) = .{};
     const identity = sm.resolve_credential(msg);
@@ -75,7 +75,7 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     var write_view = App.Storage.WriteView.init(sm.storage);
     const fw = App.HandlersType(App.Storage).FwCtx{
         .identity = identity,
-        .now = sm.now,
+        .now = @divFloor(sm.now_ms, std.time.ms_per_s),
     };
     // What the handle dispatches is committed by the server, which this
     // path does not go through.

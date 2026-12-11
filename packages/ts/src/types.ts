@@ -3,6 +3,32 @@
 // Handlers import from "tigerweb-node" which resolves here.
 // Four handler phases: route → prefetch → handle → render.
 // Prefetch is declarative SQL. Handle queues writes via db.execute().
+//
+// Every phase is given `now`, the operation's time: `req.now` in route,
+// `msg.now` in prefetch, `ctx.now` in handle and render, and in the
+// handle that completes a worker. Use it, not `Date.now()`: see `Now`.
+
+/** The operation's time, in milliseconds since the Unix epoch: what
+ *  `Date.now()` returns, so `new Date(ctx.now)` works. The server reads
+ *  its clock every tick (10 ms); an operation takes that reading when it
+ *  starts, and every phase of it is given the same value: route,
+ *  prefetch, handle and render agree, over one round trip or two,
+ *  however long the operation waits. Its log entry is stamped with it.
+ *  A worker's completion is an operation of its own and has its own
+ *  `now`, not its dispatch's.
+ *
+ *  It is the wall clock, as it is: not an ordering. Two operations may
+ *  have the same `now`, and if the machine's clock is set back, a later
+ *  operation may have an earlier one. Do not use it to order writes or
+ *  as a unique key.
+ *
+ *  A prefetch may pass it as a query parameter, `msg.now` as it is
+ *  (`db.query("... WHERE send_at <= ?1", msg.now)`), and the server
+ *  runs that query itself, in one round trip. Arithmetic on it there
+ *  (`msg.now - 86_400_000`) is correct too; the operation then takes two
+ *  round trips. A `[worker]` function is not given it, and may read the
+ *  real clock. */
+export type Now = number;
 
 // --- Handler API types ---
 
@@ -12,6 +38,8 @@ export interface RouteRequest {
   path: string;
   body: string;
   params: Record<string, string>;
+  /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
+  now: Now;
 }
 
 /** Route result — what the route function returns. null = no match.
@@ -27,6 +55,8 @@ export interface PrefetchMessage {
   operation: string;
   id: string;
   body: Record<string, unknown>;
+  /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
+  now: Now;
 }
 
 /** A query a prefetch has declared. It holds no rows: return it under
@@ -55,6 +85,8 @@ export interface PrefetchDb {
 export interface HandleContext<P = any> {
   operation: string;
   id: string;
+  /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
+  now: Now;
   prefetched: P;
   body: Record<string, any>;
 }
@@ -94,7 +126,8 @@ export type Workers = {
 };
 
 /** What a `[worker]` function is given: the id and body of the
- *  `worker.<name>(id, body)` call that asked for it. */
+ *  `worker.<name>(id, body)` call that asked for it. No `now`: a worker
+ *  runs outside any operation, and may read the real clock. */
 export interface WorkerContext<B = Record<string, any>> {
   id: string;
   body: B;
@@ -114,6 +147,10 @@ export interface CompletionContext<R = Record<string, any>> {
   operation: string;
   /** The id the worker was dispatched with. */
   id: string;
+  /** This completion's time, in milliseconds since the Unix epoch
+   *  (`Now`): its own, taken when the worker had ended, not the time of
+   *  the operation that dispatched the worker. */
+  now: Now;
   /** True when the worker threw, returned more than fits, or did not
    *  answer in time. `body` is then `{}`. The scanner requires this
    *  handler to read it. */
@@ -132,6 +169,9 @@ export interface WriteDb {
 export interface RenderContext<P = any> {
   operation: string;
   id: string;
+  /** The operation's time, in milliseconds since the Unix epoch (`Now`):
+   *  the one `handle` was given. */
+  now: Now;
   status: string;
   prefetched: P;
   body: Record<string, any>;

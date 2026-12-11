@@ -31,6 +31,7 @@ export type RouteFunction = (request: {
   path: string;
   body: string;
   params: Record<string, string>;
+  now: number;
 }) => RouteOutcome | null | undefined;
 
 /** Method names by wire value. Order is http.Method's (method_vectors.json). */
@@ -42,7 +43,9 @@ export const methodNames = ["get", "put", "post", "delete"] as const;
  * `route` returns a promise: a promise is not an answer, and would be
  * read as one that accepts with no id and no body (synchronous.ts).
  *
- * `path` is the request target, query string included.
+ * `path` is the request target, query string included. `now` is the
+ * operation's time (answer.ts, operationTimeRead), given to `route` as
+ * `req.now`.
  */
 export function runRoute(
   entry: RouteEntry,
@@ -50,6 +53,7 @@ export function runRoute(
   method: string,
   path: string,
   body: string,
+  now: number,
 ): RouteOutcome | null {
   if (entry.method !== method) return null;
   const params = matchRoute(path, entry.pattern);
@@ -64,7 +68,7 @@ export function runRoute(
       }
     }
   }
-  const outcome = routeFn({ method, path, body, params });
+  const outcome = routeFn({ method, path, body, params, now });
   if (thenable(outcome)) {
     settleIgnored(outcome);
     throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);
@@ -118,7 +122,8 @@ export type PrefetchParamSpec =
   | { source: "id" }
   | { source: "body_field"; field: string }
   | { source: "literal_int"; value: number }
-  | { source: "body_json_array"; field: string; subfield: string };
+  | { source: "body_json_array"; field: string; subfield: string }
+  | { source: "now" };
 
 /** One query the server runs itself. From the manifest. */
 export interface PrefetchQuerySpec { params: PrefetchParamSpec[] }
@@ -143,10 +148,19 @@ export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: un
   return pos + 1;
 }
 
+/** The message a handler's own `prefetch` would be given: what `route`
+ *  returned, and the operation's time. */
+export interface RoutedMessage { id: string; body: unknown; now: number }
+
 /** The value a handler's own `prefetch` would pass for this parameter. */
-function paramValue(spec: PrefetchParamSpec, id: string, body: any): unknown {
+function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
+  const id = msg.id;
+  const body: any = msg.body;
   switch (spec.source) {
     case "id": return id;
+    // The number itself, as `msg.now`: the server wrote the same time
+    // as an integer, so the bytes agree.
+    case "now": return msg.now;
     case "body_field": return body?.[spec.field];
     case "literal_int": return spec.value;
     case "body_json_array": {
@@ -159,7 +173,8 @@ function paramValue(spec: PrefetchParamSpec, id: string, body: any): unknown {
 
 /**
  * The parameters an operation's queries call for, given the id and
- * body `route` produced, in the layout the server sends its own:
+ * body `route` produced and the operation's time, in the layout the
+ * server sends its own:
  *
  *   [query_count:1] then per query [param_count:1][params...]
  *
@@ -167,7 +182,7 @@ function paramValue(spec: PrefetchParamSpec, id: string, body: any): unknown {
  * server's never exceed it, so that is a difference too).
  */
 export function expectedParams(
-  queries: PrefetchQuerySpec[], id: string, body: unknown, out: Uint8Array,
+  queries: PrefetchQuerySpec[], msg: RoutedMessage, out: Uint8Array,
 ): number {
   const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
   // A string parameter is at most 3 bytes per UTF-16 unit, plus its header.
@@ -184,7 +199,7 @@ export function expectedParams(
     if (pos + 1 > out.length) return -1;
     out[pos] = query.params.length; pos += 1;
     for (const spec of query.params) {
-      const value = paramValue(spec, id, body);
+      const value = paramValue(spec, msg);
       if (pos + room(value) > out.length) return -1;
       pos = writeParam(out, dv, pos, value);
     }
@@ -197,10 +212,10 @@ export function expectedParams(
  * are the ones `route`'s result calls for.
  */
 export function prefetchParamsMatch(
-  queries: PrefetchQuerySpec[], id: string, body: unknown,
+  queries: PrefetchQuerySpec[], msg: RoutedMessage,
   serverParams: Uint8Array, scratch: Uint8Array,
 ): boolean {
-  const length = expectedParams(queries, id, body, scratch);
+  const length = expectedParams(queries, msg, scratch);
   if (length !== serverParams.length) return false;
   for (let i = 0; i < length; i++) {
     if (scratch[i] !== serverParams[i]) return false;

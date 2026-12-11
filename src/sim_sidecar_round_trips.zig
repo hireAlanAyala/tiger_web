@@ -793,3 +793,49 @@ test "sidecar: a handle RESULT cut short is refused → failed" {
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp_next.expect_ok();
 }
+
+fn one_slot_route_prefetch_pending(h: *TestHarness) bool {
+    return sidecar_harness.slots_in_stage(h, .route_prefetch_pending) == 1;
+}
+
+test "operation time: both round trips carry one time, and the log entry is stamped with it" {
+    // An operation takes the server's clock when it starts and keeps
+    // it: the sidecar answers the first CALL 1.5 s later, the clock
+    // has moved on, and the second CALL and the log entry still carry
+    // the time the operation started with.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // A write, so that the operation has a log entry.
+    h.sidecar.write_sql = "DELETE FROM login_codes";
+    const op_entry = h.wal.?.op;
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    h.run_server_until(one_slot_route_prefetch_pending);
+    var now_ms: i64 = 0;
+    for (h.server.pipeline_slots) |*slot| {
+        if (slot.stage == .route_prefetch_pending) now_ms = slot.now_ms;
+    }
+    try std.testing.expect(now_ms > 0);
+
+    sidecar_harness.run_server_ticks(&h, 150);
+    try std.testing.expect(h.sm.now_ms >= now_ms + 1_500);
+
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.call_times_count);
+    const calls = h.sidecar.call_times[0..2];
+    try std.testing.expectEqual(.route_prefetch, calls[0].function);
+    try std.testing.expectEqual(.handle_render, calls[1].function);
+    try std.testing.expectEqual(now_ms, calls[0].now_ms);
+    try std.testing.expectEqual(now_ms, calls[1].now_ms);
+
+    // The log's unit is the second: the operation's, not the clock's
+    // when the entry was written.
+    const entry = try h.wal_entry_last();
+    try std.testing.expectEqual(op_entry, entry.op);
+    try std.testing.expectEqual(@divFloor(now_ms, std.time.ms_per_s), entry.timestamp);
+    try std.testing.expect(@divFloor(h.sm.now_ms, std.time.ms_per_s) > entry.timestamp);
+}

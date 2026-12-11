@@ -22,9 +22,9 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const entry = ctx.prefetched.login_code;
   if (!entry) return "invalid_code";
   if (entry.code !== ctx.body.code) return "invalid_code";
-  // TODO: purity violation — Date.now() makes handle non-deterministic.
-  // Replace with framework-provided timestamp (ctx.fw.now) once available.
-  if (entry.expires_at < Date.now()) return "code_expired";
+  // Both in milliseconds since the epoch: `request_login_code` stored
+  // its own `ctx.now` plus ten minutes.
+  if (entry.expires_at < ctx.now) return "code_expired";
   // Consume the code.
   db.execute("DELETE FROM login_codes WHERE email = ?1", ctx.body.email);
   return "ok";

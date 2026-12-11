@@ -182,7 +182,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         assert(@hasDecl(StateMachine, "commit_batch"));
         assert(@hasDecl(StateMachine, "resolve_credential"));
         assert(@hasField(StateMachine, "secret_key"));
-        assert(@hasField(StateMachine, "now"));
+        assert(@hasField(StateMachine, "now_ms"));
     }
 
     return struct {
@@ -241,6 +241,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             cache: ?Handlers.Cache = null,
             /// Auth identity — persists from prefetch to render.
             identity: ?App.PrefetchIdentity = null,
+            /// The operation's time: the server's clock
+            /// (`StateMachine.now_ms`) when the operation took this slot,
+            /// in milliseconds since the Unix epoch. Fixed for the
+            /// operation's life: every phase sees it, every CALL of the
+            /// operation carries it (`protocol.operation_time_size`),
+            /// and its log entry and the dispatches it records are
+            /// stamped with it (in seconds, the log's unit). A worker's
+            /// completion is an operation of its own and takes its own.
+            /// Stable within an operation; not an ordering between
+            /// operations, as the wall clock may step back. Zero when
+            /// the slot is idle.
+            now_ms: i64 = 0,
             /// Tick the CALL the slot waits on was sent. The response
             /// timeout closes the connection of a sidecar that takes
             /// longer than that to answer it (`timeout_sidecar_response`):
@@ -756,6 +768,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.stage = .route;
             slot.pending_since = server.tick_count;
             slot.connection = conn;
+            assert(slot.now_ms == 0);
+            slot.now_ms = server.state_machine.now_ms;
             server.commit_dispatch(slot);
         }
 
@@ -837,6 +851,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.connection = conn;
             slot.channel = channel;
             slot.pending_since = server.tick_count;
+            // Fixed here, for both round trips and any wait for the
+            // mutation turn in between. A request that waits for the
+            // turn before it holds a slot (`mutation_wait`) has run no
+            // phase yet, and takes the time when it is dispatched again.
+            assert(slot.now_ms == 0);
+            slot.now_ms = server.state_machine.now_ms;
 
             // 1-RT path: native route + prefetch SQL + combined CALL.
             switch (server.try_dispatch_1rt_slot(
@@ -956,6 +976,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.state_machine.storage,
                 spec,
                 &msg,
+                slot.now_ms,
                 &route_result.path_params,
                 body,
                 &rows_buf,
@@ -1032,16 +1053,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_next_request_id +%= 1;
 
             const body = msg.body[0..slot.sidecar.body_len];
-            const frame_len = HandleRender.build_frame(
-                slot_buf,
-                request_id,
-                @intFromEnum(msg.operation),
-                msg.id,
-                route,
-                body,
-                rows_data,
-                row_set_count,
-            );
+            const frame_len = HandleRender.build_frame(slot_buf, request_id, &.{
+                .now_ms = slot.now_ms,
+                .operation = @intFromEnum(msg.operation),
+                .id = msg.id,
+                .route = route,
+                .body = body,
+                .rows_data = rows_data,
+                .row_set_count = row_set_count,
+            });
             bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
 
             slot.msg = msg;
@@ -1090,14 +1110,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const request_id = server.sidecar_next_request_id;
             server.sidecar_next_request_id +%= 1;
 
-            const frame_len = sd.build_worker_completion_frame(
-                slot_buf,
-                request_id,
-                @intFromEnum(msg.operation),
-                msg.id,
-                outcome,
-                body,
-            );
+            const frame_len = sd.build_worker_completion_frame(slot_buf, request_id, &.{
+                .now_ms = slot.now_ms,
+                .operation = @intFromEnum(msg.operation),
+                .id = msg.id,
+                .outcome = outcome,
+                .body = body,
+            });
             bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
 
             slot.msg = msg;
@@ -1135,10 +1154,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
-            const args_max = 1 + 2 + http.max_header_size + 2 + App.request_body_max;
+            // [now_ms:8][method:1][path_len:2][path][body_len:2][body]
+            const args_max = proto_limits.operation_time_size + 1 + 2 +
+                http.max_header_size + 2 + App.request_body_max;
             var args_buf: [args_max]u8 = undefined;
             var pos: usize = 0;
 
+            pos += proto_limits.operation_time_write(args_buf[pos..], slot.now_ms);
             args_buf[pos] = @intFromEnum(method);
             pos += 1;
             std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(path.len), .big);
@@ -1254,6 +1276,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             storage: *Storage,
             spec: *const project_shapes.PrefetchSpec,
             msg: *const App.Message,
+            now_ms: i64,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
             rows_buf: *[HandleRender.rows_max]u8,
@@ -1271,6 +1294,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     App.Message,
                     query.params,
                     msg,
+                    now_ms,
                     path_params,
                     body,
                     &param_buf,
@@ -1969,17 +1993,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         // --- Inbox: process ready requests ---
 
-        /// Update wall-clock time when no pipeline is in-flight.
+        /// Read the wall clock, every tick. Each operation takes the
+        /// value when it takes its slot and keeps it to its end
+        /// (`PipelineSlot.now_ms`), so the clock moves on whatever is
+        /// in flight. It used to stand still while any slot was active,
+        /// so that a request saw one time from start to commit: under
+        /// steady load no tick found the pipeline idle and the time
+        /// went stale for as long as the load lasted.
         fn update_time(server: *Server) void {
-            // Only advance wall-clock when the pipeline is idle: mid-
-            // request commits must use the same `now` the request started
-            // with, otherwise ordering-dependent logic (auth, expiry)
-            // could see clock skew within one request.
-            if (!server.any_slot_active()) {
-                const now_s = @divTrunc(server.time.realtime(), std.time.ns_per_s);
-                assert(now_s >= 0); // wall clock cannot be negative
-                server.state_machine.set_time(now_s);
-            }
+            const now_ms = @divFloor(server.time.realtime(), std.time.ns_per_ms);
+            assert(now_ms > 0); // The wall clock of a running server is past the epoch.
+            server.state_machine.set_time(now_ms);
+        }
+
+        /// The operation's time, in seconds: the unit of the log's
+        /// timestamps, of a dispatch's `dispatched_at` and of a native
+        /// handler's `ctx.fw.now`.
+        fn operation_time_s(slot: *const PipelineSlot) i64 {
+            assert(slot.stage != .idle);
+            assert(slot.now_ms > 0);
+            return @divFloor(slot.now_ms, std.time.ms_per_s);
         }
 
         /// Find a free pipeline slot. Round-robin across slots that have
@@ -2368,7 +2401,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const identity = slot.identity.?;
             const fw = Handlers.FwCtx{
                 .identity = identity,
-                .now = sm.now,
+                .now = operation_time_s(slot),
             };
 
             if (is_mutation) sm.begin_batch();
@@ -2393,7 +2426,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const wal_op_before = if (server.wal) |wal| wal.op else 0;
             var refused = server.native_handle_refused(msg.operation, &write_view, &dispatches);
             if (refused == null and is_mutation) {
-                if (!server.append_writes_to_wal(msg.operation, sm.now, &write_view, &dispatches)) {
+                const now_s = operation_time_s(slot);
+                if (!server.append_writes_to_wal(msg.operation, now_s, &write_view, &dispatches)) {
                     refused = .failed;
                 }
             }
@@ -2419,6 +2453,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         dispatches.bytes(),
                         dispatches.count,
                         wal_op_before,
+                        operation_time_s(slot),
                     );
                 }
             }
@@ -2654,7 +2689,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const pipeline_resp = slot.pipeline_resp.?;
             const fw = Handlers.FwCtx{
                 .identity = slot.identity.?,
-                .now = sm.now,
+                .now = operation_time_s(slot),
             };
 
             const ro = Storage.ReadView.init(sm.storage);
@@ -3002,6 +3037,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     slot.sidecar.handle_dispatches(),
                     slot.sidecar.handle_dispatch_count,
                     wal_op_before,
+                    operation_time_s(slot),
                 );
             }
             server.handle_lock = null;
@@ -3088,7 +3124,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // it: they are as durable as any handler's.
                 wal.prepare_completion(
                     slot.sidecar.operation,
-                    sm.now,
+                    operation_time_s(slot),
                     recorded_writes,
                     record_count,
                     slot.sidecar.handle_dispatches(),
@@ -3099,7 +3135,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             } else {
                 wal.prepare_writes(
                     slot.sidecar.operation,
-                    sm.now,
+                    operation_time_s(slot),
                     recorded_writes,
                     record_count,
                     slot.sidecar.handle_dispatches(),
@@ -3127,13 +3163,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Add the dispatches of the entry just committed (`wal_op`) to
         /// the pending index. For a handle of either runtime:
         /// `dispatches` is the section the entry holds.
+        /// `dispatched_at` is the dispatching operation's time, in
+        /// seconds: what its log entry is stamped with, and what
+        /// recovery gives the dispatch when it reads the entry back.
         fn add_dispatches_to_pending(
             server: *Server,
             dispatches: []const u8,
             count: u8,
             wal_op: u64,
+            dispatched_at: i64,
         ) void {
             assert(wal_op > 0);
+            assert(dispatched_at > 0);
             assert(count > 0);
             assert(count <= constants.dispatches_per_handle_max);
             const pd = @import("pending_dispatch.zig");
@@ -3152,7 +3193,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     App.Operation,
                     id,
                     parsed,
-                    server.state_machine.now,
+                    dispatched_at,
                 ).?;
                 // There is room (`pending_has_room`), and no other
                 // dispatch has this identity: every entry has a place
@@ -3270,15 +3311,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // `route`, and msg.id and body are its results.
             const sd = @import("sidecar_dispatch.zig");
             var args_buf: [HandleRender.args_max]u8 = undefined;
-            const pos = HandleRender.build_args(
-                &args_buf,
-                @intFromEnum(msg.operation),
-                msg.id,
-                null,
-                body,
-                rows_data,
-                row_set_count,
-            );
+            const pos = HandleRender.build_args(&args_buf, &.{
+                .now_ms = slot.now_ms,
+                .operation = @intFromEnum(msg.operation),
+                .id = msg.id,
+                .route = null,
+                .body = body,
+                .rows_data = rows_data,
+                .row_set_count = row_set_count,
+            });
 
             const request_id = server.sidecar_next_request_id;
             server.sidecar_next_request_id +%= 1;
@@ -4020,6 +4061,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.connection = null;
                 slot.channel = channel;
                 slot.pending_since = server.tick_count;
+                // A new operation, with its own time: not its dispatch's.
+                assert(slot.now_ms == 0);
+                slot.now_ms = server.state_machine.now_ms;
                 slot.sidecar.worker_completes_op = dispatch_id.op;
                 slot.sidecar.worker_completes_index = dispatch_id.index;
                 slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
@@ -4095,9 +4139,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.pending_index.find(dispatch_id)) |pd_entry| {
                 completion = @enumFromInt(pd_entry.operation);
                 if (server.wal) |wal| {
+                    // Not an operation's: the server's own record, at
+                    // the server's time.
                     wal.append_dead_dispatch(
                         completion.?,
-                        server.state_machine.now,
+                        @divFloor(server.state_machine.now_ms, std.time.ms_per_s),
                         dispatch_id,
                         &server.wal_scratch,
                     );
@@ -4204,6 +4250,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (server.pipeline_slots) |*slot| {
                 if (slot.stage != .idle) {
                     active_slots += 1;
+                    // Pair: set where the operation took the slot.
+                    assert(slot.now_ms > 0);
                     // Per A/A/A audit Q-C: worker-completion slots are
                     // framework-internal; no HTTP connection ever
                     // existed. They are marked by a non-zero
@@ -4221,6 +4269,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(slot.cache == null);
                     assert(slot.identity == null);
                     assert(slot.pending_since == 0);
+                    assert(slot.now_ms == 0);
                 }
             }
             // Concurrent pipeline: active_slots can be up to pipeline_slots_max.

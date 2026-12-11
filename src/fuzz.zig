@@ -35,7 +35,10 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse return null;
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);
-    const fw = Handlers.FwCtx{ .identity = identity, .now = sm.now };
+    const fw = Handlers.FwCtx{
+        .identity = identity,
+        .now = @divFloor(sm.now_ms, std.time.ms_per_s),
+    };
     // What the handle dispatches is committed by the server, which this
     // path does not go through.
     var dispatches_buf: [tiger_worker.section_max]u8 = undefined;
@@ -77,7 +80,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     });
 
     var sm = StateMachine.init(&storage, seed, fuzz_test_key);
-    sm.now = 1_700_000_000;
+    sm.now_ms = 1_700_000_000_000;
 
     // ID tracker: lightweight pool for generating messages that reference
     // existing entities. No domain validation — just remembers IDs that
@@ -137,7 +140,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     for (0..events_max) |event_i| {
         // Advance time by a random amount each iteration to exercise
         // order timeout paths. ~1-5 seconds per tick.
-        sm.now += @intCast(prng.range_inclusive(u32, 1, 5));
+        sm.now_ms += @as(i64, prng.range_inclusive(u32, 1, 5)) * std.time.ms_per_s;
         const operation = prng.enum_weighted(message.Operation, op_weights);
 
         log.debug("Running fuzz_ops[{}/{}] == {s}", .{ event_i, events_max, @tagName(operation) });

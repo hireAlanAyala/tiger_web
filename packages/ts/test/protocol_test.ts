@@ -11,6 +11,8 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readRowSet, TypeTag, frame_max, columns_max, column_name_max, cell_value_max } from "../src/serde.ts";
+import { operationTimeRead } from "../src/answer.ts";
+import { operation_time_size } from "../src/protocol_generated.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const vectorsDir = resolve(__dirname, "../../vectors");
@@ -107,7 +109,7 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   let pos = 0;
 
   const frameCount = data[pos]; pos += 1;
-  assertEq(frameCount, 4, "frames: count");
+  assertEq(frameCount, 5, "frames: count");
 
   function readFrame(): { payload: Uint8Array; dv: DataView } {
     const len = dv.getUint32(pos, false); pos += 4;
@@ -180,6 +182,32 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
     assertEq(result.rows[0].id, 42, "QUERY_RESULT: value");
     passed++;
     console.log("  QUERY_RESULT frame: OK");
+  }
+
+  // Frame 4: handle_render CALL from the server's own builder, after
+  // two trips: the operation's time first, then the operation, the id,
+  // no route section, the body "{}" and no row sets.
+  {
+    const { payload, dv: fdv } = readFrame();
+    assertEq(payload[0], 0x10, "handle_render: tag");
+    assertEq(fdv.getBigUint64(1, false), 2n, "handle_render: request_id");
+    const nameLen = fdv.getUint16(9, false);
+    const name = new TextDecoder().decode(payload.subarray(11, 11 + nameLen));
+    assertEq(name, "handle_render", "handle_render: name");
+    const args = payload.subarray(11 + nameLen);
+    assertEq(operationTimeRead(args), 1_765_000_000_123, "handle_render: the operation's time");
+    const rest = args.subarray(operation_time_size);
+    const rdv = new DataView(rest.buffer, rest.byteOffset, rest.byteLength);
+    assertEq(rdv.getUint16(0, false), 0x0114, "handle_render: operation");
+    for (let i = 0; i < 16; i++) assertEq(rest[2 + i], i + 1, `handle_render: id byte ${i}`);
+    assertEq(rdv.getUint16(18, false), 0, "handle_render: no route section");
+    assertEq(rdv.getUint16(20, false), 0, "handle_render: no parameters");
+    assertEq(rdv.getUint16(22, false), 2, "handle_render: body_len");
+    assertEq(new TextDecoder().decode(rest.subarray(24, 26)), "{}", "handle_render: body");
+    assertEq(rest[26], 0, "handle_render: row_set_count");
+    assertEq(rest.length, 27, "handle_render: nothing after");
+    passed++;
+    console.log("  handle_render CALL frame: OK");
   }
 }
 

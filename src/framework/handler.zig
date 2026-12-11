@@ -13,7 +13,11 @@ const parse = @import("parse.zig");
 ///
 /// Two fields, deliberately small:
 /// - identity: who is making the request (resolved from cookie credential)
-/// - now: wall-clock timestamp (seconds since epoch)
+/// - now: the operation's time, in seconds since the epoch: the server's
+///   wall clock when the operation took its pipeline slot, the same in
+///   every phase (`PipelineSlot.now_ms`, in milliseconds, which a
+///   sidecar's handlers are given). Stable within an operation, not an
+///   ordering between operations: the wall clock may step back.
 ///
 /// Everything else the handler needs is either in the message body (user
 /// input) or in the prefetch data (storage results). The framework context

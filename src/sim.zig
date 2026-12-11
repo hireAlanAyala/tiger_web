@@ -21,6 +21,7 @@ const ServerType = @import("framework/server.zig").ServerType;
 const marks = @import("framework/marks.zig");
 const PRNG = @import("stdx").PRNG;
 const time_mod = @import("framework/time.zig");
+const tick_ms = @import("framework/constants.zig").tick_ms;
 const init_time = time_mod.init_time;
 const Trace = @import("trace.zig");
 const auth = @import("framework/auth.zig");
@@ -962,6 +963,74 @@ test "interleaved writes — update and delete same entity across connections" {
 
 const test_product_uuid = "aabbccdd11223344aabbccdd11220001";
 const test_order_uuid = "eeddccbb11223344eeddccbb11220001";
+
+test "operation time: a native handler's ctx.fw.now is the operation's time, in seconds" {
+    // create_order sets the order's expiry from ctx.fw.now. The order
+    // is made at 600 ms into a second: its time in seconds is that
+    // second (the floor), not the next one.
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+    io.inject_post(
+        0,
+        "/products",
+        "{\"id\":\"" ++ test_product_uuid ++ "\",\"name\":\"Widget\",\"price_cents\":1000,\"inventory\":50}",
+    );
+    _ = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
+    clear_and_reconnect(&io, &server, 0);
+
+    // One second of ticks at most, to 600 ms into a second.
+    for (0..std.time.ms_per_s / tick_ms) |_| {
+        if (@mod(sm.now_ms, std.time.ms_per_s) == 600) break;
+        run_ticks(&server, &io, 1);
+    } else unreachable;
+    io.inject_post(
+        0,
+        "/orders",
+        "{\"id\":\"" ++ test_order_uuid ++ "\",\"items\":[{\"product_id\":\"" ++ test_product_uuid ++ "\",\"quantity\":5}]}",
+    );
+    // The clock's readings while the order was made: they all fall in
+    // one second, so whichever the operation took, its second is known.
+    const second_s = @divFloor(sm.now_ms, std.time.ms_per_s);
+    var reading_last_ms: i64 = sm.now_ms;
+    const response = for (0..500) |_| {
+        server.tick();
+        reading_last_ms = sm.now_ms;
+        io.run_for_ns(tick_ms * std.time.ns_per_ms);
+        if (io.read_response(0)) |resp| break resp;
+    } else return error.TestUnexpectedResult;
+    try response.expect_ok();
+    try std.testing.expectEqual(second_s, @divFloor(reading_last_ms, std.time.ms_per_s));
+
+    const order = storage.query(
+        struct { timeout_at: i64 },
+        "SELECT timeout_at FROM orders;",
+        .{},
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(second_s + message.order_timeout_seconds, order.timeout_at);
+}
 
 test "two-phase order — create on client 0, complete on client 1" {
     var seed_prng = PRNG.from_seed_testing();
@@ -2192,7 +2261,7 @@ fn run_fuzz(seed: u64) !void {
         App.fault_prng = &sim_fault_prng;
         App.fault_busy_ratio = PRNG.ratio(prng.range_inclusive(u64, 5, 20), 100);
         var sm = StateMachine.init(&storage, 0, test_key);
-        sm.now = 1_700_000_000;
+        sm.now_ms = 1_700_000_000_000;
         var time_sim = init_time(.{});
         var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
         defer tracer.deinit(std.testing.allocator);

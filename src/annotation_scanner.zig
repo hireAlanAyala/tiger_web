@@ -117,7 +117,11 @@ pub const PrefetchQuery = struct {
 };
 
 const ParamSpec = struct {
-    source: enum { id, body_field, literal_int, body_json_array },
+    /// `now` is `msg.now`, the operation's time, used as it is: no
+    /// arithmetic on it (`msg.now - 1000` is not read, and the
+    /// operation takes two round trips, where the sidecar runs the
+    /// prefetch and the arithmetic is the handler's own).
+    source: enum { id, body_field, literal_int, body_json_array, now },
     field: []const u8, // body field name when source = .body_field or .body_json_array
     /// Nested field for body_json_array (e.g. "product_id" from items[].product_id).
     subfield: []const u8 = "",
@@ -2358,12 +2362,16 @@ const ServerParam = union(enum) {
     zero_id,
     literal_int: i64,
     body_json_array: struct { field: []const u8, subfield: []const u8 },
+    /// The operation's time: not the request's, and not `route`'s to
+    /// change, so whatever `route` does it is known.
+    now,
 };
 
 /// Null when the server cannot predict the parameter.
 fn server_param(spec: ParamSpec, trace: *const RouteTrace) ?ServerParam {
     const value: RouteValue = switch (spec.source) {
         .literal_int => return .{ .literal_int = spec.int_val },
+        .now => return .now,
         .id => trace.id,
         .body_field, .body_json_array => trace.field(spec.field),
     };
@@ -2977,6 +2985,8 @@ fn extract_param_specs(
 
         if (std.mem.eql(u8, param, "msg.id")) {
             specs[count] = .{ .source = .id, .field = "", .int_val = 0 };
+        } else if (std.mem.eql(u8, param, "msg.now")) {
+            specs[count] = .{ .source = .now, .field = "", .int_val = 0 };
         } else if (std.mem.startsWith(u8, param, "msg.body.")) {
             const field = param["msg.body.".len..];
             if (field.len == 0) return null;
@@ -4042,6 +4052,7 @@ fn emit_server_param(w: anytype, param: ServerParam) !void {
                 ".field = \"{s}\", .subfield = \"{s}\", .int_val = 0 }}",
             .{ array.field, array.subfield },
         ),
+        .now => try w.writeAll(".{ .source = .now, .field = \"\", .int_val = 0 }"),
     }
 }
 
@@ -4067,6 +4078,7 @@ pub fn emit_manifest_queries(w: anytype, queries: []const PrefetchQuery) !void {
                         "\"subfield\": \"{s}\" }}",
                     .{ param.field, param.subfield },
                 ),
+                .now => try w.writeAll("{ \"source\": \"now\" }"),
             }
         }
         try w.writeAll("] }");

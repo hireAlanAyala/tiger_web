@@ -13,15 +13,19 @@ const stdx = @import("stdx");
 /// `route`" in annotation_scanner.zig). Returns the param count
 /// and total byte length in param_buf, or null if they do not
 /// fit: a path or body value can be as long as the request.
+///
+/// `now_ms` is the operation's time, the one its CALL carries.
 pub fn assemble_query_params(
     comptime Message: type,
     params: []const @import("project.zig").ParamSpec,
     msg: *const Message,
+    now_ms: i64,
     path_params: *const @import("parse.zig").RouteParams,
     body: []const u8,
     param_buf: *[4096]u8,
 ) ?struct { len: usize, count: u8 } {
     assert(msg.operation != .root);
+    assert(now_ms > 0);
     const proto = @import("protocol.zig");
     const id_zero = "0" ** 32;
     var pos: usize = 0;
@@ -68,10 +72,13 @@ pub fn assemble_query_params(
                     param_write_null(param_buf, pos) orelse return null;
             },
             .literal_int => {
-                if (pos + 9 > param_buf.len) return null;
-                param_buf[pos] = @intFromEnum(proto.TypeTag.integer);
-                std.mem.writeInt(i64, param_buf[pos + 1 ..][0..8], p.int_val, .little);
-                pos += 9;
+                pos = param_write_integer(param_buf, pos, p.int_val) orelse return null;
+            },
+            // An integer, as the SDK writes the number `msg.now`
+            // (serde.ts, `writeTypedParam`): the sidecar's check of
+            // these parameters compares the bytes.
+            .now => {
+                pos = param_write_integer(param_buf, pos, now_ms) orelse return null;
             },
             .body_json_array => {
                 // Room for the header and at least "[".
@@ -114,6 +121,16 @@ fn param_write_text(param_buf: *[4096]u8, pos: usize, text: []const u8) ?usize {
     std.mem.writeInt(u16, param_buf[pos + 1 ..][0..2], @intCast(text.len), .big);
     stdx.copy_disjoint(.exact, u8, param_buf[pos + 3 ..][0..text.len], text);
     return pos + 3 + text.len;
+}
+
+/// Append an integer param. Returns the new position, or null if it
+/// does not fit.
+fn param_write_integer(param_buf: *[4096]u8, pos: usize, value: i64) ?usize {
+    assert(pos <= param_buf.len);
+    if (pos + 1 + 8 > param_buf.len) return null;
+    param_buf[pos] = @intFromEnum(@import("protocol.zig").TypeTag.integer);
+    std.mem.writeInt(i64, param_buf[pos + 1 ..][0..8], value, .little);
+    return pos + 1 + 8;
 }
 
 fn param_write_null(param_buf: *[4096]u8, pos: usize) ?usize {
@@ -233,4 +250,35 @@ fn json_extract_string(body: []const u8, field: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+test "assemble_query_params: msg.now is the operation's time, an integer as the SDK writes it" {
+    const Message = struct {
+        operation: enum { root, list },
+        id: u128,
+    };
+    const msg: Message = .{ .operation = .list, .id = 0x0102 };
+    const params = [_]@import("project.zig").ParamSpec{
+        .{ .source = .now, .field = "", .int_val = 0 },
+        .{ .source = .literal_int, .field = "", .int_val = 7 },
+    };
+    const now_ms: i64 = 1_765_000_000_123;
+    var param_buf: [4096]u8 = undefined;
+    const result = assemble_query_params(
+        Message,
+        &params,
+        &msg,
+        now_ms,
+        &.{},
+        "",
+        &param_buf,
+    ).?;
+    try std.testing.expectEqual(@as(u8, 2), result.count);
+    try std.testing.expectEqual(@as(usize, 2 * (1 + 8)), result.len);
+    const integer = @intFromEnum(@import("protocol.zig").TypeTag.integer);
+    try std.testing.expectEqual(integer, param_buf[0]);
+    try std.testing.expectEqual(now_ms, std.mem.readInt(i64, param_buf[1..9], .little));
+    // The literal after it is the literal, not the time.
+    try std.testing.expectEqual(integer, param_buf[9]);
+    try std.testing.expectEqual(@as(i64, 7), std.mem.readInt(i64, param_buf[10..18], .little));
 }

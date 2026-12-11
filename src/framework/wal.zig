@@ -31,7 +31,9 @@
 //!   [u128 checksum]       Aegis128L over everything after checksum
 //!   [u128 parent]         previous entry's checksum (hash chain)
 //!   [u64 op]              sequential counter
-//!   [i64 timestamp]       wall clock from set_time()
+//!   [i64 timestamp]       seconds since the epoch: the operation's time
+//!                         (`PipelineSlot.now_ms`), or the server's clock
+//!                         for a dead dispatch it records itself
 //!   [u64 completes_op]    dispatch op this entry resolves (0 = none)
 //!   [u32 entry_len]       total bytes including this header
 //!   [u16 operation]       Operation enum value

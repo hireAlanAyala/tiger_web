@@ -214,6 +214,83 @@ const count_named_source =
     \\
 ;
 
+/// The operation's time, in every phase. `msg.now` as it is is a
+/// parameter the server writes itself (one round trip): `clock` hands
+/// it back, and `due` compares it with the items whose name is a time
+/// in milliseconds. The handle writes what it was given into an item
+/// named `clock-<prefetch>-<handle>`.
+const clock_item_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb, RenderContext } from "tigerweb-node";
+    \\
+    \\// [route] .clock_item
+    \\// match POST /clock
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  const id = String(parsed.id || "");
+    \\  if (!id) return null;
+    \\  return { id, body: { id } };
+    \\}
+    \\
+    \\// [prefetch] .clock_item
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  const clock = db.query("SELECT ?1 AS now", msg.now);
+    \\  const due = db.queryAll(
+    \\    "SELECT name FROM items WHERE CAST(name AS INTEGER) BETWEEN 1 AND ?1 ORDER BY name",
+    \\    msg.now,
+    \\  );
+    \\  return { clock, due };
+    \\}
+    \\
+    \\// [handle] .clock_item
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  const clock = ctx.prefetched.clock as { now: number };
+    \\  const name = `clock-${clock.now}-${ctx.now}`;
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, name);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .clock_item
+    \\export function render(ctx: RenderContext): string {
+    \\  const clock = ctx.prefetched.clock as { now: number };
+    \\  const due = (ctx.prefetched.due as { name: string }[]).map((item) => item.name);
+    \\  return `<p>prefetch=${clock.now} render=${ctx.now} due=${due.join(",")}</p>`;
+    \\}
+    \\
+;
+
+/// Arithmetic on `msg.now` in a prefetch: the scanner does not read it,
+/// so the sidecar declares the query with the value it computed (two
+/// round trips). Its `route` runs in the sidecar and passes `req.now`
+/// on in the body.
+const clock_back_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\
+    \\// [route] .clock_back
+    \\// match GET /clock-back
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  return { id: "0".repeat(32), body: { at: req.now } };
+    \\}
+    \\
+    \\// [prefetch] .clock_back
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  return { back: db.query("SELECT ?1 AS before", msg.now - 86_400_000) };
+    \\}
+    \\
+    \\// [handle] .clock_back
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .clock_back
+    \\export function render(ctx: RenderContext): string {
+    \\  const back = ctx.prefetched.back as { before: number };
+    \\  return `<p>route=${ctx.body.at} before=${back.before} render=${ctx.now}</p>`;
+    \\}
+    \\
+;
+
 /// A handler that hands work to a worker: `worker` is the SDK's, and
 /// the call names the item the work is about. In the mode `throw` it
 /// fails after the call: the dispatch must go with it.
@@ -803,6 +880,91 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
     for (&threads) |*thread| thread.join();
     if (failures.load(.monotonic) != 0) dev.log_print();
     try std.testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+}
+
+test "scaffolded project: every phase is given the operation's time, and a prefetch reads it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    // Items named by a time: one long past, one far ahead.
+    const times = [_][]const u8{ "1000", "9999999999999" };
+    for (times, 0..) |name, index| {
+        const created = try dev.request(.POST, "/", try shell.fmt(
+            "{{\"id\":\"{x:0>32}\",\"name\":\"{s}\"}}",
+            .{ index + 1, name },
+        ));
+        try created.expect_ok();
+    }
+
+    const generated = try std.fs.cwd().readFileAlloc(
+        shell.arena.allocator(),
+        try shell.fmt("{s}/tigerweb/project.generated.zig", .{project}),
+        1024 * 1024,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .clock_item") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .clock_back") != null);
+
+    // One trip. The server wrote `msg.now` into both queries; the
+    // handle and the render were given the same time.
+    const id = "c10c" ++ "0" ** 28;
+    const before_ms = std.time.milliTimestamp();
+    const clock = try dev.request(.POST, "/clock", "{\"id\":\"" ++ id ++ "\"}");
+    const after_ms = std.time.milliTimestamp();
+    try clock.expect_ok();
+    const prefetch_ms = try number_after(clock.body, "prefetch=");
+    try std.testing.expectEqual(prefetch_ms, try number_after(clock.body, "render="));
+    try expect_time_near(prefetch_ms, before_ms, after_ms);
+    try std.testing.expect(std.mem.indexOf(u8, clock.body, "due=1000<") != null);
+
+    const written = try dev.request(.GET, "/find?q=clock-", null);
+    try written.expect_ok();
+    const name = try shell.fmt("found=clock-{d}-{d} ", .{ prefetch_ms, prefetch_ms });
+    try std.testing.expect(std.mem.indexOf(u8, written.body, name) != null);
+    // The log entry, in seconds.
+    const clock_item = try registry_value(shell, project, "clock_item");
+    try std.testing.expectEqual(
+        @divFloor(prefetch_ms, std.time.ms_per_s),
+        try wal_entry_timestamp_last(shell, project, clock_item),
+    );
+
+    // Two trips, arithmetic on the time: the query's parameter is the
+    // value the prefetch computed, from the time `route` was given too.
+    const before_back_ms = std.time.milliTimestamp();
+    const back = try dev.request(.GET, "/clock-back", null);
+    const after_back_ms = std.time.milliTimestamp();
+    try back.expect_ok();
+    const route_ms = try number_after(back.body, "route=");
+    try std.testing.expectEqual(route_ms, try number_after(back.body, "render="));
+    try std.testing.expectEqual(route_ms - 86_400_000, try number_after(back.body, "before="));
+    try expect_time_near(route_ms, before_back_ms, after_back_ms);
+}
+
+/// The decimal number after `label` in a page.
+fn number_after(body: []const u8, label: []const u8) !i64 {
+    const start = (std.mem.indexOf(u8, body, label) orelse return error.LabelMissing) + label.len;
+    var end = start;
+    while (end < body.len and std.ascii.isDigit(body[end])) end += 1;
+    return std.fmt.parseInt(i64, body[start..end], 10);
+}
+
+/// A server's time for a request sent between the test's two readings
+/// of its own clock. The server reads its clock once a tick (10 ms),
+/// before the request it dispatches is read: allow one second.
+fn expect_time_near(time_ms: i64, before_ms: i64, after_ms: i64) !void {
+    assert(before_ms <= after_ms);
+    const slack_ms = std.time.ms_per_s;
+    try std.testing.expect(time_ms >= before_ms - slack_ms);
+    try std.testing.expect(time_ms <= after_ms);
 }
 
 test "scaffolded project: a value of 60,000 bytes is written and read back whole" {
@@ -1530,6 +1692,8 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     try dir.writeFile(.{ .sub_path = "src/big_page.ts", .data = big_page_source });
     try dir.writeFile(.{ .sub_path = "src/store_long.ts", .data = store_long_source });
     try dir.writeFile(.{ .sub_path = "src/read_long.ts", .data = read_long_source });
+    try dir.writeFile(.{ .sub_path = "src/clock_item.ts", .data = clock_item_source });
+    try dir.writeFile(.{ .sub_path = "src/clock_back.ts", .data = clock_back_source });
 
     try shell.pushd(project);
     defer shell.popd();
@@ -1897,4 +2061,26 @@ fn wal_entries_count(
     }
     if (offset != bytes.len) return error.WalTrailingBytes;
     return count;
+}
+
+/// The timestamp of the last WAL entry of `operation`.
+fn wal_entry_timestamp_last(shell: *Shell, project: []const u8, operation: u16) !i64 {
+    assert(operation != 0); // 0 is the root entry.
+    const path = try shell.fmt("{s}/tiger_web.db.wal", .{project});
+    const bytes = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, wal_size_max);
+
+    var timestamp: ?i64 = null;
+    var offset: usize = 0;
+    while (offset + @sizeOf(EntryHeader) <= bytes.len) {
+        const header = std.mem.bytesToValue(
+            EntryHeader,
+            bytes[offset..][0..@sizeOf(EntryHeader)],
+        );
+        if (header.entry_len < @sizeOf(EntryHeader)) return error.WalEntryCorrupt;
+        if (offset + header.entry_len > bytes.len) return error.WalEntryTruncated;
+        if (header.operation == operation) timestamp = header.timestamp;
+        offset += header.entry_len;
+    }
+    if (offset != bytes.len) return error.WalTrailingBytes;
+    return timestamp orelse error.WalEntryMissing;
 }

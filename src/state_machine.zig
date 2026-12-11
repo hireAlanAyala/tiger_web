@@ -70,9 +70,12 @@ pub fn StateMachineType(comptime Storage: type) type {
         prng: PRNG,
         secret_key: *const [auth.key_length]u8,
 
-        /// Wall-clock time (seconds since epoch). Set by the server before
-        /// each process_inbox call. Used for order timeout_at.
-        now: i64,
+        /// The server's wall clock, in milliseconds since the Unix epoch,
+        /// as of its last tick (`update_time` in `server.zig`, every tick,
+        /// whatever is in flight). Not an operation's time: an operation
+        /// takes this value when it takes its pipeline slot and keeps it
+        /// to its end (`PipelineSlot.now_ms`). Zero until the first tick.
+        now_ms: i64,
 
         pub fn init(
             storage: *Storage,
@@ -83,15 +86,16 @@ pub fn StateMachineType(comptime Storage: type) type {
                 .storage = storage,
                 .prng = PRNG.from_seed(prng_seed),
                 .secret_key = secret_key,
-                .now = 0,
+                .now_ms = 0,
             };
         }
 
-        /// Set wall-clock time for this batch. Called by the server before
-        /// process_inbox so all operations in the tick see the same timestamp.
-        pub fn set_time(self: *StateMachine, now: i64) void {
-            assert(now > 0);
-            self.now = now;
+        /// Set the server's wall clock (`now_ms`). Called by the server
+        /// every tick. Not clamped: the wall clock may step back, and
+        /// the time is what it says.
+        pub fn set_time(self: *StateMachine, now_ms: i64) void {
+            assert(now_ms > 0);
+            self.now_ms = now_ms;
         }
 
         /// Transaction boundary for tick-level batching. The server wraps

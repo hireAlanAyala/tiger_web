@@ -480,6 +480,9 @@ const Request = struct {
     saved_len: u32 = 0,
     /// A route result was taken: the next CALL is its handle_render.
     route_follows: bool = false,
+    /// The time its first CALL carried: every CALL of it carries the
+    /// same. Zero before its first CALL.
+    now_ms: i64 = 0,
     /// What `.either_handle` changed when it was taken.
     either_entry_len: u32 = 0,
     either_rows_delta: i64 = 0,
@@ -896,6 +899,10 @@ const Call = struct {
     server_seq: u32,
     request_id: u64,
     kind: CallKind,
+    /// The operation's time, which every CALL here starts its args
+    /// with (`protocol.operation_time_size`).
+    now_ms: i64,
+    /// The args after it.
     args: []const u8,
 };
 
@@ -921,12 +928,17 @@ fn call_next(env: *Env) ?Call {
         const name = payload[11..][0..name_len];
         const kind = std.meta.stringToEnum(CallKind, name) orelse
             @panic("sidecar answer fuzz: a CALL for a function no sidecar has");
+        const now_ms = protocol.operation_time_read(payload[11 + name_len ..]).?;
+        // The time of the operation the slot holds, whichever CALL of
+        // it this is.
+        assert(now_ms == env.server.pipeline_slots[index].now_ms);
         return .{
             .slot = @intCast(index),
             .server_seq = server_seq,
             .request_id = std.mem.readInt(u64, payload[1..9], .big),
             .kind = kind,
-            .args = payload[11 + name_len ..],
+            .now_ms = now_ms,
+            .args = payload[11 + name_len + protocol.operation_time_size ..],
         };
     }
     return null;
@@ -1019,8 +1031,11 @@ const Answered = struct {
 
 fn call_answer(env: *Env, call: Call) void {
     if (call.kind == .worker_completion) return completion_answer(env, call);
-    // Every CALL but a completion's is for the request in flight.
+    // Every CALL but a completion's is for the request in flight, and
+    // carries the one time it was given, on one trip or two.
     assert(env.request.active);
+    if (env.request.now_ms == 0) env.request.now_ms = call.now_ms;
+    assert(call.now_ms == env.request.now_ms);
     switch (call.kind) {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
@@ -1257,6 +1272,11 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
 
     const after = snapshot(env);
     const entry = entry_appended(env, before, after);
+    // The entry is the operation's, stamped with its time: in seconds,
+    // the log's unit.
+    if (entry) |bytes| {
+        assert(entry_header(bytes).timestamp == @divFloor(call.now_ms, std.time.ms_per_s));
+    }
     if (answered.route != null) {
         route_checked(env, answered, before, after, entry);
     } else if (answered.completes != null) {

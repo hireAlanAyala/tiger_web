@@ -34,13 +34,14 @@ import {
 } from "./synchronous.ts";
 import { readRowSet, writeParams } from "./serde.ts";
 import {
-  handleAnswerEncode, prefetchedRead, routeAnswerEncode, routeBodyCheck, route_body_max,
-  statementRefusal, writeRecord, type Write,
+  handleAnswerEncode, operationTimeRead, prefetchedRead, routeAnswerEncode, routeBodyCheck,
+  route_body_max, statementRefusal, writeRecord, type Write,
 } from "./answer.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
   worker_result_max, worker_queries_max, failure_text_max, frame_max, body_max_default,
+  operation_time_size,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
@@ -142,7 +143,7 @@ function dbExecute(sql: string, ...params: unknown[]): void {
 const _emptyRows: any[] = [];
 const _emptyParams: Record<string, string> = {};
 const _handleCtx: any = {
-  operation: "", id: "", body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {},
   write: ctxWrite,
 };
@@ -154,13 +155,13 @@ const workerIdSize = 16;
 // request's context has no `worker_failed`, and a completion's always
 // has one, a boolean.
 const _completionCtx: any = {
-  operation: "", id: "", body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {}, worker_failed: false,
   write: ctxWrite,
 };
 
 const _renderCtx: any = {
-  operation: "", id: "", status: "", body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, status: "", body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {},
 };
 
@@ -239,14 +240,23 @@ if (socketPath) {
 // JS only runs handler logic. C writes RESULT back to SHM.
 // funcIndex: 4=handle_render (1-RT), 5=route_prefetch (2-RT first half),
 // 6=worker_completion (a worker's outcome, for the handler that completes it)
+//
+// Each of them is a CALL of an operation, and its args begin with the
+// operation's time (answer.ts, operationTimeRead): the `now` every phase
+// of that operation is given. The rest of the args follow it.
 
 client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer): Uint8Array => {
   try {
+    if (funcIndex < 4 || funcIndex > 6) {
+      return failureResult(requestId, `unknown function index ${funcIndex}`);
+    }
+    const nowMs = operationTimeRead(args);
+    const rest = args.subarray(operation_time_size);
     switch (funcIndex) {
-      case 4: return dispatchHandleRender(requestId, args);
-      case 5: return dispatchRoutePrefetch(requestId, args);
-      case 6: return dispatchWorkerCompletion(requestId, args);
-      default: return failureResult(requestId, `unknown function index ${funcIndex}`);
+      case 4: return dispatchHandleRender(requestId, nowMs, rest);
+      case 5: return dispatchRoutePrefetch(requestId, nowMs, rest);
+      case 6: return dispatchWorkerCompletion(requestId, nowMs, rest);
+      default: throw new Error(`unreachable: function index ${funcIndex}`);
     }
   } catch (e: any) {
     // Where it was thrown, for whoever reads the server's log: the
@@ -325,8 +335,8 @@ function buildResult(requestId: bigint, flag: number, data: Uint8Array): Uint8Ar
 // all SQL declarations. The server executes the SQL and sends
 // rows back in the handle_render CALL (second half).
 
-function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array {
-  // Same args as dispatchRoute: [method:1][path_len:2 BE][path][body_len:2 BE][body]
+function dispatchRoutePrefetch(requestId: bigint, nowMs: number, args: Uint8Array): Uint8Array {
+  // After the time: [method:1][path_len:2 BE][path][body_len:2 BE][body]
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
   const method = args[pos]; pos += 1;
@@ -337,7 +347,7 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
 
   const methodStr = methodNames[method];
   if (!methodStr) return failureResult(requestId, `route_prefetch: unknown method ${method}`);
-  return routePrefetch(requestId, methodStr, path, body, "", FLAG_SUCCESS);
+  return routePrefetch(requestId, nowMs, methodStr, path, body, "", FLAG_SUCCESS);
 }
 
 // Try every route in the table on a request; for the first whose
@@ -345,7 +355,7 @@ function dispatchRoutePrefetch(requestId: bigint, args: Uint8Array): Uint8Array 
 // under `acceptedFlag`. `skipOperation` names an operation whose routes
 // the caller already ran (and which declined), or is "".
 function routePrefetch(
-  requestId: bigint, methodStr: string, path: string, body: string,
+  requestId: bigint, nowMs: number, methodStr: string, path: string, body: string,
   skipOperation: string, acceptedFlag: number,
 ): Uint8Array {
   // --- Route phase ---
@@ -355,19 +365,19 @@ function routePrefetch(
     if (entry.operation === skipOperation) continue;
     const routeFn = modules[entry.operation]?.route;
     if (!routeFn) continue;
-    routeResult = runRoute(entry, routeFn, methodStr, path, body);
+    routeResult = runRoute(entry, routeFn, methodStr, path, body, nowMs);
     if (routeResult) { matchedOp = entry.operation; break; }
   }
 
   if (!routeResult) return buildResult(requestId, FLAG_ROUTE_DECLINED, new Uint8Array(0));
-  return prefetchResult(requestId, matchedOp, routeResult, body, acceptedFlag);
+  return prefetchResult(requestId, nowMs, matchedOp, routeResult, body, acceptedFlag);
 }
 
 // Answer with a route result: the operation whose `route` accepted, the
 // id and body it returned, and the queries its `prefetch` declares for
 // them. The server runs the queries and sends the rows in a second CALL.
 function prefetchResult(
-  requestId: bigint, matchedOp: string, routeResult: RouteOutcome, body: string,
+  requestId: bigint, nowMs: number, matchedOp: string, routeResult: RouteOutcome, body: string,
   acceptedFlag: number,
 ): Uint8Array {
   // What `prefetch` declares for this id and body. A prefetch that
@@ -381,6 +391,9 @@ function prefetchResult(
     id: idHex,
     body: JSON.parse(bodyJsonText),
     ...(routeResult.params || {}),
+    // The operation's, whatever `route` returned: the server runs the
+    // queries declared here with it, and gives `handle` the same.
+    now: nowMs,
   };
   let captured: PrefetchCapture = { queries: [], keys: [] };
   if (mod?.prefetch) {
@@ -459,14 +472,14 @@ function _budgetReport() {
   );
 }
 
-function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
+function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
-  // Parse: [operation:2 BE][id:16 LE][route_len:2 BE][method:1][path]
-  //   [params_len:2 BE][params][body_len:2 BE][body]
+  // Parse, after the time: [operation:2 BE][id:16 LE][route_len:2 BE]
+  //   [method:1][path][params_len:2 BE][params][body_len:2 BE][body]
   //   [row_set_count:1][row_sets...]
   const opValue = dv.getUint16(pos, false); pos += 2;
   const opName = reverseOpMap[opValue];
@@ -510,7 +523,7 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     const entries = routesByOperation[opName];
     if (routeFn && entries) {
       for (const entry of entries) {
-        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr);
+        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr, nowMs);
         if (outcome) break;
       }
     }
@@ -518,7 +531,8 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     // route may share the pattern (list and search on one URL): try the
     // rest of the table, and tell the server which operation it is.
     if (!outcome) {
-      return routePrefetch(requestId, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
+      return routePrefetch(
+        requestId, nowMs, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
     }
     id = routedId(outcome);
     // The same limit as on two trips (`routeAnswerEncode`), though this
@@ -531,9 +545,10 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
     // they are the wrong rows: have the server run the queries again,
     // as declared for this id and body. Two round trips, right answer.
     const queries = prefetchParams[opName];
-    if (!queries || !prefetchParamsMatch(queries, id, body, serverParams, _paramsScratch)) {
+    if (!queries ||
+      !prefetchParamsMatch(queries, { id, body, now: nowMs }, serverParams, _paramsScratch)) {
       warnPrefetchRefused(opName);
-      return prefetchResult(requestId, opName, outcome, bodyStr, FLAG_REROUTED);
+      return prefetchResult(requestId, nowMs, opName, outcome, bodyStr, FLAG_REROUTED);
     }
   } else if (bodyLen > 0) {
     try {
@@ -550,7 +565,7 @@ function dispatchHandleRender(requestId: bigint, args: Uint8Array): Uint8Array {
   const prefetched = prefetchedRead(args, pos, opName, prefetchKeyMap[opName] || []);
 
   const ctx = _handleCtx;
-  ctx.operation = opName; ctx.id = id; ctx.body = body;
+  ctx.operation = opName; ctx.id = id; ctx.now = nowMs; ctx.body = body;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   return handleRender(requestId, opName, ctx, true, startTime, t0);
 }
@@ -561,13 +576,13 @@ const WORKER_OUTCOME_DEAD = 2;
 /// A worker finished, failed or was given up on: run the handler that
 /// completes it. Not a request: no route, no prefetched rows, nobody to
 /// render for. The answer has the layout of a handle_render RESULT.
-function dispatchWorkerCompletion(requestId: bigint, args: Uint8Array): Uint8Array {
+function dispatchWorkerCompletion(requestId: bigint, nowMs: number, args: Uint8Array): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
-  // Parse: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
+  // Parse, after the time: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
   const opValue = dv.getUint16(pos, false); pos += 2;
   const opName = reverseOpMap[opValue];
   if (!opName) {
@@ -592,8 +607,9 @@ function dispatchWorkerCompletion(requestId: bigint, args: Uint8Array): Uint8Arr
   // carries no body: what went wrong is in the server's log, and a
   // handler must not mistake an error text for a result.
   const succeeded = outcome === WORKER_OUTCOME_SUCCESS;
+  // The completion's own time: a new operation, not its dispatch's.
   const ctx = _completionCtx;
-  ctx.operation = opName; ctx.id = id;
+  ctx.operation = opName; ctx.id = id; ctx.now = nowMs;
   ctx.body = succeeded && bodyLen > 0
     ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
   ctx.prefetched = {}; ctx.rows = _emptyRows;
@@ -655,7 +671,7 @@ function handleRender(
   let html = "";
   if (render && mod?.render) {
     const rc = _renderCtx;
-    rc.operation = opName; rc.id = id; rc.status = status;
+    rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
     rc.body = body; rc.prefetched = prefetched;
     let page: unknown;
     try {

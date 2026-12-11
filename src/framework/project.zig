@@ -32,7 +32,10 @@ pub fn RouteType(comptime Operation: type) type {
 
 /// Where the server takes a query parameter from in the request,
 /// before the handler's route function has run. `id` is the path's
-/// `:id`; `field` names a path parameter or a body field.
+/// `:id`; `field` names a path parameter or a body field. `now` is the
+/// operation's time, `msg.now` (`protocol.operation_time_size`): the
+/// server fixed it before it runs the queries and sends the same value
+/// in the CALL, so it is known exactly, not predicted.
 pub const ParamSource = enum {
     none,
     id,
@@ -41,6 +44,7 @@ pub const ParamSource = enum {
     zero_id,
     literal_int,
     body_json_array,
+    now,
 };
 
 /// What a body field that is absent (or not a string) is bound as.

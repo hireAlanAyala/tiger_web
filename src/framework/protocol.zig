@@ -416,7 +416,10 @@ pub const CallTag = enum(u8) {
 /// declarations are at most `declarations_max` bytes, and the server
 /// refuses a RESULT past a limit whole. The later steps of that series
 /// belong to this version and do not bump it again.
-pub const protocol_version: u16 = 9;
+/// Version 10 gave the CALLs of an operation (route_prefetch,
+/// handle_render, worker_completion) the operation's time, first in
+/// their args (`operation_time_size`).
+pub const protocol_version: u16 = 10;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
@@ -800,6 +803,67 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
         pos += args.len;
     }
     return pos;
+}
+
+/// The operation's time: the CALLs that start or continue an operation
+/// (route_prefetch, handle_render, worker_completion) begin their args
+/// with it, `[now_ms: u64 BE]`, the same value in every CALL of one
+/// operation, whether it takes one round trip or two and however long
+/// it waits for the mutation turn. It is what the handler's phases are
+/// given as `now`: milliseconds since the Unix epoch, as `Date.now()`
+/// returns them, taken from the server's clock when the operation took
+/// its pipeline slot (`PipelineSlot.now_ms` in `server.zig`).
+///
+/// Eight bytes, unsigned: the wall clock of a running server is past
+/// the epoch, and a u64 of milliseconds says any time it can. The SDK
+/// reads it as a number, exact to 2^53 ms (the year 287,396), and
+/// refuses a CALL whose time is past that, or zero.
+///
+/// It is not an ordering. The wall clock may step back between two
+/// operations (an administrator, NTP), and the time is what the clock
+/// said, not clamped to the last one: a clamped clock is still wrong
+/// after a bad jump is corrected. Only what is true is asserted: it is
+/// positive, and fits the wire type.
+///
+/// A worker's own CALL (the worker region) does not carry it: a worker
+/// function is not a phase of an operation, and reads the real clock.
+pub const operation_time_size = 8;
+
+/// Write the operation's time at the start of a CALL's args. Returns
+/// the bytes written.
+pub fn operation_time_write(buf: []u8, now_ms: i64) usize {
+    assert(now_ms > 0);
+    assert(buf.len >= operation_time_size);
+    std.mem.writeInt(u64, buf[0..operation_time_size], @intCast(now_ms), .big);
+    return operation_time_size;
+}
+
+/// The operation's time at the start of a CALL's args, or null when
+/// the args are too short to hold one or it is not a time
+/// `operation_time_write` writes (zero, or past `maxInt(i64)`).
+pub fn operation_time_read(args: []const u8) ?i64 {
+    if (args.len < operation_time_size) return null;
+    const now_ms = std.mem.readInt(u64, args[0..operation_time_size], .big);
+    if (now_ms == 0) return null;
+    if (now_ms > std.math.maxInt(i64)) return null;
+    return @intCast(now_ms);
+}
+
+test "operation time: written and read back; zero and past i64 are not times" {
+    var buf: [operation_time_size]u8 = undefined;
+    for ([_]i64{ 1, 1_765_000_000_123, std.math.maxInt(i64) }) |now_ms| {
+        try std.testing.expectEqual(@as(usize, 8), operation_time_write(&buf, now_ms));
+        try std.testing.expectEqual(@as(?i64, now_ms), operation_time_read(&buf));
+    }
+    // Big-endian, as every length and id of a frame.
+    _ = operation_time_write(&buf, 0x0102_0304_0506_0708);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &buf);
+
+    try std.testing.expectEqual(@as(?i64, null), operation_time_read(buf[0..7]));
+    std.mem.writeInt(u64, &buf, 0, .big);
+    try std.testing.expectEqual(@as(?i64, null), operation_time_read(&buf));
+    std.mem.writeInt(u64, &buf, @as(u64, std.math.maxInt(i64)) + 1, .big);
+    try std.testing.expectEqual(@as(?i64, null), operation_time_read(&buf));
 }
 
 /// The bytes of a RESULT frame before its data: the tag, the request
@@ -1220,7 +1284,10 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // The CALL does not say whether the request is Datastar's, so
         // the SDK checks the larger of the two budgets; the server
         // refuses a Datastar page in the 16 bytes between them.
-        "\"page_max\":{d}", .{
+        "\"page_max\":{d}," ++
+        // The bytes of the operation's time that start the args of an
+        // operation's CALLs.
+        "\"operation_time_size\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1239,6 +1306,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         declarations_max,
         @import("http.zig").body_max,
         @import("http_response.zig").page_max(.large, false),
+        operation_time_size,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
@@ -1413,12 +1481,15 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     //          mode=query, param_count=1, param=[text, "test_value"]
     // Frame 3: QUERY_RESULT — request_id=1, query_id=7,
     //          row_set=[1 col "id" integer, 1 row, value=42]
+    // Frame 4: CALL — handle_render as the server builds it after two
+    //          trips: request_id=2, now_ms=1_765_000_000_123, op=0x0114,
+    //          id=0x01..0x10, no route section, body="{}", no row sets
 
     var file_buf: [4096]u8 = undefined;
     var fpos: usize = 0;
 
     // Frame count.
-    file_buf[fpos] = 4;
+    file_buf[fpos] = 5;
     fpos += 1;
 
     // Frame 0: CALL
@@ -1509,6 +1580,31 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         fpos += 4;
         stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..pos], buf[0..pos]);
         fpos += pos;
+    }
+
+    // Frame 4: handle_render CALL, from the server's own builder.
+    {
+        const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(
+            @import("http.zig").body_max,
+        );
+        const buf = std.testing.allocator.alloc(u8, frame_max) catch unreachable;
+        defer std.testing.allocator.free(buf);
+
+        var id: u128 = 0;
+        for (0..16) |i| id |= @as(u128, i + 1) << @intCast(8 * i); // LE bytes 0x01..0x10
+        const len = HandleRender.build_frame(buf, 2, &.{
+            .now_ms = 1_765_000_000_123,
+            .operation = 0x0114,
+            .id = id,
+            .route = null,
+            .body = "{}",
+            .rows_data = "",
+            .row_set_count = 0,
+        });
+        std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
+        fpos += 4;
+        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
+        fpos += len;
     }
 
     const file = std.fs.cwd().createFile("packages/vectors/frames.bin", .{}) catch unreachable;

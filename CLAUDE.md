@@ -197,7 +197,10 @@ back the dispatcher:
   `pipeline_slots_max` of them in a slice allocated once at startup
   (a slot is about 400 KB, too big for the stack). `acquire_idle_slot`
   picks the first `.idle` slot; release is implicit when
-  `pipeline_reset` sets the slot back to `.idle`.
+  `pipeline_reset` sets the slot back to `.idle`. A slot holds its
+  operation's time (`now_ms`), the server's clock when the slot was
+  taken: every CALL, handler phase and log entry of the operation uses
+  it (`docs/internal/decision-operation-time.md`).
 - `sidecar_channels: [sidecar_count]SidecarChannel` — per-Unix-socket
   transport state, one channel per sidecar process the supervisor
   spawned. Each carries a `ready` flag (READY-handshake state) and
@@ -262,15 +265,15 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | File | Role |
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations, validates status exhaustiveness + SQL read/write, reads a worker's `// timeout` |
-| `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`), `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
+| `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
+| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's time that begins a CALL's args (`operation_time_size`), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
 | `packages/ts/src/prefetch_capture.ts` | What a `prefetch` declares, learned by running it (two round trips): queries matched to their names by identity; promises and anything that is not a query refused |
 | `packages/ts/src/synchronous.ts` | route, prefetch, handle and render are synchronous: the checks the sidecar makes at load (`async`) and at the call (a returned promise) |
 | `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
-| `packages/ts/src/answer.ts` | Encodes what the sidecar answers (route result, declarations, handle answer) and reads the rows of a CALL; asserts the limits the calls checked, refuses a page or answer that does not fit. Limits from the generated vectors |
+| `packages/ts/src/answer.ts` | Encodes what the sidecar answers (route result, declarations, handle answer) and reads the time and rows of a CALL; asserts the limits the calls checked, refuses a page or answer that does not fit. Limits from the generated vectors |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
@@ -285,7 +288,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `peer_pid` (the process on the other end of a Unix socket, from the kernel), `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum, and the limits (`sql_max`, `writes_max`, `queries_max`, `declarations_max`, `cell_value_max`, …), each with its reasoning. Also the time limits the build names: a request CALL's (`sidecar_response_timeout_ms`, 5 s), a worker's timeout range and default (`worker_timeout_min_ms`, `worker_timeout_default_ms`, `worker_timeout_max_ms`), and `in_flight_workers_max`; `constants.zig` gives them on. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
-| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the room for rows shrinks as the project's body limit grows; the operation is its wire value |
+| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the operation's time first, then the operation as its wire value; the room for rows shrinks as the project's body limit grows. The worker_completion CALL (`build_worker_completion_frame`) |
 | `src/framework/sidecar_answer.zig` | `SidecarAnswerType(App)` — reads what a sidecar answered (the handle answer, a two-trip route result and its declarations) from bytes into a slot's sidecar state (`Slot`), refusing an answer whole; owns `handle_answer_max`. What needs the server (stages, the pending index, the large response buffers) stays in `server.zig` |
 | `src/framework/prefetch_params.zig` | Builds the parameters of a native prefetch's queries from the request (id, path parameters, JSON body fields) in the wire format, with the small bounded JSON readers it uses. Running the queries stays in `server.zig` |
 | `src/framework/failure_page.zig` | The framework's own page for a request it could not carry out — HTTP 200, a whole document for a navigation or one Datastar append event, saying only what is known (`Outcome`: nothing applied, failed, saved but not shown); `outcome_of` reads the marker back for tests and tools |
@@ -335,7 +338,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | File | Role |
 |---|---|
 | `examples/ecommerce-zig/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
-| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries |
+| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
 | `examples/ecommerce-zig/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
 | `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig` |
 

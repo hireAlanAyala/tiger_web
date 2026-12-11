@@ -89,6 +89,8 @@ function direct(outcome: RouteOutcome, requestBody: string): { id: string; body:
   return { id: routedId(outcome), body: routedBody(outcome, requestBody) };
 }
 
+// An operation's time, as a CALL gives it: milliseconds since the epoch.
+const now = 1_765_000_000_123;
 const uuid_a = "aabbccdd11223344aabbccdd11223344";
 const uuid_b = "0123456789abcdef0123456789abcdef";
 
@@ -103,20 +105,21 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
   let seen: any = null;
   const accept: RouteFunction = (request) => { seen = request; return { id: request.params.id }; };
 
-  assert(runRoute(entry, accept, "post", "/things/1", "") === null, "method mismatch → null");
+  assert(runRoute(entry, accept, "post", "/things/1", "", now) === null, "method mismatch → null");
   assert(seen === null, "route not called on method mismatch");
-  assert(runRoute(entry, accept, "get", "/other/1", "") === null, "pattern mismatch → null");
+  assert(runRoute(entry, accept, "get", "/other/1", "", now) === null, "pattern mismatch → null");
   assert(seen === null, "route not called on pattern mismatch");
 
-  const outcome = runRoute(entry, accept, "get", "/things/7?tab=stock&ignored=x", "{}");
+  const outcome = runRoute(entry, accept, "get", "/things/7?tab=stock&ignored=x", "{}", now);
   assertEq(outcome, { id: "7" }, "route result returned");
   assertEq(seen.params, { id: "7", tab: "stock" }, "path param + declared query param only");
   assertEq(seen.path, "/things/7?tab=stock&ignored=x", "route sees the full request target");
   assertEq(seen.method, "get", "route sees the method");
   assertEq(seen.body, "{}", "route sees the raw body");
+  assertEq(seen.now, now, "route sees the operation's time, a number of milliseconds");
 
-  assert(runRoute(entry, () => null, "get", "/things/7", "") === null, "declined → null");
-  assert(runRoute(entry, () => undefined, "get", "/things/7", "") === null, "undefined → null");
+  assert(runRoute(entry, () => null, "get", "/things/7", "", now) === null, "declined → null");
+  assert(runRoute(entry, () => undefined, "get", "/things/7", "", now) === null, "undefined → null");
 }
 
 // --- routedId -----------------------------------------------------------
@@ -146,7 +149,7 @@ function sameOnBothPaths(
   name: string, entry: RouteEntry, routeFn: RouteFunction,
   method: string, path: string, body: string, expected: { id: string; body: unknown } | null,
 ): void {
-  const outcome = runRoute(entry, routeFn, method, path, body);
+  const outcome = runRoute(entry, routeFn, method, path, body, now);
   if (expected === null) {
     assert(outcome === null, `${name}: declined`);
     return;
@@ -235,16 +238,18 @@ const serverParams = (...queries: number[][][]): Uint8Array =>
 
 const scratch = new Uint8Array(1024);
 const product_id = "aabbccdd11223344aabbccdd11223344";
+/** The message a handler's own prefetch is given, at the operation's time. */
+const routed = (id: string, body: unknown) => ({ id, body, now });
 const by_id: PrefetchQuerySpec[] = [{ params: [{ source: "id" }] }];
 
 // The id is the path's: what the server used is what `route` returned.
 assert(
-  prefetchParamsMatch(by_id, product_id, {}, serverParams([text(product_id)]), scratch),
+  prefetchParamsMatch(by_id, routed(product_id, {}), serverParams([text(product_id)]), scratch),
   "prefetch params: id from the path matches",
 );
 // `route` took the id from the body; the server used the path's (zero).
 assert(
-  !prefetchParamsMatch(by_id, product_id, {}, serverParams([text("0".repeat(32))]), scratch),
+  !prefetchParamsMatch(by_id, routed(product_id, {}), serverParams([text("0".repeat(32))]), scratch),
   "prefetch params: a different id is refused",
 );
 // A literal and a body field, over two queries.
@@ -254,7 +259,7 @@ const two_queries: PrefetchQuerySpec[] = [
 ];
 assert(
   prefetchParamsMatch(
-    two_queries, product_id, { target_id: "t1" },
+    two_queries, routed(product_id, { target_id: "t1" }),
     serverParams([text(product_id), integer(50)], [text("t1")]), scratch,
   ),
   "prefetch params: literal and body field match",
@@ -263,7 +268,7 @@ assert(
 // in the request and stopped, so it sent one parameter fewer.
 assert(
   !prefetchParamsMatch(
-    two_queries, product_id, { target_id: "t1" },
+    two_queries, routed(product_id, { target_id: "t1" }),
     serverParams([text(product_id), integer(50)], []), scratch,
   ),
   "prefetch params: a parameter the server could not find is refused",
@@ -272,14 +277,14 @@ assert(
 // an integer to the handler's own prefetch. Different rows in SQLite.
 assert(
   !prefetchParamsMatch(
-    two_queries, product_id, { target_id: 7 },
+    two_queries, routed(product_id, { target_id: 7 }),
     serverParams([text(product_id), integer(50)], [text("7")]), scratch,
   ),
   "prefetch params: text where the handler would pass a number is refused",
 );
 // A field `route` did not return is NULL to the handler's prefetch.
 assert(
-  expectedParams(two_queries, product_id, {}, scratch) ===
+  expectedParams(two_queries, routed(product_id, {}), scratch) ===
     serverParams([text(product_id), integer(50)], [[0x05]]).length,
   "prefetch params: a missing body field is NULL",
 );
@@ -289,24 +294,36 @@ const by_items: PrefetchQuerySpec[] = [
 ];
 assert(
   prefetchParamsMatch(
-    by_items, "0".repeat(32), { items: [{ product_id: "a" }, { product_id: "b" }] },
+    by_items, routed("0".repeat(32), { items: [{ product_id: "a" }, { product_id: "b" }] }),
     serverParams([text('["a","b"]')]), scratch,
   ),
   "prefetch params: JSON array of a subfield matches",
 );
+// The operation's time, `msg.now`: the server wrote it as an integer,
+// the number the handler's prefetch passes. Any other time is refused:
+// the rows would be for another moment.
+const by_now: PrefetchQuerySpec[] = [{ params: [{ source: "now" }] }];
+assert(
+  prefetchParamsMatch(by_now, routed(product_id, {}), serverParams([integer(now)]), scratch),
+  "prefetch params: the operation's time matches",
+);
+assert(
+  !prefetchParamsMatch(by_now, routed(product_id, {}), serverParams([integer(now - 1)]), scratch),
+  "prefetch params: another time is refused",
+);
 // No queries at all: one byte, the count.
 assert(
-  prefetchParamsMatch([], product_id, {}, serverParams(), scratch),
+  prefetchParamsMatch([], routed(product_id, {}), serverParams(), scratch),
   "prefetch params: an operation with no queries matches",
 );
 // Truncated or over-long server bytes never match.
 assert(
-  !prefetchParamsMatch(by_id, product_id, {}, serverParams([text(product_id)]).subarray(0, 20), scratch),
+  !prefetchParamsMatch(by_id, routed(product_id, {}), serverParams([text(product_id)]).subarray(0, 20), scratch),
   "prefetch params: truncated parameters are refused",
 );
 // Parameters that do not fit the scratch buffer are refused, not cut.
 assert(
-  expectedParams(by_id, product_id, {}, new Uint8Array(8)) === -1,
+  expectedParams(by_id, routed(product_id, {}), new Uint8Array(8)) === -1,
   "prefetch params: an expected list that does not fit is a difference",
 );
 
@@ -314,11 +331,11 @@ assert(
 // 256 parameters are a difference, never a count of 0.
 assert(
   expectedParams([{ params: new Array(256).fill({ source: "literal_int", value: 1 }) }],
-    product_id, {}, new Uint8Array(4096)) === -1,
+    routed(product_id, {}), new Uint8Array(4096)) === -1,
   "prefetch params: 256 parameters of one query are a difference, not a count of 0",
 );
 assert(
-  expectedParams(new Array(256).fill({ params: [] }), product_id, {}, new Uint8Array(4096)) === -1,
+  expectedParams(new Array(256).fill({ params: [] }), routed(product_id, {}), new Uint8Array(4096)) === -1,
   "prefetch params: 256 queries are a difference, not a count of 0",
 );
 

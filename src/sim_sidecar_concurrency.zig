@@ -472,3 +472,57 @@ test "sidecar: response contains rendered HTML" {
     try std.testing.expect(resp.body.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
 }
+
+/// The time of the one slot in `stage`.
+fn slot_time(h: *TestHarness, stage: anytype) i64 {
+    assert(slots_in_stage(h, stage) == 1);
+    for (h.server.pipeline_slots) |*slot| {
+        if (slot.stage == stage) return slot.now_ms;
+    }
+    unreachable;
+}
+
+test "operation time: the clock moves while a slot is held; a later request gets a later time" {
+    // The server's clock was read only while no slot was active: under
+    // steady load it stopped, and every request got the time the last
+    // idle moment had. Two reads, 1.5 s apart, while the first waits
+    // for its sidecar.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.run_server_until(one_slot_handle_pending);
+    const first_ms = slot_time(&h, .handle_pending);
+
+    run_server_ticks(&h, 150);
+    try std.testing.expect(h.sm.now_ms >= first_ms + 1_500);
+    // The first keeps its own.
+    try std.testing.expectEqual(first_ms, slot_time(&h, .handle_pending));
+
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(two_slots_handle_pending);
+    var second_ms: i64 = 0;
+    for (h.server.pipeline_slots) |*slot| {
+        if (slot.now_ms != first_ms) second_ms = slot.now_ms;
+    }
+    try std.testing.expect(second_ms >= first_ms + 1_500);
+
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try resps.a.expect_ok();
+    try resps.b.expect_ok();
+    // Each CALL carried its own operation's time.
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.call_times_count);
+    var seen_first = false;
+    var seen_second = false;
+    for (h.sidecar.call_times[0..2]) |call| {
+        try std.testing.expectEqual(.handle_render, call.function);
+        if (call.now_ms == first_ms) seen_first = true;
+        if (call.now_ms == second_ms) seen_second = true;
+    }
+    try std.testing.expect(seen_first);
+    try std.testing.expect(seen_second);
+}

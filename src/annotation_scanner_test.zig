@@ -2005,6 +2005,45 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
     try std.testing.expect(plan_arrow.one_trip[0].params[0].source == .id);
 }
 
+test "prefetch_plan: msg.now as it is runs in one trip; arithmetic on it takes two" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints;
+
+    // The operation's time, given as it is: the server writes it.
+    const as_is =
+        \\{
+        \\  return { due: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", msg.now) };
+        \\}
+    ;
+    const plan = prefetch_plan(arena.allocator(), as_is, false, '"', true, hints, 0);
+    try std.testing.expectEqual(@as(usize, 1), plan.one_trip.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.one_trip[0].params.len);
+    try std.testing.expect(plan.one_trip[0].params[0].source == .now);
+
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+
+    try emit_manifest_queries(buf.writer(), plan.one_trip);
+    try std.testing.expectEqualStrings(
+        ", \"queries\": [{ \"params\": [{ \"source\": \"now\" }] }]",
+        buf.items,
+    );
+
+    // Arithmetic is not read: the sidecar declares the query, with the
+    // value its prefetch computed.
+    const computed =
+        \\{
+        \\  return {
+        \\    old: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", msg.now - 86_400_000),
+        \\  };
+        \\}
+    ;
+    try std.testing.expect(prefetch_plan(arena.allocator(), computed, false, '"', true, hints, 0) ==
+        .two_trips);
+}
+
 // --- Following `route` ---
 
 fn test_route_trace(arena: std.mem.Allocator, body: []const u8, pattern: []const u8) RouteTrace {

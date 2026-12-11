@@ -1,4 +1,5 @@
-// The limits a handler can meet, as the sidecar holds them.
+// The limits a handler can meet, as the sidecar holds them; and the
+// time each phase is given, the one its CALL carries.
 //
 // The sidecar (createSidecar, src/sidecar.ts) is run in this process on
 // a region the test makes, as the server would, and given CALLs; the
@@ -21,8 +22,8 @@ import { join } from "node:path";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
-  buildCallFrame, cell_value_max, declarations_max, frame_max, page_max, queries_max, ResultFlag,
-  sql_max, writes_max,
+  buildCallFrame, cell_value_max, declarations_max, frame_max, operation_time_size, page_max,
+  queries_max, ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -48,6 +49,9 @@ const thisFile = "sidecar_limits_test.ts";
 // --- The handlers. What a handle saw, for the tests that ask whether it ran.
 let handleRan = false;
 let handleSaw: unknown = null;
+// What each phase of `time_*` was given as `now`, by phase.
+const timeSeen: Record<string, unknown> = {};
+const timeQuery = "SELECT ?1 AS now";
 const insert = "INSERT INTO items (id, name) VALUES (?1, ?2)";
 const page = (bytes: number) => "x".repeat(bytes);
 const writesThen = (count: number, pageBytes: number) => ({
@@ -176,6 +180,20 @@ const modules: Record<string, any> = {
     handle: () => "ok",
     render: () => "page",
   },
+  // Every phase writes down the time it was given; the prefetch passes
+  // it to a query as it is.
+  time_phases: {
+    route: (req: any) => { timeSeen.route = req.now; return { id, body: {} }; },
+    prefetch: (msg: any, db: any) => {
+      timeSeen.prefetch = msg.now;
+      return { clock: db.query(timeQuery, msg.now) };
+    },
+    handle: (ctx: any) => { timeSeen.handle = ctx.now; return "ok"; },
+    render: (ctx: any) => { timeSeen.render = ctx.now; return "t"; },
+  },
+  time_completion: {
+    handle: (ctx: any) => { timeSeen.completion = ctx.now; return "ok"; },
+  },
 };
 
 const OperationValues: Record<string, number> = {};
@@ -197,6 +215,7 @@ const registry: SidecarRegistry = {
     },
     { method: "post", pattern: "/queries", operation: "prefetch_queries_over", query_params: [] },
     { method: "post", pattern: "/promise", operation: "route_promise", query_params: [] },
+    { method: "post", pattern: "/time", operation: "time_phases", query_params: [] },
   ],
   prefetchKeyMap: {
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
@@ -206,10 +225,12 @@ const registry: SidecarRegistry = {
     prefetch_declarations_far_over: [{ key: "a", mode: "query" }],
     prefetch_queries_over: Array.from({ length: queries_max + 1 }, (_, i) =>
       ({ key: `q${i}`, mode: "query" as const })),
+    time_phases: [{ key: "clock", mode: "query" }],
   },
   // `route_body` takes one trip when the server sends its route: it
-  // has no queries for the server to run first.
-  prefetchParams: { route_body: [] },
+  // has no queries for the server to run first. `time_phases`' one
+  // query has one parameter, the operation's time.
+  prefetchParams: { route_body: [], time_phases: [{ params: [{ source: "now" }] }] },
   OperationValues,
   // A project's own body limit (`body_max` in .tigerweb), not the default.
   bodyMax: 5_000,
@@ -249,8 +270,24 @@ const processId = await new Promise<bigint>((resolve) => {
 
 let requestId = 100n;
 
-/** Give the sidecar a CALL and wait for its answer. */
+/** The time `call` gives every CALL: milliseconds since the epoch. */
+const callNowMs = 1_765_000_000_123;
+
+/** The time a CALL's args begin with: [now_ms: u64 BE]. */
+function timed(nowMs: bigint, args: Uint8Array): Uint8Array {
+  const out = Buffer.alloc(operation_time_size + args.length);
+  out.writeBigUInt64BE(nowMs, 0);
+  out.set(args, operation_time_size);
+  return out;
+}
+
+/** Give the sidecar a CALL, at `callNowMs`, and wait for its answer. */
 async function call(name: string, args: Uint8Array): Promise<{ flag: number; data: Uint8Array }> {
+  return callRaw(name, timed(BigInt(callNowMs), args));
+}
+
+/** Give the sidecar a CALL whose args are exactly these, time and all. */
+async function callRaw(name: string, args: Uint8Array): Promise<{ flag: number; data: Uint8Array }> {
   requestId += 1n;
   const request = region.subarray(slot + HEADER_OFFSETS.SLOT_HEADER_SIZE);
   const length = buildCallFrame(request, requestId, name, args);
@@ -327,19 +364,52 @@ function routePrefetchArgs(path: string): Uint8Array {
 /** handle_render args for one trip: the server sends the request for
  *  `route` to run, with the parameters of no queries, and no body. */
 function handleRenderRoutedArgs(operation: string, path: string): Uint8Array {
+  return handleRenderRoutedWith(operation, path, Uint8Array.of(0), []);
+}
+
+/** handle_render args for one trip, with the parameters the server gave
+ *  its queries ([query_count] then each [param_count][params]) and the
+ *  row sets it read with them. */
+function handleRenderRoutedWith(
+  operation: string, path: string, params: Uint8Array, rowSets: Uint8Array[],
+): Uint8Array {
   const pathBytes = encoder.encode(path);
-  const args = Buffer.alloc(2 + 16 + 2 + 1 + pathBytes.length + 2 + 1 + 2 + 1);
+  const rows = Buffer.concat(rowSets);
+  const args = Buffer.alloc(
+    2 + 16 + 2 + 1 + pathBytes.length + 2 + params.length + 2 + 1 + rows.length);
   let pos = 0;
   args.writeUInt16BE(OperationValues[operation], pos); pos += 2;
   pos += 16; // id: zero
   args.writeUInt16BE(1 + pathBytes.length, pos); pos += 2;
   args[pos] = 2; pos += 1; // post
   args.set(pathBytes, pos); pos += pathBytes.length;
-  args.writeUInt16BE(1, pos); pos += 2;
-  args[pos] = 0; pos += 1; // query count
+  args.writeUInt16BE(params.length, pos); pos += 2;
+  args.set(params, pos); pos += params.length;
   pos += 2; // body: none
-  args[pos] = 0; // row set count
+  args[pos] = rowSets.length; pos += 1;
+  rows.copy(args, pos);
   return args;
+}
+
+/** worker_completion args: [operation:2][id:16][outcome:1][body_len:2][body]. */
+function completionArgs(operation: string, body: string): Uint8Array {
+  const bodyBytes = encoder.encode(body);
+  const args = Buffer.alloc(2 + 16 + 1 + 2 + bodyBytes.length);
+  let pos = args.writeUInt16BE(OperationValues[operation], 0);
+  pos += 16; // id: zero
+  args[pos] = 0; pos += 1; // success
+  pos = args.writeUInt16BE(bodyBytes.length, pos);
+  args.set(bodyBytes, pos);
+  return args;
+}
+
+/** A query parameter of type integer, as the row format writes it:
+ *  [tag 0x01][i64 LE]. */
+function integerParam(value: number): Buffer {
+  const param = Buffer.alloc(1 + 8);
+  param[0] = 0x01;
+  param.writeBigInt64LE(BigInt(value), 1);
+  return param;
 }
 
 async function handle(operation: string) {
@@ -517,6 +587,71 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const queries = failure(await call("route_prefetch", routePrefetchArgs("/queries")));
   check(`the ${queries_max + 1}th query fails the request`,
     queries.includes(`more than ${queries_max} queries declared`), queries);
+}
+
+// --- The operation's time: every phase is given the one its CALL
+// carries, a number of milliseconds, the same on one trip or two.
+{
+  const t1 = callNowMs + 1_000;
+  const clear = () => { for (const key of Object.keys(timeSeen)) delete timeSeen[key]; };
+
+  // Two trips: route and prefetch in the first CALL, handle and render
+  // in the second, each CALL carrying the operation's one time.
+  clear();
+  const routed = await callRaw("route_prefetch", timed(BigInt(t1), routePrefetchArgs("/time")));
+  check("two trips: route is given the CALL's time", timeSeen.route === t1, `${timeSeen.route}`);
+  check("two trips: prefetch is given it as msg.now", timeSeen.prefetch === t1,
+    `${timeSeen.prefetch}`);
+  const declared = Buffer.from(routed.data);
+  check("two trips: the prefetch's query has it as its parameter, an integer",
+    routed.flag === ResultFlag.success && declared.indexOf(integerParam(t1)) > 0,
+    `flag ${routed.flag} ${failure(routed)}`);
+  const handled = await callRaw("handle_render",
+    timed(BigInt(t1), handleRenderArgs("time_phases", 1, [rowSetInteger("now", t1)])));
+  check("two trips: handle is given it as ctx.now", timeSeen.handle === t1, `${timeSeen.handle}`);
+  check("two trips: render is given it as ctx.now", timeSeen.render === t1, `${timeSeen.render}`);
+  check("two trips: handled", handled.flag === ResultFlag.success, failure(handled));
+  check("it is a number, not a bigint or a Date", typeof timeSeen.handle === "number");
+
+  // One trip: the server ran the query with the time it put in the CALL.
+  const t2 = callNowMs + 2_000;
+  clear();
+  const params = Buffer.concat([Uint8Array.of(1, 1), integerParam(t2)]);
+  const one = await callRaw("handle_render", timed(BigInt(t2),
+    handleRenderRoutedWith("time_phases", "/time", params, [rowSetInteger("now", t2)])));
+  check("one trip: handled", one.flag === ResultFlag.success, failure(one));
+  check("one trip: route, handle and render are all given the CALL's time",
+    timeSeen.route === t2 && timeSeen.handle === t2 && timeSeen.render === t2,
+    JSON.stringify(timeSeen));
+  // A query the server ran at another time is for another moment: its
+  // rows are refused, and the sidecar declares the query again.
+  clear();
+  const stale = Buffer.concat([Uint8Array.of(1, 1), integerParam(t2 - 1)]);
+  const refused = await callRaw("handle_render", timed(BigInt(t2),
+    handleRenderRoutedWith("time_phases", "/time", stale, [rowSetInteger("now", t2 - 1)])));
+  check("one trip: rows the server read at another time are refused (two trips)",
+    refused.flag === ResultFlag.rerouted && timeSeen.handle === undefined,
+    `flag ${refused.flag}`);
+
+  // A worker's completion: its own CALL's time.
+  const t3 = callNowMs + 3_000;
+  clear();
+  const completed = await callRaw("worker_completion",
+    timed(BigInt(t3), completionArgs("time_completion", "{}")));
+  check("a completion's handle is given its CALL's time", timeSeen.completion === t3,
+    `flag ${completed.flag} ${failure(completed)} ${timeSeen.completion}`);
+
+  // A CALL with no time, or one that is not a time, runs no phase.
+  clear();
+  const zero = failure(await callRaw("handle_render",
+    timed(0n, handleRenderArgs("time_phases", 1, [rowSetInteger("now", 0)]))));
+  check("a time of zero fails the CALL", zero.includes("not a time"), zero);
+  const past = failure(await callRaw("handle_render", timed(BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", 0)]))));
+  check("a time past 2^53 ms fails the CALL", past.includes("not a time"), past);
+  const short = failure(await callRaw("handle_render", new Uint8Array(7)));
+  check("args too short for a time fail the CALL", short.includes("has no time"), short);
+  check("and no phase ran", Object.keys(timeSeen).length === 0, JSON.stringify(timeSeen));
 }
 
 // --- route, prefetch, handle and render are synchronous. A promise one

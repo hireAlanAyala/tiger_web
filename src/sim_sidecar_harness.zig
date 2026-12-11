@@ -23,6 +23,8 @@ const shm_layout = @import("framework/shm_layout.zig");
 const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
+const wal_framework = @import("framework/wal.zig");
+const EntryHeader = wal_framework.EntryHeader;
 
 /// The example's tables. A project without Zig code gives the server
 /// no schema: `tiger-web schema apply` creates its tables in the
@@ -242,6 +244,23 @@ const SimSidecar = struct {
     /// handler's `route`, null when the route was already applied.
     route_seen: ?RouteSeen,
 
+    /// The operation's time each CALL carried (`protocol.operation_time_size`),
+    /// with its function and slot: the first `call_times_max` CALLs, in
+    /// the order they were run. `call_times_count` counts every CALL,
+    /// past the first too.
+    call_times: [call_times_max]CallTime,
+    call_times_count: u32,
+
+    const call_times_max = 32;
+
+    pub const CallTime = struct {
+        function: Function,
+        slot: u8,
+        now_ms: i64,
+    };
+
+    pub const Function = enum { handle_render, route_prefetch, worker_completion };
+
     const process_first: u64 = 0x5100;
     const process_step: u64 = 0x1_0000;
 
@@ -319,6 +338,8 @@ const SimSidecar = struct {
             .completion_operations = undefined,
             .route_decline = .never,
             .route_seen = null,
+            .call_times = undefined,
+            .call_times_count = 0,
         };
     }
 
@@ -418,7 +439,20 @@ const SimSidecar = struct {
         const name_len = std.mem.readInt(u16, payload[9..11], .big);
         assert(11 + name_len <= payload.len);
         const name = payload[11..][0..name_len];
-        const args = payload[11 + name_len ..];
+        const function = std.meta.stringToEnum(Function, name) orelse
+            @panic("sim sidecar: a CALL for a function no sidecar has");
+        // Every CALL the sidecar runs is an operation's, and starts with
+        // its time.
+        const now_ms = protocol.operation_time_read(payload[11 + name_len ..]).?;
+        if (self.call_times_count < call_times_max) {
+            self.call_times[self.call_times_count] = .{
+                .function = function,
+                .slot = slot_idx,
+                .now_ms = now_ms,
+            };
+        }
+        self.call_times_count += 1;
+        const args = payload[11 + name_len + protocol.operation_time_size ..];
 
         // Build RESULT data based on function name. As large as a
         // RESULT can be: some tests send more than the server holds.
@@ -426,7 +460,7 @@ const SimSidecar = struct {
         var data_pos: usize = 0;
         var flag: protocol.ResultFlag = .success;
 
-        if (std.mem.eql(u8, name, "handle_render")) {
+        if (function == .handle_render) {
             // 1-RT combined: [status][session][writes][dispatches][html]
             // Args start with the operation. A worker's operation is
             // never run by this CALL: it has worker_completion.
@@ -485,7 +519,7 @@ const SimSidecar = struct {
                 data_pos += html.len;
                 if (self.handle_result_cut_short) data_pos = 1;
             }
-        } else if (std.mem.eql(u8, name, "worker_completion")) {
+        } else if (function == .worker_completion) {
             // Args: [operation: u16 BE][id: 16 LE][outcome: u8]
             //   [body_len: u16 BE][body]. The RESULT is a handle_render
             // RESULT.
@@ -510,7 +544,8 @@ const SimSidecar = struct {
             data_pos += html.len;
             if (self.handle_result_cut_short) data_pos = 1;
             if (self.completion_fails) flag = .failure;
-        } else if (std.mem.eql(u8, name, "route_prefetch")) {
+        } else {
+            assert(function == .route_prefetch);
             // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
             assert(args.len >= 5);
             const path_len = std.mem.readInt(u16, args[1..3], .big);
@@ -576,8 +611,6 @@ const SimSidecar = struct {
                 assert(flag == .success);
                 flag = .failure;
             }
-        } else {
-            @panic("sim sidecar: a CALL for a function no sidecar has");
         }
 
         // Build RESULT frame using protocol helper, write to SHM.
@@ -603,7 +636,6 @@ const SimSidecar = struct {
         const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
         @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
 
-        _ = slot_idx;
         self.calls_processed += 1;
     }
 
@@ -1307,6 +1339,33 @@ pub const TestHarness = struct {
         try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(wal_path)).size);
         h.storage.test_died = false;
         try h.server_start(true);
+    }
+
+    /// The header of the log's last entry, read from the file as the
+    /// next start would find it: entry after entry, by their lengths.
+    pub fn wal_entry_last(h: *TestHarness) !EntryHeader {
+        assert(h.wal != null);
+        // A test's log holds a few dozen entries of at most `entry_max`
+        // bytes; one that holds more than this has gone wrong.
+        const log_size_max = 64 * wal_framework.entry_max;
+        const bytes = try std.fs.cwd().readFileAlloc(h.allocator, wal_path, log_size_max);
+        defer h.allocator.free(bytes);
+
+        var header: EntryHeader = undefined;
+        var offset: usize = 0;
+        var entries: u32 = 0;
+        while (offset < bytes.len) : (entries += 1) {
+            assert(offset + @sizeOf(EntryHeader) <= bytes.len);
+            header = std.mem.bytesToValue(EntryHeader, bytes[offset..][0..@sizeOf(EntryHeader)]);
+            assert(header.entry_len >= @sizeOf(EntryHeader));
+            assert(header.entry_len <= wal_framework.entry_max);
+            offset += header.entry_len;
+        }
+        assert(offset == bytes.len);
+        // The root, and an entry after it.
+        assert(entries >= 2);
+        assert(header.op > 0);
+        return header;
     }
 
     pub fn server_died(h: *TestHarness) bool {

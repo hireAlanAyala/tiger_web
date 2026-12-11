@@ -68,6 +68,7 @@ comptime {
     _ = @import("framework/multiversion.zig");
     _ = @import("framework/parse.zig");
     _ = @import("framework/pending_dispatch.zig");
+    _ = @import("framework/prefetch_params.zig");
     _ = @import("framework/queue.zig");
     _ = @import("framework/read_only_storage.zig");
     _ = @import("framework/response_pool.zig");

@@ -378,6 +378,11 @@ and `docs/internal/decision-runtime-topology.md`.
 - **The per-project compile has not been run on macOS.**
 - **Shipping SQLite precompiled per platform** would take about 9 s off
   a machine's first build. Not proposed; recorded.
+- **A handler can still call `Date.now()`.** Every phase is given the
+  operation's time, `now` (2026-12-10,
+  `docs/internal/decision-operation-time.md`), but nothing refuses the
+  system clock in a handler. The first phase of
+  `docs/plans/developer-primitives.md` is where it is refused.
 
 ### Investigated for the owner, 2026-12-05: nothing built
 
@@ -1078,10 +1083,10 @@ test would have to exclude it, or would correctly report it.
     database of the TypeScript shop was inspected.
   - Login: Zig's `request_login_code` and `verify_login_code` write
     nothing (TODOs); TypeScript's write and delete `login_codes`, with
-    `Math.random()` and `Date.now()` in the handle. Those must become
-    the framework's PRNG and clock (`docs/plans/developer-primitives.md`
-    phase 1) before login can be in the core: the test would have to
-    exclude it until then.
+    `Math.random()` in the handle (its time is `ctx.now` since
+    2026-12-10). That must become the framework's PRNG
+    (`docs/plans/developer-primitives.md` phase 1) before login can be
+    in the core: the test would have to exclude it until then.
   - Pages: see "pages" below; nearly every success page differs.
 - *The framework's own differences*, which the test would correctly
   report as defects, or must avoid until they are fixed:

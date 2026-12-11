@@ -16,11 +16,12 @@ export function prefetch(_msg: PrefetchMessage, _db: PrefetchDb) {
 
 // [handle] .request_login_code
 export function handle(ctx: HandleContext, db: WriteDb): string {
-  // TODO: purity violation — Math.random() and Date.now() make handle
-  // non-deterministic. Replace with framework-provided PRNG and timestamp
-  // (ctx.fw.now, ctx.fw.random) once the TS SDK exposes them.
+  // TODO: purity violation — Math.random() makes handle
+  // non-deterministic. Replace with a framework-provided PRNG once the
+  // TS SDK exposes one.
   const code = String(Math.floor(100000 + Math.random() * 900000));
-  const expires_at = Date.now() + 600_000; // 10 minutes
+  // Milliseconds since the epoch, as `ctx.now` is.
+  const expires_at = ctx.now + 600_000; // 10 minutes
   db.execute(
     "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, ?3) ON CONFLICT(email) DO UPDATE SET code = ?2, expires_at = ?3",
     ctx.body.email, code, expires_at,

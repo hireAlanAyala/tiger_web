@@ -53,7 +53,7 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) message.Status {
     var write_view = App.Storage.WriteView.init(sm.storage);
     const fw = App.HandlersType(App.Storage).FwCtx{
         .identity = identity,
-        .now = sm.now,
+        .now = @divFloor(sm.now_ms, std.time.ms_per_s),
     };
     // What the handle dispatches is committed by the server, which this
     // path does not go through.

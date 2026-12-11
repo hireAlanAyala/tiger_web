@@ -1,7 +1,8 @@
 // What the sidecar answers a CALL with, built from what a handler's
 // code produced: the route result and queries of a two-trip prefetch,
-// and the status, writes, dispatches and page of a handle. Also the
-// rows a handle_render CALL carries, read for `handle` and `render`.
+// and the status, writes, dispatches and page of a handle. Also what a
+// CALL carries for the handler: the operation's time, and the rows a
+// handle_render CALL carries, read for `handle` and `render`.
 //
 // Every limit a developer can meet is checked where their code made
 // the thing that meets it: a write at `db.execute`, a query at
@@ -15,7 +16,7 @@
 
 import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
-  queries_max, declarations_max, cell_value_max, page_max,
+  queries_max, declarations_max, cell_value_max, page_max, operation_time_size,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { assert } from "./types.ts";
@@ -257,6 +258,26 @@ function statementEncode(
   assert(pos - sqlStart <= sql_max, "SQL is checked where the statement is made");
   dv.setUint8(pos, params.length); pos += 1;
   return pos + writeParams(dv, pos, params);
+}
+
+/// The operation's time, which the args of every CALL of an operation
+/// begin with: [now_ms: u64 BE] (src/framework/protocol.zig,
+/// `operation_time_size`). Milliseconds since the Unix epoch, what
+/// `Date.now()` returns, and the same in every CALL of one operation:
+/// it is what each phase is given as `now`. Throws, failing the CALL,
+/// when the args are too short to hold it, or it is zero or past what
+/// a number holds exactly (2^53 ms, the year 287,396): the server
+/// sends neither, and a time read wrongly is worse than none.
+export function operationTimeRead(args: Uint8Array): number {
+  if (args.length < operation_time_size) {
+    throw new Error(`a CALL of ${args.length} bytes of args has no time (${operation_time_size})`);
+  }
+  const dv = new DataView(args.buffer, args.byteOffset, operation_time_size);
+  const nowMs = dv.getBigUint64(0, false);
+  if (nowMs === 0n || nowMs > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`a CALL's time is ${nowMs} ms, not a time this SDK can give a handler`);
+  }
+  return Number(nowMs);
 }
 
 /// What a key of a prefetch names, and whether it is one row or all.

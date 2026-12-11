@@ -184,7 +184,7 @@ let passed = 0;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
   const frameCount = data[0];
-  assert(frameCount === 4, "frames.bin frame count");
+  assert(frameCount === 5, "frames.bin frame count");
   let pos = 1;
 
   // Frame 0: CALL

@@ -5,6 +5,7 @@
 //   import { esc, price } from "tigerweb-node";
 
 export type {
+  Now,
   RouteRequest,
   RouteResult,
   PrefetchMessage,

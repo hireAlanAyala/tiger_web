@@ -111,6 +111,50 @@ Both give the same rows under the same names. One trip is faster, so
 prefer a parameter that is `msg.id` or `msg.body.<field>` as it stands,
 and let `route` put the finished value in the body.
 
+## The time: `now`
+
+Each of the four functions is given the time of the operation: `req.now`
+in `route`, `msg.now` in `prefetch`, `ctx.now` in `handle` and
+`render`. It is a number of milliseconds since 1970 (Unix time), what
+`Date.now()` returns, so `new Date(ctx.now)` works.
+
+The server takes it once, when the operation starts, and gives the same
+value to every function of that operation, over one round trip or two,
+however long the operation waits for another to finish. The operation's
+log entry is stamped with it. So an expiry that `handle` checks and the
+page `render` shows agree:
+
+```ts
+// [handle] .verify_login_code
+export function handle(ctx: HandleContext, db: WriteDb): string {
+  const entry = ctx.prefetched.entry;
+  if (!entry) return "invalid_code";
+  if (entry.expires_at < ctx.now) return "code_expired";   // both in ms
+  ...
+}
+```
+
+Use it instead of `Date.now()`. A handler that reads the system clock
+gets a different time in each function, and a test cannot set it.
+
+It is the clock as it is, not an ordering: two operations can have the
+same `now`, and when the machine's clock is set back a later operation
+can have an earlier one. Do not use it as a unique key or to order
+writes.
+
+A `prefetch` may pass `msg.now` to a query as it is, and the query still
+runs in one round trip:
+
+```ts
+return { due: db.queryAll("SELECT id FROM reminders WHERE send_at <= ?1", msg.now) };
+```
+
+Arithmetic on it (`msg.now - 86_400_000`) gives the right value too,
+but the build does not read it, so the operation takes two round trips.
+A worker's completion handler is given its own `ctx.now`, the time it
+runs; the worker function itself is not given one
+([workers](workers.md)).
+
 ## Work that waits
 
 Calling another service, or anything else that takes time, is not for

@@ -1179,3 +1179,33 @@ test "worker: completions do not leak pipeline slots" {
     }
     try std.testing.expectEqual(lifecycles, h.sidecar.completion_calls_processed);
 }
+
+test "operation time: a worker's completion has its own time, later than its dispatch's" {
+    // The completion is an operation of its own: it takes the clock
+    // when its slot is taken, not the dispatching request's time, and
+    // its log entry is stamped with its own.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.call_times_count);
+    const dispatch = h.sidecar.call_times[0];
+    try std.testing.expectEqual(.handle_render, dispatch.function);
+    const dispatch_s = @divFloor(dispatch.now_ms, std.time.ms_per_s);
+    try std.testing.expectEqual(dispatch_s, h.server.pending_index.entries[0].dispatched_at);
+    try std.testing.expectEqual(dispatch_s, (try h.wal_entry_last()).timestamp);
+
+    run_server_ticks(&h, 150);
+    h.complete_worker(.success, "{}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.call_times_count);
+    const completion = h.sidecar.call_times[1];
+    try std.testing.expectEqual(.worker_completion, completion.function);
+    try std.testing.expect(completion.now_ms >= dispatch.now_ms + 1_500);
+    const entry = try h.wal_entry_last();
+    try std.testing.expect(entry.completes_op != 0);
+    try std.testing.expectEqual(@divFloor(completion.now_ms, std.time.ms_per_s), entry.timestamp);
+}

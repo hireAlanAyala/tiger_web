@@ -43,7 +43,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
 ```
 
-- `version` is `protocol_version` (9, "the limits").
+- `version` is `protocol_version` (10, "the operation's time").
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -266,9 +266,39 @@ text in the next, so every value carries its own tag.
 
 ## Function-Specific Payloads
 
+### The operation's time
+
+The args of every CALL of an operation (`route_prefetch`,
+`handle_render`, `worker_completion`) begin with its time:
+
+```
+[now_ms: u64 BE]              — milliseconds since the Unix epoch, never 0
+```
+
+The server reads its clock once a tick and an operation takes that
+reading when it starts. Every CALL of that operation carries the same
+value: the two of a two-trip request agree, however long they are
+apart. The adapter gives it to each function of the operation as
+`now` (`req.now`, `msg.now`, `ctx.now`); a handler uses it instead of
+the system clock. A worker's completion is an operation of its own,
+with its own time. Worker CALLs carry none.
+
+It is the wall clock, not an ordering: two operations may carry the
+same time, and a later one an earlier time after the clock is set back.
+It is not clamped. The server's log entry for the operation is stamped
+with it, in seconds (rounded down). A value an adapter cannot give its
+handlers exactly (the TypeScript SDK: 0, or past 2^53) is refused as a
+failure.
+
+A prefetch parameter whose manifest source is `{ "source": "now" }` is
+this value, written as an integer: the server writes it into the params
+of a 1-RT `handle_render`, and the adapter works it out from the time
+it was sent.
+
 ### handle_render CALL args
 
 ```
+[now_ms: u64 BE]              — the operation's time (above)
 [operation: u16 BE]           — Operation enum value
 [id: 16 bytes LE]             — entity UUID (u128)
 [route_len: u16 BE]           — 0 = no route section
@@ -368,6 +398,7 @@ own operation. This is not a request, so there is no route, no
 prefetched rows, and nobody to render for.
 
 ```
+[now_ms: u64 BE]              — this completion's time (above), not its dispatch's
 [operation: u16 BE]           — the worker's operation
 [id: 16 bytes LE]             — the id the worker was dispatched with
 [outcome: u8]                 — 0=success, 1=failure, 2=dead
@@ -375,7 +406,7 @@ prefetched rows, and nobody to render for.
 [body: body_len bytes]        — the worker's return value (JSON); empty unless success
 ```
 
-The adapter gives `handle` a context with `id`, with `body` (the
+The adapter gives `handle` a context with `id`, with `now`, with `body` (the
 worker's return value, `{}` unless the outcome is success), and with
 `worker_failed`: a boolean, true unless the outcome is success. What a
 failed worker threw is in the server's log and is not passed on.
@@ -405,6 +436,7 @@ html is ignored.
 ### route_prefetch CALL args (2-RT first half)
 
 ```
+[now_ms: u64 BE]              — the operation's time (above): the second CALL carries it too
 [method: u8]                  — 0=GET, 1=PUT, 2=POST, 3=DELETE
 [path_len: u16 BE]
 [path: path_len bytes]
@@ -516,7 +548,8 @@ detect QUERY_RESULT arrivals.
 [args: remaining bytes]       — as dispatched: [id: 16 bytes LE][body: JSON]
 ```
 
-The worker function is given the id and the parsed body.
+The worker function is given the id and the parsed body. No time: a
+worker runs outside any operation, and its CALL is not one.
 
 ### Worker RESULT data
 
@@ -582,7 +615,8 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 9 | Sent in READY; the server refuses any other |
+| `protocol_version` | 10 | Sent in READY; the server refuses any other |
+| `operation_time_size` | 8 | The operation's time that begins the args of route_prefetch, handle_render and worker_completion |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |
