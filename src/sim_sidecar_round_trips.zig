@@ -703,6 +703,38 @@ test "2-RT: a route result that names a worker's operation is a violation" {
     try next.expect_ok();
 }
 
+test "2-RT: a route result that names a cron's operation is a violation" {
+    // Taken, it would run a cron's handle for a request: a cron has no
+    // request, and no page.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const cron_operation = App.crons[0];
+    comptime assert(App.is_cron(cron_operation));
+    h.sidecar.route_operation = cron_operation;
+    const calls_before = h.sidecar.calls_processed;
+    const mark = marks.check("route_prefetch: route result names .{s}, a cron");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp.expect_failure(.failed);
+    // The route_prefetch CALL only: no handle_render followed it.
+    try std.testing.expectEqual(calls_before + 1, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    try std.testing.expect(!h.server.sidecar_any_ready());
+
+    h.sidecar.route_operation = null;
+    h.sidecar_replace_closed();
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try next.expect_ok();
+}
+
 test "2-RT: a declared parameter that runs past the RESULT is refused" {
     // Its length says more bytes than the RESULT holds. Read as given,
     // the parameters ran past the end of the declarations.

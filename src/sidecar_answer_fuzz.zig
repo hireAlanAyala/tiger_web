@@ -1196,6 +1196,9 @@ fn cron_answer(env: *Env, call: Call) void {
     assert(seen.body.len == 0);
     const slot = &env.server.pipeline_slots[call.slot];
     assert(slot.sidecar.request_id == call.request_id);
+    // Only as a cron's run: a route result naming a cron is refused, so
+    // no request's second trip names one.
+    assert(slot.kind == .cron);
     assert(slot.connection == null);
     assert(slot.cron_index != null);
     env.stats.crons += 1;
@@ -2520,8 +2523,10 @@ fn route_field_mutate(
             std.mem.writeInt(u16, buf[0..2], value, .big);
             const operation = std.meta.intToEnum(App.Operation, value) catch return .refuse;
             if (operation == .root) return .refuse;
-            // No request runs a worker's completion handler.
+            // No request runs a worker's completion handler, nor a
+            // cron's handle.
             if (operation.is_worker()) return .refuse;
+            if (App.is_cron(operation)) return .refuse;
             return if (route_operation(value)) .accept else .either;
         },
         .body_len => {
