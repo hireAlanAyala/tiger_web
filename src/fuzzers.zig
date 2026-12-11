@@ -37,4 +37,5 @@ pub const names = [_][]const u8{
 /// project: a server that sends its requests to a sidecar.
 pub const names_sidecar = [_][]const u8{
     "sidecar_answer",
+    "mutation_turn",
 };

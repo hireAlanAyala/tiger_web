@@ -100,6 +100,13 @@ pub const native_script = struct {
     pub var session: tiger_web.message.SessionAction = .none;
     /// Who the last run of the handle was told is asking.
     pub var identity_seen: ?tiger_web.message.Identity = null;
+    /// When set, the handle is a read-modify-write of one account, for
+    /// the mutation turn's fuzzer (`mutation_turn_fuzz.zig`): the
+    /// prefetch reads a row of `products`, the handle writes its
+    /// version plus one and who wrote it (`native_rmw_sql`), and the
+    /// render shows the version it read. Nothing else of the script
+    /// applies, and nothing is dispatched.
+    pub var read_modify_write: bool = false;
 
     pub fn reset() void {
         dispatch_count = 1;
@@ -110,8 +117,23 @@ pub const native_script = struct {
         write_row = true;
         session = .none;
         identity_seen = null;
+        read_modify_write = false;
     }
 };
+
+/// The read-modify-write mode's request: its id is the account's id in
+/// the high 64 bits (an account's id has none in the low ones) and the
+/// request's tag in the low 64 bits, so that what the log records of
+/// the write names the request it came from. Both are written as 32
+/// lowercase hex digits, as the server gives a sidecar an id.
+pub const native_rmw_tag_mask: u128 = std.math.maxInt(u64);
+pub const native_rmw_read_sql = "SELECT inventory, version FROM products WHERE id = ?1;";
+pub const native_rmw_sql = "UPDATE products SET version = ?2, description = ?3 WHERE id = ?1;";
+
+/// The page the read-modify-write render shows: the tag and the
+/// version it read, each as 32 hex digits.
+pub const native_rmw_page_head = "<div>native ";
+pub const native_rmw_page_len = native_rmw_page_head.len + 32 + 1 + 32 + "</div>".len;
 
 /// The handle's writes: its row, then the updates of it the script
 /// asks for. Public so a test can count what the log records of them.
@@ -132,7 +154,17 @@ const native_handler = struct {
     const Message = tiger_web.app.Message;
     const worker = tiger_web.app.worker;
 
-    pub const Prefetch = struct {};
+    /// Empty but in the read-modify-write mode.
+    pub const Prefetch = struct {
+        rmw: ?struct {
+            account_id: u128,
+            tag: u64,
+            /// Null when no account has the id.
+            row: ?RmwRow,
+        } = null,
+    };
+
+    const RmwRow = struct { inventory: i64, version: i64 };
 
     pub const Context = tiger_web.handler.HandlerContextType(
         Prefetch,
@@ -155,12 +187,58 @@ const native_handler = struct {
     }
 
     pub fn prefetch(storage: anytype, msg: *const Message) ?Prefetch {
-        _ = storage;
-        _ = msg;
+        if (!native_script.read_modify_write) return .{};
+        const account_id = msg.id & ~native_rmw_tag_mask;
+        const tag: u64 = @intCast(msg.id & native_rmw_tag_mask);
+        assert(account_id != 0);
+        assert(tag != 0);
+        var id_hex: [32]u8 = undefined;
+        stdx.write_uuid_to_buf(&id_hex, account_id);
+        return .{ .rmw = .{
+            .account_id = account_id,
+            .tag = tag,
+            .row = storage.query(RmwRow, native_rmw_read_sql, .{@as([]const u8, &id_hex)}),
+        } };
+    }
+
+    /// The version read, plus one, and the request's tag as who wrote
+    /// it: the new value is a function of the value read.
+    fn handle_read_modify_write(ctx: Context, db: anytype) tiger_web.state_machine.HandleResult {
+        assert(native_script.dispatch_count == 0);
+        const rmw = ctx.prefetched.rmw.?;
+        const row = rmw.row orelse return .{};
+        assert(row.version >= 1);
+        var id_hex: [32]u8 = undefined;
+        stdx.write_uuid_to_buf(&id_hex, rmw.account_id);
+        var tag_hex: [32]u8 = undefined;
+        stdx.write_uuid_to_buf(&tag_hex, rmw.tag);
+        db.execute(native_rmw_sql, .{
+            @as([]const u8, &id_hex),
+            row.version + 1,
+            @as([]const u8, &tag_hex),
+        });
         return .{};
     }
 
+    fn render_read_modify_write(ctx: Context) []const u8 {
+        const rmw = ctx.prefetched.rmw.?;
+        const row = rmw.row orelse return "<div>native missing</div>";
+        const page = ctx.render_buf[0..native_rmw_page_len];
+        var pos: usize = 0;
+        stdx.copy_disjoint(.exact, u8, page[0..native_rmw_page_head.len], native_rmw_page_head);
+        pos += native_rmw_page_head.len;
+        stdx.write_uuid_to_buf(page[pos..][0..32], rmw.tag);
+        pos += 32;
+        page[pos] = ' ';
+        pos += 1;
+        stdx.write_uuid_to_buf(page[pos..][0..32], @as(u128, @intCast(row.version)));
+        pos += 32;
+        stdx.copy_disjoint(.exact, u8, page[pos..], "</div>");
+        return page;
+    }
+
     pub fn handle(ctx: Context, db: anytype) tiger_web.state_machine.HandleResult {
+        if (native_script.read_modify_write) return handle_read_modify_write(ctx, db);
         // One row per run: the write the dispatches are committed with.
         native_run += 1;
         const text = [_]u8{'a'} ** (tiger_web.worker.body_max + 1);
@@ -190,6 +268,7 @@ const native_handler = struct {
     }
 
     pub fn render(ctx: Context) []const u8 {
+        if (native_script.read_modify_write) return render_read_modify_write(ctx);
         if (native_script.render_page) |page| {
             assert(page.len <= ctx.render_buf.len);
             stdx.copy_disjoint(.exact, u8, ctx.render_buf[0..page.len], page);

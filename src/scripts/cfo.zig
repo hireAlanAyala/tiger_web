@@ -100,6 +100,7 @@ const Fuzzer = enum {
     render,
     cron,
     sidecar_answer,
+    mutation_turn,
 
     /// Every fuzzer of both binaries (`fuzzers.zig`).
     const names_all = fuzzer_registry.names ++ fuzzer_registry.names_sidecar;
@@ -150,6 +151,10 @@ const Fuzzer = enum {
         // slowest per event, and the boundary every sidecar answer
         // crosses.
         .sidecar_answer = 3,
+        // Many requests in flight through the whole server, against a
+        // serial model: as slow per event, and the one randomized test
+        // of the mutation turn.
+        .mutation_turn = 3,
     });
 
     // Fuzzers go through two binaries, both built from fuzz_tests.zig:

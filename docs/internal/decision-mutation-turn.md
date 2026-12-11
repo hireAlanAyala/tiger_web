@@ -91,3 +91,23 @@ the response timeout (the slot waiting is answered whichever slot is
 found first: no slot is woken until every slot on the closing sidecar
 is reset); a worker completion waits, then goes first. Each was run against the server with the corresponding part
 of the fix removed.
+
+## How it is held
+
+`src/mutation_turn_fuzz.zig` (fuzzer `mutation_turn`) keeps up to
+seven clients sending read-modify-write transfers between accounts, on
+one trip, two trips and the Zig handler, beside reads, while the
+simulated sidecar answers in random order after random delays, from
+the rows its CALL carried. Writes and handles fail, sidecars go silent
+or restart, and clients leave, at swarm ratios. The order of commits
+is the log's: the server writes an entry in the transaction just
+before its COMMIT, one at a time, and recovery replays that order. The
+fuzzer reads each entry as it is written, replays it into a serial
+model, asserts the entry's writes are the ones the model computes from
+the state before it, and compares the database with the model. A
+request told it applied committed exactly once; one told nothing
+changed never did; the sum of the accounts never changes; a read shows
+some state the model passed through while it was in flight. With the
+turn's exclusion removed on any one path (and the server's own
+assertions on the turn silenced), it fails within about a hundred
+requests on most seeds.

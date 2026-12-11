@@ -601,6 +601,7 @@ const coverage_events_max = .{
     .cron = 100_000, // A pure state machine: under a second without kcov.
     // Each event is a request through the whole server: fewer of them.
     .sidecar_answer = 10_000, // 3.7 s.
+    .mutation_turn = 10_000, // 2.6 s without kcov.
 };
 
 fn devhub_coverage(shell: *Shell) !void {

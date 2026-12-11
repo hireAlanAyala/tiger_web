@@ -456,12 +456,13 @@ rest is deferred, each with why and what would start it.
   on (`failure_count` in `server.zig`; `src/trace_event.zig` says why
   `unmapped` is not counted), emitted with the other metrics as
   `metric: requests_by_failure outcome=no_room value=N`.
-- [ ] **Live updates.** First step: a randomized test with many
-  mutations in flight, answered in any order, the committed writes
-  replayed in log order into a serial model and compared with the
-  database after each commit; a planted lost update must fail it
-  (today the fuzzer runs one request at a time, so one would pass).
-  Design rules taken from the reviews: requests, crons and worker
+- [ ] **Live updates.** First step, done 2026-12-11: a randomized
+  test with many mutations in flight, answered in any order, the
+  committed writes replayed in log order into a serial model and
+  compared with the database after each commit; a planted lost update
+  fails it (`src/mutation_turn_fuzz.zig`, fuzzer `mutation_turn`; its
+  clients, commit order and model are kept apart for the streams'
+  test). Design rules taken from the reviews: requests, crons and worker
   completions notify through one point, after the commit, never from
   writes not yet committed; the race between a page's first render and
   its subscription is handled; signing out closes that visitor's
