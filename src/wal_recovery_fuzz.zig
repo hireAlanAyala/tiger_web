@@ -280,6 +280,10 @@ fn event(env: *Env) !void {
 fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
     assert(kind != .dead);
     if (kind == .dispatch and env.pending_len == pending_max) return;
+    // The server refuses a handle that dispatches once its log is off
+    // (`dispatches_have_log` in `server.zig`): no such transaction is
+    // made. The one whose own write turns the log off still is.
+    if (kind == .dispatch and env.wal.disabled) return;
     if (kind == .completion and env.pending_len == 0) return;
     const completes: u64 = if (kind == .completion)
         env.pending[env.prng.index(env.pending[0..env.pending_len])]

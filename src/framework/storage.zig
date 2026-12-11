@@ -56,6 +56,134 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
     }
 }
 
+/// The names the framework keeps for its own tables: every table,
+/// index, trigger and view whose name begins with this, in any case
+/// (SQLite's names are not case-sensitive). Today one table is the
+/// framework's, `tiger_web_log`; the whole prefix is reserved so that
+/// a later one cannot meet a project's table of the same name.
+///
+/// What it protects: the log's lineage and marker (`LogIdentity`). A
+/// handler that read the row could act on it, and one that wrote it
+/// would make the next start misread the log against the database
+/// (`wal.zig`, recovery). What SQL naming it gets: the statement is
+/// not prepared (`authorize`), and fails as any SQL that cannot be run
+/// does: a request's prefetch query or write fails the request with
+/// nothing applied, a worker's query is answered as a failed query, a
+/// schema applied from outside is refused. Who checks: SQLite, through
+/// the authorizer the framework installs on every connection it opens
+/// (`Storage.init`, and `tiger-web schema apply` in `main.zig`); the
+/// build names it first in the SQL it can read (`annotation_scanner`).
+pub const reserved_prefix = proto.table_name_reserved_prefix;
+
+/// Set while the framework prepares or runs one of its own statements
+/// (the log's row: `log_identity_read`, `log_identity_create`,
+/// `log_marker_prepare`, `log_marker_advance`), and only then: every
+/// other statement on the connection is a project's, and is held to
+/// `authorize`. SQLite asks the authorizer while it prepares a
+/// statement, and again when it prepares one anew inside a step (after
+/// the schema changed), so the flag covers the step of the framework's
+/// statements too. Per thread, not per connection: the authorizer is
+/// installed once, when the connection is opened (installing one
+/// expires every prepared statement of the connection), with no
+/// pointer to a `Storage`, which is moved after `init`; and SQLite
+/// calls it on the thread that prepares.
+threadlocal var framework_statement: bool = false;
+
+fn framework_statement_begin() void {
+    assert(!framework_statement);
+    framework_statement = true;
+}
+
+fn framework_statement_end() void {
+    assert(framework_statement);
+    framework_statement = false;
+}
+
+/// SQLite's authorizer (`sqlite3_set_authorizer`), called for every
+/// action of a statement while it is prepared. For a statement that is
+/// not the framework's own (`framework_statement`) it denies, so the
+/// prepare fails with `SQLITE_AUTH`:
+///
+/// - any action on a table, index, trigger or view whose name begins
+///   with `reserved_prefix`: reading or writing it, creating, dropping
+///   or altering it, a trigger on it, an index of it, a PRAGMA that
+///   names it (`table_info`). A trigger or view of the project's that
+///   reads or writes it is denied too: SQLite asks about the actions
+///   of the trigger and view bodies a statement runs, when it prepares
+///   that statement;
+/// - ATTACH and DETACH: another connection's file, or this one's under
+///   another name, would reach the table as a table of another schema;
+/// - `PRAGMA writable_schema`: with it, a write to `sqlite_master` could
+///   redefine the table. Without it SQLite refuses such writes itself.
+///
+/// Everything else is allowed, as it was before: the authorizer adds
+/// refusals, it gives no statement anything SQLite would not.
+pub fn authorize(
+    user_data: ?*anyopaque,
+    action: c_int,
+    argument_first: [*c]const u8,
+    argument_second: [*c]const u8,
+    database: [*c]const u8,
+    trigger_or_view: [*c]const u8,
+) callconv(.c) c_int {
+    assert(user_data == null);
+    _ = database;
+    _ = trigger_or_view;
+    if (framework_statement) return c.SQLITE_OK;
+    const denied = switch (action) {
+        c.SQLITE_ATTACH, c.SQLITE_DETACH => true,
+        c.SQLITE_PRAGMA => name_equal(argument_first, "writable_schema") or
+            name_reserved(argument_second),
+        // An object's name, and for an index or a trigger its table's.
+        c.SQLITE_CREATE_INDEX,
+        c.SQLITE_CREATE_TABLE,
+        c.SQLITE_CREATE_TEMP_INDEX,
+        c.SQLITE_CREATE_TEMP_TABLE,
+        c.SQLITE_CREATE_TEMP_TRIGGER,
+        c.SQLITE_CREATE_TEMP_VIEW,
+        c.SQLITE_CREATE_TRIGGER,
+        c.SQLITE_CREATE_VIEW,
+        c.SQLITE_DROP_INDEX,
+        c.SQLITE_DROP_TABLE,
+        c.SQLITE_DROP_TEMP_INDEX,
+        c.SQLITE_DROP_TEMP_TABLE,
+        c.SQLITE_DROP_TEMP_TRIGGER,
+        c.SQLITE_DROP_TEMP_VIEW,
+        c.SQLITE_DROP_TRIGGER,
+        c.SQLITE_DROP_VIEW,
+        => name_reserved(argument_first) or name_reserved(argument_second),
+        // The table (or index) first; for READ and UPDATE a column next.
+        c.SQLITE_INSERT,
+        c.SQLITE_DELETE,
+        c.SQLITE_READ,
+        c.SQLITE_UPDATE,
+        c.SQLITE_ANALYZE,
+        c.SQLITE_REINDEX,
+        c.SQLITE_CREATE_VTABLE,
+        c.SQLITE_DROP_VTABLE,
+        => name_reserved(argument_first),
+        // The database's name first, the table's next.
+        c.SQLITE_ALTER_TABLE => name_reserved(argument_second),
+        else => false,
+    };
+    return if (denied) c.SQLITE_DENY else c.SQLITE_OK;
+}
+
+/// The name begins with `reserved_prefix`, in any case. Null (an
+/// argument the action does not have) is no name.
+fn name_reserved(name: [*c]const u8) bool {
+    if (name == null) return false;
+    const text = std.mem.span(name);
+    if (text.len < reserved_prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(text[0..reserved_prefix.len], reserved_prefix);
+}
+
+fn name_equal(name: [*c]const u8, expected: []const u8) bool {
+    assert(expected.len > 0);
+    if (name == null) return false;
+    return std.ascii.eqlIgnoreCase(std.mem.span(name), expected);
+}
+
 /// What a project's database must hold before the server uses it.
 /// The framework has no tables of its own: these are the project's.
 /// What the database holds about the server's log (`wal.zig`), in one
@@ -507,6 +635,12 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             // Busy timeout: 1 second.
             _ = c.sqlite3_busy_timeout(real_db, 1000);
 
+            // Before any statement of the project's, its schema's
+            // included: once, because installing an authorizer expires
+            // every statement prepared on the connection.
+            const authorizer_rc = c.sqlite3_set_authorizer(real_db, authorize, null);
+            assert(authorizer_rc == c.SQLITE_OK);
+
             ensure_schema(real_db);
 
             log.info("storage initialized: {s}", .{path});
@@ -523,6 +657,19 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// schema, as no project without Zig code does, and its
         /// databases are in memory.
         pub fn script_execute(self: *Storage, script: [*:0]const u8) void {
+            exec(self.db, script);
+        }
+
+        /// Test only: run a script as the framework, allowed to touch its
+        /// own table. It stands for what the server cannot prevent from
+        /// outside its process (someone with the database file: a
+        /// trigger that refuses the marker's write, a row changed by
+        /// hand), which the tests give the server to meet.
+        pub fn script_execute_framework(self: *Storage, script: [*:0]const u8) void {
+            comptime assert(builtin.is_test);
+            framework_statement_begin();
+            defer framework_statement_end();
+
             exec(self.db, script);
         }
 
@@ -570,6 +717,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(!self.in_transaction());
             if (!self.log_table_exists()) return null;
 
+            framework_statement_begin();
+            defer framework_statement_end();
+
             var stmt: ?*c.sqlite3_stmt = null;
             const rc = c.sqlite3_prepare_v2(self.db, log_identity_read_sql, -1, &stmt, null);
             if (rc != c.SQLITE_OK) return error.LogIdentityUnreadable;
@@ -603,6 +753,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(!self.in_transaction());
             assert(!self.log_table_exists());
             assert(self.log_marker_stmt == null);
+
+            framework_statement_begin();
+            defer framework_statement_end();
 
             exec(self.db, "PRAGMA synchronous=FULL;");
             exec(self.db, "BEGIN IMMEDIATE;" ++
@@ -654,6 +807,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(op <= std.math.maxInt(i64));
             const stmt = self.log_marker_stmt.?;
 
+            // The step may prepare the statement anew (the schema
+            // changed since it was prepared): the framework's own.
+            framework_statement_begin();
+            defer framework_statement_end();
+
             _ = c.sqlite3_reset(stmt);
             const checksum_bytes = std.mem.toBytes(checksum);
             bind_ok(c.sqlite3_bind_int64(stmt, 1, @intCast(op)));
@@ -689,6 +847,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         }
 
         fn log_marker_prepare(self: *Storage) void {
+            // Pair: its callers, which read or create the row, are the
+            // framework's statements.
+            assert(framework_statement);
             if (self.log_marker_stmt != null) return;
             var stmt: ?*c.sqlite3_stmt = null;
             const rc = c.sqlite3_prepare_v2(self.db, log_marker_advance_sql, -1, &stmt, null);
@@ -1076,9 +1237,21 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(sql.len > 0);
             assert(sql.len <= proto.sql_max);
             var stmt: ?*c.sqlite3_stmt = null;
+            // Pair: the framework's own statements never come this way.
+            assert(!framework_statement);
             const rc = c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null);
             if (rc != c.SQLITE_OK) {
                 if (stmt) |s| _ = c.sqlite3_finalize(s);
+                if (rc == c.SQLITE_AUTH) {
+                    // Nothing is cached: the caller has no statement.
+                    log.mark.warn("prepare_raw: refused: the SQL names a table whose name " ++
+                        "begins with " ++ reserved_prefix ++ ", the framework's own, or " ++
+                        "attaches a database or sets writable_schema: {s}: \"{s}\"", .{
+                        c.sqlite3_errmsg(self.db),
+                        sql[0..@min(sql.len, 64)],
+                    });
+                    return null;
+                }
                 log.mark.warn("prepare_raw: failed: {s}", .{c.sqlite3_errmsg(self.db)});
                 return null;
             }
@@ -1261,7 +1434,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 const sql_param_count: usize = @intCast(c.sqlite3_bind_parameter_count(cached));
                 const args_count = @typeInfo(@TypeOf(args)).@"struct".fields.len;
                 assert(sql_param_count == args_count);
-                assert(c.sqlite3_reset(cached) == c.SQLITE_OK);
+                // A reset gives back the error of the statement's last
+                // step when that step failed (a constraint, busy): the
+                // step's caller was told then (`execute` returned
+                // false). The statement is reset all the same.
+                _ = c.sqlite3_reset(cached);
                 // No sqlite3_clear_bindings — bind_params overwrites every
                 // parameter (param count assertion guarantees it). Clearing
                 // first would be redundant work.
@@ -1270,7 +1447,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 // First call — prepare and cache.
                 var stmt: ?*c.sqlite3_stmt = null;
                 const rc = c.sqlite3_prepare_v2(self.db, sql_str, -1, &stmt, null);
-                assert(rc == c.SQLITE_OK); // prepare failed — schema/code mismatch
+                // prepare failed — schema/code mismatch, or SQL naming a
+                // table reserved for the framework (`authorize`), which
+                // the build refuses first (`annotation_scanner`).
+                assert(rc == c.SQLITE_OK);
                 const s = stmt.?;
                 // Pair assertion: SQL placeholder count must match args tuple length.
                 const sql_param_count: usize = @intCast(c.sqlite3_bind_parameter_count(s));
@@ -1572,7 +1752,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         fn exec(db: *c.sqlite3, stmt_sql: [*:0]const u8) void {
             const rc = c.sqlite3_exec(db, stmt_sql, null, null, null);
             if (rc != c.SQLITE_OK) {
-                @panic("sqlite3_exec failed");
+                // A project's schema that names a table reserved for the
+                // framework is refused here, at start (`authorize`).
+                std.debug.panic("sqlite3_exec failed: {s}", .{c.sqlite3_errmsg(db)});
             }
         }
 
@@ -2703,7 +2885,106 @@ test "log identity: a row this server did not write is refused, not read" {
 
         s.log_identity_create(7);
         _ = try s.log_identity_read();
-        s.script_execute(change);
+        s.script_execute_framework(change);
         try std.testing.expectError(error.LogIdentityUnreadable, s.log_identity_read());
     }
+}
+
+/// The log's row as the framework reads it, for the authorizer's tests:
+/// it is what a handler's SQL must not change.
+fn test_identity(s: anytype) !LogIdentity {
+    return (try s.log_identity_read()).?;
+}
+
+test "authorizer: a project's SQL cannot reach the framework's table, nor its file" {
+    var s = try SqliteStorageType(null).init(":memory:");
+    defer s.deinit();
+
+    s.log_identity_create(7);
+    s.begin();
+    try std.testing.expect(s.log_marker_advance(3, 0xaa));
+    s.commit();
+    const identity = try test_identity(&s);
+
+    // Each is refused when it is prepared: nothing of it runs.
+    const writes = [_][]const u8{
+        "UPDATE tiger_web_log SET marker_op = 99;",
+        "update TIGER_WEB_LOG set marker_op = 99;",
+        "DELETE FROM main.tiger_web_log;",
+        "INSERT INTO tiger_web_log VALUES (2, x'01', 0, x'01');",
+        "DROP TABLE tiger_web_log;",
+        "ALTER TABLE tiger_web_log RENAME TO log_mine;",
+        "CREATE INDEX mine ON tiger_web_log (marker_op);",
+        "CREATE TRIGGER mine AFTER UPDATE ON tiger_web_log BEGIN SELECT 1; END;",
+        "CREATE TABLE tiger_web_other (id INTEGER);",
+        "CREATE TEMP TABLE tiger_web_log (id INTEGER);",
+        "CREATE VIEW tiger_web_view AS SELECT 1;",
+        "ATTACH DATABASE ':memory:' AS other;",
+        "PRAGMA writable_schema = ON;",
+    };
+    for (writes) |sql| {
+        const mark = marks.check("prepare_raw: refused");
+        try std.testing.expect(!s.execute_raw(sql, &.{}, 0));
+        try mark.expect_hit();
+    }
+    const reads = [_][]const u8{
+        "SELECT marker_op FROM tiger_web_log;",
+        "SELECT count(*) FROM tiger_web_log;",
+        "SELECT (SELECT marker_op FROM tiger_web_log) AS marker;",
+        "PRAGMA table_info(tiger_web_log);",
+    };
+    var out_buf: [4096]u8 = undefined;
+    for (reads) |sql| {
+        const mark = marks.check("prepare_raw: refused");
+        try std.testing.expect(s.query_raw(sql, &.{}, 0, .query_all, &out_buf) == null);
+        try mark.expect_hit();
+        // A statement refused is not cached: the next asking is refused
+        // again, and never answered by a statement prepared before.
+        try std.testing.expect(s.raw_cache_get(sql) == null);
+    }
+    try std.testing.expectEqual(identity, try test_identity(&s));
+
+    // Its own tables, of any other name, are the project's to use.
+    try std.testing.expect(s.execute_raw("CREATE TABLE things (id INTEGER);", &.{}, 0));
+    try std.testing.expect(s.execute_raw("INSERT INTO things VALUES (1);", &.{}, 0));
+    try std.testing.expect(s.execute_raw("CREATE TABLE my_tiger_web_log (id INTEGER);", &.{}, 0));
+    const rows = s.query_raw("SELECT id FROM things;", &.{}, 0, .query_all, &out_buf);
+    try std.testing.expect(rows != null);
+
+    // The framework's statements still run, also one prepared before
+    // the schema changed above, which SQLite prepares anew in its step.
+    s.begin();
+    try std.testing.expect(s.log_marker_advance(4, 0xbb));
+    s.commit();
+    const moved = try test_identity(&s);
+    try std.testing.expectEqual(@as(u64, 4), moved.marker_op);
+    try std.testing.expectEqual(identity.lineage, moved.lineage);
+}
+
+test "authorizer: a view or a trigger of the project's that reaches the table is refused" {
+    // Made from outside the server (the test stands for someone with the
+    // file): what a handler's statement would run through them is asked
+    // about when that statement is prepared.
+    var s = try SqliteStorageType(null).init(":memory:");
+    defer s.deinit();
+
+    s.log_identity_create(7);
+    s.script_execute_framework(
+        "CREATE TABLE things (id INTEGER);" ++
+            "CREATE VIEW markers AS SELECT marker_op FROM tiger_web_log;" ++
+            "CREATE TRIGGER reach AFTER INSERT ON things " ++
+            "BEGIN UPDATE tiger_web_log SET marker_op = 99; END;",
+    );
+    const identity = try test_identity(&s);
+
+    var out_buf: [4096]u8 = undefined;
+    const through_view = marks.check("prepare_raw: refused");
+    const sql_view = "SELECT marker_op FROM markers;";
+    try std.testing.expect(s.query_raw(sql_view, &.{}, 0, .query, &out_buf) == null);
+    try through_view.expect_hit();
+
+    const through_trigger = marks.check("prepare_raw: refused");
+    try std.testing.expect(!s.execute_raw("INSERT INTO things VALUES (1);", &.{}, 0));
+    try through_trigger.expect_hit();
+    try std.testing.expectEqual(identity, try test_identity(&s));
 }

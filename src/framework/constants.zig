@@ -338,10 +338,16 @@ pub const worker_queries_max: u8 = protocol.worker_queries_max;
 
 /// How many times a worker's result is handed to its completion
 /// handler before the dispatch is given up as dead. A delivery that
-/// does not end in a commit (the sidecar died, or answered with
-/// something the server refuses) is tried again, because the result
-/// is the only copy; this bounds the trying. Three: one sidecar crash
-/// is ordinary, a handler that fails three times running is broken.
+/// does not end in a commit for a cause asking again can mend (its
+/// sidecar died, its answer never came, or the answer was refused for
+/// room the server lacks now) is tried again, because the result is
+/// the only copy; this bounds the trying
+/// (`worker_completion_abandoned` in `server.zig`). An answer that
+/// came and was refused as failed or as a protocol violation, or
+/// because it dispatches while the server has no log, is not: the
+/// same result would be refused the same way, and the dispatch ends
+/// dead at once (`cancel_slot`). Three: one sidecar crash is ordinary,
+/// a handler cut off three times running is broken.
 pub const worker_completion_deliveries_max: u8 = 3;
 
 /// How many times a worker is run when the sidecar process running it

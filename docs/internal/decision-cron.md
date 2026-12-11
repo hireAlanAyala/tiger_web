@@ -113,7 +113,12 @@ starts (`start`) and how it ended (`finish`).
   run's dispatches (`dispatches_have_room`, `native_dispatches_refused`)
   or a large response buffer (`page_buffer_reserve`). A request is
   answered as before (nothing applied); a cron's run is ended `no_room`
-  in `cancel_slot`, every other outcome `failed`.
+  in `cancel_slot`, every other outcome `failed`. A run that dispatches
+  while the server has no log to record it in (`CancelOutcome.no_log`,
+  2026-12-11: `decision-wal-dispatch-crash.md`) ends `no_room` too: the
+  server lacks what the run needs, not the cron, so it neither backs
+  off nor counts as a failure; it is refused again at each interval
+  until the server is restarted with a log it can write.
 - **The answer** is read and checked as any handle answer, with the
   same limits (21 writes, 4 dispatches, 16 workers out).
 - **No sidecar.** A server started without one runs no cron, and warns

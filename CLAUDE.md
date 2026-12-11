@@ -253,7 +253,13 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
   accepts work: a worker entry past the marker did not commit and is
   moved, with what follows it, to `<db>.wal.aside-...`; a log of
   another lineage is refused
-  (`docs/internal/decision-wal-dispatch-crash.md`).
+  (`docs/internal/decision-wal-dispatch-crash.md`). The prefix
+  `tiger_web_` is reserved for the framework's tables: SQLite's
+  authorizer (`authorize` in `storage.zig`, installed on every
+  connection) denies a handler's SQL any action on such a name, and
+  ATTACH and `PRAGMA writable_schema`; only the framework's own
+  statements (`framework_statement`) are let through. `schema apply`
+  refuses the same; the scanner stops at SQL literals that name one.
 - Shared memory is named by port: `/dev/shm/tiger-<port>` and
   `tiger-<port>-workers`. One pair per port; the next server on the
   port replaces it.

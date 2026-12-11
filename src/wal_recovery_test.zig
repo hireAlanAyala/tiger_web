@@ -890,7 +890,7 @@ test "open: a database whose row was changed from outside is refused" {
         var wal = try Wal.open(f.path, null, &storage, lineage_a);
         wal.deinit();
     }
-    storage.script_execute("DELETE FROM tiger_web_log;");
+    storage.script_execute_framework("DELETE FROM tiger_web_log;");
     try testing.expectError(
         error.LogIdentityUnreadable,
         Wal.open(f.path, null, &storage, lineage_a),
@@ -940,7 +940,7 @@ test "transaction: a marker that cannot be written fails it before anything is l
     defer wal.deinit();
 
     // SQLite refuses the write, as it does on a full disk.
-    storage.script_execute("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
+    storage.script_execute_framework("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
         "BEGIN SELECT RAISE(FAIL, 'no room'); END;");
     const size_before = try f.size();
     const mark = marks.check("log marker: write refused");
@@ -951,7 +951,7 @@ test "transaction: a marker that cannot be written fails it before anything is l
     try testing.expect(!wal.disabled);
 
     // The next transaction is not held back by the failed one.
-    storage.script_execute("DROP TRIGGER refuse;");
+    storage.script_execute_framework("DROP TRIGGER refuse;");
     try testing.expect(transaction_dispatch(&f, &storage, &wal, false));
     try testing.expectEqual(@as(u64, 2), wal.op);
     try testing.expectEqual(@as(u64, 1), (try storage.log_identity_read()).?.marker_op);

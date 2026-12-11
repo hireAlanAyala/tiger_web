@@ -464,10 +464,50 @@ test "cron: a run refused for room waits its interval, and is not counted a fail
     try fill_pending_index(&h);
     try std.testing.expect(entry(&h, purge_index).state == .waiting);
     h.sidecar.cron_dispatch_name = sidecar_harness.worker_name;
-    const mark = marks.check("cron .{s}: its answer was refused for room");
+    const mark = marks.check("cron .{s}: its answer was refused for what the server lacks");
     _ = try cron_run_next(&h, purge);
     _ = try cron_run_ended(&h, purge_index);
     try mark.expect_hit();
     try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
     try std.testing.expectEqual(purge_interval_ticks, entry(&h, purge_index).wait_ticks);
+}
+
+test "cron: a run that dispatches while the log is off is refused whole, and is not a failure" {
+    // The server, not the cron, lacks what the run needs: a log to
+    // record its workers in, until the server is restarted. As a
+    // refusal for room: the interval, and the failures left alone.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.cron_operation = purge;
+
+    // The log is turned off by a request whose write is the entry that
+    // cannot be written.
+    try h.wal_break();
+    h.sidecar.write_sql = "INSERT INTO login_codes (email, code, expires_at) " ++
+        "VALUES ('off', 'x', 1);";
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    h.sidecar.write_sql = null;
+    try std.testing.expect(h.wal.?.disabled);
+
+    purge_due_within(&h, 400);
+    const row = "INSERT INTO login_codes (email, code, expires_at) VALUES ('cron', 'x', 1);";
+    h.sidecar.cron_write_sql = row;
+    h.sidecar.cron_dispatch_name = sidecar_harness.worker_name;
+    const mark = marks.check("handle refused: no log: .{s}");
+    _ = try cron_run_next(&h, purge);
+    _ = try cron_run_ended(&h, purge_index);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 0), entry(&h, purge_index).failures);
+    try std.testing.expectEqual(purge_interval_ticks, entry(&h, purge_index).wait_ticks);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    // Its write was not applied: the row can still be inserted.
+    try std.testing.expect(h.storage.execute(row, .{}));
 }

@@ -67,6 +67,13 @@ pub const writes_max = 21;
 /// `Storage.prepare_raw` asserts it: every caller is behind one of these.
 pub const sql_max = 4096;
 
+/// The beginning of the names the framework keeps for its own tables,
+/// which a handler's SQL cannot touch. Here, where both the server
+/// (`authorize` in `storage.zig`, which says what it protects and what
+/// SQL naming it gets) and the build (`sql_names_reserved` in
+/// `annotation_scanner.zig`) read it.
+pub const table_name_reserved_prefix = "tiger_web_";
+
 /// The most parameters one statement may take: the most placeholders
 /// its SQL may name (SQLite counts `?300` as 300), and the most values
 /// sent with it. What it bounds: the parameter count, one byte on the

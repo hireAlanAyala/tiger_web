@@ -22,8 +22,9 @@
 //!   applied, the interval; failed, the interval doubled once per
 //!   failure in a row after the first, up to the larger of the interval
 //!   and `protocol.cron_backoff_max_ms`; refused for want of room (the
-//!   server had no place for the workers it dispatched), the interval,
-//!   and the failures in a row are left as they were.
+//!   server had no place for the workers it dispatched, or no log to
+//!   record them in), the interval, and the failures in a row are left
+//!   as they were.
 //!
 //! The contract is "at least the interval apart": it counts ticks, as
 //! every other timeout of the server does, and a tick that lags under
@@ -43,8 +44,10 @@ pub const Outcome = enum {
     /// as failed, a prefetch query or a write failed, or the sidecar
     /// did not answer in time or its connection closed during the run.
     failed,
-    /// The server had no room for it now (places for the workers it
-    /// dispatched). Not the cron's fault: no backoff.
+    /// The server could not take it now: no places for the workers it
+    /// dispatched, or no log to record them in (one turned off after a
+    /// write to it failed, until the server is restarted). Not the
+    /// cron's fault: no backoff, and the failures in a row are left.
     no_room,
 };
 

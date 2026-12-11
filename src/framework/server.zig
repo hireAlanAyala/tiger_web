@@ -2492,7 +2492,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.native_applied = write_view.record_count > 0 or dispatches.count > 0;
                 // After the commit, as for a sidecar's handle: derived
                 // state does not run ahead of the transaction.
-                if (dispatches.count > 0 and wal_op_before > 0) {
+                if (dispatches.count > 0) {
+                    // Pair: a handle that dispatches on a server with no
+                    // log was refused (`dispatches_have_log`).
+                    assert(wal_op_before > 0);
                     server.add_dispatches_to_pending(
                         dispatches.bytes(),
                         dispatches.count,
@@ -2613,12 +2616,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Null when what a native handle dispatched can be committed;
         /// otherwise what its client is told, with a warning. The calls
         /// were within the limits, the operation is one that writes
-        /// (else the request failed: the handler has to change), and
-        /// the pending index has room (else nothing was applied, and
-        /// asking again can work). Pair:
-        /// a sidecar's handle is held to the same three, with the same
-        /// answers: the first where its `worker` call throws, the others
-        /// when its RESULT is parsed (`dispatches_have_room`).
+        /// (else the request failed: the handler has to change), the
+        /// server has a working log to record them in (else nothing was
+        /// applied, and asking again will not help until the server is
+        /// restarted: `dispatches_have_log`), and the pending index has
+        /// room (else nothing was applied, and asking again can work).
+        /// Pair: a sidecar's handle is held to the same four, with the
+        /// same answers: the first where its `worker` call throws, the
+        /// others when its RESULT is parsed (`dispatches_have_log`,
+        /// `dispatches_have_room`).
         fn native_dispatches_refused(
             server: *const Server,
             operation: App.Operation,
@@ -2651,6 +2657,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "marked as a mutation", .{ @tagName(operation), dispatches.count });
                 return .failed;
             }
+            if (!server.dispatches_have_log(operation, dispatches.count)) return .no_log;
             if (server.pending_has_room(dispatches.count, 0)) return null;
             log.mark.warn("handle refused: no room: .{s} dispatches {d} workers " ++
                 "and {d} are waiting already. The limit is {d}", .{
@@ -2848,6 +2855,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 };
             }
             if (page_refused(slot)) |refused| return refused;
+            if (!server.dispatches_have_log(
+                slot.sidecar.operation,
+                slot.sidecar.handle_dispatch_count,
+            )) return .no_log;
             if (!server.dispatches_have_room(slot)) return .no_room;
             // Last: every check that can refuse the answer has passed,
             // so a buffer taken here is used by the render.
@@ -2941,6 +2952,52 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 count,
                 server.pending_index.len - completes,
                 server.pending_index.entries.len,
+            });
+            return false;
+        }
+
+        /// Whether the server can record the `count` workers a handle
+        /// of either runtime dispatched (with a warning when it
+        /// cannot). What it protects: a dispatch is recorded only in
+        /// the log entry of its handle (`wal.zig`), and the client is
+        /// told the request succeeded. With no log (a server started
+        /// without one: test servers), or one turned off after a write
+        /// to it failed (`Wal.disabled`, kept running by the owner's
+        /// decision: `decision-wal-dispatch-crash.md`), the dispatch
+        /// would be queued in memory only, and lost with no record if
+        /// the server stopped before its completion committed. What it
+        /// gets instead: the operation is refused whole, before any of
+        /// it is applied: a request's client is told nothing changed
+        /// and that asking again will not help (`.no_log`): it will
+        /// not, until the server is restarted with a log it can write.
+        /// Who checks: `parse_combined_result_into_slot` for a
+        /// sidecar's answer (a request's, a worker completion's, a
+        /// cron's), `native_dispatches_refused` for a Zig handle's.
+        /// A handle that dispatches nothing is not held to it: its
+        /// writes are in the database, which is the record of them.
+        ///
+        /// Not covered: the one entry whose write fails. It was
+        /// checked with the log working, its transaction commits, and
+        /// its dispatches run unrecorded (`log_off_dispatches`).
+        fn dispatches_have_log(
+            server: *const Server,
+            operation: App.Operation,
+            count: u8,
+        ) bool {
+            assert(count <= constants.dispatches_per_handle_max);
+            if (count == 0) return true;
+            assert(operation.is_mutation());
+            if (server.wal) |wal| {
+                if (!wal.disabled) return true;
+            }
+            log.mark.warn("handle refused: no log: .{s} dispatches {d} workers, and the " ++
+                "server {s}: the dispatch would not be recorded. Nothing applied", .{
+                @tagName(operation),
+                count,
+                if (server.wal == null)
+                    "has no log"
+                else
+                    "has turned its log off after a write to it failed (restart it)",
             });
             return false;
         }
@@ -3077,7 +3134,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.worker_dispatch.release(entry);
                 slot.sidecar.worker_entry = null;
             }
-            if (slot.sidecar.handle_dispatch_count > 0 and wal_op_before > 0) {
+            if (slot.sidecar.handle_dispatch_count > 0) {
+                // Pair: an answer that dispatches on a server with no
+                // log was refused when it was parsed
+                // (`dispatches_have_log`).
+                assert(wal_op_before > 0);
                 server.add_dispatches_to_pending(
                     slot.sidecar.handle_dispatches(),
                     slot.sidecar.handle_dispatch_count,
@@ -3248,7 +3309,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(added);
             }
             assert(dpos == dispatches.len);
-            if (server.wal.?.disabled) server.log_off_dispatches += count;
+            const wal = server.wal.?;
+            if (wal.disabled) {
+                // Pair: a handle that dispatches while the log is off is
+                // refused (`dispatches_have_log`), so these are the
+                // entry whose own write turned it off.
+                assert(wal_op == wal.op_unwritten_first);
+                server.log_off_dispatches += count;
+            }
         }
 
         /// A dispatch ended (completed or dead) while the log takes no
@@ -3441,6 +3509,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The failure page: nothing was applied, and the request
             /// as it is cannot succeed (`failure_page.Outcome.failed`).
             failed,
+            /// As `failed`, for a handle that dispatches a worker while
+            /// the server has no log to record it in
+            /// (`dispatches_have_log`): asking again will not help
+            /// until the server is restarted. Its own name for a cron,
+            /// whose run is not at fault and does not back off (it ends
+            /// `cron.Outcome.no_room`), and for a worker completion,
+            /// whose dispatch ends dead at once, as for `failed`.
+            no_log,
             /// As `failed`, for a sidecar's answer that breaks the
             /// protocol: it does not parse, or is over a limit the SDK
             /// refuses at the call, so no correct sidecar sends it,
@@ -3452,6 +3528,52 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// not be produced (`failure_page.Outcome.saved_not_shown`).
             saved_not_shown,
         };
+
+        /// What a cancelled slot of a worker completion or a cron ends,
+        /// before the reset: the completion's dispatch, the cron's run.
+        /// A request's slot has neither.
+        fn cancel_slot_work_end(
+            server: *Server,
+            slot: *PipelineSlot,
+            outcome: CancelOutcome,
+        ) void {
+            assert(slot.stage != .idle);
+            if (slot.sidecar.worker_entry != null) assert(slot.kind == .worker_completion);
+            // A completion's answer refused is refused again: its
+            // dispatch ends here, before the reset would deliver it again.
+            if (slot.sidecar.worker_entry) |index| switch (outcome) {
+                .failed, .violation => {
+                    slot.sidecar.worker_entry = null;
+                    server.worker_resolve_dead(
+                        &server.worker_dispatch.entries[index],
+                        "its completion's answer was refused, not delivered again",
+                    );
+                },
+                // Delivered again it would be refused again: the log
+                // stays off until the server is restarted. Its end is
+                // not recorded either (the log is off), so a dispatch
+                // the log holds runs again after the restart, and its
+                // completion is applied then (`log_off_completions`).
+                .no_log => {
+                    slot.sidecar.worker_entry = null;
+                    server.worker_resolve_dead(
+                        &server.worker_dispatch.entries[index],
+                        "its completion handler dispatches a worker, and the server has " ++
+                            "no log to record it in",
+                    );
+                },
+                .unmapped, .nothing_applied, .no_room, .saved_not_shown => {},
+            };
+            if (slot.kind == .cron) server.cron_run_end(slot, switch (outcome) {
+                // Not the cron's doing: the server lacks a place for
+                // its workers, a buffer, or a log to record its workers
+                // in. A failure would back it off and count against it.
+                .no_room, .no_log => .no_room,
+                .nothing_applied, .failed, .violation => .failed,
+                // A cron has no route to decline and no page to show.
+                .unmapped, .saved_not_shown => unreachable,
+            });
+        }
 
         /// Give up on a slot's request: answer the client, release the
         /// slot's mutation turn if it has it, reset the slot. The caller
@@ -3489,24 +3611,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 log.mark.warn("sidecar: protocol violation by .{s}: closing the connection of " ++
                     "its process", .{@tagName(slot.sidecar.operation)});
             }
-            // A completion's answer refused is refused again: its
-            // dispatch ends here, before the reset would deliver it again.
-            if (slot.sidecar.worker_entry) |index| switch (outcome) {
-                .failed, .violation => {
-                    slot.sidecar.worker_entry = null;
-                    server.worker_resolve_dead(
-                        &server.worker_dispatch.entries[index],
-                        "its completion's answer was refused, not delivered again",
-                    );
-                },
-                .unmapped, .nothing_applied, .no_room, .saved_not_shown => {},
-            };
-            if (slot.kind == .cron) server.cron_run_end(slot, switch (outcome) {
-                .no_room => .no_room,
-                .nothing_applied, .failed, .violation => .failed,
-                // A cron has no route to decline and no page to show.
-                .unmapped, .saved_not_shown => unreachable,
-            });
+            server.cancel_slot_work_end(slot, outcome);
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     switch (outcome) {
@@ -3516,7 +3621,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             conn.set_response(resp.offset, resp.len);
                         },
                         .nothing_applied, .no_room => failure_respond(conn, .nothing_applied),
-                        .failed, .violation => failure_respond(conn, .failed),
+                        .failed, .violation, .no_log => failure_respond(conn, .failed),
                         .saved_not_shown => failure_respond(conn, .saved_not_shown),
                     }
                 }
@@ -4244,8 +4349,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }),
                 .failed => log.mark.warn("cron .{s}: failed, {d} in a row; it runs " ++
                     "again in {d} ms", .{ name, finished.failures, wait_ms }),
-                .no_room => log.mark.warn("cron .{s}: its answer was refused for room the " ++
-                    "server lacks now, nothing applied; it runs again in {d} ms", .{
+                .no_room => log.mark.warn("cron .{s}: its answer was refused for what the " ++
+                    "server lacks now (a place for its workers or a buffer, or a log to " ++
+                    "record its workers in), nothing applied; it runs again in {d} ms", .{
                     name,
                     wait_ms,
                 }),

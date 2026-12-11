@@ -268,7 +268,7 @@ test "native worker: a marker the database refuses fails the request, and nothin
     h.connect_sidecar();
     h.connect_http();
 
-    h.storage.script_execute("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
+    h.storage.script_execute_framework("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
         "BEGIN SELECT RAISE(FAIL, 'no room'); END;");
     const op_before = h.wal.?.op;
     const mark = marks.check("log marker: write refused");
@@ -284,7 +284,7 @@ test "native worker: a marker the database refuses fails the request, and nothin
     }
 
     // With the marker writable again the same request dispatches.
-    h.storage.script_execute("DROP TRIGGER refuse;");
+    h.storage.script_execute_framework("DROP TRIGGER refuse;");
     h.prepare_next_request();
     const resp_next = try native_request(&h);
     try resp_next.expect_ok();
@@ -294,7 +294,7 @@ test "native worker: a marker the database refuses fails the request, and nothin
     try std.testing.expect(h.worker_lifecycle_settles());
 }
 
-test "native worker: when the log cannot be written, a Zig handle's dispatch still runs" {
+test "native worker: the Zig handle whose log write fails dispatches; later ones are refused" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var h: TestHarness = undefined;
@@ -325,6 +325,40 @@ test "native worker: when the log cannot be written, a Zig handle's dispatch sti
     h.complete_worker(.success, "{}");
     try std.testing.expect(h.worker_lifecycle_settles());
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+
+    // With the log off, the next run's dispatch would be recorded
+    // nowhere: the handle is refused whole, as a sidecar's is (its row
+    // rolled back, no dispatch), and a mutation of the sidecar's that
+    // dispatches nothing is still served (`native_refused`).
+    h.prepare_next_request();
+    try native_refused(&h, "handle refused: no log: .", .failed);
+    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
+}
+
+test "native worker: a Zig handle that dispatches on a server with no log is refused" {
+    // A server started without a log (test servers) has nowhere to
+    // record a dispatch: before, the handle committed and its worker
+    // silently never ran.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const mark = marks.check("handle refused: no log: .");
+    const resp = try native_request(&h);
+    try mark.expect_hit();
+    try resp.expect_failure(.failed);
+    try std.testing.expect(!native_row_committed(&h));
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+
+    // A handle that dispatches nothing commits.
+    native_script.dispatch_count = 0;
+    h.prepare_next_request();
+    const resp_next = try native_request(&h);
+    try resp_next.expect_ok();
+    try std.testing.expect(native_row_committed(&h));
 }
 
 // =====================================================================

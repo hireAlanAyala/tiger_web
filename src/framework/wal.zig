@@ -307,7 +307,10 @@ pub fn WalType(comptime Operation: type) type {
         /// cannot). Every entry still takes its place: `op` goes on
         /// counting, because a dispatch is known by the place of its
         /// entry, and two entries with one place would be two
-        /// dispatches with one identity.
+        /// dispatches with one identity. While it is set the server
+        /// refuses a handle that dispatches (`dispatches_have_log` in
+        /// `server.zig`): the only entry past `op_unwritten_first` that
+        /// dispatches is the one at it, whose write failed.
         ///
         /// The file ends before `op_unwritten_first`. What that costs
         /// is in `decision-wal-dispatch-crash.md`.
@@ -1429,11 +1432,13 @@ pub fn WalType(comptime Operation: type) type {
             write_all(wal.fd, buf[0..prepared.entry_len]) catch |err| {
                 log.mark.warn("write failed ({}) at op {d}: the server keeps running without " ++
                     "its log, and nothing more is written to it until the server is " ++
-                    "started again. Until then: a worker dispatched from now on runs, but " ++
-                    "is lost if the server stops before it has finished; a worker that " ++
-                    "finishes is not recorded as finished, so one dispatched before now " ++
-                    "runs again after a restart; and the log holds no write from op {d} " ++
-                    "on. The next start reports worker work that is missing from it", .{
+                    "started again. Until then: a request whose handler dispatches a " ++
+                    "worker is refused, nothing of it applied; a worker this entry " ++
+                    "dispatched runs, but is lost if the server stops before it has " ++
+                    "finished; a worker that finishes is not recorded as finished, so one " ++
+                    "dispatched before now runs again after a restart; and the log holds " ++
+                    "no write from op {d} on. The next start reports worker work that is " ++
+                    "missing from it", .{
                     err,
                     wal.op,
                     wal.op,

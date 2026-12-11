@@ -115,13 +115,15 @@ test "worker: a handle that fails dispatches nothing, whatever its RESULT carrie
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
 }
 
-test "worker: when the log cannot be written, every dispatch still runs, under its own identity" {
+test "worker: the dispatch whose own log write fails still runs, under its own identity" {
     // The server keeps running when a write to its log fails (owner,
-    // 2026-12-05). What it may not do then is drop a worker: a
-    // dispatch is known by its entry's place in the log, and a log
-    // that takes no entries must still give each entry a place of its
-    // own. Three dispatches are in flight at once here: one logged
-    // before the failure and two after it.
+    // 2026-12-05). The request whose entry could not be written was
+    // checked with the log working, and its transaction commits: its
+    // dispatch may not be dropped. A dispatch is known by its entry's
+    // place in the log, and a log that takes no entries must still give
+    // each entry a place of its own. Two dispatches are in flight at
+    // once here: one logged before the failure and the one whose write
+    // failed. Dispatches after it are refused (the test below).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var h: TestHarness = undefined;
@@ -137,62 +139,168 @@ test "worker: when the log cannot be written, every dispatch still runs, under i
     try std.testing.expect(!h.wal.?.disabled);
 
     const mark = marks.check("the server keeps running without its log");
-    for (0..2) |_| {
-        h.prepare_next_request();
-        h.sidecar.dispatch_worker_name = worker_name;
-        h.inject_post();
-        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        try resp.expect_ok();
-        h.sidecar.dispatch_worker_name = null;
-    }
+    h.prepare_next_request();
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    h.sidecar.dispatch_worker_name = null;
     try mark.expect_hit();
     try std.testing.expect(h.wal.?.disabled);
 
-    // Neither was dropped, and each has the place of its own entry.
-    h.run_until(TestHarness.three_workers_in_flight);
-    try std.testing.expectEqual(@as(u8, 3), h.server.pending_index.len);
-    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
-    var ops_seen = [3]bool{ false, false, false };
-    for (h.server.pending_index.entries[0..3]) |*pending| {
+    // It was not dropped, and has the place of its own entry.
+    h.run_until(TestHarness.two_workers_in_flight);
+    try std.testing.expectEqual(@as(u8, 2), h.server.pending_index.len);
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    var ops_seen = [2]bool{ false, false };
+    for (h.server.pending_index.entries[0..2]) |*pending| {
         try std.testing.expectEqual(@as(u8, 0), pending.id.index);
-        const nth: usize = if (pending.id.op == op_logged)
-            0
-        else
-            @intCast(pending.id.op - op_before + 1);
+        const nth: usize = if (pending.id.op == op_logged) 0 else 1;
+        if (nth == 1) try std.testing.expectEqual(op_before, pending.id.op);
         try std.testing.expect(!ops_seen[nth]);
         ops_seen[nth] = true;
     }
 
-    // All three workers answer and all three completion handlers run.
-    for (0..3) |_| h.complete_worker(.success, "{}");
+    // Both workers answer and both completion handlers run.
+    for (0..2) |_| h.complete_worker(.success, "{}");
     h.run_until(TestHarness.worker_lifecycle_settled);
-    try std.testing.expectEqual(@as(u32, 3), h.sidecar.completion_calls_processed);
-    // The completions took places too: three more entries.
-    try std.testing.expectEqual(op_before + 5, h.wal.?.op);
-    try std.testing.expectEqual(@as(u64, 5), h.wal.?.entries_unwritten);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.completion_calls_processed);
+    // The completions took places too: two more entries.
+    try std.testing.expectEqual(op_before + 3, h.wal.?.op);
+    try std.testing.expectEqual(@as(u64, 3), h.wal.?.entries_unwritten);
 
     // While it runs like this the server says so, again and again,
-    // with what it has cost: two dispatches that were never recorded,
-    // and one recorded dispatch whose end was not.
+    // with what it has cost: one dispatch that was never recorded, and
+    // one recorded dispatch whose end was not.
     const report = marks.check("running without the log since");
     for (0..constants.metrics_interval_ticks) |_| h.tick_all();
     try report.expect_hit();
-    try std.testing.expectEqual(@as(u64, 2), h.server.log_off_dispatches);
+    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
     try std.testing.expectEqual(@as(u64, 1), h.server.log_off_completions);
 
     // What is lost, and is not hidden: the log on disk ends where the
-    // failure began. A restart knows nothing of the two dispatches
-    // made after it, and takes the one made before it for unfinished,
+    // failure began. A restart knows nothing of the dispatch whose
+    // write failed, and takes the one made before it for unfinished,
     // because its completion could not be recorded: that worker runs
     // again. It does know that something is missing, and says so: the
-    // database's marker names the last of the five transactions, a
+    // database's marker names the last of the three transactions, a
     // place the log does not hold. Those places are not given out
     // again, so the file shows the hole as a jump in its numbering.
     const missing = marks.check("the database committed worker work");
     try h.restart();
     try missing.expect_hit();
     try std.testing.expect(h.wal.?.recovery.marker_missing);
-    try std.testing.expectEqual(op_before + 5, h.wal.?.op);
+    try std.testing.expectEqual(op_before + 3, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
+    try std.testing.expectEqual(op_logged, h.server.pending_index.entries[0].id.op);
+}
+
+/// Break the log and turn it off with a request whose one write is the
+/// entry that cannot be written: a mutation that dispatches nothing.
+fn log_turn_off(h: *TestHarness) !void {
+    try h.wal_break();
+    const mark = marks.check("the server keeps running without its log");
+    h.sidecar.write_sql = "INSERT INTO login_codes (email, code, expires_at) " ++
+        "VALUES ('off', 'x', 1);";
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try mark.expect_hit();
+    h.sidecar.write_sql = null;
+    try std.testing.expect(h.wal.?.disabled);
+    try std.testing.expectEqual(@as(u64, 0), h.server.log_off_dispatches);
+    h.prepare_next_request();
+}
+
+test "worker: while the log is off, a request that dispatches is refused whole; others are served" {
+    // A dispatch made now would be recorded nowhere: lost with no trace
+    // if the server stopped before it finished, though the client had
+    // been told it succeeded. So the request is refused before any of
+    // it is applied, and told that asking again will not help (it will
+    // not, until the server is restarted with a log it can write).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try log_turn_off(&h);
+
+    const row = "INSERT INTO login_codes (email, code, expires_at) VALUES ('d', 'x', 1);";
+    h.sidecar.write_sql = row;
+    h.sidecar.dispatch_worker_name = worker_name;
+    const op_off = h.wal.?.op;
+    const mark = marks.check("handle refused: no log: .");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp.expect_failure(.failed);
+    try std.testing.expectEqual(op_off, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+    // The write was not applied: its row can still be inserted.
+    try std.testing.expect(h.storage.execute(row, .{}));
+    try std.testing.expect(h.storage.execute("DELETE FROM login_codes WHERE email = 'd';", .{}));
+    h.sidecar.dispatch_worker_name = null;
+    h.prepare_next_request();
+
+    // A mutation that dispatches nothing commits, as it did before: its
+    // writes are in the database. Its entry takes its place unwritten.
+    const kept = marks.check("handle refused: no log");
+    h.inject_post();
+    const resp_write = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_write.expect_ok();
+    try kept.expect_not_hit();
+    try std.testing.expect(!h.storage.execute(row, .{}));
+    try std.testing.expectEqual(op_off + 1, h.wal.?.op);
+    h.sidecar.write_sql = null;
+    h.prepare_next_request();
+
+    // A read answers.
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    const resp_read = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_read.expect_ok();
+    try std.testing.expectEqual(@as(u64, 0), h.server.log_off_dispatches);
+}
+
+test "worker: while the log is off, a completion that dispatches is refused, its dispatch dead" {
+    // Its answer would be refused again, every time, until a restart:
+    // the dispatch it completes ends here, as for an answer refused as
+    // failed. Its end is not recorded either, so a dispatch the log
+    // holds runs again after the restart, and its completion with it.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const op_logged = (try h.dispatch_worker()) - 1;
+    h.prepare_next_request();
+    try log_turn_off(&h);
+
+    h.sidecar.completion_dispatch_name = worker_name;
+    const completions_before = h.sidecar.completion_calls_processed;
+    const mark = marks.check("handle refused: no log: .");
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try mark.expect_hit();
+    // Asked once, and not again.
+    try std.testing.expectEqual(completions_before + 1, h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_completions);
+    try std.testing.expectEqual(@as(u64, 0), h.server.log_off_dispatches);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+
+    try h.restart();
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     try std.testing.expectEqual(op_logged, h.server.pending_index.entries[0].id.op);
 }
@@ -290,7 +398,7 @@ test "worker: a marker the database refuses fails the request, and nothing is di
     h.connect_sidecar();
     h.connect_http();
 
-    h.storage.script_execute("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
+    h.storage.script_execute_framework("CREATE TRIGGER refuse BEFORE UPDATE ON tiger_web_log " ++
         "BEGIN SELECT RAISE(FAIL, 'no room'); END;");
     const op_before = h.wal.?.op;
     const mark = marks.check("log marker: write refused");
@@ -303,7 +411,7 @@ test "worker: a marker the database refuses fails the request, and nothing is di
     try std.testing.expectEqual(op_before, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 
-    h.storage.script_execute("DROP TRIGGER refuse;");
+    h.storage.script_execute_framework("DROP TRIGGER refuse;");
     h.prepare_next_request();
     try h.run_worker_lifecycle(.success, "{}");
 }

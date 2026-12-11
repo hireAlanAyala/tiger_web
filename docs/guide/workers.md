@@ -119,9 +119,18 @@ belongs in a worker.
 The clock starts when the server hands the worker to your process, and
 each run starts it again. When the time is up, the server stops
 waiting: the worker's handler runs with `ctx.worker_failed`, and the
-worker is not run again. Your worker function is not stopped. It
-carries on, and anything it sends afterwards (a query, its result) is
-refused.
+worker is not run again. Your worker function is not stopped:
+JavaScript cannot interrupt a function that is running. It carries on
+in its process, and anything it sends afterwards (a query, its result)
+is refused.
+
+So when the time is up, `ctx.worker_failed` means "no result arrived
+in time", not "the work did not happen". A charge that was slow to
+answer may still go through after the handler has marked the order
+failed. Write that handler so it does not assume the work is undone:
+leave the row in a state you can check later against the service
+(by its idempotency key: "Naming what the worker does" below), rather than in one that
+says the charge never happened.
 
 A long limit has a cost. The server runs at most 16 workers at a time,
 and a worker holds one of those places for as long as it runs. A worker
@@ -220,17 +229,31 @@ dispatch, on purpose: only you know what counts as "the same effect".
 The server records every dispatch in its log (`<db>.wal`), which is how
 a worker that had not finished runs again after a restart. If a write
 to that file fails (a full disk is the usual reason) the server keeps
-serving and your workers keep running, but until you restart it:
+serving, and the workers already asked for keep running, but until you
+restart it:
 
-- a worker that has not finished when the server stops is not run
-  again, and its row stays as the first handler left it (`'charging'`);
+- **a request whose handler calls `worker` is refused.** Nothing of it
+  is saved, and the user gets the framework's failure page saying
+  nothing was changed and that trying again will not help. Such a
+  request could not be recorded: had it been accepted, its worker would
+  be lost without a trace if the server stopped before it finished.
+  Requests that ask for no worker are served as usual. So is a worker's
+  handler that asks for none; one that asks for the next worker is
+  refused, and the work ends there (`worker dispatch dead` in the
+  server's log). A [cron](cron.md) whose handler asks for a worker is
+  refused too, and runs again at its next interval;
+- the one request whose own record failed to be written (it was
+  accepted before the failure was known) keeps its worker: if that
+  worker has not finished when the server stops, it is not run again,
+  and its row stays as the first handler left it (`'charging'`);
 - a worker that was dispatched before the failure and finished after
   it runs once more after the restart.
 
 The server's log output says so when it happens (`write failed ... the
-server keeps running without its log`) and repeats `running without
-the log since op ...` with counts for as long as it lasts. Watch for
-those two lines; free the disk and restart the server.
+server keeps running without its log`), at every refused request
+(`handle refused: no log`), and repeats `running without the log since
+op ...` with counts for as long as it lasts. Watch for those lines;
+free the disk and restart the server.
 
 The next start, and every start after it, says that worker work is
 missing from the log (`the database committed worker work ... that the

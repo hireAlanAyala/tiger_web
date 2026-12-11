@@ -353,8 +353,15 @@ pub fn cmd_schema(cli: SchemaArgs) void {
         std.process.exit(1);
     }
 
-    // Read the SQL file.
-    const sql = std.fs.cwd().readFileAlloc(gpa.allocator(), cli.file, 1024 * 1024) catch |err| {
+    // Read the SQL file, ended by the zero `sqlite3_exec` reads to.
+    const sql = std.fs.cwd().readFileAllocOptions(
+        gpa.allocator(),
+        cli.file,
+        1024 * 1024,
+        null,
+        @alignOf(u8),
+        0,
+    ) catch |err| {
         stdout.print("error: could not read {s}: {}\n", .{ cli.file, err }) catch {};
         std.process.exit(1);
     };
@@ -367,10 +374,28 @@ pub fn cmd_schema(cli: SchemaArgs) void {
         std.process.exit(1);
     }
     defer _ = c.sqlite3_close(db);
+    // The server's own refusals: a schema may not create, change or
+    // reach a table whose name begins with `tiger_web_` (the
+    // framework's), nor ATTACH a database or set writable_schema.
+    const storage = @import("framework/storage.zig");
+    if (c.sqlite3_set_authorizer(db, storage.authorize, null) != c.SQLITE_OK) {
+        stdout.print("error: could not open database {s}\n", .{cli.db}) catch {};
+        std.process.exit(1);
+    }
 
     // Execute the SQL file (may contain multiple statements).
     var err_msg: [*c]u8 = null;
-    const rc = c.sqlite3_exec(db, @ptrCast(sql.ptr), null, null, &err_msg);
+    const rc = c.sqlite3_exec(db, sql.ptr, null, null, &err_msg);
+    if (rc == c.SQLITE_AUTH) {
+        const msg: []const u8 = if (err_msg) |e| std.mem.sliceTo(e, 0) else "not authorized";
+        stdout.print("error: schema refused: {s}\n  file: {s}\n  Names beginning with " ++
+            storage.reserved_prefix ++ " are reserved for the framework's own tables: " ++
+            "a schema may not create, change or use a table, index, trigger or view " ++
+            "named so, nor ATTACH a database or set PRAGMA writable_schema. " ++
+            "Statements before the refused one were applied.\n", .{ msg, cli.file }) catch {};
+        if (err_msg) |e| c.sqlite3_free(e);
+        std.process.exit(1);
+    }
     if (rc != c.SQLITE_OK) {
         const msg: []const u8 = if (err_msg) |e| std.mem.sliceTo(e, 0) else "unknown error";
         stdout.print("error: schema failed: {s}\n  file: {s}\n", .{ msg, cli.file }) catch {};

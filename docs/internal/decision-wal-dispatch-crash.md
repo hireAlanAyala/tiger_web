@@ -102,27 +102,63 @@ server is the only one, so it keeps running (owner, 2026-12-05) and
 writes nothing more to the log until it is started again
 (`Wal.disabled`).
 
-Workers are not held back by that. Every entry still takes its place
-in the log's numbering, written or not, because a dispatch is known by
-the place of its entry: before 2026-12-05 the numbering stopped with
-the writing, every later dispatch had the identity of an earlier one,
-and whether a worker ran depended on whether that earlier one had
-finished.
+Every entry still takes its place in the log's numbering, written or
+not, because a dispatch is known by the place of its entry: before
+2026-12-05 the numbering stopped with the writing, every later
+dispatch had the identity of an earlier one, and whether a worker ran
+depended on whether that earlier one had finished.
+
+**No new dispatch while the log is off** (2026-12-11). A dispatch is
+recorded only in its handle's log entry. Made while the log is off it
+would be queued in memory and run, but if the server stopped before
+its completion committed it would be gone with no record, though the
+client had been told the request succeeded. So an operation whose
+handle dispatches at least one worker is refused whole while the
+server has no log, or its log is off (`dispatches_have_log` in
+`server.zig`), before anything of it is applied:
+
+- a request gets the failure page that says nothing changed and that
+  asking again will not help (`failure_page.Outcome.failed`; it will
+  not, until the server is restarted with a log it can write), with a
+  warning that names the operation (`handle refused: no log`). Checked
+  beside the check for room: when a sidecar's answer is parsed
+  (`parse_combined_result_into_slot`), and after a Zig handle returns
+  (`native_dispatches_refused`, whose transaction is rolled back);
+- a worker completion whose handler dispatches ends its dispatch dead
+  at once, as an answer refused as failed does: delivered again it
+  would be refused again until a restart. Its end is not recorded
+  either, so a dispatch the log holds runs again after the restart,
+  with its completion;
+- a cron's run that dispatches ends as a refusal for room
+  (`cron.Outcome.no_room`): the server, not the cron, lacks what the
+  run needs, so it is not counted a failure and does not back off.
+
+Reads, mutations that dispatch nothing, and completions that dispatch
+nothing go on as before: their writes are in the database, which is
+the record of them. One dispatch can still run unrecorded: that of the
+entry whose own write failed and turned the log off. It was checked
+with the log working and its transaction commits.
+
+A server started with no log at all (test servers) is held to the same
+rule. Before, a dispatching mutation committed there and its worker
+silently never ran: the server only queued dispatches when it had a
+log (`wal_op_before > 0`). Those conditions are now assertions.
 
 What running without the log costs, until the next start:
 
 | | With the log | Without it |
 |---|---|---|
-| A dispatch runs and its completion handler commits | yes | yes |
+| A request whose handler dispatches a worker | succeeds | **refused**, nothing applied: the failure page, asking again will not help. Only the request whose own entry failed to write dispatches |
+| A dispatch runs and its completion handler commits | yes | yes, for those made before the failure and the one whose write failed. A completion handler that dispatches is refused, and its dispatch ends dead |
 | A result is delivered to its handler again when the handler did not commit | yes | yes (it is kept in memory) |
-| A dispatch that is unfinished when the server stops runs after the restart | yes | **no**: it was never recorded, and its row stays as its first handler left it. The next start says that worker work is missing |
+| A dispatch that is unfinished when the server stops runs after the restart | yes | **no**, for the one whose write failed: it was never recorded, and its row stays as its first handler left it. The next start says that worker work is missing |
 | A worker that finished does not run again after a restart | yes | **no**, for a dispatch that was logged before the failure: its end could not be recorded |
 | The log holds every committed write | yes | **no**: everything from the failure on is missing |
 
 The server says so when it happens (one warning with all of the above)
 and at every metrics interval while it lasts, with counts: entries not
-written, dispatches not recorded, recorded dispatches that ended
-unrecorded.
+written, dispatches not recorded (at most the one), recorded
+dispatches that ended unrecorded.
 
 **The log says that it has a hole when a worker's entry is in it**
 (since 2026-12-05). The marker moves with every worker transaction,

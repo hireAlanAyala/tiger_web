@@ -68,6 +68,38 @@
      one is refused. A cap per worker on the places it may hold would
      keep the others running. Not designed: how the cap is set, and
      what a dispatch over it gets (refused, or waits).
+   - [x] **A dispatch made while the log is off is recorded nowhere**
+     (found 2026-12-11). It ran, but was lost with no record if the
+     server stopped before its completion committed, though the client
+     had been told the request succeeded; and a server with no log at
+     all committed a dispatching mutation whose worker never ran.
+     Fixed (2026-12-11): a handle of either runtime that dispatches
+     while the server has no working log is refused whole
+     (`dispatches_have_log`, `CancelOutcome.no_log`): a request gets
+     the failure page (asking again will not help), a completion's
+     dispatch ends dead, a cron's run ends as a refusal for room. The
+     `wal_op_before > 0` conditions are assertions.
+     `decision-wal-dispatch-crash.md`, "When the log cannot be written".
+   - [x] **A handler's SQL could read or write the log's row**
+     (`tiger_web_log`). Fixed (2026-12-11): SQLite's authorizer
+     (`authorize` in `storage.zig`) denies a handler's SQL any action on
+     a name beginning with `tiger_web_`, and ATTACH, DETACH and `PRAGMA
+     writable_schema`; `schema apply` installs it too; the scanner stops
+     at SQL literals that name the prefix.
+   - [ ] **Refuse a handler's SQL a `tiger_web_` name: indirect paths
+     left open.** (1) `ALTER TABLE x RENAME TO tiger_web_y`, in a schema
+     or a handler's write: SQLite gives the authorizer the old name
+     only, so a project can take a reserved name for a table of its
+     own. It cannot reach the framework's table this way (that name is
+     taken), only squat a later one. Closing it: compare the reserved
+     names in `sqlite_master` before and after `schema apply`, and
+     refuse ALTER in a handler's SQL. (2) A Zig handler's SQL that names
+     the prefix and gets past the scanner (built outside it) stops the
+     server at its prepare's assertion, as any native SQL that does not
+     prepare, instead of failing the request. (3) Other PRAGMAs a
+     handler's write may run (`journal_mode`, `synchronous`) are
+     allowed: they do not reach the table, but change the database's
+     durability.
    - **A plain mutation lost from the log leaves no trace.** Only
      worker transactions write the marker (owner's decision: no cost on
      every mutation).

@@ -3211,3 +3211,16 @@ test "emit_cron_intervals_section: every cron's interval, null for the rest" {
     try emit_manifest_cron(stream.writer(), minute);
     try std.testing.expectEqualStrings(", \"every_ms\": 60000", stream.getWritten());
 }
+
+test "sql_names_reserved: a word that begins with the framework's prefix, outside a string" {
+    const names_reserved = scanner.sql_names_reserved;
+    try std.testing.expect(names_reserved("SELECT marker_op FROM tiger_web_log"));
+    try std.testing.expect(names_reserved("UPDATE TIGER_WEB_LOG SET marker_op = 1"));
+    try std.testing.expect(names_reserved("DELETE FROM \"tiger_web_other\""));
+    try std.testing.expect(names_reserved("SELECT * FROM main.tiger_web_log"));
+    // Not a name: a value, and a word that only holds the prefix.
+    try std.testing.expect(!names_reserved("SELECT id FROM shops WHERE name = 'tiger_web_shop'"));
+    try std.testing.expect(!names_reserved("SELECT id FROM my_tiger_web_log"));
+    try std.testing.expect(!names_reserved("SELECT 'it''s', name FROM tiger_web"));
+    try std.testing.expect(names_reserved("SELECT 'it''s' FROM tiger_web_log"));
+}

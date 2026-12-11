@@ -211,6 +211,16 @@ not a shortened success: half a JSON value is not a result.
 A worker that misses its deadline resolves with `outcome = dead`, and
 its completion handler runs with `worker_failed = true`.
 
+A worker given up on at its time limit is not stopped: it keeps
+running in its process, because JavaScript cannot interrupt a function
+that is running (`expire_past_deadline` in `worker_dispatch.zig` only
+ends the server's wait; the SDK refuses what the worker sends
+afterwards, `sidecar.ts`). So `outcome = dead`, which the handler
+sees as `worker_failed = true` with `ctx.body` `{}`, means "no result
+arrived in time", not "the work did not happen": its effect (a charge,
+an email) may still occur, after the handler has run. The guide says
+so (`docs/guide/workers.md`, "How long a worker may run").
+
 - **Safety.** "All errors must be handled." The scanner already forces
   every completion handler to check `worker_failed`;
   `decision-wal-dispatch-crash.md` already promises "completion handlers

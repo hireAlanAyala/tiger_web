@@ -1727,6 +1727,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                         });
                         errors += 1;
                     }
+                    errors += try sql_reserved_error(stderr, &ann, "prefetch", sql);
                 }
                 if (!found_sql and body_references_sql(body, .prefetch)) {
                     try stderr.print("warning: {s}:{d}: [prefetch] .{s} has SQL reference " ++
@@ -1809,6 +1810,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                         });
                         errors += 1;
                     }
+                    errors += try sql_reserved_error(stderr, &ann, "handle", sql);
                 }
                 if (!found_sql and body_references_sql(body, .execute)) {
                     try stderr.print("warning: {s}:{d}: [handle] .{s} has execute() call " ++
@@ -1829,6 +1831,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                         });
                         errors += 1;
                     }
+                    errors += try sql_reserved_error(stderr, &ann, "render", sql);
                 }
                 if (!found_sql and body_references_sql(body, .render)) {
                     try stderr.print("warning: {s}:{d}: [render] .{s} has SQL reference " ++
@@ -2512,6 +2515,49 @@ pub fn body_references_sql(body: []const u8, phase: Phase) bool {
 
 fn sql_preview(sql: []const u8) []const u8 {
     return sql[0..@min(sql.len, 40)];
+}
+
+/// Whether the SQL names something whose name begins with
+/// `protocol.table_name_reserved_prefix`, in any case: a word of the
+/// SQL (not inside a '...' string) that starts with it. The build's
+/// early word on SQL the server will refuse: the refusal itself is
+/// SQLite's, through the server's authorizer (`authorize` in
+/// `storage.zig`), which sees what the text alone cannot (a view or a
+/// trigger that reaches the table).
+pub fn sql_names_reserved(sql: []const u8) bool {
+    const prefix = protocol.table_name_reserved_prefix;
+    var in_string = false;
+    for (sql, 0..) |char, index| {
+        if (char == '\'') {
+            // A quote doubled inside a string is a quote: it closes and
+            // reopens, which leaves the state as it was.
+            in_string = !in_string;
+            continue;
+        }
+        if (in_string) continue;
+        if (index > 0 and sql_identifier_char(sql[index - 1])) continue;
+        if (sql.len - index < prefix.len) return false;
+        if (std.ascii.eqlIgnoreCase(sql[index..][0..prefix.len], prefix)) return true;
+    }
+    return false;
+}
+
+fn sql_identifier_char(char: u8) bool {
+    return std.ascii.isAlphanumeric(char) or char == '_' or char == '$';
+}
+
+/// A build error for SQL that names a reserved table, or 0.
+fn sql_reserved_error(
+    stderr: anytype,
+    ann: *const Annotation,
+    phase: []const u8,
+    sql: []const u8,
+) !u32 {
+    if (!sql_names_reserved(sql)) return 0;
+    try stderr.print("error: {s}:{d}: [{s}] .{s} SQL names a table whose name begins with " ++
+        protocol.table_name_reserved_prefix ++ ", reserved for the framework's own: " ++
+        "\"{s}...\"\n", .{ ann.file, ann.line, phase, ann.operation, sql_preview(sql) });
+    return 1;
 }
 
 // =====================================================================

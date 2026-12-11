@@ -169,6 +169,32 @@ test "handle answer: a write whose SQL cannot be run as given fails the request,
     );
 }
 
+test "SQL that names the framework's table is refused as SQL that cannot be run; the row stays" {
+    // The log's row (its lineage and marker) is the framework's: a
+    // handler's write or query naming it is refused when SQLite
+    // prepares it (`authorize` in `storage.zig`), and fails through the
+    // path any SQL that cannot be run takes. The server has a log
+    // here, so the table exists: the refusal is not "no such table".
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const identity = (try h.storage.log_identity_read()).?;
+    const op_before = h.wal.?.op;
+
+    const refused = "prepare_raw: refused";
+    try expect_second_write_fails(&h, "UPDATE tiger_web_log SET marker_op = 0;", &.{}, refused);
+    try expect_second_write_fails(&h, "DELETE FROM Tiger_Web_Log;", &.{}, refused);
+    try expect_declaration_fails(&h, "SELECT marker_op FROM tiger_web_log", refused);
+
+    try std.testing.expectEqual(identity, (try h.storage.log_identity_read()).?);
+    // Nothing of the refused requests was logged; the requests served
+    // after each wrote nothing.
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+}
+
 /// Play the running worker asking the database `sql`, with no
 /// parameters: write its QUERY, run the server until it answers, and
 /// return whether the answer holds a row set (a query that ran).
