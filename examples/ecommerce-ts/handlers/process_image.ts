@@ -5,6 +5,7 @@
 import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
 
 // [worker] .process_image
+// timeout 2m
 export async function process_image(ctx: WorkerContext<{ url: string }>, db: ReadDb) {
   const product = await db.query("SELECT id FROM products WHERE id = ?1", ctx.id);
   if (!product) throw new Error(`product ${ctx.id} does not exist`);

@@ -243,7 +243,7 @@ rows still has its columns, so the two cannot be confused. The adapter
 must give the worker an error for the first and "no rows" for the
 second.
 
-A worker that the server gave up on (deadline) may still be running in
+A worker that the server gave up on (its timeout passed) may still be running in
 the adapter. Its slot can hold another worker's exchange by then.
 Before writing a QUERY or a RESULT, check that the server's last frame
 in the slot (the CALL or a QUERY_RESULT) carries this worker's
@@ -380,9 +380,23 @@ worker's return value, `{}` unless the outcome is success), and with
 `worker_failed`: a boolean, true unless the outcome is success. What a
 failed worker threw is in the server's log and is not passed on.
 
-`dead` is a worker that did not answer within 30 seconds
-(`worker_deadline_ms`). The server stops waiting; if a RESULT for that
-CALL arrives later it is ignored.
+`dead` is a worker that did not answer within its timeout, or whose
+process ended under it once too often. A worker's timeout is 30
+seconds unless its annotation is followed by a `// timeout` line (a
+whole number of seconds or minutes, `// timeout 2m`, from 1 second to
+10 minutes; the build refuses any other and writes each worker's into
+the project file and into its manifest entry as `timeout_ms`). It
+counts from the CALL, and each run of the worker gets the whole of it.
+The server stops waiting and runs the completion handler; the adapter
+is not told, and the worker function goes on running. If a QUERY or
+RESULT for that CALL arrives later it is refused (see "A worker that
+the server gave up on" above).
+
+A long timeout has a cost: a running worker holds one of the server's
+16 worker slots for as long as it runs, so a worker waiting on a
+service that has gone down holds its slot for its whole timeout, and
+while every slot is held no other worker runs and every handle that
+dispatches one is refused. Set it to what the job needs.
 
 The RESULT data has the layout of the handle_render RESULT: status,
 writes, dispatches (a completion may dispatch the next worker). The

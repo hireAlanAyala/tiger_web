@@ -101,6 +101,86 @@ pub const failure_text_max = 1024;
 /// more has failed: the server answers no more of them.
 pub const worker_queries_max = 64;
 
+// The time limits of a sidecar's handlers and workers, and the places
+// for workers. They are here, and not only in `constants.zig`, so that
+// the build can state them in its errors (`annotation_scanner.zig`
+// reads this file and cannot read `constants.zig`, which needs the
+// server's build options). `constants.zig` gives them on.
+
+/// How long a sidecar process has to answer a request's CALL (a
+/// route, a prefetch's declarations, a handle with its render): 5
+/// seconds, one limit for every request handler, which no handler
+/// changes. A handler runs synchronously and a process runs one CALL
+/// at a time, so a handler allowed longer would hold every request
+/// queued behind it on that process past its own limit. A process
+/// that has not answered by then is killed and another started; the
+/// request gets the failure page (`timeout_sidecar_response` in
+/// `server.zig`). Work that takes long belongs in a worker.
+pub const sidecar_response_timeout_ms = 5_000;
+
+/// The most worker dispatches the server holds at once, from the
+/// commit that records one to the commit of its completion handler:
+/// waiting to be sent, running, or waiting for that handler. Each holds
+/// a slot of the workers' shared memory region (its slot count, which a
+/// sidecar reads from the region's header) and a place in the pending
+/// index. A handle whose dispatches do not fit is refused, nothing
+/// applied (`pending_has_room` in `server.zig`).
+pub const in_flight_workers_max = 16;
+
+/// A worker's timeout: how long the server waits for its answer, from
+/// the moment its CALL is sent. Then it ends the dispatch as dead and
+/// runs the completion handler with the failure; the worker function
+/// is not interrupted, and what it sends afterwards is refused. A
+/// developer sets it for one worker with `// timeout 2m` after the
+/// worker's `[worker]` annotation: a whole number of seconds (`s`) or
+/// minutes (`m`). The build refuses any other, or one outside the
+/// range below, and writes every worker's timeout into the project
+/// file (`worker_timeouts_ms`), which the server's build checks again
+/// (`worker_timeouts_check` in `project.zig`). Each run of a worker
+/// gets its whole timeout again.
+///
+/// The least: 1 second, the smallest the directive can say.
+pub const worker_timeout_min_ms = 1_000;
+
+/// The default, for a worker that declares none: 30 seconds. Long
+/// enough for an outside service that is slow but answering (a
+/// payment, an email); short enough that a worker calling one that
+/// never answers gives its place back within the minute. It was every
+/// worker's one limit before a worker could set its own.
+pub const worker_timeout_default_ms = 30_000;
+
+/// The most: 10 minutes. There is a most because a running worker
+/// holds one of the `in_flight_workers_max` (16) places for as long as
+/// it runs, and the places are shared by every worker of the project.
+/// The worst case: an outside service stops answering, and 16
+/// dispatches of workers that call it are made. All 16 places are
+/// held, each for its worker's whole timeout: up to 10 minutes at this
+/// most. Until the first ends, no other worker runs and every handle
+/// that dispatches one is refused, nothing applied. A run cut short is
+/// longer still: a worker whose sidecar process ends while it runs is
+/// run again with its whole timeout, up to `worker_runs_max` (3) runs
+/// in all, so if its process ends just before each timeout passes (a
+/// request handler on that process overrunning its 5 seconds and the
+/// process killed, say), one dispatch holds its place for up to
+/// 3 × 10 = 30 minutes, plus the time new processes take to start.
+/// Ten minutes keeps that under an hour and gives a job that is long
+/// by nature (an image, a report, an export) its room. A job longer
+/// than that is several workers, each dispatching the next.
+pub const worker_timeout_max_ms = 600_000;
+
+comptime {
+    assert(worker_timeout_min_ms > 0);
+    assert(worker_timeout_min_ms <= worker_timeout_default_ms);
+    assert(worker_timeout_default_ms <= worker_timeout_max_ms);
+    // Every timeout is a whole number of seconds (the directive's
+    // units), so the default and the most are too.
+    assert(worker_timeout_min_ms % 1_000 == 0);
+    assert(worker_timeout_default_ms % 1_000 == 0);
+    assert(worker_timeout_max_ms % 60_000 == 0);
+    assert(sidecar_response_timeout_ms % 1_000 == 0);
+    assert(in_flight_workers_max >= 1);
+}
+
 /// The most queries one prefetch may declare, on every path: a native
 /// handler's, a one-trip prefetch the server runs ahead, a two-trip
 /// prefetch a sidecar declares. What it bounds: the query count, one

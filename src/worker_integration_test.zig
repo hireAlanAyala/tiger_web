@@ -143,6 +143,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         dispatch_id,
         test_owner,
         100, // tick
+        constants.worker_timeout_default_ticks,
     );
     pd_mut.state = .in_flight;
 
@@ -240,15 +241,13 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
     const slot = worker_dispatch.acquire_slot().?;
     const pd_mut = pending.find_mut(dispatch_id).?;
     const name = pd_mut.name[0..pd_mut.name_len];
-    worker_dispatch.dispatch(slot, name, "", dispatch_id, test_owner, 100);
+    const timeout_ticks = constants.worker_timeout_default_ticks;
+    worker_dispatch.dispatch(slot, name, "", dispatch_id, test_owner, 100, timeout_ticks);
     pd_mut.state = .in_flight;
 
     // No RESULT: past the deadline the dispatch ends as dead, and
     // waits for its completion handler like an answered one.
-    const expired = worker_dispatch.expire_past_deadline(
-        100 + constants.worker_deadline_ticks + 1,
-        constants.worker_deadline_ticks,
-    ).?;
+    const expired = worker_dispatch.expire_past_deadline(100 + timeout_ticks + 1).?;
     try testing.expect(dispatch_id.eql(expired.dispatch_id()));
     try testing.expectEqual(protocol.WorkerOutcome.dead, expired.outcome);
     const entry = worker_dispatch.take_completed().?;

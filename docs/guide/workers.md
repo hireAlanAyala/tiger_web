@@ -88,13 +88,47 @@ requests it from outside.
 ## A worker can fail, and the handler must say what happens then
 
 `ctx.worker_failed` is true when the worker threw, when it returned
-more than fits, and when it did not answer within 30 seconds. The build
+more than fits, and when it did not answer within its time limit (next
+section). The build
 refuses a worker's handler that never reads `ctx.worker_failed`: an
 order whose charge failed must not be left looking as if nothing
 happened.
 
 What the worker threw is written to the server's log. It is not passed
 to the handler.
+
+## How long a worker may run
+
+A worker has 30 seconds to answer, unless it says otherwise. To give it
+more or less, write a `timeout` line right after its annotation:
+
+```ts
+// [worker] .process_image
+// timeout 2m
+export async function process_image(ctx: WorkerContext<{ url: string }>, db: ReadDb) {
+```
+
+A whole number and its unit, `s` for seconds or `m` for minutes, with
+no space between them: `// timeout 45s`, `// timeout 5m`. From 1 second
+to 10 minutes. The build refuses anything else (`500ms`, `1.5m`, `2h`,
+`0s`, `11m`), a second `timeout` for the same worker, and a `timeout`
+on a route, prefetch, handle or render: those have one limit, 5
+seconds, which you cannot change. Work that takes longer than that
+belongs in a worker.
+
+The clock starts when the server hands the worker to your process, and
+each run starts it again. When the time is up, the server stops
+waiting: the worker's handler runs with `ctx.worker_failed`, and the
+worker is not run again. Your worker function is not stopped. It
+carries on, and anything it sends afterwards (a query, its result) is
+refused.
+
+A long limit has a cost. The server runs at most 16 workers at a time,
+and a worker holds one of those places for as long as it runs. A worker
+waiting on a service that has gone down holds its place for its whole
+limit, and while every place is held no other worker runs and every
+request that asks for one is refused. Set the limit to what the job
+needs, not to the most it might ever need.
 
 ## Rules
 
@@ -250,7 +284,7 @@ What it cannot do, and you should plan for:
 | What a worker returns, as JSON | 4096 bytes |
 | A worker's SQL | 4096 bytes per query |
 | Queries by one worker | 64 |
-| Time a worker has | 30 seconds |
+| Time a worker has | 30 seconds, or its own `// timeout`: 1 second to 10 minutes |
 | Workers waiting or running at once | 16. Past that, the request whose handler asks for one more is refused and nothing of it is saved: the user gets the framework's failure page, saying nothing was changed and to try again |
 
 Past the first two the call throws, in the handler that made it.

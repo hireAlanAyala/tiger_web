@@ -25,7 +25,14 @@ const log = std.log.scoped(.fuzz);
 const SlotInfo = struct {
     op: u64 = 0,
     request_id: u64 = 0,
+    /// When its CALL was sent and its timeout: the model of when the
+    /// dispatch ends (`fuzz_deadline`).
+    dispatched_tick: u32 = 0,
+    timeout_ticks: u32 = 0,
 };
+
+const timeout_min_ticks = constants.worker_timeout_min_ms / constants.tick_ms;
+const timeout_max_ticks = constants.worker_timeout_max_ticks;
 
 /// Fuzz counters for summary assertion.
 const Counters = struct {
@@ -72,7 +79,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         } else if (action < 94 and dispatched_count > 0) {
             fuzz_refused_query_sql(&wd, &counters, &prng);
         } else if (action < 96) {
-            fuzz_deadline(&wd, &dispatched_count, &counters, tick);
+            fuzz_deadline(&wd, &slots, &dispatched_count, &counters, &prng, tick);
         } else {
             wd.poll_completions(&DummyStorage{});
         }
@@ -106,8 +113,23 @@ fn fuzz_dispatch(
     assert(slot < 8);
     const op: u64 = prng.range_inclusive(u64, 1, 1_000_000);
     const index = prng.range_inclusive(u8, 0, constants.dispatches_per_handle_max - 1);
-    wd.dispatch(slot, "fuzz_worker", "fuzz_args", .{ .op = op, .index = index }, 0xF022, tick);
-    slots[slot] = .{ .op = op, .request_id = wd.entries[slot].request_id };
+    // Each worker has its own timeout, anywhere in the range.
+    const timeout_ticks = prng.range_inclusive(u32, timeout_min_ticks, timeout_max_ticks);
+    wd.dispatch(
+        slot,
+        "fuzz_worker",
+        "fuzz_args",
+        .{ .op = op, .index = index },
+        0xF022,
+        tick,
+        timeout_ticks,
+    );
+    slots[slot] = .{
+        .op = op,
+        .request_id = wd.entries[slot].request_id,
+        .dispatched_tick = tick,
+        .timeout_ticks = timeout_ticks,
+    };
     counters.dispatches_total += 1;
     return 1;
 }
@@ -232,16 +254,49 @@ fn fuzz_refused_query_sql(wd: *WorkerDispatch, counters: *Counters, prng: *PRNG)
     counters.refused_queries += 1;
 }
 
-fn fuzz_deadline(wd: *WorkerDispatch, dispatched_count: *u8, counters: *Counters, tick: u32) void {
-    if (wd.expire_past_deadline(tick +% 100_000, 3000)) |expired| {
-        // It waits for its completion handler like an answered one.
-        assert(expired.state == .completed);
-        assert(expired.outcome == .dead);
-        assert(expired.result_len == 0);
-        wd.release(&wd.entries[wd.entry_index(expired)]);
-        dispatched_count.* -%= 1;
-        counters.deadlines_detected += 1;
+/// Ask which dispatch has run out of time at a moment ahead: often
+/// one tick either side of some dispatch's own deadline. The model is
+/// exact: the first in flight, in slot order, whose own timeout has
+/// passed, or none.
+fn fuzz_deadline(
+    wd: *WorkerDispatch,
+    slots: *const [8]SlotInfo,
+    dispatched_count: *u8,
+    counters: *Counters,
+    prng: *PRNG,
+    tick: u32,
+) void {
+    var now = tick +% prng.range_inclusive(u32, 0, 2 * timeout_max_ticks);
+    if (prng.boolean()) {
+        if (pick_in_flight_slot(wd, prng)) |slot| {
+            const deadline = slots[slot].dispatched_tick +% slots[slot].timeout_ticks;
+            now = @max(tick, deadline - prng.range_inclusive(u32, 0, 1));
+        }
     }
+
+    var expected: ?u8 = null;
+    for (&wd.entries, slots, 0..) |*entry, *info, index| {
+        if (entry.state != .in_flight) continue;
+        assert(entry.timeout_ticks == info.timeout_ticks);
+        assert(entry.dispatched_tick == info.dispatched_tick);
+        if (now -% info.dispatched_tick >= info.timeout_ticks) {
+            expected = @intCast(index);
+            break;
+        }
+    }
+
+    const expired = wd.expire_past_deadline(now) orelse {
+        assert(expected == null);
+        return;
+    };
+    assert(wd.entry_index(expired) == expected.?);
+    // It waits for its completion handler like an answered one.
+    assert(expired.state == .completed);
+    assert(expired.outcome == .dead);
+    assert(expired.result_len == 0);
+    wd.release(&wd.entries[wd.entry_index(expired)]);
+    dispatched_count.* -%= 1;
+    counters.deadlines_detected += 1;
 }
 
 // =========================================================================

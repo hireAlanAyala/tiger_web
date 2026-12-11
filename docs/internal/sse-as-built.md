@@ -61,9 +61,8 @@ of the owner's conditions hold today, because nothing else exists.
 
 - `docs/guide/live-partial-updates.md` shows a `.sync` / `.replace`
   builder. Its code (`effects.zig`) was deleted on 2026-03-24.
-- `framework-design.md`, `docs/plans/roadmap_v0.md` and
-  `decision-handler-timeout-contract.md` speak of a push to the
-  browser as if it existed.
+- `framework-design.md` and `docs/plans/roadmap_v0.md` speak of a push
+  to the browser as if it existed.
 - Design 001 relies on an idle timeout for connections. There is
   none.
 

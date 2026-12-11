@@ -67,6 +67,12 @@ const emit_manifest_queries = scanner.emit_manifest_queries;
 const emit_routes_section = scanner.emit_routes_section;
 const handler_imports_collect = scanner.handler_imports_collect;
 const emit_handler_imports = scanner.emit_handler_imports;
+const parse_timeout_directive = scanner.parse_timeout_directive;
+const timeout_directive_take = scanner.timeout_directive_take;
+const PendingTimeout = scanner.PendingTimeout;
+const emit_worker_timeouts_section = scanner.emit_worker_timeouts_section;
+const emit_manifest_worker = scanner.emit_manifest_worker;
+const protocol = @import("framework/protocol.zig");
 
 test "parse_annotation valid" {
     const result = parse_annotation("// [handle] .create_product", "//");
@@ -2419,4 +2425,261 @@ test "function_header: from the annotation to the body, types and all" {
     try std.testing.expect(std.mem.indexOf(u8, header, "Promise<{ a: number }>") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "route") == null);
     try std.testing.expect(std.mem.indexOf(u8, header, "return") == null);
+}
+
+// --- A worker's timeout: `// timeout 2m` ---
+
+test "timeout directive: seconds and minutes, both ends of the range" {
+    const accepted = [_]struct { line: []const u8, timeout_ms: u32 }{
+        .{ .line = "// timeout 1s", .timeout_ms = 1_000 },
+        .{ .line = "// timeout 30s", .timeout_ms = 30_000 },
+        .{ .line = "  //   timeout 2m  ", .timeout_ms = 120_000 },
+        .{ .line = "// timeout 600s", .timeout_ms = 600_000 },
+        .{ .line = "// timeout 10m", .timeout_ms = 600_000 },
+        .{ .line = "// timeout 1m\r", .timeout_ms = 60_000 },
+    };
+    for (accepted) |case| {
+        const directive = parse_timeout_directive(case.line, "//").?;
+        try std.testing.expectEqual(case.timeout_ms, try directive.timeout_ms);
+    }
+    try std.testing.expectEqual(
+        @as(u32, protocol.worker_timeout_max_ms),
+        try parse_timeout_directive("// timeout 10m", "//").?.timeout_ms,
+    );
+    try std.testing.expectEqual(
+        @as(u32, protocol.worker_timeout_min_ms),
+        try parse_timeout_directive("// timeout 1s", "//").?.timeout_ms,
+    );
+
+    // Not a directive: another word, or not a comment.
+    try std.testing.expect(parse_timeout_directive("// timeouts are handled below", "//") == null);
+    try std.testing.expect(parse_timeout_directive("// timeout_ms 5", "//") == null);
+    try std.testing.expect(parse_timeout_directive("// the timeout 2m", "//") == null);
+    try std.testing.expect(parse_timeout_directive("timeout 2m", "//") == null);
+    // Any language's comment.
+    const hash = parse_timeout_directive("# timeout 2m", "#").?;
+    try std.testing.expectEqual(@as(u32, 120_000), try hash.timeout_ms);
+}
+
+test "timeout directive: what is not a timeout, and why" {
+    const refused = [_]struct { line: []const u8, err: scanner.TimeoutError }{
+        .{ .line = "// timeout", .err = error.NotADuration },
+        .{ .line = "// timeout 30", .err = error.NotADuration },
+        .{ .line = "// timeout 2 m", .err = error.NotADuration },
+        .{ .line = "// timeout 1.5m", .err = error.NotADuration },
+        .{ .line = "// timeout m", .err = error.NotADuration },
+        .{ .line = "// timeout -5s", .err = error.NotADuration },
+        .{ .line = "// timeout 2m30s", .err = error.NotADuration },
+        .{ .line = "// timeout: 2m", .err = error.NotADuration },
+        .{ .line = "// timeout 500ms", .err = error.Unit },
+        .{ .line = "// timeout 1h", .err = error.Unit },
+        .{ .line = "// timeout 2M", .err = error.Unit },
+        .{ .line = "// timeout 2min", .err = error.Unit },
+        .{ .line = "// timeout 0s", .err = error.Zero },
+        .{ .line = "// timeout 0m", .err = error.Zero },
+        .{ .line = "// timeout 601s", .err = error.OverMax },
+        .{ .line = "// timeout 11m", .err = error.OverMax },
+        .{ .line = "// timeout 99999999999999999999999m", .err = error.OverMax },
+    };
+    for (refused) |case| {
+        const directive = parse_timeout_directive(case.line, "//").?;
+        try std.testing.expectError(case.err, directive.timeout_ms);
+    }
+}
+
+fn test_timeout_take(
+    report: *std.ArrayList(u8),
+    phase: Phase,
+    line: []const u8,
+    pending: *PendingTimeout,
+) !u32 {
+    report.clearRetainingCapacity();
+    return timeout_directive_take(
+        report.writer(),
+        "src/process_image.ts",
+        8,
+        phase,
+        "process_image",
+        parse_timeout_directive(line, "//").?,
+        pending,
+    );
+}
+
+test "timeout directive: the build's errors say what is wrong and what is accepted" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const cases = [_]struct { line: []const u8, said: []const u8 }{
+        .{
+            .line = "// timeout 2 m",
+            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `2 m` " ++
+                "is not a duration. Write a whole number and its unit with no space " ++
+                "between them, from 1s to 10m: `// timeout 30s`, `// timeout 2m`\n",
+        },
+        .{
+            .line = "// timeout 500ms",
+            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `500ms` " ++
+                "has a unit that is not s (seconds) or m (minutes). A timeout is from 1s " ++
+                "to 10m: `// timeout 30s`, `// timeout 2m`\n",
+        },
+        .{
+            .line = "// timeout 0s",
+            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `0s` " ++
+                "is zero. A timeout is from 1s to 10m\n",
+        },
+        .{
+            .line = "// timeout 1h",
+            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `1h` " ++
+                "has a unit that is not s (seconds) or m (minutes). A timeout is from 1s " ++
+                "to 10m: `// timeout 30s`, `// timeout 2m`\n",
+        },
+        .{
+            .line = "// timeout 20m",
+            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `20m` " ++
+                "is over the most a worker may have, 10 minutes. A running worker holds " ++
+                "one of the server's 16 places for workers for as long as it runs, and " ++
+                "while every place is held no other worker runs\n",
+        },
+    };
+    for (cases) |case| {
+        var pending: PendingTimeout = .{};
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            try test_timeout_take(&report, .worker, case.line, &pending),
+        );
+        try std.testing.expectEqualStrings(case.said, report.items);
+        try std.testing.expect(pending.timeout_ms == null);
+    }
+
+    // Given twice: the second is refused, also after a first refused.
+    var pending: PendingTimeout = .{};
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        try test_timeout_take(&report, .worker, "// timeout 2m", &pending),
+    );
+    try std.testing.expectEqualStrings("", report.items);
+    try std.testing.expectEqual(@as(?u32, 120_000), pending.timeout_ms);
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        try test_timeout_take(&report, .worker, "// timeout 5m", &pending),
+    );
+    try std.testing.expectEqualStrings("error: src/process_image.ts:8: [worker] " ++
+        ".process_image has a second timeout. A worker has one\n", report.items);
+    try std.testing.expectEqual(@as(?u32, 120_000), pending.timeout_ms);
+
+    pending = .{};
+    _ = try test_timeout_take(&report, .worker, "// timeout soon", &pending);
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        try test_timeout_take(&report, .worker, "// timeout 2m", &pending),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, report.items, "a second timeout") != null);
+
+    // On a request handler: refused, saying its one limit.
+    for ([_]Phase{ .translate, .prefetch, .execute, .render }) |phase| {
+        pending = .{};
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            try test_timeout_take(&report, phase, "// timeout 2m", &pending),
+        );
+        try std.testing.expect(std.mem.endsWith(u8, report.items, ".process_image cannot " ++
+            "have a timeout: only a [worker] can. Request handlers have one limit, " ++
+            "5 seconds; work that takes longer belongs in a worker\n"));
+        try std.testing.expect(!pending.seen);
+    }
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        report.items,
+        "error: src/process_image.ts:8: [render] .process_image",
+    ));
+}
+
+test "scan: a worker's timeout is read, once, and only after [worker]" {
+    {
+        var result = try test_scan(
+            \\// [worker] .process_image
+            \\// timeout 2m
+            \\export async function process_image() {}
+            \\
+            \\// [worker] .charge_payment
+            \\export async function charge_payment() {}
+        );
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expectEqual(@as(usize, 2), result.annotations.items.len);
+        const timed = result.annotations.items[0];
+        try std.testing.expectEqual(@as(?u32, 120_000), timed.timeout_ms);
+        try std.testing.expectEqual(@as(u32, 120_000), scanner.worker_timeout_ms(timed));
+        // None declared: the default, not the previous worker's.
+        const plain = result.annotations.items[1];
+        try std.testing.expectEqual(@as(?u32, null), plain.timeout_ms);
+        try std.testing.expectEqual(
+            @as(u32, protocol.worker_timeout_default_ms),
+            scanner.worker_timeout_ms(plain),
+        );
+    }
+    const refused = [_][]const u8{
+        "// [worker] .a\n// timeout 2h\nexport async function a() {}\n",
+        "// [worker] .a\n// timeout 0s\nexport async function a() {}\n",
+        "// [worker] .a\n// timeout 11m\nexport async function a() {}\n",
+        "// [worker] .a\n// timeout 30\nexport async function a() {}\n",
+        "// [worker] .a\n// timeout 1m\n// timeout 2m\nexport async function a() {}\n",
+        "// [handle] .a\n// timeout 1m\nexport function handle() {}\n",
+        "// [route] .a\n// match GET /a\n// timeout 1m\nexport function route() {}\n",
+    };
+    for (refused) |content| {
+        var result = try test_scan(content);
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 1), result.errors);
+    }
+}
+
+test "emit_worker_timeouts_section: every worker's timeout, the default written out" {
+    const timed: Annotation = .{
+        .phase = .worker,
+        .operation = "process_image",
+        .file = "t.ts",
+        .line = 1,
+        .has_body = true,
+        .timeout_ms = 120_000,
+    };
+    const annotations = [_]Annotation{
+        timed,
+        test_annotation(.execute, "process_image"),
+        test_annotation(.worker, "charge_payment"),
+        test_annotation(.execute, "create_item"),
+    };
+    var buf: [2048]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    // A value no operation has: null, as in the prefetch table.
+    try emit_worker_timeouts_section(stream.writer(), &annotations, &.{
+        .{ .name = "root", .value = 0, .mutation = false },
+        .{ .name = "create_item", .value = 1 },
+        .{ .name = "charge_payment", .value = 2, .worker = true },
+        .{ .name = "process_image", .value = 4, .worker = true },
+    });
+    try std.testing.expectEqualStrings(
+        \\/// Each worker's timeout in milliseconds: how long the server waits
+        \\/// for a run of it to answer. Its `// timeout` directive's, or the
+        \\/// default for a worker that declares none. Indexed by operation
+        \\/// value. Null: not a worker.
+        \\pub const worker_timeouts_ms = [5]?u32{
+        \\    null, // not a worker: .root
+        \\    null, // not a worker: .create_item
+        \\    30000, // .charge_payment (the default)
+        \\    null, // unused value 3
+        \\    120000, // .process_image
+        \\};
+        \\
+    , stream.getWritten());
+
+    // And each worker's manifest entry says the same.
+    stream.reset();
+    try emit_manifest_worker(stream.writer(), timed);
+    try std.testing.expectEqualStrings(", \"timeout_ms\": 120000", stream.getWritten());
+    stream.reset();
+    try emit_manifest_worker(stream.writer(), test_annotation(.worker, "charge_payment"));
+    try std.testing.expectEqualStrings(", \"timeout_ms\": 30000", stream.getWritten());
 }

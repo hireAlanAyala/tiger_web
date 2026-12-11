@@ -22,6 +22,7 @@ pub const Operation = generated.Operation;
 pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const routes = generated.routes;
+pub const worker_timeouts_ms = generated.worker_timeouts_ms;
 
 /// The body limits, declared as `tiger-web build` declares a `body_max`
 /// set in `.tigerweb`, but not the default (4,096), not a multiple of

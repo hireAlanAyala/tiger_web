@@ -3926,6 +3926,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const channel = server.worker_channel() orelse return;
                 const slot = server.worker_dispatch.acquire_slot() orelse return; // backpressure
                 assert(pd_entry.runs < constants.worker_runs_max);
+                // Each run gets the worker's whole timeout.
+                const operation: App.Operation = @enumFromInt(pd_entry.operation);
                 server.worker_dispatch.dispatch(
                     slot,
                     pd_entry.name[0..pd_entry.name_len],
@@ -3933,6 +3935,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     pd_entry.id,
                     channel.process,
                     server.tick_count,
+                    App.worker_timeout_ticks(operation),
                 );
                 pd_entry.state = .in_flight;
                 pd_entry.runs += 1;
@@ -4031,22 +4034,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// A worker that has not answered by its deadline will not be
-        /// waited for: its completion handler runs, told the outcome
+        /// A worker that has not answered within its timeout will not
+        /// be waited for: its completion handler runs, told the outcome
         /// is `dead`, as it would for a worker that answered. The
         /// dispatch is resolved when that handler commits.
         fn check_worker_deadlines(server: *Server) void {
             assert(server.sidecar_bus_wired);
-            const deadline = @import("constants.zig").worker_deadline_ticks;
-            comptime assert(deadline > 0);
-            while (server.worker_dispatch.expire_past_deadline(
-                server.tick_count,
-                deadline,
-            )) |entry| {
+            while (server.worker_dispatch.expire_past_deadline(server.tick_count)) |entry| {
                 assert(entry.state == .completed);
                 assert(entry.outcome == .dead);
-                log.mark.warn("worker missed its deadline: op={d} index={d}. " ++
-                    "Its completion handler is told", .{
+                // Pair: a worker is sent from its pending entry, which
+                // stays until its completion commits.
+                const pending = server.pending_index.find(entry.dispatch_id()).?;
+                const operation: App.Operation = @enumFromInt(pending.operation);
+                assert(entry.timeout_ticks == App.worker_timeout_ticks(operation));
+                log.mark.warn("worker missed its deadline: .{s} ran past its timeout of " ++
+                    "{d} s (dispatch op={d} index={d}). Its completion handler is told", .{
+                    @tagName(operation),
+                    entry.timeout_ticks * constants.tick_ms / std.time.ms_per_s,
                     entry.dispatch_op,
                     entry.dispatch_index,
                 });

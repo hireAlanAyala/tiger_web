@@ -19,6 +19,7 @@ pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const routes = generated.routes;
 pub const prefetch_specs = generated.prefetch_specs;
+pub const worker_timeouts_ms = generated.worker_timeouts_ms;
 pub const handler_imports = generated.handler_imports;
 
 /// The largest request body: the order request.

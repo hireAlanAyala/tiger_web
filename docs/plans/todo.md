@@ -38,6 +38,25 @@
      the server to wait for the sidecar before it reuses a slot.
    - **The scanner proves a completion handler reads
      `ctx.worker_failed`,** not that it branches on it.
+   - [ ] **A worker past its timeout is not told** (found 2026-12-10,
+     when a worker got its own timeout, `// timeout 2m`). The server
+     stops waiting and runs the completion handler, but the sidecar is
+     not told: the worker function keeps running, calling its service
+     and holding memory and connections in the process, until it ends
+     on its own; what it then sends is refused. A worker past its time
+     is often one waiting on a service that has gone down, so these
+     pile up exactly when things are already going wrong. Needs a way
+     to tell the process (an abort signal handed to the worker, e.g.
+     `ctx.signal`), in the protocol and the SDK.
+   - [ ] **One worker can take every place** (found 2026-12-10). The 16
+     places for workers (`in_flight_workers_max`) are shared, and a
+     worker with a long timeout calling a service that has gone down
+     can hold all of them for its whole timeout (up to 10 minutes, or
+     three times that with process restarts: `protocol.zig`). Until
+     one ends, no other worker runs and every handle that dispatches
+     one is refused. A cap per worker on the places it may hold would
+     keep the others running. Not designed: how the cap is set, and
+     what a dispatch over it gets (refused, or waits).
    - **A plain mutation lost from the log leaves no trace.** Only
      worker transactions write the marker (owner's decision: no cost on
      every mutation).
@@ -676,6 +695,17 @@ An item ticked off was fixed after; how is said at its end.
   unhandled. The scanner refuses `async` only in a prefetch. An async
   render is sent as the text `[object Promise]`. To do: the scanner
   refuses an async handle or render, and the sidecar refuses a Promise.
+- [ ] **A prefetch written as an arrow with an expression body is read
+  with the next function's body** (found 2026-12-10). For
+  `export const prefetch = (msg, db) => none;` (an expression, not
+  `=> ({`), the scanner takes the next `{` of the file as the
+  prefetch's body. If a worker follows in the same file and its body
+  `await`s, as a worker's does, the prefetch is refused as one that
+  waits. The check of `async` in its declaration was fixed the same day
+  (it stops at the `=>`); its body was not. Fixing it means changing
+  how the scanner finds where a function's body starts
+  (`function_body_open` in `annotation_scanner.zig`): an arrow whose
+  body is an expression has no brace of its own.
 - [x] **A sidecar stuck in a synchronous loop is never replaced**
   (read). The response timeout closes its connection, and the
   supervisor has no kill: it waits for the process to exit, which a

@@ -9,11 +9,14 @@
 //!
 //!     project.routes(RouteType(project.Operation))
 //!     project.prefetch_specs(PrefetchSpec)
+//!
+//! A table of plain numbers is a constant: `worker_timeouts_ms`.
 
 const std = @import("std");
 const http = @import("http.zig");
 const parse = @import("parse.zig");
 const protocol = @import("protocol.zig");
+const constants = @import("constants.zig");
 
 /// A route is data for every language: the method and pattern that
 /// select an operation. Which runtime then serves the operation is the
@@ -124,6 +127,55 @@ pub fn prefetch_specs_check(comptime specs: anytype) void {
                         .{ operation, query.params.len, protocol.parameters_max },
                     ));
                 }
+            }
+        }
+    }
+}
+
+/// Validate a project's worker timeouts at compile time
+/// (`worker_timeouts_ms` in the project file, by operation value): a
+/// worker has one and nothing else does, and each is within the range
+/// (`protocol.worker_timeout_min_ms` to `worker_timeout_max_ms`) and a
+/// whole number of ticks, as a run is counted. The scanner refuses a
+/// directive outside the range; this holds the file to it whoever
+/// wrote it.
+pub fn worker_timeouts_check(comptime Operation: type, comptime timeouts_ms: anytype) void {
+    comptime {
+        for (timeouts_ms, 0..) |timeout_maybe, value| {
+            const operation: ?Operation = for (@typeInfo(Operation).@"enum".fields) |field| {
+                if (field.value == value) break @enumFromInt(value);
+            } else null;
+            const worker = if (operation) |op| op.is_worker() else false;
+            if (worker != (timeout_maybe != null)) {
+                @compileError(std.fmt.comptimePrint(
+                    "operation {d}: a timeout is given to a worker, and only to one",
+                    .{value},
+                ));
+            }
+            const timeout_ms = timeout_maybe orelse continue;
+            if (timeout_ms < protocol.worker_timeout_min_ms or
+                timeout_ms > protocol.worker_timeout_max_ms)
+            {
+                @compileError(std.fmt.comptimePrint(
+                    "operation {d}: a worker's timeout is {d} ms, the range is {d} to {d}",
+                    .{
+                        value,                          timeout_ms,
+                        protocol.worker_timeout_min_ms, protocol.worker_timeout_max_ms,
+                    },
+                ));
+            }
+            if (timeout_ms % constants.tick_ms != 0) {
+                @compileError(std.fmt.comptimePrint(
+                    "operation {d}: a worker's timeout is {d} ms, not a whole number of ticks",
+                    .{ value, timeout_ms },
+                ));
+            }
+        }
+        // Every worker has an entry: the table is as long as the
+        // highest operation value.
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= timeouts_ms.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in worker_timeouts_ms");
             }
         }
     }

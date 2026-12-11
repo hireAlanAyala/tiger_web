@@ -324,6 +324,73 @@ const stamp_item_source =
     \\
 ;
 
+/// A request handler that dispatches a worker with a timeout of its
+/// own (below).
+const late_request_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import { worker } from "tigerweb-node";
+    \\
+    \\// [route] .request_late
+    \\// match POST /late
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  const id = String(parsed.id || "");
+    \\  if (!id) return null;
+    \\  return { id, body: { id } };
+    \\}
+    \\
+    \\// [prefetch] .request_late
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .request_late
+    \\export function handle(ctx: HandleContext, _db: WriteDb): string {
+    \\  worker.stamp_late(ctx.body.id, {});
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .request_late
+    \\export function render(): string {
+    \\  return "<p>Requested.</p>";
+    \\}
+    \\
+;
+
+/// A worker with a timeout of its own, 2 seconds, whose function takes
+/// longer (6 seconds). Its completion handler writes into the item
+/// whether it was told the worker failed: at its timeout, 2 seconds
+/// after the dispatch, not at the default's 30.
+const stamp_late_source =
+    \\import type { CompletionContext, WriteDb, WorkerContext } from "tigerweb-node";
+    \\
+    \\// [worker] .stamp_late
+    \\// timeout 2s
+    \\export async function stamp_late(_ctx: WorkerContext) {
+    \\  await new Promise((resolve) => setTimeout(resolve, 6000));
+    \\  return { name: "in-time" };
+    \\}
+    \\
+    \\// [handle] .stamp_late
+    \\export function handle(ctx: CompletionContext, db: WriteDb): string {
+    \\  const name = ctx.worker_failed ? "late:failed" : "late:answered";
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .stamp_late
+    \\export function render(): string {
+    \\  return "";
+    \\}
+    \\
+;
+
+/// The same worker with a timeout the build refuses: over the most.
+const stamp_late_refused_source = stamp_late_refused: {
+    const accepted = "// timeout 2s\n";
+    const at = std.mem.indexOf(u8, stamp_late_source, accepted).?;
+    break :stamp_late_refused stamp_late_source[0..at] ++ "// timeout 11m\n" ++
+        stamp_late_source[at + accepted.len ..];
+};
+
 /// A handler that writes and then renders a page of the size it is
 /// asked for. Of 100 KB, over a connection's own send buffer (64 KiB),
 /// the page is sent from a large one the server lends; of 300 KB, over
@@ -490,6 +557,31 @@ test "scaffolded project: its own operations are executed and recorded" {
     const project = try project_scaffold(shell);
     defer std.fs.cwd().deleteTree(project) catch {};
 
+    // A worker's timeout over the most stops the build, saying so.
+    {
+        var dir = try std.fs.openDirAbsolute(project, .{});
+        defer dir.close();
+
+        try dir.writeFile(.{ .sub_path = "src/stamp_late.ts", .data = stamp_late_refused_source });
+        defer dir.writeFile(.{ .sub_path = "src/stamp_late.ts", .data = stamp_late_source }) catch
+            @panic("the fixture's worker could not be written back");
+
+        try shell.env.put("TIGERWEB_ZIG", zig_exe);
+        try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+        try shell.pushd(project);
+        defer shell.popd();
+
+        const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try std.testing.expect(build.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
+        const said = "src/stamp_late.ts:4: [worker] .stamp_late timeout `11m` is over the " ++
+            "most a worker may have, 10 minutes.";
+        if (std.mem.indexOf(u8, build.stderr, said) == null) {
+            std.debug.print("stderr: {s}\n", .{build.stderr});
+            return error.TestUnexpectedResult;
+        }
+    }
+
     var dev = try ProjectServer.start(shell, project);
     defer dev.stop();
 
@@ -553,6 +645,20 @@ test "scaffolded project: its own operations are executed and recorded" {
     const refused = try dev.request(.POST, "/stamp", stamp_fail);
     try refused.expect_ok();
     try dev.wait_until_body(.GET, "/", "failed:boolean:{}");
+
+    // A worker past its own timeout (2 s; its function takes 6): its
+    // handler is told it failed when the 2 seconds are up, not 30.
+    const late_start_ms = std.time.milliTimestamp();
+    const late = try dev.request(.POST, "/late", "{\"id\":\"" ++ item_id ++ "\"}");
+    try late.expect_ok();
+    try dev.wait_until_body(.GET, "/", "late:failed");
+    const late_ms = std.time.milliTimestamp() - late_start_ms;
+    if (late_ms < 2_000 or late_ms > 5_000) {
+        std.debug.print("the late worker's handler ran after {d} ms\n", .{late_ms});
+        return error.TestUnexpectedResult;
+    }
+    try dev.wait_until_log_count("worker missed its deadline: .stamp_late ran past " ++
+        "its timeout of 2 s", 1);
 
     // A handle that throws after it dispatched: the request fails and
     // its dispatch is discarded. The worker is not run (the log, read
@@ -1419,6 +1525,8 @@ fn project_scaffold(shell: *Shell) ![]const u8 {
     try dir.writeFile(.{ .sub_path = "src/count_named.ts", .data = count_named_source });
     try dir.writeFile(.{ .sub_path = "src/request_stamp.ts", .data = stamp_request_source });
     try dir.writeFile(.{ .sub_path = "src/stamp_item.ts", .data = stamp_item_source });
+    try dir.writeFile(.{ .sub_path = "src/request_late.ts", .data = late_request_source });
+    try dir.writeFile(.{ .sub_path = "src/stamp_late.ts", .data = stamp_late_source });
     try dir.writeFile(.{ .sub_path = "src/big_page.ts", .data = big_page_source });
     try dir.writeFile(.{ .sub_path = "src/store_long.ts", .data = store_long_source });
     try dir.writeFile(.{ .sub_path = "src/read_long.ts", .data = read_long_source });

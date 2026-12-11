@@ -18,8 +18,9 @@ index is rebuilt from WAL on recovery.
 
 **A worker that answered is not retried.** Automatic retries add
 hidden state and hide failures. Every dispatch ends once: the worker
-returned, it threw, or it missed its deadline (`worker_deadline_ms`),
-and in each case its completion handler runs and is told which
+returned, it threw, or it ran past its timeout (its own `// timeout`,
+or 30 seconds: `protocol.worker_timeout_default_ms`), and in each
+case its completion handler runs and is told which
 (`ctx.worker_failed`). What is tried again is the delivery of a result
 the server already holds: a completion handler cut off before it
 committed (its process gone, no answer in time) is given it again, up

@@ -844,7 +844,7 @@ fn request_finish(env: *Env) void {
 fn drain(env: *Env) void {
     assert(!env.request.active);
     env.worker_answer = PRNG.ratio(1, 1);
-    const ticks_max = 8 * constants.worker_deadline_ticks;
+    const ticks_max = 8 * constants.worker_timeout_max_ticks;
     for (0..ticks_max) |_| {
         if (drained(env)) break;
         tick(env);

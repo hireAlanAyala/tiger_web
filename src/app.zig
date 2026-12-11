@@ -144,6 +144,23 @@ comptime {
     project_shapes.prefetch_specs_check(prefetch_specs);
 }
 
+/// Each worker's timeout in milliseconds, by operation value: its
+/// `// timeout` directive's, or the default (see `framework/project.zig`).
+pub const worker_timeouts_ms = project.worker_timeouts_ms;
+
+comptime {
+    project_shapes.worker_timeouts_check(Operation, &worker_timeouts_ms);
+}
+
+/// A worker's timeout in ticks, as its run is counted
+/// (`WorkerDispatch.expire_past_deadline`).
+pub fn worker_timeout_ticks(operation: Operation) u32 {
+    assert(operation.is_worker());
+    const timeout_ms = worker_timeouts_ms[@intFromEnum(operation)].?;
+    // Whole ticks, in range: `worker_timeouts_check`.
+    return timeout_ms / constants.tick_ms;
+}
+
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
 /// this type. It calls prefetch/execute through it. App defines the

@@ -145,7 +145,16 @@ pub const Annotation = struct {
     prefetch_keys: []const PrefetchKey = &.{},
     param_hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_hint_count: u8 = 0,
+    /// A worker's `// timeout` directive, in milliseconds. Null: none,
+    /// and the worker has the default (`worker_timeout_ms`).
+    timeout_ms: ?u32 = null,
 };
+
+/// A worker's timeout: its directive's, or the default.
+pub fn worker_timeout_ms(ann: Annotation) u32 {
+    assert(ann.phase == .worker);
+    return ann.timeout_ms orelse protocol.worker_timeout_default_ms;
+}
 
 pub const max_annotation_param_hints = 4;
 pub const ParamHint = struct {
@@ -378,6 +387,136 @@ fn parse_param_directive(
         .subfield = spec[dot + 1 ..],
     };
 }
+
+// =====================================================================
+// A worker's timeout: `// timeout 2m`
+//
+// On the line(s) after a worker's `[worker]` annotation: a whole
+// number and its unit, `s` (seconds) or `m` (minutes), with no space
+// between them, from 1 second to 10 minutes (`protocol.zig` says why
+// those). At most one per worker; none gives the default, 30 seconds.
+// Nothing else is a duration: no `ms` or `h`, no fraction, no number
+// without its unit.
+// =====================================================================
+
+pub const TimeoutError = error{ NotADuration, Unit, Zero, OverMax };
+
+/// What a `timeout` directive says: its text, and the timeout in
+/// milliseconds or how the text is not one.
+pub const TimeoutDirective = struct {
+    text: []const u8,
+    timeout_ms: TimeoutError!u32,
+};
+
+/// Parse a `timeout` directive: a comment whose first word is
+/// `timeout`. Null if the line is not one.
+pub fn parse_timeout_directive(line: []const u8, prefix: []const u8) ?TimeoutDirective {
+    const trimmed = std.mem.trimLeft(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
+    const word = "timeout";
+    if (!std.mem.startsWith(u8, after_prefix, word)) return null;
+    const rest = after_prefix[word.len..];
+    // `timeouts`, `timeout_ms`: another word, a comment.
+    if (rest.len > 0 and is_identifier_char(rest[0])) return null;
+    const text = std.mem.trim(u8, rest, " \t\r");
+    return .{ .text = text, .timeout_ms = timeout_parse(text) };
+}
+
+fn timeout_parse(text: []const u8) TimeoutError!u32 {
+    var digits: usize = 0;
+    while (digits < text.len and std.ascii.isDigit(text[digits])) digits += 1;
+    const unit = text[digits..];
+    if (digits == 0 or unit.len == 0) return error.NotADuration;
+    for (unit) |c| if (!std.ascii.isAlphabetic(c)) return error.NotADuration;
+
+    const unit_ms: u64 = if (std.mem.eql(u8, unit, "s"))
+        std.time.ms_per_s
+    else if (std.mem.eql(u8, unit, "m"))
+        std.time.ms_per_min
+    else
+        return error.Unit;
+    // Digits only, so an error is a number too long for u64: over.
+    const count = std.fmt.parseInt(u64, text[0..digits], 10) catch return error.OverMax;
+    if (count == 0) return error.Zero;
+    if (count > protocol.worker_timeout_max_ms / unit_ms) return error.OverMax;
+    const timeout_ms: u32 = @intCast(count * unit_ms);
+    assert(timeout_ms >= protocol.worker_timeout_min_ms);
+    assert(timeout_ms <= protocol.worker_timeout_max_ms);
+    return timeout_ms;
+}
+
+/// What the build says of a timeout directive it refuses, after
+/// "[worker] .name ". The range, in the directive's words.
+pub fn timeout_message(err: TimeoutError) []const u8 {
+    const range = std.fmt.comptimePrint("from {d}s to {d}m", .{
+        protocol.worker_timeout_min_ms / std.time.ms_per_s,
+        protocol.worker_timeout_max_ms / std.time.ms_per_min,
+    });
+    return switch (err) {
+        error.NotADuration => "is not a duration. Write a whole number and its unit with " ++
+            "no space between them, " ++ range ++ ": `// timeout 30s`, `// timeout 2m`",
+        error.Unit => "has a unit that is not s (seconds) or m (minutes). A timeout is " ++
+            range ++ ": `// timeout 30s`, `// timeout 2m`",
+        error.Zero => "is zero. A timeout is " ++ range,
+        error.OverMax => std.fmt.comptimePrint(
+            "is over the most a worker may have, {d} minutes. A running worker holds " ++
+                "one of the server's {d} places for workers for as long as it runs, " ++
+                "and while every place is held no other worker runs",
+            .{
+                protocol.worker_timeout_max_ms / std.time.ms_per_min,
+                protocol.in_flight_workers_max,
+            },
+        ),
+    };
+}
+
+/// What the build says of a timeout directive after a request
+/// handler's annotation, after "[phase] .name ".
+pub const timeout_not_worker_message = std.fmt.comptimePrint(
+    "cannot have a timeout: only a [worker] can. Request handlers have one limit, " ++
+        "{d} seconds; work that takes longer belongs in a worker",
+    .{protocol.sidecar_response_timeout_ms / std.time.ms_per_s},
+);
+
+/// Take a timeout directive read after the annotation `ann` into
+/// `pending`, or report why it is refused. Returns the errors found.
+pub fn timeout_directive_take(
+    writer: anytype,
+    path: []const u8,
+    line: u32,
+    ann_phase: Phase,
+    ann_operation: []const u8,
+    directive: TimeoutDirective,
+    pending: *PendingTimeout,
+) !u32 {
+    if (ann_phase != .worker) {
+        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
+            path, line, user_phase_name(ann_phase), ann_operation, timeout_not_worker_message,
+        });
+        return 1;
+    }
+    if (pending.seen) {
+        try writer.print("error: {s}:{d}: [worker] .{s} has a second timeout. " ++
+            "A worker has one\n", .{ path, line, ann_operation });
+        return 1;
+    }
+    pending.seen = true;
+    pending.timeout_ms = directive.timeout_ms catch |err| {
+        try writer.print("error: {s}:{d}: [worker] .{s} timeout `{s}` {s}\n", .{
+            path, line, ann_operation, directive.text, timeout_message(err),
+        });
+        return 1;
+    };
+    return 0;
+}
+
+/// The timeout directive read since the annotation: whether there was
+/// one (also one refused), and what it said.
+pub const PendingTimeout = struct {
+    seen: bool = false,
+    timeout_ms: ?u32 = null,
+};
 
 pub fn user_phase_name(phase: Phase) []const u8 {
     return switch (phase) {
@@ -684,6 +823,7 @@ pub fn scan_file_content(
     var pending_params: [max_annotation_param_hints]?ParamHint =
         .{null} ** max_annotation_param_hints;
     var pending_param_count: u8 = 0;
+    var pending_timeout: PendingTimeout = .{};
 
     while (lines.next()) |line| {
         line_num += 1;
@@ -693,6 +833,22 @@ pub fn scan_file_content(
                 const next_ann = parse_annotation(line, prefix);
 
                 if (next_ann != null or is_comment(line, prefix)) {
+                    // `// timeout 2m` — a worker's timeout.
+                    if (next_ann == null) {
+                        if (parse_timeout_directive(line, prefix)) |directive| {
+                            errors += try timeout_directive_take(
+                                stderr,
+                                path,
+                                line_num,
+                                ann.phase,
+                                ann.operation,
+                                directive,
+                                &pending_timeout,
+                            );
+                            continue;
+                        }
+                    }
+
                     // Check for `// match` directive between [route] and function body.
                     if (ann.phase == .translate and next_ann == null) {
                         if (parse_match_directive(line, prefix)) |m| {
@@ -765,6 +921,7 @@ pub fn scan_file_content(
                             errors += 1;
                             prev_annotation = null;
                             pending_match = null;
+                            pending_timeout = .{};
                             continue;
                         }
                     }
@@ -793,6 +950,7 @@ pub fn scan_file_content(
                     prev_annotation = null;
                     if (pending_match) |rm| rm.deinit(allocator);
                     pending_match = null;
+                    pending_timeout = .{};
 
                     if (next_ann) |na| {
                         prev_annotation = .{
@@ -815,10 +973,12 @@ pub fn scan_file_content(
                             .route_match = pending_match,
                             .param_hints = pending_params,
                             .param_hint_count = pending_param_count,
+                            .timeout_ms = pending_timeout.timeout_ms,
                         });
                     }
                     prev_annotation = null;
                     pending_match = null;
+                    pending_timeout = .{};
                     pending_param_count = 0;
                     pending_params = .{null} ** 4;
                     continue;
@@ -3826,6 +3986,8 @@ fn emit_manifest(
             try w.writeAll("]");
         }
 
+        if (ann.phase == .worker) try emit_manifest_worker(w, ann);
+
         // Include statuses for execute (handle) phase annotations.
         if (ann.phase == .execute) {
             for (op_statuses) |os| {
@@ -3849,6 +4011,14 @@ fn emit_manifest(
     defer file.close();
 
     try file.writeAll(buf.items);
+}
+
+/// A worker's timeout in its manifest entry, its directive's or the
+/// default: what the server allows a run of it (the project file holds
+/// the same, `worker_timeouts_ms`).
+pub fn emit_manifest_worker(w: anytype, ann: Annotation) !void {
+    assert(ann.phase == .worker);
+    try w.print(", \"timeout_ms\": {d}", .{worker_timeout_ms(ann)});
 }
 
 fn emit_server_param(w: anytype, param: ServerParam) !void {
@@ -4084,8 +4254,9 @@ fn emit_project_zig(
         \\// Auto-generated by annotation scanner — do not edit.
         \\//
         \\// This project as its server is compiled with it: operations,
-        \\// statuses, routes, the queries the server runs itself, and the
-        \\// native handlers. The framework supplies the table types.
+        \\// statuses, routes, the queries the server runs itself, the
+        \\// workers' timeouts, and the native handlers. The framework
+        \\// supplies the table types.
         \\
         \\const std = @import("std");
         \\
@@ -4109,6 +4280,8 @@ fn emit_project_zig(
     try w.writeAll("\n");
     try emit_prefetch_section(w, annotations, registry);
     try w.writeAll("\n");
+    try emit_worker_timeouts_section(w, annotations, registry);
+    try w.writeAll("\n");
     const out_dir = std.fs.path.dirname(out_path) orelse ".";
     try emit_handler_imports(
         w,
@@ -4119,6 +4292,51 @@ fn emit_project_zig(
     defer file.close();
 
     try file.writeAll(buf.items);
+}
+
+/// Each worker's timeout, in milliseconds: its directive's, or the
+/// default written out, so that the file states every worker's. One
+/// entry per operation value, as the prefetch table; null for an
+/// operation that is not a worker, or a value no operation has.
+pub fn emit_worker_timeouts_section(
+    w: anytype,
+    annotations: []const Annotation,
+    registry: []const OperationEntry,
+) !void {
+    assert(registry.len > 0);
+    const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+
+    try w.writeAll(
+        \\/// Each worker's timeout in milliseconds: how long the server waits
+        \\/// for a run of it to answer. Its `// timeout` directive's, or the
+        \\/// default for a worker that declares none. Indexed by operation
+        \\/// value. Null: not a worker.
+        \\
+    );
+    try w.print("pub const worker_timeouts_ms = [{d}]?u32{{\n", .{value_count});
+    var registry_next: usize = 0;
+    for (0..value_count) |value| {
+        // Sorted by value, no value twice (`registry_parse`).
+        if (registry[registry_next].value != value) {
+            try w.print("    null, // unused value {d}\n", .{value});
+            continue;
+        }
+        const entry = registry[registry_next];
+        registry_next += 1;
+        if (!entry.worker) {
+            // Not `null, // .name`, which is how the prefetch table
+            // marks an operation of two round trips.
+            try w.print("    null, // not a worker: .{s}\n", .{entry.name});
+            continue;
+        }
+        const worker = for (annotations) |ann| {
+            if (ann.phase == .worker and std.mem.eql(u8, ann.operation, entry.name)) break ann;
+        } else unreachable; // `registry_derive_mutations` found it.
+        const default = if (worker.timeout_ms == null) " (the default)" else "";
+        try w.print("    {d}, // .{s}{s}\n", .{ worker_timeout_ms(worker), entry.name, default });
+    }
+    assert(registry_next == registry.len);
+    try w.writeAll("};\n");
 }
 
 /// The queries the server runs itself before a sidecar handler, so that

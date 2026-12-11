@@ -1,5 +1,5 @@
 //! Sidecar simulation tests: workers a sidecar's handle dispatches.
-//! Their lifecycle, recovery from the log, deadlines, and processes.
+//! Their lifecycle, recovery from the log, timeouts, and processes.
 
 const std = @import("std");
 const sidecar_harness = @import("sim_sidecar_harness.zig");
@@ -773,8 +773,8 @@ test "worker: one that misses its deadline completes as dead, and a late answer 
     const index = h.worker_unanswered_index().?;
     const request_id = h.server.worker_dispatch.entries[index].request_id;
 
-    // One tick short of the deadline nothing has happened.
-    for (0..constants.worker_deadline_ticks - 10) |_| h.tick_all();
+    // Short of the deadline nothing has happened.
+    for (0..App.worker_timeout_ticks(worker_operation) - 10) |_| h.tick_all();
     try std.testing.expect(h.worker_in_flight());
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.completion_calls_processed);
 
@@ -904,7 +904,7 @@ test "worker: one past its deadline is withdrawn too" {
     h.connect_sidecar();
     h.connect_http();
     _ = try h.dispatch_worker();
-    for (0..constants.worker_deadline_ticks - 10) |_| h.tick_all();
+    for (0..App.worker_timeout_ticks(worker_operation) - 10) |_| h.tick_all();
     try std.testing.expect(!h.worker_slots_unowned());
 
     try std.testing.expect(h.worker_lifecycle_settles());
@@ -913,6 +913,115 @@ test "worker: one past its deadline is withdrawn too" {
         protocol.WorkerOutcome.dead,
         h.sidecar.completion_last.?.outcome,
     );
+}
+
+/// The worker whose project gives it a timeout of its own (the
+/// example's `// timeout 2m`), and the default one's.
+const worker_operation_timed: App.Operation = .process_image;
+
+comptime {
+    assert(worker_operation_timed.is_worker());
+    assert(App.worker_timeouts_ms[@intFromEnum(worker_operation)].? ==
+        constants.worker_timeout_default_ms);
+    assert(App.worker_timeouts_ms[@intFromEnum(worker_operation_timed)].? == 120_000);
+}
+
+/// Tick until the server's tick count is `tick_count`.
+fn tick_until(h: *TestHarness, tick_count: u32) void {
+    assert(h.server.tick_count <= tick_count);
+    while (h.server.tick_count < tick_count) h.tick_all();
+}
+
+/// The request whose handler dispatches `operation`, up to its CALL
+/// being out. Returns the worker slot.
+fn dispatch_worker_operation(h: *TestHarness, operation: App.Operation) !u8 {
+    h.sidecar.dispatch_worker_name = @tagName(operation);
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+    h.sidecar.dispatch_worker_name = null;
+    h.run_until(TestHarness.worker_in_flight);
+    return h.worker_in_flight_index().?;
+}
+
+/// The worker in `index` runs to one tick short of its timeout, and is
+/// ended at it, with the log line. Its completion handler is told.
+fn expect_ended_at_timeout(h: *TestHarness, index: u8, operation: App.Operation) !void {
+    const entry = &h.server.worker_dispatch.entries[index];
+    const timeout_ticks = App.worker_timeout_ticks(operation);
+    try std.testing.expectEqual(timeout_ticks, entry.timeout_ticks);
+    const deadline = entry.dispatched_tick + timeout_ticks;
+    tick_until(h, deadline - 1);
+    try std.testing.expect(entry.state == .in_flight);
+
+    // A mark matches the log's format, not the line: that it names
+    // the worker and its timeout is in the format.
+    const mark = marks.check("worker missed its deadline: .{s} ran past its timeout of {d} s");
+    h.tick_all();
+    try std.testing.expectEqual(deadline, h.server.tick_count);
+    try mark.expect_hit();
+    try std.testing.expect(entry.state != .in_flight);
+    try std.testing.expectEqual(protocol.WorkerOutcome.dead, entry.outcome);
+
+    const completions = h.sidecar.completion_calls_processed;
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(completions + 1, h.sidecar.completion_calls_processed);
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(operation, seen.operation);
+    try std.testing.expectEqual(protocol.WorkerOutcome.dead, seen.outcome);
+}
+
+test "worker: each is ended at its own timeout: 30 s by default, 2 minutes if it says so" {
+    // Every worker had the one deadline, 30 s. A worker's own is its
+    // project's, and the server holds each run to it.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // The default: alive until 30 s, ended at 30 s.
+    const index_default = try dispatch_worker_operation(&h, worker_operation);
+    try std.testing.expectEqual(
+        constants.worker_timeout_default_ticks,
+        App.worker_timeout_ticks(worker_operation),
+    );
+    try expect_ended_at_timeout(&h, index_default, worker_operation);
+
+    // Two minutes: alive at 30 s and long after, ended at 2 minutes.
+    h.prepare_next_request();
+    const index = try dispatch_worker_operation(&h, worker_operation_timed);
+    const dispatched_tick = h.server.worker_dispatch.entries[index].dispatched_tick;
+    tick_until(&h, dispatched_tick + 3 * constants.worker_timeout_default_ticks);
+    try std.testing.expect(h.server.worker_dispatch.entries[index].state == .in_flight);
+    try expect_ended_at_timeout(&h, index, worker_operation_timed);
+}
+
+test "worker: a run after its process ended gets its whole timeout again" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const index_first = try dispatch_worker_operation(&h, worker_operation);
+    const timeout_ticks = App.worker_timeout_ticks(worker_operation);
+    const deadline_first = h.server.worker_dispatch.entries[index_first].dispatched_tick +
+        timeout_ticks;
+
+    // The process ends late in the first run; the worker runs again.
+    tick_until(&h, deadline_first - 100);
+    try std.testing.expect(h.worker_in_flight());
+    h.sidecar_replace();
+    h.run_until(TestHarness.worker_in_flight);
+    const index = h.worker_in_flight_index().?;
+    try std.testing.expectEqual(@as(u8, 2), h.server.pending_index.entries[0].runs);
+
+    // Past where the first run's would have ended, it still runs.
+    tick_until(&h, deadline_first + 1);
+    try std.testing.expect(h.server.worker_dispatch.entries[index].state == .in_flight);
+    try expect_ended_at_timeout(&h, index, worker_operation);
 }
 
 test "worker: its sidecar process ends while it runs; the server runs it again, on the next" {

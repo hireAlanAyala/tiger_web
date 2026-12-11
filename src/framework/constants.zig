@@ -257,10 +257,11 @@ comptime {
     assert(cache_line_size >= @alignOf(std.atomic.Value(u64)));
 }
 
-/// Sidecar response deadline in milliseconds. After this long, the
-/// sidecar connection is torn down. TB pattern: humans reason in ms,
-/// the runtime checks ticks; the conversion is the comptime derivation.
-pub const sidecar_response_timeout_ms: u32 = 5_000;
+/// How long a sidecar process has to answer a request's CALL: one
+/// limit for every request handler. `protocol.zig` holds it and says
+/// why (the build names it). TB pattern: humans reason in ms, the
+/// runtime checks ticks; the conversion is the comptime derivation.
+pub const sidecar_response_timeout_ms: u32 = protocol.sidecar_response_timeout_ms;
 pub const sidecar_response_timeout_ticks: u32 = sidecar_response_timeout_ms / tick_ms;
 
 // HTTP connection idle timeout: handled by kernel TCP_USER_TIMEOUT
@@ -284,8 +285,9 @@ comptime {
 // Workers — background dispatch.
 // ---------------------------------------------------------------------------
 
-/// Maximum concurrent in-flight worker dispatches.
-pub const in_flight_workers_max: u8 = 16;
+/// The most worker dispatches held at once: `protocol.zig` holds it
+/// and says what it bounds (the build names it).
+pub const in_flight_workers_max: u8 = protocol.in_flight_workers_max;
 
 // These four are wire limits: `protocol.zig` holds them, and the
 // cross-language vectors carry them to the sidecar.
@@ -323,9 +325,17 @@ pub const worker_completion_deliveries_max: u8 = 3;
 /// that dies is ordinary, three in a row is the worker's doing.
 pub const worker_runs_max: u8 = 3;
 
-/// Worker deadline in milliseconds. Documented in ms; ticks derived.
-pub const worker_deadline_ms: u32 = 30_000;
-pub const worker_deadline_ticks: u32 = worker_deadline_ms / tick_ms;
+/// A worker's timeout: the least, the default for a worker that
+/// declares none, and the most a developer may set (`// timeout 2m`).
+/// `protocol.zig` holds them and says why each, with the worst case the
+/// most allows; the build reads them there. Each worker's own is in the
+/// project file (`App.worker_timeouts_ms`); its run is ended when it
+/// passes (`WorkerDispatch.expire_past_deadline`), counted in ticks.
+pub const worker_timeout_min_ms: u32 = protocol.worker_timeout_min_ms;
+pub const worker_timeout_default_ms: u32 = protocol.worker_timeout_default_ms;
+pub const worker_timeout_max_ms: u32 = protocol.worker_timeout_max_ms;
+pub const worker_timeout_default_ticks: u32 = worker_timeout_default_ms / tick_ms;
+pub const worker_timeout_max_ticks: u32 = worker_timeout_max_ms / tick_ms;
 
 comptime {
     assert(in_flight_workers_max >= 1);
@@ -336,14 +346,16 @@ comptime {
     assert(worker_name_max <= 128);
     assert(worker_args_max >= 1);
     assert(worker_args_max <= 8192);
-    assert(worker_deadline_ticks * tick_ms == worker_deadline_ms);
-    assert(worker_deadline_ticks >= 100); // at least 1 second
-
-    // Cross-relation pair-assertion: a worker dispatch must never
-    // outlive a connection's idle timeout — otherwise we could see a
-    // dispatch resolve against a connection that's been kernel-killed.
-    // Worker deadline (30s) < kernel TCP idle timeout (90s) by design.
-    assert(worker_deadline_ms < 90_000);
+    // Every timeout in range is a whole number of ticks: the least
+    // and the most are, and every one is a whole number of seconds.
+    assert(worker_timeout_min_ms % tick_ms == 0);
+    assert(1_000 % tick_ms == 0);
+    assert(worker_timeout_default_ticks * tick_ms == worker_timeout_default_ms);
+    assert(worker_timeout_max_ticks * tick_ms == worker_timeout_max_ms);
+    assert(worker_timeout_min_ms / tick_ms >= 100); // at least 1 second
+    // A worker's timeout and a connection's are unrelated: no
+    // connection waits for a worker (its completion handler runs with
+    // none, `process_worker_completions` in `server.zig`).
 
     // Cross-relation pair-assertion: connections_max must accommodate
     // every active sidecar plus per-pipeline-slot reserve. Catches
