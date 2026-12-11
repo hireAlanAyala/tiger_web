@@ -189,6 +189,10 @@ const SimSidecar = struct {
     /// second SQL write, after the first.
     write_sql_second: ?[]const u8,
 
+    /// When set, `write_sql` goes only in the answers of mutations: a
+    /// stream's test writes while its stream's reads are answered.
+    writes_mutations_only: bool,
+
     /// When set, a route_prefetch RESULT declares this one prefetch
     /// query (mode `query_all`), with no parameters unless
     /// `route_query_param` is set.
@@ -323,6 +327,10 @@ const SimSidecar = struct {
     completion_session: App.SessionAction,
     cron_session: App.SessionAction,
 
+    /// The page a request's handle answer carries (`build_handle_result`):
+    /// a stream's test changes it to see a re-render sent.
+    page: []const u8,
+
     const call_times_max = 32;
     const cron_seen_max = 8;
     const calls_order_max = 32;
@@ -395,6 +403,7 @@ const SimSidecar = struct {
             .completion_dispatch_name = null,
             .write_sql = null,
             .write_sql_second = null,
+            .writes_mutations_only = false,
             .route_query_sql = null,
             .route_query_param = null,
             .route_query_param_cut = false,
@@ -431,6 +440,7 @@ const SimSidecar = struct {
             .session = .none,
             .completion_session = .none,
             .cron_session = .none,
+            .page = "<div>sim</div>",
         };
     }
 
@@ -622,15 +632,16 @@ const SimSidecar = struct {
                 stdx.copy_disjoint(.exact, u8, data_buf[0..answer.len], answer);
                 data_pos = answer.len;
             } else if (flag == .success or self.handle_fails) {
+                const writes = !self.writes_mutations_only or operation.is_mutation();
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
                     self.session,
                     dispatch_names,
                     self.dispatch_args_override orelse worker_dispatch_args,
-                    self.write_sql,
-                    self.write_sql_second,
+                    if (writes) self.write_sql else null,
+                    if (writes) self.write_sql_second else null,
                 );
-                const html = "<div>sim</div>";
+                const html = self.page;
                 stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
                 data_pos += html.len;
                 if (self.handle_result_cut_short) data_pos = 1;

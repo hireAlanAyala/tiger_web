@@ -8,6 +8,9 @@
 //!   at its first dispatch, before any handler runs.
 //! - `first_render_end`: the request that opened the stream ended,
 //!   with a page or not.
+//! - `stream_connection`, `rerender_end`: the stream `Streams.next`
+//!   named is rendered again, from its connection's request; the
+//!   re-render ended, with a page or not.
 //! - `sent`: a stream's send ended (`on_stream_sent_fn`).
 //! - `connection_closed`: a connection is free (`on_close_fn`).
 //! - `visitor_end`: a session change committed for a visitor.
@@ -146,6 +149,55 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                 .unchanged, .failed => unreachable,
             }
             return ended;
+        }
+
+        /// The re-render of `stream`, on `conn`, ended. A stream its
+        /// client ended (its connection closes, or is closed) is over
+        /// first, so nothing more is sent on it; one the server ended
+        /// holds no place already (`end`). `.send`: send the page as
+        /// the stream's next event.
+        pub fn rerender_end(
+            server_streams: *ServerStreams,
+            connections: []const Connection,
+            conn: *const Connection,
+            stream: u8,
+            tick: u32,
+            rendered: Streams.Rendered,
+        ) Streams.RenderEnd {
+            const place = &server_streams.places[index(connections, conn)];
+            assert(server_streams.streams.entries[stream].rendered);
+            switch (place.*) {
+                .held => |held| {
+                    assert(held == stream);
+                    if (conn.state != .streaming) {
+                        assert(conn.state == .closing or conn.state == .free);
+                        server_streams.streams.close(stream, tick);
+                        place.* = .none;
+                    }
+                },
+                .none => assert(server_streams.streams.entries[stream].state == .ending),
+                // Only a first render's request is answered later.
+                .ended => unreachable,
+            }
+            const ended = server_streams.streams.render_end(stream, tick, rendered);
+            if (place.* == .none) {
+                assert(ended == .closed);
+            } else {
+                assert(ended != .closed);
+                assert(conn.state == .streaming);
+            }
+            return ended;
+        }
+
+        /// The connection that carries `stream`.
+        pub fn stream_connection(
+            server_streams: *const ServerStreams,
+            connections: []Connection,
+            stream: u8,
+        ) *Connection {
+            assert(connections.len == connections_max);
+            assert(server_streams.streams.entries[stream].state == .open);
+            return &connections[server_streams.connection_of(stream)];
         }
 
         /// A send of the stream on `conn` ended.

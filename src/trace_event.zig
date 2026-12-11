@@ -374,9 +374,15 @@ pub const EventMetric = union(enum) {
     // Ours: live updates (`docs/plans/live-updates.md`, "Counted"). The
     // streams open, a gauge set with the connection gauges
     // (`log_metrics`); the stream requests refused for no place, counted
-    // at each refusal (`stream_refuse` in `server.zig`).
+    // at each refusal (`stream_refuse` in `server.zig`); the re-renders,
+    // counted where each ends: a page sent, a page the same as the one
+    // sent last (not sent), or none (failed: tried again after a
+    // backoff). A re-render whose stream ended meanwhile is none of these.
     streams_open,
     streams_refused,
+    stream_rerenders_sent,
+    stream_rerenders_unchanged,
+    stream_rerenders_failed,
 
     pub const slot_limits = std.enums.EnumArray(Tag, u32).init(.{
         .connections_active = 1,
@@ -390,6 +396,9 @@ pub const EventMetric = union(enum) {
         .cron_runs_by_failure = enum_count(CancelOutcome),
         .streams_open = 1,
         .streams_refused = 1,
+        .stream_rerenders_sent = 1,
+        .stream_rerenders_unchanged = 1,
+        .stream_rerenders_failed = 1,
     });
 
     pub const slot_bases = array: {

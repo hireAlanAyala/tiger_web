@@ -284,10 +284,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// it is idle: a request (`connection`), a worker's
             /// completion (`sidecar.worker_completes_op`, and
             /// `sidecar.worker_entry` until it ends), or a run of a
-            /// cron (`cron_index`). Only a request has a client to
-            /// answer; a completion and a cron run have no page sent and
-            /// no session to change (`invariants` pairs each kind with
-            /// its field).
+            /// cron (`cron_index`), or a stream's re-render (`stream`:
+            /// its connection's request, dispatched again). Only a
+            /// request has a client to answer; a re-render's page is an
+            /// event of its stream, and a completion and a cron run have
+            /// no page sent; none of the three changes a session
+            /// (`invariants` pairs each kind with its field).
             kind: Kind = .none,
             /// Which connection is currently in the pipeline.
             connection: ?*Connection = null,
@@ -352,15 +354,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// nothing (a refusal, a not-found). False again at
             /// `pipeline_reset` (`reset` takes the defaults).
             native_applied: bool = false,
-            /// A request that opened a stream: its place
-            /// (`ServerStreams`), from the dispatch that started its
-            /// first render (`stream_render_start`) until that render
-            /// ends (`stream_first_render_end`, or `pipeline_reset`).
+            /// The stream this slot renders: its first render (a
+            /// request that opened it, `.request`) or a re-render
+            /// (`.stream`), from the dispatch that started the render
+            /// (`stream_render_start`) until it ends (`stream_page`'s
+            /// callers, or `pipeline_reset`).
             stream: ?u8 = null,
             /// The tables the statements run for this slot read
             /// (`slot_reads_begin`, `slot_reads_end`): what a stream's
             /// render read, kept to know when it is due.
             reads: TableSet = 0,
+            /// The commit counter when this slot's statements first ran
+            /// (`slot_reads_begin`): a stream keeps a counter no later
+            /// than it (`stream_page`), or a write its render missed
+            /// would not make it due.
+            reads_counter: ?u64 = null,
 
             /// Reset pipeline state to idle. Uses struct default init —
             /// total by construction, can't miss a field when new ones are added.
@@ -371,7 +379,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.* = .{};
             }
 
-            const Kind = enum { none, request, worker_completion, cron };
+            const Kind = enum { none, request, worker_completion, cron, stream };
         };
 
         /// Log metrics every 10,000 ticks (~100s at 10ms/tick).
@@ -987,7 +995,40 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
 
-            // 1-RT path: native route + prefetch SQL + combined CALL.
+            switch (server.dispatch_sidecar_slot(slot, route, &parsed)) {
+                .sent => server.stream_render_start(slot, conn),
+                .mutation_turn_taken => {
+                    // Nothing was read or sent. Give the slot to a
+                    // read; this request is re-dispatched when the
+                    // turn is free.
+                    slot.reset();
+                    server.mutation_wait(conn);
+                },
+                .not_sent => {
+                    // slot.reset() clears slot.channel, which is the
+                    // implicit release — no explicit channel-release call.
+                    slot.reset();
+                    server.suspend_connection(conn);
+                },
+            }
+        }
+
+        const SidecarSend = enum { sent, mutation_turn_taken, not_sent };
+        /// A request the parser read whole.
+        const ParsedRequest = @FieldType(http.ParseResult, "complete");
+
+        /// Send the first CALL of the request on `slot`, a request's
+        /// or a stream's re-render: one trip when the server can run
+        /// the route's prefetch (native route + prefetch SQL + combined
+        /// CALL), else the route_prefetch CALL of two.
+        fn dispatch_sidecar_slot(
+            server: *Server,
+            slot: *PipelineSlot,
+            route: *const RouteMatch,
+            parsed: *const ParsedRequest,
+        ) SidecarSend {
+            assert(slot.stage == .idle);
+            assert(slot.channel != null);
             switch (server.try_dispatch_1rt_slot(
                 slot,
                 route,
@@ -995,41 +1036,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 parsed.path,
                 parsed.body,
             )) {
-                .sent => {
-                    server.stream_render_start(slot, conn);
-                    return;
-                },
-                .mutation_turn_taken => {
-                    // Nothing was read or sent. Give the slot to a
-                    // read; this request is re-dispatched when the
-                    // turn is free.
-                    slot.reset();
-                    server.mutation_wait(conn);
-                    return;
-                },
+                .sent => return .sent,
+                .mutation_turn_taken => return .mutation_turn_taken,
                 .two_trips => {},
             }
-
             // 2-RT fallback: send route_prefetch CALL to sidecar.
             if (!server.send_route_prefetch_for_slot(
                 slot,
                 parsed.method,
                 parsed.path,
                 parsed.body,
-            )) {
-                // slot.reset() clears slot.channel, which is the
-                // implicit release — no explicit channel-release call.
-                slot.reset();
-                server.suspend_connection(conn);
-                return;
-            }
+            )) return .not_sent;
             slot.stage = .route_prefetch_pending;
             server.tracer.start(.{ .pipeline_stage = .{
                 .stage = .route_prefetch_pending,
                 .slot = server.slot_index(slot),
                 .op = null,
             } });
-            server.stream_render_start(slot, conn);
+            return .sent;
         }
 
         /// True iff every pipeline slot has been pending longer than
@@ -1105,7 +1129,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sd = @import("sidecar_dispatch.zig");
             var rows_buf: [HandleRender.rows_max]u8 = undefined;
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
-            server.slot_reads_begin();
+            server.slot_reads_begin(slot);
             const prefetched = execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
@@ -1177,7 +1201,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // has its own (`send_worker_completion_for_slot`).
             assert(slot.sidecar.worker_completes_op == 0);
             switch (slot.kind) {
-                .request => assert(slot.connection != null),
+                .request, .stream => assert(slot.connection != null),
                 .cron => {
                     assert(slot.connection == null);
                     assert(route == null);
@@ -1252,7 +1276,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var args_buf: [args_max]u8 = undefined;
             var pos: usize = 0;
 
-            assert(slot.kind == .request);
+            assert(slot.kind == .request or slot.kind == .stream);
             const context = operation_context(slot);
             pos += proto_limits.operation_context_write(args_buf[pos..], &context);
             args_buf[pos] = @intFromEnum(method);
@@ -1709,6 +1733,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.sidecar.route_requested = false;
             // The rows read were the guessed operation's.
             slot.reads = 0;
+            slot.reads_counter = null;
             slot.sidecar.operation = .root;
             slot.sidecar.body_len = 0;
             slot.msg = null;
@@ -1918,52 +1943,113 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// The request on `slot` was sent to the sidecar: if it holds a
-        /// place, its first render starts. Its counter is taken here,
-        /// after a one-trip request's queries ran: nothing commits
-        /// within the dispatch, so it is the counter they read at.
+        /// place, its stream's render starts, the first (`.request`) or
+        /// a re-render (`.stream`). The counter the stream will keep is
+        /// taken here, and it is no later than the reads of the render:
+        /// a one-trip render's queries ran before its CALL was sent, in
+        /// this same call from the dispatch, and no commit point
+        /// (`commit_execute_writes`, `commit_handle`) is reached between
+        /// them; a two-trip render's run when its route answers, later.
         fn stream_render_start(server: *Server, slot: *PipelineSlot, conn: *Connection) void {
-            assert(slot.kind == .request);
             assert(slot.connection.? == conn);
             assert(slot.stream == null);
-            switch (server.live.place_of(server.connections, conn)) {
-                .none => {},
-                .held => |stream| {
-                    slot.stream = stream;
-                    const commits = &server.state_machine.storage.commits;
-                    server.live.streams.render_start(stream, server.tick_count, commits);
+            const stream = switch (server.live.place_of(server.connections, conn)) {
+                .none => {
+                    assert(slot.kind == .request);
+                    return;
                 },
+                .held => |stream| stream,
                 // Taken in `try_dispatch`, before the dispatch.
                 .ended => unreachable,
+            };
+            switch (slot.kind) {
+                .request => assert(conn.state == .ready),
+                .stream => assert(conn.state == .streaming),
+                .none, .worker_completion, .cron => unreachable,
             }
+            slot.stream = stream;
+            const commits = &server.state_machine.storage.commits;
+            if (slot.reads_counter) |counter| assert(counter == commits.counter);
+            server.live.streams.render_start(stream, server.tick_count, commits);
         }
 
-        /// The slot's first render ends without a page: so does its
-        /// stream. Its request is answered once, or its connection is
-        /// gone, by whoever released it.
+        /// The slot's render ends without a page. A first render's
+        /// stream ends with it: its request is answered once, or its
+        /// connection is gone, by whoever released it. A re-render
+        /// sends nothing, and its stream is tried again after its
+        /// backoff (or is over, if it ended meanwhile).
         fn stream_release(server: *Server, slot: *PipelineSlot) void {
             const stream = slot.stream.?;
             slot.stream = null;
-            const ended = server.live.first_render_end(
-                server.connections,
-                slot.connection.?,
-                stream,
-                server.tick_count,
-                .failed,
-            );
-            assert(ended == .closed);
+            const conn = slot.connection.?;
+            const tick_now = server.tick_count;
+            switch (slot.kind) {
+                .request => {
+                    const ended = server.live.first_render_end(
+                        server.connections,
+                        conn,
+                        stream,
+                        tick_now,
+                        .failed,
+                    );
+                    assert(ended == .closed);
+                },
+                .stream => switch (server.live.rerender_end(
+                    server.connections,
+                    conn,
+                    stream,
+                    tick_now,
+                    .failed,
+                )) {
+                    .failed => {
+                        log.mark.debug("stream: re-render failed stream={d}", .{stream});
+                        server.tracer.count(.stream_rerenders_failed, 1);
+                    },
+                    .closed => {},
+                    .send, .unchanged => unreachable,
+                },
+                .none, .worker_completion, .cron => unreachable,
+            }
         }
 
         /// Before the statements run for one slot: what was read before
         /// is not this slot's.
-        fn slot_reads_begin(server: *Server) void {
+        fn slot_reads_begin(server: *Server, slot: *PipelineSlot) void {
             _ = server.state_machine.storage.tables_read_take();
+            if (slot.reads_counter == null) {
+                slot.reads_counter = server.state_machine.storage.commits.counter;
+            }
         }
 
         /// After them: what they read is this slot's.
         fn slot_reads_end(server: *Server, slot: *PipelineSlot) void {
             // Taken: a one-trip request's queries run before its stage.
             assert(slot.kind != .none);
+            assert(slot.reads_counter != null);
             slot.reads |= server.state_machine.storage.tables_read_take();
+        }
+
+        /// What a stream's render that ended with a page tells the
+        /// streams: the tables its statements read, and the page's
+        /// checksum. The counter the stream keeps (taken at
+        /// `stream_render_start`) is no later than those reads.
+        fn stream_page(server: *const Server, slot: *const PipelineSlot) Streams.Rendered {
+            assert(slot.stage == .render);
+            assert(slot.response_large == null);
+            // Pair: `stream_page_refused` refused a session change and a
+            // page a stream does not carry.
+            assert(slot.sidecar.handle_session == .none);
+            const html = slot.sidecar.html();
+            assert(http_response.stream_page_fits(html));
+            const entry = &server.live.streams.entries[slot.stream.?];
+            assert(entry.rendering);
+            assert(entry.counter_dispatched <= slot.reads_counter.?);
+            server.tracer.stop(.{ .pipeline_stage = .{
+                .stage = .render,
+                .slot = server.slot_index(slot),
+                .op = @intFromEnum(slot.msg.?.operation),
+            } });
+            return .{ .page = .{ .reads = slot.reads, .checksum = checksum(html) } };
         }
 
         /// A stream's first render ended with a page, accepted: it is
@@ -1971,25 +2057,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// the render ran, the request gets the failure page (nothing
         /// applied: a live operation is a read).
         fn stream_first_render_end(server: *Server, slot: *PipelineSlot, conn: *Connection) bool {
-            assert(slot.stage == .render);
             assert(slot.kind == .request);
-            assert(slot.response_large == null);
-            // Pair: `stream_page_refused` refused a session change and a
-            // page a stream does not carry.
-            assert(slot.sidecar.handle_session == .none);
-            const html = slot.sidecar.html();
-            assert(http_response.stream_page_fits(html));
+            const page = server.stream_page(slot);
             const stream = slot.stream.?;
             slot.stream = null;
-            server.tracer.stop(.{ .pipeline_stage = .{
-                .stage = .render,
-                .slot = server.slot_index(slot),
-                .op = @intFromEnum(slot.msg.?.operation),
-            } });
-            const page: Streams.Rendered = .{ .page = .{
-                .reads = slot.reads,
-                .checksum = checksum(html),
-            } };
             switch (server.live.first_render_end(
                 server.connections,
                 conn,
@@ -2004,7 +2075,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         server.state_machine.secret_key,
                     );
                     const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                    conn.stream_open(html, cookie);
+                    conn.stream_open(slot.sidecar.html(), cookie);
                 },
                 .closed => {
                     server.tracer.count(
@@ -2019,6 +2090,79 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
             return false;
+        }
+
+        /// A re-render ended with a page: sent as the stream's next
+        /// event, unless it is the page sent last, or the stream ended
+        /// while the render ran. Never a failure page.
+        fn stream_rerender_end(server: *Server, slot: *PipelineSlot, conn: *Connection) bool {
+            assert(slot.kind == .stream);
+            const page = server.stream_page(slot);
+            const stream = slot.stream.?;
+            slot.stream = null;
+            switch (server.live.rerender_end(
+                server.connections,
+                conn,
+                stream,
+                server.tick_count,
+                page,
+            )) {
+                .send => {
+                    server.tracer.count(.stream_rerenders_sent, 1);
+                    conn.stream_event(slot.sidecar.html());
+                },
+                .unchanged => server.tracer.count(.stream_rerenders_unchanged, 1),
+                .closed => {},
+                .failed => unreachable,
+            }
+            assert(server.commit_dispatch_entered);
+            server.commit_dispatch_completed = true;
+            server.pipeline_reset(slot);
+            return false;
+        }
+
+        /// After worker completions and crons: the stream `Streams.next`
+        /// names is rendered again, its request dispatched from its
+        /// connection's receive buffer with its identity and a fresh
+        /// time, if a sidecar, a slot and a channel are free now;
+        /// otherwise it is named again on a later call. Only a
+        /// connection waiting for a slot holds re-renders back
+        /// (`suspended_head`): one waiting for the mutation turn needs
+        /// the turn, not a slot.
+        fn stream_rerender_try(server: *Server) void {
+            assert(server.sidecar_bus_wired);
+            assert(!server.commit_dispatch_entered);
+            const commits = &server.state_machine.storage.commits;
+            const waiting = server.suspended_head != null;
+            const stream = server.live.streams.next(server.tick_count, commits, waiting) orelse
+                return;
+            if (!server.sidecar_any_ready()) return;
+            const slot = server.acquire_idle_slot() orelse return;
+            const channel = server.ready_channel().?;
+            const conn = server.live.stream_connection(server.connections, stream);
+            // Pair: `next` names no stream whose send is in progress.
+            assert(conn.state == .streaming);
+            assert(!conn.stream_sending());
+            const request = conn.recv_buf[0..conn.recv_pos];
+            const parsed = switch (http.parse_request(request, App.request_body_max)) {
+                .complete => |parsed| parsed,
+                .incomplete, .invalid => unreachable,
+            };
+            // Pair: the stream was opened for a route to a live operation.
+            const route = native_route(parsed.method, parsed.path).?;
+            assert(App.is_live(route.operation));
+            assert(!route.operation.is_mutation());
+            slot.kind = .stream;
+            slot.connection = conn;
+            slot.identity = conn.identity.?;
+            slot.channel = channel;
+            slot.pending_since = server.tick_count;
+            slot.now_ms = server.state_machine.now_ms;
+            switch (server.dispatch_sidecar_slot(slot, &route, &parsed)) {
+                .sent => server.stream_render_start(slot, conn),
+                .mutation_turn_taken => unreachable,
+                .not_sent => slot.reset(),
+            }
         }
 
         /// Null when a stream's first page, answered with no session
@@ -2213,7 +2357,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A slot reset outside a dispatch (its connection closed)
             // gives the mutation turn back with no drain following.
             server.resume_mutation_waiter();
-            if (server.suspended_head != null) server.resume_suspended();
+            if (server.suspended_head != null) {
+                // An overdue stream first, as after a dispatch.
+                if (server.sidecar_bus_wired) server.stream_rerender_try();
+                server.resume_suspended();
+            }
             if (server.sidecar_bus_wired) {
                 server.timeout_sidecar_response();
             }
@@ -2242,6 +2390,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 Workers.dispatch_pending_workers(server);
                 Workers.process_worker_completions(server);
                 Workers.cron_try_start(server);
+                server.stream_rerender_try();
             }
         }
 
@@ -2300,10 +2449,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.now_ms > 0);
             switch (slot.kind) {
                 .none => unreachable,
-                .request => {
+                .request, .stream => {
                     const identity = slot.identity.?;
                     assert(identity.visitor != 0);
-                    // Pair: `dispatch_native`, `dispatch_sidecar` copied it.
+                    // Pair: `dispatch_native`, `dispatch_sidecar` and
+                    // `stream_rerender_try` copied it.
                     assert(slot.connection.?.identity.?.visitor == identity.visitor);
                     return .{
                         .now_ms = slot.now_ms,
@@ -2544,7 +2694,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // The dispatch that just ended may have given the mutation
             // turn back.
             server.resume_mutation_waiter();
-            const conn = server.suspended_head orelse return;
+            if (server.suspended_head == null) return;
+            // A stream due for longer than `live_overdue_ms` goes before
+            // a connection waiting for a slot (`Streams.next`).
+            if (server.sidecar_bus_wired) server.stream_rerender_try();
+            const conn = server.suspended_head.?;
             // The mutation woken above may have taken the freed slot.
             // Popping without one would send this connection to the
             // back of the queue.
@@ -3180,8 +3334,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_next_sequence +%= 1;
             // Routed to an operation that is not live: the request is
             // answered once, as any other, and opens no stream.
+            // A re-render so routed renders no page of its stream: it
+            // fails, and is tried again.
             if (slot.stream != null and !App.is_live(msg.operation)) {
                 log.mark.debug("stream: routed to an operation not live", .{});
+                if (slot.kind == .stream) return .failed;
                 server.stream_release(slot);
             }
             return null;
@@ -3460,7 +3617,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var rows_pos: usize = 0;
             var pos: usize = 1;
             const operation = slot.msg.?.operation;
-            server.slot_reads_begin();
+            server.slot_reads_begin(slot);
             for (0..query_count) |_| {
                 if (!server.execute_prefetch_query(operation, data, &pos, &rows_buf, &rows_pos)) {
                     // The handler is not called with rows that
@@ -3587,6 +3744,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(outcome != .saved_not_shown);
                     server.tracer.count(.{ .cron_runs_by_failure = .{ .outcome = outcome } }, 1);
                 },
+                // Counted as a re-render that failed, where its render
+                // ends (`stream_release`): unless its stream ended.
+                .stream => {},
                 .none => unreachable,
             }
         }
@@ -3742,8 +3902,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pipeline_reset(slot);
                 return false;
             }
-            assert(slot.kind == .request);
             const conn = conn_opt.?;
+            if (slot.kind == .stream) return server.stream_rerender_end(slot, conn);
+            assert(slot.kind == .request);
             if (slot.stream != null) return server.stream_first_render_end(slot, conn);
             const sm = server.state_machine;
             const msg = slot.msg.?;
@@ -3840,10 +4001,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 slot.response_large = null;
                 server.response_pool.release(buffer);
             }
-            // A stream's first render that ends here ended without a
-            // page (failed, cancelled, its sidecar gone): so does its
-            // stream. The request was answered, or its connection is
-            // gone, by whoever reset the slot.
+            // A stream's render that ends here ended without a page
+            // (failed, cancelled, its sidecar gone, its connection
+            // closed): `stream_release` says what that does.
             if (slot.stream != null) server.stream_release(slot);
             // slot.reset() clears slot.channel, which ends the slot's
             // binding to its sidecar — see `ready_channel` and
@@ -4266,6 +4426,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(slot.identity == null);
                     assert(slot.pending_since == 0);
                     assert(slot.now_ms == 0);
+                    assert(slot.reads_counter == null);
                 }
             }
             // Concurrent pipeline: active_slots can be up to pipeline_slots_max.
@@ -4330,8 +4491,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.invariants_streams();
         }
 
-        /// A slot that runs a stream's first render pairs with its place
-        /// and its entry, and no entry renders without one.
+        /// A slot that runs a stream's render pairs with its place and
+        /// its entry, and no entry renders without one.
         fn invariants_streams(server: *const Server) void {
             server.live.invariants(server.connections);
             var rendering: u32 = 0;
@@ -4341,17 +4502,32 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var slots: u32 = 0;
             for (server.pipeline_slots) |*slot| {
                 if (slot.stage == .idle) assert(slot.reads == 0);
+                if (slot.kind == .stream) assert(slot.stream != null);
                 const stream = slot.stream orelse continue;
                 slots += 1;
                 assert(slot.stage != .idle);
-                assert(slot.kind == .request);
                 const entry = &server.live.streams.entries[stream];
                 assert(entry.rendering);
-                assert(!entry.rendered);
-                switch (server.live.place_of(server.connections, slot.connection.?)) {
-                    .held => |held| assert(held == stream),
-                    .ended => assert(entry.state == .ending),
-                    .none => unreachable,
+                const place = server.live.place_of(server.connections, slot.connection.?);
+                switch (slot.kind) {
+                    .request => {
+                        assert(!entry.rendered);
+                        switch (place) {
+                            .held => |held| assert(held == stream),
+                            .ended => assert(entry.state == .ending),
+                            .none => unreachable,
+                        }
+                    },
+                    .stream => {
+                        assert(entry.rendered);
+                        assert(server.live.streams.rerender.? == stream);
+                        switch (place) {
+                            .held => |held| assert(held == stream),
+                            .none => assert(entry.state == .ending),
+                            .ended => unreachable,
+                        }
+                    },
+                    .none, .worker_completion, .cron => unreachable,
                 }
             }
             assert(slots == rendering);
@@ -4375,6 +4551,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(identity.visitor == conn_identity.visitor);
                     assert(identity.user == conn_identity.user);
                     if (identity.is_new_visitor) assert(identity.user == 0);
+                },
+                .stream => {
+                    const conn = slot.connection.?;
+                    assert(conn.state == .streaming or conn.state == .closing);
+                    assert(slot.sidecar.worker_completes_op == 0);
+                    assert(slot.cron_index == null);
+                    assert(slot.channel != null);
+                    assert(!slot.sidecar.is_mutation);
+                    // Pair: the stream's identity, which the slot took
+                    // at dispatch (`stream_rerender_try`).
+                    assert(slot.identity.?.visitor == conn.identity.?.visitor);
+                    assert(slot.identity.?.user == conn.identity.?.user);
                 },
                 .worker_completion => {
                     assert(slot.connection == null);

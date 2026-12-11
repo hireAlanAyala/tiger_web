@@ -64,10 +64,23 @@
 //! process ending with requests in flight, a client that goes away with
 //! its request in flight.
 //!
-//! The harness is three parts kept apart, so that another kind of
+//! Streams (`docs/plans/live-updates.md`). Up to eight watchers, each
+//! of a visitor of its own, keep a stream open on one account's read
+//! (`get_product_inventory`, live in this project), and the sidecar's
+//! page names the visitor its CALL carried. Every event a watcher is
+//! sent must be the page of a state the model had, of its account, for
+//! its visitor, no older than the state its last event showed (or, for
+//! the first, than the model when it asked), and not the page its last
+//! event was (an unchanged page is not sent). When the run is over and
+//! nothing more commits, each watcher's last event must be the page of
+//! the model's last state: a stream that missed a commit to its table
+//! would still show an older one. A watcher may go away and come back;
+//! a stream the server ends is opened again.
+//!
+//! The harness is four parts kept apart, so that another kind of
 //! client can be added beside the requests: the clients (`Client`,
-//! `Request`), the commit order (`CommitLog`, read by `commits_take`)
-//! and the model (`Model`).
+//! `Request`), the watchers (`Watcher`), the commit order (`CommitLog`,
+//! read by `commits_take`) and the model (`Model`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -77,6 +90,7 @@ const fuzz = @import("fuzz_lib.zig");
 const protocol = @import("framework/protocol.zig");
 const constants = @import("framework/constants.zig");
 const shm_layout = @import("framework/shm_layout.zig");
+const sse = @import("framework/sse.zig");
 const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
 const App = @import("app.zig");
@@ -108,6 +122,13 @@ const sidecar_listen_fd: SimIO.fd_t = 2;
 
 const accounts_max: u8 = 8;
 
+/// The watchers: SimIO's clients of small buffers, from the first.
+const watchers_max: u8 = 8;
+const watcher_client_first: usize = SimIO.client_small_first;
+/// The visitor every request's cookie names (SimIO's default cookie);
+/// a watcher's is its own (`watcher_visitor`).
+const request_visitor: u128 = 1;
+
 /// What one request may take, in ticks, before the server is stuck: a
 /// sidecar response timeout, which a CALL never answered waits out, and
 /// as long again for the rest.
@@ -126,6 +147,10 @@ comptime {
     assert(requests_max > request_ticks_max * clients_max);
     assert(accounts_max >= 2);
     assert(clients_max >= 2);
+    assert(watcher_client_first + watchers_max <= SimIO.max_clients);
+    assert(watchers_max <= constants.live_streams_max);
+    assert(App.is_live(project.live_operation_account));
+    assert(project.live_operation_account == .get_product_inventory);
 }
 
 /// The most data a RESULT carries.
@@ -279,13 +304,14 @@ fn transfer_page(
     }) catch unreachable;
 }
 
-/// A read's page: each account it read.
-fn read_page(buffer: *[page_max]u8, rows: []const AccountRow) []const u8 {
+/// A read's page: the visitor its CALL named, and each account it read.
+fn read_page(buffer: *[page_max]u8, visitor: u128, rows: []const AccountRow) []const u8 {
+    assert(visitor != 0);
     assert(rows.len > 0);
     assert(rows.len <= accounts_max);
     var stream = std.io.fixedBufferStream(buffer);
     const writer = stream.writer();
-    writer.writeAll("<div>") catch unreachable;
+    writer.print("<div>{x}|", .{visitor}) catch unreachable;
     for (rows) |row| {
         writer.print("{d}:{d}.{d}.{x};", .{
             row.index,
@@ -500,6 +526,31 @@ const Client = struct {
     sent_tick: u64,
 };
 
+/// A browser tab that keeps a stream open on one account.
+const Watcher = struct {
+    state: enum {
+        connecting,
+        /// Asked for the stream; nothing read yet.
+        opening,
+        /// The stream's headers read: its events follow.
+        open,
+    },
+    account: u8,
+    /// The oldest state its next event may show: the model's commits
+    /// when it asked for the stream, then the first state (from there)
+    /// whose page its last event was.
+    floor: u64,
+    /// Events of the stream now open.
+    events: u64,
+    page: [page_max]u8,
+    page_len: u32,
+};
+
+fn watcher_visitor(index: u8) u128 {
+    assert(index < watchers_max);
+    return 0x5700 + @as(u128, index);
+}
+
 // =====================================================================
 // What a seed chooses.
 // =====================================================================
@@ -507,6 +558,7 @@ const Client = struct {
 const Swarm = struct {
     request: PRNG.EnumWeightsType(RequestKind),
     clients_count: u8,
+    watchers_count: u8,
     accounts_count: u8,
     quantity_max: u32,
     /// The most ticks a CALL waits for its answer.
@@ -537,6 +589,7 @@ const Swarm = struct {
         return .{
             .request = request,
             .clients_count = prng.range_inclusive(u8, 2, clients_max),
+            .watchers_count = prng.int_inclusive(u8, watchers_max),
             .accounts_count = prng.range_inclusive(u8, 2, accounts_max),
             .quantity_max = prng.range_inclusive(u32, 1, 10),
             .delay_ticks_max = ([_]u32{ 0, 1, 4, 20 })[prng.int_inclusive(u8, 3)],
@@ -589,6 +642,13 @@ const Stats = struct {
     turn_waits: u64 = 0,
     /// Steps that ended with both pipeline slots busy.
     slots_full: u64 = 0,
+    streams_opened: u64 = 0,
+    /// Refused for no place, or the first render failed.
+    streams_refused: u64 = 0,
+    /// Ended by the server while open (its lifetime).
+    streams_ended: u64 = 0,
+    stream_events: u64 = 0,
+    watcher_leaves: u64 = 0,
 };
 
 /// A CALL the sidecar has seen and not answered yet: one per slot.
@@ -612,6 +672,7 @@ const Env = struct {
     requests: []Request,
     tag_next: u64,
     clients: [clients_max]Client,
+    watchers: [watchers_max]Watcher,
 
     /// The simulated sidecar process: its id, the last CALL it saw in
     /// each slot, and the one it has yet to answer there.
@@ -659,6 +720,11 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         stats.calls_silent,      stats.sidecar_restarts,   stats.kills,
         stats.turn_waits,        stats.slots_full,
     });
+    log.info("mutation turn fuzz: watchers={d} streams_opened={d} streams_refused={d} " ++
+        "streams_ended={d} stream_events={d} watcher_leaves={d}", .{
+        env.swarm.watchers_count, stats.streams_opened, stats.streams_refused,
+        stats.streams_ended,      stats.stream_events,  stats.watcher_leaves,
+    });
     const weights = env.swarm.request;
     log.info("mutation turn fuzz: weights transfer_one_trip={d} transfer_two_trips={d} " ++
         "read_one={d} read_all={d} native={d}", .{
@@ -680,6 +746,14 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.ticks = 0;
     env.stats = .{};
     for (&env.clients) |*client| client.* = .{ .state = .connecting, .tag = 0, .sent_tick = 0 };
+    for (&env.watchers, 0..) |*watcher, index| watcher.* = .{
+        .state = .connecting,
+        .account = @intCast(index % env.swarm.accounts_count),
+        .floor = 0,
+        .events = 0,
+        .page = undefined,
+        .page_len = 0,
+    };
 
     env.answer = try allocator.alloc(u8, answer_max);
     errdefer allocator.free(env.answer);
@@ -747,6 +821,9 @@ fn server_init(env: *Env, seed: u64) !void {
     for (0..env.swarm.clients_count) |index| {
         env.io.connect_client(index + 1, http_listen_fd);
     }
+    for (0..env.swarm.watchers_count) |index| {
+        env.io.connect_client(watcher_client_first + index, http_listen_fd);
+    }
 }
 
 /// The accounts, each with some inventory, and the row whose email a
@@ -806,6 +883,7 @@ fn step(env: *Env, send: bool) void {
     commits_take(env);
     database_check(env);
     clients_poll(env);
+    watchers_poll(env);
     faults_maybe(env);
     calls_take(env);
     calls_answer(env);
@@ -854,6 +932,7 @@ fn finish(env: *Env) void {
         if (request.state == .answered_nothing) assert(request.commit == null);
         if (request.state == .answered_unchanged) assert(request.commit == null);
     }
+    watchers_quiet_check(env);
 }
 
 fn pipeline_idle(env: *const Env) bool {
@@ -892,6 +971,10 @@ fn faults_maybe(env: *Env) void {
     if (env.prng.chance(env.swarm.client_leaves)) {
         const index = env.prng.int_inclusive(u8, env.swarm.clients_count - 1);
         if (env.clients[index].state == .waiting) client_leave(env, index);
+    }
+    if (env.swarm.watchers_count > 0 and env.prng.chance(env.swarm.client_leaves)) {
+        const index = env.prng.int_inclusive(u8, env.swarm.watchers_count - 1);
+        if (env.watchers[index].state == .open) watcher_leave(env, index);
     }
 }
 
@@ -1259,6 +1342,207 @@ fn response_complete(env: *Env, connection: usize) ?SimIO.HttpResponse {
 }
 
 // =====================================================================
+// The watchers: streams of one account's page.
+// =====================================================================
+
+fn watchers_poll(env: *Env) void {
+    for (env.watchers[0..env.swarm.watchers_count], 0..) |*watcher, index| {
+        const io_client = &env.io.clients[watcher_client_first + index];
+        switch (watcher.state) {
+            .connecting => if (io_client.accepted) watcher_ask(env, @intCast(index)),
+            .opening => watcher_open_read(env, @intCast(index)),
+            .open => watcher_events_take(env, @intCast(index)),
+        }
+    }
+}
+
+/// A Datastar GET of the watcher's account, with its own visitor.
+fn watcher_ask(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    assert(watcher.state == .connecting);
+    var id_hex: [32]u8 = undefined;
+    stdx.write_uuid_to_buf(&id_hex, account_id(watcher.account));
+    var path_buffer: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buffer, "/products/{s}/inventory", .{&id_hex}) catch
+        unreachable;
+    const cookie = env.io.cookie;
+    env.io.cookie = .{ .signed = .{ .visitor = watcher_visitor(index), .user = 0 } };
+    env.io.inject_get_datastar(watcher_client_first + index, path);
+    env.io.cookie = cookie;
+    watcher.state = .opening;
+    watcher.floor = env.model.commits;
+    watcher.events = 0;
+    watcher.page_len = 0;
+}
+
+/// The answer to the watcher's GET: a stream's headers, or the failure
+/// page of a first render that failed (the connection then ends).
+fn watcher_open_read(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    assert(watcher.state == .opening);
+    const client = watcher_client_first + index;
+    const io_client = &env.io.clients[client];
+    const data = io_client.recv_buf[0..io_client.recv_len];
+    const header_end = (std.mem.indexOf(u8, data, "\r\n\r\n") orelse {
+        if (io_client.server_closed) std.debug.panic(
+            "mutation turn fuzz: watcher {d}'s connection ended with no answer",
+            .{index},
+        );
+        return;
+    }) + 4;
+    if (std.mem.startsWith(u8, data, sse.stream_status_and_headers)) {
+        // A cookie that verifies names no new visitor: no Set-Cookie.
+        assert(header_end == sse.stream_status_and_headers.len + 2);
+        watcher_consume(env, index, header_end);
+        watcher.state = .open;
+        env.stats.streams_opened += 1;
+        return watcher_events_take(env, index);
+    }
+    if (!io_client.server_closed) return;
+    const response = env.io.read_close_response(client).?;
+    const outcome = response.failure() orelse std.debug.panic(
+        "mutation turn fuzz: watcher {d} was answered a page, not a stream",
+        .{index},
+    );
+    assert(outcome == .nothing_applied or outcome == .failed);
+    env.stats.streams_refused += 1;
+    watcher_reconnect(env, index);
+}
+
+/// The stream's whole chunks, each one event, checked and taken from
+/// the client's buffer. A stream the server ended is asked for again.
+fn watcher_events_take(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    assert(watcher.state == .open);
+    const io_client = &env.io.clients[watcher_client_first + index];
+    while (true) {
+        const data = io_client.recv_buf[0..io_client.recv_len];
+        const line_end = std.mem.indexOf(u8, data, "\r\n") orelse break;
+        const size = std.fmt.parseInt(u32, data[0..line_end], 16) catch unreachable;
+        // A stream never sends the terminating chunk.
+        assert(size > 0);
+        const chunk_end = line_end + 2 + size + 2;
+        if (data.len < chunk_end) break;
+        assert(std.mem.eql(u8, data[chunk_end - 2 .. chunk_end], "\r\n"));
+        watcher_event_check(env, index, data[line_end + 2 ..][0..size]);
+        watcher_consume(env, index, chunk_end);
+    }
+    if (!io_client.server_closed) return;
+    // The server ends a stream between sends.
+    assert(io_client.recv_len == 0);
+    env.stats.streams_ended += 1;
+    watcher_reconnect(env, index);
+}
+
+/// An event: a heartbeat, or the page of a state the model had, of the
+/// watcher's account and for its visitor, no older than the last one.
+fn watcher_event_check(env: *Env, index: u8, event: []const u8) void {
+    const watcher = &env.watchers[index];
+    // No refusal: at most `watchers_max` visitors, each with a stream.
+    assert(!std.mem.startsWith(u8, event, "retry: "));
+    if (std.mem.eql(u8, event, ":\n\n")) return;
+    // The reads of a render in flight are at most a CALL's timeout old,
+    // in which fewer commits happen than the model keeps.
+    const oldest = env.model.commits -| (history_max - 1);
+    const floor = @max(watcher.floor, oldest);
+    var page_buffer: [page_max]u8 = undefined;
+    var event_buffer: [2 * page_max]u8 = undefined;
+    for (floor..env.model.commits + 1) |commit| {
+        const page = watcher_page(env, index, commit, &page_buffer);
+        const expected = event_buffer[0..sse.encode_patch_event(&event_buffer, page)];
+        if (!std.mem.eql(u8, expected, event)) continue;
+        // A page equal to the last one sent is not sent again.
+        if (watcher.events > 0 and std.mem.eql(u8, page, watcher.page[0..watcher.page_len])) {
+            std.debug.panic("mutation turn fuzz: watcher {d} was sent '{s}' twice in a row", .{
+                index,
+                page,
+            });
+        }
+        watcher.floor = commit;
+        watcher.events += 1;
+        stdx.copy_disjoint(.exact, u8, watcher.page[0..page.len], page);
+        watcher.page_len = @intCast(page.len);
+        env.stats.stream_events += 1;
+        return;
+    }
+    std.debug.panic("mutation turn fuzz: watcher {d} (visitor {x}, account {d}) was sent " ++
+        "'{s}', which no state of commit {d} to {d} gives it", .{
+        index,         watcher_visitor(index), watcher.account, event,
+        watcher.floor, env.model.commits,
+    });
+}
+
+/// The page a render of `commit`'s state gives the watcher.
+fn watcher_page(env: *const Env, index: u8, commit: u64, buffer: *[page_max]u8) []const u8 {
+    const account = env.watchers[index].account;
+    const rows = [1]AccountRow{.{ .index = account, .account = env.model.state(commit)[account] }};
+    return read_page(buffer, watcher_visitor(index), &rows);
+}
+
+fn watcher_consume(env: *Env, index: u8, len: usize) void {
+    const io_client = &env.io.clients[watcher_client_first + index];
+    assert(len <= io_client.recv_len);
+    const remaining: u32 = io_client.recv_len - @as(u32, @intCast(len));
+    stdx.copy_left(
+        .exact,
+        u8,
+        io_client.recv_buf[0..remaining],
+        io_client.recv_buf[len..io_client.recv_len],
+    );
+    io_client.recv_len = remaining;
+}
+
+fn watcher_reconnect(env: *Env, index: u8) void {
+    env.io.connect_client(watcher_client_first + index, http_listen_fd);
+    env.watchers[index].state = .connecting;
+}
+
+/// The tab closes; another opens in its place.
+fn watcher_leave(env: *Env, index: u8) void {
+    assert(env.watchers[index].state == .open);
+    env.stats.watcher_leaves += 1;
+    env.io.disconnect_client(watcher_client_first + index);
+    watcher_reconnect(env, index);
+}
+
+/// Nothing commits any more and no fault is made: once every stream
+/// due has been rendered, each watcher's last event is the page of the
+/// model's last state.
+fn watchers_quiet_check(env: *Env) void {
+    env.swarm.handle_fails = PRNG.Ratio.zero();
+    env.swarm.call_silent = PRNG.Ratio.zero();
+    env.swarm.sidecar_restart = PRNG.Ratio.zero();
+    env.swarm.client_leaves = PRNG.Ratio.zero();
+    const commits = env.model.commits;
+    // The longest backoff, then a render of each stream in turn.
+    const ticks = constants.live_backoff_max_ticks + 2 * request_ticks_max +
+        watchers_max * constants.live_render_gap_ticks;
+    for (0..ticks) |_| step(env, false);
+    for (0..request_ticks_max) |_| {
+        if (pipeline_idle(env) and watchers_open(env)) break;
+        step(env, false);
+    } else @panic("mutation turn fuzz: the streams did not settle");
+    assert(env.model.commits == commits);
+    var page_buffer: [page_max]u8 = undefined;
+    for (env.watchers[0..env.swarm.watchers_count], 0..) |*watcher, index| {
+        const page = watcher_page(env, @intCast(index), commits, &page_buffer);
+        const shown = watcher.page[0..watcher.page_len];
+        if (!std.mem.eql(u8, page, shown)) std.debug.panic(
+            "mutation turn fuzz: watcher {d} last shown '{s}'; the last state gives '{s}'",
+            .{ index, shown, page },
+        );
+    }
+}
+
+fn watchers_open(env: *const Env) bool {
+    for (env.watchers[0..env.swarm.watchers_count], 0..) |*watcher, index| {
+        if (watcher.state != .open or watcher.events == 0) return false;
+        if (env.io.clients[watcher_client_first + index].recv_len > 0) return false;
+    }
+    return true;
+}
+
+// =====================================================================
 // A response against the commit order and the model.
 // =====================================================================
 
@@ -1359,7 +1643,7 @@ fn read_response_check(env: *Env, request: *Request, body: []const u8) void {
     for (request.commits_sent..env.model.commits + 1) |commit| {
         var rows_buffer: [accounts_max]AccountRow = undefined;
         const rows = read_rows_of(env, request, env.model.state(commit), &rows_buffer);
-        if (std.mem.eql(u8, read_page(&page_buffer, rows), body)) return;
+        if (std.mem.eql(u8, read_page(&page_buffer, request_visitor, rows), body)) return;
     }
     std.debug.panic("mutation turn fuzz: read {d} ({s}) was shown '{s}', which no state " ++
         "from commit {d} to {d} gives", .{
@@ -1484,6 +1768,8 @@ const Call = struct {
     slot: u8,
     request_id: u64,
     function: Function,
+    /// The visitor the operation's context names.
+    visitor: u128,
     args: []const u8,
 
     const Function = enum { handle_render, route_prefetch, worker_completion };
@@ -1503,10 +1789,12 @@ fn call_answer(env: *Env, slot_index: u8, server_seq: u32) void {
     const payload = slot.request[0..request_len];
     assert(payload[0] == @intFromEnum(protocol.CallTag.call));
     const name_len = std.mem.readInt(u16, payload[9..11], .big);
+    const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
     const call: Call = .{
         .slot = slot_index,
         .request_id = std.mem.readInt(u64, payload[1..9], .big),
         .function = std.meta.stringToEnum(Call.Function, payload[11..][0..name_len]).?,
+        .visitor = context.visitor,
         .args = payload[11 + name_len + protocol.operation_context_size ..],
     };
     switch (call.function) {
@@ -1637,7 +1925,7 @@ fn read_answer(env: *Env, call: Call, seen: HandleRender) void {
     var page_buffer: [page_max]u8 = undefined;
     var encoder: Encoder = .{ .buffer = env.answer };
     answer_head_encode(&encoder, "ok", 0);
-    answer_tail_encode(&encoder, read_page(&page_buffer, rows[0..count]));
+    answer_tail_encode(&encoder, read_page(&page_buffer, call.visitor, rows[0..count]));
     result_write(env, call, .success, encoder.written());
 }
 
