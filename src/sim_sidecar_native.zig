@@ -432,6 +432,40 @@ test "native writes: the 22nd write fails the request; at the limit all are appl
     try native_applied(&h, 1, 0);
 }
 
+test "native writes: the tables are marked after the commit; a request that fails marks none" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+    native_script.dispatch_count = 0;
+    // The schema the harness made: marked at a tick.
+    h.tick_all();
+    const collections = @ctz(h.storage.table_names.bit("collections"));
+    const counter = h.storage.commits.counter;
+
+    // The writes ran, then the handle was refused: rolled back.
+    const updates = [_]usize{1} ** protocol.writes_max;
+    native_script.update_text_lens = &updates;
+    const mark = marks.check("a handle makes at most");
+    const refused = try native_request(&h);
+    try mark.expect_hit();
+    try refused.expect_failure(.failed);
+    h.tick_all();
+    try std.testing.expectEqual(counter, h.storage.commits.counter);
+
+    native_script.update_text_lens = updates[0..1];
+    h.prepare_next_request();
+    const resp = try native_request(&h);
+    try resp.expect_ok();
+    try std.testing.expectEqual(counter + 1, h.storage.commits.counter);
+    try std.testing.expectEqual(counter + 1, h.storage.commits.written_at[collections]);
+    h.tick_all();
+    try std.testing.expectEqual(counter + 1, h.storage.commits.counter);
+}
+
 test "native writes: a text parameter past 65,535 bytes fails the request; at it, applied" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });

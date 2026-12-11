@@ -2010,7 +2010,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// processing (recv_callback → dispatch → send). The tick handles:
         ///
         /// 1. Accept new connections (drain pending)
-        /// 2. Update wall-clock time
+        /// 2. Update wall-clock time; mark the tables changed other
+        ///    than by this server's transactions (`changes_check`)
         /// 3. Resume suspended connections (no-slot retry)
         /// 4. Sidecar response timeout (scans pipeline_slots_max only)
         /// 5. What `poll` does
@@ -2034,6 +2035,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             server.maybe_accept();
             server.update_time();
+            server.state_machine.storage.changes_check();
             // Resume suspended connections when slots are free. Busy faults
             // suspend connections after pipeline_reset, so they need a tick-
             // driven retry. Cost is O(pipeline_slots_max) per tick, not O(N

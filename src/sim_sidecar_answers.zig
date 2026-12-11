@@ -85,6 +85,44 @@ test "sidecar: a write that fails rolls the request back and fails it" {
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
+test "sidecar: a request's tables are marked after its commit; one rolled back marks none" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const row_taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'b', 1);";
+    const row_new = "INSERT INTO login_codes (email, code, expires_at) VALUES ('c', 'd', 1);";
+    // Written outside a transaction, and the schema: marked at a tick.
+    try std.testing.expect(h.storage.execute(row_taken, .{}));
+    h.tick_all();
+    const login_codes = @ctz(h.storage.table_names.bit("login_codes"));
+    const counter = h.storage.commits.counter;
+    try std.testing.expectEqual(counter, h.storage.commits.written_at[login_codes]);
+
+    // The second write breaks a constraint: the first is rolled back.
+    h.sidecar.write_sql = row_new;
+    h.sidecar.write_sql_second = row_taken;
+    h.inject_post();
+    const failed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try failed.expect_failure(.failed);
+    h.tick_all();
+    try std.testing.expectEqual(counter, h.storage.commits.counter);
+
+    h.sidecar.write_sql_second = null;
+    h.prepare_next_request();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try std.testing.expectEqual(counter + 1, h.storage.commits.counter);
+    try std.testing.expectEqual(counter + 1, h.storage.commits.written_at[login_codes]);
+    // The server's own commit is not a change from outside.
+    h.tick_all();
+    try std.testing.expectEqual(counter + 1, h.storage.commits.counter);
+}
+
 test "1-RT: the combined CALL carries the request's method and path" {
     var h: TestHarness = undefined;
     try h.init();

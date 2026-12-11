@@ -117,7 +117,9 @@ fn framework_statement_end() void {
 ///   redefine the table. Without it SQLite refuses such writes itself.
 ///
 /// Everything else is allowed, as it was before: the authorizer adds
-/// refusals, it gives no statement anything SQLite would not.
+/// refusals, it gives no statement anything SQLite would not. What it
+/// allows it also records: the tables the statement reads and writes
+/// (`capture_action`).
 pub fn authorize(
     user_data: ?*anyopaque,
     action: c_int,
@@ -129,7 +131,11 @@ pub fn authorize(
     assert(user_data == null);
     _ = database;
     _ = trigger_or_view;
-    if (framework_statement) return c.SQLITE_OK;
+    if (framework_statement) {
+        // Pair: `prepare_captured` asserts it is never the framework's.
+        assert(capture == null);
+        return c.SQLITE_OK;
+    }
     const denied = switch (action) {
         c.SQLITE_ATTACH, c.SQLITE_DETACH => true,
         c.SQLITE_PRAGMA => name_equal(argument_first, "writable_schema") or
@@ -166,7 +172,9 @@ pub fn authorize(
         c.SQLITE_ALTER_TABLE => name_reserved(argument_second),
         else => false,
     };
-    return if (denied) c.SQLITE_DENY else c.SQLITE_OK;
+    if (denied) return c.SQLITE_DENY;
+    capture_action(action, argument_first, argument_second);
+    return c.SQLITE_OK;
 }
 
 /// The name begins with `reserved_prefix`, in any case. Null (an
@@ -182,6 +190,174 @@ fn name_equal(name: [*c]const u8, expected: []const u8) bool {
     assert(expected.len > 0);
     if (name == null) return false;
     return std.ascii.eqlIgnoreCase(std.mem.span(name), expected);
+}
+
+// =====================================================================
+// The tables a statement reads and writes (`docs/plans/live-updates.md`)
+// =====================================================================
+
+/// Tables, one bit each (`TableNames`): what a statement reads or
+/// writes, what an operation read, what a commit wrote.
+pub const TableSet = u64;
+
+/// Every table: the set when it cannot be known table by table (a
+/// statement SQLite prepared again by itself, a write from outside the
+/// server, a table read or written by no name).
+pub const tables_all: TableSet = std.math.maxInt(TableSet);
+
+/// The tables that get a bit of their own, numbered by name in the
+/// order the connection first sees them. What it bounds: the names
+/// `TableNames` keeps, in static storage. Why 63: a set is one u64,
+/// and its last bit is shared by every other table. What the 64th
+/// table and later get: that bit, so a write to one of them is taken
+/// as a write to each: a page that read one is sent again when another
+/// changes. More is sent, never less. Who checks: `TableNames.bit`.
+pub const tables_numbered_max = @bitSizeOf(TableSet) - 1;
+pub const table_overflow: TableSet = 1 << tables_numbered_max;
+
+/// The longest table name that gets a number of its own, in bytes.
+/// What it bounds: each name `TableNames` keeps (63 of them, 8 KiB).
+/// Why this number: SQLite has no limit of its own short of a
+/// statement's length (`protocol.sql_max`, which would make the names
+/// 252 KiB a connection); the one name the framework already carries,
+/// a column's, is held to `protocol.column_name_max`, and a table's is
+/// the same kind of name. What a longer name gets: the shared bit,
+/// every time it is seen, so it is never taken for another table and
+/// never missed. Who checks: `TableNames.bit`.
+pub const table_name_max = proto.column_name_max;
+
+comptime {
+    assert(table_name_max <= std.math.maxInt(u8));
+    assert(tables_numbered_max == 63);
+    assert(table_overflow == 0x8000_0000_0000_0000);
+}
+
+/// The tables one statement reads and writes, as SQLite told the
+/// authorizer each time it prepared it (`Capture`).
+pub const TableSets = struct {
+    reads: TableSet = 0,
+    writes: TableSet = 0,
+};
+
+/// The numbers of a connection's tables. A name keeps its number for
+/// the connection's life, also after its table is dropped: no number
+/// is ever given to two names. Names are compared as SQLite compares
+/// them: ASCII letters in either case are one. The framework's own
+/// tables (`reserved_prefix`) never get one: SQL of the project's that
+/// names them is denied before anything is recorded, and the
+/// framework's own statements are not captured.
+pub const TableNames = struct {
+    names: [tables_numbered_max][table_name_max]u8 = undefined,
+    lengths: [tables_numbered_max]u8 = .{0} ** tables_numbered_max,
+    count: u8 = 0,
+
+    /// The bit of the table of this name, numbering it when it is new.
+    pub fn bit(names: *TableNames, name: []const u8) TableSet {
+        assert(names.count <= tables_numbered_max);
+        assert(!(name.len >= reserved_prefix.len and
+            std.ascii.eqlIgnoreCase(name[0..reserved_prefix.len], reserved_prefix)));
+        if (name.len > table_name_max) return table_overflow;
+        for (0..names.count) |number| {
+            const known = names.names[number][0..names.lengths[number]];
+            if (std.ascii.eqlIgnoreCase(known, name)) return @as(TableSet, 1) << @intCast(number);
+        }
+        if (names.count == tables_numbered_max) return table_overflow;
+        const number = names.count;
+        stdx.copy_disjoint(.exact, u8, names.names[number][0..name.len], name);
+        names.lengths[number] = @intCast(name.len);
+        names.count += 1;
+        return @as(TableSet, 1) << @intCast(number);
+    }
+};
+
+/// When each table was last written by a committed transaction, for
+/// the streams of live updates: one is due when a table it read was
+/// written after it was rendered. Kept by the storage
+/// (`Storage.commits`), which alone knows that a transaction has
+/// committed (its COMMIT returned), what its statements wrote (their
+/// sets), and what changed from outside (`changes_check`); the server
+/// reads it.
+pub const Commits = struct {
+    /// The commits that wrote a table, counted from the connection's
+    /// opening; a write from outside counts as one. Never wraps: at a
+    /// million commits a second, a u64 lasts 584,000 years.
+    counter: u64 = 0,
+    /// Per bit of a `TableSet`, the counter at the last commit that
+    /// wrote the table; zero while none has since the opening.
+    written_at: [@bitSizeOf(TableSet)]u64 = .{0} ** @bitSizeOf(TableSet),
+
+    /// A transaction that wrote `tables` has committed.
+    pub fn commit(commits: *Commits, tables: TableSet) void {
+        assert(tables != 0);
+        assert(commits.counter < std.math.maxInt(u64));
+        commits.counter += 1;
+        var rest = tables;
+        while (rest != 0) : (rest &= rest - 1) {
+            const number = @ctz(rest);
+            assert(commits.written_at[number] < commits.counter);
+            commits.written_at[number] = commits.counter;
+        }
+    }
+};
+
+/// Where the authorizer records what the statement SQLite is preparing
+/// reads and writes: the statement's own sets, while it is prepared
+/// (`prepare_captured`) and while it runs, from its binding to its
+/// last step (`run_begin`, `run_end`). SQLite prepares a statement
+/// again inside a step when the schema changed since it was prepared,
+/// and also when a value bound to it may change its plan: a statement
+/// with `LIMIT ?1` is prepared again at every run. What it reads and
+/// writes after is joined to its sets, so they only grow: a table it
+/// read before a schema change stays in them (more is sent, never
+/// less).
+const Capture = struct {
+    names: *TableNames,
+    sets: *TableSets,
+};
+
+/// Per thread, as `framework_statement`, for the same reasons: the
+/// authorizer has no pointer to a `Storage`.
+threadlocal var capture: ?*Capture = null;
+
+/// Record what an action the authorizer allowed reads or writes. A
+/// read: `SQLITE_READ`, once per column, and once with an empty column
+/// for a table read for no column (`count(*)`). A write: a row
+/// inserted, updated or deleted, a table dropped or altered. SQLite
+/// asks about the actions of the views, trigger bodies and foreign
+/// keys' actions a statement runs while it prepares that statement:
+/// each is tested below. A column of a view is reported as a read of
+/// the view's name too, which takes a number: nothing writes it, so
+/// only a write to every table marks it. A table SQLite names by no
+/// name is every table.
+fn capture_action(action: c_int, first: [*c]const u8, second: [*c]const u8) void {
+    const Touch = struct { table: [*c]const u8, write: bool };
+    const touch: Touch = switch (action) {
+        c.SQLITE_READ => .{ .table = first, .write = false },
+        c.SQLITE_INSERT,
+        c.SQLITE_UPDATE,
+        c.SQLITE_DELETE,
+        c.SQLITE_DROP_TABLE,
+        c.SQLITE_DROP_TEMP_TABLE,
+        => .{ .table = first, .write = true },
+        // The database's name first, the table's next.
+        c.SQLITE_ALTER_TABLE => .{ .table = second, .write = true },
+        else => return,
+    };
+    // No statement is captured: a script runs (`exec`: the schema,
+    // BEGIN, COMMIT; `script_execute` marks every table written), or
+    // the authorizer guards another connection (`tiger-web schema
+    // apply`). Every statement of the project's this connection
+    // prepares or runs is captured (`prepare_captured`, `run_begin`).
+    const target = capture orelse return;
+    const bit = if (touch.table == null)
+        tables_all
+    else
+        target.names.bit(std.mem.span(touch.table));
+    if (touch.write) {
+        target.sets.writes |= bit;
+    } else {
+        target.sets.reads |= bit;
+    }
 }
 
 /// What a project's database must hold before the server uses it.
@@ -594,6 +770,29 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// without first walking the text for its end.
         raw_cache_lens: [raw_stmt_cache_size]u32 = .{0} ** raw_stmt_cache_size,
 
+        /// The tables each cached statement reads and writes, captured
+        /// when it was prepared and whenever SQLite prepares it again
+        /// in a step (`Capture`), per slot of either cache.
+        stmt_sets: [stmt_cache_size]TableSets = .{TableSets{}} ** stmt_cache_size,
+        raw_cache_sets: [raw_stmt_cache_size]TableSets = .{TableSets{}} ** raw_stmt_cache_size,
+        /// The numbers of the tables the connection's statements name.
+        table_names: TableNames = .{},
+        /// The sets of every statement run, as it ends (`run_end`):
+        /// two ORs a statement, nothing a row. The writes are taken by the
+        /// commit, a rollback, or a tick for writes run outside a
+        /// transaction (`tables_written_take`). The reads are for a
+        /// slot to keep what its prefetch read (live updates, step 5).
+        collected: TableSets = .{},
+        /// When each table was last written (`Commits`).
+        commits: Commits = .{},
+        /// The capture of the statement running (`run_begin`), here
+        /// so that the authorizer's pointer to it outlives the call.
+        run_capture: Capture = undefined,
+        /// `PRAGMA data_version`, prepared at `init` as the framework's
+        /// own statement, and its value at the last `changes_check`.
+        data_version_stmt: *c.sqlite3_stmt,
+        data_version: i64 = 0,
+
         /// The statement that moves the marker (`log_marker_advance`),
         /// prepared when the row is first read or created.
         log_marker_stmt: ?*c.sqlite3_stmt = null,
@@ -643,12 +842,114 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
             ensure_schema(real_db);
 
+            framework_statement_begin();
+            var data_version_stmt: ?*c.sqlite3_stmt = null;
+            const data_version_rc =
+                c.sqlite3_prepare_v2(real_db, "PRAGMA data_version;", -1, &data_version_stmt, null);
+            framework_statement_end();
+            if (data_version_rc != c.SQLITE_OK) @panic("storage: cannot prepare data_version");
+
             log.info("storage initialized: {s}", .{path});
 
-            return .{
+            var storage: Storage = .{
                 .db = real_db,
                 .stmt_cache = .{null} ** stmt_cache_size,
+                .data_version_stmt = data_version_stmt.?,
             };
+            storage.data_version = storage.data_version_read() orelse
+                @panic("storage: cannot read data_version");
+            return storage;
+        }
+
+        /// Once a tick (`tick` in `server.zig`), outside any
+        /// transaction: mark written what changed other than by a
+        /// transaction of this connection committing: writes run
+        /// outside a transaction (each committed as it ran; a script's
+        /// are every table), and every table when another connection
+        /// committed (`PRAGMA data_version`: the `sqlite3` tool,
+        /// `tiger-web schema apply`), which this connection's own
+        /// commits do not change.
+        pub fn changes_check(self: *Storage) void {
+            assert(!self.in_transaction());
+            self.writes_outside_transaction_mark();
+            const version = self.data_version_read() orelse {
+                // Not known: taken as changed. More is sent, never less.
+                log.warn("changes_check: data_version: {s}", .{c.sqlite3_errmsg(self.db)});
+                self.commits.commit(tables_all);
+                return;
+            };
+            if (version != self.data_version) {
+                self.data_version = version;
+                self.commits.commit(tables_all);
+            }
+        }
+
+        /// The database's `data_version`, or null when SQLite could not
+        /// read it (busy). A framework statement: it reads no table.
+        fn data_version_read(self: *Storage) ?i64 {
+            framework_statement_begin();
+            defer framework_statement_end();
+
+            const stmt = self.data_version_stmt;
+            const rc = c.sqlite3_step(stmt);
+            const version: ?i64 = if (rc == c.SQLITE_ROW) c.sqlite3_column_int64(stmt, 0) else null;
+            // Ends the read transaction the step began: one left open
+            // would hold every later checkpoint back.
+            _ = c.sqlite3_reset(stmt);
+            return version;
+        }
+
+        /// Writes run outside a transaction committed as they ran:
+        /// their tables are marked written before the next transaction
+        /// begins, or at the tick.
+        fn writes_outside_transaction_mark(self: *Storage) void {
+            assert(!self.in_transaction());
+            const written = self.tables_written_take();
+            if (written != 0) self.commits.commit(written);
+        }
+
+        /// The tables written since the last take, and none after it.
+        fn tables_written_take(self: *Storage) TableSet {
+            const written = self.collected.writes;
+            self.collected.writes = 0;
+            return written;
+        }
+
+        /// Prepare a statement of the project's, recording the tables
+        /// it reads and writes into `sets`, which start empty.
+        fn prepare_captured(
+            self: *Storage,
+            sql: [*]const u8,
+            sql_len: c_int,
+            stmt: *?*c.sqlite3_stmt,
+            sets: *TableSets,
+        ) c_int {
+            assert(!framework_statement);
+            assert(capture == null);
+            sets.* = .{};
+            var target: Capture = .{ .names = &self.table_names, .sets = sets };
+            capture = &target;
+            defer capture = null;
+
+            return c.sqlite3_prepare_v2(self.db, sql, sql_len, stmt, null);
+        }
+
+        /// A statement of the project's is about to be bound and
+        /// stepped: what SQLite prepares again in its steps is joined
+        /// to `sets` (`Capture`). Three stores; `run_end` ends it.
+        inline fn run_begin(self: *Storage, sets: *TableSets) void {
+            assert(capture == null);
+            self.run_capture = .{ .names = &self.table_names, .sets = sets };
+            capture = &self.run_capture;
+        }
+
+        /// The statement has run, its last step taken or failed: its
+        /// sets join the collected (`collected`), two ORs.
+        inline fn run_end(self: *Storage) void {
+            assert(capture == &self.run_capture);
+            capture = null;
+            self.collected.reads |= self.run_capture.sets.reads;
+            self.collected.writes |= self.run_capture.sets.writes;
         }
 
         /// Run a script of statements: what `tiger-web schema apply`
@@ -658,6 +959,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// databases are in memory.
         pub fn script_execute(self: *Storage, script: [*:0]const u8) void {
             exec(self.db, script);
+            // What a script writes is not captured (`capture_action`):
+            // taken as every table, when its transaction is taken.
+            self.collected.writes = tables_all;
         }
 
         /// Test only: run a script as the framework, allowed to touch its
@@ -674,6 +978,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         }
 
         pub fn begin(self: *Storage) void {
+            self.writes_outside_transaction_mark();
             exec(self.db, "BEGIN;");
         }
 
@@ -681,7 +986,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// rests on it: an entry that is in the log while its
         /// transaction is not in the database must be the last thing
         /// that process logged (`wal.zig`, "What recovery rests on").
+        /// The tables the transaction wrote are marked after the COMMIT
+        /// returned, so only once they are in the database.
         pub fn commit(self: *Storage) void {
+            assert(self.in_transaction());
+            const written = self.tables_written_take();
             if (builtin.is_test and self.test_die_at_commit) {
                 self.test_die_at_commit = false;
                 self.test_died = true;
@@ -689,6 +998,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 return;
             }
             exec(self.db, "COMMIT;");
+            assert(!self.in_transaction());
+            if (written != 0) self.commits.commit(written);
         }
 
         /// A transaction is open on this connection.
@@ -837,6 +1148,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         }
 
         fn log_table_exists(self: *Storage) bool {
+            framework_statement_begin();
+            defer framework_statement_end();
+
             var stmt: ?*c.sqlite3_stmt = null;
             const rc = c.sqlite3_prepare_v2(self.db, log_table_exists_sql, -1, &stmt, null);
             if (rc != c.SQLITE_OK) @panic("storage: cannot read sqlite_master");
@@ -867,24 +1181,36 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return std.mem.bytesToValue(u128, bytes[0..16]);
         }
 
+        /// Nothing of the transaction is in the database: no table it
+        /// wrote is marked.
         pub fn rollback(self: *Storage) void {
+            assert(self.in_transaction());
             exec(self.db, "ROLLBACK;");
+            _ = self.tables_written_take();
+        }
+
+        /// Finalize every statement of both caches, and forget their
+        /// sets: each is prepared again at its next use.
+        fn statements_finalize(self: *Storage) void {
+            for (&self.stmt_cache, &self.stmt_sets) |*slot, *sets| {
+                if (slot.*) |cached| {
+                    _ = c.sqlite3_finalize(cached);
+                    slot.* = null;
+                }
+                sets.* = .{};
+            }
+            for (&self.raw_cache_stmts, &self.raw_cache_sets) |*slot, *sets| {
+                if (slot.*) |cached| {
+                    _ = c.sqlite3_finalize(cached);
+                    slot.* = null;
+                }
+                sets.* = .{};
+            }
         }
 
         pub fn deinit(self: *Storage) void {
-            // Finalize cached statements from the typed API.
-            for (&self.stmt_cache) |*slot| {
-                if (slot.*) |cached| {
-                    _ = c.sqlite3_finalize(cached);
-                    slot.* = null;
-                }
-            }
-            for (&self.raw_cache_stmts) |*slot| {
-                if (slot.*) |cached| {
-                    _ = c.sqlite3_finalize(cached);
-                    slot.* = null;
-                }
-            }
+            self.statements_finalize();
+            _ = c.sqlite3_finalize(self.data_version_stmt);
             if (self.log_marker_stmt) |stmt| {
                 _ = c.sqlite3_finalize(stmt);
                 self.log_marker_stmt = null;
@@ -926,6 +1252,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             args: anytype,
         ) ?T {
             const stmt = self.prepare_and_bind(sql_str, args);
+            defer self.run_end();
+
             assert(c.sqlite3_stmt_readonly(stmt) != 0);
 
             if (step_result(stmt) != .row) return null;
@@ -960,6 +1288,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 }
             }
             const stmt = self.prepare_and_bind(sql_str, args);
+            defer self.run_end();
+
             assert(c.sqlite3_stmt_readonly(stmt) != 0);
 
             var result = BoundedListType(T, max){};
@@ -984,6 +1314,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// step error (busy/constraint). Prepare failure is an assert.
         pub fn execute(self: *Storage, comptime sql_str: [*:0]const u8, args: anytype) bool {
             const stmt = self.prepare_and_bind(sql_str, args);
+            defer self.run_end();
+
             assert(c.sqlite3_stmt_readonly(stmt) == 0);
             return step_result(stmt) == .done;
         }
@@ -1027,15 +1359,16 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             mode: proto.QueryMode,
             out_buf: []u8,
         ) ?[]const u8 {
-            // Try cached prepared statement (keyed by pointer identity).
-            const cached = self.raw_cache_get(sql);
-            const real_stmt = if (cached) |stmt| blk: {
+            // Try cached prepared statement (keyed by the SQL's text).
+            const slot = sql_hash(sql);
+            const real_stmt = if (self.raw_cache_get(slot, sql)) |stmt| blk: {
                 _ = c.sqlite3_reset(stmt);
                 _ = c.sqlite3_clear_bindings(stmt);
                 break :blk stmt;
             } else blk: {
-                const stmt = self.prepare_raw(sql) orelse return null;
-                self.raw_cache_put(sql, stmt);
+                var sets: TableSets = .{};
+                const stmt = self.prepare_raw(sql, &sets) orelse return null;
+                self.raw_cache_put(slot, stmt, sets);
                 break :blk stmt;
             };
             // Don't finalize — cached for reuse.
@@ -1048,6 +1381,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             }
 
             if (!bind_raw_params(real_stmt, params_buf, params_count)) return null;
+            self.run_begin(&self.raw_cache_sets[slot]);
+            defer self.run_end();
 
             var columns: [proto.columns_max]proto.Column = undefined;
             const col_count = query_raw_columns(real_stmt, &columns) orelse return null;
@@ -1213,7 +1548,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             params_buf: []const u8,
             params_count: u8,
         ) bool {
-            const real_stmt = self.prepare_raw(sql) orelse return false;
+            var sets: TableSets = .{};
+            const real_stmt = self.prepare_raw(sql, &sets) orelse return false;
             defer _ = c.sqlite3_finalize(real_stmt);
 
             // Belt-and-suspenders: scanner validates write-only at build time.
@@ -1223,6 +1559,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             }
 
             if (!bind_raw_params(real_stmt, params_buf, params_count)) return false;
+            self.run_begin(&sets);
+            defer self.run_end();
+
             return step_result(real_stmt) == .done;
         }
 
@@ -1233,13 +1572,13 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// Its length is asserted, not checked: every caller is behind a
         /// check of it (`protocol.sql_max` says where). What is in the
         /// text is the sidecar's, so it is checked, never asserted.
-        fn prepare_raw(self: *Storage, sql: []const u8) ?*c.sqlite3_stmt {
+        fn prepare_raw(self: *Storage, sql: []const u8, sets: *TableSets) ?*c.sqlite3_stmt {
             assert(sql.len > 0);
             assert(sql.len <= proto.sql_max);
             var stmt: ?*c.sqlite3_stmt = null;
             // Pair: the framework's own statements never come this way.
             assert(!framework_statement);
-            const rc = c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null);
+            const rc = self.prepare_captured(sql.ptr, @intCast(sql.len), &stmt, sets);
             if (rc != c.SQLITE_OK) {
                 if (stmt) |s| _ = c.sqlite3_finalize(s);
                 if (rc == c.SQLITE_AUTH) {
@@ -1278,8 +1617,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
         /// The cached statement that was prepared from exactly this
         /// text, or null.
-        fn raw_cache_get(self: *Storage, sql: []const u8) ?*c.sqlite3_stmt {
-            const slot = sql_hash(sql);
+        fn raw_cache_get(self: *Storage, slot: usize, sql: []const u8) ?*c.sqlite3_stmt {
+            assert(slot < raw_stmt_cache_size);
             const stmt = self.raw_cache_stmts[slot] orelse return null;
             if (self.raw_cache_lens[slot] != sql.len) return null;
             const prepared_from: [*:0]const u8 = c.sqlite3_sql(stmt) orelse return null;
@@ -1287,12 +1626,18 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return stmt;
         }
 
-        /// `stmt` was prepared from `sql`. Whatever held the slot is
+        /// `stmt` was prepared from SQL of this slot (`sql_hash`), and
+        /// reads and writes `sets`. Whatever held the slot is
         /// finalized. A text SQLite did not take whole (it prepares
         /// the first statement of several) is never found again, and
         /// is prepared each time: slower, not wrong.
-        fn raw_cache_put(self: *Storage, sql: []const u8, stmt: *c.sqlite3_stmt) void {
-            const slot = sql_hash(sql);
+        fn raw_cache_put(
+            self: *Storage,
+            slot: usize,
+            stmt: *c.sqlite3_stmt,
+            sets: TableSets,
+        ) void {
+            assert(slot < raw_stmt_cache_size);
             if (self.raw_cache_stmts[slot]) |old| {
                 assert(old != stmt);
                 _ = c.sqlite3_finalize(old);
@@ -1300,6 +1645,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             const prepared_from: [*:0]const u8 = c.sqlite3_sql(stmt) orelse "";
             self.raw_cache_stmts[slot] = stmt;
             self.raw_cache_lens[slot] = @intCast(std.mem.len(prepared_from));
+            self.raw_cache_sets[slot] = sets;
         }
 
         /// The parameters the statement's SQL names, or null, with a
@@ -1417,6 +1763,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// Measured impact: 37,099 → 54,960 req/s (+48%) at 128 connections.
         /// sqlite3_prepare_v2 was 22% of CPU (parsing the same SQL on every
         /// request). Caching eliminates this — reset+bind is ~100x cheaper.
+        ///
+        /// The statement's run begins here (`run_begin`); the caller
+        /// ends it after its last step (`run_end`).
         fn prepare_and_bind(
             self: *Storage,
             comptime sql_str: [*:0]const u8,
@@ -1446,12 +1795,16 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             } else blk: {
                 // First call — prepare and cache.
                 var stmt: ?*c.sqlite3_stmt = null;
-                const rc = c.sqlite3_prepare_v2(self.db, sql_str, -1, &stmt, null);
+                const rc = self.prepare_captured(sql_str, -1, &stmt, &self.stmt_sets[slot]);
                 // prepare failed — schema/code mismatch, or SQL naming a
                 // table reserved for the framework (`authorize`), which
                 // the build refuses first (`annotation_scanner`).
                 assert(rc == c.SQLITE_OK);
                 const s = stmt.?;
+                // Pair: what SQLite says of the statement, and what it
+                // told the authorizer. The SQL is the framework's
+                // caller's own, trusted.
+                if (c.sqlite3_stmt_readonly(s) != 0) assert(self.stmt_sets[slot].writes == 0);
                 // Pair assertion: SQL placeholder count must match args tuple length.
                 const sql_param_count: usize = @intCast(c.sqlite3_bind_parameter_count(s));
                 const args_count = @typeInfo(@TypeOf(args)).@"struct".fields.len;
@@ -1460,6 +1813,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 break :blk s;
             };
 
+            // The caller steps it, then ends the run (`run_end`).
+            self.run_begin(&self.stmt_sets[slot]);
             bind_params(real_stmt, args);
             return real_stmt;
         }
@@ -1750,6 +2105,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         }
 
         fn exec(db: *c.sqlite3, stmt_sql: [*:0]const u8) void {
+            assert(capture == null);
             const rc = c.sqlite3_exec(db, stmt_sql, null, null, null);
             if (rc != c.SQLITE_OK) {
                 // A project's schema that names a table reserved for the
@@ -2940,7 +3296,7 @@ test "authorizer: a project's SQL cannot reach the framework's table, nor its fi
         try mark.expect_hit();
         // A statement refused is not cached: the next asking is refused
         // again, and never answered by a statement prepared before.
-        try std.testing.expect(s.raw_cache_get(sql) == null);
+        try std.testing.expect(s.raw_cache_get(SqliteStorageType(null).sql_hash(sql), sql) == null);
     }
     try std.testing.expectEqual(identity, try test_identity(&s));
 
@@ -2987,4 +3343,352 @@ test "authorizer: a view or a trigger of the project's that reaches the table is
     try std.testing.expect(!s.execute_raw("INSERT INTO things VALUES (1);", &.{}, 0));
     try through_trigger.expect_hit();
     try std.testing.expectEqual(identity, try test_identity(&s));
+}
+
+// =====================================================================
+// The tables a statement reads and writes, and when each was written
+// =====================================================================
+
+/// The tables one statement read and wrote, as running it collected
+/// them. A write runs in a transaction that is rolled back: nothing of
+/// it stays, and nothing is marked written.
+fn test_tables(s: anytype, sql: []const u8) TableSets {
+    var out_buf: [4096]u8 = undefined;
+    s.collected = .{};
+    if (s.query_raw(sql, &.{}, 0, .query_all, &out_buf) != null) {
+        assert(s.collected.writes == 0);
+        return s.collected;
+    }
+    const counter = s.commits.counter;
+    s.begin();
+    s.collected = .{};
+    assert(s.execute_raw(sql, &.{}, 0));
+    const sets = s.collected;
+    s.rollback();
+    assert(s.commits.counter == counter);
+    return sets;
+}
+
+/// A database of the test's own tables, made by a script; what the
+/// script did to the schema is taken (`changes_check`) before the test
+/// begins.
+fn test_storage(script: [*:0]const u8) !SqliteStorageType(null) {
+    var s = try SqliteStorageType(null).init(":memory:");
+    s.script_execute(script);
+    s.changes_check();
+    return s;
+}
+
+test "tables: numbered by name as first seen, 63 names, then one bit shared" {
+    var names: TableNames = .{};
+    try std.testing.expectEqual(@as(TableSet, 1 << 0), names.bit("products"));
+    try std.testing.expectEqual(@as(TableSet, 1 << 1), names.bit("orders"));
+    // One name in any case of its letters, as SQLite has it.
+    try std.testing.expectEqual(@as(TableSet, 1 << 0), names.bit("PRODUCTS"));
+    // A name over the limit never gets a number, even with numbers left.
+    try std.testing.expectEqual(table_overflow, names.bit("n" ** (table_name_max + 1)));
+    try std.testing.expectEqual(@as(u8, 2), names.count);
+    try std.testing.expectEqual(@as(TableSet, 1 << 2), names.bit("n" ** table_name_max));
+
+    var name_buf: [16]u8 = undefined;
+    for (3..80) |number| {
+        const name = try std.fmt.bufPrint(&name_buf, "table_{d}", .{number});
+        const expected: TableSet = if (number < tables_numbered_max)
+            @as(TableSet, 1) << @intCast(number)
+        else
+            table_overflow;
+        try std.testing.expectEqual(expected, names.bit(name));
+    }
+    try std.testing.expectEqual(@as(u8, tables_numbered_max), names.count);
+    // Every number is taken: a name seen before keeps its own.
+    try std.testing.expectEqual(@as(TableSet, 1 << 1), names.bit("Orders"));
+    try std.testing.expectEqual(@as(TableSet, 1 << 62), names.bit("table_62"));
+    try std.testing.expectEqual(table_overflow, names.bit("table_63"));
+}
+
+test "tables: a join reads both tables; a read of no column reads its table" {
+    var s = try test_storage(
+        \\CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT);
+        \\CREATE TABLE orders (id INTEGER PRIMARY KEY, product INTEGER);
+        \\CREATE TABLE others (id INTEGER);
+        \\INSERT INTO products VALUES (1, 'a');
+        \\INSERT INTO orders VALUES (1, 1);
+    );
+    defer s.deinit();
+
+    const join = test_tables(&s, "SELECT p.name FROM orders o " ++
+        "JOIN products p ON p.id = o.product;");
+    const products = s.table_names.bit("products");
+    const orders = s.table_names.bit("orders");
+    try std.testing.expectEqual(products | orders, join.reads);
+    try std.testing.expectEqual(@as(TableSet, 0), join.writes);
+
+    try std.testing.expectEqual(orders, test_tables(&s, "SELECT count(*) FROM orders;").reads);
+    const exists = test_tables(&s, "SELECT EXISTS (SELECT 1 FROM products) AS e;");
+    try std.testing.expectEqual(products, exists.reads);
+
+    // A write writes its table, and reads what it reads.
+    const update = test_tables(&s, "UPDATE products SET name = 'b' " ++
+        "WHERE id = (SELECT product FROM orders LIMIT 1);");
+    try std.testing.expectEqual(products, update.writes);
+    try std.testing.expectEqual(products | orders, update.reads);
+    const others = test_tables(&s, "INSERT INTO others VALUES (1);");
+    try std.testing.expectEqual(s.table_names.bit("others"), others.writes);
+
+    // The typed statements are captured as the raw ones are.
+    s.collected = .{};
+    const Count = struct { n: i64 };
+    const count = s.query(Count, "SELECT count(*) AS n FROM orders " ++
+        "JOIN products ON products.id = orders.product;", .{});
+    try std.testing.expectEqual(@as(i64, 1), count.?.n);
+    try std.testing.expectEqual(products | orders, s.collected.reads);
+}
+
+test "tables: a view reads the tables beneath it" {
+    var s = try test_storage(
+        \\CREATE TABLE a (x INTEGER);
+        \\CREATE TABLE b (y INTEGER);
+        \\CREATE TABLE c (z INTEGER);
+        \\CREATE VIEW v AS SELECT x FROM a JOIN b ON a.x = b.y;
+    );
+    defer s.deinit();
+
+    const count = test_tables(&s, "SELECT count(*) FROM v;");
+    const beneath = s.table_names.bit("a") | s.table_names.bit("b");
+    try std.testing.expectEqual(beneath, count.reads);
+    try std.testing.expectEqual(@as(TableSet, 0), count.reads & s.table_names.bit("c"));
+    // A column of the view is a read of the view's name as well: it
+    // takes a number, which no write marks but a write to every table.
+    const column = test_tables(&s, "SELECT x FROM v;");
+    try std.testing.expectEqual(beneath | s.table_names.bit("v"), column.reads);
+}
+
+test "tables: a trigger's writes are its statement's" {
+    var s = try test_storage(
+        \\CREATE TABLE items (id INTEGER);
+        \\CREATE TABLE audit (id INTEGER);
+        \\CREATE TABLE totals (n INTEGER);
+        \\CREATE TRIGGER audited AFTER INSERT ON items BEGIN
+        \\    INSERT INTO audit VALUES (new.id);
+        \\    UPDATE totals SET n = n + 1;
+        \\END;
+    );
+    defer s.deinit();
+
+    const sets = test_tables(&s, "INSERT INTO items VALUES (1);");
+    const expected = s.table_names.bit("items") | s.table_names.bit("audit") |
+        s.table_names.bit("totals");
+    try std.testing.expectEqual(expected, sets.writes);
+}
+
+test "tables: ON DELETE CASCADE writes the child table" {
+    var s = try test_storage(
+        \\PRAGMA foreign_keys = ON;
+        \\CREATE TABLE parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE child (id INTEGER, parent INTEGER
+        \\    REFERENCES parent (id) ON DELETE CASCADE);
+        \\INSERT INTO parent VALUES (1);
+        \\INSERT INTO child VALUES (1, 1);
+    );
+    defer s.deinit();
+
+    s.begin();
+    s.collected = .{};
+    try std.testing.expect(s.execute_raw("DELETE FROM parent WHERE id = 1;", &.{}, 0));
+    const child = s.table_names.bit("child");
+    try std.testing.expectEqual(s.table_names.bit("parent") | child, s.collected.writes);
+    s.commit();
+    // The cascade ran, and its table is marked with the commit.
+    try std.testing.expectEqual(@as(i64, 0), test_count(&s, "SELECT count(*) FROM child"));
+    try std.testing.expectEqual(s.commits.counter, s.commits.written_at[@ctz(child)]);
+}
+
+test "tables: a statement SQLite prepares again after a schema change is captured again" {
+    var s = try test_storage(
+        \\CREATE TABLE a (x INTEGER);
+        \\CREATE TABLE b (y INTEGER);
+        \\CREATE VIEW v AS SELECT x AS z FROM a;
+        \\INSERT INTO a VALUES (1);
+        \\INSERT INTO b VALUES (2);
+    );
+    defer s.deinit();
+
+    const Row = struct { z: i64 };
+    const sql = "SELECT z FROM v;";
+    const raw_slot = SqliteStorageType(null).sql_hash(sql);
+    const typed_slot = comptime stmt_cache_slot(sql);
+
+    try std.testing.expectEqual(@as(i64, 1), s.query(Row, sql, .{}).?.z);
+    const a = s.table_names.bit("a");
+    const b = s.table_names.bit("b");
+    const view = s.table_names.bit("v");
+    try std.testing.expectEqual(a | view, test_tables(&s, sql).reads);
+
+    // The server's own statements change the view.
+    try std.testing.expect(s.execute_raw("DROP VIEW v;", &.{}, 0));
+    try std.testing.expect(s.execute_raw("CREATE VIEW v AS SELECT y AS z FROM b;", &.{}, 0));
+
+    // Both cached statements run again: SQLite prepares each anew in
+    // its step, and what it reads then is joined to its sets. The
+    // table it no longer reads stays: more is sent, never less.
+    try std.testing.expectEqual(a | b | view, test_tables(&s, sql).reads);
+    s.collected = .{};
+    try std.testing.expectEqual(@as(i64, 2), s.query(Row, sql, .{}).?.z);
+    try std.testing.expectEqual(a | b | view, s.collected.reads);
+    const reprepare = c.SQLITE_STMTSTATUS_REPREPARE;
+    const raw_stmt = s.raw_cache_stmts[raw_slot].?;
+    const typed_stmt = s.stmt_cache[typed_slot].?;
+    try std.testing.expectEqual(1, c.sqlite3_stmt_status(raw_stmt, reprepare, 0));
+    try std.testing.expectEqual(1, c.sqlite3_stmt_status(typed_stmt, reprepare, 0));
+}
+
+test "tables: a statement SQLite prepares again at every run keeps its sets" {
+    // A value bound to LIMIT may change the plan: SQLite prepares the
+    // statement again at each run that binds it, with no schema change.
+    var s = try test_storage(
+        \\CREATE TABLE a (x INTEGER);
+        \\CREATE TABLE b (y INTEGER);
+        \\INSERT INTO a VALUES (1);
+    );
+    defer s.deinit();
+
+    const Row = struct { x: i64 };
+    const sql = "SELECT x FROM a ORDER BY x LIMIT ?1;";
+    const a = s.table_names.bit("a");
+    for (1..4) |run| {
+        s.collected = .{};
+        try std.testing.expectEqual(@as(i64, 1), s.query(Row, sql, .{@as(u32, 1)}).?.x);
+        try std.testing.expectEqual(a, s.collected.reads);
+        const stmt = s.stmt_cache[comptime stmt_cache_slot(sql)].?;
+        const reprepares = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
+        try std.testing.expectEqual(@as(c_int, @intCast(run)), reprepares);
+    }
+    try std.testing.expectEqual(@as(TableSet, 0), s.collected.writes);
+}
+
+test "tables: the 64th table and later share the last bit" {
+    var script_buf: [4096]u8 = undefined;
+    var script = std.io.fixedBufferStream(&script_buf);
+    for (0..70) |number| try script.writer().print("CREATE TABLE t{d} (x INTEGER);", .{number});
+    try script.writer().writeByte(0);
+    var s = try test_storage(script_buf[0 .. script.pos - 1 :0]);
+    defer s.deinit();
+
+    var sql_buf: [64]u8 = undefined;
+    for (0..70) |number| {
+        const sql = try std.fmt.bufPrint(&sql_buf, "SELECT count(*) FROM t{d};", .{number});
+        const expected: TableSet = if (number < tables_numbered_max)
+            @as(TableSet, 1) << @intCast(number)
+        else
+            table_overflow;
+        try std.testing.expectEqual(expected, test_tables(&s, sql).reads);
+    }
+
+    // A write to any of them is a write to each: more is sent, not less.
+    s.begin();
+    try std.testing.expect(s.execute_raw("INSERT INTO t69 VALUES (1);", &.{}, 0));
+    try std.testing.expectEqual(table_overflow, s.collected.writes);
+    s.commit();
+    try std.testing.expectEqual(s.commits.counter, s.commits.written_at[63]);
+    try std.testing.expect(s.commits.written_at[62] < s.commits.counter);
+}
+
+test "commits: marked after COMMIT only; a rollback, or a death at COMMIT, marks nothing" {
+    var s = try test_storage(
+        \\CREATE TABLE a (x INTEGER);
+        \\CREATE TABLE b (y INTEGER);
+    );
+    defer s.deinit();
+
+    _ = test_tables(&s, "SELECT x FROM a JOIN b ON a.x = b.y;");
+    const a = @ctz(s.table_names.bit("a"));
+    const b = @ctz(s.table_names.bit("b"));
+    const start = s.commits;
+
+    s.begin();
+    try std.testing.expect(s.execute_raw("INSERT INTO a VALUES (1);", &.{}, 0));
+    s.rollback();
+    s.begin();
+    try std.testing.expect(s.execute_raw("INSERT INTO a VALUES (1);", &.{}, 0));
+    s.test_die_at_commit = true;
+    s.commit();
+    try std.testing.expect(s.test_died);
+    // A transaction that wrote nothing marks nothing.
+    s.begin();
+    try std.testing.expectEqual(@as(i64, 0), test_count(&s, "SELECT count(*) FROM a"));
+    s.commit();
+    s.changes_check();
+    try std.testing.expectEqual(start, s.commits);
+
+    s.begin();
+    try std.testing.expect(s.execute_raw("INSERT INTO a VALUES (1);", &.{}, 0));
+    try std.testing.expect(s.execute_raw("INSERT INTO b VALUES (1);", &.{}, 0));
+    // Not before the COMMIT.
+    try std.testing.expectEqual(start, s.commits);
+    s.commit();
+    try std.testing.expectEqual(start.counter + 1, s.commits.counter);
+    try std.testing.expectEqual(start.counter + 1, s.commits.written_at[a]);
+    try std.testing.expectEqual(start.counter + 1, s.commits.written_at[b]);
+
+    // A write outside a transaction commits as it runs: marked at the
+    // next transaction's beginning, or at the tick.
+    try std.testing.expect(s.execute_raw("INSERT INTO b VALUES (2);", &.{}, 0));
+    s.changes_check();
+    try std.testing.expectEqual(start.counter + 2, s.commits.counter);
+    try std.testing.expectEqual(start.counter + 1, s.commits.written_at[a]);
+    try std.testing.expectEqual(start.counter + 2, s.commits.written_at[b]);
+    try std.testing.expect(s.execute_raw("INSERT INTO a VALUES (2);", &.{}, 0));
+    s.begin();
+    s.rollback();
+    try std.testing.expectEqual(start.counter + 3, s.commits.written_at[a]);
+}
+
+test "commits: data_version marks every table when another connection commits" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&file_buf, "{s}/versions.db", .{dir_path});
+
+    var s = try SqliteStorageType(null).init(path);
+    defer s.deinit();
+
+    s.script_execute("CREATE TABLE a (x INTEGER); CREATE TABLE b (y INTEGER);");
+    s.changes_check();
+    _ = test_tables(&s, "SELECT x FROM a JOIN b ON a.x = b.y;");
+    const a = @ctz(s.table_names.bit("a"));
+    const b = @ctz(s.table_names.bit("b"));
+    const counter = s.commits.counter;
+
+    // The server's own commit marks its own table, and leaves
+    // data_version as it was.
+    s.begin();
+    try std.testing.expect(s.execute_raw("INSERT INTO a VALUES (1);", &.{}, 0));
+    s.commit();
+    const version = s.data_version;
+    s.changes_check();
+    try std.testing.expectEqual(version, s.data_version);
+    try std.testing.expectEqual(counter + 1, s.commits.counter);
+    try std.testing.expectEqual(counter, s.commits.written_at[b]);
+
+    // Another connection's (the `sqlite3` tool's): every table.
+    var other: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &other));
+    try std.testing.expectEqual(
+        c.SQLITE_OK,
+        c.sqlite3_exec(other.?, "INSERT INTO b VALUES (2);", null, null, null),
+    );
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_close(other.?));
+    s.changes_check();
+    try std.testing.expect(s.data_version != version);
+    try std.testing.expectEqual(counter + 2, s.commits.counter);
+    try std.testing.expectEqual(counter + 2, s.commits.written_at[a]);
+    try std.testing.expectEqual(counter + 2, s.commits.written_at[b]);
+    try std.testing.expectEqual(counter + 2, s.commits.written_at[63]);
+
+    // Once.
+    s.changes_check();
+    try std.testing.expectEqual(counter + 2, s.commits.counter);
 }
