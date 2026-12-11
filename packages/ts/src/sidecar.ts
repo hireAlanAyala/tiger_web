@@ -119,6 +119,23 @@ export function cronModulesCheck(
   }
 }
 
+/** Refuse a route that names a worker: a worker's handle completes the
+ *  worker, given its result, and no request runs it. The build refuses
+ *  a [route] on a worker; this is its check for a route table from any
+ *  other road. The server refuses a route result that names one as a
+ *  protocol violation (`parse_route_result`, sidecar_answer.zig). */
+export function workerRoutesCheck(
+  workers: Record<string, unknown>,
+  routeTable: Array<{ operation: string }>,
+): void {
+  for (const entry of routeTable) {
+    if (Object.hasOwn(workers, entry.operation)) {
+      throw new Error(`${entry.operation}: a route names it, and a worker's handle runs ` +
+        "only when its worker has ended, never for a request");
+    }
+  }
+}
+
 /** Start the sidecar. Connects to SHM, sends READY, starts polling. */
 export function createSidecar(shmName: string, socketPath: string, registry: SidecarRegistry): void {
 
@@ -156,6 +173,7 @@ for (const [operation, mod] of Object.entries(modules)) {
 // road refuses it here, before it serves a request.
 const crons: Record<string, number> = registry.crons ?? {};
 cronModulesCheck(crons, modules, routeTable);
+workerRoutesCheck(registry.workerFunctions ?? {}, routeTable);
 
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();

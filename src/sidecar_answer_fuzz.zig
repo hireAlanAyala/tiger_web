@@ -1085,7 +1085,9 @@ fn handle_render_answer(env: *Env, call: Call) void {
     if (env.request.route_follows) route_follows_check(env, seen);
     env.request.route_follows = false;
     const operation: App.Operation = @enumFromInt(seen.operation);
-    assert(!operation.is_worker() or env.request.expect == .either_route);
+    // A route result that names a worker's operation is refused, from
+    // any bytes: no request's CALL names one.
+    assert(!operation.is_worker());
 
     const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
     var answered: Answered = .{ .verdict = .refuse, .operation = seen.operation };
@@ -2518,6 +2520,8 @@ fn route_field_mutate(
             std.mem.writeInt(u16, buf[0..2], value, .big);
             const operation = std.meta.intToEnum(App.Operation, value) catch return .refuse;
             if (operation == .root) return .refuse;
+            // No request runs a worker's completion handler.
+            if (operation.is_worker()) return .refuse;
             return if (route_operation(value)) .accept else .either;
         },
         .body_len => {

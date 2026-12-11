@@ -36,12 +36,17 @@
    - **A worker the server gave up on can still write into its slot**
      in the window between its check and its write. Closing it needs
      the server to wait for the sidecar before it reuses a slot.
-   - [ ] **A sidecar's route result may name a worker** (found
+   - [x] **A sidecar's route result may name a worker** (found
      2026-12-10, while refusing one that names a cron). Two-trip
      routing (`parse_route_result`, `sidecar_answer.zig`) refuses the
      root and a cron, not a worker's operation; the SDK never names one,
      but the server does not check it. The request would run a
-     completion handler with no worker behind it.
+     completion handler with no worker behind it. Fixed (2026-12-10):
+     refused as a protocol violation, with a warning naming the
+     operation; the SDK refuses at load a route table that names a
+     worker (`workerRoutesCheck`, as `cronModulesCheck` for a cron).
+     Held by a simulation test (`sim_sidecar_round_trips.zig`), the
+     SDK's limits test and the sidecar answer fuzzer's oracle.
    - **The scanner proves a completion handler reads
      `ctx.worker_failed`,** not that it branches on it.
    - [ ] **A worker past its timeout is not told** (found 2026-12-10,

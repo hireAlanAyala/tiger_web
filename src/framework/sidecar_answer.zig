@@ -566,6 +566,16 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // A cron has no request: no route of the SDK's names one
             // (`cronModulesCheck` in sidecar.ts).
             if (App.is_cron(op)) return .violation;
+            // A worker's handle completes the worker, given its result:
+            // no request runs it. The build refuses a route on one, and
+            // the SDK a route table that names one (`workerRoutesCheck`
+            // in sidecar.ts).
+            if (op.is_worker()) {
+                log.mark.warn("route_prefetch: route result names .{s}, a worker's operation", .{
+                    @tagName(op),
+                });
+                return .violation;
+            }
 
             slot.operation = op;
             var msg = std.mem.zeroes(App.Message);

@@ -215,6 +215,11 @@ const SimSidecar = struct {
     /// these bytes as the body `route` built, in place of the request's.
     route_body: ?[]const u8,
 
+    /// When set, a route_prefetch RESULT names this operation in place
+    /// of the one its path picks. No correct sidecar names a worker's
+    /// or a cron's.
+    route_operation: ?App.Operation,
+
     /// The body of the last handle_render CALL for a request: a slice
     /// of the CALL in its SHM slot, good until the slot carries another
     /// CALL.
@@ -386,6 +391,7 @@ const SimSidecar = struct {
             .route_declarations = null,
             .route_search = false,
             .route_body = null,
+            .route_operation = null,
             .body_seen = null,
             .row_sets_seen = null,
             .rows_seen = null,
@@ -648,6 +654,10 @@ const SimSidecar = struct {
                 self.route_body orelse body,
                 self.route_search,
             );
+            if (self.route_operation) |operation| {
+                const value = @intFromEnum(operation);
+                std.mem.writeInt(protocol.OperationValue, data_buf[0..2], value, .big);
+            }
             if (self.route_declarations) |declarations| {
                 // In place of the two zero counts `build_route_result`
                 // ends with.

@@ -754,6 +754,25 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     named === "load_cron: a route names it, and a cron has no request", named);
 }
 
+// A route that names a worker is refused when the sidecar loads it: no
+// request runs a worker's handle.
+{
+  let named = "";
+  try {
+    createSidecar(`${shmName}-never`, "", {
+      ...registry,
+      modules: { load_worker: { handle: () => "ok", render: () => "" } }, crons: {},
+      workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
+      routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
+    });
+  } catch (e: any) {
+    named = String(e?.message ?? e);
+  }
+  check("a worker a route names is refused at load",
+    named === "load_worker: a route names it, and a worker's handle runs only when its " +
+      "worker has ended, never for a request", named);
+}
+
 // A function written `async` is refused when the sidecar loads it,
 // before it serves a request.
 for (const phase of ["route", "prefetch", "handle", "render"]) {

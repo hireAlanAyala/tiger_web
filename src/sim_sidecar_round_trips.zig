@@ -671,6 +671,38 @@ test "body limits: a two-trip route body of body_max is served, one more is refu
     try std.testing.expect(h.server.sidecar_any_ready());
 }
 
+test "2-RT: a route result that names a worker's operation is a violation" {
+    // Taken, it would run the worker's completion handler for a
+    // request, with no worker behind it.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const worker_operation = sidecar_harness.worker_operation;
+    comptime assert(worker_operation.is_worker());
+    h.sidecar.route_operation = worker_operation;
+    const mark = marks.check("route_prefetch: route result names .{s}, a worker's operation");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try resp.expect_failure(.failed);
+    // The route_prefetch CALL only: no handle_render followed it.
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    try std.testing.expect(!h.server.sidecar_any_ready());
+
+    h.sidecar.route_operation = null;
+    h.sidecar_replace_closed();
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try next.expect_ok();
+}
+
 test "2-RT: a declared parameter that runs past the RESULT is refused" {
     // Its length says more bytes than the RESULT holds. Read as given,
     // the parameters ran past the end of the declarations.

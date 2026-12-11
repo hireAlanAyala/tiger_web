@@ -2315,9 +2315,10 @@ pub fn function_body(content: []const u8, start_line: u32) []const u8 {
 /// One pass over text, for every handler language, so it has limits: a
 /// generic parameter list with a brace in it before the parameters, or
 /// a Zig return type written out as a struct, is read as the body, as
-/// every signature brace was before. What follows from a misread is a
-/// build error that names the handler (a check finds nothing where it
-/// requires something), not a check that passes.
+/// every signature brace was before. What follows from a misread is
+/// mostly a build error that names the handler (a check finds nothing
+/// where it requires something). Not for a handle's statuses: read from
+/// the type, a handle returns only `ok`, and its render is not checked.
 fn function_body_open(content: []const u8, start: usize) ?usize {
     assert(start <= content.len);
     var pos = start;
