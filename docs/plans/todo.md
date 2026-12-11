@@ -472,6 +472,18 @@ rest is deferred, each with why and what would start it.
 
 ### Deferred until after the MVP
 
+- [ ] **Live updates: a live operation with a Zig handler** (step 5 of
+  `docs/plans/live-updates.md`, 2026-12-11). The build refuses one
+  (`src/app.zig`, after `is_live`): a stream's first render is answered
+  where a sidecar's page is (`stream_first_render_end` in
+  `server.zig`), and a re-render is dispatched as a sidecar's request.
+  A Zig handler's page is rendered elsewhere (`commit_render`), into a
+  scratch buffer for a Datastar request, and no project has a live
+  one: the Zig shop holds only what its tests use, and the MVP is the
+  TypeScript SDK. To lift it: the same branch in `commit_render` (a
+  page that fits a stream, no session change, `first_render_end`), the
+  reads of `commit_prefetch` collected (`slot_reads_begin`,
+  `slot_reads_end`), a native re-render, and a simulation test of each.
 - [ ] **Worker dispatches as a table in SQLite** (both reviews; reopens
   a decision rejected twice, `decision-wal-dispatch-crash.md`, "Why
   not a SQLite table?"; the owner agreed on 2026-12-11 to reopen it

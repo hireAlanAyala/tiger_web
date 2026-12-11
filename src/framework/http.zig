@@ -85,6 +85,9 @@ pub const ParseResult = union(enum) {
         /// Whether the client wants to keep the connection alive.
         /// HTTP/1.1 defaults to true, HTTP/1.0 defaults to false.
         keep_alive: bool,
+        /// The request line says HTTP/1.0: no chunked response, so no
+        /// stream (`Server.try_dispatch`).
+        http_1_0: bool,
         /// Identity cookie value, or null if absent.
         /// Points into buf — valid only while buf is live.
         identity_cookie: ?[]const u8,
@@ -260,6 +263,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .body = body,
         .total_len = @intCast(total_len),
         .keep_alive = keep_alive,
+        .http_1_0 = is_http10,
         .identity_cookie = identity_cookie,
         .is_datastar_request = is_datastar_request,
     } };
@@ -464,6 +468,7 @@ test "HTTP/1.1 defaults to keep-alive" {
     const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == true);
+    try std.testing.expect(!result.complete.http_1_0);
 }
 
 test "HTTP/1.0 defaults to close" {
@@ -478,6 +483,7 @@ test "HTTP/1.0 with Connection: keep-alive" {
     const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == true);
+    try std.testing.expect(result.complete.http_1_0);
 }
 
 test "HTTP/1.1 with Connection: close" {

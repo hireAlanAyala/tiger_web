@@ -1546,7 +1546,7 @@ const FuzzAction = enum {
 /// (defer invariants()) to catch bugs.
 const Fuzzer = struct {
     const id_pool_max = 32;
-    const clients_max = SimIO.max_clients;
+    const clients_max = SimIO.clients_large;
 
     product_ids: [id_pool_max]u128,
     product_count: u32,

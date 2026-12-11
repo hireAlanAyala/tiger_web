@@ -35,8 +35,20 @@ pub const SimIO = struct {
         };
     };
 
-    pub const max_clients = 8;
-    const max_pending = 64;
+    /// Clients that hold any request and any response.
+    pub const clients_large = 8;
+    /// Clients of small buffers, after the large: many connections at
+    /// once that each send a short request and read little, for the
+    /// streams' places (`sim_sidecar_streams.zig`, 64 of them and more).
+    /// Small so that a harness, which holds its `SimIO` on the stack,
+    /// stays small: a large client is about 400 KiB.
+    const clients_small = 72;
+    pub const max_clients = clients_large + clients_small;
+    pub const client_small_first = clients_large;
+    const client_small_send_size = 4 * 1024;
+    const client_small_recv_size = 16 * 1024;
+    /// A completion per client for each direction, and some.
+    const max_pending = 256;
     /// The most bytes of a request a test injects at once: a server's
     /// receive buffer, for the project compiled into this binary.
     const request_size_max = http.recv_buf_size(App.request_body_max);
@@ -49,8 +61,18 @@ pub const SimIO = struct {
     pending: [max_pending]PendingOp,
     pending_count: u32,
 
-    /// Simulated client connections.
+    /// Simulated client connections. Their buffers are slices of the
+    /// two arrays below, set when a client connects: `SimIO` is at its
+    /// final address by then.
     clients: [max_clients]SimClient,
+    client_buffers_large: [clients_large]struct {
+        send: [client_buf_size]u8,
+        recv: [client_recv_size]u8,
+    },
+    client_buffers_small: [clients_small]struct {
+        send: [client_small_send_size]u8,
+        recv: [client_small_recv_size]u8,
+    },
     next_fd: fd_t,
 
     /// PRNG for deterministic behavior.
@@ -102,11 +124,11 @@ pub const SimIO = struct {
         /// accept(listen_fd) only returns connections for that socket.
         target_listen_fd: fd_t,
         // Data injected by the test, to be "received" by the server.
-        send_buf: [client_buf_size]u8,
+        send_buf: []u8,
         send_len: u32,
         send_pos: u32,
         // Data sent by the server, readable by the test.
-        recv_buf: [client_recv_size]u8,
+        recv_buf: []u8,
         recv_len: u32,
         /// The client does not read: a send to it would block, and one
         /// in flight does not complete until it reads again or goes
@@ -120,10 +142,10 @@ pub const SimIO = struct {
                 .server_closed = false,
                 .fd = 0,
                 .target_listen_fd = 1,
-                .send_buf = undefined,
+                .send_buf = &.{},
                 .send_len = 0,
                 .send_pos = 0,
-                .recv_buf = undefined,
+                .recv_buf = &.{},
                 .recv_len = 0,
                 .stalled = false,
             };
@@ -135,6 +157,8 @@ pub const SimIO = struct {
             .pending = undefined,
             .pending_count = 0,
             .clients = undefined,
+            .client_buffers_large = undefined,
+            .client_buffers_small = undefined,
             .next_fd = 100,
             .prng = PRNG.from_seed(seed),
             .accept_fault_probability = PRNG.Ratio.zero(),
@@ -175,6 +199,15 @@ pub const SimIO = struct {
     /// for that socket. No "match any" — that doesn't exist in the kernel.
     pub fn connect_client(self: *SimIO, client_index: usize, target_listen_fd: fd_t) void {
         assert(client_index < max_clients);
+        if (client_index < clients_large) {
+            const buffers = &self.client_buffers_large[client_index];
+            self.clients[client_index].send_buf = &buffers.send;
+            self.clients[client_index].recv_buf = &buffers.recv;
+        } else {
+            const buffers = &self.client_buffers_small[client_index - clients_large];
+            self.clients[client_index].send_buf = &buffers.send;
+            self.clients[client_index].recv_buf = &buffers.recv;
+        }
         self.clients[client_index].connected = true;
         self.clients[client_index].accepted = false;
         self.clients[client_index].server_closed = false;
@@ -207,7 +240,7 @@ pub const SimIO = struct {
         assert(client_index < max_clients);
         const client = &self.clients[client_index];
         assert(client.connected);
-        assert(client.send_len + data.len <= client_buf_size);
+        assert(client.send_len + data.len <= client.send_buf.len);
         stdx.copy_disjoint(.exact, u8, client.send_buf[client.send_len..][0..data.len], data);
         client.send_len += @intCast(data.len);
     }
@@ -841,7 +874,7 @@ pub const SimIO = struct {
                         const buf = completion.buffer_const.?;
                         const total: u32 = @intCast(buf.len);
                         const n = self.prng.range_inclusive(u32, 1, total);
-                        assert(client.recv_len + n <= client_recv_size);
+                        assert(client.recv_len + n <= client.recv_buf.len);
                         stdx.copy_disjoint(
                             .exact,
                             u8,

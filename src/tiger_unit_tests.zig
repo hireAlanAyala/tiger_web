@@ -79,6 +79,7 @@ comptime {
     _ = @import("framework/checksum.zig");
     _ = @import("framework/cron.zig");
     _ = @import("framework/live.zig");
+    _ = @import("framework/server_streams.zig");
 
     // NOTE: framework/stdx/* files are intentionally NOT imported
     // here. tiger_unit_tests.zig has `stdx` wired as a module (via
@@ -189,6 +190,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_round_trips.zig",
     "src/sim_sidecar_sessions.zig",
     "src/sim_sidecar_sql_values.zig",
+    "src/sim_sidecar_streams.zig",
     "src/sim_sidecar_workers.zig",
     "src/sim_io.zig",
     "src/sim_connection_streams.zig",

@@ -1,6 +1,7 @@
 //! The project of the sidecar simulation (`sim_sidecar.zig`): the
 //! TypeScript example's, as `tiger-web build` wrote it, with one
-//! operation given a native handler and one more operation made a cron.
+//! operation given a native handler, one more operation made a cron,
+//! and two reads made live.
 //!
 //! The one handler is here to dispatch a worker from Zig in a server
 //! that has a sidecar to run it, a log, and a harness that can end the
@@ -23,7 +24,23 @@ pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
-pub const live_operations = generated.live_operations;
+
+/// The live operations, for the tests of streams
+/// (`sim_sidecar_streams.zig`): two reads the example does not make live
+/// (it makes none yet), and no other test of the simulation sends.
+/// `live_operation` has the server's own queries, one trip;
+/// `live_operation_two_trips` has none here (`prefetch_specs`), so it
+/// takes two, and its queries are the ones the sidecar declares.
+pub const live_operation: Operation = .get_order;
+pub const live_operation_two_trips: Operation = .get_collection;
+pub const live_operations = live: {
+    var live = generated.live_operations;
+    for ([_]Operation{ live_operation, live_operation_two_trips }) |operation| {
+        assert(!live[@intFromEnum(operation)]);
+        live[@intFromEnum(operation)] = true;
+    }
+    break :live live;
+};
 
 /// The crons: the example's (`purge_login_codes`, every minute), and a
 /// second for the tests of two crons (`sim_sidecar_cron.zig`):
@@ -67,6 +84,8 @@ pub fn prefetch_specs(
 ) @TypeOf(generated.prefetch_specs(PrefetchSpec)) {
     var specs = generated.prefetch_specs(PrefetchSpec);
     specs[@intFromEnum(native_operation)] = null;
+    assert(specs[@intFromEnum(live_operation)] != null);
+    specs[@intFromEnum(live_operation_two_trips)] = null;
     return specs;
 }
 

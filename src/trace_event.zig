@@ -371,6 +371,13 @@ pub const EventMetric = union(enum) {
     worker_completions_by_failure: struct { outcome: CancelOutcome },
     cron_runs_by_failure: struct { outcome: CancelOutcome },
 
+    // Ours: live updates (`docs/plans/live-updates.md`, "Counted"). The
+    // streams open, a gauge set with the connection gauges
+    // (`log_metrics`); the stream requests refused for no place, counted
+    // at each refusal (`stream_refuse` in `server.zig`).
+    streams_open,
+    streams_refused,
+
     pub const slot_limits = std.enums.EnumArray(Tag, u32).init(.{
         .connections_active = 1,
         .connections_receiving = 1,
@@ -381,6 +388,8 @@ pub const EventMetric = union(enum) {
         .requests_by_failure = enum_count(CancelOutcome),
         .worker_completions_by_failure = enum_count(CancelOutcome),
         .cron_runs_by_failure = enum_count(CancelOutcome),
+        .streams_open = 1,
+        .streams_refused = 1,
     });
 
     pub const slot_bases = array: {

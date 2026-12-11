@@ -915,6 +915,19 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return written;
         }
 
+        /// The tables read since the last take, and none after it. The
+        /// server takes them before and after the statements it runs
+        /// for one slot (`server.zig`, `slot_reads_begin`,
+        /// `slot_reads_end`): statements run synchronously, so what is
+        /// taken after is exactly that slot's, and nothing of another
+        /// slot's leaks in.
+        pub fn tables_read_take(self: *Storage) TableSet {
+            assert(capture == null);
+            const read = self.collected.reads;
+            self.collected.reads = 0;
+            return read;
+        }
+
         /// Prepare a statement of the project's, recording the tables
         /// it reads and writes into `sets`, which start empty.
         fn prepare_captured(

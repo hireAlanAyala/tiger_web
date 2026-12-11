@@ -100,9 +100,9 @@ const project_schema: [:0]const u8 = @embedFile("project_schema");
 const registry_checksum = protocol.registry_checksum(App.Operation);
 
 const sidecar_client: usize = 0;
-/// The clients that send requests: every SimIO connection but the
-/// sidecar's, client `i` on connection `i + 1`.
-const clients_max: u8 = SimIO.max_clients - 1;
+/// The clients that send requests: every SimIO client of large buffers
+/// but the sidecar's, client `i` on connection `i + 1`.
+const clients_max: u8 = SimIO.clients_large - 1;
 const http_listen_fd: SimIO.fd_t = 1;
 const sidecar_listen_fd: SimIO.fd_t = 2;
 

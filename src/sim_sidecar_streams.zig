@@ -1,0 +1,566 @@
+//! Sidecar simulation tests: streams of live updates
+//! (`docs/plans/live-updates.md`), the server's side of them up to the
+//! first event: a Datastar GET to a live operation takes a place or is
+//! refused, its request is the first render, the stream is kept with
+//! heartbeats until it lives its time, its client goes away or its
+//! visitor's session changes.
+//!
+//! The live operations are the simulation's project's
+//! (`sim_sidecar_project.zig`): `live_operation`, one trip, and
+//! `live_operation_two_trips`. Every request carries a cookie signed for
+//! visitor 1 and user 1 unless a test says otherwise (`SimIO.cookie`).
+//! The streams' clients are the simulation's small clients
+//! (`SimIO.client_small_first`). The server's invariants, the streams'
+//! and the connections' with them, are checked after every tick.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const sidecar_harness = @import("sim_sidecar_harness.zig");
+const App = @import("app.zig");
+const auth = @import("framework/auth.zig");
+const constants = @import("framework/constants.zig");
+const http_response = @import("framework/http_response.zig");
+const sse = @import("framework/sse.zig");
+const marks = @import("framework/marks.zig");
+const storage = @import("framework/storage.zig");
+const Trace = @import("trace.zig");
+const SimIO = @import("sim_io.zig").SimIO;
+const test_key = @import("sim_io.zig").test_key;
+const project = @import("project");
+const TestHarness = sidecar_harness.TestHarness;
+const Server = sidecar_harness.Server;
+const Answer = sidecar_harness.Answer;
+
+const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
+
+const order_path = "/orders/aabbccdd11223344aabbccdd11220001";
+const collection_path = "/collections/aabbccdd11223344aabbccdd11220002";
+const sim_page = "<div>sim</div>";
+const client_first = SimIO.client_small_first;
+const ticks_max = TestHarness.max_wait_ticks;
+
+comptime {
+    assert(App.is_live(project.live_operation));
+    assert(App.is_live(project.live_operation_two_trips));
+    assert(!App.is_live(.list_products));
+    assert(SimIO.max_clients - client_first > constants.live_streams_max);
+}
+
+fn cookie_of(visitor: u128) SimIO.RequestCookie {
+    return .{ .signed = .{ .visitor = visitor, .user = 1 } };
+}
+
+/// The server's connection for `client`, while it has one.
+fn connection_of(h: *TestHarness, client: usize) ?*Connection {
+    const fd = h.io.clients[client].fd;
+    for (h.server.connections) |*conn| {
+        if (conn.state != .free and conn.fd == fd) return conn;
+    }
+    return null;
+}
+
+fn received(h: *TestHarness, client: usize) []const u8 {
+    const sim_client = &h.io.clients[client];
+    return sim_client.recv_buf[0..sim_client.recv_len];
+}
+
+fn client_connect(h: *TestHarness, client: usize) !void {
+    h.io.connect_client(client, TestHarness.http_listen_fd);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (h.io.clients[client].accepted) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// The stream on `client`'s connection, and its first event sent.
+fn stream_settled(h: *TestHarness, client: usize) bool {
+    const conn = connection_of(h, client) orelse return false;
+    if (conn.state != .streaming) return false;
+    return !conn.stream_sending();
+}
+
+/// Connect `client` and ask for a stream of `path`: it is open and its
+/// first event sent.
+fn stream_open(h: *TestHarness, client: usize, path: []const u8) !void {
+    try client_connect(h, client);
+    h.io.inject_get_datastar(client, path);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (stream_settled(h, client)) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Tick until `client`'s connection is closed by the server.
+fn wait_closed(h: *TestHarness, client: usize, comptime with_sidecar: bool) !void {
+    for (0..ticks_max) |_| {
+        if (with_sidecar) h.tick_all() else h.tick_server();
+        if (h.io.clients[client].server_closed and connection_of(h, client) == null) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// What a stream's client was sent after the headers, the chunks joined;
+/// null when it is not whole chunks or holds the terminating one.
+fn stream_data(bytes: []const u8, buf: []u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, bytes, sse.stream_status_and_headers)) return null;
+    const header_end = (std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse return null) + 4;
+    return sse.read_stream_chunks(bytes[header_end..], buf);
+}
+
+/// `client` was sent a stream's headers and `events` patch events of the
+/// simulated sidecar's page, then `heartbeats` heartbeats.
+fn expect_stream(h: *TestHarness, client: usize, heartbeats: u32) !void {
+    var buf: [16 * 1024]u8 = undefined;
+    const data = stream_data(received(h, client), &buf) orelse return error.TestUnexpectedResult;
+    var event_buf: [256]u8 = undefined;
+    const event = event_buf[0..sse.encode_patch_event(&event_buf, sim_page)];
+    try std.testing.expect(std.mem.startsWith(u8, data, event));
+    const rest = data[event.len..];
+    try std.testing.expectEqual(heartbeats * ":\n\n".len, rest.len);
+    for (0..heartbeats) |beat| {
+        try std.testing.expectEqualStrings(":\n\n", rest[beat * 3 ..][0..3]);
+    }
+}
+
+/// The retry `client`'s refusal told, after its headers and one chunk.
+fn refusal_retry(h: *TestHarness, client: usize) !u32 {
+    try std.testing.expect(h.io.clients[client].server_closed);
+    var buf: [256]u8 = undefined;
+    const data = stream_data(received(h, client), &buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, data, "retry: "));
+    try std.testing.expect(std.mem.endsWith(u8, data, "\n\n"));
+    return std.fmt.parseInt(u32, data["retry: ".len .. data.len - 2], 10);
+}
+
+/// The simulated sidecar takes the CALL in flight on `slot` for one it
+/// has run, and does not answer it until `call_release`.
+fn call_hold(h: *TestHarness, slot: usize) u32 {
+    const header = &h.server.shm_bus.region.?.slots[slot].header;
+    const server_seq = @atomicLoad(u32, &header.server_seq, .acquire);
+    assert(h.sidecar.last_seen_server_seq[slot] < server_seq);
+    h.sidecar.last_seen_server_seq[slot] = server_seq;
+    return server_seq;
+}
+
+fn call_release(h: *TestHarness, slot: usize, server_seq: u32) void {
+    assert(h.sidecar.last_seen_server_seq[slot] == server_seq);
+    h.sidecar.last_seen_server_seq[slot] = server_seq - 1;
+}
+
+/// The slot that runs a stream's first render.
+fn stream_slot(h: *TestHarness) usize {
+    for (h.server.pipeline_slots, 0..) |*slot, index| {
+        if (slot.stream != null) return index;
+    }
+    unreachable;
+}
+
+fn streams_open(h: *const TestHarness) u32 {
+    return h.server.live.open_count();
+}
+
+fn streams_refused(h: *const TestHarness) u64 {
+    const event: Trace.EventMetric = .streams_refused;
+    const aggregate = h.tracer.events_metric[event.slot()] orelse return 0;
+    return @intCast(aggregate.value);
+}
+
+/// The bit of `table` in a statement's sets.
+fn table_bit(h: *TestHarness, table: []const u8) storage.TableSet {
+    return h.storage.table_names.bit(table);
+}
+
+test "streams: a Datastar GET to a live route is answered with its page as a stream's first event" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    const calls = h.sidecar.calls_processed;
+    try stream_open(&h, client_first, order_path);
+    try std.testing.expectEqual(calls + 1, h.sidecar.calls_processed);
+    try expect_stream(&h, client_first, 0);
+    try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
+    // The place holds what the render read: the one-trip query's table.
+    const entry = &h.server.live.streams.entries[0];
+    try std.testing.expect(entry.rendered);
+    try std.testing.expectEqual(table_bit(&h, "orders"), entry.reads);
+    try std.testing.expectEqual(@as(u128, 1), entry.visitor);
+    // A stream sets no cookie for a known visitor.
+    try std.testing.expect(std.mem.indexOf(u8, received(&h, client_first), "Set-Cookie") == null);
+}
+
+test "streams: a two-trip live route keeps the tables its declared queries read" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.sidecar.route_operation = project.live_operation_two_trips;
+    h.sidecar.route_query_sql = "SELECT id, name FROM collections";
+    try stream_open(&h, client_first, collection_path);
+    try expect_stream(&h, client_first, 0);
+    const entry = &h.server.live.streams.entries[0];
+    try std.testing.expectEqual(table_bit(&h, "collections"), entry.reads);
+}
+
+test "streams: the reads of requests run beside a stream's are not its" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    // Another read, of another table, dispatched in the same tick as
+    // the stream's request, on the server's own queries.
+    try client_connect(&h, client_first);
+    try client_connect(&h, client_first + 1);
+    h.io.inject_get_datastar(client_first, order_path);
+    h.io.inject_get(client_first + 1, "/products");
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (stream_settled(&h, client_first)) break;
+    } else return error.TestUnexpectedResult;
+    const entry = &h.server.live.streams.entries[0];
+    try std.testing.expectEqual(table_bit(&h, "orders"), entry.reads);
+}
+
+test "streams: a navigation and an HTTP/1.0 request to a live route are answered once" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    try client_connect(&h, client_first);
+    h.io.inject_get(client_first, order_path);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (h.io.read_response(client_first) != null) break;
+    } else return error.TestUnexpectedResult;
+    try h.io.read_response(client_first).?.expect_ok();
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+
+    try client_connect(&h, client_first + 1);
+    h.io.inject_bytes(
+        client_first + 1,
+        "GET " ++ order_path ++ " HTTP/1.0\r\nDatastar-Request: true\r\n\r\n",
+    );
+    try wait_closed(&h, client_first + 1, true);
+    const resp = h.io.read_close_response(client_first + 1).?;
+    try resp.expect_ok();
+    try sidecar_harness.expect_datastar_page(resp.body, sim_page);
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+}
+
+test "streams: a live route rerouted to an operation not live is answered once" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    // The server guesses the live operation from the pattern and takes
+    // a place; the sidecar's route answers list_products, not live.
+    h.sidecar.route_decline = .reroute;
+    try client_connect(&h, client_first);
+    const mark = marks.check("stream: routed to an operation not live");
+    h.io.inject_get_datastar(client_first, order_path);
+    try wait_closed(&h, client_first, true);
+    try mark.expect_hit();
+    const resp = h.io.read_close_response(client_first).?;
+    try resp.expect_ok();
+    try sidecar_harness.expect_datastar_page(resp.body, sim_page);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+}
+
+test "streams: a new visitor's cookie is set on its stream's answer" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.io.cookie = .none;
+    try stream_open(&h, client_first, order_path);
+    try expect_stream(&h, client_first, 0);
+    const bytes = received(&h, client_first);
+    const marker = "Set-Cookie: " ++ auth.cookie_name ++ "=";
+    const start = (std.mem.indexOf(u8, bytes, marker) orelse return error.TestUnexpectedResult) +
+        marker.len;
+    const end = std.mem.indexOfAnyPos(u8, bytes, start, ";\r") orelse
+        return error.TestUnexpectedResult;
+    const cookie = auth.verify_cookie(bytes[start..end], test_key) orelse
+        return error.TestUnexpectedResult;
+    const call = h.sidecar.call_times[h.sidecar.call_times_count - 1];
+    try std.testing.expectEqual(call.visitor, cookie.visitor);
+    try std.testing.expectEqual(@as(u128, 0), cookie.user);
+    try std.testing.expectEqual(cookie.visitor, h.server.live.streams.entries[0].visitor);
+}
+
+test "streams: a visitor's fifth is refused with a retry, before any CALL" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    for (0..constants.live_streams_per_visitor_max) |index| {
+        try stream_open(&h, client_first + index, order_path);
+    }
+    const calls = h.sidecar.calls_processed;
+    const refused = client_first + constants.live_streams_per_visitor_max;
+    try client_connect(&h, refused);
+    const mark = marks.check("stream: refused for no place");
+    h.io.inject_get_datastar(refused, order_path);
+    try wait_closed(&h, refused, true);
+    try mark.expect_hit();
+    const retry = try refusal_retry(&h, refused);
+    try std.testing.expect(retry >= 4_000);
+    try std.testing.expect(retry <= 6_000);
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(u64, 1), streams_refused(&h));
+
+    // Another visitor still has places.
+    h.io.cookie = cookie_of(2);
+    try stream_open(&h, refused + 1, order_path);
+    try std.testing.expectEqual(@as(u32, 5), streams_open(&h));
+}
+
+test "streams: the 65th is refused, and a place freed is taken again" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    for (0..constants.live_streams_max) |index| {
+        h.io.cookie = cookie_of(1 + index / constants.live_streams_per_visitor_max);
+        try stream_open(&h, client_first + index, order_path);
+    }
+    try std.testing.expectEqual(@as(u32, constants.live_streams_max), streams_open(&h));
+
+    const calls = h.sidecar.calls_processed;
+    const last = client_first + constants.live_streams_max;
+    h.io.cookie = cookie_of(0xfff);
+    try client_connect(&h, last);
+    h.io.inject_get_datastar(last, order_path);
+    try wait_closed(&h, last, true);
+    _ = try refusal_retry(&h, last);
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+
+    // A client goes: its place is taken again.
+    h.io.disconnect_client(client_first);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (streams_open(&h) < constants.live_streams_max) break;
+    } else return error.TestUnexpectedResult;
+    try stream_open(&h, last, order_path);
+    try std.testing.expectEqual(@as(u32, constants.live_streams_max), streams_open(&h));
+}
+
+test "streams: the refusal's retry grows with the refusals of the last seconds" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    for (0..constants.live_streams_per_visitor_max) |index| {
+        try stream_open(&h, client_first + index, order_path);
+    }
+    const flood_first = client_first + constants.live_streams_per_visitor_max;
+    const flood_count = SimIO.max_clients - flood_first;
+    var retry_first: ?u32 = null;
+    // About 200 refusals within a second.
+    for (0..3) |_| {
+        for (flood_first..SimIO.max_clients) |client| {
+            h.io.connect_client(client, TestHarness.http_listen_fd);
+            h.io.inject_get_datastar(client, order_path);
+        }
+        for (0..ticks_max) |_| {
+            h.tick_all();
+            var closed: u32 = 0;
+            for (flood_first..SimIO.max_clients) |client| {
+                closed += @intFromBool(h.io.clients[client].server_closed);
+            }
+            if (closed == flood_count) break;
+        } else return error.TestUnexpectedResult;
+        for (flood_first..SimIO.max_clients) |client| {
+            const retry = try refusal_retry(&h, client);
+            if (retry_first == null) retry_first = retry;
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 3 * flood_count), streams_refused(&h));
+    try std.testing.expect(retry_first.? <= 6_000);
+    // The next: 50 ms for each refusal within the window, spread.
+    try client_connect(&h, flood_first);
+    h.io.inject_get_datastar(flood_first, order_path);
+    try wait_closed(&h, flood_first, true);
+    const refusals: u32 = 3 * flood_count + 1;
+    const retry = try refusal_retry(&h, flood_first);
+    try std.testing.expect(retry >= refusals * 50 * 4 / 5);
+    try std.testing.expect(retry <= refusals * 50 * 6 / 5);
+}
+
+test "streams: a first render that fails is answered with the failure page, and frees the place" {
+    const Failure = enum { handler_threw, sidecar_killed, time_limit, page_too_long, session };
+    for (std.enums.values(Failure)) |failure| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        h.connect_sidecar();
+        var answer = try Answer.init(0);
+        defer answer.deinit();
+
+        answer.int(u8, 0);
+        answer.page(http_response.stream_page_max + 1);
+        switch (failure) {
+            .handler_threw => h.sidecar.handle_fails = true,
+            .page_too_long => h.sidecar.handle_result_data = answer.data(),
+            .session => h.sidecar.session = .sign_out,
+            .sidecar_killed, .time_limit => {},
+        }
+        try client_connect(&h, client_first);
+        h.io.inject_get_datastar(client_first, order_path);
+        switch (failure) {
+            .handler_threw, .page_too_long, .session => try wait_closed(&h, client_first, true),
+            .sidecar_killed => {
+                h.run_server_until(TestHarness.handler_pending);
+                try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
+                h.sidecar.disconnect();
+                try wait_closed(&h, client_first, false);
+            },
+            .time_limit => {
+                h.run_server_until(TestHarness.handler_pending);
+                for (0..constants.sidecar_response_timeout_ticks + ticks_max) |_| {
+                    h.tick_server();
+                    if (h.io.clients[client_first].server_closed) break;
+                } else return error.TestUnexpectedResult;
+                try wait_closed(&h, client_first, false);
+            },
+        }
+        const resp = h.io.read_close_response(client_first).?;
+        try resp.expect_failure_datastar(switch (failure) {
+            .sidecar_killed, .time_limit => .nothing_applied,
+            .handler_threw, .page_too_long, .session => .failed,
+        });
+        try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+        // A session change from a live operation breaks the protocol;
+        // a sidecar past its time is given up on.
+        const killed: usize = switch (failure) {
+            .session, .time_limit => 1,
+            .handler_threw, .page_too_long, .sidecar_killed => 0,
+        };
+        try std.testing.expectEqual(killed, h.kills().len);
+    }
+}
+
+test "streams: a heartbeat after 30 s of quiet" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    try stream_open(&h, client_first, order_path);
+    const sent = received(&h, client_first).len;
+    var ticks: u32 = 0;
+    while (received(&h, client_first).len == sent) : (ticks += 1) {
+        if (ticks > constants.live_heartbeat_ticks + 2) return error.TestUnexpectedResult;
+        h.tick_all();
+    }
+    try std.testing.expect(ticks >= constants.live_heartbeat_ticks - 1);
+    try expect_stream(&h, client_first, 1);
+    try std.testing.expect(stream_settled(&h, client_first));
+}
+
+test "streams: a stream ends after its lifetime, without the terminating chunk" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    try stream_open(&h, client_first, order_path);
+    const life_min = constants.live_lifetime_ticks - constants.live_lifetime_ticks / 5;
+    const life_max = constants.live_lifetime_ticks + constants.live_lifetime_ticks / 5;
+    const mark = marks.check("stream: lived its time");
+    var ticks: u32 = 0;
+    while (!h.io.clients[client_first].server_closed) : (ticks += 1) {
+        if (ticks > life_max + 2) return error.TestUnexpectedResult;
+        h.tick_all();
+    }
+    try mark.expect_hit();
+    try std.testing.expect(ticks >= life_min);
+    try wait_closed(&h, client_first, true);
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+    // A heartbeat every 30 s, and no terminating chunk.
+    const bytes = received(&h, client_first);
+    var buf: [16 * 1024]u8 = undefined;
+    try std.testing.expect(stream_data(bytes, &buf) != null);
+    try std.testing.expect(ticks / constants.live_heartbeat_ticks >= 15);
+}
+
+test "streams: a client that goes away frees its place, idle or mid-render" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    try stream_open(&h, client_first, order_path);
+    const mark = marks.check("stream: ended by the client");
+    h.io.disconnect_client(client_first);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (streams_open(&h) == 0 and connection_of(&h, client_first) == null) break;
+    } else return error.TestUnexpectedResult;
+    try mark.expect_hit();
+
+    // Mid-render: the request's connection is not read while it is
+    // answered, so the stream opens and ends at once.
+    try client_connect(&h, client_first + 1);
+    h.io.inject_get_datastar(client_first + 1, order_path);
+    h.run_server_until(TestHarness.handler_pending);
+    h.io.disconnect_client(client_first + 1);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (streams_open(&h) == 0 and connection_of(&h, client_first + 1) == null) break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "streams: a sign-out ends that visitor's streams and not another's" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.io.cookie = cookie_of(0xa);
+    try stream_open(&h, client_first, order_path);
+    h.io.cookie = cookie_of(0xb);
+    try stream_open(&h, client_first + 1, order_path);
+
+    // Visitor a's third request waits for its first render when the
+    // sign-out commits: it is answered with the failure page.
+    h.io.cookie = cookie_of(0xa);
+    try client_connect(&h, client_first + 2);
+    h.io.inject_get_datastar(client_first + 2, order_path);
+    h.run_server_until(TestHarness.handler_pending);
+    const held_slot = stream_slot(&h);
+    const held = call_hold(&h, held_slot);
+
+    h.connect_http();
+    h.sidecar.session = .sign_out;
+    const mark = marks.check("stream: ended by a session change");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try mark.expect_hit();
+    try wait_closed(&h, client_first, true);
+    try std.testing.expectEqual(.ending, h.server.live.streams.entries[2].state);
+    h.sidecar.session = .none;
+    call_release(&h, held_slot, held);
+    try wait_closed(&h, client_first + 2, true);
+
+    try expect_stream(&h, client_first, 0);
+    const ended = h.io.read_close_response(client_first + 2).?;
+    try ended.expect_failure_datastar(.nothing_applied);
+    try std.testing.expect(stream_settled(&h, client_first + 1));
+    try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
+    try std.testing.expectEqual(@as(u128, 0xb), h.server.live.streams.entries[1].visitor);
+}

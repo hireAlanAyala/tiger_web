@@ -208,6 +208,27 @@ comptime {
     project_shapes.live_operations_check(Operation, &live_operations, &cron_intervals_ms, routes);
 }
 
+/// Whether a request routed to `operation` may open a stream.
+pub fn is_live(operation: Operation) bool {
+    return live_operations[@intFromEnum(operation)];
+}
+
+// Ours, for now: a live operation runs in the sidecar. A stream's first
+// render is answered where a sidecar's page is (`server.zig`,
+// `stream_first_render_end`), and its re-renders are dispatched as a
+// sidecar's request; a Zig handler's page is rendered elsewhere, and no
+// project has one that is live (`docs/plans/todo.md`, "Live updates").
+comptime {
+    for (live_operations, 0..) |live, value| {
+        if (!live) continue;
+        const operation: Operation = @enumFromInt(value);
+        if (!handler_dispatch.is_sidecar_operation(operation)) {
+            @compileError("operation " ++ @tagName(operation) ++ " is live and has a Zig " ++
+                "handler: only a sidecar's operation can be live");
+        }
+    }
+}
+
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
 /// this type. It calls prefetch/execute through it. App defines the
