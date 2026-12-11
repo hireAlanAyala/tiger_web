@@ -162,6 +162,10 @@ pub const Annotation = struct {
     /// A cron's `// every` directive, in milliseconds. Null on every
     /// other phase; a cron without one is refused when it is read.
     every_ms: ?u32 = null,
+    /// A `[route]`'s `// live` directive: a page of the operation that
+    /// a browser holds open is sent again when what it read changes.
+    /// False on every other phase.
+    live: bool = false,
 };
 
 /// A worker's timeout: its directive's, or the default.
@@ -717,6 +721,130 @@ pub fn cron_take(
 pub const cron_not_followed_message = "a [cron] annotates no function of its own. Write " ++
     "`// every 1m` on the next line, then the operation's [prefetch] and [handle]";
 
+// =====================================================================
+// A live page: `// live`
+//
+// On a line of a `[route]`'s block, beside its `// match`: a page of
+// the operation that a browser holds open (a Datastar GET) is sent
+// again when a table it read is written. The word alone, once. Only a
+// read with a GET match and a [render] may be live (`live_check`).
+// =====================================================================
+
+/// What a `live` directive says: the text after the word, which is
+/// refused when there is any.
+pub const LiveDirective = struct {
+    text: []const u8,
+};
+
+/// Parse a `live` directive: a comment whose first word is `live`.
+/// Null if the line is not one. After a `[route]` (`strict`) any such
+/// comment is the directive, so that `// live 5s` is refused, not
+/// skipped. After any other annotation only `live` alone is: a sentence
+/// that begins with "live" is a comment there, and `// live` is refused
+/// as a directive that phase cannot have.
+pub fn parse_live_directive(line: []const u8, prefix: []const u8, strict: bool) ?LiveDirective {
+    const trimmed = std.mem.trimLeft(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
+    const word = "live";
+    if (!std.mem.startsWith(u8, after_prefix, word)) return null;
+    const rest = after_prefix[word.len..];
+    // `lively`, `live_count`: another word, a comment.
+    if (rest.len > 0 and is_identifier_char(rest[0])) return null;
+    const text = std.mem.trim(u8, rest, " \t\r");
+    if (!strict and text.len > 0) return null;
+    return .{ .text = text };
+}
+
+/// What the build says of a `live` directive after an annotation that
+/// is not a `[route]`, after "[phase] .name ".
+pub const live_not_route_message = "cannot be live: `// live` is written in a [route]'s " ++
+    "block, under its `// match GET /path`";
+
+/// Take a `live` directive read after the annotation `ann` into
+/// `pending`, or report why it is refused. Returns the errors found.
+pub fn live_directive_take(
+    writer: anytype,
+    path: []const u8,
+    line: u32,
+    ann_phase: Phase,
+    ann_operation: []const u8,
+    directive: LiveDirective,
+    pending: *PendingLive,
+) !u32 {
+    if (ann_phase != .translate) {
+        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
+            path, line, user_phase_name(ann_phase), ann_operation, live_not_route_message,
+        });
+        return 1;
+    }
+    if (pending.seen) {
+        try writer.print("error: {s}:{d}: [route] .{s} has a second `// live`. " ++
+            "A route has one\n", .{ path, line, ann_operation });
+        return 1;
+    }
+    pending.seen = true;
+    if (directive.text.len > 0) {
+        try writer.print("error: {s}:{d}: [route] .{s} `// live {s}`: `// live` " ++
+            "takes nothing after it\n", .{ path, line, ann_operation, directive.text });
+        return 1;
+    }
+    pending.live = true;
+    return 0;
+}
+
+/// The `live` directive read since a `[route]` annotation: whether
+/// there was one (also one refused), and whether it was taken.
+pub const PendingLive = struct {
+    seen: bool = false,
+    live: bool = false,
+};
+
+/// Every live route against its operation: the server reads it as a
+/// GET from its own route table, it renders a page, it is a read (its
+/// [handle] cannot write or dispatch), and it is not a worker or a
+/// cron. A two-trip operation (the sidecar runs its prefetch) may be
+/// live as well as a one-trip one: a stream is sent again by running
+/// its request through the ordinary pipeline, either way. Returns the
+/// errors found, each reported to `writer`.
+pub fn live_check(
+    writer: anytype,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) !u32 {
+    var errors: u32 = 0;
+    for (annotations) |route| {
+        if (!route.live) continue;
+        assert(route.phase == .translate);
+        const refusal: ?[]const u8 = refusal: {
+            if (cron_declared(annotations, route.operation)) break :refusal "is a cron: it has " ++
+                "no request and no page";
+            if (worker_declared(annotations, route.operation)) break :refusal "is a worker: its " ++
+                "completion is not a page a browser holds open";
+            const match = route.route_match orelse break :refusal "has no `// match`: the " ++
+                "server must know from its route table that the request is a GET";
+            if (match.method != .get) break :refusal "does not match a GET: a stream is " ++
+                "opened by a GET, and sent again as one";
+            const render = for (annotations) |ann| {
+                if (ann.phase == .render and std.mem.eql(u8, ann.operation, route.operation)) {
+                    break ann;
+                }
+            } else null;
+            if (render == null) break :refusal "has no [render]: what is sent again is the page";
+            if (operation_may_write(annotations, files, route.operation)) break :refusal "is " ++
+                "not a read: its [handle] may write or dispatch a worker, and a page sent " ++
+                "again runs it again";
+            break :refusal null;
+        };
+        const said = refusal orelse continue;
+        try writer.print("error: {s}:{d}: [route] .{s} is live and {s}\n", .{
+            route.file, route.line, route.operation, said,
+        });
+        errors += 1;
+    }
+    return errors;
+}
+
 pub fn user_phase_name(phase: Phase) []const u8 {
     return switch (phase) {
         .translate => "route",
@@ -983,6 +1111,7 @@ pub fn scan_file_content(
     var pending_param_count: u8 = 0;
     var pending_timeout: PendingTimeout = .{};
     var pending_every: PendingEvery = .{};
+    var pending_live: PendingLive = .{};
 
     while (lines.next()) |line| {
         line_num += 1;
@@ -1017,6 +1146,20 @@ pub fn scan_file_content(
                                 ann.operation,
                                 directive,
                                 &pending_every,
+                            );
+                            continue;
+                        }
+                        // `// live` — a route's page is sent again.
+                        const route = ann.phase == .translate;
+                        if (parse_live_directive(line, prefix, route)) |directive| {
+                            errors += try live_directive_take(
+                                stderr,
+                                path,
+                                line_num,
+                                ann.phase,
+                                ann.operation,
+                                directive,
+                                &pending_live,
                             );
                             continue;
                         }
@@ -1096,6 +1239,7 @@ pub fn scan_file_content(
                             pending_match = null;
                             pending_timeout = .{};
                             pending_every = .{};
+                            pending_live = .{};
                             continue;
                         }
                     }
@@ -1123,6 +1267,7 @@ pub fn scan_file_content(
                         prev_annotation = null;
                         pending_timeout = .{};
                         pending_every = .{};
+                        pending_live = .{};
                         if (next_ann) |na| {
                             prev_annotation = .{
                                 .phase = na.phase,
@@ -1159,6 +1304,7 @@ pub fn scan_file_content(
                     pending_match = null;
                     pending_timeout = .{};
                     pending_every = .{};
+                    pending_live = .{};
 
                     if (next_ann) |na| {
                         prev_annotation = .{
@@ -1174,6 +1320,7 @@ pub fn scan_file_content(
                     prev_annotation = null;
                     pending_timeout = .{};
                     pending_every = .{};
+                    pending_live = .{};
                     continue;
                 } else {
                     // Non-empty, non-comment, non-annotation = code. Register.
@@ -1190,12 +1337,14 @@ pub fn scan_file_content(
                             .param_hints = pending_params,
                             .param_hint_count = pending_param_count,
                             .timeout_ms = pending_timeout.timeout_ms,
+                            .live = pending_live.live,
                         });
                     }
                     prev_annotation = null;
                     pending_match = null;
                     pending_timeout = .{};
                     pending_every = .{};
+                    pending_live = .{};
                     pending_param_count = 0;
                     pending_params = .{null} ** 4;
                     continue;
@@ -1848,6 +1997,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // What the server can run of a cron's prefetch: known only once
     // the queries are extracted, above.
     errors += try cron_prefetch_check(stderr, annotations.items);
+    errors += try live_check(stderr, annotations.items, files.items);
 
     // Summary.
     const stdout = std.io.getStdOut().writer();
@@ -4071,28 +4221,31 @@ pub fn registry_derive_mutations(
             entry.mutation = false;
             continue;
         }
-        var handle: ?Annotation = null;
-        var is_worker = false;
-        for (annotations) |ann| {
-            if (!std.mem.eql(u8, ann.operation, entry.name)) continue;
-            if (ann.phase == .execute) handle = ann;
-            if (ann.phase == .worker) is_worker = true;
-        }
-        entry.worker = is_worker;
+        entry.worker = worker_declared(annotations, entry.name);
         // A worker completion is recorded in the WAL whatever it writes.
-        if (is_worker) continue;
-        const ann = handle orelse continue;
-        if (!ann.has_body) {
-            entry.mutation = false;
-            continue;
-        }
-        const content = for (files) |file| {
-            if (std.mem.eql(u8, file.path, ann.file)) break file.content;
-        } else continue;
-        const line_comment = comment_prefix(ann.file) orelse continue;
-        const body = SqlStringIterator.init(content, ann.line, '`').body;
-        entry.mutation = handle_may_write(body, line_comment);
+        if (entry.worker) continue;
+        entry.mutation = operation_may_write(annotations, files, entry.name);
     }
+}
+
+/// Whether operation `name`'s scanned `[handle]` may write or dispatch.
+/// A bodyless `[handle]` cannot. An operation with no `[handle]` in the
+/// scan, or one whose body cannot be read, is taken to.
+pub fn operation_may_write(
+    annotations: []const Annotation,
+    files: []const FileRecord,
+    name: []const u8,
+) bool {
+    const handle: Annotation = for (annotations) |ann| {
+        if (ann.phase == .execute and std.mem.eql(u8, ann.operation, name)) break ann;
+    } else return true;
+    if (!handle.has_body) return false;
+    const content = for (files) |file| {
+        if (std.mem.eql(u8, file.path, handle.file)) break file.content;
+    } else return true;
+    const line_comment = comment_prefix(handle.file) orelse return true;
+    const body = SqlStringIterator.init(content, handle.line, '`').body;
+    return handle_may_write(body, line_comment);
 }
 
 fn registry_checksum(allocator: std.mem.Allocator, registry: []const OperationEntry) !u32 {
@@ -4380,6 +4533,9 @@ fn emit_manifest(
             }
             try w.writeAll(" }");
         }
+        // Whether a page of the operation held open is sent again (the
+        // project file holds the same, `live_operations`).
+        if (ann.phase == .translate) try w.print(", \"live\": {}", .{ann.live});
 
         // The queries the server runs itself for a sidecar operation
         // (one round trip), as the parameters each is given, in terms
@@ -4695,8 +4851,9 @@ fn emit_project_zig(
         \\//
         \\// This project as its server is compiled with it: operations,
         \\// statuses, routes, the queries the server runs itself, the
-        \\// workers' timeouts, the crons' intervals, and the native
-        \\// handlers. The framework supplies the table types.
+        \\// workers' timeouts, the crons' intervals, the live operations,
+        \\// and the native handlers. The framework supplies the table
+        \\// types.
         \\
         \\const std = @import("std");
         \\
@@ -4723,6 +4880,8 @@ fn emit_project_zig(
     try emit_worker_timeouts_section(w, annotations, registry);
     try w.writeAll("\n");
     try emit_cron_intervals_section(w, annotations, registry);
+    try w.writeAll("\n");
+    try emit_live_section(w, annotations, registry);
     try w.writeAll("\n");
     const out_dir = std.fs.path.dirname(out_path) orelse ".";
     try emit_handler_imports(
@@ -4818,6 +4977,50 @@ pub fn emit_cron_intervals_section(
         };
         assert(!entry.worker); // `cron_check` refused a [worker] on a cron.
         try w.print("    {d}, // .{s}\n", .{ cron.every_ms.?, entry.name });
+    }
+    assert(registry_next == registry.len);
+    try w.writeAll("};\n");
+}
+
+/// Whether each operation is live: its `[route]` has `// live`. One
+/// entry per operation value, as the crons' intervals; false for an
+/// operation that is not live, or a value no operation has. The table
+/// is the one statement of which operations are live: the server reads
+/// it (`src/app.zig`), and `live_check` refused every live route that
+/// is not a read's GET with a page.
+pub fn emit_live_section(
+    w: anytype,
+    annotations: []const Annotation,
+    registry: []const OperationEntry,
+) !void {
+    assert(registry.len > 0);
+    const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+
+    try w.writeAll(
+        \\/// Whether each operation is live: its `[route]` has `// live`, and a
+        \\/// page of it that a browser holds open is sent again when a table
+        \\/// it read is written. Indexed by operation value.
+        \\
+    );
+    try w.print("pub const live_operations = [{d}]bool{{\n", .{value_count});
+    var registry_next: usize = 0;
+    for (0..value_count) |value| {
+        // Sorted by value, no value twice (`registry_parse`).
+        if (registry[registry_next].value != value) {
+            try w.print("    false, // unused value {d}\n", .{value});
+            continue;
+        }
+        const entry = registry[registry_next];
+        registry_next += 1;
+        const live = for (annotations) |ann| {
+            if (ann.phase == .translate and std.mem.eql(u8, ann.operation, entry.name)) {
+                break ann.live;
+            }
+        } else false;
+        // `live_check` refused a live worker or mutation.
+        if (live) assert(!entry.worker);
+        if (live) assert(!entry.mutation);
+        try w.print("    {}, // .{s}\n", .{ live, entry.name });
     }
     assert(registry_next == registry.len);
     try w.writeAll("};\n");

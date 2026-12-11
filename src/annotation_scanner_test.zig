@@ -79,6 +79,9 @@ const cron_check = scanner.cron_check;
 const cron_prefetch_check = scanner.cron_prefetch_check;
 const emit_cron_intervals_section = scanner.emit_cron_intervals_section;
 const emit_manifest_cron = scanner.emit_manifest_cron;
+const parse_live_directive = scanner.parse_live_directive;
+const live_check = scanner.live_check;
+const emit_live_section = scanner.emit_live_section;
 const protocol = @import("framework/protocol.zig");
 
 test "parse_annotation valid" {
@@ -3253,6 +3256,259 @@ test "emit_cron_intervals_section: every cron's interval, null for the rest" {
     stream.reset();
     try emit_manifest_cron(stream.writer(), minute);
     try std.testing.expectEqualStrings(", \"every_ms\": 60000", stream.getWritten());
+}
+
+// --- A live page: `// live` in a [route]'s block ---
+
+test "live directive: the word alone; after a [route] any `live` comment is one" {
+    // After a [route] (strict).
+    for ([_][]const u8{ "// live", "  //   live  ", "// live\r" }) |line| {
+        const directive = parse_live_directive(line, "//", true).?;
+        try std.testing.expectEqualStrings("", directive.text);
+    }
+    try std.testing.expectEqualStrings("5s", parse_live_directive("// live 5s", "//", true).?.text);
+    try std.testing.expectEqualStrings(
+        "updates here",
+        parse_live_directive("// live updates here", "//", true).?.text,
+    );
+    // Another word, or no comment: not a directive anywhere.
+    for ([_][]const u8{ "// lively", "// live_count", "// alive", "live", "# live" }) |line| {
+        try std.testing.expect(parse_live_directive(line, "//", true) == null);
+        try std.testing.expect(parse_live_directive(line, "//", false) == null);
+    }
+    // After any other annotation, a sentence is a comment.
+    try std.testing.expect(parse_live_directive("// live data is read", "//", false) == null);
+    try std.testing.expectEqualStrings("", parse_live_directive("// live", "//", false).?.text);
+}
+
+/// A TypeScript file and a Zig file: the two language adapters.
+const test_live_paths = [_][]const u8{ "t.ts", "test.zig" };
+
+fn test_scan_path(content: []const u8, path: []const u8) !TestScan {
+    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
+    const errors = try scan_file_content(std.testing.allocator, content, "//", path, &annotations);
+    return .{ .annotations = annotations, .errors = errors };
+}
+
+test "scan: a route's `// live` is read, once, alone, in both languages" {
+    const live_route =
+        \\// [route] .order_status
+        \\// match GET /orders/:id
+        \\// live
+        \\export function route() {}
+        \\
+        \\// [route] .get_product
+        \\// match GET /products/:id
+        \\export function route() {}
+    ;
+    // `// live` before `// match` is the same.
+    const live_first =
+        \\// [route] .order_status
+        \\// live
+        \\// match GET /orders/:id
+        \\pub fn route() void {}
+    ;
+    for (test_live_paths) |path| {
+        var result = try test_scan_path(live_route, path);
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expectEqual(@as(usize, 2), result.annotations.items.len);
+        try std.testing.expect(result.annotations.items[0].live);
+        // Not the previous route's.
+        try std.testing.expect(!result.annotations.items[1].live);
+    }
+    {
+        var result = try test_scan(live_first);
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expect(result.annotations.items[0].live);
+        try std.testing.expect(result.annotations.items[0].route_match != null);
+    }
+    {
+        // A sentence that begins with "live" after another phase.
+        var result = try test_scan_ts("// [render] .a\n// live data is read\n" ++
+            "// [render] .b\nexport function render() {}\n");
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+    }
+    const refused = [_][]const u8{
+        // Twice; with text after it.
+        "// [route] .a\n// match GET /a\n// live\n// live\nexport function route() {}\n",
+        "// [route] .a\n// match GET /a\n// live 5s\nexport function route() {}\n",
+        "// [route] .a\n// match GET /a\n// live updates\nexport function route() {}\n",
+        // On another phase.
+        "// [handle] .a\n// live\nexport function handle() {}\n",
+        "// [render] .a\n// live\nexport function render() {}\n",
+        "// [prefetch] .a\n// live\nexport function prefetch() {}\n",
+        "// [worker] .a\n// live\nexport async function a() {}\n",
+        "// [cron] .a\n// every 1m\n// live\n// [prefetch] .a\nexport function prefetch() {}\n",
+    };
+    for (refused) |content| {
+        for (test_live_paths) |path| {
+            var result = try test_scan_path(content, path);
+            defer free_test_scan(&result.annotations);
+
+            try std.testing.expectEqual(@as(u32, 1), result.errors);
+        }
+    }
+}
+
+fn test_live_route(operation: []const u8, comptime method: ?[]const u8) Annotation {
+    var route = test_phase(.translate, operation, "src/a.ts", 3);
+    route.live = true;
+    if (method) |name| {
+        const parsed = parse_match_directive("// match " ++ name ++ " /a", "//").?;
+        route.route_match = .{ .method = parsed.method, .pattern = parsed.pattern, .line = 4 };
+    }
+    return route;
+}
+
+test "live_check: a read's GET route with a page, not a worker or a cron" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // A read: its [handle] has no body, or one that cannot write.
+    const read_file =
+        \\// [handle] .a
+        \\export function handle(ctx: HandleContext): string {
+        \\  return "ok";
+        \\}
+    ;
+    const write_file =
+        \\// [handle] .a
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  db.execute("UPDATE t SET x = 1");
+        \\  return "ok";
+        \\}
+    ;
+    const dispatch_file =
+        \\// [handle] .a
+        \\export function handle(ctx: HandleContext): string {
+        \\  worker.charge(ctx.id, {});
+        \\  return "ok";
+        \\}
+    ;
+    const read = [_]FileRecord{.{ .path = "src/h.ts", .content = read_file }};
+    const write = [_]FileRecord{.{ .path = "src/h.ts", .content = write_file }};
+    const dispatch = [_]FileRecord{.{ .path = "src/h.ts", .content = dispatch_file }};
+    const handle = test_phase(.execute, "a", "src/h.ts", 1);
+    var handle_bodyless = handle;
+    handle_bodyless.has_body = false;
+    const render = test_phase(.render, "a", "src/a.ts", 20);
+    const get = test_live_route("a", "GET");
+
+    for ([_]Annotation{ handle, handle_bodyless }) |the_handle| {
+        report.clearRetainingCapacity();
+        const annotations = [_]Annotation{ get, the_handle, render };
+        const errors = try live_check(report.writer(), &annotations, &read);
+        try std.testing.expectEqual(@as(u32, 0), errors);
+        try std.testing.expectEqualStrings("", report.items);
+    }
+    // A route that is not live is not checked.
+    var post_not_live = test_live_route("a", "POST");
+    post_not_live.live = false;
+    const errors = try live_check(report.writer(), &.{post_not_live}, &.{});
+    try std.testing.expectEqual(@as(u32, 0), errors);
+
+    const prefix = "error: src/a.ts:3: [route] .a is live and ";
+    const cases = [_]struct {
+        annotations: []const Annotation,
+        files: []const FileRecord,
+        said: []const u8,
+    }{
+        .{
+            .annotations = &.{ test_live_route("a", "POST"), handle, render },
+            .files = &read,
+            .said = "does not match a GET: a stream is opened by a GET, and sent again as one",
+        },
+        .{
+            .annotations = &.{ test_live_route("a", null), handle, render },
+            .files = &read,
+            .said = "has no `// match`: the server must know from its route table that the " ++
+                "request is a GET",
+        },
+        .{
+            .annotations = &.{ get, handle },
+            .files = &read,
+            .said = "has no [render]: what is sent again is the page",
+        },
+        .{
+            .annotations = &.{ get, handle, render },
+            .files = &write,
+            .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
+                "sent again runs it again",
+        },
+        .{
+            .annotations = &.{ get, handle, render },
+            .files = &dispatch,
+            .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
+                "sent again runs it again",
+        },
+        .{
+            // No [handle] in the scan: taken to write, as the registry
+            // takes it.
+            .annotations = &.{ get, render },
+            .files = &read,
+            .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
+                "sent again runs it again",
+        },
+        .{
+            .annotations = &.{ get, test_phase(.worker, "a", "src/a.ts", 9), handle, render },
+            .files = &read,
+            .said = "is a worker: its completion is not a page a browser holds open",
+        },
+        .{
+            .annotations = &.{ get, test_cron("a", "src/a.ts"), handle },
+            .files = &read,
+            .said = "is a cron: it has no request and no page",
+        },
+    };
+    for (cases) |case| {
+        report.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(u32, 1), try live_check(
+            report.writer(),
+            case.annotations,
+            case.files,
+        ));
+        try std.testing.expectStringStartsWith(report.items, prefix);
+        try std.testing.expectStringEndsWith(report.items, "\n");
+        const said = report.items[prefix.len .. report.items.len - 1];
+        try std.testing.expectEqualStrings(case.said, said);
+    }
+}
+
+test "emit_live_section: true for a live operation, false for the rest" {
+    var live = test_annotation(.translate, "order_status");
+    live.live = true;
+    const annotations = [_]Annotation{
+        live,
+        test_annotation(.translate, "create_item"),
+        test_annotation(.worker, "charge_payment"),
+    };
+    var buf: [2048]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try emit_live_section(stream.writer(), &annotations, &.{
+        .{ .name = "root", .value = 0, .mutation = false },
+        .{ .name = "create_item", .value = 1 },
+        .{ .name = "charge_payment", .value = 2, .worker = true },
+        .{ .name = "order_status", .value = 4, .mutation = false },
+    });
+    try std.testing.expectEqualStrings(
+        \\/// Whether each operation is live: its `[route]` has `// live`, and a
+        \\/// page of it that a browser holds open is sent again when a table
+        \\/// it read is written. Indexed by operation value.
+        \\pub const live_operations = [5]bool{
+        \\    false, // .root
+        \\    false, // .create_item
+        \\    false, // .charge_payment
+        \\    false, // unused value 3
+        \\    true, // .order_status
+        \\};
+        \\
+    , stream.getWritten());
 }
 
 test "sql_names_reserved: a word that begins with the framework's prefix, outside a string" {

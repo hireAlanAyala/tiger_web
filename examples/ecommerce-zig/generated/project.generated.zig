@@ -2,8 +2,9 @@
 //
 // This project as its server is compiled with it: operations,
 // statuses, routes, the queries the server runs itself, the
-// workers' timeouts, the crons' intervals, and the native
-// handlers. The framework supplies the table types.
+// workers' timeouts, the crons' intervals, the live operations,
+// and the native handlers. The framework supplies the table
+// types.
 
 const std = @import("std");
 
@@ -299,6 +300,42 @@ pub const cron_intervals_ms = [30]?u32{
     null, // not a cron: .send_order_email
     null, // not a cron: .list_items
     null, // not a cron: .create_item
+};
+
+/// Whether each operation is live: its `[route]` has `// live`, and a
+/// page of it that a browser holds open is sent again when a table
+/// it read is written. Indexed by operation value.
+pub const live_operations = [30]bool{
+    false, // .root
+    false, // .create_product
+    false, // .get_product
+    false, // .list_products
+    false, // .update_product
+    false, // .delete_product
+    false, // .get_product_inventory
+    false, // .create_collection
+    false, // .get_collection
+    false, // .list_collections
+    false, // .delete_collection
+    false, // .add_collection_member
+    false, // .remove_collection_member
+    false, // .transfer_inventory
+    false, // .create_order
+    false, // .get_order
+    false, // .list_orders
+    false, // .complete_order
+    false, // .cancel_order
+    false, // .search_products
+    false, // .page_load_dashboard
+    false, // .request_login_code
+    false, // .verify_login_code
+    false, // .logout
+    false, // .page_load_login
+    false, // .charge_payment
+    false, // .process_image
+    false, // .send_order_email
+    false, // .list_items
+    false, // .create_item
 };
 
 /// The project's native (Zig) handlers, by operation. An operation

@@ -200,6 +200,14 @@ pub fn is_cron(operation: Operation) bool {
     return cron_intervals_ms[@intFromEnum(operation)] != null;
 }
 
+/// Whether each operation is live, by operation value: its route has
+/// `// live` (see `framework/project.zig`).
+pub const live_operations = project.live_operations;
+
+comptime {
+    project_shapes.live_operations_check(Operation, &live_operations, &cron_intervals_ms, routes);
+}
+
 /// Handlers interface — passed to StateMachineType so the SM can call
 /// handler dispatch without importing App. The SM is parameterized on
 /// this type. It calls prefetch/execute through it. App defines the

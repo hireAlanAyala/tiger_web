@@ -10,8 +10,8 @@
 //!     project.routes(RouteType(project.Operation))
 //!     project.prefetch_specs(PrefetchSpec)
 //!
-//! A table of plain numbers is a constant: `worker_timeouts_ms`,
-//! `cron_intervals_ms`.
+//! A table of plain values is a constant: `worker_timeouts_ms`,
+//! `cron_intervals_ms`, `live_operations`.
 
 const std = @import("std");
 const http = @import("http.zig");
@@ -270,6 +270,60 @@ pub fn cron_intervals_check(
         for (@typeInfo(Operation).@"enum".fields) |field| {
             if (field.value >= intervals_ms.len) {
                 @compileError("operation " ++ field.name ++ " has no entry in cron_intervals_ms");
+            }
+        }
+    }
+}
+
+/// Validate which of a project's operations are live at compile time
+/// (`live_operations` in the project file, by operation value): a live
+/// operation is an operation of the project, a read, not a worker and
+/// not a cron, and every route that names it, at least one, is a GET.
+/// The scanner refuses each of these (`live_check`, which also asks for
+/// a render, which this file cannot see); this holds the file to them
+/// whoever wrote it, and is what the server relies on when it opens a
+/// stream and sends it again.
+pub fn live_operations_check(
+    comptime Operation: type,
+    comptime live_operations: anytype,
+    comptime intervals_ms: anytype,
+    comptime routes: anytype,
+) void {
+    comptime {
+        for (live_operations, 0..) |live, value| {
+            if (!live) continue;
+            const operation: Operation = for (@typeInfo(Operation).@"enum".fields) |field| {
+                if (field.value == value) break @enumFromInt(value);
+            } else @compileError(std.fmt.comptimePrint(
+                "value {d}: no operation has it, and it is live",
+                .{value},
+            ));
+            const name = @tagName(operation);
+            if (operation.is_worker()) {
+                @compileError("operation " ++ name ++ " is a worker and live");
+            }
+            if (operation.is_mutation()) {
+                @compileError("operation " ++ name ++ " is a mutation and live: only a read is");
+            }
+            if (value < intervals_ms.len and intervals_ms[value] != null) {
+                @compileError("operation " ++ name ++ " is a cron and live");
+            }
+            var routed = false;
+            for (routes) |route| {
+                if (route.operation != operation) continue;
+                routed = true;
+                if (route.method != .get) {
+                    @compileError("route " ++ route.pattern ++ " names ." ++ name ++
+                        ", which is live, and is not a GET");
+                }
+            }
+            if (!routed) @compileError("operation " ++ name ++ " is live and has no route");
+        }
+        // Every operation has an entry: the table is as long as the
+        // highest operation value.
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= live_operations.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in live_operations");
             }
         }
     }
