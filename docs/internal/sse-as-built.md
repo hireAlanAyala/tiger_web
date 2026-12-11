@@ -4,6 +4,10 @@ Written before any design for delivering a worker's completion to a
 browser, at the owner's request: the existing architecture first, no
 new primitive. This file describes; it proposes nothing.
 
+**Since 2026-12-11 live updates exist** (`decision-live-updates.md`).
+Below is the state of 2026-12-05, kept as the starting point of that
+design; "What changed" at the end says what is no longer true.
+
 ## In one paragraph
 
 There is no live channel. "SSE" in this code base is the format of an
@@ -59,8 +63,9 @@ of the owner's conditions hold today, because nothing else exists.
 
 ## What is written down and not true
 
-- `docs/guide/live-partial-updates.md` shows a `.sync` / `.replace`
-  builder. Its code (`effects.zig`) was deleted on 2026-03-24.
+- `docs/guide/live-partial-updates.md` showed a `.sync` / `.replace`
+  builder. Its code (`effects.zig`) was deleted on 2026-03-24. The
+  guide was rewritten for live updates on 2026-12-11.
 - `framework-design.md` and `docs/plans/roadmap_v0.md` speak of a push
   to the browser as if it existed.
 - Design 001 relies on an idle timeout for connections. There is
@@ -94,3 +99,23 @@ how a change names the resources it touched without a new thing for
 the developer to write; whether rendering for N subscribers runs
 inside the commit path (the topology decision says to look again if
 it does); and how the simulator drives it deterministically.
+
+## What changed (2026-12-11)
+
+Live updates answered the questions above
+(`decision-live-updates.md`):
+
+- **A connection that stays open.** A Datastar GET to a route marked
+  `// live` is a stream: chunked, kept open in a connection state of
+  its own, at most 64 of the 128 connections and 4 for one visitor.
+  Every other SSE answer still ends with `Connection: close`.
+- **Who watches what.** A stream keeps the tables its page read, as
+  SQLite's authorizer reported them, not a resource named by the
+  developer.
+- **Knowing that something changed.** The storage keeps, per table,
+  the commit that last wrote it; a stream is sent again when a table it
+  read was written after its page was rendered.
+- **Rendering for N watchers.** Not in the commit path: each stream is
+  rendered again by its own operation, one at a time.
+- **A completion's render** still pushes nothing: a page is updated
+  because the completion's writes committed.

@@ -331,10 +331,13 @@ dispatch comes from the sidecar.
 - A worker operation is `[worker]` + `[handle]` + `[render]` with no
   `[route]` and no `[prefetch]` (decided 2026-04-09: the worker queries
   what it needs; a prefetch after it adds no determinism).
-- The completion's render exists to push an update to the client over
-  SSE: the request that dispatched the worker has already answered.
-  That delivery is not built, so today the HTML is discarded. See the
-  plan.
+- A completion's render pushes nothing. The build still requires it,
+  the TypeScript sidecar never runs it, and a completion has no
+  connection to send a page on. A page that shows what a completion wrote is updated
+  because the completion's writes committed: a live page that read the
+  table is sent again (`decision-live-updates.md`, 2026-12-11).
+  Removing the render from completions is deferred
+  (`docs/plans/todo.md`).
 - The handler author's steps are the same in Zig and TypeScript
   (section 11).
 - No fire-and-forget workers (owner, 2026-04-09).

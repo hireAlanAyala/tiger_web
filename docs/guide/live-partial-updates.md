@@ -1,63 +1,185 @@
-# Live Partial Updates
+# Live pages: a page that updates itself
 
-Post-launch optimization for replacing full-page SSE refreshes with targeted partial HTML swaps.
+A live page is sent again, without a reload, when the data it shows
+changes. You write one line in its route, and the page asks for itself
+with Datastar. The server keeps that request open and sends the page
+again whenever a table the page read is written.
 
-## The problem
+## Making a page live
 
-You launched with `.sync` in your mutation renders. It works — every mutation triggers a full dashboard re-render pushed to SSE subscribers. But the dashboard prefetches 5 entity types and the render is expensive. A single product write re-runs all of it when only the product list changed.
+The example's order page (`examples/ecommerce-ts/handlers/get_order.ts`)
+is live. The route has `// live` under its `// match GET`:
 
-```typescript
-// [render] .create_product
-export function renderCreateProduct(ctx: CreateProductContext): RenderEffects {
-    return render()
-        .append("#toast", '<div class="toast">Product created</div>')
-        .sync("/dashboard");  // re-runs entire dashboard prefetch + render
+```ts
+// [route] .get_order
+// match GET /orders/:id
+// live
+export function route(req: RouteRequest): RouteResult | null {
+  return { id: req.params.id };
+}
+
+// [prefetch] .get_order
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1", msg.id),
+  };
 }
 ```
 
-Creating a product re-runs the dashboard's prefetch (products + orders + stats) and re-renders everything. Wasteful.
+The render returns the whole document, with one element that asks for
+the same route with Datastar:
 
-## The fix
-
-Replace `.sync` with targeted `.replace`. The mutation's render already has the context — render just the changed section.
-
-### Before (full-page refresh via SSE)
-
-```typescript
-// [render] .create_product
-export function renderCreateProduct(ctx: CreateProductContext): RenderEffects {
-    return render()
-        .append("#toast", '<div class="toast">Product created</div>')
-        .sync("/dashboard");  // slow — re-runs all 5 queries
+```ts
+function page(id: string, content: string): string {
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Order</title>
+<script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.7/bundles/datastar.js"></script>
+</head>
+<body>
+<div id="order" data-init="@get('/orders/${id}')">
+${content}
+</div>
+</body>
+</html>`;
 }
 ```
 
-### After (partial update)
+A browser that navigates to `/orders/<id>` gets the document, as for
+any route. When the page loads, `data-init` makes a Datastar GET to the
+same address. That request is the stream: the server answers it with
+the page and keeps it open. Datastar replaces the open page with each
+page it is sent, element by element, matched by id.
 
-```typescript
-// [render] .create_product
-export function renderCreateProduct(ctx: CreateProductContext): RenderEffects {
-    return render()
-        .append("#toast", '<div class="toast">Product created</div>')
-        .replace("#product-list", renderProductTable(ctx.prefetched.products));  // fast — data already prefetched
-}
+There is nothing else to write: no subscribe call, no publish call, no
+list of what a write changes. The order page opened before the order
+exists shows "not found", then the order once it is placed, then
+"paid" when the worker's handler writes the payment, then "confirmed",
+with no reload.
+
+The build refuses `// live` on a route with no `// match GET`, on an
+operation with no `[render]`, and on one whose `handle` may write or
+dispatch a worker: a live page is rendered again and again, so it must
+only read.
+
+## What makes it update
+
+The page is sent again when a transaction that wrote a table the page
+read has been saved. Which tables a page read is known from its
+queries; you do not declare it. The order page reads `orders`, so any
+write to `orders` renders it again, whoever made it: a request, a
+worker's handler, a cron, or the `sqlite3` tool run on the database
+file.
+
+- A write to a table the page did not read sends nothing.
+- A page that comes out the same as the last one sent is not sent. A
+  write to another order in `orders` renders the page again, finds it
+  unchanged and sends nothing.
+- A failed request or handler saved nothing, so it sends nothing.
+
+What does not reach a page is anything that is not in the database. A
+worker's result reaches it only through what the worker's handler
+writes. Do not print the time on a live page: a page that prints `now`
+differs every time it is rendered, so it is sent on every write to any
+table it reads.
+
+## What the page must do
+
+- Load Datastar 1.0.0-RC.7, as above.
+- Return the whole document from `render`, for the navigation and for
+  the stream alike.
+- Give the element that opens the stream a stable `id`, and never
+  change its `data-init` text. Nothing on the page may patch that
+  element in Datastar's `replace` mode. Either makes Datastar open the
+  stream again on every update: measured, about 5,000 requests in 4
+  seconds.
+- One stream per page. A browser may hold four streams at once,
+  across all its tabs.
+
+## Limits, and what the browser sees at each
+
+| Limit | What happens past it |
+|---|---|
+| 64 streams open on a server | The page keeps what it has and asks again after 4 to 72 seconds: longer the more requests are being refused. No handler runs for a refused request |
+| 4 streams for one browser | The same: a fifth tab's page is not updated until another closes, or until the server rotates its streams |
+| One send every 500 ms for a page | Changes within that time arrive together, as one update |
+| The page's size: 65,095 bytes for a page of one line; each line break costs 15 bytes more | When the page is first opened, the browser gets the framework's failure notice and the page is not live until reloaded. Later, the update is not sent; the server tries again after 1 second, then 2, 4, up to 30 |
+| Ten minutes for a stream | The server ends it and Datastar opens it again after about a second. The page it gets is the current one, usually unchanged; the user sees nothing |
+
+A navigation to the same route is not held to the stream's size limit:
+it is answered like any page.
+
+## Signing in and out
+
+Signing in or out ends the open streams of that browser. Datastar
+opens them again, and the pages come back rendered for the new user.
+
+A live operation's `handle` must not sign in or out. On a stream the
+server refuses such an answer, and the request fails.
+
+## Hidden tabs and server restarts
+
+- A tab that is hidden closes its stream within milliseconds; when it
+  is shown again it opens the stream, and gets the current page with
+  whatever changed meanwhile.
+- When the server stops, Datastar tries again after 1, 2, 4, 8 and 16
+  seconds, then every 30 seconds, and the page comes back by itself
+  once the server is up. After ten failed attempts in a row (about two
+  and a half minutes when each fails at once) it gives up, and the
+  page must be reloaded.
+
+## Showing that a page has stopped updating
+
+Datastar tells the page about its requests with a `datastar-fetch`
+event on `document`. Its `detail.type` is:
+
+- `started` when the stream is first asked for;
+- `retrying` after each attempt that failed, the end of a stream at
+  its ten-minute lifetime included;
+- `retries-failed` once it has given up;
+- `finished` when the request is over for good.
+
+Nothing is fired when an attempt succeeds: the page that arrives is
+the sign. To tell the user that the page needs a reload:
+
+```html
+<p id="stale" hidden>This page has stopped updating. Reload it to see changes.</p>
+<script>
+  document.addEventListener("datastar-fetch", (event) => {
+    if (event.detail.type === "retries-failed") {
+      document.getElementById("stale").hidden = false;
+    }
+  });
+</script>
 ```
 
-No dashboard re-render. The mutation's prefetch already has the product data. The render produces an effect that replaces just the product list section for SSE subscribers. The client swaps it into `#product-list`.
+The event names and when each is fired are taken from Datastar
+1.0.0-RC.7's source; this snippet has not been run in a browser. A
+"reconnecting" note built on `retrying` is possible but untested: show
+it after a second or two, since every stream's ten-minute end fires
+one, and render the note hidden in the page, so that the page sent on
+reconnecting hides it again.
 
-## When to do this
+## Not yet
 
-Not at launch. Start with `.sync` — simple, correct, fast enough for most traffic. Switch to targeted `.replace` when:
+- A live operation must be written in TypeScript: the build refuses a
+  live operation with a Zig handler.
+- Pages are sent again for a whole table. A write to one order renders
+  every open order page, and each unchanged one is not sent.
 
-- Dashboard prefetch is measurably slow
-- You have many concurrent SSE subscribers
-- Mutations are frequent and only touch one section of the page
+## For the operator
 
-This is a performance optimization, not an architecture change. Same render function, same builder. You're just replacing one effect with another.
+The server's metrics lines include:
 
-## What doesn't change
+- `streams_open`: streams open now.
+- `streams_refused`: stream requests refused for want of a place.
+- `stream_rerenders_sent`, `stream_rerenders_unchanged`,
+  `stream_rerenders_failed`: pages rendered again and sent, the same as
+  the last and not sent, or failed and to be tried again.
 
-- Handlers still have zero SSE awareness — just status and writes
-- Render is still a pure function returning data
-- The client still receives SSE events — the swap target is in the effect
-- Full page load still works the same — first visit gets the complete dashboard via string return
+A steady count of refusals means more pages are open than the 64
+places; many failures mean a live page's handler is failing.
+
+Why it is built this way: `docs/internal/decision-live-updates.md`.

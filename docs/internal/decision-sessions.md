@@ -49,9 +49,15 @@ ids' 32 raw bytes. A user of 0 means nobody is signed in.
   shown. Every other failure page carries no session change, but does
   carry a new visitor's cookie: the browser keeps its id whatever
   happened to the request.
+- **A session change ends the visitor's streams** (live updates,
+  2026-12-11, `decision-live-updates.md`): when a sign-in or sign-out
+  commits, every open stream of that visitor is ended, and the browser
+  opens it again with the new cookie. A stream's identity is read from
+  the cookie when it opens, and again when it is opened after its
+  ten-minute lifetime.
 - **Refused as a violation**: a session byte other than 0, 1 or 2, a
-  sign-in as user 0, and any session change from a completion or a
-  cron. The SDK refuses each at the handler's return, and `sessionAction`
+  sign-in as user 0, any session change from a completion or a cron,
+  and one from the render of a stream. The SDK refuses each at the handler's return, and `sessionAction`
   (the old name) by name.
 
 ## Why
@@ -78,8 +84,9 @@ ids' 32 raw bytes. A user of 0 means nobody is signed in.
 ## What it does not do
 
 - **No revocation.** Signing out rewrites this browser's cookie; a copy
-  of the old one taken elsewhere stays valid for its year. Nothing but
-  a sign-out ends a session.
+  of the old one taken elsewhere stays valid for its year, and can open
+  a live page's stream as it can make any request. Nothing but a
+  sign-out ends a session.
 - **No `Secure` attribute.** The server does not know whether a proxy
   in front of it speaks TLS.
 - **No rotation** of the visitor id or of the key. A new key makes every
@@ -95,7 +102,7 @@ version does not do").
 - **A session table in the database** (session id in the cookie, user
   in a row). Gives revocation and server-side expiry. Rejected for now:
   a read per request and framework-owned schema in every project; live
-  streams are in the one process's memory, so a sign-out can close them
+  streams are in the one process's memory, so a sign-out closes them
   without it.
 - **The user's id in the cookie and nothing else.** Loses the browser's
   identity at sign-out, and a project could not tie what a visitor did

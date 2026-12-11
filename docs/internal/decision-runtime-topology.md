@@ -45,7 +45,12 @@ flag across the asynchronous wait because it commits one thing at a
 time; with several slots in flight ours is a stack-frame guard only,
 set on entry and cleared on every exit. This holds while the pipeline
 is bounded by construction. If unbounded fan-out (broadcast) ever runs
-inside `commit_dispatch`, revisit it.
+inside `commit_dispatch`, revisit it. Live updates (2026-12-11,
+`decision-live-updates.md`) put none there: a commit only marks the
+tables it wrote, and an open page is sent again by a slot of its own
+kind (`.stream`), one at a time, dispatched like any request. The one
+scan at a commit is a session change ending that visitor's streams, at
+most 64.
 
 **B. A request is identified by a 64-bit id.** A late frame from a
 cancelled request must not match a reused slot. The fix is a

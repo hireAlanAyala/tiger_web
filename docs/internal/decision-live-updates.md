@@ -1,0 +1,318 @@
+# Decision: live updates
+
+Owner, 2026-12-11, after two design reviews and a browser experiment.
+Built the same day. For users: `docs/guide/live-partial-updates.md`.
+
+A page that is open in a browser is sent again when the data it shows
+changes. The browser asks for it with a Datastar GET, and the server
+keeps that request open: a stream. The server sends the page again
+whenever a table the page read is written by a transaction that
+committed. Nothing else causes a send.
+
+## What the developer writes
+
+One line, `// live`, under a route's `// match GET`:
+
+```ts
+// [route] .get_order
+// match GET /orders/:id
+// live
+export function route(req: RouteRequest): RouteResult | null { ... }
+```
+
+and, in the page the render returns, an element that asks for the same
+route with Datastar: `<div id="order" data-init="@get('/orders/<id>')">`
+(`examples/ecommerce-ts/handlers/get_order.ts`). No topics, no
+subscribe or publish call, no keys. The render returns the whole
+document for a navigation and for the stream alike; Datastar morphs the
+open page into it by id.
+
+The build refuses `// live` on an operation that is a cron, a worker or
+a mutation (its handle may write or dispatch), that has no `// match`,
+whose match is not a GET, or that has no `[render]`; also a second
+`// live` on a route, text after the word, and `// live` after any
+other annotation (`live_check` in `src/annotation_scanner.zig`). The
+project file carries `live_operations`, one bool per operation value,
+and the framework holds it to the same rules at compile time
+(`live_operations_check` in `src/framework/project.zig`). A live
+operation whose handler is written in Zig is refused at compile time
+(`src/app.zig`): only a sidecar's operation can be live for now.
+
+A plain navigation to a live route is answered once, as any request.
+So is a Datastar GET over HTTP/1.0, which has no chunked response, and
+a request the sidecar's route sends to an operation that is not live.
+
+A worker's completion and a cron push nothing. A page changes because
+writes were committed to a table it read, whoever committed them.
+
+## The rules, as built
+
+**When a stream is due.** The storage counts the commits that wrote a
+table (`Commits` in `src/framework/storage.zig`: a u64 counter that
+never wraps, asserted) and keeps, for each table, the counter at the
+last commit that wrote it. Tables are marked only after COMMIT has
+returned; a rolled-back transaction marks nothing. Writes run outside a
+transaction are marked before the next transaction begins, or at the
+tick. A stream keeps the tables its last render read and the counter
+when that render was dispatched. It is due when one of its tables was
+written after that counter. The commit path scans no streams.
+
+**Which tables.** SQLite's authorizer reports each table a statement
+reads or writes while SQLite prepares it, views, trigger bodies and
+foreign key actions included. Each cached statement keeps both sets as
+one u64 each. Tables are numbered by name, ignoring case, in the order
+the connection first sees them: 63 names get a bit of their own, and
+every later table, and any name over 128 bytes, shares the last bit, so
+a write to one is taken as a write to all of them. A table SQLite names
+by no name counts as every table. The capture stays on for a
+statement's whole run, from binding to last step, because SQLite
+prepares a statement again inside a step; what it reads then is added
+to its sets, which only grow. A slot collects the reads of every
+statement run for it (`slot_reads_begin`, `slot_reads_end` in
+`server.zig`).
+
+**Writes from outside.** Once a tick the server reads `PRAGMA
+data_version`; when it has changed (the `sqlite3` tool, `tiger-web
+schema apply`), every table is marked written. When it cannot be read,
+every table is marked written too.
+
+**Re-render.** A due stream's request, kept in its connection's receive
+buffer, is dispatched again through the whole pipeline as a slot of its
+own kind (`.stream`), with the identity the stream opened with and a
+fresh operation time. A page whose checksum equals the last one sent is
+not sent. A new event is never started while a send of the stream is in
+progress.
+
+**Admission** (`Streams.next` in `src/framework/live.zig`). Tried after
+worker completions and crons. One re-render in flight for the whole
+server: one sidecar runs handlers in turn, so each more would only
+delay requests. While a connection waits for a slot, only a stream due
+for more than 5 s goes first; a request waiting for the mutation turn
+does not hold re-renders back. Streams are taken round robin. A stream
+is not rendered within 500 ms of the end of its last render, so changes
+inside that time arrive as one event: 64 streams at 2 ms a render cost
+at most a quarter of the sidecar's time.
+
+**Failure.** A re-render that fails (the handler threw, the sidecar was
+killed, the time limit passed, the page does not fit) sends nothing.
+The stream stays due and is tried again after 1 s, doubling to 30 s. A
+first render that fails ends its stream, and the request is answered
+with the framework's failure page, as any failed request is. A
+stream's render whose handle answers a session change is refused as a
+violation. The failure page is never written into an open stream, and a
+stream never borrows a large response buffer.
+
+**The page's size.** A page is sent in the connection's own 64 KiB send
+buffer: at most 65,095 bytes for a page of one line
+(`http_response.stream_page_max`). Each line break costs 15 bytes more,
+so a page of nothing but line breaks fits up to 4,068 bytes
+(`stream_page_fits`). A page over the limit fails; one over the limit
+the SDK applies to any page is a violation.
+
+**Places.** 64 of the 128 connections may be streams, and one visitor
+(one browser's cookie) may hold 4: a browser opens at most six
+connections to a host, and two are left for the page's own requests. A
+stream request with no place is refused before any handler runs and
+before any CALL: the stream's headers, one chunk with `retry: N`, and
+the connection closed without the terminating chunk, so the browser
+asks again after N ms. No page is rendered; the browser already has
+it. N is 50 ms for each refusal in the last 5 s (counted in 500 ms
+buckets, so up to 0.5 s more), at least 5 s and at most 60 s, moved up
+to 20% either way at random.
+
+**Lifetime.** A stream ends after 10 minutes, moved up to 20% either
+way at random, without the terminating chunk, so the browser opens it
+again. Places rotate, and the cookie is read again.
+
+**Identity.** The signed cookie, read when the stream opens. No session
+table. A session change (sign-in or sign-out) committed for a visitor
+ends that visitor's streams, a scan of at most 64 at that commit; a
+stream whose request was still waiting for its first render is answered
+with the failure page (nothing applied).
+
+**On the wire** (`src/framework/sse.zig`). `Transfer-Encoding:
+chunked`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`; each
+event is one chunk. No part of a stream is ever the terminating chunk.
+A stream that has sent nothing for 30 s is sent an SSE comment (a
+proxy closes an idle connection; nginx's default is 60 s).
+
+**The connection** (`src/framework/connection.zig`). A state of its
+own, `.streaming`. A receive stays armed into a one-byte buffer of its
+own so that a closed tab is seen; any byte received ends the stream,
+and so do bytes that came after the request. Ending a stream from either
+side shuts the socket down, which makes the kernel give back the
+receive and any send in flight; the connection is free only when both
+have come back (`.closing`). `SimIO` models this as io_uring behaves.
+
+**Counted** (`src/trace_event.zig`): `streams_open` (a gauge),
+`streams_refused`, `stream_rerenders_sent`,
+`stream_rerenders_unchanged`, `stream_rerenders_failed`.
+
+## What the reviews changed
+
+Two reviews of the design, the owner's architecture chat and a review
+from TigerBeetle's principles, changed it before it was built:
+
+- A request with no place is refused before any handler runs, and no
+  page is rendered for it.
+- The retry a refusal tells grows with the number refused, so browsers
+  refused together do not come back together.
+- Streams end after ten minutes, so places rotate and the cookie is
+  read again.
+- 4 streams for one visitor, not 6, so a page's own requests always
+  have a connection.
+- 500 ms between re-renders of a stream, not 100.
+- One re-render in flight for the server.
+- A stream due for over 5 s goes ahead of a connection waiting for a
+  slot; before that, waiting requests go first.
+- The stream has a connection state of its own, not a flag on
+  `.sending`.
+
+## Considered and not done
+
+- **Topics and publish calls.** Every write would have to name what it
+  changes, and every page what it shows. A publish forgotten is a page
+  that stays stale with no error. SQLite already knows which tables a
+  statement reads and writes, so there is nothing to write and nothing
+  to forget.
+- **Pushing from a completion's render.** A completion has no browser:
+  which page, on which connection, for which user would be a second
+  design. A page that reads the table the completion wrote is sent
+  again anyway, rendered by its own handler for its own visitor.
+- **Per-row invalidation.** It needs the rows or keys each query read
+  and each write touched: more state per stream and work at every
+  commit. A table is coarser and never misses a change; an unchanged
+  page is not sent; measured, the cost of the extra renders to a writer
+  is within the noise (Evidence). Deferred (`docs/plans/todo.md`).
+- **A session table.** A read on every request and a schema the
+  framework owns in every project (`decision-sessions.md`). Streams are
+  in this one process's memory, so a session change ends them
+  directly.
+- **Push invalidation with a scan at commit.** Every commit would scan
+  the streams, putting work proportional to the readers inside the
+  writer's commit, the fan-out `decision-runtime-topology.md` warns
+  about. The commit updates one counter per table written; streams are
+  checked when the server asks, once a tick.
+- **A framework API to tell a page it is no longer live.** Datastar
+  already fires events for a request that fails and for one that gives
+  up (`datastar-fetch`). The guide shows them; a second channel would
+  add state to the protocol for what the browser already knows.
+- **A clean end when no place is free.** Measured: a stream that ends
+  with the terminating chunk is finished for Datastar, which never asks
+  again, and the page stays stale until reloaded. A refusal ends as an
+  error, so the browser asks again after the retry it was told.
+
+## What it does not cover
+
+- **A copied cookie after sign-out** can still open a stream, as it can
+  make any request: signing out does not revoke it
+  (`decision-sessions.md`).
+- **A permission row the page did not read.** A stream is sent again
+  only when a table its page read is written. If whether a visitor may
+  see the page depends on a row the page's queries do not read,
+  changing that row neither ends the stream nor sends it again.
+- **A reader that trickles.** Each event waits for the last to be
+  sent. The kernel closes a reader that takes nothing for 90 s
+  (`send-stall-findings.md`); one that keeps taking a few bytes holds
+  its connection, with no deadline for one event.
+- **A live operation with a Zig handler** is refused at compile time
+  (`docs/plans/todo.md`, "Live updates: a live operation with a Zig
+  handler").
+- **The page is the whole document each time**, at most what one event
+  can hold: 65,095 bytes for a page of one line.
+- **A server down for long.** Datastar retries a failed stream ten
+  times in a row, waiting 1, 2, 4, 8 and 16 s and then 30 s between
+  attempts (Datastar 1.0.0-RC.7's defaults), and then gives up: about
+  two and a half minutes when each attempt fails at once. The page
+  then needs a reload.
+- **A completion's render is still required** of a worker, and the
+  TypeScript sidecar never runs it (`docs/plans/todo.md`).
+
+## Evidence
+
+All measured on 2026-12-11.
+
+**Browser experiment, before building** (Chromium 158 headless,
+Datastar 1.0.0-RC.7):
+
+- With a response delimited by its close, a killed server looks like a
+  finished stream and Datastar does not reconnect. Chunked, it is an
+  error, and Datastar retries after 1, 2 and 4 s.
+- A stream that ends cleanly is not reconnected.
+- A `retry:` field is obeyed.
+- Patching the element that opened the stream is safe when its
+  `data-init` text is unchanged and the mode is not replace. Otherwise
+  the stream is opened again on every patch: about 5,000 requests in
+  4 s.
+- A hidden tab closes its stream within milliseconds and opens it
+  again when shown.
+- Six connections per host.
+- A Set-Cookie on a stream's answer is stored.
+
+**After building**, the example in headless Chromium with the real
+sidecar:
+
+- The order page went from not found to pending, to paid (the worker's
+  completion, 500 ms later) and to confirmed, with no reload.
+- After the server was killed and started again, the page reconnected
+  by itself in about 7 s, and a later write from the `sqlite3` tool
+  appeared on it.
+- Hiding the tab closed the stream; showing it again brought the
+  change made meanwhile.
+
+**Real sockets** (tests in `src/framework/io.zig`): after a shutdown a
+pending receive returns 0 and a pending send fails; a close with a
+receive pending cancels nothing. So a stream is ended by a shutdown,
+never a close.
+
+**SQLite prepares a statement again inside a step** whenever a bound
+value may change its plan (`LIMIT ?1` does on every run), which is why
+the capture stays on for a statement's whole run. The cost on the
+pipeline benchmarks is about 2 to 3% (`list_products` 64.1 to 66.0 µs,
+Debug).
+
+**Cost with the real sidecar** (ReleaseSafe; 64 streams, 16 visitors
+with 4 each, each on its own order; one writer confirming other orders
+in the same table for 10 s; three runs each):
+
+| | Writes a second | p99 |
+|---|---|---|
+| 64 streams | 11,355 / 12,401 / 11,287 | 0.21 to 0.26 ms |
+| No streams | 12,118 / 12,269 / 12,209 | 0.22 ms |
+
+Each run made 1,344 re-renders (64 streams, each held to one per
+500 ms), every one an unchanged page that was not sent. This is the
+cost of table-level invalidation to a writer when the pages do not
+change. It does not measure pages that change on every write, and the
+Node process's share of the CPU could not be read, because the sidecar
+polls continuously.
+
+**Tests:**
+
+- `live_fuzz` (`src/live_fuzz.zig`, in the CFO's roster): the
+  bookkeeping against a model in absolute time. Twelve planted bugs,
+  each caught within six seeds.
+- The connection's close: two planted bugs caught. Its tests, with
+  `SimIO` and no server: `src/sim_connection_streams.zig`.
+- The stream path: seven planted bugs, each caught by a test, an
+  assertion or the fuzzer. Its tests through the server:
+  `src/sim_sidecar_streams.zig`.
+- `mutation_turn_fuzz` keeps streams open beside its mutations: every
+  event is that visitor's page at a state the model had, never older
+  than the last, and the last one matches the final state. 200 seeds.
+- `src/project_tests.zig`, "an open order page is sent again when its
+  order is written": the real sidecar and a real stream read from a
+  socket.
+
+**A bug the browser check found**, fixed: a query of one row left its
+statement holding the database at an old state until its next use, so
+`PRAGMA data_version` never moved and a write from another program
+never reached a stream. The statement is now reset when the query ends
+(`query_raw` in `storage.zig`).
+
+## Deferred
+
+Each is in `docs/plans/todo.md`: per-row invalidation; revocation of a
+copied cookie; a deadline for one event sent to a reader that trickles;
+removing the render from worker completions; live operations with a
+Zig handler.

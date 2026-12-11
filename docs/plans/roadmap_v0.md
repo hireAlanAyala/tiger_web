@@ -51,7 +51,7 @@ The only missing response primitive. Everything else is covered:
 | HTML fragment | Render returns partial HTML (SSE/Datastar) |
 | Redirect | Render returns `<script>window.location='...'</script>` |
 | Empty response | Render returns `""` |
-| SSE streaming | Built in (`render.zig` handles `Connection: close`) |
+| SSE streaming | Built in: a Datastar request is answered with events; a `// live` route's stream stays open (`docs/internal/decision-live-updates.md`) |
 | JSON API | **Not supported** — render always returns HTML |
 
 JSON enables: mobile apps, SPAs, third-party integrations — all

@@ -64,7 +64,9 @@ The contract between them is one message type in each direction:
 
 The sidecar never touches storage. It receives a cache snapshot (read-only),
 runs pure computation, returns a status and a set of writes. The framework
-applies the writes to storage, renders the response, pushes SSE updates.
+applies the writes to storage and renders the response; an open live page
+that read a table the writes touched is rendered again and sent
+(`decision-live-updates.md`).
 
 ## Language-agnostic user space
 

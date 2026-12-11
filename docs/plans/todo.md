@@ -15,9 +15,14 @@
    `docs/internal/decision-wal-dispatch-crash.md`.
 
    **Left open when the plan was closed:**
-   - **Completion render over SSE.** A completion has a render so that
-     its result can be pushed to the client. Nothing delivers it today.
-     Needs its own design (which client, which connection).
+   - [x] **Completion render over SSE.** Settled by live updates
+     (2026-12-11, `docs/internal/decision-live-updates.md`): a
+     completion's render pushes nothing; a live page that read the
+     table its writes touched is sent again.
+   - [ ] **A completion's render is required and never run.** The
+     build asks a worker for a `[render]`, and the TypeScript sidecar
+     does not call it. Removing it from the annotations, the scanner
+     and the SDK is left.
    - ~~**Dispatch from native Zig handlers.**~~ **Done** (2026-12-05):
      `worker.<name>(id, body)` in a Zig `handle`, the same log entry,
      transaction, refusals and recovery as a dispatch from the sidecar
@@ -139,8 +144,9 @@
      asked for.
    - [ ] **Per-cron statistics for the developer**: when each last ran,
      how late, how many failures in a row. Only logged today.
-   - [ ] **A cron's writes do not reach open pages.** Part of the
-     live-updates design, as a completion's render is.
+   - [x] **A cron's writes do not reach open pages.** Done with live
+     updates (2026-12-11): a run's writes commit like any other, and a
+     live page that read a table they wrote is sent again.
    - [ ] **`Date.now()` in a cron is not refused.** It reads a clock the
      run's log entry does not hold; `ctx.now` is the run's time. The
      same holds for every handler: one check for all.
@@ -456,7 +462,10 @@ rest is deferred, each with why and what would start it.
   on (`failure_count` in `server.zig`; `src/trace_event.zig` says why
   `unmapped` is not counted), emitted with the other metrics as
   `metric: requests_by_failure outcome=no_room value=N`.
-- [ ] **Live updates.** First step, done 2026-12-11: a randomized
+- [x] **Live updates.** Done 2026-12-11: a route marked `// live`
+  keeps a Datastar GET open and sends the page again when a table it
+  read is written (`docs/internal/decision-live-updates.md`; for users,
+  `docs/guide/live-partial-updates.md`, rewritten). First step: a randomized
   test with many mutations in flight, answered in any order, the
   committed writes replayed in log order into a serial model and
   compared with the database after each commit; a planted lost update
@@ -466,14 +475,12 @@ rest is deferred, each with why and what would start it.
   completions notify through one point, after the commit, never from
   writes not yet committed; the race between a page's first render and
   its subscription is handled; signing out closes that visitor's
-  streams; a reconnect is checked again. `docs/guide/live-partial-updates.md`
-  describes a builder and a push that do not exist: rewrite it from
-  the design.
+  streams; a reconnect is checked again.
 
 ### Deferred until after the MVP
 
-- [ ] **Live updates: a live operation with a Zig handler** (step 5 of
-  `docs/plans/live-updates.md`, 2026-12-11). The build refuses one
+- [ ] **Live updates: a live operation with a Zig handler** (2026-12-11,
+  `docs/internal/decision-live-updates.md`). The build refuses one
   (`src/app.zig`, after `is_live`): a stream's first render is answered
   where a sidecar's page is (`stream_first_render_end` in
   `server.zig`), and a re-render is dispatched as a sidecar's request.
@@ -528,6 +535,16 @@ rest is deferred, each with why and what would start it.
   visitor id, nor of the key (changing it makes every browser a new
   visitor); a request answered as unmapped sets no cookie, so a new
   visitor's first request to an address no route has gets none.
+- [ ] **Live updates, what the first version does not do**
+  (`docs/internal/decision-live-updates.md`). A page is sent again for
+  a whole table, not for the rows it read: per-row invalidation would
+  need what each query read and each write touched. A cookie copied
+  before a sign-out can still open a stream. Access that depends on a
+  row the page does not read is not checked again when that row
+  changes. A reader that trickles holds its stream's connection with
+  no deadline for one event. A page is the whole document each time,
+  at most 65,095 bytes. Datastar gives up after ten failed attempts in
+  a row (about two and a half minutes), and the page needs a reload.
 - [ ] **A stated durability contract before anyone is told to run
   this in production**: neither file is synced, so a machine failure
   can lose acknowledged writes, and a worker's effect can outlive the
@@ -567,8 +584,9 @@ rest is deferred, each with why and what would start it.
   large response buffer for as long as it reads, nor an idle
   keep-alive connection or a half-sent request from a live client
   (keepalive probes are answered), which hold a connection: enough
-  idle clients hold all `max_connections`. Live updates' streams make
-  the connection count matter: they hold connections open by design.
+  idle clients hold all `max_connections`. Live updates' streams hold
+  connections open by design, at most 64 of the 128, so idle clients
+  and streams together can still take them all.
 
 ### Considered and not done
 
@@ -663,6 +681,18 @@ and `docs/internal/decision-runtime-topology.md`.
   source (12 MB each) and 1.3 GB of build output on 2026-12-11. Not
   fixed: to decide (for example, remove the other
   `source-*` copies and empty `zig-cache` when the release changes).
+- **The sidecar socket's forced close can complete into a reused
+  connection** (read, found while building streams, 2026-12-11). A
+  connection of `src/framework/message_bus.zig` stuck in
+  `.terminating` for 50 ticks is closed with its receive or send still
+  in flight; on io_uring that operation can complete later into the
+  connection after it is reused. The fix is the one streams use: shut
+  the socket down and wait for both to come back.
+- **The project test "the built server runs its sidecar, and restarts
+  it" counts every `tiger-*` file in `/dev/shm`** (`src/project_tests.zig`,
+  `shared_memory_count_all`), so the shared memory a killed server left
+  behind, from any run, fails it. Remove stale regions before running
+  it, or count only the test's own port.
 
 ### Investigated for the owner, 2026-12-05: nothing built
 
@@ -1134,7 +1164,7 @@ Reported by the same checks and not yet looked at again:
   on none of them; that day's run failed.
 
 Documents that contradict the code: `docs/guide/live-partial-updates.md`
-(a builder deleted in March), `docs/guide/pagination.md`,
+(a builder deleted in March; rewritten 2026-12-11), `docs/guide/pagination.md`,
 `docs/guide/scaling.md`, `docs/guide/sidecar-protocol.md` (8 slots; the
 code has 4), and the inbox, tick and outbox loop that CLAUDE.md still
 describes, removed 2026-04-04. Seen 2026-12-09: CLAUDE.md's logging

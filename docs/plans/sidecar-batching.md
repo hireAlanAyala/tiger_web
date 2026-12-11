@@ -170,9 +170,9 @@ RESULT frame body has the same shape — `byte_count` per reply, postamble count
 
 ## SSE under batching — no special handling needed
 
-Current SSE in tiger-web is short-lived request-response. Handlers return one HTML fragment (or empty string); the framework wraps it in datastar SSE framing at `app.zig:encode_response` based on `conn.is_datastar_request`, sends one event, closes the connection. Same lifecycle as any other handler — slot held only for the duration of one render+send. Datastar requests are batchable like everything else.
+Current SSE in tiger-web is short-lived request-response. Handlers return one HTML fragment (or empty string); the framework wraps it in datastar SSE framing at `app.zig:encode_response` based on `conn.is_datastar_request`, sends one event, closes the connection. Same lifecycle as any other handler — slot held only for the duration of one render+send. Datastar requests are batchable like everything else. A live page's stream (2026-12-11) keeps its connection open, but not a slot: each time it is rendered again it takes a slot for one render, like a request.
 
-A future streaming-SSE feature (long-lived connections, fan-out via WAL-tail to subscribers on `@live` URLs) is a separate plan. When it lands, it gets its own boundary (separate SHM region, broadcast-buffer-per-URL, generation counter, evict-on-slow-client) and stays out of the batched dispatch path entirely. Batching does not need to reserve slots for it today.
+Live updates were built on 2026-12-11 without a boundary of their own (`docs/internal/decision-live-updates.md`): an open page is rendered again by dispatching its request through the ordinary pipeline, one stream at a time, as a CALL like any other. Batching would carry those CALLs as it carries a request's.
 
 ---
 
@@ -350,7 +350,7 @@ TB's discipline (`devhub.zig:97-180`, `benchmark_load.zig:1043-1065, 365-430`): 
 3. **Per-request opcode location** — Payload, matches today's CALL. Trailer stays pure framing.
 4. **Worker dispatch under batching** — Trailer-order WAL append, count-delta cross-path assertion (commit + replay), Phase 0.5 fuzzer coverage. Specified above.
 5. **Auto-batcher geometry** — Single FIFO `pending_requests` sized to `connections_max`, slot drains head into one batch on free. Backed by X1 (98.3% saturation).
-6. **SSE under batching** — Current SSE is short-lived request-response (one fragment, framework wraps and closes). Datastar requests batch like everything else. Future streaming-SSE feature gets its own boundary in a separate plan.
+6. **SSE under batching** — An SSE answer is one event and a closed connection, except a live page's stream, whose connection stays open while each re-render takes a slot for one render. Datastar requests and re-renders batch like everything else (`docs/internal/decision-live-updates.md`).
 7. **Atomicity unit** — CRC-checked SHM frame. WAL has no fsync; durability not introduced.
 8. **Replay reconstructs batches** — **Option A.** WAL persists payload + trailer per CALL; replay re-decodes via `MultiBatchDecoder` exactly as TB's `state_machine.zig:2586-2644` does. Cross-path assertions (`encoder.batch_count == decoder.batch_count`, `dispatch_count_delta_for_frame`) hold at both commit and replay because the trailer is inline data, not metadata.
 9. **Partial sub-request failure** — Per-sub-request isolation. A failing sibling does not abort the batch; protocol-level failures (CRC, malformed trailer) reject the whole frame at decode. Specified above.

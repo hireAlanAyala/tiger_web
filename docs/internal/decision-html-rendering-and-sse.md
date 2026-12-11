@@ -5,6 +5,10 @@
 > The render implementation changed: the framework's `render.zig` was replaced
 > by handler-owned render functions that return `[]const u8`.
 > See also Design 008 (render-db-access.md) for post-mutation queries in render.
+> The long-lived connections deferred under "Future" were built on 2026-12-11
+> in another shape: a page marked `// live` keeps its own Datastar GET open and
+> is sent again when a table it read is written. No `GET /events`, no second
+> pool. See `decision-live-updates.md`.
 
 ## Problem
 
@@ -86,7 +90,8 @@ a `<script type="application/json">` tag and parse it themselves.
 
 `GET /` returns a complete page. Datastar actions (`@post`, `@delete`, etc.)
 send `Datastar-Request: true` automatically. Long-lived SSE connections
-(`GET /events`) are deferred — see "Future" below.
+were deferred here (see "Future" below); they exist since 2026-12-11 as
+streams of live pages (`decision-live-updates.md`).
 
 ### Full page vs fragment
 
@@ -327,10 +332,11 @@ Memory: 128 connections * 128KB = 16MB (up from 9MB).
 
 ### Broadcasts
 
-Long-lived SSE connections (`GET /events`) deferred. When needed: add route,
-`orders_changed` flag on `MessageResponse`, `broadcast_orders` in tick,
-`heartbeat_sse` for keepalive, timeout skip for long-lived connections. Build
-when there's a second order mutation or a real admin dashboard use case.
+Built on 2026-12-11, not as sketched here (`decision-live-updates.md`).
+There is no `GET /events` route, no `orders_changed` flag and no broadcast
+in the tick. A page marked `// live` keeps its own Datastar GET open, and it
+is rendered again, one stream at a time, when a table it read is written. A
+stream that has sent nothing for 30 s is sent an SSE comment.
 
 ### Two pool types
 
@@ -338,3 +344,5 @@ Separate HTTP and SSE pools with promotion mechanism. Build when SSE
 connections exceed 25% of pool utilization, memory per connection becomes a
 deployment constraint, or workload shifts to many concurrent SSE clients.
 Connection pool utilization is already tracked in `log_metrics`.
+Not built with live updates: streams share the one pool, and at most 64 of
+its 128 connections may be streams (`constants.live_streams_max`).

@@ -178,7 +178,10 @@ reviews changed:
 Each is an open entry in `docs/plans/todo.md` ("Crons"):
 
 - Per-cron statistics for the developer: last run, lateness, failures.
-- A cron's writes reaching open pages: part of the live-updates design.
+- ~~A cron's writes reaching open pages.~~ Done with live updates
+  (2026-12-11, `decision-live-updates.md`): a run's writes commit like
+  any other, and a live page that read a table they wrote is sent
+  again.
 - Native Zig crons (and with them crons in the state-machine fuzzer).
 - Refusing `Date.now()` in a handler.
 - A run is limited to what one handle may do (21 writes, 4 dispatches).

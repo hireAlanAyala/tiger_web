@@ -68,12 +68,15 @@ export function handle(_ctx: HandleContext) {
   nobody is signed in or out.
 - A worker's completion and a cron cannot sign in or out: there is no
   browser to tell. The SDK refuses it.
+- Signing in or out ends the browser's open [live pages'](live-partial-updates.md)
+  streams. Datastar opens them again, and the pages come back rendered
+  for the new user.
 
 ## What a session does not do
 
 - A sign-out changes this browser's cookie. A copy of the cookie taken
-  before it is still signed in, for up to a year: there is no list of
-  sessions on the server to strike it from.
+  before it is still signed in, for up to a year, live pages included:
+  there is no list of sessions on the server to strike it from.
 - The cookie has no `Secure` attribute. Serve the site over TLS and
   have your proxy add it if it should never travel in clear.
 - Changing the server's key (`SECRET_KEY`) signs everyone out and

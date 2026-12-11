@@ -198,10 +198,11 @@ back the dispatcher:
   (a slot is about 400 KB, too big for the stack). `acquire_idle_slot`
   picks the first `.idle` slot; release is implicit when
   `pipeline_reset` sets the slot back to `.idle`. A slot runs one of
-  three kinds (`PipelineSlot.kind`): a request (it has a connection),
-  a worker's completion (`sidecar.worker_entry`), or a cron's run
-  (`cron_index`; one at a time, `cron.Schedule.running`); only a
-  request has a client to answer. A slot holds its
+  four kinds (`PipelineSlot.kind`): a request (it has a connection),
+  a worker's completion (`sidecar.worker_entry`), a cron's run
+  (`cron_index`; one at a time, `cron.Schedule.running`), or a
+  stream's re-render (`stream`, its connection the stream's; one at a
+  time); only a request has a client to answer. A slot holds its
   operation's time (`now_ms`), the server's clock when the slot was
   taken: every CALL, handler phase and log entry of the operation uses
   it (`docs/internal/decision-operation-time.md`). A request's slot
@@ -226,6 +227,23 @@ second mutation waits (a connection in `mutation_waiting`, or its slot
 in `.execute_route_prefetch`). Reads take no turn. Without it two
 requests in flight overwrite each other's writes. See
 `docs/internal/decision-mutation-turn.md`.
+
+**Live updates.** A read whose route has `// live` is a live page. A
+Datastar GET to it over HTTP/1.1 is a stream: it takes a place before
+any handler runs (64 in all, 4 for one visitor, `Server.live`,
+`server_streams.zig`) or is refused with `retry: N`, its answer is the
+page as the first event of a chunked response, and its connection stays
+open (`.streaming`). The storage keeps, per table, the commit that last
+wrote it (`Commits`), and each statement's read and write sets from
+SQLite's authorizer; a stream keeps the tables its last render read. A
+stream that read a table written since is due, and `live.zig` picks
+which is rendered again: one at a time, 500 ms apart for a stream,
+round robin, after completions and crons. Its request, kept in the
+receive buffer, runs through the pipeline again as a `.stream` slot; an
+unchanged page is not sent. Streams end after about ten minutes, when
+their client goes, and when their visitor's session changes, never
+with the terminating chunk, so Datastar opens them again. See
+`docs/internal/decision-live-updates.md`.
 
 `try_dispatch` forks by per-op kind (`switch (runtime_for_op(op))`):
 
@@ -279,7 +297,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 
 | File | Role |
 |---|---|
-| `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout` and a cron's `// every` |
+| `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout`, a cron's `// every` and a route's `// live` (`live_check`: a read with a GET match and a render) |
 | `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
 | `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor and user: `operation_context_size`), the session byte of a handle answer (`SessionByte`), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
@@ -300,8 +318,9 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
 | `src/framework/server_workers.zig` | `ServerWorkersType(App, Server)` — the server's workers and crons, as functions that take the server (`Server.Workers`). It checks that a handle's dispatches can be taken and recorded, adds them to the pending index, sends their CALLs and their completions, and ends a worker that is dead. It also starts and ends the crons' runs. Its own file because `server.zig` is near the blob limit |
 | `src/framework/server_streams.zig` | `ServerStreamsType(Connection)` — the server's side of live updates (`Server.live`): the streams' bookkeeping bound to the connections that carry them. It opens or refuses a stream, ends its first render and its re-renders (`rerender_end`), and ends a stream when its client goes, its visitor's session changes or it has lived its time. Each tick it sends heartbeats. The glue that needs the pipeline stays in `server.zig`: a re-render is a slot of kind `.stream`, its stream's request dispatched again from the connection's receive buffer (`stream_rerender_try`, after workers and crons) |
-| `src/framework/live.zig` | `Streams` — the streams of live updates as a pure state machine, as `cron.zig`'s schedule is. It decides which places are taken, which stream is re-rendered next and when, which needs a heartbeat, which has lived its time, and the retry a refused request is told. The server gives it its tick, the storage's commit counters and a random value; `docs/plans/live-updates.md` |
-| `src/framework/connection.zig` | `ConnectionType(IO, request_body_max)` — per-connection state machine (accepting → receiving → ready → sending); its receive buffer is sized by the project's body limit, and it holds a large response buffer while sending one |
+| `src/framework/live.zig` | `Streams` — the streams of live updates as a pure state machine, as `cron.zig`'s schedule is. It decides which places are taken, which stream is re-rendered next and when, which needs a heartbeat, which has lived its time, and the retry a refused request is told. The server gives it its tick, the storage's commit counters and a random value; `docs/internal/decision-live-updates.md` |
+| `src/framework/connection.zig` | `ConnectionType(IO, request_body_max)` — per-connection state machine (receiving → ready → sending, or → streaming → closing for a stream); its receive buffer is sized by the project's body limit, and it holds a large response buffer while sending one. A stream (`stream_open`, `stream_event`, `stream_heartbeat`, `stream_end`, `stream_refuse`) keeps its request in the receive buffer, a receive armed into a byte of its own, and one send at a time from its own send buffer; it ends by a shutdown and is free when the kernel has given back its receive and send |
+| `src/framework/sse.zig` | Datastar events (one `data:` line per line of a page) and a stream's parts: its headers (chunked, `X-Accel-Buffering: no`), an event or heartbeat as one chunk, the refusal with `retry: N`; never the terminating chunk. `http_response.stream_page_max` (65,095 bytes) is the page one event holds |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser, given the project's `request_body_max` (pure parser, no response encoding — see decisions/always-200.md); the send and large response buffer sizes |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `peer_pid` (the process on the other end of a Unix socket, from the kernel), `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
@@ -322,14 +341,14 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/checksum.zig` | Aegis128L checksum — zero-key MAC, matches TB's vsr/checksum.zig |
 | `src/framework/prng.zig` | Xoshiro256++ PRNG with Ratio, Combination, Reservoir — matches TigerBeetle's stdx.PRNG |
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
-| `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts (the worker timeouts' range and default in ms and ticks, from `protocol.zig`) |
+| `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts (the worker timeouts' range and default in ms and ticks, from `protocol.zig`), and the streams' limits (`live_*`: places, the gap between renders, backoff, lifetime, heartbeat, the refusal's retry), each with its reasoning |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
 | `src/framework/message.zig` | `MessageType(Operation, body_max, handler_imports)` — the request as the pipeline carries it; a body's type is the one its native handler declares. Also `SessionAction` (none, sign in as a user, sign out), `Identity` (visitor, user, whether the visitor is new), `PipelineResponseType` |
 | `src/framework/handler.zig` | `HandlerContextType` (what a native handler's phases receive) and `ValidateHandlerType` (comptime check of a handler's four phases, run by dispatch for every native handler) |
 | `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `examples/ecommerce-zig/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, `routes_check`, `worker_timeouts_check` (each worker's timeout, `worker_timeouts_ms`, in range and whole ticks) and `cron_intervals_check` (each cron's interval, `cron_intervals_ms`: in range, whole ticks, at most `crons_max`, no route, a prefetch the server runs). The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
-| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`examples/ecommerce-zig/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker) |
+| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`examples/ecommerce-zig/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker). For live updates: the tables each statement reads and writes, from SQLite's authorizer (`TableSet`, `TableNames`, 63 names and a shared bit), the commit that last wrote each table (`Commits`, moved after COMMIT returns), and `changes_check` once a tick (writes outside a transaction, and `PRAGMA data_version` for writes from another program) |
 | `src/framework/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
 | `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart; `kill_sidecar` kills a sidecar the server gave up on (its process group, or its pid when no supervisor started it) |
 | `src/framework/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
@@ -348,7 +367,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 |---|---|
 | `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema), RunState event loop, admin socket, runtime log level filtering |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
-| `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table, the workers' timeouts (`worker_timeout_ticks`), the crons (`crons`, `cron_intervals_ticks`, `is_cron`) and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
+| `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table, the workers' timeouts (`worker_timeout_ticks`), the crons (`crons`, `cron_intervals_ticks`, `is_cron`), the live operations (`is_live`; one with a Zig handler is refused at compile time) and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
 | `examples/ecommerce-zig/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
 | `examples/ecommerce-zig/prelude.zig` | Handler prelude — single import for everything a handler needs |
 
@@ -366,7 +385,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | File | Role |
 |---|---|
 | `src/zig_sidecar.zig` | Zig sidecar benchmark — measures pure IPC overhead (separate build target) |
-| `src/annotation_scanner.zig` | Annotation scanner — emits `project.generated.zig` (with `worker_timeouts_ms`, `cron_intervals_ms`) + `manifest.json` (with a worker's `timeout_ms`, a cron's `every_ms`) from handler annotations |
+| `src/annotation_scanner.zig` | Annotation scanner — emits `project.generated.zig` (with `worker_timeouts_ms`, `cron_intervals_ms`, `live_operations`) + `manifest.json` (with a worker's `timeout_ms`, a cron's `every_ms`, a route's `live`) from handler annotations |
 
 **Tracing & observability**
 
@@ -414,7 +433,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/row_format_fuzz.zig` | Row format fuzzer — random row sets through serialize/deserialize round-trip |
 | `src/message_bus_fuzz.zig` | Message bus transport fuzzer |
 | `src/cron_fuzz.zig` | Cron schedule fuzzer — `cron.zig`'s schedule against a model in absolute 64-bit time, random ticks and outcomes, starting near the tick counter's wrap |
-| `src/live_fuzz.zig` | Live streams fuzzer — `live.zig`'s bookkeeping against a model of the plan's rules in absolute 64-bit time, starting near the tick counter's wrap. Each step opens, closes, commits, renders, sends or ends streams, and the machine's state must equal the model's after it |
+| `src/live_fuzz.zig` | Live streams fuzzer — `live.zig`'s bookkeeping against a model of its rules in absolute 64-bit time, starting near the tick counter's wrap. Each step opens, closes, commits, renders, sends or ends streams, and the machine's state must equal the model's after it |
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
 | `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly; each request sends a valid, forged or no cookie, and the CALLs' visitor and user and the response's cookie are checked |

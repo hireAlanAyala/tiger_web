@@ -75,7 +75,11 @@ export function render(ctx: RenderContext): string {
    ordinary `handle`: no `await`, writes through `db.execute`.
 
 The worker's own file needs no `[route]` and no `[prefetch]`: nothing
-requests it from outside.
+requests it from outside. Its `[render]` is required, but nothing it
+returns is shown: the request that asked for the worker was answered
+long before. A page that shows the order sees the payment because the
+handler's writes are saved; make that page
+[live](live-partial-updates.md) and it is sent again when they are.
 
 ## What each part is given
 
