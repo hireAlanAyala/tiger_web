@@ -8,6 +8,9 @@ const project = @import("project");
 /// The event definitions describe the system, which includes domain types.
 pub const Operation = project.Operation;
 pub const Status = project.Status;
+/// Ours: how a request, worker completion or cron run the server gave
+/// up on ended (the failure counters below).
+pub const CancelOutcome = @import("framework/server.zig").CancelOutcome;
 
 /// Maps an exhaustive enum value from an enum type that might potentially start with a non-zero
 /// value or be sparse to a continuous index that fits within enum_count().
@@ -352,6 +355,22 @@ pub const EventMetric = union(enum) {
     // Per-status counters — one slot per Status variant.
     requests_by_status: struct { status: Status },
 
+    // Ours (TB has no answer that is not a reply): every answer is HTTP
+    // 200, so these are the only signal of the server giving up on
+    // work. One slot per `CancelOutcome`, counted once per piece of work
+    // when its slot is cancelled (`cancel_slot` in `server.zig`), and,
+    // for a request, also when it is answered with the failure page
+    // before it had a slot. `unmapped` is never counted: it is not a
+    // failure page but the answer to a request the app does not serve,
+    // the same as for a URL no route matches, which never takes a slot
+    // and is not counted either; counting the one and not the other
+    // would split one answer between two signals. A worker completion
+    // or a cron run has no route and no page, so `unmapped` and
+    // `saved_not_shown` never come for them.
+    requests_by_failure: struct { outcome: CancelOutcome },
+    worker_completions_by_failure: struct { outcome: CancelOutcome },
+    cron_runs_by_failure: struct { outcome: CancelOutcome },
+
     pub const slot_limits = std.enums.EnumArray(Tag, u32).init(.{
         .connections_active = 1,
         .connections_receiving = 1,
@@ -359,6 +378,9 @@ pub const EventMetric = union(enum) {
         .connections_sending = 1,
         .requests_by_operation = enum_count(Operation),
         .requests_by_status = enum_count(Status),
+        .requests_by_failure = enum_count(CancelOutcome),
+        .worker_completions_by_failure = enum_count(CancelOutcome),
+        .cron_runs_by_failure = enum_count(CancelOutcome),
     });
 
     pub const slot_bases = array: {
@@ -390,6 +412,16 @@ pub const EventMetric = union(enum) {
                 const offset = index_from_enum(data.status);
                 assert(offset < slot_limits.get(.requests_by_status));
                 return slot_bases.get(.requests_by_status) + offset;
+            },
+            // Ours: TB's grouping of the events that share a field
+            // (`.table_count_visible, .table_count_visible_max`).
+            inline .requests_by_failure,
+            .worker_completions_by_failure,
+            .cron_runs_by_failure,
+            => |data| {
+                const offset = index_from_enum(data.outcome);
+                assert(offset < slot_limits.get(event.*));
+                return slot_bases.get(event.*) + offset;
             },
             else => {
                 return slot_bases.get(event.*);

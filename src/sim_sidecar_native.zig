@@ -22,6 +22,8 @@ const native_path = sidecar_harness.native_path;
 const TestHarness = sidecar_harness.TestHarness;
 const FailureOutcome = sidecar_harness.FailureOutcome;
 const fill_pending_index = sidecar_harness.fill_pending_index;
+const failures_counted = sidecar_harness.failures_counted;
+const expect_failures_counted = sidecar_harness.expect_failures_counted;
 
 // =====================================================================
 // Native worker dispatch: `worker.<name>(id, body)` in a Zig handle
@@ -532,10 +534,12 @@ test "native page: a Datastar page over the response's limit says the writes wer
     native_script.render_len = page_max + 1;
     const op_before = h.wal.?.op;
     const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
+    const failures_before = failures_counted(&h);
     h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
     const resp_over = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try resp_over.expect_failure_datastar(.saved_not_shown);
+    try expect_failures_counted(&h, failures_before, .requests, .saved_not_shown, 1);
     try std.testing.expect(std.mem.indexOf(u8, resp_over.body, "ppp") == null);
     try std.testing.expect(native_row_committed(&h));
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
@@ -610,10 +614,12 @@ test "native page: a mutation that changed nothing, its page over the limit, has
 
     native_script.render_len = page_max + 1;
     const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
+    const failures_before = failures_counted(&h);
     h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try resp.expect_failure_datastar(.failed);
+    try expect_failures_counted(&h, failures_before, .requests, .failed, 1);
     try std.testing.expect(!native_row_committed(&h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
     h.prepare_next_request();

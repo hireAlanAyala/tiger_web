@@ -446,9 +446,16 @@ rest is deferred, each with why and what would start it.
   framing: each line of a page is its own `data: elements` line, and a
   Datastar page is checked by its size once encoded (`sse.zig`,
   `http_response.page_fits`).
-- [ ] **Failure outcomes counted**: how many requests ended in each
+- [x] **Failure outcomes counted**: how many requests ended in each
   framework failure page, by outcome, in the metrics the server
   already emits. With every answer a 200, this is the only signal.
+  Done 2026-12-11: `requests_by_failure`, `worker_completions_by_failure`
+  and `cron_runs_by_failure`, each by outcome (`CancelOutcome`:
+  nothing_applied, no_room, failed, no_log, violation,
+  saved_not_shown), counted once per piece of work the server gives up
+  on (`failure_count` in `server.zig`; `src/trace_event.zig` says why
+  `unmapped` is not counted), emitted with the other metrics as
+  `metric: requests_by_failure outcome=no_room value=N`.
 - [ ] **Live updates.** First step: a randomized test with many
   mutations in flight, answered in any order, the committed writes
   replayed in log order into a serial model and compared with the
@@ -540,6 +547,15 @@ rest is deferred, each with why and what would start it.
   between the server recording a kill and carrying it out.
 - [ ] **Rebuild time** (the chat): 16 s for a rebuild of a project's
   server is long for a web framework's loop.
+- [ ] **What nothing closes today** (measured 2026-12-11,
+  `docs/internal/send-stall-findings.md`). The kernel's 90 s timeout
+  closes a client that stops reading or vanishes; nothing closes a
+  reader that trickles (each byte restarts the 90 s), which holds a
+  large response buffer for as long as it reads, nor an idle
+  keep-alive connection or a half-sent request from a live client
+  (keepalive probes are answered), which hold a connection: enough
+  idle clients hold all `max_connections`. Live updates' streams make
+  the connection count matter: they hold connections open by design.
 
 ### Considered and not done
 
@@ -1445,7 +1461,11 @@ three time horizons, three output formats:
 
 **What each metric covers:**
 - `requests_by_operation` (count): which operations are hot
-- `requests_by_status` (count): what's failing and why
+- `requests_by_status` (count): the statuses handlers returned
+- `requests_by_failure`, `worker_completions_by_failure`,
+  `cron_runs_by_failure` (count, by `outcome`): what the server gave
+  up on, and how: every answer is a 200, so these are where failures
+  show (`metric: requests_by_failure outcome=violation value=3`)
 - `pipeline_stage` timing (min/max/avg/count): per-stage latency (route/prefetch/handle/render)
 - `connections_*` gauges: server health
 

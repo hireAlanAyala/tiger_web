@@ -23,6 +23,9 @@ const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
 const run_server_ticks = sidecar_harness.run_server_ticks;
 const one_slot_waits_for_the_turn = sidecar_harness.one_slot_waits_for_the_turn;
+const failures_counted = sidecar_harness.failures_counted;
+const expect_failures_counted = sidecar_harness.expect_failures_counted;
+const expect_no_failures_counted = sidecar_harness.expect_no_failures_counted;
 
 test "project: the server under test is a TypeScript project's" {
     // Nothing forces a request to the sidecar: but for one operation
@@ -104,10 +107,13 @@ test "sidecar: basic request-response" {
     try std.testing.expect(h.server.sidecar_any_ready());
 
     h.connect_http();
+    const failures_before = failures_counted(&h);
     h.inject_post();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
+    // A request answered is no failure.
+    try expect_no_failures_counted(&h, failures_before);
 }
 
 test "sidecar: down at startup → nothing applied" {
@@ -119,10 +125,13 @@ test "sidecar: down at startup → nothing applied" {
     try std.testing.expect(!h.server.sidecar_any_ready());
 
     h.connect_http();
+    const failures_before = failures_counted(&h);
     h.inject_post();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_failure(.nothing_applied);
+    // Answered before it had a slot, and counted once.
+    try expect_failures_counted(&h, failures_before, .requests, .nothing_applied, 1);
 }
 
 test "sidecar: down at startup, a Datastar request gets the failure as an event" {
@@ -148,6 +157,7 @@ test "sidecar: disconnect mid-request → nothing applied" {
 
     h.connect_sidecar();
     h.connect_http();
+    const failures_before = failures_counted(&h);
     h.inject_post();
 
     // Let the server start processing (CALL sent to sidecar).
@@ -160,6 +170,7 @@ test "sidecar: disconnect mid-request → nothing applied" {
     // The failure page, nothing applied (the pipeline was reset).
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_failure(.nothing_applied);
+    try expect_failures_counted(&h, failures_before, .requests, .nothing_applied, 1);
     // A sidecar that went away is not killed: it is gone.
     try std.testing.expectEqual(@as(usize, 0), h.kills().len);
 }

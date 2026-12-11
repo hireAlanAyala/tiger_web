@@ -114,6 +114,48 @@ pub const CommitStage = enum {
     render,
 };
 
+/// What is known about a request whose slot is cancelled, and
+/// so what its client is told. Every answer is 200; the page
+/// says what happened. Public, and outside `ServerType`, for the
+/// tracer: the server counts the requests, worker completions and cron
+/// runs that end in each (`trace_event.zig`, `requests_by_failure`,
+/// `worker_completions_by_failure`, `cron_runs_by_failure`).
+pub const CancelOutcome = enum {
+    /// The app does not accept this request. Same response as a
+    /// request no route pattern matches.
+    unmapped,
+    /// The failure page: nothing was applied, and asking again
+    /// can work (`failure_page.Outcome.nothing_applied`).
+    nothing_applied,
+    /// As `nothing_applied`, for an answer refused for room the
+    /// server lacks now (the pending index, the large response
+    /// buffers): the client is told the same. Its own name for
+    /// a cron, whose run refused for room is not a failure and
+    /// does not back off (`cron.Outcome.no_room`).
+    no_room,
+    /// The failure page: nothing was applied, and the request
+    /// as it is cannot succeed (`failure_page.Outcome.failed`).
+    failed,
+    /// As `failed`, for a handle that dispatches a worker while
+    /// the server has no log to record it in
+    /// (`dispatches_have_log`): asking again will not help
+    /// until the server is restarted. Its own name for a cron,
+    /// whose run is not at fault and does not back off (it ends
+    /// `cron.Outcome.no_room`), and for a worker completion,
+    /// whose dispatch ends dead at once, as for `failed`.
+    no_log,
+    /// As `failed`, for a sidecar's answer that breaks the
+    /// protocol: it does not parse, or is over a limit the SDK
+    /// refuses at the call, so no correct sidecar sends it,
+    /// whatever its handlers or the client do. The connection
+    /// of its process is closed after the request is answered
+    /// (`docs/internal/decision-sidecar-fault-model.md`).
+    violation,
+    /// The failure page: the writes committed and the page could
+    /// not be produced (`failure_page.Outcome.saved_not_shown`).
+    saved_not_shown,
+};
+
 pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type) type {
     comptime {
         // Validate App declarations — good errors at the boundary, not inside the guts.
@@ -857,12 +899,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     server.suspend_connection(conn);
                     return;
                 }
+                // Counted here, with no slot to cancel (`failure_count`).
+                server.tracer.count(
+                    .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
+                    1,
+                );
                 server.failure_respond(conn, .nothing_applied, .none);
                 return;
             }
 
             const slot = server.acquire_idle_slot() orelse {
                 if (server.all_sidecar_slots_stuck()) {
+                    server.tracer.count(
+                        .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
+                        1,
+                    );
                     server.failure_respond(conn, .nothing_applied, .none);
                     return;
                 }
@@ -3540,44 +3591,32 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             out_of_dispatch_caller_drains,
         };
 
-        /// What is known about a request whose slot is cancelled, and
-        /// so what its client is told. Every answer is 200; the page
-        /// says what happened.
-        const CancelOutcome = enum {
-            /// The app does not accept this request. Same response as a
-            /// request no route pattern matches.
-            unmapped,
-            /// The failure page: nothing was applied, and asking again
-            /// can work (`failure_page.Outcome.nothing_applied`).
-            nothing_applied,
-            /// As `nothing_applied`, for an answer refused for room the
-            /// server lacks now (the pending index, the large response
-            /// buffers): the client is told the same. Its own name for
-            /// a cron, whose run refused for room is not a failure and
-            /// does not back off (`cron.Outcome.no_room`).
-            no_room,
-            /// The failure page: nothing was applied, and the request
-            /// as it is cannot succeed (`failure_page.Outcome.failed`).
-            failed,
-            /// As `failed`, for a handle that dispatches a worker while
-            /// the server has no log to record it in
-            /// (`dispatches_have_log`): asking again will not help
-            /// until the server is restarted. Its own name for a cron,
-            /// whose run is not at fault and does not back off (it ends
-            /// `cron.Outcome.no_room`), and for a worker completion,
-            /// whose dispatch ends dead at once, as for `failed`.
-            no_log,
-            /// As `failed`, for a sidecar's answer that breaks the
-            /// protocol: it does not parse, or is over a limit the SDK
-            /// refuses at the call, so no correct sidecar sends it,
-            /// whatever its handlers or the client do. The connection
-            /// of its process is closed after the request is answered
-            /// (`docs/internal/decision-sidecar-fault-model.md`).
-            violation,
-            /// The failure page: the writes committed and the page could
-            /// not be produced (`failure_page.Outcome.saved_not_shown`).
-            saved_not_shown,
-        };
+        /// Count a slot the server gave up on, once, by what it was and
+        /// how it ended (`trace_event.zig`: why `unmapped` is not
+        /// counted). A request counts whether or not its client is
+        /// still there to be answered: it ended in this outcome.
+        fn failure_count(server: *Server, slot: *const PipelineSlot, outcome: CancelOutcome) void {
+            assert(slot.stage != .idle);
+            switch (slot.kind) {
+                .request => {
+                    if (outcome == .unmapped) return;
+                    server.tracer.count(.{ .requests_by_failure = .{ .outcome = outcome } }, 1);
+                },
+                .worker_completion => {
+                    assert(outcome != .unmapped);
+                    server.tracer.count(
+                        .{ .worker_completions_by_failure = .{ .outcome = outcome } },
+                        1,
+                    );
+                },
+                .cron => {
+                    assert(outcome != .unmapped);
+                    assert(outcome != .saved_not_shown);
+                    server.tracer.count(.{ .cron_runs_by_failure = .{ .outcome = outcome } }, 1);
+                },
+                .none => unreachable,
+            }
+        }
 
         /// What a cancelled slot of a worker completion or a cron ends,
         /// before the reset: the completion's dispatch, the cron's run.
@@ -3661,6 +3700,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 log.mark.warn("sidecar: protocol violation by .{s}: closing the connection of " ++
                     "its process", .{@tagName(slot.sidecar.operation)});
             }
+            server.failure_count(slot, outcome);
             server.cancel_slot_work_end(slot, outcome);
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
@@ -4377,7 +4417,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (!sent) {
                 // Its query's failure is logged where it ran; a CALL
                 // not sent (the shared memory is not set up) is a
-                // failure as well, and it waits as one does.
+                // failure as well, and it waits as one does. Its slot
+                // is not cancelled: counted here (`failure_count`).
+                server.tracer.count(.{ .cron_runs_by_failure = .{ .outcome = .failed } }, 1);
                 server.cron_run_end(slot, .failed);
                 server.pipeline_reset(slot);
             }

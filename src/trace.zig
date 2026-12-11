@@ -346,24 +346,8 @@ pub fn emit_metrics(tracer: *Tracer) void {
 
     for (&tracer.events_metric) |*metric_opt| {
         const m = metric_opt.* orelse continue;
-        switch (m.event) {
-            inline else => |data| {
-                if (@TypeOf(data) == void) {
-                    log.info("metric: {s} value={d}", .{ @tagName(m.event), m.value });
-                } else {
-                    // Use format_data to emit domain enum names (TB pattern).
-                    // Output: "metric: requests_by_operation operation=create_product value=5"
-                    var name_buf: [128]u8 = undefined;
-                    var name_stream = std.io.fixedBufferStream(&name_buf);
-                    @import("trace_event.zig").format_data(data, name_stream.writer()) catch {};
-                    log.info("metric: {s} {s} value={d}", .{
-                        @tagName(m.event),
-                        name_stream.getWritten(),
-                        m.value,
-                    });
-                }
-            },
-        }
+        var line_buf: [metric_line_max]u8 = undefined;
+        log.info("{s}", .{metric_line(m, &line_buf)});
     }
 
     for (&tracer.events_timing) |*timing_opt| {
@@ -379,6 +363,32 @@ pub fn emit_metrics(tracer: *Tracer) void {
 
     @memset(&tracer.events_metric, null);
     @memset(&tracer.events_timing, null);
+}
+
+/// The longest line `metric_line` writes: "metric: ", the longest event
+/// name and its data (an enum field's name and its longest value's,
+/// 128 at most, as the buffer for them was before), " value=" and an
+/// i65 (20 digits and a sign). An excess is cut, not a crash.
+const metric_line_max = 256;
+
+/// Ours: the line `emit_metrics` logs for a metric, written apart so
+/// that a test can read it. Domain enum names through `format_data`
+/// (TB pattern): "metric: requests_by_operation operation=create_product
+/// value=5", "metric: connections_active value=3".
+fn metric_line(metric: EventMetricAggregate, buf: *[metric_line_max]u8) []const u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const writer = stream.writer();
+    switch (metric.event) {
+        inline else => |data| {
+            writer.print("metric: {s}", .{@tagName(metric.event)}) catch {};
+            if (@TypeOf(data) != void) {
+                writer.writeByte(' ') catch {};
+                @import("trace_event.zig").format_data(data, writer) catch {};
+            }
+            writer.print(" value={d}", .{metric.value}) catch {};
+        },
+    }
+    return stream.getWritten();
 }
 
 // Timing works by storing the min, max, sum and count of each value provided. The avg is calculated
@@ -605,4 +615,53 @@ test "emit_metrics resets gauges and counters" {
     }).slot();
     try std.testing.expect(tracer.events_metric[gauge_slot] == null);
     try std.testing.expect(tracer.events_metric[count_slot] == null);
+}
+
+// Ours: the failure counters (`trace_event.zig`, `requests_by_failure`).
+test "failure counters: one slot per counter and outcome, named in the metric line" {
+    var sim = init_time(.{ .resolution = 1000 });
+    const time = sim.time();
+
+    var tracer = try Tracer.init(std.testing.allocator, time, .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    tracer.count(.{ .requests_by_failure = .{ .outcome = .no_room } }, 1);
+    tracer.count(.{ .requests_by_failure = .{ .outcome = .no_room } }, 1);
+    tracer.count(.{ .worker_completions_by_failure = .{ .outcome = .failed } }, 1);
+    tracer.count(.{ .cron_runs_by_failure = .{ .outcome = .violation } }, 1);
+
+    const requests: EventMetric = .{ .requests_by_failure = .{ .outcome = .no_room } };
+    const completions: EventMetric = .{
+        .worker_completions_by_failure = .{ .outcome = .failed },
+    };
+    const crons: EventMetric = .{ .cron_runs_by_failure = .{ .outcome = .violation } };
+    const other: EventMetric = .{ .requests_by_failure = .{ .outcome = .failed } };
+    try std.testing.expect(requests.slot() != completions.slot());
+    try std.testing.expect(completions.slot() != crons.slot());
+    try std.testing.expect(requests.slot() != other.slot());
+    try std.testing.expect(tracer.events_metric[other.slot()] == null);
+
+    var line_buf: [metric_line_max]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "metric: requests_by_failure outcome=no_room value=2",
+        metric_line(tracer.events_metric[requests.slot()].?, &line_buf),
+    );
+    try std.testing.expectEqualStrings(
+        "metric: worker_completions_by_failure outcome=failed value=1",
+        metric_line(tracer.events_metric[completions.slot()].?, &line_buf),
+    );
+    try std.testing.expectEqualStrings(
+        "metric: cron_runs_by_failure outcome=violation value=1",
+        metric_line(tracer.events_metric[crons.slot()].?, &line_buf),
+    );
+    // The lines of the metrics there were before, unchanged.
+    tracer.gauge(.connections_active, 3);
+    const gauge_slot = (EventMetric{ .connections_active = {} }).slot();
+    try std.testing.expectEqualStrings(
+        "metric: connections_active value=3",
+        metric_line(tracer.events_metric[gauge_slot].?, &line_buf),
+    );
+
+    tracer.emit_metrics();
+    try std.testing.expect(tracer.events_metric[requests.slot()] == null);
 }

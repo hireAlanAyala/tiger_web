@@ -313,10 +313,14 @@ test "1-RT: a request the handler's route declines is answered as unmapped" {
     h.sidecar.route_decline = .routed;
 
     const mark = marks.check("sidecar: route declined");
+    const failures_before = sidecar_harness.failures_counted(&h);
     const path = "/products/aabbccdd11223344aabbccdd11223344";
     h.io.inject_put(TestHarness.http_slot, path, "{\"name\":\"Widget\"}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
+    // Not a failure: an unmapped answer is not counted, as a URL no
+    // route matches is not (`trace_event.zig`).
+    try sidecar_harness.expect_no_failures_counted(&h, failures_before);
 
     // The same answer a request with no matching pattern gets: the
     // sidecar is healthy, the request is not one the app accepts.

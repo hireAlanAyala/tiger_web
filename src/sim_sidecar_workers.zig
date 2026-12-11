@@ -11,6 +11,8 @@ const marks = @import("framework/marks.zig");
 const constants = @import("framework/constants.zig");
 const worker_operation = sidecar_harness.worker_operation;
 const worker_name = sidecar_harness.worker_name;
+const failures_counted = sidecar_harness.failures_counted;
+const expect_failures_counted = sidecar_harness.expect_failures_counted;
 const worker_operation_second = sidecar_harness.worker_operation_second;
 const worker_name_second = sidecar_harness.worker_name_second;
 const worker_dispatch_id = sidecar_harness.worker_dispatch_id;
@@ -233,10 +235,12 @@ test "worker: while the log is off, a request that dispatches is refused whole; 
     h.sidecar.dispatch_worker_name = worker_name;
     const op_off = h.wal.?.op;
     const mark = marks.check("handle refused: no log: .");
+    const failures_before = failures_counted(&h);
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try resp.expect_failure(.failed);
+    try expect_failures_counted(&h, failures_before, .requests, .no_log, 1);
     try std.testing.expectEqual(op_off, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
     for (0..TestHarness.max_wait_ticks) |_| {
@@ -288,9 +292,11 @@ test "worker: while the log is off, a completion that dispatches is refused, its
     h.sidecar.completion_dispatch_name = worker_name;
     const completions_before = h.sidecar.completion_calls_processed;
     const mark = marks.check("handle refused: no log: .");
+    const failures_before = failures_counted(&h);
     h.complete_worker(.success, "{}");
     h.run_until(TestHarness.worker_lifecycle_settled);
     try mark.expect_hit();
+    try expect_failures_counted(&h, failures_before, .worker_completions, .no_log, 1);
     // Asked once, and not again.
     try std.testing.expectEqual(completions_before + 1, h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(@as(u64, 1), h.server.log_off_completions);
@@ -500,9 +506,11 @@ test "worker: a completion whose write fails resolves the dispatch as dead, once
     h.sidecar.write_sql = row_taken;
 
     const mark = marks.check("handler write failed");
+    const failures_before = failures_counted(&h);
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
     try std.testing.expect(h.worker_lifecycle_settles());
     try mark.expect_hit();
+    try expect_failures_counted(&h, failures_before, .worker_completions, .failed, 1);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
 
@@ -527,6 +535,7 @@ test "worker: a completion cut off by its sidecar's end is delivered again, thre
     h.connect_http();
     const wal_op_dispatched = try h.dispatch_worker();
 
+    const failures_before = failures_counted(&h);
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
     for (1..constants.worker_completion_deliveries_max + 1) |delivery| {
         h.run_server_until(TestHarness.completion_in_flight);
@@ -540,6 +549,14 @@ test "worker: a completion cut off by its sidecar's end is delivered again, thre
         h.connect_sidecar();
     }
     try std.testing.expect(h.worker_lifecycle_settles());
+    // Each delivery cut off is counted: nothing of it was applied.
+    try expect_failures_counted(
+        &h,
+        failures_before,
+        .worker_completions,
+        .nothing_applied,
+        constants.worker_completion_deliveries_max,
+    );
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
     try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
@@ -562,9 +579,11 @@ test "worker: a completion whose handler fails is delivered once, and its dispat
 
     h.sidecar.completion_fails = true;
     const mark = marks.check("its completion's answer was refused, not delivered again");
+    const failures_before = failures_counted(&h);
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
     try std.testing.expect(h.worker_lifecycle_settles());
     try mark.expect_hit();
+    try expect_failures_counted(&h, failures_before, .worker_completions, .failed, 1);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
     // A failure is no violation: the process keeps its connection.
@@ -591,9 +610,11 @@ test "worker: a completion whose answer breaks the protocol is not delivered to 
 
     h.sidecar.handle_result_cut_short = true;
     const mark = marks.check("its completion's answer was refused, not delivered again");
+    const failures_before = failures_counted(&h);
     h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
     h.run_until(TestHarness.sidecar_disconnected);
     try mark.expect_hit();
+    try expect_failures_counted(&h, failures_before, .worker_completions, .violation, 1);
     try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
 
     h.sidecar.handle_result_cut_short = false;
@@ -698,12 +719,14 @@ test "worker: a dispatch there is no room for is refused before it is logged" {
     const mark = marks.check("sidecar: handle RESULT refused");
     h.sidecar.dispatch_worker_name = worker_name;
     h.sidecar.write_sql = row;
+    const failures_before = failures_counted(&h);
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.dispatch_worker_name = null;
     h.sidecar.write_sql = null;
     try mark.expect_hit();
     try resp.expect_failure(.nothing_applied);
+    try expect_failures_counted(&h, failures_before, .requests, .no_room, 1);
     try std.testing.expectEqual(wal_op_full, h.wal.?.op);
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
     try std.testing.expect(h.storage.execute(row, .{}));

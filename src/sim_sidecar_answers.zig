@@ -21,6 +21,8 @@ const rows_count = sidecar_harness.rows_count;
 const answer_with_inserts = sidecar_harness.answer_with_inserts;
 const expect_rows_inserted = sidecar_harness.expect_rows_inserted;
 const expect_datastar_page = sidecar_harness.expect_datastar_page;
+const failures_counted = sidecar_harness.failures_counted;
+const expect_failures_counted = sidecar_harness.expect_failures_counted;
 
 test "sidecar: a write that fails rolls the request back and fails it" {
     // A handler returned two writes and a worker dispatch. The second
@@ -44,11 +46,13 @@ test "sidecar: a write that fails rolls the request back and fails it" {
     const wal_op_before = h.wal.?.op;
 
     const mark = marks.check("handler write failed");
+    const failures_before = failures_counted(&h);
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 
     try resp.expect_failure(.failed);
+    try expect_failures_counted(&h, failures_before, .requests, .failed, 1);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
     // The database refused it, not the protocol: the sidecar stays.
     try std.testing.expect(h.server.sidecar_any_ready());
@@ -134,6 +138,7 @@ fn expect_answer_refused(
     refusal: Refusal,
 ) !void {
     const rows_before = rows_count(h);
+    const failures_before = failures_counted(h);
     h.sidecar.handle_result_data = answer;
     const mark = marks.check(mark_text);
     h.inject_post();
@@ -143,6 +148,11 @@ fn expect_answer_refused(
         .violation => .failed,
         .nothing_applied => .nothing_applied,
     });
+    // Counted by why: the page says only "failed" or "nothing applied".
+    try expect_failures_counted(h, failures_before, .requests, switch (refusal) {
+        .violation => .violation,
+        .nothing_applied => .no_room,
+    }, 1);
     try std.testing.expectEqual(rows_before, rows_count(h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
     // A violation closes the sidecar's connection; what the server

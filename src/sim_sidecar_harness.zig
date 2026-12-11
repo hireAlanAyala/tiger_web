@@ -2011,6 +2011,58 @@ pub fn expect_datastar_page(body: []const u8, page: []const u8) !void {
     try std.testing.expectEqual(sse.patch_event_size(page), body.len);
 }
 
+/// What the server gave up on, as its metrics count it
+/// (`trace_event.zig`, `requests_by_failure` and its two siblings).
+pub const FailureCounter = enum { requests, worker_completions, cron_runs };
+pub const CancelOutcome = @import("framework/server.zig").CancelOutcome;
+const outcome_count = std.meta.fields(CancelOutcome).len;
+
+/// Every failure counter's value now, to compare with after.
+pub const Failures = [std.meta.fields(FailureCounter).len][outcome_count]i65;
+
+pub fn failures_counted(h: *const TestHarness) Failures {
+    var counted: Failures = undefined;
+    for (std.enums.values(FailureCounter), 0..) |counter, counter_index| {
+        for (std.enums.values(CancelOutcome), 0..) |outcome, outcome_index| {
+            const event: Trace.EventMetric = switch (counter) {
+                .requests => .{ .requests_by_failure = .{ .outcome = outcome } },
+                .worker_completions => .{
+                    .worker_completions_by_failure = .{ .outcome = outcome },
+                },
+                .cron_runs => .{ .cron_runs_by_failure = .{ .outcome = outcome } },
+            };
+            const aggregate = h.tracer.events_metric[event.slot()];
+            counted[counter_index][outcome_index] = if (aggregate) |a| a.value else 0;
+        }
+    }
+    return counted;
+}
+
+/// Since `before`, `counter` counted `outcome` exactly `count` times,
+/// and no other failure counter moved. `count` 0: none moved.
+pub fn expect_failures_counted(
+    h: *const TestHarness,
+    before: Failures,
+    counter: FailureCounter,
+    outcome: CancelOutcome,
+    count: i65,
+) !void {
+    const after = failures_counted(h);
+    for (0..after.len) |counter_index| {
+        for (0..outcome_count) |outcome_index| {
+            const expected = before[counter_index][outcome_index] +
+                @as(i65, if (counter_index == @intFromEnum(counter) and
+                    outcome_index == @intFromEnum(outcome)) count else 0);
+            try std.testing.expectEqual(expected, after[counter_index][outcome_index]);
+        }
+    }
+}
+
+/// Since `before`, no failure counter moved.
+pub fn expect_no_failures_counted(h: *const TestHarness, before: Failures) !void {
+    try std.testing.expectEqualDeep(before, failures_counted(h));
+}
+
 /// Bytes a test can tell apart: letters that run on from `seed`.
 pub fn fill(target: []u8, seed: u8) void {
     for (target, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast((seed + index) % 26));

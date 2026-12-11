@@ -371,6 +371,11 @@ fn backoff_check(h: *TestHarness, failure: Failure) !void {
             },
         }
         const mark = marks.check("cron .{s}: failed");
+        // Taken just before the run: the metrics are emitted, and the
+        // counters cleared, every `metrics_interval_ticks`, and the
+        // backoff waits longer than that.
+        purge_due_within(h, 1);
+        const failures_before = sidecar_harness.failures_counted(h);
         _ = try cron_run_next(h, purge);
         if (failure == .closed) {
             h.sidecar.disconnect();
@@ -378,6 +383,14 @@ fn backoff_check(h: *TestHarness, failure: Failure) !void {
         }
         _ = try cron_run_ended(h, purge_index);
         try mark.expect_hit();
+        // Counted once, by how it ended: a sidecar that went away, or
+        // did not answer and was cut off, left nothing applied.
+        const outcome: sidecar_harness.CancelOutcome = switch (failure) {
+            .handler, .write => .failed,
+            .violation => .violation,
+            .timeout, .closed => .nothing_applied,
+        };
+        try sidecar_harness.expect_failures_counted(h, failures_before, .cron_runs, outcome, 1);
         try std.testing.expectEqual(failures, purge_entry.failures);
         const wait_expected = purge_interval_ticks << @intCast(failures - 1);
         try std.testing.expectEqual(wait_expected, purge_entry.wait_ticks);
@@ -392,8 +405,11 @@ fn backoff_check(h: *TestHarness, failure: Failure) !void {
     }
     h.sidecar.cron_answer = .ok;
     h.sidecar.cron_write_sql = null;
+    purge_due_within(h, 1);
+    const failures_before = sidecar_harness.failures_counted(h);
     _ = try cron_run_next(h, purge);
     _ = try cron_run_ended(h, purge_index);
+    try sidecar_harness.expect_no_failures_counted(h, failures_before);
     try std.testing.expectEqual(@as(u32, 0), purge_entry.failures);
     try std.testing.expectEqual(purge_interval_ticks, purge_entry.wait_ticks);
 }
@@ -465,9 +481,11 @@ test "cron: a run refused for room waits its interval, and is not counted a fail
     try std.testing.expect(entry(&h, purge_index).state == .waiting);
     h.sidecar.cron_dispatch_name = sidecar_harness.worker_name;
     const mark = marks.check("cron .{s}: its answer was refused for what the server lacks");
+    const failures_before = sidecar_harness.failures_counted(&h);
     _ = try cron_run_next(&h, purge);
     _ = try cron_run_ended(&h, purge_index);
     try mark.expect_hit();
+    try sidecar_harness.expect_failures_counted(&h, failures_before, .cron_runs, .no_room, 1);
     try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
     try std.testing.expectEqual(purge_interval_ticks, entry(&h, purge_index).wait_ticks);
 }
@@ -502,9 +520,11 @@ test "cron: a run that dispatches while the log is off is refused whole, and is 
     h.sidecar.cron_write_sql = row;
     h.sidecar.cron_dispatch_name = sidecar_harness.worker_name;
     const mark = marks.check("handle refused: no log: .{s}");
+    const failures_before = sidecar_harness.failures_counted(&h);
     _ = try cron_run_next(&h, purge);
     _ = try cron_run_ended(&h, purge_index);
     try mark.expect_hit();
+    try sidecar_harness.expect_failures_counted(&h, failures_before, .cron_runs, .no_log, 1);
     try std.testing.expectEqual(@as(u32, 0), entry(&h, purge_index).failures);
     try std.testing.expectEqual(purge_interval_ticks, entry(&h, purge_index).wait_ticks);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
