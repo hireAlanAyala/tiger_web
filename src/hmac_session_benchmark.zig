@@ -11,19 +11,19 @@
 //!   - `cache_line_size` + arena + `alignedAlloc` removed (principled
 //!     — cookie is stack-allocated, fixed length).
 //!   - `blob_size` parameter removed (principled — cookie is
-//!     fixed-length by auth protocol, `auth.cookie_value_max = 97`).
+//!     fixed-length by auth protocol, `auth.cookie_value_max = 130`).
 //!   - `KiB`/`MiB` removed (same reason).
 //!   - Counter `u128` → `u64` sum (principled).
 //!   - Report format per DR-2.
 //!   - Pair-assertions added (flaw fix — TIGER_STYLE golden rule):
-//!     positive round-trip recovers `user_id` + `kind`; negative
+//!     positive round-trip recovers `visitor` + `user`; negative
 //!     tampered cookie (flipped bit in HMAC tail) returns `null`.
 //!     The negative check is the security property — if verify
 //!     ever accepts tampered cookies, throughput is irrelevant.
 //!   - `bench.assert_budget` call (flaw fix — documented in
 //!     `framework/bench.zig`).
 //!
-//! **External commitment:** cookie wire format (97 bytes) is
+//! **External commitment:** cookie wire format (130 bytes) is
 //! user-visible. Changing it invalidates every active session.
 //!
 //! **Actionability:** if ns/call rises >20%, check `HmacSha256`
@@ -64,25 +64,29 @@ test "benchmark: hmac_session" {
     defer bench.deinit();
 
     var prng = stdx.PRNG.from_seed(bench.seed);
-    const user_id: u128 = prng.int(u128) | 1; // non-zero per verify_cookie contract
+    // A signed-in cookie: the visitor is never zero (`sign_cookie`).
+    const identity: auth.CookieIdentity = .{
+        .visitor = prng.int(u128) | 1,
+        .user = prng.int(u128) | 1,
+    };
 
     var cookie_buffer: [auth.cookie_value_max]u8 = undefined;
-    const cookie = auth.sign_cookie(&cookie_buffer, user_id, .authenticated, bench_key);
+    const cookie = auth.sign_cookie(&cookie_buffer, identity, bench_key);
     assert(cookie.len == auth.cookie_value_max);
 
     // Pair-assertion — positive: sign → verify round-trip.
     {
         const round_trip = auth.verify_cookie(cookie, bench_key) orelse
             std.debug.panic("hmac_session: sign/verify round-trip returned null", .{});
-        assert(round_trip.user_id == user_id);
-        assert(round_trip.kind == .authenticated);
+        assert(round_trip.visitor == identity.visitor);
+        assert(round_trip.user == identity.user);
     }
 
     // Pair-assertion — negative: tampered cookie (1-bit flip in HMAC
     // tail) must return null.
     {
         var tampered: [auth.cookie_value_max]u8 = cookie_buffer;
-        tampered[60] ^= 0x01;
+        tampered[100] ^= 0x01;
         if (auth.verify_cookie(&tampered, bench_key) != null) {
             std.debug.panic("hmac_session: tampered cookie accepted", .{});
         }
@@ -95,7 +99,7 @@ test "benchmark: hmac_session" {
         bench.start();
         const result = auth.verify_cookie(cookie, bench_key);
         duration.* = bench.stop();
-        if (result) |r| verify_counter_sum +%= @truncate(r.user_id);
+        if (result) |r| verify_counter_sum +%= @truncate(r.user);
     }
 
     const result = bench.estimate(&duration_samples);

@@ -53,9 +53,9 @@ const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
 pub fn HandleRenderType(comptime body_max: u32) type {
     return struct {
         /// Everything in handle_render args except the row sets, at its
-        /// largest: [now_ms:8][operation:2][id:16][route_len:2][method:1]
+        /// largest: [context:40][operation:2][id:16][route_len:2][method:1]
         /// [path][params_len:2][params][body_len:2][body][row_set_count:1].
-        const args_fixed_max = protocol.operation_time_size + 2 + 16 + 2 + 1 +
+        const args_fixed_max = protocol.operation_context_size + 2 + 16 + 2 + 1 +
             http.max_header_size + 2 + handle_render_params_max + 2 + body_max + 1;
 
         /// The most row-set bytes a handle_render CALL can carry: every row
@@ -66,14 +66,14 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// always fits the SHM slot.
         /// Why this number: what is left of a frame (`protocol.frame_max`,
         /// 262,144) after the CALL's header (24) and the rest of its args at
-        /// their largest (9,250 bytes and the body limit: the operation's
-        /// time, a path of a whole header, a body of `body_max`, the
+        /// their largest (9,282 bytes and the body limit: the operation's
+        /// context, a path of a whole header, a body of `body_max`, the
         /// parameters the 1-RT check carries). At the default body limit
-        /// (`http.body_max`, 4,096) that is 248,774 bytes: three values of
+        /// (`http.body_max`, 4,096) that is 248,742 bytes: three values of
         /// `protocol.cell_value_max` fit, with their tags and lengths; four
         /// do not. Each byte a project adds to its body limit is a byte
         /// less here: at the highest limit (`http.body_max_ceiling`,
-        /// 65,535) the room is 187,335 bytes, and two such values fit, not
+        /// 65,535) the room is 187,303 bytes, and two such values fit, not
         /// three.
         /// What rows over it get: the query whose rows reach past it fails,
         /// and the request with it, with nothing applied; never a row set cut
@@ -108,8 +108,9 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// What a handle_render CALL carries. Its fields are many and two
         /// are integers a caller could swap: named, not positional.
         pub const Args = struct {
-            /// The operation's time (`protocol.operation_time_size`).
-            now_ms: i64,
+            /// The operation's context (`protocol.operation_context_size`):
+            /// its time, and who is asking (zeros for a cron's run).
+            context: protocol.OperationContext,
             operation: protocol.OperationValue,
             id: u128,
             route: ?Route,
@@ -121,7 +122,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// Build handle_render args. Single definition of the layout, shared
         /// by the 1-RT direct write and the 2-RT second CALL:
         ///
-        ///   [now_ms:8 BE][operation:2 BE][id:16 LE]
+        ///   [now_ms:8 BE][visitor:16 LE][user:16 LE][operation:2 BE][id:16 LE]
         ///   [route_len:2 BE][method:1][path: route_len - 1]
         ///   [params_len:2 BE][params]
         ///   [body_len:2 BE][body]
@@ -135,7 +136,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// produce the handler's own, then checks `params` against them (see
         /// `Route`).
         pub fn build_args(buffer: []u8, args: *const Args) usize {
-            assert(args.now_ms > 0);
+            assert(args.context.now_ms > 0);
             assert(args.operation != 0); // root (0 in every project) is never dispatched.
             assert(args.body.len <= body_max);
             assert(args.rows_data.len <= rows_max);
@@ -143,7 +144,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
             const rows_data = args.rows_data;
             var pos: usize = 0;
 
-            pos += protocol.operation_time_write(buffer[pos..], args.now_ms);
+            pos += protocol.operation_context_write(buffer[pos..], &args.context);
             std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], args.operation, .big);
             pos += 2;
             std.mem.writeInt(u128, buffer[pos..][0..16], args.id, .little);
@@ -223,14 +224,14 @@ comptime {
     // the highest.
     assert(handle_render_header_size == 24);
     const default = HandleRenderType(http.body_max);
-    assert(default.args_fixed_max == 13_346);
-    assert(default.args_fixed_max - http.body_max == 9_250);
-    assert(default.rows_max == 248_774);
+    assert(default.args_fixed_max == 13_378);
+    assert(default.args_fixed_max - http.body_max == 9_282);
+    assert(default.rows_max == 248_742);
     const value_max_encoded = 1 + 2 + protocol.cell_value_max;
     assert(3 * value_max_encoded < default.rows_max);
     assert(4 * value_max_encoded > default.rows_max);
     const highest = HandleRenderType(http.body_max_ceiling);
-    assert(highest.rows_max == 187_335);
+    assert(highest.rows_max == 187_303);
     assert(2 * value_max_encoded < highest.rows_max);
     assert(3 * value_max_encoded > highest.rows_max);
 }
@@ -240,7 +241,7 @@ const worker_completion_name = "worker_completion";
 /// What a worker_completion CALL carries: named, as two of its fields
 /// are integers a caller could swap.
 pub const WorkerCompletion = struct {
-    /// The completion's own time (`protocol.operation_time_size`): a
+    /// The completion's own time (`protocol.operation_context_size`): a
     /// completion is an operation of its own, not its dispatch's.
     now_ms: i64,
     operation: protocol.OperationValue,
@@ -254,7 +255,12 @@ pub const WorkerCompletion = struct {
 /// `render` once its worker has ended. Its RESULT is a handle_render
 /// RESULT. Returns the total frame length.
 ///
-///   [now_ms:8 BE][operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
+///   [now_ms:8 BE][visitor:16][user:16][operation:2 BE][id:16 LE][outcome:1]
+///   [body_len:2 BE][body]
+///
+/// A completion has no browser: the operation's context names no
+/// visitor and no user (zeros), and its handle may not change a
+/// session.
 ///
 /// A completion is not a request: it has an outcome, and no route and
 /// no prefetched rows. `id` is the id that was dispatched. `body` is
@@ -272,7 +278,11 @@ pub fn build_worker_completion_frame(
     if (completion.outcome != .success) assert(body.len == 0);
 
     var pos = protocol.write_call_header(buffer, request_id, worker_completion_name);
-    pos += protocol.operation_time_write(buffer[pos..], completion.now_ms);
+    pos += protocol.operation_context_write(buffer[pos..], &.{
+        .now_ms = completion.now_ms,
+        .visitor = 0,
+        .user = 0,
+    });
     std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], completion.operation, .big);
     pos += 2;
     std.mem.writeInt(u128, buffer[pos..][0..16], completion.id, .little);

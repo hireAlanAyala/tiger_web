@@ -59,8 +59,8 @@ else
 /// What raising it costs: each pipeline slot holds a message
 /// (`pipeline_slots_max` of them), a byte per byte; and a handle_render
 /// CALL's room for rows loses a byte per byte
-/// (`sidecar_dispatch.HandleRenderType`: 248,774 bytes at the default,
-/// 187,335 at the ceiling).
+/// (`sidecar_dispatch.HandleRenderType`: 248,742 bytes at the default,
+/// 187,303 at the ceiling).
 pub const body_max: u32 = if (@hasDecl(project, "body_max")) project.body_max else request_body_max;
 
 comptime {
@@ -101,7 +101,7 @@ comptime {
 
 pub const Message = fw_message.MessageType(Operation, body_max, project.handler_imports);
 pub const SessionAction = fw_message.SessionAction;
-pub const PrefetchIdentity = fw_message.PrefetchIdentity;
+pub const Identity = fw_message.Identity;
 pub const PipelineResponse = fw_message.PipelineResponseType(Status);
 
 /// Handler dispatch — PrefetchCache, dispatch functions,
@@ -249,7 +249,7 @@ pub fn HandlersType(comptime StorageParam: type) type {
     return struct {
         pub const Cache = PrefetchCache;
         pub const FwCtx = @import("framework/handler.zig")
-            .FrameworkCtxType(PrefetchIdentity);
+            .FrameworkCtxType(Identity);
 
         pub fn is_handler_pending(_: *const @This()) bool {
             return false;
@@ -567,19 +567,11 @@ pub fn encode_response(
     html: []const u8,
     send_buf: []u8,
     is_datastar_request: bool,
-    session_action: SessionAction,
-    user_id: u128,
-    is_authenticated: bool,
-    is_new_visitor: bool,
+    identity: *const Identity,
+    session: SessionAction,
     secret_key: *const [auth.key_length]u8,
 ) CommitResult {
-    const cookie_hdr = http_response.format_cookie_header(
-        session_action,
-        user_id,
-        is_authenticated,
-        is_new_visitor,
-        secret_key,
-    );
+    const cookie_hdr = http_response.format_cookie_header(identity, session, secret_key);
     const set_cookie: ?[]const u8 = if (cookie_hdr.len > 0) cookie_hdr.slice() else null;
 
     // Encoded into whichever buffer it is handed: a connection's own, or

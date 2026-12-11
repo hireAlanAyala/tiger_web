@@ -31,7 +31,7 @@ const Handlers = App.HandlersType(App.Storage);
 /// Returns null if prefetch was busy (fault injection).
 fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     var handler: Handlers = .{};
-    const identity = sm.resolve_credential(null);
+    const identity = sm.resolve_identity(null);
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse return null;
     sm.begin_batch();
     var write_view = App.Storage.WriteView.init(sm.storage);

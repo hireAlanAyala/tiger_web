@@ -663,7 +663,7 @@ pub const UserWrite = extern struct {
     }
 };
 
-pub const PrefetchIdentity = fw_message.PrefetchIdentity;
+pub const Identity = fw_message.Identity;
 
 /// Result payload — self-describing tagged union for response encoding.
 /// The encoder switches on the variant — no external context needed.
@@ -684,15 +684,6 @@ pub const Result = union(enum) {
 pub const MessageResponse = struct {
     status: Status,
     result: Result,
-    /// Session instruction — set by execute handlers (verify_login_code, logout).
-    session_action: SessionAction = .none,
-    /// Resolved identity — set by apply_auth_response from prefetch_identity.
-    user_id: u128 = 0,
-    is_authenticated: bool = false,
-    kind: SessionKind = .anonymous,
-    is_new_visitor: bool = false,
-
-    pub const SessionKind = fw_message.SessionKind;
 
     pub const empty_ok = MessageResponse{
         .status = .ok,

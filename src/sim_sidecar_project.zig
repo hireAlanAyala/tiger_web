@@ -92,6 +92,10 @@ pub const native_script = struct {
     /// a mutation whose handle returns and changes nothing, as a
     /// refusal does: its commit keeps no write.
     pub var write_row: bool = true;
+    /// The session change the handle answers.
+    pub var session: tiger_web.message.SessionAction = .none;
+    /// Who the last run of the handle was told is asking.
+    pub var identity_seen: ?tiger_web.message.Identity = null;
 
     pub fn reset() void {
         dispatch_count = 1;
@@ -99,6 +103,8 @@ pub const native_script = struct {
         update_text_lens = &.{};
         render_len = 0;
         write_row = true;
+        session = .none;
+        identity_seen = null;
     }
 };
 
@@ -126,7 +132,7 @@ const native_handler = struct {
     pub const Context = tiger_web.handler.HandlerContextType(
         Prefetch,
         void,
-        tiger_web.message.PrefetchIdentity,
+        tiger_web.message.Identity,
         enum { ok },
     );
 
@@ -163,10 +169,10 @@ const native_handler = struct {
                 });
             }
         }
-        _ = ctx;
+        native_script.identity_seen = ctx.fw.identity;
         if (!native_script.write_row) {
             assert(native_script.update_text_lens.len == 0);
-            return .{};
+            return .{ .session = native_script.session };
         }
         db.execute(native_insert_sql, .{ @as(u128, native_run), native_insert_name });
         for (native_script.update_text_lens) |text_len| {
@@ -175,7 +181,7 @@ const native_handler = struct {
                 @as([]const u8, native_update_text[0..text_len]),
             });
         }
-        return .{};
+        return .{ .session = native_script.session };
     }
 
     pub fn render(ctx: Context) []const u8 {

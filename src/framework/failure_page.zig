@@ -28,6 +28,7 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 
 const http = @import("http.zig");
+const auth = @import("auth.zig");
 const sse = @import("sse.zig");
 
 /// What the server knows about a request it could not carry out, and
@@ -142,15 +143,22 @@ fn response(comptime outcome: Outcome, comptime is_datastar_request: bool) []con
         navigation_response(outcome);
 }
 
-/// The longest of the responses: what a buffer handed to `write` must
-/// hold.
+/// The bytes of a response before the blank line that ends its
+/// headers: where a cookie's header goes.
+fn response_head_len(comptime outcome: Outcome, comptime is_datastar_request: bool) usize {
+    const bytes = response(outcome, is_datastar_request);
+    return (std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse unreachable) + "\r\n".len;
+}
+
+/// The longest of the responses, with the longest cookie: what a
+/// buffer handed to `write` must hold.
 pub const response_size_max: u32 = size_max: {
     var size: usize = 0;
     for (std.enums.values(Outcome)) |outcome| {
         size = @max(size, response(outcome, false).len);
         size = @max(size, response(outcome, true).len);
     }
-    break :size_max size;
+    break :size_max size + auth.set_cookie_header_max;
 };
 
 comptime {
@@ -160,19 +168,47 @@ comptime {
     assert(response_size_max > 0);
 }
 
-/// Copy the failure page for `outcome` into `buffer`; returns its
-/// length. The caller sends it and closes the connection.
-pub fn write(buffer: []u8, outcome: Outcome, is_datastar_request: bool) u32 {
+/// Copy the failure page for `outcome` into `buffer`, with the
+/// `set_cookie` header line when there is one (the server's: a new
+/// visitor's cookie, or the session change of writes saved and not
+/// shown); returns its length. The caller sends it and closes the
+/// connection.
+pub fn write(
+    buffer: []u8,
+    outcome: Outcome,
+    is_datastar_request: bool,
+    set_cookie: ?[]const u8,
+) u32 {
     assert(buffer.len >= response_size_max);
+    if (set_cookie) |cookie_header| {
+        assert(cookie_header.len == auth.set_cookie_header_max);
+        assert(std.mem.startsWith(u8, cookie_header, "Set-Cookie: "));
+        assert(std.mem.endsWith(u8, cookie_header, "\r\n"));
+    }
     switch (outcome) {
-        inline else => |outcome_comptime| {
-            const navigation = comptime response(outcome_comptime, false);
-            const datastar = comptime response(outcome_comptime, true);
-            comptime assert(navigation.len <= response_size_max);
-            comptime assert(datastar.len <= response_size_max);
-            const bytes = if (is_datastar_request) datastar else navigation;
-            stdx.copy_disjoint(.exact, u8, buffer[0..bytes.len], bytes);
-            return @intCast(bytes.len);
+        inline else => |outcome_comptime| switch (is_datastar_request) {
+            inline else => |datastar_comptime| {
+                const bytes = comptime response(outcome_comptime, datastar_comptime);
+                const head_len = comptime response_head_len(outcome_comptime, datastar_comptime);
+                comptime assert(bytes.len + auth.set_cookie_header_max <= response_size_max);
+                var pos: usize = 0;
+                stdx.copy_disjoint(.exact, u8, buffer[0..head_len], bytes[0..head_len]);
+                pos += head_len;
+                if (set_cookie) |cookie_header| {
+                    stdx.copy_disjoint(
+                        .exact,
+                        u8,
+                        buffer[pos..][0..cookie_header.len],
+                        cookie_header,
+                    );
+                    pos += cookie_header.len;
+                }
+                const rest = bytes[head_len..];
+                stdx.copy_disjoint(.exact, u8, buffer[pos..][0..rest.len], rest);
+                pos += rest.len;
+                assert(pos <= response_size_max);
+                return @intCast(pos);
+            },
         },
     }
 }
@@ -219,7 +255,7 @@ fn header(head: []const u8, comptime name: []const u8) ?[]const u8 {
 test "failure page: navigation is a complete response with its Content-Length" {
     var buffer: [http.send_buf_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
-        const len = write(&buffer, outcome, false);
+        const len = write(&buffer, outcome, false, null);
         try testing.expect(len <= response_size_max);
         const parsed = try parse(buffer[0..len]);
         const content_length_text = header(parsed.head, "Content-Length").?;
@@ -248,7 +284,7 @@ test "failure page: navigation is a complete response with its Content-Length" {
 test "failure page: Datastar is one append event with the SSE headers" {
     var buffer: [http.send_buf_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
-        const len = write(&buffer, outcome, true);
+        const len = write(&buffer, outcome, true, null);
         try testing.expect(len <= response_size_max);
         const bytes = buffer[0..len];
         try testing.expect(std.mem.startsWith(u8, bytes, sse.status_and_headers ++ "\r\n"));
@@ -269,7 +305,7 @@ test "failure page: every response fits the smallest send buffer" {
     for (std.enums.values(Outcome)) |outcome| {
         for ([_]bool{ false, true }) |is_datastar_request| {
             var buffer: [response_size_max]u8 = undefined;
-            const len = write(&buffer, outcome, is_datastar_request);
+            const len = write(&buffer, outcome, is_datastar_request, null);
             try testing.expect(len <= http.send_buf_max);
             try testing.expect(len > 0);
         }
@@ -280,4 +316,24 @@ test "failure page: outcome_of finds none in a page that is not one" {
     try testing.expectEqual(@as(?Outcome, null), outcome_of("<p>ok</p>"));
     try testing.expectEqual(@as(?Outcome, null), outcome_of(marker_attribute ++ "other\""));
     try testing.expectEqual(@as(?Outcome, null), outcome_of(marker_attribute ++ "failed"));
+}
+
+test "failure page: a cookie's header sits among the headers, the body unchanged" {
+    const cookie = "Set-Cookie: tiger_id=" ++ "a" ** auth.cookie_value_max ++
+        "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
+    comptime assert(cookie.len == auth.set_cookie_header_max);
+    var plain: [response_size_max]u8 = undefined;
+    var with_cookie: [response_size_max]u8 = undefined;
+    for (std.enums.values(Outcome)) |outcome| {
+        for ([_]bool{ false, true }) |is_datastar_request| {
+            const plain_len = write(&plain, outcome, is_datastar_request, null);
+            const len = write(&with_cookie, outcome, is_datastar_request, cookie);
+            try testing.expectEqual(plain_len + cookie.len, len);
+            const parsed = try parse(with_cookie[0..len]);
+            const parsed_plain = try parse(plain[0..plain_len]);
+            try testing.expectEqualStrings(parsed_plain.body, parsed.body);
+            try testing.expect(std.mem.endsWith(u8, parsed.head, cookie));
+            try testing.expectEqual(@as(?Outcome, outcome), outcome_of(parsed.body));
+        }
+    }
 }

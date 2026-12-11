@@ -72,7 +72,7 @@
     { "phase": "execute", "operation": "page_load_dashboard", "file": "handlers/page_load_dashboard.ts", "runtime": "sidecar", "has_body": true, "statuses": ["ok"] },
     { "phase": "render", "operation": "page_load_dashboard", "file": "handlers/page_load_dashboard.ts", "runtime": "sidecar", "has_body": true },
     { "phase": "translate", "operation": "page_load_login", "file": "handlers/page_load_login.ts", "runtime": "sidecar", "has_body": true, "route_match": { "method": "get", "pattern": "/login" } },
-    { "phase": "prefetch", "operation": "page_load_login", "file": "handlers/page_load_login.ts", "runtime": "sidecar", "has_body": true, "queries": [], "keys": [] },
+    { "phase": "prefetch", "operation": "page_load_login", "file": "handlers/page_load_login.ts", "runtime": "sidecar", "has_body": true, "queries": [{ "params": [{ "source": "user" }] }], "keys": [{ "key": "account", "mode": "query" }] },
     { "phase": "execute", "operation": "page_load_login", "file": "handlers/page_load_login.ts", "runtime": "sidecar", "has_body": true, "statuses": ["ok"] },
     { "phase": "render", "operation": "page_load_login", "file": "handlers/page_load_login.ts", "runtime": "sidecar", "has_body": true },
     { "phase": "worker", "operation": "process_image", "file": "handlers/process_image.ts", "runtime": "sidecar", "has_body": true, "timeout_ms": 120000 },
@@ -105,7 +105,7 @@
     { "phase": "execute", "operation": "update_product", "file": "handlers/update_product.ts", "runtime": "sidecar", "has_body": true, "statuses": ["not_found", "version_conflict", "ok"] },
     { "phase": "render", "operation": "update_product", "file": "handlers/update_product.ts", "runtime": "sidecar", "has_body": true },
     { "phase": "translate", "operation": "verify_login_code", "file": "handlers/verify_login_code.ts", "runtime": "sidecar", "has_body": true, "route_match": { "method": "post", "pattern": "/login/verify" } },
-    { "phase": "prefetch", "operation": "verify_login_code", "file": "handlers/verify_login_code.ts", "runtime": "sidecar", "has_body": true, "queries": [{ "params": [{ "source": "body_field", "field": "email" }] }], "keys": [{ "key": "login_code", "mode": "query" }] },
+    { "phase": "prefetch", "operation": "verify_login_code", "file": "handlers/verify_login_code.ts", "runtime": "sidecar", "has_body": true, "queries": [{ "params": [{ "source": "body_field", "field": "email" }] }, { "params": [{ "source": "body_field", "field": "email" }] }], "keys": [{ "key": "login_code", "mode": "query" }, { "key": "user", "mode": "query" }] },
     { "phase": "execute", "operation": "verify_login_code", "file": "handlers/verify_login_code.ts", "runtime": "sidecar", "has_body": true, "statuses": ["invalid_code", "code_expired", "ok"] },
     { "phase": "render", "operation": "verify_login_code", "file": "handlers/verify_login_code.ts", "runtime": "sidecar", "has_body": true }
   ]

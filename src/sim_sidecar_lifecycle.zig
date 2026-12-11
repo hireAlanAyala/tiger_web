@@ -648,9 +648,9 @@ test "concurrent: one sidecar has two requests in flight at once" {
 }
 
 test "sidecar: handle RESULT payload preserved through pipeline" {
-    // Verifies that the handle RESULT (status + session_action + writes)
+    // Verifies that the handle RESULT (status + session + writes)
     // flows correctly through handler_execute → pipeline response.
-    // The SimSidecar returns status="ok", session_action=none, 0 writes.
+    // The SimSidecar returns status="ok", no session change, 0 writes.
     // If the RESULT parsing is wrong, the status would be garbage and
     // the response would either be the failure page or contain wrong content.
     var h: TestHarness = undefined;

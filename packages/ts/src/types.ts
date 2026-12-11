@@ -30,6 +30,29 @@
  *  real clock. */
 export type Now = number;
 
+// --- Who is asking (`visitor`, `user`) ---
+//
+// Who is asking, given to every phase of a request beside `now`:
+//
+// - `visitor`: the browser's own id, 32 hex characters. Every browser
+//   has one: the framework gives a browser that has none (or whose
+//   cookie it did not sign) a new one, and keeps it in a cookie the
+//   handler never sees. Signing out does not change it.
+// - `user`: the id of the user signed in on that browser, 32 hex
+//   characters, or null when nobody is.
+//
+// A handle signs a user in or out by returning `session` beside its
+// status: `return { status: "ok", session: { signIn: userId } }`, or
+// `session: "signOut"`. The cookie is written after the handle's
+// writes are committed, so a request that fails changes no session.
+//
+// A cron's run and a worker's completion have no browser: both are
+// null there, and returning a session from them fails the operation.
+//
+// A prefetch may pass `msg.visitor` or `msg.user` to a query as it is,
+// as it may `msg.now`, and the server runs the query in the same round
+// trip; a user of null is SQL NULL.
+
 // --- Handler API types ---
 
 /** Route request — the parsed HTTP request passed to the route function. */
@@ -40,6 +63,10 @@ export interface RouteRequest {
   params: Record<string, string>;
   /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
+  /** The browser's id (see "Who is asking" above). */
+  visitor: string;
+  /** The user signed in, or null (see "Who is asking" above). */
+  user: string | null;
 }
 
 /** Route result — what the route function returns. null = no match.
@@ -57,6 +84,10 @@ export interface PrefetchMessage {
   body: Record<string, unknown>;
   /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
+  /** The browser's id (see "Who is asking" above). */
+  visitor: string;
+  /** The user signed in, or null (see "Who is asking" above). */
+  user: string | null;
 }
 
 /** A query a prefetch has declared. It holds no rows: return it under
@@ -87,6 +118,10 @@ export interface HandleContext<P = any> {
   id: string;
   /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
+  /** The browser's id (see "Who is asking" above); null for a cron's run. */
+  visitor: string | null;
+  /** The user signed in, or null (see "Who is asking" above). */
+  user: string | null;
   prefetched: P;
   body: Record<string, any>;
 }
@@ -151,6 +186,9 @@ export interface CompletionContext<R = Record<string, any>> {
    *  (`Now`): its own, taken when the worker had ended, not the time of
    *  the operation that dispatched the worker. */
   now: Now;
+  /** A completion has no browser: null (see "Who is asking" above). */
+  visitor: null;
+  user: null;
   /** True when the worker threw, returned more than fits, or did not
    *  answer in time. `body` is then `{}`. The scanner requires this
    *  handler to read it. */
@@ -172,6 +210,10 @@ export interface RenderContext<P = any> {
   /** The operation's time, in milliseconds since the Unix epoch (`Now`):
    *  the one `handle` was given. */
   now: Now;
+  /** The browser's id (see "Who is asking" above). */
+  visitor: string;
+  /** The user signed in, or null (see "Who is asking" above). */
+  user: string | null;
   status: string;
   prefetched: P;
   body: Record<string, any>;

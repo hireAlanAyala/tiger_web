@@ -34,14 +34,15 @@ import {
 } from "./synchronous.ts";
 import { readRowSet, writeParams } from "./serde.ts";
 import {
-  handleAnswerEncode, operationTimeRead, prefetchedRead, routeAnswerEncode, routeBodyCheck,
-  route_body_max, statementRefusal, writeRecord, type Write,
+  handleAnswerEncode, operationContextRead, prefetchedRead, routeAnswerEncode, routeBodyCheck,
+  route_body_max, sessionRead, statementRefusal, writeRecord, type OperationContext,
+  type SessionAnswer, type Write,
 } from "./answer.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
   worker_result_max, worker_queries_max, failure_text_max, frame_max, body_max_default,
-  operation_time_size,
+  operation_context_size,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
@@ -199,7 +200,7 @@ function dbExecute(sql: string, ...params: unknown[]): void {
 const _emptyRows: any[] = [];
 const _emptyParams: Record<string, string> = {};
 const _handleCtx: any = {
-  operation: "", id: "", now: 0, body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, visitor: null, user: null, body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {},
   write: ctxWrite,
 };
@@ -211,13 +212,14 @@ const workerIdSize = 16;
 // request's context has no `worker_failed`, and a completion's always
 // has one, a boolean.
 const _completionCtx: any = {
-  operation: "", id: "", now: 0, body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, visitor: null, user: null, body: {}, params: _emptyParams,
   rows: _emptyRows, prefetched: {}, worker_failed: false,
   write: ctxWrite,
 };
 
 const _renderCtx: any = {
-  operation: "", id: "", now: 0, status: "", body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, visitor: null, user: null, status: "", body: {},
+  params: _emptyParams,
   rows: _emptyRows, prefetched: {},
 };
 
@@ -298,20 +300,21 @@ if (socketPath) {
 // 6=worker_completion (a worker's outcome, for the handler that completes it)
 //
 // Each of them is a CALL of an operation, and its args begin with the
-// operation's time (answer.ts, operationTimeRead): the `now` every phase
-// of that operation is given. The rest of the args follow it.
+// operation's context (answer.ts, operationContextRead): the `now`,
+// `visitor` and `user` every phase of that operation is given. The rest
+// of the args follow it.
 
 client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer): Uint8Array => {
   try {
     if (funcIndex < 4 || funcIndex > 6) {
       return failureResult(requestId, `unknown function index ${funcIndex}`);
     }
-    const nowMs = operationTimeRead(args);
-    const rest = args.subarray(operation_time_size);
+    const context = operationContextRead(args);
+    const rest = args.subarray(operation_context_size);
     switch (funcIndex) {
-      case 4: return dispatchHandleRender(requestId, nowMs, rest);
-      case 5: return dispatchRoutePrefetch(requestId, nowMs, rest);
-      case 6: return dispatchWorkerCompletion(requestId, nowMs, rest);
+      case 4: return dispatchHandleRender(requestId, context, rest);
+      case 5: return dispatchRoutePrefetch(requestId, context, rest);
+      case 6: return dispatchWorkerCompletion(requestId, context, rest);
       default: throw new Error(`unreachable: function index ${funcIndex}`);
     }
   } catch (e: any) {
@@ -391,8 +394,12 @@ function buildResult(requestId: bigint, flag: number, data: Uint8Array): Uint8Ar
 // all SQL declarations. The server executes the SQL and sends
 // rows back in the handle_render CALL (second half).
 
-function dispatchRoutePrefetch(requestId: bigint, nowMs: number, args: Uint8Array): Uint8Array {
-  // After the time: [method:1][path_len:2 BE][path][body_len:2 BE][body]
+function dispatchRoutePrefetch(
+  requestId: bigint, context: OperationContext, args: Uint8Array,
+): Uint8Array {
+  // A request: it has a visitor (answer.ts, operationContextRead).
+  if (context.visitor === null) return failureResult(requestId, "route_prefetch: no visitor");
+  // After the context: [method:1][path_len:2 BE][path][body_len:2 BE][body]
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
   const method = args[pos]; pos += 1;
@@ -403,7 +410,7 @@ function dispatchRoutePrefetch(requestId: bigint, nowMs: number, args: Uint8Arra
 
   const methodStr = methodNames[method];
   if (!methodStr) return failureResult(requestId, `route_prefetch: unknown method ${method}`);
-  return routePrefetch(requestId, nowMs, methodStr, path, body, "", FLAG_SUCCESS);
+  return routePrefetch(requestId, context, methodStr, path, body, "", FLAG_SUCCESS);
 }
 
 // Try every route in the table on a request; for the first whose
@@ -411,7 +418,7 @@ function dispatchRoutePrefetch(requestId: bigint, nowMs: number, args: Uint8Arra
 // under `acceptedFlag`. `skipOperation` names an operation whose routes
 // the caller already ran (and which declined), or is "".
 function routePrefetch(
-  requestId: bigint, nowMs: number, methodStr: string, path: string, body: string,
+  requestId: bigint, context: OperationContext, methodStr: string, path: string, body: string,
   skipOperation: string, acceptedFlag: number,
 ): Uint8Array {
   // --- Route phase ---
@@ -421,20 +428,20 @@ function routePrefetch(
     if (entry.operation === skipOperation) continue;
     const routeFn = modules[entry.operation]?.route;
     if (!routeFn) continue;
-    routeResult = runRoute(entry, routeFn, methodStr, path, body, nowMs);
+    routeResult = runRoute(entry, routeFn, methodStr, path, body, context);
     if (routeResult) { matchedOp = entry.operation; break; }
   }
 
   if (!routeResult) return buildResult(requestId, FLAG_ROUTE_DECLINED, new Uint8Array(0));
-  return prefetchResult(requestId, nowMs, matchedOp, routeResult, body, acceptedFlag);
+  return prefetchResult(requestId, context, matchedOp, routeResult, body, acceptedFlag);
 }
 
 // Answer with a route result: the operation whose `route` accepted, the
 // id and body it returned, and the queries its `prefetch` declares for
 // them. The server runs the queries and sends the rows in a second CALL.
 function prefetchResult(
-  requestId: bigint, nowMs: number, matchedOp: string, routeResult: RouteOutcome, body: string,
-  acceptedFlag: number,
+  requestId: bigint, context: OperationContext, matchedOp: string, routeResult: RouteOutcome,
+  body: string, acceptedFlag: number,
 ): Uint8Array {
   // What `prefetch` declares for this id and body. A prefetch that
   // breaks its contract throws, and the request fails with the reason
@@ -448,8 +455,10 @@ function prefetchResult(
     body: JSON.parse(bodyJsonText),
     ...(routeResult.params || {}),
     // The operation's, whatever `route` returned: the server runs the
-    // queries declared here with it, and gives `handle` the same.
-    now: nowMs,
+    // queries declared here with them, and gives `handle` the same.
+    now: context.now,
+    visitor: context.visitor,
+    user: context.user,
   };
   let captured: PrefetchCapture = { queries: [], keys: [] };
   if (mod?.prefetch) {
@@ -528,13 +537,15 @@ function _budgetReport() {
   );
 }
 
-function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array): Uint8Array {
+function dispatchHandleRender(
+  requestId: bigint, context: OperationContext, args: Uint8Array,
+): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
-  // Parse, after the time: [operation:2 BE][id:16 LE][route_len:2 BE]
+  // Parse, after the context: [operation:2 BE][id:16 LE][route_len:2 BE]
   //   [method:1][path][params_len:2 BE][params][body_len:2 BE][body]
   //   [row_set_count:1][row_sets...]
   const opValue = dv.getUint16(pos, false); pos += 2;
@@ -560,6 +571,11 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
   if (cron && routeLen > 0) {
     return failureResult(requestId, `${opName} is a cron, and the server sent it a request`);
   }
+  // A request has a visitor; a cron's run has no browser.
+  if (cron !== (context.visitor === null)) {
+    return failureResult(
+      requestId, `${opName}: ${cron ? "a cron's run names a visitor" : "a request has no visitor"}`);
+  }
   const routeMethod = routeLen > 0 ? methodNames[args[pos]] : undefined;
   const routePath = routeLen > 0
     ? _decoder.decode(args.subarray(pos + 1, pos + routeLen)) : "";
@@ -584,7 +600,7 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
     const entries = routesByOperation[opName];
     if (routeFn && entries) {
       for (const entry of entries) {
-        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr, nowMs);
+        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr, context);
         if (outcome) break;
       }
     }
@@ -593,7 +609,7 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
     // rest of the table, and tell the server which operation it is.
     if (!outcome) {
       return routePrefetch(
-        requestId, nowMs, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
+        requestId, context, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
     }
     id = routedId(outcome);
     // The same limit as on two trips (`routeAnswerEncode`), though this
@@ -607,9 +623,9 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
     // as declared for this id and body. Two round trips, right answer.
     const queries = prefetchParams[opName];
     if (!queries ||
-      !prefetchParamsMatch(queries, { id, body, now: nowMs }, serverParams, _paramsScratch)) {
+      !prefetchParamsMatch(queries, { id, body, ...context }, serverParams, _paramsScratch)) {
       warnPrefetchRefused(opName);
-      return prefetchResult(requestId, nowMs, opName, outcome, bodyStr, FLAG_REROUTED);
+      return prefetchResult(requestId, context, opName, outcome, bodyStr, FLAG_REROUTED);
     }
   } else if (bodyLen > 0) {
     try {
@@ -626,7 +642,8 @@ function dispatchHandleRender(requestId: bigint, nowMs: number, args: Uint8Array
   const prefetched = prefetchedRead(args, pos, opName, prefetchKeyMap[opName] || []);
 
   const ctx = _handleCtx;
-  ctx.operation = opName; ctx.id = id; ctx.now = nowMs; ctx.body = body;
+  ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.body = body;
+  ctx.visitor = context.visitor; ctx.user = context.user;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   // A cron's run is a handle_render with no route: there is no page.
   return handleRender(requestId, opName, ctx, !cron, startTime, t0);
@@ -638,13 +655,15 @@ const WORKER_OUTCOME_DEAD = 2;
 /// A worker finished, failed or was given up on: run the handler that
 /// completes it. Not a request: no route, no prefetched rows, nobody to
 /// render for. The answer has the layout of a handle_render RESULT.
-function dispatchWorkerCompletion(requestId: bigint, nowMs: number, args: Uint8Array): Uint8Array {
+function dispatchWorkerCompletion(
+  requestId: bigint, context: OperationContext, args: Uint8Array,
+): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;
   const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
   let pos = 0;
 
-  // Parse, after the time: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
+  // Parse, after the context: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
   const opValue = dv.getUint16(pos, false); pos += 2;
   const opName = reverseOpMap[opValue];
   if (!opName) {
@@ -671,7 +690,11 @@ function dispatchWorkerCompletion(requestId: bigint, nowMs: number, args: Uint8A
   const succeeded = outcome === WORKER_OUTCOME_SUCCESS;
   // The completion's own time: a new operation, not its dispatch's.
   const ctx = _completionCtx;
-  ctx.operation = opName; ctx.id = id; ctx.now = nowMs;
+  // A completion has no browser (src/framework/sidecar_dispatch.zig).
+  if (context.visitor !== null) {
+    return failureResult(requestId, `worker completion of ${opName} names a visitor`);
+  }
+  ctx.operation = opName; ctx.id = id; ctx.now = context.now;
   ctx.body = succeeded && bodyLen > 0
     ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
   ctx.prefetched = {}; ctx.rows = _emptyRows;
@@ -705,7 +728,7 @@ function handleRender(
   const scope = new DispatchScope(opName);
 
   let status = "ok";
-  let sessionAction = 0;
+  let session: SessionAnswer = { kind: "none" };
   if (mod?.handle) {
     let r: unknown;
     try {
@@ -722,9 +745,9 @@ function handleRender(
     if (typeof r === "string") status = r || "ok";
     else if (r && typeof r === "object") {
       status = (r as any).status || "ok";
-      const sa = (r as any).sessionAction;
-      if (sa === "set_authenticated") sessionAction = 1;
-      else if (sa === "clear") sessionAction = 2;
+      // Only a request has a browser to sign in or out: `render` is
+      // true for a request alone.
+      session = sessionRead(opName, r as Record<string, unknown>, render);
     }
   }
   const t2 = _budgetProfileEnabled ? performance.now() : 0;
@@ -734,6 +757,7 @@ function handleRender(
   if (render && mod?.render) {
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
+    rc.visitor = ctx.visitor; rc.user = ctx.user;
     rc.body = body; rc.prefetched = prefetched;
     let page: unknown;
     try {
@@ -750,7 +774,8 @@ function handleRender(
   const t3 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Build RESULT directly into pre-allocated buffer.
-  // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+  // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1]
+  //   [user:16, sign in only][write_count:1][writes...][dispatch_count:1][dispatches...][html]
   // Dispatch: [name_len:1][name][args_len:2 BE][args], args := [id:16 LE][body JSON]
   // A page that does not fit what the writes and dispatches leave
   // throws: the request fails, and none of its writes is applied.
@@ -758,7 +783,7 @@ function handleRender(
   _resultDv.setBigUint64(1, requestId, false);
   _resultBuf[9] = 0x00; // success flag
   const rpos = handleAnswerEncode(
-    _resultBuf, _resultDv, 10, opName, status, sessionAction, _writes, scope.dispatches,
+    _resultBuf, _resultDv, 10, opName, status, session, _writes, scope.dispatches,
     typeof html === "string" ? html : String(html),
   );
 

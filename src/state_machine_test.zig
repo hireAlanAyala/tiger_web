@@ -68,7 +68,7 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     if (sm.now_ms == 0) sm.now_ms = 1_700_000_000_000;
 
     var handler: App.HandlersType(App.Storage) = .{};
-    const identity = sm.resolve_credential(null);
+    const identity = sm.resolve_identity(null);
     const cache = handler.handler_prefetch(sm.storage, &msg) orelse unreachable;
 
     sm.begin_batch();
@@ -87,15 +87,9 @@ fn test_execute(sm: *TestStateMachine, msg: message.Message) message.PipelineRes
     assert(write_view.refused == null);
     sm.commit_batch();
 
-    const is_auth = identity.is_authenticated != 0 or
-        handle_result.session_action == .set_authenticated;
-
     return .{
         .status = handle_result.status,
-        .session_action = handle_result.session_action,
-        .user_id = identity.user_id,
-        .is_authenticated = is_auth,
-        .is_new_visitor = identity.is_new != 0,
+        .session = handle_result.session,
     };
 }
 

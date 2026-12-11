@@ -1,8 +1,9 @@
 // What the sidecar answers a CALL with, built from what a handler's
 // code produced: the route result and queries of a two-trip prefetch,
 // and the status, writes, dispatches and page of a handle. Also what a
-// CALL carries for the handler: the operation's time, and the rows a
-// handle_render CALL carries, read for `handle` and `render`.
+// CALL carries for the handler: the operation's context (its time and
+// who is asking), and the rows a handle_render CALL carries, read for
+// `handle` and `render`.
 //
 // Every limit a developer can meet is checked where their code made
 // the thing that meets it: a write at `db.execute`, a query at
@@ -16,7 +17,7 @@
 
 import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
-  queries_max, declarations_max, cell_value_max, page_max, operation_time_size,
+  queries_max, declarations_max, cell_value_max, page_max, operation_context_size,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { assert } from "./types.ts";
@@ -109,15 +110,72 @@ export function writeRecord(
   writes.push({ sql: text, params });
 }
 
+/// A handle's session change, as the wire carries it (protocol.zig,
+/// `SessionByte`): none, sign out, or sign in as `user`, the id's 16
+/// bytes little-endian, never zero. Read from what the handle returned
+/// by `sessionRead`.
+export type SessionAnswer =
+  | { kind: "none" }
+  | { kind: "signOut" }
+  | { kind: "signIn"; user: Uint8Array };
+
+const sessionNone: SessionAnswer = { kind: "none" };
+const sessionSignOut: SessionAnswer = { kind: "signOut" };
+const sessionIdPattern = /^[0-9a-fA-F]{32}$/;
+const sessionByte = { none: 0, signIn: 1, signOut: 2 } as const;
+
+/// The session change a handle returned beside its status, `session`
+/// of `{ status, session }`: absent, `"signOut"`, or `{ signIn: id }`
+/// with `id` the 32 hex characters of a user id that is not zero.
+/// `browser` is false for a worker's completion and a cron's run, which
+/// have none: any change from them is refused. Throws, failing the
+/// request, for anything else, as the server would refuse the answer
+/// whole. `sessionAction`, the name before sessions, is refused by
+/// name: a handle that still returns it would otherwise sign nobody in.
+export function sessionRead(
+  operation: string, answer: Record<string, unknown>, browser: boolean,
+): SessionAnswer {
+  if (Object.hasOwn(answer, "sessionAction")) {
+    throw new Error(
+      `[handle] .${operation}: \`sessionAction\` is gone; return ` +
+      `\`session: { signIn: id }\` or \`session: "signOut"\``);
+  }
+  const session = answer.session;
+  if (session === undefined) return sessionNone;
+  let read: SessionAnswer | null = null;
+  if (session === "signOut") {
+    read = sessionSignOut;
+  } else if (session !== null && typeof session === "object" &&
+    Object.keys(session).length === 1 && Object.hasOwn(session, "signIn")) {
+    const id = (session as { signIn: unknown }).signIn;
+    if (typeof id === "string" && sessionIdPattern.test(id) && !/^0+$/.test(id)) {
+      const user = new Uint8Array(16);
+      for (let i = 0; i < 16; i++) user[i] = parseInt(id.substring((15 - i) * 2, (16 - i) * 2), 16);
+      read = { kind: "signIn", user };
+    }
+  }
+  if (read === null) {
+    throw new Error(
+      `[handle] .${operation}: session is ${JSON.stringify(session)}; it is ` +
+      `{ signIn: "<the user's id, 32 hex characters, not all zero>" } or "signOut"`);
+  }
+  if (!browser) {
+    throw new Error(
+      `[handle] .${operation}: a worker's completion or a cron has no browser, ` +
+      `and cannot sign in or out`);
+  }
+  return read;
+}
+
 /// Write a handle's answer at `start` in `buf`:
-///   [status_len:2 BE][status][session:1][write_count:1][writes...]
-///   [dispatch_count:1][dispatches...][page]
+///   [status_len:2 BE][status][session:1][user:16, sign in only]
+///   [write_count:1][writes...][dispatch_count:1][dispatches...][page]
 /// and return where it ends. Throws, failing the request, when the
 /// page is over what a response carries (`page_max`), or the page or
 /// the whole answer does not fit `buf`.
 export function handleAnswerEncode(
   buf: Uint8Array, dv: DataView, start: number, operation: string,
-  status: string, sessionAction: number, writes: Write[], dispatches: Dispatch[], page: string,
+  status: string, session: SessionAnswer, writes: Write[], dispatches: Dispatch[], page: string,
 ): number {
   assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
   assert(dv.buffer === buf.buffer, "dv is a view of buf");
@@ -128,7 +186,11 @@ export function handleAnswerEncode(
   let pos = start;
   try {
     pos = writeText16(dv, pos, status, "status");
-    dv.setUint8(pos, sessionAction); pos += 1;
+    dv.setUint8(pos, sessionByte[session.kind]); pos += 1;
+    if (session.kind === "signIn") {
+      assert(session.user.length === 16, "a user id is 16 bytes (sessionRead)");
+      buf.set(session.user, pos); pos += 16;
+    }
     dv.setUint8(pos, writes.length); pos += 1;
     for (const write of writes) {
       pos = statementEncode(dv, pos, write.sql, write.params, "write SQL");
@@ -260,24 +322,58 @@ function statementEncode(
   return pos + writeParams(dv, pos, params);
 }
 
-/// The operation's time, which the args of every CALL of an operation
-/// begin with: [now_ms: u64 BE] (src/framework/protocol.zig,
-/// `operation_time_size`). Milliseconds since the Unix epoch, what
-/// `Date.now()` returns, and the same in every CALL of one operation:
-/// it is what each phase is given as `now`. Throws, failing the CALL,
-/// when the args are too short to hold it, or it is zero or past what
-/// a number holds exactly (2^53 ms, the year 287,396): the server
-/// sends neither, and a time read wrongly is worse than none.
-export function operationTimeRead(args: Uint8Array): number {
-  if (args.length < operation_time_size) {
-    throw new Error(`a CALL of ${args.length} bytes of args has no time (${operation_time_size})`);
+/// The operation's context, which the args of every CALL of an
+/// operation begin with (src/framework/protocol.zig,
+/// `operation_context_size`): [now_ms: u64 BE][visitor: 16 LE]
+/// [user: 16 LE], the same in every CALL of one operation.
+///
+/// `now`: milliseconds since the Unix epoch, what `Date.now()` returns,
+/// given to each phase as `now`. `visitor` and `user`: who is asking,
+/// as 32 lowercase hex characters, the way ids are given; zero is
+/// null. A request always has a visitor, and has a user when someone
+/// is signed in; a worker's completion and a cron's run have neither.
+///
+/// Throws, failing the CALL, when the args are too short to hold it,
+/// the time is zero or past what a number holds exactly (2^53 ms, the
+/// year 287,396), or a user comes with no visitor: the server sends
+/// none of them, and a context read wrongly is worse than none.
+export interface OperationContext {
+  now: number;
+  visitor: string | null;
+  user: string | null;
+}
+
+export function operationContextRead(args: Uint8Array): OperationContext {
+  if (args.length < operation_context_size) {
+    throw new Error(
+      `a CALL of ${args.length} bytes of args has no context (${operation_context_size})`);
   }
-  const dv = new DataView(args.buffer, args.byteOffset, operation_time_size);
+  const dv = new DataView(args.buffer, args.byteOffset, operation_context_size);
   const nowMs = dv.getBigUint64(0, false);
   if (nowMs === 0n || nowMs > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error(`a CALL's time is ${nowMs} ms, not a time this SDK can give a handler`);
   }
-  return Number(nowMs);
+  const visitor = idRead(args, 8);
+  const user = idRead(args, 24);
+  if (visitor === null && user !== null) {
+    throw new Error(`a CALL names user ${user} with no visitor`);
+  }
+  return { now: Number(nowMs), visitor, user };
+}
+
+const hexDigits: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+/// The id of 16 bytes little-endian at `pos`, as 32 hex characters, or
+/// null when it is zero.
+function idRead(args: Uint8Array, pos: number): string | null {
+  let id = "";
+  let zero = true;
+  for (let i = 15; i >= 0; i--) {
+    const byte = args[pos + i];
+    if (byte !== 0) zero = false;
+    id += hexDigits[byte];
+  }
+  return zero ? null : id;
 }
 
 /// What a key of a prefetch names, and whether it is one row or all.

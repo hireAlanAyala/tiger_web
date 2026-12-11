@@ -108,7 +108,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
 
             /// Parsed handle-result scalars.
             handle_status: App.Status = .ok,
-            handle_session_action: App.SessionAction = .none,
+            /// The handle's session change: sign in (with the user id
+            /// the answer carried) or out, or none. Written into the
+            /// response's cookie after the commit (`commit_render_sidecar`).
+            handle_session: App.SessionAction = .none,
             handle_write_count: u8 = 0,
             handle_dispatch_count: u8 = 0,
             body_len: u16 = 0,
@@ -323,9 +326,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot.handle_len = @intCast(data.len);
             const answer = slot.handle_buf[0..data.len];
 
-            const header_end = parse_combined_header_into_slot(slot, answer) orelse {
-                log.mark.warn("sidecar: handle RESULT refused: {d} bytes do not hold " ++
-                    "a status, session action and write count", .{data.len});
+            const header_end = parse_combined_header_into_slot(slot, answer) catch |err| {
+                switch (err) {
+                    error.Short => log.mark.warn("sidecar: handle RESULT refused: {d} bytes " ++
+                        "do not hold a status, session and write count", .{data.len}),
+                    // Logged where it was read.
+                    error.Session => {},
+                }
                 return .violation;
             };
             const writes_end = parse_writes_section_into_slot(slot, answer, header_end) orelse
@@ -362,17 +369,22 @@ pub fn SidecarAnswerType(comptime App: type) type {
         }
 
         /// Parse the fixed-prefix header of a combined RESULT into the
-        /// slot: status, session_action, write_count. Returns the byte
-        /// offset past the header, or null if the frame is malformed.
-        fn parse_combined_header_into_slot(slot: *Slot, data: []const u8) ?u32 {
+        /// slot: status, session, write count. Returns the byte offset
+        /// past the header. `error.Short` when the frame is cut short;
+        /// `error.Session` (logged here) when its session part is not
+        /// one a handle may answer.
+        fn parse_combined_header_into_slot(
+            slot: *Slot,
+            data: []const u8,
+        ) error{ Short, Session }!u32 {
             const protocol = @import("protocol.zig");
-            if (data.len < protocol.handle_result_min_size) return null;
+            if (data.len < protocol.handle_result_min_size) return error.Short;
 
             var pos: u32 = 0;
             const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;
-            // +3 for session_action, write_count, dispatch_count.
-            if (pos + status_len + 3 > data.len) return null;
+            // +3 for session, write_count, dispatch_count.
+            if (pos + status_len + 3 > data.len) return error.Short;
             assert(pos + status_len <= data.len);
 
             const status_slice = data[pos..][0..status_len];
@@ -385,17 +397,65 @@ pub fn SidecarAnswerType(comptime App: type) type {
             };
             pos += status_len;
 
-            slot.handle_session_action = switch (data[pos]) {
-                0 => .none,
-                1 => .set_authenticated,
-                2 => .clear,
-                else => .none,
-            };
-            pos += 1;
+            pos = try parse_session_into_slot(slot, data, pos);
 
+            // The write count, then (read by the dispatches section)
+            // the dispatch count.
+            if (pos + 2 > data.len) return error.Short;
             slot.handle_write_count = data[pos];
             pos += 1;
             assert(pos <= data.len);
+            return pos;
+        }
+
+        /// The session part of a handle answer at `pos`: one byte, and
+        /// the user id after it when it signs in
+        /// (`protocol.SessionByte`). Refused: a byte that is none of
+        /// them, an id of zero, and any session change from a worker's
+        /// completion or a cron's run, which have no browser.
+        fn parse_session_into_slot(
+            slot: *Slot,
+            data: []const u8,
+            start: u32,
+        ) error{ Short, Session }!u32 {
+            const protocol = @import("protocol.zig");
+            assert(start < data.len);
+            var pos = start;
+            const session_byte = std.meta.intToEnum(protocol.SessionByte, data[pos]) catch {
+                log.mark.warn("sidecar: handle RESULT refused: .{s} answered session " ++
+                    "byte {d}", .{ @tagName(slot.operation), data[pos] });
+                return error.Session;
+            };
+            pos += 1;
+            slot.handle_session = switch (session_byte) {
+                .none => .none,
+                .sign_out => .sign_out,
+                .sign_in => sign_in: {
+                    if (pos + protocol.session_user_size > data.len) return error.Short;
+                    const user = std.mem.readInt(
+                        u128,
+                        data[pos..][0..protocol.session_user_size],
+                        .little,
+                    );
+                    pos += protocol.session_user_size;
+                    if (user == 0) {
+                        log.mark.warn("sidecar: handle RESULT refused: .{s} signs in " ++
+                            "as user zero", .{@tagName(slot.operation)});
+                        return error.Session;
+                    }
+                    break :sign_in .{ .sign_in = user };
+                },
+            };
+            if (slot.handle_session != .none) {
+                const no_browser = slot.worker_completes_op != 0 or App.is_cron(slot.operation);
+                if (no_browser) {
+                    log.mark.warn("sidecar: handle RESULT refused: .{s} changes a " ++
+                        "session, and has no browser (a worker's completion or a cron)", .{
+                        @tagName(slot.operation),
+                    });
+                    return error.Session;
+                }
+            }
             return pos;
         }
 

@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
 const failure_page = @import("failure_page.zig");
+const http_response = @import("http_response.zig");
 const ConnectionType = @import("connection.zig").ConnectionType;
 const ResponsePool = @import("response_pool.zig").ResponsePool;
 const Time = @import("time.zig").Time;
@@ -180,7 +181,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         assert(@hasDecl(StateMachine, "set_time"));
         assert(@hasDecl(StateMachine, "begin_batch"));
         assert(@hasDecl(StateMachine, "commit_batch"));
-        assert(@hasDecl(StateMachine, "resolve_credential"));
+        assert(@hasDecl(StateMachine, "resolve_identity"));
         assert(@hasField(StateMachine, "secret_key"));
         assert(@hasField(StateMachine, "now_ms"));
     }
@@ -251,13 +252,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// Prefetch cache — persists from prefetch to render. Set by
             /// native ops; sidecar ops use `slot.sidecar` instead.
             cache: ?Handlers.Cache = null,
-            /// Auth identity — persists from prefetch to render.
-            identity: ?App.PrefetchIdentity = null,
+            /// Who is asking, for a request: its connection's identity
+            /// (`Connection.identity`), resolved from the cookie once per
+            /// request and the same on every slot the request takes.
+            /// Null for a worker's completion and a cron's run, which
+            /// have no browser.
+            identity: ?App.Identity = null,
             /// The operation's time: the server's clock
             /// (`StateMachine.now_ms`) when the operation took this slot,
             /// in milliseconds since the Unix epoch. Fixed for the
             /// operation's life: every phase sees it, every CALL of the
-            /// operation carries it (`protocol.operation_time_size`),
+            /// operation carries it (`protocol.operation_context_size`),
             /// and its log entry and the dispatches it records are
             /// stamped with it (in seconds, the log's unit). A worker's
             /// completion is an operation of its own and takes its own.
@@ -751,6 +756,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // for a Datastar request (`failure_page.zig`), and some are
             // given before a slot exists (`dispatch_sidecar`).
             conn.is_datastar_request = parsed.is_datastar_request;
+            // Who is asking, once per request: a request dispatched
+            // again after a wait (for a slot, a sidecar, the mutation
+            // turn) keeps the visitor it was given, which is the one
+            // its cookie will name.
+            if (conn.identity == null) {
+                conn.identity = server.state_machine.resolve_identity(parsed.identity_cookie);
+            }
 
             if (native_route(parsed.method, parsed.path)) |route_result| {
                 const handlers_gen = App.handler_dispatch;
@@ -790,6 +802,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.pending_since = server.tick_count;
             slot.kind = .request;
             slot.connection = conn;
+            assert(slot.identity == null);
+            slot.identity = conn.identity.?;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
             server.commit_dispatch(slot);
@@ -843,13 +857,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     server.suspend_connection(conn);
                     return;
                 }
-                failure_respond(conn, .nothing_applied);
+                server.failure_respond(conn, .nothing_applied, .none);
                 return;
             }
 
             const slot = server.acquire_idle_slot() orelse {
                 if (server.all_sidecar_slots_stuck()) {
-                    failure_respond(conn, .nothing_applied);
+                    server.failure_respond(conn, .nothing_applied, .none);
                     return;
                 }
                 if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
@@ -874,6 +888,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!App.is_cron(route.operation));
             slot.kind = .request;
             slot.connection = conn;
+            assert(slot.identity == null);
+            slot.identity = conn.identity.?;
             slot.channel = channel;
             slot.pending_since = server.tick_count;
             // Fixed here, for both round trips and any wait for the
@@ -1001,7 +1017,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.state_machine.storage,
                 spec,
                 &msg,
-                slot.now_ms,
+                &operation_context(slot),
                 &route_result.path_params,
                 body,
                 &rows_buf,
@@ -1089,7 +1105,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const body = msg.body[0..slot.sidecar.body_len];
             const frame_len = HandleRender.build_frame(slot_buf, request_id, &.{
-                .now_ms = slot.now_ms,
+                .context = operation_context(slot),
                 .operation = @intFromEnum(msg.operation),
                 .id = msg.id,
                 .route = route,
@@ -1189,13 +1205,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
-            // [now_ms:8][method:1][path_len:2][path][body_len:2][body]
-            const args_max = proto_limits.operation_time_size + 1 + 2 +
+            // [context:40][method:1][path_len:2][path][body_len:2][body]
+            const args_max = proto_limits.operation_context_size + 1 + 2 +
                 http.max_header_size + 2 + App.request_body_max;
             var args_buf: [args_max]u8 = undefined;
             var pos: usize = 0;
 
-            pos += proto_limits.operation_time_write(args_buf[pos..], slot.now_ms);
+            assert(slot.kind == .request);
+            const context = operation_context(slot);
+            pos += proto_limits.operation_context_write(args_buf[pos..], &context);
             args_buf[pos] = @intFromEnum(method);
             pos += 1;
             std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(path.len), .big);
@@ -1311,7 +1329,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             storage: *Storage,
             spec: *const project_shapes.PrefetchSpec,
             msg: *const App.Message,
-            now_ms: i64,
+            context: *const proto_limits.OperationContext,
             path_params: *const @import("parse.zig").RouteParams,
             body: []const u8,
             rows_buf: *[HandleRender.rows_max]u8,
@@ -1329,7 +1347,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     App.Message,
                     query.params,
                     msg,
-                    now_ms,
+                    context,
                     path_params,
                     body,
                     &param_buf,
@@ -2049,6 +2067,33 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.state_machine.set_time(now_ms);
         }
 
+        /// The operation's context its CALLs begin with
+        /// (`protocol.operation_context_size`): its time, and who is
+        /// asking. A request's visitor is never zero; a worker's
+        /// completion and a cron's run have no browser, and name no
+        /// visitor and no user.
+        fn operation_context(slot: *const PipelineSlot) proto_limits.OperationContext {
+            assert(slot.now_ms > 0);
+            switch (slot.kind) {
+                .none => unreachable,
+                .request => {
+                    const identity = slot.identity.?;
+                    assert(identity.visitor != 0);
+                    // Pair: `dispatch_native`, `dispatch_sidecar` copied it.
+                    assert(slot.connection.?.identity.?.visitor == identity.visitor);
+                    return .{
+                        .now_ms = slot.now_ms,
+                        .visitor = identity.visitor,
+                        .user = identity.user,
+                    };
+                },
+                .worker_completion, .cron => {
+                    assert(slot.identity == null);
+                    return .{ .now_ms = slot.now_ms, .visitor = 0, .user = 0 };
+                },
+            }
+        }
+
         /// The operation's time, in seconds: the unit of the log's
         /// timestamps, of a dispatch's `dispatched_at` and of a native
         /// handler's `ctx.fw.now`.
@@ -2326,10 +2371,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.pipeline_reset(slot);
                 return false;
             };
-            // The cookie is read here, where the request's bytes are:
-            // the identity is kept on the slot to the request's end.
-            assert(slot.identity == null);
-            slot.identity = server.state_machine.resolve_credential(parsed.identity_cookie);
+            // Pair: `dispatch_native` gave the slot its connection's.
+            assert(slot.identity != null);
 
             slot.msg = msg;
             slot.stage = .prefetch;
@@ -2343,8 +2386,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
-        /// Prefetch: resolve the credential → identity, then run the
-        /// handler's prefetch. Returns to `.handle` on success. On busy
+        /// Prefetch: run the handler's prefetch. Returns to `.handle` on success. On busy
         /// (no slot/cache available), reset and suspend the connection;
         /// resume_suspended will re-dispatch from the tick loop.
         fn commit_prefetch(server: *Server, slot: *PipelineSlot) bool {
@@ -2374,7 +2416,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
 
-            // Pair: `commit_route` resolved it from the request's cookie.
+            // Pair: `dispatch_native` gave the slot its connection's.
             assert(slot.identity != null);
 
             slot.cache = handler.handler_prefetch(sm.storage, &msg);
@@ -2506,13 +2548,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
 
+            // A native handler is trusted: a user id of zero is a bug.
+            if (handle_result.session == .sign_in) assert(handle_result.session.sign_in != 0);
             slot.pipeline_resp = .{
                 .status = handle_result.status,
-                .session_action = handle_result.session_action,
-                .user_id = identity.user_id,
-                .is_authenticated = identity.is_authenticated != 0 or
-                    handle_result.session_action == .set_authenticated,
-                .is_new_visitor = identity.is_new != 0,
+                .session = handle_result.session,
             };
 
             server.tracer.stop(
@@ -2807,10 +2847,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 html,
                 &conn.send_buf,
                 conn.is_datastar_request,
-                pipeline_resp.session_action,
-                pipeline_resp.user_id,
-                pipeline_resp.is_authenticated,
-                pipeline_resp.is_new_visitor,
+                &slot.identity.?,
+                pipeline_resp.session,
                 sm.secret_key,
             );
 
@@ -3426,7 +3464,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sd = @import("sidecar_dispatch.zig");
             var args_buf: [HandleRender.args_max]u8 = undefined;
             const pos = HandleRender.build_args(&args_buf, &.{
-                .now_ms = slot.now_ms,
+                .context = operation_context(slot),
                 .operation = @intFromEnum(msg.operation),
                 .id = msg.id,
                 .route = null,
@@ -3621,9 +3659,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             const resp = unmapped_response(conn);
                             conn.set_response(resp.offset, resp.len);
                         },
-                        .nothing_applied, .no_room => failure_respond(conn, .nothing_applied),
-                        .failed, .violation, .no_log => failure_respond(conn, .failed),
-                        .saved_not_shown => failure_respond(conn, .saved_not_shown),
+                        .nothing_applied, .no_room => {
+                            server.failure_respond(conn, .nothing_applied, .none);
+                        },
+                        .failed, .violation, .no_log => {
+                            server.failure_respond(conn, .failed, .none);
+                        },
+                        // The writes committed, and the session change
+                        // with them: the cookie says so.
+                        .saved_not_shown => {
+                            server.failure_respond(conn, .saved_not_shown, slot_session(slot));
+                        },
                     }
                 }
             }
@@ -3687,13 +3733,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 html,
                 send_buf,
                 conn.is_datastar_request,
-                slot.sidecar.handle_session_action,
-                // No identity on the sidecar path: no cookie is read
-                // for it (docs/plans/todo.md, "TypeScript projects have
-                // no sessions").
-                0,
-                false, // sidecar doesn't materialize is_authenticated
-                false, // sidecar doesn't materialize is_new_visitor
+                &slot.identity.?,
+                slot.sidecar.handle_session,
                 sm.secret_key,
             );
 
@@ -4306,7 +4347,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.state_machine.storage,
                 spec,
                 &msg,
-                slot.now_ms,
+                &operation_context(slot),
                 &no_path_params,
                 "",
                 &rows_buf,
@@ -4495,14 +4536,47 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// the connection after it (`failure_page.zig`). The page is the
         /// one for the request's kind: `try_dispatch` set
         /// `conn.is_datastar_request` before anything could answer.
-        fn failure_respond(conn: *Connection, outcome: failure_page.Outcome) void {
+        ///
+        /// Its cookie: `session` only for writes saved and not shown,
+        /// where the session change committed with them; a request
+        /// that failed changes no session. A new visitor gets its
+        /// cookie on any of them, as on a handler's page: its identity
+        /// was resolved before anything could fail (`try_dispatch`).
+        fn failure_respond(
+            server: *const Server,
+            conn: *Connection,
+            outcome: failure_page.Outcome,
+            session: App.SessionAction,
+        ) void {
             assert(conn.state == .ready);
+            if (session != .none) assert(outcome == .saved_not_shown);
             comptime assert(failure_page.response_size_max <= http.send_buf_max);
-            const len = failure_page.write(&conn.send_buf, outcome, conn.is_datastar_request);
+            const identity = conn.identity.?;
+            const cookie_header = http_response.format_cookie_header(
+                &identity,
+                session,
+                server.state_machine.secret_key,
+            );
+            const len = failure_page.write(
+                &conn.send_buf,
+                outcome,
+                conn.is_datastar_request,
+                if (cookie_header.len > 0) cookie_header.slice() else null,
+            );
             assert(len > 0);
             // Before set_response, which may send at once and reads it.
             conn.keep_alive = false;
             conn.set_response(0, len);
+        }
+
+        /// The session change a slot's handle answered, for the page
+        /// of writes saved and not shown: a native handle's
+        /// (`pipeline_resp`), else a sidecar's.
+        fn slot_session(slot: *const PipelineSlot) App.SessionAction {
+            assert(slot.kind == .request);
+            if (slot.pipeline_resp) |pipeline_resp| return pipeline_resp.session;
+            if (slot.channel != null) return slot.sidecar.handle_session;
+            return .none;
         }
 
         /// Cross-check structural invariants after every tick.
@@ -4622,13 +4696,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(slot.connection != null);
                     assert(slot.sidecar.worker_completes_op == 0);
                     assert(slot.cron_index == null);
+                    // Pair: the identity the connection resolved, which
+                    // the slot took at dispatch.
+                    const identity = slot.identity.?;
+                    const conn_identity = slot.connection.?.identity.?;
+                    assert(identity.visitor != 0);
+                    assert(identity.visitor == conn_identity.visitor);
+                    assert(identity.user == conn_identity.user);
+                    if (identity.is_new_visitor) assert(identity.user == 0);
                 },
                 .worker_completion => {
                     assert(slot.connection == null);
                     assert(slot.sidecar.worker_completes_op != 0);
                     assert(slot.cron_index == null);
+                    assert(slot.identity == null);
                 },
                 .cron => {
+                    assert(slot.identity == null);
                     assert(slot.connection == null);
                     assert(slot.sidecar.worker_completes_op == 0);
                     assert(slot.sidecar.worker_entry == null);

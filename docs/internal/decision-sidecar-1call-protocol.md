@@ -30,7 +30,7 @@ internally. Returns everything in one RESULT frame.
 
 ```
 [operation: u8][id: 16 bytes LE][event_body_len: u16 BE][event_body]
-[status_len: u16 BE][status][session_action: u8]
+[status_len: u16 BE][status][session: u8 (and a user, 16, after 1)]
 [write_count: u8][writes...]
 [html to end of frame]
 ```

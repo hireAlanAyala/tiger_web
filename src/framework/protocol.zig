@@ -488,8 +488,13 @@ pub const CallTag = enum(u8) {
 /// belong to this version and do not bump it again.
 /// Version 10 gave the CALLs of an operation (route_prefetch,
 /// handle_render, worker_completion) the operation's time, first in
-/// their args (`operation_time_size`).
-pub const protocol_version: u16 = 10;
+/// their args.
+/// Version 11 is sessions: the operation's time is followed by who is
+/// asking, the visitor and the user (`operation_context_size`, 40
+/// bytes in all), and a handle answer's session byte (0 none, 1 sign
+/// in, 2 sign out) is followed by the user id when it signs in
+/// (`SessionByte`). Any other session byte is a violation.
+pub const protocol_version: u16 = 11;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
@@ -875,65 +880,123 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
     return pos;
 }
 
-/// The operation's time: the CALLs that start or continue an operation
-/// (route_prefetch, handle_render, worker_completion) begin their args
-/// with it, `[now_ms: u64 BE]`, the same value in every CALL of one
-/// operation, whether it takes one round trip or two and however long
-/// it waits for the mutation turn. It is what the handler's phases are
-/// given as `now`: milliseconds since the Unix epoch, as `Date.now()`
-/// returns them, taken from the server's clock when the operation took
-/// its pipeline slot (`PipelineSlot.now_ms` in `server.zig`).
+/// The operation's context: the CALLs that start or continue an
+/// operation (route_prefetch, handle_render, worker_completion) begin
+/// their args with it, the same bytes in every CALL of one operation,
+/// whether it takes one round trip or two and however long it waits
+/// for the mutation turn:
 ///
-/// Eight bytes, unsigned: the wall clock of a running server is past
-/// the epoch, and a u64 of milliseconds says any time it can. The SDK
-/// reads it as a number, exact to 2^53 ms (the year 287,396), and
-/// refuses a CALL whose time is past that, or zero.
+///   [now_ms: u64 BE][visitor: u128 LE][user: u128 LE]
 ///
-/// It is not an ordering. The wall clock may step back between two
-/// operations (an administrator, NTP), and the time is what the clock
-/// said, not clamped to the last one: a clamped clock is still wrong
-/// after a bad jump is corrected. Only what is true is asserted: it is
-/// positive, and fits the wire type.
+/// `now_ms`, the operation's time: what the handler's phases are given
+/// as `now`, milliseconds since the Unix epoch, as `Date.now()` returns
+/// them, taken from the server's clock when the operation took its
+/// pipeline slot (`PipelineSlot.now_ms` in `server.zig`). Eight bytes,
+/// unsigned: the wall clock of a running server is past the epoch, and
+/// a u64 of milliseconds says any time it can. The SDK reads it as a
+/// number, exact to 2^53 ms (the year 287,396), and refuses a CALL
+/// whose time is past that, or zero. It is not an ordering. The wall
+/// clock may step back between two operations (an administrator, NTP),
+/// and the time is what the clock said, not clamped to the last one: a
+/// clamped clock is still wrong after a bad jump is corrected. Only
+/// what is true is asserted: it is positive, and fits the wire type.
+///
+/// `visitor` and `user`, who is asking: the ids the request's cookie
+/// holds, resolved by the server once per request
+/// (`StateMachine.resolve_identity`), given as `visitor` and `user`.
+/// Sixteen bytes each, little-endian as every id of a CALL. The visitor
+/// of a request is never zero; its user is zero when nobody is signed
+/// in. A worker's completion and a cron's run have no browser: both are
+/// zero, and the SDK gives null for each. A visitor of zero with a user
+/// is never written, and the SDK refuses it.
+///
+/// Why 40 bytes and fixed: every CALL of an operation carries the same
+/// three values, so one writer and one reader serve them all, and the
+/// rest of each CALL's args starts at the same offset. The ids are
+/// sent whole and not as the cookie: the sidecar never sees the
+/// cookie's bytes or its signature, only who it names. 32 bytes more
+/// in a frame of `frame_max` (262,144) is what handle_render's room
+/// for rows gives up (`sidecar_dispatch.zig`, `rows_max`).
 ///
 /// A worker's own CALL (the worker region) does not carry it: a worker
 /// function is not a phase of an operation, and reads the real clock.
-pub const operation_time_size = 8;
+pub const operation_context_size = 8 + 16 + 16;
 
-/// Write the operation's time at the start of a CALL's args. Returns
-/// the bytes written.
-pub fn operation_time_write(buf: []u8, now_ms: i64) usize {
-    assert(now_ms > 0);
-    assert(buf.len >= operation_time_size);
-    std.mem.writeInt(u64, buf[0..operation_time_size], @intCast(now_ms), .big);
-    return operation_time_size;
+/// What the operation's context says. Named fields: the two ids are
+/// integers a caller could swap.
+pub const OperationContext = struct {
+    now_ms: i64,
+    visitor: u128,
+    user: u128,
+};
+
+comptime {
+    assert(operation_context_size == 40);
 }
 
-/// The operation's time at the start of a CALL's args, or null when
-/// the args are too short to hold one or it is not a time
-/// `operation_time_write` writes (zero, or past `maxInt(i64)`).
-pub fn operation_time_read(args: []const u8) ?i64 {
-    if (args.len < operation_time_size) return null;
-    const now_ms = std.mem.readInt(u64, args[0..operation_time_size], .big);
+/// Write the operation's context at the start of a CALL's args.
+/// Returns the bytes written.
+pub fn operation_context_write(buf: []u8, context: *const OperationContext) usize {
+    assert(context.now_ms > 0);
+    assert(buf.len >= operation_context_size);
+    // A user only with a visitor: who is signed in is on some browser.
+    if (context.visitor == 0) assert(context.user == 0);
+    std.mem.writeInt(u64, buf[0..8], @intCast(context.now_ms), .big);
+    std.mem.writeInt(u128, buf[8..24], context.visitor, .little);
+    std.mem.writeInt(u128, buf[24..40], context.user, .little);
+    return operation_context_size;
+}
+
+/// The operation's context at the start of a CALL's args, or null when
+/// the args are too short to hold one or it is not one
+/// `operation_context_write` writes: a time of zero or past
+/// `maxInt(i64)`, or a user with no visitor.
+pub fn operation_context_read(args: []const u8) ?OperationContext {
+    if (args.len < operation_context_size) return null;
+    const now_ms = std.mem.readInt(u64, args[0..8], .big);
     if (now_ms == 0) return null;
     if (now_ms > std.math.maxInt(i64)) return null;
-    return @intCast(now_ms);
+    const context: OperationContext = .{
+        .now_ms = @intCast(now_ms),
+        .visitor = std.mem.readInt(u128, args[8..24], .little),
+        .user = std.mem.readInt(u128, args[24..40], .little),
+    };
+    if (context.visitor == 0 and context.user != 0) return null;
+    return context;
 }
 
-test "operation time: written and read back; zero and past i64 are not times" {
-    var buf: [operation_time_size]u8 = undefined;
+test "operation context: written and read back; what is not one is refused" {
+    var buf: [operation_context_size]u8 = undefined;
     for ([_]i64{ 1, 1_765_000_000_123, std.math.maxInt(i64) }) |now_ms| {
-        try std.testing.expectEqual(@as(usize, 8), operation_time_write(&buf, now_ms));
-        try std.testing.expectEqual(@as(?i64, now_ms), operation_time_read(&buf));
+        const context: OperationContext = .{ .now_ms = now_ms, .visitor = 9, .user = 0 };
+        try std.testing.expectEqual(@as(usize, 40), operation_context_write(&buf, &context));
+        try std.testing.expectEqual(@as(?OperationContext, context), operation_context_read(&buf));
     }
-    // Big-endian, as every length and id of a frame.
-    _ = operation_time_write(&buf, 0x0102_0304_0506_0708);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &buf);
+    // A worker's completion or a cron's run: no visitor, no user.
+    const none: OperationContext = .{ .now_ms = 5, .visitor = 0, .user = 0 };
+    _ = operation_context_write(&buf, &none);
+    try std.testing.expectEqual(@as(?OperationContext, none), operation_context_read(&buf));
 
-    try std.testing.expectEqual(@as(?i64, null), operation_time_read(buf[0..7]));
-    std.mem.writeInt(u64, &buf, 0, .big);
-    try std.testing.expectEqual(@as(?i64, null), operation_time_read(&buf));
-    std.mem.writeInt(u64, &buf, @as(u64, std.math.maxInt(i64)) + 1, .big);
-    try std.testing.expectEqual(@as(?i64, null), operation_time_read(&buf));
+    // The time big-endian, as every length of a frame; the ids
+    // little-endian, as every id of a CALL.
+    _ = operation_context_write(&buf, &.{
+        .now_ms = 0x0102_0304_0506_0708,
+        .visitor = 0x11,
+        .user = 0x22,
+    });
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, buf[0..8]);
+    try std.testing.expectEqualSlices(u8, &(.{0x11} ++ .{0} ** 15), buf[8..24]);
+    try std.testing.expectEqualSlices(u8, &(.{0x22} ++ .{0} ** 15), buf[24..40]);
+
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(buf[0..39]));
+    // A user with no visitor.
+    @memset(buf[8..24], 0);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&buf));
+    @memset(buf[24..40], 0);
+    std.mem.writeInt(u64, buf[0..8], 0, .big);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&buf));
+    std.mem.writeInt(u64, buf[0..8], @as(u64, std.math.maxInt(i64)) + 1, .big);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&buf));
 }
 
 /// The bytes of a RESULT frame before its data: the tag, the request
@@ -1355,9 +1418,9 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // the SDK checks the larger of the two budgets; the server
         // refuses a Datastar page in the 16 bytes between them.
         "\"page_max\":{d}," ++
-        // The bytes of the operation's time that start the args of an
-        // operation's CALLs.
-        "\"operation_time_size\":{d}", .{
+        // The bytes of the operation's context (time, visitor, user)
+        // that start the args of an operation's CALLs.
+        "\"operation_context_size\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1376,7 +1439,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         declarations_max,
         @import("http.zig").body_max,
         @import("http_response.zig").page_max(.large, false),
-        operation_time_size,
+        operation_context_size,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
@@ -1662,8 +1725,13 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
 
         var id: u128 = 0;
         for (0..16) |i| id |= @as(u128, i + 1) << @intCast(8 * i); // LE bytes 0x01..0x10
+        // Who is asking: LE bytes 0x21..0x30 and 0x31..0x40.
+        var visitor: u128 = 0;
+        var user: u128 = 0;
+        for (0..16) |i| visitor |= @as(u128, i + 0x21) << @intCast(8 * i);
+        for (0..16) |i| user |= @as(u128, i + 0x31) << @intCast(8 * i);
         const len = HandleRender.build_frame(buf, 2, &.{
-            .now_ms = 1_765_000_000_123,
+            .context = .{ .now_ms = 1_765_000_000_123, .visitor = visitor, .user = user },
             .operation = 0x0114,
             .id = id,
             .route = null,
@@ -1744,13 +1812,29 @@ comptime {
     assert(@intFromEnum(ResultFlag.rerouted) == 0x03);
 }
 
+/// A handle answer's session part, right after its status: one byte,
+/// then, for `sign_in` only, the user id to sign in as, 16 bytes
+/// little-endian as every id of a frame (`session_user_size`). The id is
+/// never zero. A worker's completion and a cron's run have no browser
+/// and answer `none`. Anything else is a violation: the answer is
+/// refused whole (`sidecar_answer.zig`), and the SDK refuses the same
+/// at the handle that returned it (`answer.ts`).
+pub const SessionByte = enum(u8) {
+    none = 0,
+    sign_in = 1,
+    sign_out = 2,
+};
+
+pub const session_user_size = 16;
+
 // Handle RESULT payload layout:
-//   [status_len: u16 BE][status_str][session_action: u8][write_count: u8][writes...]
+//   [status_len: u16 BE][status_str][session: u8][user: 16, sign in only]
+//   [write_count: u8][writes...]
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.
 pub const handle_result_status_offset = 0; // u16 BE status_len at byte 0
-// status_len(2) + session_action(1) + write_count(1) + dispatch_count(1)
-// minimum (empty status).
+// status_len(2) + session(1) + write_count(1) + dispatch_count(1)
+// minimum (empty status, no session change).
 pub const handle_result_min_size = 2 + 1 + 1 + 1;
 
 comptime {
@@ -1865,7 +1949,7 @@ test "QUERY_RESULT build round-trip" {
 
 test "handle RESULT payload format" {
     // Pin the handle RESULT payload format used by TS dispatchHandle.
-    // Layout: [status_len: u16 BE][status][session_action: u8][write_count: u8]
+    // Layout: [status_len: u16 BE][status][session: u8][write_count: u8]
     var buf: [64]u8 = undefined;
     var pos: usize = 0;
 
@@ -1874,7 +1958,7 @@ test "handle RESULT payload format" {
     pos += 2;
     stdx.copy_disjoint(.exact, u8, buf[pos..][0..status.len], status);
     pos += status.len;
-    buf[pos] = 0; // session_action = none
+    buf[pos] = 0; // session = none
     pos += 1;
     buf[pos] = 0; // write_count = 0
     pos += 1;
@@ -1884,7 +1968,7 @@ test "handle RESULT payload format" {
     const parsed_status_len = std.mem.readInt(u16, payload[0..2], .big);
     try std.testing.expectEqual(@as(u16, 2), parsed_status_len);
     try std.testing.expectEqualStrings("ok", payload[2..4]);
-    try std.testing.expectEqual(@as(u8, 0), payload[4]); // session_action
+    try std.testing.expectEqual(@as(u8, 0), payload[4]); // session
     try std.testing.expectEqual(@as(u8, 0), payload[5]); // write_count
 }
 

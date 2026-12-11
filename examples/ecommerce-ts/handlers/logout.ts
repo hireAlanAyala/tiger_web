@@ -12,9 +12,9 @@ export function prefetch(_msg: PrefetchMessage, _db: PrefetchDb) {
 }
 
 // [handle] .logout
-export function handle(_ctx: HandleContext): string {
-  // Session clearing is handled by the framework via session_action.
-  return "ok";
+export function handle(_ctx: HandleContext): { status: string; session: "signOut" } {
+  // The browser stays the same visitor; nobody is signed in on it.
+  return { status: "ok", session: "signOut" };
 }
 
 // [render] .logout

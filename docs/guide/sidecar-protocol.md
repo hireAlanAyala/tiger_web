@@ -43,7 +43,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
 ```
 
-- `version` is `protocol_version` (10, "the operation's time").
+- `version` is `protocol_version` (11, "who is asking").
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -267,13 +267,16 @@ text in the next, so every value carries its own tag.
 
 ## Function-Specific Payloads
 
-### The operation's time
+### The operation's context: its time, and who is asking
 
 The args of every CALL of an operation (`route_prefetch`,
-`handle_render`, `worker_completion`) begin with its time:
+`handle_render`, `worker_completion`) begin with its context, 40 bytes
+(`operation_context_size`):
 
 ```
 [now_ms: u64 BE]              — milliseconds since the Unix epoch, never 0
+[visitor: 16 bytes LE]        — the browser's id; 0 for a completion or a cron's run
+[user: 16 bytes LE]           — the user signed in; 0 for nobody (always 0 when visitor is)
 ```
 
 The server reads its clock once a tick and an operation takes that
@@ -295,6 +298,19 @@ A prefetch parameter whose manifest source is `{ "source": "now" }` is
 this value, written as an integer: the server writes it into the params
 of a 1-RT `handle_render`, and the adapter works it out from the time
 it was sent.
+
+`visitor` and `user` come from the request's signed cookie, `tiger_id`,
+checked by the server once per request. A request without one, or
+with one that does not verify, is a new visitor: the server makes an
+id for it, the user is 0, and the response sets the cookie. The
+adapter gives them to every function of a request as `visitor` and
+`user`, 32 lowercase hex digits, with `user` null for 0; a completion
+and a cron's run are given null for both (nobody's browser is asking).
+An adapter refuses as a failure a request CALL with visitor 0, a
+completion or cron with a visitor, and a user with no visitor.
+Prefetch parameters `{ "source": "visitor" }` and
+`{ "source": "user" }` are these ids as text (the user's as NULL when
+0), written by the server into the params of a 1-RT `handle_render`.
 
 ### handle_render CALL args
 
@@ -356,7 +372,8 @@ The route section says whether the handler's `route` still has to run.
 ```
 [status_len: u16 BE]
 [status: status_len bytes]    — status string (e.g., "ok", "not_found")
-[session_action: u8]          — 0=none, 1=set_authenticated, 2=clear
+[session: u8]                 — 0=none, 1=sign in, 2=sign out
+[user: 16 bytes LE]           — only after 1: the user to sign in as, never 0
 [write_count: u8]
 [writes: ...]                 — write_count × { u16 sql_len, sql, u8 param_count, params }
 [dispatch_count: u8]
@@ -377,6 +394,14 @@ now (no room among the dispatches waiting, no large response buffer
 free).
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
+
+The session part signs the browser in as a user or out. The server sets
+the cookie only once the answer's writes have committed and the page is
+sent (or the page that says the writes were saved but not shown), with
+the same visitor and the new user (0 after a sign-out). A session byte
+other than 0, 1 or 2, a sign-in as user 0, and any session change from a
+`worker_completion` or a cron's run (which have no browser) are refused
+as a broken protocol.
 
 An answer that does not parse, or is over one of these limits, breaks
 the protocol: after its request is answered the server closes the
@@ -616,8 +641,9 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 10 | Sent in READY; the server refuses any other |
-| `operation_time_size` | 8 | The operation's time that begins the args of route_prefetch, handle_render and worker_completion |
+| `protocol_version` | 11 | Sent in READY; the server refuses any other |
+| `operation_context_size` | 40 | The operation's time, visitor and user that begin the args of route_prefetch, handle_render and worker_completion |
+| `session_user_size` | 16 | The user a handle answer's sign-in names |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |

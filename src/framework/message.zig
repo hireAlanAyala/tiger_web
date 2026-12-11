@@ -11,38 +11,37 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const protocol = @import("protocol.zig");
 
-/// Session action — set by handle (verify_login_code, logout).
-pub const SessionAction = enum { none, set_authenticated, clear };
-
-pub const SessionKind = enum(u8) {
-    anonymous = 0,
-    authenticated = 1,
+/// What a handle answers about the browser's session, beside its
+/// status: nothing, sign in as a user (never zero), or sign out. The
+/// server writes the cookie after the commit, from the request's
+/// identity with this applied (`http_response.format_cookie_header`);
+/// docs/internal/decision-sessions.md.
+pub const SessionAction = union(enum) {
+    none,
+    sign_in: u128,
+    sign_out,
 };
 
-/// Pipeline response — the framework envelope. Handler decision + auth.
-/// No domain data — that flows through handler cache → render.
+/// Pipeline response — the framework envelope: the handler's decision.
+/// No domain data — that flows through handler cache → render. Who is
+/// asking is the slot's (`Identity`), not this.
 pub fn PipelineResponseType(comptime Status: type) type {
     return struct {
         status: Status,
-        session_action: SessionAction,
-        user_id: u128,
-        is_authenticated: bool,
-        is_new_visitor: bool,
+        session: SessionAction,
     };
 }
 
-/// Prefetch identity — auth context resolved during the prefetch phase.
-pub const PrefetchIdentity = extern struct {
-    user_id: u128,
-    kind: SessionKind,
-    is_authenticated: u8,
-    is_new: u8,
-    reserved: [13]u8,
-
-    comptime {
-        assert(stdx.no_padding(PrefetchIdentity));
-        assert(@sizeOf(PrefetchIdentity) == 32);
-    }
+/// Who is asking: resolved from the request's cookie once per request,
+/// before anything runs (`StateMachine.resolve_identity`), and given to
+/// every phase. `visitor` is never zero; `user` is zero when nobody is
+/// signed in. `is_new_visitor`: the cookie was absent or did not
+/// verify, and `visitor` was minted for this request, so the response
+/// carries a cookie whatever the handler answers.
+pub const Identity = struct {
+    visitor: u128,
+    user: u128,
+    is_new_visitor: bool,
 };
 
 /// Fixed-size message — extern struct with no padding for WAL serialization.

@@ -30,7 +30,7 @@ pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
 pub fn handle(ctx: Context, db: anytype) t.HandleResult {
     _ = ctx;
     _ = db;
-    return .{ .session_action = .clear };
+    return .{ .session = .sign_out };
 }
 
 // [render] .logout

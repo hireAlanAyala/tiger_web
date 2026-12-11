@@ -20,7 +20,7 @@ sidecar, and what the native path renders is dropped.
 | | Where | What it does |
 |---|---|---|
 | The response format | `src/framework/sse.zig`, `encode_response` in `src/app.zig` | A Datastar request gets its HTML as `datastar-patch-elements` events in one response; any other request gets a page. The connection closes after it |
-| Identity | `src/framework/auth.zig` | A signed cookie, `tiger_id`: a user id and whether it is logged in, checked on every request. No session is kept on the server |
+| Identity | `src/framework/auth.zig` | A signed cookie, `tiger_id`: the browser's visitor id and the user signed in on it (0 for nobody), checked on every request. No session is kept on the server (`decision-sessions.md`) |
 | A request's connection | `PipelineSlot.connection` in `src/framework/server.zig` | Held while the request is in the pipeline, and no longer |
 | A completion | `commit_render_sidecar`, `handleRender(..., false, ...)` in `packages/ts/src/sidecar.ts` | The slot's connection is null. Nothing is sent |
 | A dispatch's record | `src/framework/pending_dispatch.zig`, the log | The worker's name, the id it was given, its body. Not who asked, and not a connection |

@@ -1,0 +1,80 @@
+# Sessions: who is asking, signing in and out
+
+Every request knows two things about the browser that sent it:
+
+- `visitor`: the browser's id, 32 hex characters. The server gives a
+  browser one the first time it comes, in a signed cookie, and it stays
+  the same across sign-ins and sign-outs.
+- `user`: the user signed in on that browser, 32 hex characters, or
+  `null` when nobody is.
+
+What a user is, and how they prove it, is yours: a table of accounts,
+a login code, a password. The framework only remembers, in the cookie,
+which user a browser signed in as.
+
+## Reading them
+
+Every function of a request is given both:
+
+```ts
+export function route(req: RouteRequest) { /* req.visitor, req.user */ }
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) { /* msg.visitor, msg.user */ }
+export function handle(ctx: HandleContext, db: WriteDb) { /* ctx.visitor, ctx.user */ }
+export function render(ctx: RenderContext) { /* ctx.visitor, ctx.user */ }
+```
+
+A prefetch may pass `msg.visitor` or `msg.user` to a query as they are.
+A null user is SQL `NULL`, so a query for the user's row finds none:
+
+```ts
+// [prefetch] .page_load_login
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    account: db.query("SELECT email FROM users WHERE user_id = ?1", msg.user),
+  };
+}
+```
+
+A worker's completion and a cron's run are not asked for by a browser:
+their `ctx.visitor` and `ctx.user` are `null`.
+
+## Signing in and out
+
+A `handle` signs the browser in by returning the user's id as
+`session`, and out with `"signOut"`:
+
+```ts
+// [handle] .verify_login_code
+export function handle(ctx: HandleContext, db: WriteDb) {
+  // ... the code checked ...
+  const user = ctx.prefetched.user;
+  if (user) return { status: "ok", session: { signIn: user.user_id } };
+  // The first sign-in makes the account, with this browser's id.
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.body.email);
+  return { status: "ok", session: { signIn: ctx.visitor } };
+}
+
+// [handle] .logout
+export function handle(_ctx: HandleContext) {
+  return { status: "ok", session: "signOut" };
+}
+```
+
+- The id is 32 hex characters and not all zero.
+- The browser keeps its `visitor` when it signs out; `user` becomes
+  `null` on its next request.
+- The sign-in or sign-out takes effect only if the handle's writes are
+  saved. If a write fails, or the request fails for any other reason,
+  nobody is signed in or out.
+- A worker's completion and a cron cannot sign in or out: there is no
+  browser to tell. The SDK refuses it.
+
+## What a session does not do
+
+- A sign-out changes this browser's cookie. A copy of the cookie taken
+  before it is still signed in, for up to a year: there is no list of
+  sessions on the server to strike it from.
+- The cookie has no `Secure` attribute. Serve the site over TLS and
+  have your proxy add it if it should never travel in clear.
+- Changing the server's key (`SECRET_KEY`) signs everyone out and
+  makes every browser a new visitor.

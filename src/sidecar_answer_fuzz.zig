@@ -2,7 +2,7 @@
 //! through the real server.
 //!
 //! The server reads two answers from bytes a sidecar controls: the
-//! handle answer (status, session action, writes, dispatches, page;
+//! handle answer (status, session change, writes, dispatches, page;
 //! `parse_handle_answer` in `framework/sidecar_answer.zig`) and a
 //! two-trip prefetch's route result (operation, id, body, declarations;
 //! `parse_route_result`). Both are reached only through the server,
@@ -32,6 +32,14 @@
 //! read, the server's choice is checked whole: refused, nothing
 //! changed; taken, every byte of the answer is accounted for by the
 //! log entry and the page.
+//!
+//! Each request sends a cookie: one signed for a visitor (signed in or
+//! not), one that does not verify, or none. Every CALL of the request
+//! must name the cookie's visitor and user, or a new visitor and no
+//! user; a completion's and a cron's name none. The response's cookie
+//! must name that visitor and the user after the session change the
+//! answer made, when it was taken and shown, and be sent exactly when
+//! there is a change or the visitor is new.
 //!
 //! The database and the log are read right before each RESULT is
 //! written and right after the server took it: the server applies an
@@ -64,15 +72,6 @@ const log = std.log.scoped(.fuzz);
 /// The example's tables: a project without Zig code gives the server no
 /// schema, so the database is made from the example's file.
 const project_schema: [:0]const u8 = @embedFile("project_schema");
-
-/// Whether a request's answer may carry a session action (1, sign in;
-/// 2, sign out). Off while the server stops on one: a sidecar's request
-/// has no identity resolved (`commit_render_sidecar` passes a user id
-/// of zero), and the cookie it then formats asserts a user id
-/// (`format_cookie_header`). Seed 7 stops there with
-/// this on. Off, every byte the server reads as the session action is
-/// one it takes as none.
-const session_actions_sent = false;
 
 const test_key: *const [auth.key_length]u8 = "tiger-web-fuzz-key-0123456789ab!";
 
@@ -233,6 +232,11 @@ const HandleLimit = enum {
     page_large_at,
     page_large_over,
     frame_full,
+    session_unknown,
+    session_user_zero,
+    /// A sign-in or sign-out: refused from a completion or a cron,
+    /// which have no browser.
+    session_no_browser,
 };
 
 const RouteLimit = enum {
@@ -375,7 +379,13 @@ const HandleShape = struct {
     /// The last write's code makes the answer exactly `answer_max`
     /// bytes, with a page of `page_len`.
     frame_full: bool = false,
+    session: SessionShape = .none,
 };
+
+/// The session part of a built handle answer: none, a sign-in (as a
+/// user not zero) or a sign-out; or one the server refuses, a byte that
+/// is none of them or a sign-in as user zero.
+const SessionShape = enum { none, sign_in, sign_out, unknown_byte, sign_in_zero };
 
 const writes_built_max = protocol.writes_max + 1;
 const dispatches_built_max = constants.dispatches_per_handle_max + 1;
@@ -395,6 +405,8 @@ const HandleRecord = struct {
     dispatch_count: u8,
     page_start: u32,
     rows: [writes_built_max]Row = undefined,
+    /// The session change it carries, when it is one the server takes.
+    session: App.SessionAction = .none,
     /// Each write's SQL length, and each dispatch's name length.
     write_at: [writes_built_max]u32 = undefined,
     dispatch_at: [dispatches_built_max]u32 = undefined,
@@ -481,9 +493,17 @@ const Request = struct {
     saved_len: u32 = 0,
     /// A route result was taken: the next CALL is its handle_render.
     route_follows: bool = false,
-    /// The time its first CALL carried: every CALL of it carries the
-    /// same. Zero before its first CALL.
-    now_ms: i64 = 0,
+    /// What its first CALL carried (the time, the visitor and the
+    /// user): every CALL of it carries the same. Null before its first
+    /// CALL.
+    context: ?protocol.OperationContext = null,
+    /// The identity its cookie names, signed with the key; null when it
+    /// sent none or one that does not verify: then it is a new visitor.
+    cookie: ?auth.CookieIdentity = null,
+    /// The cookie's bytes, which the client sends.
+    cookie_buf: [auth.cookie_value_max]u8 = undefined,
+    /// The session change of the answer `.page` shows.
+    session: App.SessionAction = .none,
     /// What `.either_handle` changed when it was taken.
     either_entry_len: u32 = 0,
     either_rows_delta: i64 = 0,
@@ -507,6 +527,10 @@ const Stats = struct {
     timeouts: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
+    /// Responses whose cookie signs in or out, and those whose cookie
+    /// is a new visitor's.
+    sessions: u64 = 0,
+    new_visitors: u64 = 0,
 };
 
 const Env = struct {
@@ -565,13 +589,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
         "completions={d} completions_accepted={d} crons={d} crons_accepted={d} " ++
-        "pages_large={d} timeouts={d} violations={d} kills={d}", .{
+        "pages_large={d} timeouts={d} violations={d} kills={d} sessions={d} " ++
+        "new_visitors={d}", .{
         env.stats.requests,             env.stats.results,         env.stats.accepted,
         env.stats.refused,              env.stats.failed,          env.stats.unmapped,
         env.stats.either_accepted,      env.stats.routes_accepted, env.stats.completions,
         env.stats.completions_accepted, env.stats.crons,           env.stats.crons_accepted,
         env.stats.pages_large,          env.stats.timeouts,        env.stats.violations,
-        env.stats.kills,
+        env.stats.kills,                env.stats.sessions,        env.stats.new_visitors,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 500) {
@@ -793,6 +818,7 @@ fn request_start(env: *Env) void {
     const datastar = env.prng.boolean();
     env.request = .{ .active = true, .kind = kind, .datastar = datastar };
     env.stats.requests += 1;
+    cookie_choose(env);
     switch (kind) {
         .one_trip_mutation => {
             env.post_next += 1;
@@ -819,6 +845,34 @@ fn request_start(env: *Env) void {
             env.io.inject_post(http_client, "/orders", "{}");
         },
     }
+}
+
+/// The cookie the request sends: signed for a visitor, signed in or
+/// not; one with a character changed, which does not verify; or none.
+fn cookie_choose(env: *Env) void {
+    const prng = &env.prng;
+    const request = &env.request;
+    const identity: auth.CookieIdentity = .{
+        .visitor = prng.int(u128) | 1,
+        .user = if (prng.boolean()) 0 else prng.int(u128) | 1,
+    };
+    env.io.cookie = switch (prng.int_inclusive(u8, 3)) {
+        0 => .none,
+        1, 2 => signed: {
+            request.cookie = identity;
+            break :signed .{ .raw = auth.sign_cookie(&request.cookie_buf, identity, test_key) };
+        },
+        3 => forged: {
+            const value = auth.sign_cookie(&request.cookie_buf, identity, test_key);
+            const characters = "0123456789abcdefA.";
+            const at = prng.index(value);
+            var character = characters[prng.index(characters)];
+            if (character == value[at]) character = if (value[at] == 'A') '0' else 'A';
+            request.cookie_buf[at] = character;
+            break :forged .{ .raw = value };
+        },
+        else => unreachable,
+    };
 }
 
 fn request_end(env: *Env) void {
@@ -903,9 +957,10 @@ const Call = struct {
     server_seq: u32,
     request_id: u64,
     kind: CallKind,
-    /// The operation's time, which every CALL here starts its args
-    /// with (`protocol.operation_time_size`).
-    now_ms: i64,
+    /// The operation's context (its time, visitor and user), which
+    /// every CALL here starts its args with
+    /// (`protocol.operation_context_size`).
+    context: protocol.OperationContext,
     /// The args after it.
     args: []const u8,
 };
@@ -932,17 +987,17 @@ fn call_next(env: *Env) ?Call {
         const name = payload[11..][0..name_len];
         const kind = std.meta.stringToEnum(CallKind, name) orelse
             @panic("sidecar answer fuzz: a CALL for a function no sidecar has");
-        const now_ms = protocol.operation_time_read(payload[11 + name_len ..]).?;
+        const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
         // The time of the operation the slot holds, whichever CALL of
         // it this is.
-        assert(now_ms == env.server.pipeline_slots[index].now_ms);
+        assert(context.now_ms == env.server.pipeline_slots[index].now_ms);
         return .{
             .slot = @intCast(index),
             .server_seq = server_seq,
             .request_id = std.mem.readInt(u64, payload[1..9], .big),
             .kind = kind,
-            .now_ms = now_ms,
-            .args = payload[11 + name_len + protocol.operation_time_size ..],
+            .context = context,
+            .args = payload[11 + name_len + protocol.operation_context_size ..],
         };
     }
     return null;
@@ -1042,10 +1097,20 @@ fn call_answer(env: *Env, call: Call) void {
         if (App.is_cron(operation)) return cron_answer(env, call);
     }
     // Every CALL but a completion's is for the request in flight, and
-    // carries the one time it was given, on one trip or two.
+    // carries the one time and identity it was given, on one trip or
+    // two: its cookie's, or a new visitor with no user.
     assert(env.request.active);
-    if (env.request.now_ms == 0) env.request.now_ms = call.now_ms;
-    assert(call.now_ms == env.request.now_ms);
+    if (env.request.context == null) {
+        if (env.request.cookie) |cookie| {
+            assert(call.context.visitor == cookie.visitor);
+            assert(call.context.user == cookie.user);
+        } else {
+            assert(call.context.visitor != 0);
+            assert(call.context.user == 0);
+        }
+        env.request.context = call.context;
+    }
+    assert(std.meta.eql(call.context, env.request.context.?));
     switch (call.kind) {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
@@ -1150,6 +1215,9 @@ fn completion_answer(env: *Env, call: Call) void {
     const slot = &env.server.pipeline_slots[call.slot];
     assert(slot.sidecar.request_id == call.request_id);
     assert(slot.connection == null);
+    // A completion has no browser: no visitor, no user.
+    assert(call.context.visitor == 0);
+    assert(call.context.user == 0);
     env.stats.completions += 1;
 
     // Never unreadable: waiting it out would take the request in
@@ -1200,6 +1268,9 @@ fn cron_answer(env: *Env, call: Call) void {
     assert(slot.kind == .cron);
     assert(slot.connection == null);
     assert(slot.cron_index != null);
+    // Nor has a cron's run.
+    assert(call.context.visitor == 0);
+    assert(call.context.user == 0);
     env.stats.crons += 1;
 
     var flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
@@ -1373,7 +1444,10 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     // moved past the operation's into the next second.
     if (entry) |bytes| {
         const header = entry_header(bytes);
-        const stamped_ms = if (header.entry_flags == .dead_dispatch) server_now_ms else call.now_ms;
+        const stamped_ms = if (header.entry_flags == .dead_dispatch)
+            server_now_ms
+        else
+            call.context.now_ms;
         assert(header.timestamp == @divFloor(stamped_ms, std.time.ms_per_s));
     }
     if (answered.route != null) {
@@ -1493,6 +1567,7 @@ fn handle_checked(
             const page = env.answer[record.page_start..record.len];
             stdx.copy_disjoint(.exact, u8, env.saved[0..page.len], page);
             env.request.saved_len = @intCast(page.len);
+            env.request.session = record.session;
             if (page.len > page_max(.connection, env.request.datastar)) {
                 env.stats.pages_large += 1;
             }
@@ -1585,15 +1660,14 @@ fn entry_check(
 
 /// A taken answer whose sections the construction does not tell: its
 /// log entry must be its own bytes. The answer is
-///   [status_len][status][session][write_count] writes [dispatch_count]
-///   dispatches page
+///   [status_len][status][session][user?][write_count] writes
+///   [dispatch_count] dispatches page
 /// and the entry's body is the writes and the dispatches; where the
 /// writes end is read from the entry, which the log can always read.
 fn entry_account(answered: Answered, answer: []const u8, entry: []const u8) void {
     const header = entry_header(entry);
     assert(header.operation == answered.operation);
-    const status_len = std.mem.readInt(u16, answer[0..2], .big);
-    const writes_start = 2 + @as(usize, status_len) + 2;
+    const writes_start = answer_header_len(answer);
     assert(answer[writes_start - 1] == header.write_count);
     const body = entry[@sizeOf(wal_mod.EntryHeader)..];
     const writes_len = App.Wal.skip_writes_section(body, header.write_count).?;
@@ -1663,6 +1737,17 @@ fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
 
 fn response_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
+    // The session change the response shows: a taken answer's, when its
+    // page is sent.
+    const session: App.SessionAction = switch (request.expect) {
+        .page => request.session,
+        .either_handle => if (response.failure() == null)
+            answer_session(env.saved[0..request.saved_len])
+        else
+            .none,
+        else => .none,
+    };
+    cookie_check(env, response, session);
     switch (request.expect) {
         .pending => std.debug.panic(
             "sidecar answer fuzz: a response ({d}) before the RESULT that decides it",
@@ -1704,6 +1789,62 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
             env.stats.refused += 1;
         },
     }
+}
+
+/// The response's cookie: none for a request answered as unmapped;
+/// otherwise sent exactly when the session changes or the visitor is
+/// new, signed with the key, naming the visitor every CALL named (the
+/// request's cookie's, or a new one) and the user after the change.
+fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAction) void {
+    const request = &env.request;
+    if (request.expect == .unmapped) {
+        assert(response.set_cookie == null);
+        return;
+    }
+    const new_visitor = request.cookie == null;
+    const value = response.set_cookie orelse {
+        assert(session == .none);
+        assert(!new_visitor);
+        return;
+    };
+    assert(session != .none or new_visitor);
+    const identity = auth.verify_cookie(value, test_key).?;
+    if (request.cookie) |cookie| assert(identity.visitor == cookie.visitor);
+    if (request.context) |context| assert(identity.visitor == context.visitor);
+    const user_before: u128 = if (request.cookie) |cookie| cookie.user else 0;
+    const user_after: u128 = switch (session) {
+        .none => user_before,
+        .sign_in => |user| user,
+        .sign_out => 0,
+    };
+    assert(identity.user == user_after);
+    if (session != .none) env.stats.sessions += 1;
+    if (new_visitor) env.stats.new_visitors += 1;
+}
+
+/// The length of a handle answer's header as the server reads it: the
+/// status, the session part (a byte, and a user after a sign-in) and
+/// the write count.
+fn answer_header_len(answer: []const u8) usize {
+    const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
+    const sign_in = answer[session_at] == @intFromEnum(protocol.SessionByte.sign_in);
+    const user_len: usize = if (sign_in) protocol.session_user_size else 0;
+    return session_at + 1 + user_len + 1;
+}
+
+/// The session change of a handle answer the server took.
+fn answer_session(answer: []const u8) App.SessionAction {
+    const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
+    const byte: protocol.SessionByte = @enumFromInt(answer[session_at]);
+    return switch (byte) {
+        .none => .none,
+        .sign_out => .sign_out,
+        .sign_in => .{ .sign_in = std.mem.readInt(
+            u128,
+            answer[session_at + 1 ..][0..protocol.session_user_size],
+            .little,
+        ) },
+    };
 }
 
 /// The framework's failure page for `outcome`, answered 200, of the kind
@@ -1773,8 +1914,7 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
     page_check(env, response.body, page);
     // What is not page: the header, then the log entry's body
     // and the dispatch count between its two sections.
-    const status_len = std.mem.readInt(u16, answer[0..2], .big);
-    const header_len = 2 + @as(usize, status_len) + 2;
+    const header_len = answer_header_len(answer);
     const middle = answer.len - page_len - header_len;
     const body_len = if (request.either_entry_len == 0)
         0
@@ -1790,20 +1930,6 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
 // =====================================================================
 
 fn handle_make(env: *Env, context: HandleContext) HandleRecord {
-    const record = handle_make_any(env, context);
-    if (!session_actions_sent and context.datastar != null) {
-        // The byte the server reads as the session action, wherever the
-        // status length puts it.
-        const answer = env.answer[0..record.len];
-        if (answer.len >= 2) {
-            const at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
-            if (at < answer.len and (answer[at] == 1 or answer[at] == 2)) answer[at] = 0;
-        }
-    }
-    return record;
-}
-
-fn handle_make_any(env: *Env, context: HandleContext) HandleRecord {
     const mode = env.prng.enum_weighted(AnswerMode, env.weights.answer);
     var encoder: Encoder = .{ .buf = env.answer };
     return switch (mode) {
@@ -1819,6 +1945,11 @@ fn handle_make_any(env: *Env, context: HandleContext) HandleRecord {
 fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
     const prng = &env.prng;
     var shape: HandleShape = .{ .page_len = page_len_random(env, context) };
+    // A request's answer signs in or out now and then; a completion's
+    // or a cron's does not (`.session_no_browser`).
+    if (context.datastar != null and prng.chance(PRNG.ratio(1, 4))) {
+        shape.session = if (prng.boolean()) .sign_in else .sign_out;
+    }
     if (context.mutation) {
         if (!prng.chance(PRNG.ratio(1, 4))) {
             shape.writes = if (prng.chance(PRNG.ratio(1, 8)))
@@ -1909,6 +2040,9 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         .page_connection_over => shape.page_len = page_max(.connection, datastar) + 1,
         .page_large_at => shape.page_len = page_max(.large, datastar),
         .page_large_over => shape.page_len = page_max(.large, datastar) + 1,
+        .session_unknown => shape.session = .unknown_byte,
+        .session_user_zero => shape.session = .sign_in_zero,
+        .session_no_browser => shape.session = if (prng.boolean()) .sign_in else .sign_out,
         .frame_full => {
             // A mutation's rows fill the frame; a read's page does,
             // over every budget.
@@ -1926,6 +2060,11 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
 /// What the server must do with an answer built from `shape`, with a
 /// page of `page_len`: the limits, then what the request can take.
 fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Verdict {
+    switch (shape.session) {
+        .none => {},
+        .sign_in, .sign_out => if (context.datastar == null) return .refuse,
+        .unknown_byte, .sign_in_zero => return .refuse,
+    }
     if (shape.writes > protocol.writes_max) return .refuse;
     if (shape.sql_len_index != null) {
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
@@ -1958,8 +2097,7 @@ fn handle_build(
     const status: []const u8 = if (prng.chance(PRNG.ratio(1, 8))) "zz" else "ok";
     encoder.int(u16, @intCast(status.len));
     encoder.bytes(status);
-    // The session action: none, or any byte (past 2, none as well).
-    encoder.int(u8, if (prng.chance(PRNG.ratio(1, 8))) prng.int(u8) else 0);
+    const session = session_build(prng, encoder, shape.session);
     encoder.int(u8, shape.writes);
     var record: HandleRecord = .{
         .verdict = undefined,
@@ -1969,6 +2107,7 @@ fn handle_build(
         .dispatch_count_at = 0,
         .dispatch_count = shape.dispatches,
         .page_start = 0,
+        .session = session,
     };
     for (0..shape.writes) |index| {
         record.write_at[index] = encoder.len;
@@ -1987,6 +2126,28 @@ fn handle_build(
     record.len = encoder.len;
     record.verdict = handle_verdict(context, shape, page_len);
     return record;
+}
+
+/// The session part, `[byte]` or `[1][user 16 LE]`; returns the change
+/// the server takes from it (none for one it refuses).
+fn session_build(prng: *PRNG, encoder: *Encoder, shape: SessionShape) App.SessionAction {
+    switch (shape) {
+        .none, .sign_out, .unknown_byte => {
+            encoder.int(u8, switch (shape) {
+                .none => @intFromEnum(protocol.SessionByte.none),
+                .sign_out => @intFromEnum(protocol.SessionByte.sign_out),
+                .unknown_byte => prng.range_inclusive(u8, 3, 255),
+                else => unreachable,
+            });
+            return if (shape == .sign_out) .sign_out else .none;
+        },
+        .sign_in, .sign_in_zero => {
+            const user: u128 = if (shape == .sign_in) prng.int(u128) | 1 else 0;
+            encoder.int(u8, @intFromEnum(protocol.SessionByte.sign_in));
+            encoder.int(u128, @byteSwap(user));
+            return if (user == 0) .none else .{ .sign_in = user };
+        },
+    }
 }
 
 /// `[sql_len][sql][param_count][params]`: the insert of one row, its

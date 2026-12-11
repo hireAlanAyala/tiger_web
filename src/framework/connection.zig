@@ -4,6 +4,7 @@ const stdx = @import("stdx");
 const http = @import("http.zig");
 const constants = @import("constants.zig");
 const ResponsePool = @import("response_pool.zig").ResponsePool;
+const Identity = @import("message.zig").Identity;
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.connection));
 
@@ -93,6 +94,14 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         // The render layer uses this to decide full-page HTML vs SSE fragments.
         is_datastar_request: bool,
 
+        /// Who is asking, from the request's cookie: resolved once, when
+        /// the request is first dispatched (`Server.try_dispatch`), and
+        /// kept while it waits (for a slot, a sidecar or the mutation
+        /// turn) so that every attempt, and the cookie it is answered
+        /// with, has the same visitor. Null from the response's end to
+        /// the next request's dispatch.
+        identity: ?Identity,
+
         pub fn init(
             io: *IO,
             context: *anyopaque,
@@ -120,6 +129,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .request_consumed = 0,
                 .keep_alive = true,
                 .is_datastar_request = false,
+                .identity = null,
             };
         }
 
@@ -159,9 +169,11 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.recv_completion.operation == .none);
                     assert(conn.send_completion.operation == .none);
                     assert(!conn.is_datastar_request);
+                    assert(conn.identity == null);
                 },
                 .receiving => {
                     assert(conn.fd > 0);
+                    assert(conn.identity == null);
                     assert(conn.recv_pos <= conn.recv_buf.len);
                 },
                 .ready => {
@@ -341,6 +353,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.recv_pos <= conn.recv_buf.len);
             conn.request_consumed = 0;
             conn.is_datastar_request = false;
+            conn.identity = null;
             conn.state = .receiving;
 
             // Check for pipelined request before submitting recv.
@@ -404,6 +417,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.request_consumed = 0;
             conn.keep_alive = true;
             conn.is_datastar_request = false;
+            conn.identity = null;
             conn.active_next = null;
             conn.on_close_fn(conn.context, conn);
         }

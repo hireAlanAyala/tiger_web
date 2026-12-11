@@ -12,7 +12,8 @@ const parse = @import("parse.zig");
 /// (prefetch, handle, render).
 ///
 /// Two fields, deliberately small:
-/// - identity: who is making the request (resolved from cookie credential)
+/// - identity: who is asking: the visitor and user of the request's cookie,
+///   resolved once per request (`docs/internal/decision-sessions.md`)
 /// - now: the operation's time, in seconds since the epoch: the server's
 ///   wall clock when the operation took its pipeline slot, the same in
 ///   every phase (`PipelineSlot.now_ms`, in milliseconds, which a

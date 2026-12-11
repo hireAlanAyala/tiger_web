@@ -125,8 +125,10 @@ const ParamSpec = struct {
     /// `now` is `msg.now`, the operation's time, used as it is: no
     /// arithmetic on it (`msg.now - 1000` is not read, and the
     /// operation takes two round trips, where the sidecar runs the
-    /// prefetch and the arithmetic is the handler's own).
-    source: enum { id, body_field, literal_int, body_json_array, now },
+    /// prefetch and the arithmetic is the handler's own). `visitor`
+    /// and `user` are `msg.visitor` and `msg.user`, who is asking, used
+    /// as they are, in the same way.
+    source: enum { id, body_field, literal_int, body_json_array, now, visitor, user },
     field: []const u8, // body field name when source = .body_field or .body_json_array
     /// Nested field for body_json_array (e.g. "product_id" from items[].product_id).
     subfield: []const u8 = "",
@@ -2644,6 +2646,10 @@ const ServerParam = union(enum) {
     /// The operation's time: not the request's, and not `route`'s to
     /// change, so whatever `route` does it is known.
     now,
+    /// Who is asking (`msg.visitor`, `msg.user`): the server's, from
+    /// the cookie, and not `route`'s to change, as the time.
+    visitor,
+    user,
 };
 
 /// Null when the server cannot predict the parameter.
@@ -2651,6 +2657,8 @@ fn server_param(spec: ParamSpec, trace: *const RouteTrace) ?ServerParam {
     const value: RouteValue = switch (spec.source) {
         .literal_int => return .{ .literal_int = spec.int_val },
         .now => return .now,
+        .visitor => return .visitor,
+        .user => return .user,
         .id => trace.id,
         .body_field, .body_json_array => trace.field(spec.field),
     };
@@ -3266,6 +3274,10 @@ fn extract_param_specs(
             specs[count] = .{ .source = .id, .field = "", .int_val = 0 };
         } else if (std.mem.eql(u8, param, "msg.now")) {
             specs[count] = .{ .source = .now, .field = "", .int_val = 0 };
+        } else if (std.mem.eql(u8, param, "msg.visitor")) {
+            specs[count] = .{ .source = .visitor, .field = "", .int_val = 0 };
+        } else if (std.mem.eql(u8, param, "msg.user")) {
+            specs[count] = .{ .source = .user, .field = "", .int_val = 0 };
         } else if (std.mem.startsWith(u8, param, "msg.body.")) {
             const field = param["msg.body.".len..];
             if (field.len == 0) return null;
@@ -4030,7 +4042,8 @@ pub fn cron_prefetch_check(writer: anytype, annotations: []const Annotation) !u3
             const params_known = for (query.params) |param| {
                 switch (param.source) {
                     .now, .literal_int => {},
-                    .id, .body_field, .body_json_array => break false,
+                    // A cron has no browser: no visitor, no user.
+                    .id, .body_field, .body_json_array, .visitor, .user => break false,
                 }
             } else true;
             if (!params_known) break false;
@@ -4464,6 +4477,8 @@ fn emit_server_param(w: anytype, param: ServerParam) !void {
             .{ array.field, array.subfield },
         ),
         .now => try w.writeAll(".{ .source = .now, .field = \"\", .int_val = 0 }"),
+        .visitor => try w.writeAll(".{ .source = .visitor, .field = \"\", .int_val = 0 }"),
+        .user => try w.writeAll(".{ .source = .user, .field = \"\", .int_val = 0 }"),
     }
 }
 
@@ -4490,6 +4505,8 @@ pub fn emit_manifest_queries(w: anytype, queries: []const PrefetchQuery) !void {
                     .{ param.field, param.subfield },
                 ),
                 .now => try w.writeAll("{ \"source\": \"now\" }"),
+                .visitor => try w.writeAll("{ \"source\": \"visitor\" }"),
+                .user => try w.writeAll("{ \"source\": \"user\" }"),
             }
         }
         try w.writeAll("] }");

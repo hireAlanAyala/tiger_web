@@ -32,7 +32,17 @@ export type RouteFunction = (request: {
   body: string;
   params: Record<string, string>;
   now: number;
+  visitor: string | null;
+  user: string | null;
 }) => RouteOutcome | null | undefined;
+
+/** The operation's context a CALL carries (answer.ts,
+ *  operationContextRead): its time, and who is asking. */
+export interface RequestContext {
+  now: number;
+  visitor: string | null;
+  user: string | null;
+}
 
 /** Method names by wire value. Order is http.Method's (method_vectors.json). */
 export const methodNames = ["get", "put", "post", "delete"] as const;
@@ -43,9 +53,10 @@ export const methodNames = ["get", "put", "post", "delete"] as const;
  * `route` returns a promise: a promise is not an answer, and would be
  * read as one that accepts with no id and no body (synchronous.ts).
  *
- * `path` is the request target, query string included. `now` is the
- * operation's time (answer.ts, operationTimeRead), given to `route` as
- * `req.now`.
+ * `path` is the request target, query string included. `context` is
+ * the operation's (answer.ts, operationContextRead): its time and who
+ * is asking, given to `route` as `req.now`, `req.visitor` and
+ * `req.user`.
  */
 export function runRoute(
   entry: RouteEntry,
@@ -53,7 +64,7 @@ export function runRoute(
   method: string,
   path: string,
   body: string,
-  now: number,
+  context: RequestContext,
 ): RouteOutcome | null {
   if (entry.method !== method) return null;
   const params = matchRoute(path, entry.pattern);
@@ -68,7 +79,9 @@ export function runRoute(
       }
     }
   }
-  const outcome = routeFn({ method, path, body, params, now });
+  const outcome = routeFn({
+    method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
+  });
   if (thenable(outcome)) {
     settleIgnored(outcome);
     throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);
@@ -123,7 +136,9 @@ export type PrefetchParamSpec =
   | { source: "body_field"; field: string }
   | { source: "literal_int"; value: number }
   | { source: "body_json_array"; field: string; subfield: string }
-  | { source: "now" };
+  | { source: "now" }
+  | { source: "visitor" }
+  | { source: "user" };
 
 /** One query the server runs itself. From the manifest. */
 export interface PrefetchQuerySpec { params: PrefetchParamSpec[] }
@@ -149,8 +164,14 @@ export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: un
 }
 
 /** The message a handler's own `prefetch` would be given: what `route`
- *  returned, and the operation's time. */
-export interface RoutedMessage { id: string; body: unknown; now: number }
+ *  returned, and the operation's time and who is asking. */
+export interface RoutedMessage {
+  id: string;
+  body: unknown;
+  now: number;
+  visitor: string | null;
+  user: string | null;
+}
 
 /** The value a handler's own `prefetch` would pass for this parameter. */
 function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
@@ -161,6 +182,11 @@ function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
     // The number itself, as `msg.now`: the server wrote the same time
     // as an integer, so the bytes agree.
     case "now": return msg.now;
+    // The ids as the CALL gave them (32 lowercase hex), text as the
+    // server writes them; no user is null, which the server writes as
+    // NULL.
+    case "visitor": return msg.visitor;
+    case "user": return msg.user;
     case "body_field": return body?.[spec.field];
     case "literal_int": return spec.value;
     case "body_json_array": {

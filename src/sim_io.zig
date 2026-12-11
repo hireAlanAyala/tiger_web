@@ -71,6 +71,10 @@ pub const SimIO = struct {
     /// a test of what the server does with bytes that arrive together
     /// (a request whose headers end inside the read that passes a limit).
     recv_whole: bool,
+    /// The `tiger_id` cookie every injected request sends: one this
+    /// key signed for these ids (by default a visitor and a user, both
+    /// 1), these bytes as they are (a forged or old cookie), or none.
+    cookie: RequestCookie,
     /// When false, the kernel gives no process for a peer
     /// (`peer_pid` is null), as for a peer in another pid namespace.
     peer_pid_known: bool,
@@ -136,6 +140,7 @@ pub const SimIO = struct {
             .send_fault_probability = PRNG.Ratio.zero(),
             .send_now_fault_probability = PRNG.Ratio.zero(),
             .recv_whole = false,
+            .cookie = .{ .signed = .{ .visitor = 1, .user = 1 } },
             .peer_pid_known = true,
             .current_tick = 0,
         };
@@ -263,7 +268,7 @@ pub const SimIO = struct {
         const line2 = " HTTP/1.1\r\n";
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
-        pos += write_cookie_header(buf[pos..]);
+        pos += write_cookie_header(self.cookie, buf[pos..]);
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const cl_hdr = "Content-Length: ";
@@ -314,7 +319,7 @@ pub const SimIO = struct {
         const line2 = " HTTP/1.1\r\n";
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
-        pos += write_cookie_header(buf[pos..]);
+        pos += write_cookie_header(self.cookie, buf[pos..]);
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const end = "\r\n";
@@ -354,7 +359,7 @@ pub const SimIO = struct {
         const line2 = " HTTP/1.1\r\n";
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
-        pos += write_cookie_header(buf[pos..]);
+        pos += write_cookie_header(self.cookie, buf[pos..]);
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const end = "\r\n";
@@ -365,9 +370,27 @@ pub const SimIO = struct {
     }
 
     /// Parsed HTTP response for test verification.
+    /// The cookie a request sends (`SimIO.cookie`).
+    pub const RequestCookie = union(enum) {
+        signed: auth.CookieIdentity,
+        raw: []const u8,
+        none,
+    };
+
     pub const HttpResponse = struct {
         status_code: u16,
         body: []const u8,
+        /// The value of the `tiger_id` cookie the response sets, or null
+        /// when it sets none.
+        set_cookie: ?[]const u8,
+
+        /// The identity the response's cookie names, verified with the
+        /// key requests are signed with; null when it sets none. A
+        /// cookie that does not verify fails the test.
+        pub fn cookie(self: HttpResponse) !?auth.CookieIdentity {
+            const value = self.set_cookie orelse return null;
+            return auth.verify_cookie(value, test_key) orelse error.TestUnexpectedResult;
+        }
 
         /// Whether this SSE response contains an error fragment.
         /// Follow-ups always return HTTP 200; the error is in the body.
@@ -457,6 +480,7 @@ pub const SimIO = struct {
         return .{
             .status_code = status_code,
             .body = body,
+            .set_cookie = set_cookie_value(headers),
         };
     }
 
@@ -480,6 +504,7 @@ pub const SimIO = struct {
         return .{
             .status_code = status_code,
             .body = body,
+            .set_cookie = set_cookie_value(data[0 .. header_end + 2]),
         };
     }
 
@@ -805,18 +830,32 @@ pub const SimIO = struct {
 
 // --- Helpers used by SimIO methods ---
 
-const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
+pub const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
 
 /// Write "Cookie: <name>=<signed_value>\r\n" into buf. Returns bytes written.
-pub fn write_cookie_header(buf: []u8) usize {
+pub fn write_cookie_header(cookie: SimIO.RequestCookie, buf: []u8) usize {
+    var cookie_buf: [auth.cookie_value_max]u8 = undefined;
+    const value: []const u8 = switch (cookie) {
+        .none => return 0,
+        .raw => |raw| raw,
+        .signed => |identity| auth.sign_cookie(&cookie_buf, identity, test_key),
+    };
     const prefix = "Cookie: " ++ auth.cookie_name ++ "=";
     stdx.copy_disjoint(.exact, u8, buf[0..prefix.len], prefix);
-    var cookie_buf: [auth.cookie_value_max]u8 = undefined;
-    const cookie_val = auth.sign_cookie(&cookie_buf, 1, .authenticated, test_key);
-    stdx.copy_disjoint(.exact, u8, buf[prefix.len..][0..cookie_val.len], cookie_val);
+    stdx.copy_disjoint(.exact, u8, buf[prefix.len..][0..value.len], value);
     const crlf = "\r\n";
-    stdx.copy_disjoint(.exact, u8, buf[prefix.len + cookie_val.len ..][0..crlf.len], crlf);
-    return prefix.len + cookie_val.len + crlf.len;
+    stdx.copy_disjoint(.exact, u8, buf[prefix.len + value.len ..][0..crlf.len], crlf);
+    return prefix.len + value.len + crlf.len;
+}
+
+/// The `tiger_id` value a response's headers set, or null.
+fn set_cookie_value(headers: []const u8) ?[]const u8 {
+    const marker = "\r\nSet-Cookie: " ++ auth.cookie_name ++ "=";
+    assert(std.mem.indexOf(u8, headers, marker) ==
+        std.mem.lastIndexOf(u8, headers, marker)); // At most one.
+    const start = (std.mem.indexOf(u8, headers, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, headers, start, ';') orelse return null;
+    return headers[start..end];
 }
 
 /// Format a u32 as a decimal string into buf. Returns the written slice.

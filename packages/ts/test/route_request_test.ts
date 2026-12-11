@@ -91,6 +91,11 @@ function direct(outcome: RouteOutcome, requestBody: string): { id: string; body:
 
 // An operation's time, as a CALL gives it: milliseconds since the epoch.
 const now = 1_765_000_000_123;
+/** The operation's context a CALL gave: its time, a visitor, and a
+ *  user signed in. */
+const visitor = "f123456789abcdef0123456789abcdef";
+const user = "00000000000000000000000000000007";
+const context = { now, visitor, user };
 const uuid_a = "aabbccdd11223344aabbccdd11223344";
 const uuid_b = "0123456789abcdef0123456789abcdef";
 
@@ -105,21 +110,23 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
   let seen: any = null;
   const accept: RouteFunction = (request) => { seen = request; return { id: request.params.id }; };
 
-  assert(runRoute(entry, accept, "post", "/things/1", "", now) === null, "method mismatch → null");
+  assert(runRoute(entry, accept, "post", "/things/1", "", context) === null, "method mismatch → null");
   assert(seen === null, "route not called on method mismatch");
-  assert(runRoute(entry, accept, "get", "/other/1", "", now) === null, "pattern mismatch → null");
+  assert(runRoute(entry, accept, "get", "/other/1", "", context) === null, "pattern mismatch → null");
   assert(seen === null, "route not called on pattern mismatch");
 
-  const outcome = runRoute(entry, accept, "get", "/things/7?tab=stock&ignored=x", "{}", now);
+  const outcome = runRoute(entry, accept, "get", "/things/7?tab=stock&ignored=x", "{}", context);
   assertEq(outcome, { id: "7" }, "route result returned");
   assertEq(seen.params, { id: "7", tab: "stock" }, "path param + declared query param only");
   assertEq(seen.path, "/things/7?tab=stock&ignored=x", "route sees the full request target");
   assertEq(seen.method, "get", "route sees the method");
   assertEq(seen.body, "{}", "route sees the raw body");
   assertEq(seen.now, now, "route sees the operation's time, a number of milliseconds");
+  assertEq(seen.visitor, visitor, "route sees the visitor");
+  assertEq(seen.user, user, "route sees the user");
 
-  assert(runRoute(entry, () => null, "get", "/things/7", "", now) === null, "declined → null");
-  assert(runRoute(entry, () => undefined, "get", "/things/7", "", now) === null, "undefined → null");
+  assert(runRoute(entry, () => null, "get", "/things/7", "", context) === null, "declined → null");
+  assert(runRoute(entry, () => undefined, "get", "/things/7", "", context) === null, "undefined → null");
 }
 
 // --- routedId -----------------------------------------------------------
@@ -149,7 +156,7 @@ function sameOnBothPaths(
   name: string, entry: RouteEntry, routeFn: RouteFunction,
   method: string, path: string, body: string, expected: { id: string; body: unknown } | null,
 ): void {
-  const outcome = runRoute(entry, routeFn, method, path, body, now);
+  const outcome = runRoute(entry, routeFn, method, path, body, context);
   if (expected === null) {
     assert(outcome === null, `${name}: declined`);
     return;
@@ -239,7 +246,7 @@ const serverParams = (...queries: number[][][]): Uint8Array =>
 const scratch = new Uint8Array(1024);
 const product_id = "aabbccdd11223344aabbccdd11223344";
 /** The message a handler's own prefetch is given, at the operation's time. */
-const routed = (id: string, body: unknown) => ({ id, body, now });
+const routed = (id: string, body: unknown) => ({ id, body, ...context });
 const by_id: PrefetchQuerySpec[] = [{ params: [{ source: "id" }] }];
 
 // The id is the path's: what the server used is what `route` returned.
@@ -310,6 +317,28 @@ assert(
 assert(
   !prefetchParamsMatch(by_now, routed(product_id, {}), serverParams([integer(now - 1)]), scratch),
   "prefetch params: another time is refused",
+);
+// Who is asking, `msg.visitor` and `msg.user`: the server wrote each as
+// text, the 32 hex characters; nobody signed in is NULL.
+const by_identity: PrefetchQuerySpec[] = [{ params: [{ source: "visitor" }, { source: "user" }] }];
+assert(
+  prefetchParamsMatch(
+    by_identity, routed(product_id, {}), serverParams([text(visitor), text(user)]), scratch,
+  ),
+  "prefetch params: the visitor and the user match",
+);
+assert(
+  prefetchParamsMatch(
+    by_identity, { id: product_id, body: {}, now, visitor, user: null },
+    serverParams([text(visitor), [0x05]]), scratch,
+  ),
+  "prefetch params: nobody signed in is NULL",
+);
+assert(
+  !prefetchParamsMatch(
+    by_identity, routed(product_id, {}), serverParams([text(visitor), [0x05]]), scratch,
+  ),
+  "prefetch params: another user is refused",
 );
 // No queries at all: one byte, the count.
 assert(

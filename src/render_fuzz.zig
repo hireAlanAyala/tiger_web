@@ -1,5 +1,5 @@
 //! Render fuzzer — exercises `app.encode_response` over the full
-//! cross-product of (Status, SessionAction, identity-flag combinations,
+//! cross-product of (Status, SessionAction, identity (new visitor or not, signed in or not),
 //! is_datastar_request, html size). Sim tests cover the realistic
 //! combinations; this hits the cross-product including the boundary
 //! shapes a real handler would never produce.
@@ -78,16 +78,15 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
 
 const Input = struct {
     status: message.Status,
-    session_action: message.SessionAction,
+    session: message.SessionAction,
     is_datastar: bool,
-    is_authenticated: bool,
-    is_new_visitor: bool,
-    user_id: u128,
+    identity: message.Identity,
     html_len: usize,
 };
 
 /// Roll random inputs and fill `key` + `html_buf[0..html_len]` with
-/// random bytes. Centralises the constraints (user_id non-zero,
+/// random bytes. Centralises the constraints (a visitor never zero, a
+/// new visitor signed out, a sign-in's user non-zero,
 /// html_len within the budget for the chosen response type).
 fn generate_input(
     prng: *PRNG,
@@ -110,14 +109,9 @@ fn generate_input(
     for (key) |*b| b.* = prng.int(u8);
     return .{
         .status = random_status(prng),
-        .session_action = random_session_action(prng),
+        .session = random_session(prng),
         .is_datastar = is_datastar,
-        .is_authenticated = prng.range_inclusive(u32, 0, 1) == 1,
-        .is_new_visitor = prng.range_inclusive(u32, 0, 1) == 1,
-        // user_id == 0 is reserved for "no session"; `format_cookie_header`
-        // asserts non-zero. Force low bit so a random u128 never rolls
-        // into the assertion's negative space.
-        .user_id = (@as(u128, prng.int(u64)) | (@as(u128, prng.int(u64)) << 64)) | 1,
+        .identity = random_identity(prng),
         .html_len = html_len,
     };
 }
@@ -143,10 +137,8 @@ fn iteration(
         html_buf[0..input.html_len],
         send_buf,
         input.is_datastar,
-        input.session_action,
-        input.user_id,
-        input.is_authenticated,
-        input.is_new_visitor,
+        &input.identity,
+        input.session,
         key,
     );
 
@@ -168,14 +160,24 @@ fn iteration(
         counters.fullpage_count += 1;
     }
 
-    // Cookie pair-assertion: appears iff caller asked for one.
-    const has_cookie = std.mem.indexOf(u8, wire, "\r\nSet-Cookie: ") != null;
-    const wanted_cookie = input.is_new_visitor or input.session_action != .none;
+    // Cookie pair-assertion: appears iff caller asked for one, and
+    // names the visitor and the user the session change leaves.
+    const cookie_prefix = "\r\nSet-Cookie: " ++ auth.cookie_name ++ "=";
+    const cookie_at = std.mem.indexOf(u8, wire, cookie_prefix);
+    const wanted_cookie = input.identity.is_new_visitor or input.session != .none;
     if (wanted_cookie) {
-        assert(has_cookie);
+        const value_start = cookie_at.? + cookie_prefix.len;
+        const value = wire[value_start..][0..auth.cookie_value_max];
+        const cookie = auth.verify_cookie(value, key).?;
+        assert(cookie.visitor == input.identity.visitor);
+        assert(cookie.user == switch (input.session) {
+            .none => input.identity.user,
+            .sign_in => |user| user,
+            .sign_out => 0,
+        });
         counters.with_cookie += 1;
     } else {
-        assert(!has_cookie);
+        assert(cookie_at == null);
     }
 
     // Header injection — runs on both SSE and full-page paths.
@@ -230,13 +232,24 @@ fn random_status(prng: *PRNG) message.Status {
     unreachable;
 }
 
-fn random_session_action(prng: *PRNG) message.SessionAction {
-    const fields = @typeInfo(message.SessionAction).@"enum".fields;
-    const idx = prng.range_inclusive(usize, 0, fields.len - 1);
-    inline for (fields, 0..) |f, i| {
-        if (i == idx) return @enumFromInt(f.value);
-    }
-    unreachable;
+fn random_session(prng: *PRNG) message.SessionAction {
+    return switch (prng.enum_uniform(std.meta.Tag(message.SessionAction))) {
+        .none => .none,
+        // A user id of zero is never signed in (`format_cookie_header`
+        // asserts it): the low bit forced.
+        .sign_in => .{ .sign_in = prng.int(u128) | 1 },
+        .sign_out => .sign_out,
+    };
+}
+
+/// A visitor is never zero; a new visitor has nobody signed in.
+fn random_identity(prng: *PRNG) message.Identity {
+    const is_new_visitor = prng.boolean();
+    return .{
+        .visitor = prng.int(u128) | 1,
+        .user = if (is_new_visitor or prng.boolean()) 0 else prng.int(u128) | 1,
+        .is_new_visitor = is_new_visitor,
+    };
 }
 
 fn starts_with(buf: []const u8, prefix: []const u8) bool {

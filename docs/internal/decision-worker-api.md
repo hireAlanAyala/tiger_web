@@ -178,15 +178,17 @@ Completions get their own CALL function instead of reusing
 `handle_render` with a flag:
 
 ```
-worker_completion args := [now_ms: u64 BE][operation: u16 BE][id: 16 bytes LE]
+worker_completion args := [now_ms: u64 BE][visitor: 16 = 0][user: 16 = 0]
+                          [operation: u16 BE][id: 16 bytes LE]
                           [outcome: u8][body_len: u16 BE][body]
 outcome := 0 success | 1 failure | 2 dead
 ```
 
 `now_ms` is the completion's own operation time, which begins every
-CALL's args since protocol version 10 (e6f3cb0, 2026-12-10;
-`protocol.operation_time_size`, `build_worker_completion_frame` in
-`src/framework/sidecar_dispatch.zig`).
+CALL's args since protocol version 10 (e6f3cb0, 2026-12-10). Since
+version 11 a visitor and a user follow it, both zero for a completion,
+which no browser asked for (`protocol.operation_context_size`,
+`build_worker_completion_frame` in `src/framework/sidecar_dispatch.zig`).
 
 The RESULT is identical to the `handle_render` RESULT, so the server
 parses both with the same code.

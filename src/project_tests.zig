@@ -1394,6 +1394,107 @@ test "example shop: workers charge an order, send its email and make a product's
     }
 }
 
+test "example shop: a visitor signs in with a code, is signed in on later requests, and out" {
+    // The example's login (examples/ecommerce-ts): the cookie the
+    // server sets for a new visitor, the handle that signs it in, the
+    // `user` a later request's prefetch and render are given, and the
+    // sign-out, through the real server and the real sidecar.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold_example(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    // A new visitor: nobody signed in, and a cookie naming it.
+    const first = try dev.request_with_cookie(.GET, "/login", null, null);
+    try first.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, first.response.body, "<div>Login</div>") != null);
+    const visitor_cookie = first.set_cookie orelse return error.TestUnexpectedResult;
+    const visitor = cookie_visitor(visitor_cookie);
+    try std.testing.expectEqualStrings("0" ** 32, cookie_user(visitor_cookie));
+
+    // A code is asked for and given; the cookie is sent back each time.
+    const email = "buyer@example.com";
+    const requested = try dev.request_with_cookie(
+        .POST,
+        "/login/request",
+        "{\"email\":\"" ++ email ++ "\"}",
+        visitor_cookie,
+    );
+    try requested.response.expect_ok();
+    try std.testing.expectEqual(@as(?[]const u8, null), requested.set_cookie);
+    const code = try login_code_read(shell, project, email);
+    const verified = try dev.request_with_cookie(
+        .POST,
+        "/login/verify",
+        try shell.fmt("{{\"email\":\"{s}\",\"code\":\"{s}\"}}", .{ email, &code }),
+        visitor_cookie,
+    );
+    try verified.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, verified.response.body, "Verified") != null);
+    // Signed in: the same visitor, and the user made for it, whose id
+    // is the visitor's (`verify_login_code.ts`).
+    const user_cookie = verified.set_cookie orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(visitor, cookie_visitor(user_cookie));
+    try std.testing.expectEqualStrings(visitor, cookie_user(user_cookie));
+
+    // A later request is the user's: its prefetch reads the account by
+    // `msg.user`, and its render sees `ctx.user`.
+    const signed_in = try dev.request_with_cookie(.GET, "/login", null, user_cookie);
+    try signed_in.response.expect_ok();
+    const expected = try shell.fmt(
+        "<div data-user=\"{s}\">Signed in as {s}</div>",
+        .{ visitor, email },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, signed_in.response.body, expected) != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), signed_in.set_cookie);
+
+    // Signed out: the same visitor, nobody signed in.
+    const out = try dev.request_with_cookie(.POST, "/logout", null, user_cookie);
+    try out.response.expect_ok();
+    const out_cookie = out.set_cookie orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(visitor, cookie_visitor(out_cookie));
+    try std.testing.expectEqualStrings("0" ** 32, cookie_user(out_cookie));
+    const after = try dev.request_with_cookie(.GET, "/login", null, out_cookie);
+    try std.testing.expect(std.mem.indexOf(u8, after.response.body, "<div>Login</div>") != null);
+}
+
+/// A `tiger_id` cookie's value: `<visitor>.<user>.<signature>`, each
+/// id 32 hex digits.
+fn cookie_visitor(value: []const u8) []const u8 {
+    assert(value.len == 32 + 1 + 32 + 1 + 64);
+    return value[0..32];
+}
+
+fn cookie_user(value: []const u8) []const u8 {
+    assert(value.len == 32 + 1 + 32 + 1 + 64);
+    return value[33..65];
+}
+
+/// The last login code the log records for `email`: the write of
+/// `request_login_code.ts` holds the email and then the code, each a
+/// text parameter (`[tag][len u16 BE][bytes]`).
+fn login_code_read(shell: *Shell, project: []const u8, email: []const u8) ![6]u8 {
+    const path = try shell.fmt("{s}/tiger_web.db.wal", .{project});
+    const bytes = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, wal_size_max);
+    const email_at = std.mem.lastIndexOf(u8, bytes, email) orelse return error.LoginCodeMissing;
+    const code_at = email_at + email.len;
+    if (code_at + 3 + 6 > bytes.len) return error.LoginCodeMissing;
+    if (std.mem.readInt(u16, bytes[code_at + 1 ..][0..2], .big) != 6) {
+        return error.LoginCodeMissing;
+    }
+    const code = bytes[code_at + 3 ..][0..6].*;
+    for (code) |digit| if (!std.ascii.isDigit(digit)) return error.LoginCodeMissing;
+    return code;
+}
+
 test "scaffolded project: dev reloads an edited handler and rebuilds for a new operation" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -2156,6 +2257,58 @@ const ProjectServer = struct {
         });
         dev.log_print();
         return error.ProjectNeverServedExpected;
+    }
+
+    /// A request that sends `cookie` as its `tiger_id`, and the
+    /// `tiger_id` its response sets, if any.
+    fn request_with_cookie(
+        dev: *const ProjectServer,
+        method: std.http.Method,
+        path: []const u8,
+        payload: ?[]const u8,
+        cookie: ?[]const u8,
+    ) !struct { response: Response, set_cookie: ?[]const u8 } {
+        assert(dev.port != 0);
+        assert(path[0] == '/');
+        const arena = dev.shell.arena.allocator();
+
+        var client = std.http.Client{ .allocator = arena };
+        defer client.deinit();
+
+        const url = try dev.shell.fmt("http://127.0.0.1:{d}{s}", .{ dev.port, path });
+        const cookie_header: []const std.http.Header = if (cookie) |value| &.{.{
+            .name = "Cookie",
+            .value = try dev.shell.fmt("tiger_id={s}", .{value}),
+        }} else &.{};
+        var header_buffer: [16 * 1024]u8 = undefined;
+        var http_request = try client.open(method, try std.Uri.parse(url), .{
+            .server_header_buffer = &header_buffer,
+            .extra_headers = cookie_header,
+            .keep_alive = false,
+        });
+        defer http_request.deinit();
+
+        if (payload) |bytes| http_request.transfer_encoding = .{ .content_length = bytes.len };
+        try http_request.send();
+        if (payload) |bytes| try http_request.writeAll(bytes);
+        try http_request.finish();
+        try http_request.wait();
+
+        var set_cookie: ?[]const u8 = null;
+        var headers = http_request.response.iterateHeaders();
+        while (headers.next()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, "set-cookie")) continue;
+            const prefix = "tiger_id=";
+            assert(set_cookie == null);
+            assert(std.mem.startsWith(u8, header.value, prefix));
+            const end = std.mem.indexOfScalar(u8, header.value, ';') orelse header.value.len;
+            set_cookie = try arena.dupe(u8, header.value[prefix.len..end]);
+        }
+        const body = try http_request.reader().readAllAlloc(arena, 1024 * 1024);
+        return .{
+            .response = .{ .status = http_request.response.status, .body = body },
+            .set_cookie = set_cookie,
+        };
     }
 
     fn request(

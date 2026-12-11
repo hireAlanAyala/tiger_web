@@ -40,6 +40,8 @@ test {
 // Keep format_u32 and write_cookie_header available for test code below.
 const format_u32 = sim_io.format_u32;
 const write_cookie_header = sim_io.write_cookie_header;
+/// The cookie a request built here sends: the one SimIO sends by default.
+const default_cookie: SimIO.RequestCookie = .{ .signed = .{ .visitor = 1, .user = 1 } };
 
 const Server = ServerType(App, SimIO, App.Storage);
 const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
@@ -607,7 +609,7 @@ test "mark: unknown route triggers unmapped request" {
     const req_line = "GET /unknown HTTP/1.1\r\n";
     stdx.copy_disjoint(.exact, u8, req_buf[pos..][0..req_line.len], req_line);
     pos += req_line.len;
-    pos += write_cookie_header(req_buf[pos..]);
+    pos += write_cookie_header(io.cookie, req_buf[pos..]);
     const end = "\r\n";
     stdx.copy_disjoint(.exact, u8, req_buf[pos..][0..end.len], end);
     pos += end.len;
@@ -2230,7 +2232,7 @@ fn build_simple_request_with_headers(buf: *[2048]u8, method: []const u8, path: [
     w.raw(method);
     w.raw(path);
     w.raw(" HTTP/1.1\r\n");
-    w.pos += write_cookie_header(buf[w.pos..]);
+    w.pos += write_cookie_header(default_cookie, buf[w.pos..]);
     w.raw(extra_headers);
     w.raw("\r\n");
     return w.slice();

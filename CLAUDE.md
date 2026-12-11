@@ -204,7 +204,12 @@ back the dispatcher:
   request has a client to answer. A slot holds its
   operation's time (`now_ms`), the server's clock when the slot was
   taken: every CALL, handler phase and log entry of the operation uses
-  it (`docs/internal/decision-operation-time.md`).
+  it (`docs/internal/decision-operation-time.md`). A request's slot
+  also holds who is asking (`identity`: the visitor and user of the
+  `tiger_id` cookie), resolved once per request onto its connection
+  and kept across a wait for the mutation turn; every CALL carries
+  both after the time, and a handle's sign-in or sign-out is set in
+  the cookie after the commit (`docs/internal/decision-sessions.md`).
 - `sidecar_channels: [sidecar_count]SidecarChannel` — per-Unix-socket
   transport state, one channel per sidecar process the supervisor
   spawned. Each carries a `ready` flag (READY-handshake state) and
@@ -276,7 +281,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout` and a cron's `// every` |
 | `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's time that begins a CALL's args (`operation_time_size`), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
+| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor and user: `operation_context_size`), the session byte of a handle answer (`SessionByte`), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
@@ -298,17 +303,17 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `peer_pid` (the process on the other end of a Unix socket, from the kernel), `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum, and the limits (`sql_max`, `writes_max`, `queries_max`, `declarations_max`, `cell_value_max`, …), each with its reasoning. Also the time limits the build names: a request CALL's (`sidecar_response_timeout_ms`, 5 s), a worker's timeout range and default (`worker_timeout_min_ms`, `worker_timeout_default_ms`, `worker_timeout_max_ms`), `in_flight_workers_max`, and the crons' (`cron_interval_min_ms`, `cron_interval_max_ms`, `crons_max`, `cron_backoff_max_ms`); `constants.zig` gives them on. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
-| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the operation's time first, then the operation as its wire value; the room for rows shrinks as the project's body limit grows. The worker_completion CALL (`build_worker_completion_frame`) |
+| `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the operation's context (time, visitor, user) first, then the operation as its wire value; the room for rows shrinks as the project's body limit grows. The worker_completion CALL (`build_worker_completion_frame`) |
 | `src/framework/sidecar_answer.zig` | `SidecarAnswerType(App)` — reads what a sidecar answered (the handle answer, a two-trip route result and its declarations) from bytes into a slot's sidecar state (`Slot`), refusing an answer whole; owns `handle_answer_max`. What needs the server (stages, the pending index, the large response buffers) stays in `server.zig` |
-| `src/framework/prefetch_params.zig` | Builds the parameters of a native prefetch's queries from the request (id, path parameters, JSON body fields) in the wire format, with the small bounded JSON readers it uses. Running the queries stays in `server.zig` |
-| `src/framework/failure_page.zig` | The framework's own page for a request it could not carry out — HTTP 200, a whole document for a navigation or one Datastar append event, saying only what is known (`Outcome`: nothing applied, failed, saved but not shown); `outcome_of` reads the marker back for tests and tools |
+| `src/framework/prefetch_params.zig` | Builds the parameters of a native prefetch's queries from the request (id, path parameters, JSON body fields, the operation's time, visitor and user) in the wire format, with the small bounded JSON readers it uses. Running the queries stays in `server.zig` |
+| `src/framework/failure_page.zig` | The framework's own page for a request it could not carry out — HTTP 200, a whole document for a navigation or one Datastar append event, saying only what is known (`Outcome`: nothing applied, failed, saved but not shown), with the cookie the server gives it (a new visitor's; the session change only when saved but not shown); `outcome_of` reads the marker back for tests and tools |
 | `src/framework/response_pool.zig` | `ResponsePool` — the large (128 KiB) response buffers a sidecar's page over a connection's 64 KiB borrows, allocated at startup; one holder at a time: slot → connection → free |
 | `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers; each in-flight entry carries its worker's timeout in ticks, given by the server with the CALL (`expire_past_deadline`) |
 | `src/framework/cron.zig` | `Schedule` — the crons' schedule, a pure state machine in ticks: which cron runs next (due longest, ties by table order, one at a time), the wait after a run (the interval from its end; backoff after failures; a refusal for room is not one). The server asks and tells it (`cron_try_start`, `cron_run_end`); `docs/internal/decision-cron.md` |
 | `src/framework/worker.zig` | `WorkerType(Operation)` — `worker.<name>(id, body)` in a native handle: records the dispatch, in the bytes the log entry holds, in the scope of the handle that is running. The server commits it as it commits a sidecar's |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
 | `src/framework/message_bus.zig` | `MessageBusType(IO, options)` — sidecar Unix socket transport, connection pool, direct `accept()` per tick |
-| `src/framework/auth.zig` | Cookie signing/verification (HMAC-SHA256), session management |
+| `src/framework/auth.zig` | The `tiger_id` cookie: a visitor and a user, signed with HMAC-SHA256 (`sign_cookie`, `verify_cookie`, `format_set_cookie_header`); no session is kept on the server (`docs/internal/decision-sessions.md`) |
 | `src/framework/marks.zig` | Coverage marks — links log sites to test assertions |
 | `src/framework/stdx.zig` | Ported from TB's stdx — `no_padding`, `equal_bytes`, `maybe`, `format_u32`, `parse_uuid` |
 | `src/framework/checksum.zig` | Aegis128L checksum — zero-key MAC, matches TB's vsr/checksum.zig |
@@ -316,7 +321,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
 | `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts (the worker timeouts' range and default in ms and ticks, from `protocol.zig`) |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
-| `src/framework/message.zig` | `MessageType(Operation, body_max, handler_imports)` — the request as the pipeline carries it; a body's type is the one its native handler declares. Also `SessionAction`, `PrefetchIdentity`, `PipelineResponseType` |
+| `src/framework/message.zig` | `MessageType(Operation, body_max, handler_imports)` — the request as the pipeline carries it; a body's type is the one its native handler declares. Also `SessionAction` (none, sign in as a user, sign out), `Identity` (visitor, user, whether the visitor is new), `PipelineResponseType` |
 | `src/framework/handler.zig` | `HandlerContextType` (what a native handler's phases receive) and `ValidateHandlerType` (comptime check of a handler's four phases, run by dispatch for every native handler) |
 | `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `examples/ecommerce-zig/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, `routes_check`, `worker_timeouts_check` (each worker's timeout, `worker_timeouts_ms`, in range and whole ticks) and `cron_intervals_check` (each cron's interval, `cron_intervals_ms`: in range, whole ticks, at most `crons_max`, no route, a prefetch the server runs). The project file imports nothing from the framework; its tables are functions that take these types |
@@ -349,7 +354,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | File | Role |
 |---|---|
 | `examples/ecommerce-zig/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
-| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
+| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `resolve_identity` (a request's cookie to its visitor and user, or a new visitor); `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
 | `examples/ecommerce-zig/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
 | `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig` |
 
@@ -381,6 +386,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/sim_sidecar_answers.zig` | Sidecar sim tests: the handle answer — writes, its limits, pages and the large-response pool |
 | `src/sim_sidecar_workers.zig` | Sidecar sim tests: workers a sidecar's handle dispatches — lifecycle, recovery from the log, timeouts (each worker's own), processes |
 | `src/sim_sidecar_cron.zig` | Sidecar sim tests: crons — when a run starts and what it is given, what it commits, the mutation turn and slots, the order after completions, failures and backoff, refusals for room |
+| `src/sim_sidecar_sessions.zig` | Sidecar sim tests: sessions — the visitor and user each CALL names, new visitors and forged cookies, sign-in and sign-out set after the commit and not on failure, refusals (user zero, a completion's or cron's), the identity kept across a wait for the mutation turn |
 | `src/sim_sidecar_native.zig` | Sidecar sim tests: the one operation with a Zig handle — its worker dispatches and writes, held to a sidecar's rules |
 | `src/sim_sidecar_sql_values.zig` | Sidecar sim tests: SQL a sidecar sends that cannot be run as given, values over the row format's limits |
 | `src/sim_sidecar_project.zig` | That project's root: the example's generated names, with one operation (`cancel_order`) given a native handler that dispatches a worker, for the "native worker" tests, and a second cron (`list_items`, every 2 minutes) beside the example's, for the cron tests |
@@ -405,7 +411,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/cron_fuzz.zig` | Cron schedule fuzzer — `cron.zig`'s schedule against a model in absolute 64-bit time, random ticks and outcomes, starting near the tick counter's wrap |
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
-| `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly |
+| `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly; each request sends a valid, forged or no cookie, and the CALLs' visitor and user and the response's cookie are checked |
 | `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
 | `src/wal_recovery_fuzz.zig` | Recovery fuzzer — transactions on SQLite and the log file under process deaths, a log that stops, machine failures, restored copies, foreign logs and interrupted recovery; the database is the oracle |
 

@@ -4,6 +4,9 @@ const stdx = @import("stdx");
 const auth = @import("auth.zig");
 const http = @import("http.zig");
 const sse = @import("sse.zig");
+const message = @import("message.zig");
+const Identity = message.Identity;
+const SessionAction = message.SessionAction;
 
 /// HTTP response location in the send buffer.
 pub const Response = struct {
@@ -22,8 +25,9 @@ pub const Response = struct {
 /// buffer's page; 28 for the 10 of any u32) +
 /// "Cache-Control: no-cache\r\n" (25) +
 /// "Connection: keep-alive\r\n" (24) +
-/// "Set-Cookie: tiger_id=...;...\r\n" (`auth.set_cookie_header_max`, 170) +
-/// "\r\n" (2) = 306 at most.  Round up for safety; checked below.
+/// "Set-Cookie: tiger_id=...;...\r\n" (`auth.set_cookie_header_max`, 203) +
+/// "\r\n" (2) = 339 at most (a Content-Length of 10 digits). Round up
+/// for safety; checked below.
 pub const header_reserve: u32 = 384;
 
 comptime {
@@ -34,7 +38,8 @@ comptime {
         "Content-Type: text/html; charset=utf-8\r\n".len +
         "Content-Length: ".len + 10 + "\r\nConnection: keep-alive\r\n".len +
         "Cache-Control: no-cache\r\n".len +
-        @max(auth.set_cookie_header_max, auth.clear_cookie_header_max) + "\r\n".len;
+        auth.set_cookie_header_max + "\r\n".len;
+    assert(headers_max == 339);
     assert(headers_max <= header_reserve);
 }
 
@@ -117,8 +122,8 @@ comptime {
     // The event stream's headers keep 256 bytes for a cookie
     // (`sse.headers_max`): the longest the server writes fits.
     const sse_headers_without_cookie = sse.headers_max - 256;
+    assert(auth.set_cookie_header_max <= 256);
     assert(sse_headers_without_cookie + auth.set_cookie_header_max <= sse.headers_max);
-    assert(sse_headers_without_cookie + auth.clear_cookie_header_max <= sse.headers_max);
 }
 
 /// Write HTTP headers right-aligned into the reserved space before the body.
@@ -179,58 +184,47 @@ pub const CookieHeader = struct {
     buf: [auth.set_cookie_header_max]u8,
     len: u8,
 
+    comptime {
+        assert(auth.set_cookie_header_max <= std.math.maxInt(u8));
+    }
+
     pub fn slice(self: *const CookieHeader) []const u8 {
         return self.buf[0..self.len];
     }
 };
 
-/// Format Set-Cookie header from auth session action.
-/// Returns zero-length if no cookie action is needed.
+/// The Set-Cookie header a response carries: the request's identity
+/// with the handle's session change applied, signed. Zero-length when
+/// the cookie the browser sent stays right: a visitor it already had,
+/// and no session change. A new visitor gets one whatever the handle
+/// answered. Signing out keeps the visitor and writes the user id zero.
+///
+/// Called only for an answer whose session change took effect: after
+/// the commit (a handler's page, or the page for writes saved and not
+/// shown). A page for a request that failed passes `.none`.
 pub fn format_cookie_header(
-    session_action: anytype,
-    user_id: u128,
-    is_authenticated: bool,
-    is_new_visitor: bool,
+    identity: *const Identity,
+    session: SessionAction,
     secret_key: *const [auth.key_length]u8,
 ) CookieHeader {
+    assert(identity.visitor != 0);
+    if (identity.is_new_visitor) assert(identity.user == 0);
     var result = CookieHeader{ .buf = undefined, .len = 0 };
 
-    switch (session_action) {
-        .set_authenticated => {
-            assert(user_id != 0);
-            var hdr_buf: [auth.set_cookie_header_max]u8 = undefined;
-            const hdr = auth.format_set_cookie_header(
-                &hdr_buf,
-                user_id,
-                .authenticated,
-                secret_key,
-            );
-            stdx.copy_disjoint(.exact, u8, result.buf[0..hdr.len], hdr);
-            result.len = @intCast(hdr.len);
-        },
-        .clear => {
-            assert(user_id != 0);
-            const kind: auth.CookieKind = if (is_authenticated) .authenticated else .anonymous;
-            var hdr_buf: [auth.clear_cookie_header_max]u8 = undefined;
-            const hdr = auth.format_clear_cookie_header(&hdr_buf, user_id, kind, secret_key);
-            stdx.copy_disjoint(.exact, u8, result.buf[0..hdr.len], hdr);
-            result.len = @intCast(hdr.len);
-        },
-        .none => {
-            if (is_new_visitor) {
-                assert(user_id != 0);
-                var hdr_buf: [auth.set_cookie_header_max]u8 = undefined;
-                const hdr = auth.format_set_cookie_header(
-                    &hdr_buf,
-                    user_id,
-                    .anonymous,
-                    secret_key,
-                );
-                stdx.copy_disjoint(.exact, u8, result.buf[0..hdr.len], hdr);
-                result.len = @intCast(hdr.len);
-            }
-        },
-    }
+    const user: u128 = switch (session) {
+        .none => identity.user,
+        .sign_in => |user_signed_in| user_signed_in,
+        .sign_out => 0,
+    };
+    if (session == .sign_in) assert(user != 0);
+    if (session == .none and !identity.is_new_visitor) return result;
 
+    const hdr = auth.format_set_cookie_header(
+        &result.buf,
+        .{ .visitor = identity.visitor, .user = user },
+        secret_key,
+    );
+    assert(hdr.len == auth.set_cookie_header_max);
+    result.len = @intCast(hdr.len);
     return result;
 }

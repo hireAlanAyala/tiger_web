@@ -14,18 +14,19 @@ const stdx = @import("stdx");
 /// and total byte length in param_buf, or null if they do not
 /// fit: a path or body value can be as long as the request.
 ///
-/// `now_ms` is the operation's time, the one its CALL carries.
+/// `context` is the operation's context, the one its CALL carries:
+/// `msg.now`, `msg.visitor` and `msg.user` are taken from it exactly.
 pub fn assemble_query_params(
     comptime Message: type,
     params: []const @import("project.zig").ParamSpec,
     msg: *const Message,
-    now_ms: i64,
+    context: *const @import("protocol.zig").OperationContext,
     path_params: *const @import("parse.zig").RouteParams,
     body: []const u8,
     param_buf: *[4096]u8,
 ) ?struct { len: usize, count: u8 } {
     assert(msg.operation != .root);
-    assert(now_ms > 0);
+    assert(context.now_ms > 0);
     const proto = @import("protocol.zig");
     const id_zero = "0" ** 32;
     var pos: usize = 0;
@@ -78,7 +79,28 @@ pub fn assemble_query_params(
             // (serde.ts, `writeTypedParam`): the sidecar's check of
             // these parameters compares the bytes.
             .now => {
-                pos = param_write_integer(param_buf, pos, now_ms) orelse return null;
+                pos = param_write_integer(param_buf, pos, context.now_ms) orelse return null;
+            },
+            // The ids as the SDK gives them (32 lowercase hex, as `id`):
+            // text, the bytes the sidecar's check compares. No visitor
+            // is never sent here: only a request's prefetch reads one
+            // (`project.cron_intervals_check` refuses a cron's), and a
+            // request always has a visitor.
+            .visitor => {
+                assert(context.visitor != 0);
+                var visitor_hex: [32]u8 = undefined;
+                stdx.write_uuid_to_buf(&visitor_hex, context.visitor);
+                pos = param_write_text(param_buf, pos, &visitor_hex) orelse return null;
+            },
+            // Nobody signed in is `msg.user === null`: SQL NULL.
+            .user => {
+                if (context.user == 0) {
+                    pos = param_write_null(param_buf, pos) orelse return null;
+                } else {
+                    var user_hex: [32]u8 = undefined;
+                    stdx.write_uuid_to_buf(&user_hex, context.user);
+                    pos = param_write_text(param_buf, pos, &user_hex) orelse return null;
+                }
             },
             .body_json_array => {
                 // Room for the header and at least "[".
@@ -268,7 +290,7 @@ test "assemble_query_params: msg.now is the operation's time, an integer as the 
         Message,
         &params,
         &msg,
-        now_ms,
+        &.{ .now_ms = now_ms, .visitor = 1, .user = 0 },
         &.{},
         "",
         &param_buf,
@@ -281,4 +303,40 @@ test "assemble_query_params: msg.now is the operation's time, an integer as the 
     // The literal after it is the literal, not the time.
     try std.testing.expectEqual(integer, param_buf[9]);
     try std.testing.expectEqual(@as(i64, 7), std.mem.readInt(i64, param_buf[10..18], .little));
+}
+
+test "assemble_query_params: msg.visitor and msg.user are the context's ids; no user is NULL" {
+    const Message = struct {
+        operation: enum { root, list },
+        id: u128,
+    };
+    const msg: Message = .{ .operation = .list, .id = 0 };
+    const params = [_]@import("project.zig").ParamSpec{
+        .{ .source = .visitor, .field = "", .int_val = 0 },
+        .{ .source = .user, .field = "", .int_val = 0 },
+    };
+    const text = @intFromEnum(@import("protocol.zig").TypeTag.text);
+    const null_tag = @intFromEnum(@import("protocol.zig").TypeTag.null);
+    var param_buf: [4096]u8 = undefined;
+
+    const signed_in = assemble_query_params(Message, &params, &msg, &.{
+        .now_ms = 1,
+        .visitor = 0xab,
+        .user = 0x0102030405060708090a0b0c0d0e0f10,
+    }, &.{}, "", &param_buf).?;
+    try std.testing.expectEqual(@as(u8, 2), signed_in.count);
+    try std.testing.expectEqual(@as(usize, 2 * (3 + 32)), signed_in.len);
+    try std.testing.expectEqual(text, param_buf[0]);
+    try std.testing.expectEqualStrings("0" ** 30 ++ "ab", param_buf[3..35]);
+    try std.testing.expectEqual(text, param_buf[35]);
+    try std.testing.expectEqualStrings("0102030405060708090a0b0c0d0e0f10", param_buf[38..70]);
+
+    const signed_out = assemble_query_params(Message, &params, &msg, &.{
+        .now_ms = 1,
+        .visitor = 0xab,
+        .user = 0,
+    }, &.{}, "", &param_buf).?;
+    try std.testing.expectEqual(@as(u8, 2), signed_out.count);
+    try std.testing.expectEqual(@as(usize, 3 + 32 + 1), signed_out.len);
+    try std.testing.expectEqual(null_tag, param_buf[35]);
 }

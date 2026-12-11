@@ -148,9 +148,10 @@
      A cron with more due takes it in later runs; a run larger than
      that is not possible.
 
-3. **Session as writes** — DEFERRED
-   Remove session_action from HandleResult. Session changes via
-   db.execute on a sessions table. Only logout uses session_action.
+3. **Session as writes** — SUPERSEDED (2026-12-11)
+   The session is the signed cookie, a visitor and a user; a handle
+   answers `session` to sign in or out, and there is no sessions table
+   (`docs/internal/decision-sessions.md`).
 
 4. **SimSidecar sim tests** — DONE
    11 sim tests + 4 concurrent dispatch tests in sim_sidecar.zig.
@@ -421,12 +422,12 @@ rest is deferred, each with why and what would start it.
   From here each change corrects its own records.
 - [x] **No worker dispatch without a working log; a handler's SQL
   cannot touch `tiger_web_` tables** (2026-12-11).
-- [ ] **Sessions for TypeScript handlers.** One signed cookie holding a
-  visitor id and a user id; every CALL carries both; a handle answers
-  `session: { signIn: id }` or `session: "signOut"`; protocol 11. Also
-  removes the assertion a sidecar's session answer could reach, and
-  the fuzzer sends session actions again. Live updates needs it to
-  know who is watching.
+- [x] **Sessions for TypeScript handlers** (2026-12-11). One signed
+  cookie holding a visitor id and a user id; every CALL carries both; a
+  handle answers `session: { signIn: id }` or `session: "signOut"`;
+  protocol 11. The assertion a sidecar's session answer could reach is
+  gone, and the fuzzer sends session changes and checks the cookie
+  (`docs/internal/decision-sessions.md`).
 - [ ] **A deadline on sending a response**, counted as time without
   progress, not the life of the connection (a live stream stays open),
   and **the Datastar multi-line framing** (item below, "Multi-line
@@ -489,9 +490,12 @@ rest is deferred, each with why and what would start it.
   line, and cache headers that keep a proxy from storing a failure
   page (check what the failure page sends today first).
 - [ ] **Sessions, what the first version does not do**: no table, so
-  signing out does not revoke a copied cookie (it lives a year); no
-  `Secure` attribute (the server does not know whether it is behind
-  TLS); no rotation of the visitor id.
+  signing out does not revoke a copied cookie (it lives a year), and
+  nothing ends a session but a sign-out; no `Secure` attribute (the
+  server does not know whether it is behind TLS); no rotation of the
+  visitor id, nor of the key (changing it makes every browser a new
+  visitor); a request answered as unmapped sets no cookie, so a new
+  visitor's first request to an address no route has gets none.
 - [ ] **A stated durability contract before anyone is told to run
   this in production**: neither file is synced, so a machine failure
   can lose acknowledged writes, and a worker's effect can outlive the
@@ -503,7 +507,8 @@ rest is deferred, each with why and what would start it.
   Decide what a stop does (no new work, finish what is in flight).
 - [ ] **A sidecar's answer read leniently**: an unknown status becomes
   `storage_error` with a warning (`sidecar_answer.zig`). It should be
-  a violation. (The unknown session byte goes with sessions.)
+  a violation. (The unknown session byte is one since sessions,
+  2026-12-11.)
 - [ ] **Server shape** (the audit; none of it changes behaviour):
   a slot's kind as a tagged union carrying its own data, in place of
   `kind` beside `connection`, `cron_index`, `worker_entry`; one table
@@ -772,7 +777,11 @@ An item ticked off was fixed after; how is said at its end.
   line before the whole fragment (`src/framework/sse.zig`), and in the
   SSE format every line needs its own `data:`. No page in the
   repository sends a Datastar request yet.
-- [ ] **TypeScript projects have no sessions** (read). The CALL carries
+- [x] **TypeScript projects have no sessions** (read). Done
+  2026-12-11 (`docs/internal/decision-sessions.md`): every CALL names
+  the visitor and the user, a handle signs in or out, and a person's
+  user id is no longer the first browser's (the example makes the user
+  once, by email). What was found: The CALL carries
   no identity, so a handler never learns who is asking, and the server
   neither reads nor issues the cookie for sidecar operations. A
   TypeScript handler that returns `sessionAction` on a two-trip
@@ -1063,10 +1072,12 @@ Found 2026-12-10, with the failure page (da17a4c,
 - [ ] **A project gives its own failure page.** Owner, 2026-12-10:
   wanted later, not allowed yet. The page is generic and plain, fixed
   at comptime.
-- [ ] **A failure page carries no cookie** (read): it is a fixed
+- [x] **A failure page carries no cookie** (read): it is a fixed
   response with no `Set-Cookie`, so a session action on the same
   response (a login, a logout, a new visitor's cookie) is lost with the
-  page.
+  page. Done 2026-12-11: a new visitor's cookie is on every failure
+  page, and the page of writes saved and not shown carries the
+  session's change too.
 - [x] **A sidecar's failure flag is answered "try again"** (read).
   Done: it is answered `failed`. Every flag comes from a sidecar that
   ran the request and refused it, and the same request fails the same

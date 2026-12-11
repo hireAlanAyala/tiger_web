@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
-  buildCallFrame, cell_value_max, declarations_max, frame_max, operation_time_size, page_max,
+  buildCallFrame, cell_value_max, declarations_max, frame_max, operation_context_size, page_max,
   queries_max, ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
@@ -52,8 +52,13 @@ let handleSaw: unknown = null;
 // What each phase of `time_*` was given as `now`, by phase.
 const timeSeen: Record<string, unknown> = {};
 const timeQuery = "SELECT ?1 AS now";
-// What the cron's handle was given.
+// What each phase was given as `visitor` and `user`, by phase.
+const whoSeen: Record<string, unknown> = {};
+// What `session_answer`'s handle returns.
+let sessionReturned: unknown = "ok";
+// What the cron's handle was given, and the session it answers.
 let cronSaw: any = null;
+let cronSession: unknown = null;
 const insert = "INSERT INTO items (id, name) VALUES (?1, ?2)";
 const page = (bytes: number) => "x".repeat(bytes);
 const writesThen = (count: number, pageBytes: number) => ({
@@ -185,21 +190,50 @@ const modules: Record<string, any> = {
   // Every phase writes down the time it was given; the prefetch passes
   // it to a query as it is.
   time_phases: {
-    route: (req: any) => { timeSeen.route = req.now; return { id, body: {} }; },
+    route: (req: any) => {
+      timeSeen.route = req.now;
+      whoSeen.route = [req.visitor, req.user];
+      return { id, body: {} };
+    },
     prefetch: (msg: any, db: any) => {
       timeSeen.prefetch = msg.now;
+      whoSeen.prefetch = [msg.visitor, msg.user];
       return { clock: db.query(timeQuery, msg.now) };
     },
-    handle: (ctx: any) => { timeSeen.handle = ctx.now; return "ok"; },
-    render: (ctx: any) => { timeSeen.render = ctx.now; return "t"; },
+    handle: (ctx: any) => {
+      timeSeen.handle = ctx.now;
+      whoSeen.handle = [ctx.visitor, ctx.user];
+      return "ok";
+    },
+    render: (ctx: any) => {
+      timeSeen.render = ctx.now;
+      whoSeen.render = [ctx.visitor, ctx.user];
+      return "t";
+    },
   },
   time_completion: {
-    handle: (ctx: any) => { timeSeen.completion = ctx.now; return "ok"; },
+    handle: (ctx: any) => {
+      timeSeen.completion = ctx.now;
+      whoSeen.completion = [ctx.visitor, ctx.user];
+      return "ok";
+    },
+  },
+  // A handle that answers whatever session the test sets.
+  session_answer: {
+    handle: () => sessionReturned,
+    render: () => "s",
+  },
+  // A completion that tries to change a session.
+  session_completion: {
+    handle: () => ({ status: "ok", session: "signOut" }),
   },
   // A cron: a prefetch and a handle, run by the server with no request.
   cron_sweep: {
     prefetch: (msg: any, db: any) => ({ due: db.query(timeQuery, msg.now) }),
-    handle: (ctx: any) => { cronSaw = { ...ctx, prefetched: { ...ctx.prefetched } }; return "ok"; },
+    handle: (ctx: any) => {
+      cronSaw = { ...ctx, prefetched: { ...ctx.prefetched } };
+      return cronSession === null ? "ok" : { status: "ok", session: cronSession };
+    },
   },
 };
 
@@ -282,17 +316,35 @@ let requestId = 100n;
 /** The time `call` gives every CALL: milliseconds since the epoch. */
 const callNowMs = 1_765_000_000_123;
 
-/** The time a CALL's args begin with: [now_ms: u64 BE]. */
-function timed(nowMs: bigint, args: Uint8Array): Uint8Array {
-  const out = Buffer.alloc(operation_time_size + args.length);
+/** Who is asking, as a CALL names them: ids of 16 bytes little-endian. */
+interface Who { visitor: bigint; user: bigint }
+/** A request's: a visitor, and a user signed in. */
+const requestWho: Who = { visitor: 0xf1n << 120n | 0xabn, user: 7n };
+const requestVisitorHex = "f10000000000000000000000000000ab";
+const requestUserHex = "00000000000000000000000000000007";
+/** A worker's completion's and a cron's run's: nobody. */
+const noBrowser: Who = { visitor: 0n, user: 0n };
+
+/** The context a CALL's args begin with:
+ *  [now_ms: u64 BE][visitor: 16 LE][user: 16 LE]. */
+function timed(nowMs: bigint, args: Uint8Array, who: Who = requestWho): Uint8Array {
+  const out = Buffer.alloc(operation_context_size + args.length);
   out.writeBigUInt64BE(nowMs, 0);
-  out.set(args, operation_time_size);
+  for (let i = 0; i < 16; i++) {
+    out[8 + i] = Number((who.visitor >> BigInt(8 * i)) & 0xffn);
+    out[24 + i] = Number((who.user >> BigInt(8 * i)) & 0xffn);
+  }
+  out.set(args, operation_context_size);
   return out;
 }
 
-/** Give the sidecar a CALL, at `callNowMs`, and wait for its answer. */
-async function call(name: string, args: Uint8Array): Promise<{ flag: number; data: Uint8Array }> {
-  return callRaw(name, timed(BigInt(callNowMs), args));
+/** Give the sidecar a CALL, at `callNowMs`, and wait for its answer. A
+ *  completion has no browser; anything else is a request's unless `who`
+ *  says otherwise. */
+async function call(
+  name: string, args: Uint8Array, who: Who = name === "worker_completion" ? noBrowser : requestWho,
+): Promise<{ flag: number; data: Uint8Array }> {
+  return callRaw(name, timed(BigInt(callNowMs), args, who));
 }
 
 /** Give the sidecar a CALL whose args are exactly these, time and all. */
@@ -646,7 +698,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const t3 = callNowMs + 3_000;
   clear();
   const completed = await callRaw("worker_completion",
-    timed(BigInt(t3), completionArgs("time_completion", "{}")));
+    timed(BigInt(t3), completionArgs("time_completion", "{}"), noBrowser));
   check("a completion's handle is given its CALL's time", timeSeen.completion === t3,
     `flag ${completed.flag} ${failure(completed)} ${timeSeen.completion}`);
 
@@ -658,8 +710,8 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const past = failure(await callRaw("handle_render", timed(BigInt(Number.MAX_SAFE_INTEGER) + 1n,
     handleRenderArgs("time_phases", 1, [rowSetInteger("now", 0)]))));
   check("a time past 2^53 ms fails the CALL", past.includes("not a time"), past);
-  const short = failure(await callRaw("handle_render", new Uint8Array(7)));
-  check("args too short for a time fail the CALL", short.includes("has no time"), short);
+  const short = failure(await callRaw("handle_render", new Uint8Array(39)));
+  check("args too short for a context fail the CALL", short.includes("has no context"), short);
   check("and no phase ran", Object.keys(timeSeen).length === 0, JSON.stringify(timeSeen));
 }
 
@@ -693,13 +745,95 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     `count ${writeCount(after)}`);
 }
 
+// --- Who is asking: every phase of a request is given the CALL's
+// visitor and user, as 32 hex characters; a completion is given null.
+{
+  for (const key of Object.keys(whoSeen)) delete whoSeen[key];
+  const routed = await call("route_prefetch", routePrefetchArgs("/time"));
+  check("route_prefetch: answered", routed.flag === ResultFlag.success, failure(routed));
+  const handled = await call("handle_render",
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]));
+  check("handle_render: answered", handled.flag === ResultFlag.success, failure(handled));
+  const both = JSON.stringify([requestVisitorHex, requestUserHex]);
+  for (const phase of ["route", "prefetch", "handle", "render"]) {
+    check(`${phase} is given req/msg/ctx.visitor and .user`,
+      JSON.stringify(whoSeen[phase]) === both, JSON.stringify(whoSeen[phase]));
+  }
+  // Nobody signed in: the user is null.
+  const signedOut = await call("handle_render",
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]),
+    { visitor: requestWho.visitor, user: 0n });
+  check("nobody signed in: answered", signedOut.flag === ResultFlag.success, failure(signedOut));
+  check("nobody signed in: user is null",
+    JSON.stringify(whoSeen.handle) === JSON.stringify([requestVisitorHex, null]),
+    JSON.stringify(whoSeen.handle));
+  const completed = await call("worker_completion", completionArgs("time_completion", "{}"));
+  check("a completion: answered", completed.flag === ResultFlag.success, failure(completed));
+  check("a completion is given no visitor and no user",
+    JSON.stringify(whoSeen.completion) === "[null,null]", JSON.stringify(whoSeen.completion));
+  // What the server never sends: a user with no visitor, a request with
+  // no visitor, a completion with one.
+  const orphan = failure(await call("handle_render",
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]),
+    { visitor: 0n, user: 7n }));
+  check("a user with no visitor fails the CALL", orphan.includes("with no visitor"), orphan);
+  const anonymous = failure(await call("handle_render",
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]), noBrowser));
+  check("a request with no visitor fails", anonymous.includes("has no visitor"), anonymous);
+  const visited = failure(await call("worker_completion",
+    completionArgs("time_completion", "{}"), requestWho));
+  check("a completion that names a visitor fails", visited.includes("names a visitor"), visited);
+}
+
+// --- A handle's session change: the byte after the status, and the
+// user id after it when it signs in. Anything else fails the request.
+{
+  const sessionAt = 2 + 2; // after [status_len:2]["ok"]
+  const answerFor = async (returned: unknown) => {
+    sessionReturned = returned;
+    return await call("handle_render", handleRenderArgs("session_answer", 0, []));
+  };
+  const none = await answerFor("ok");
+  check("no session change: byte 0", none.flag === ResultFlag.success &&
+    none.data[sessionAt] === 0, failure(none));
+  const out = await answerFor({ status: "ok", session: "signOut" });
+  check("sign out: byte 2, no id", out.flag === ResultFlag.success &&
+    out.data[sessionAt] === 2 && out.data[sessionAt + 1] === 0, failure(out));
+  const user = "0102030405060708090a0b0c0d0e0f10";
+  const signIn = await answerFor({ status: "ok", session: { signIn: user } });
+  const idBytes = Array.from(signIn.data.subarray(sessionAt + 1, sessionAt + 17));
+  check("sign in: byte 1, then the id, 16 bytes little-endian",
+    signIn.flag === ResultFlag.success && signIn.data[sessionAt] === 1 &&
+    JSON.stringify(idBytes) === JSON.stringify([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
+    `${failure(signIn)} ${idBytes}`);
+  check("and the write count after it", signIn.data[sessionAt + 17] === 0);
+  const refusals: Array<[string, unknown, string]> = [
+    ["an id of zero", { signIn: "0".repeat(32) }, "not all zero"],
+    ["an id too short", { signIn: "abc" }, "32 hex characters"],
+    ["an id that is not hex", { signIn: "g".repeat(32) }, "32 hex characters"],
+    ["a number for an id", { signIn: 7 }, "32 hex characters"],
+    ["another word", "signIn", "or \"signOut\""],
+    ["a key too many", { signIn: user, as: "admin" }, "32 hex characters"],
+  ];
+  for (const [what, session, text] of refusals) {
+    const refused = failure(await answerFor({ status: "ok", session }));
+    check(`sign in refused: ${what}`, refused.includes(text), refused);
+  }
+  const old = failure(await answerFor({ status: "ok", sessionAction: "set_authenticated" }));
+  check("the old sessionAction is refused by name", old.includes("`sessionAction` is gone"), old);
+  sessionReturned = "ok";
+  const completion = failure(await call("worker_completion",
+    completionArgs("session_completion", "{}")));
+  check("a completion that signs out fails", completion.includes("has no browser"), completion);
+}
+
 // --- A cron: a handle_render with no route. Its handle is given the
 // time, an id of zeros, an empty body and the rows the server read; no
 // page is rendered.
 {
   cronSaw = null;
   const answer = await call("handle_render",
-    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]));
+    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser);
   check("a cron's run is answered", answer.flag === ResultFlag.success, failure(answer));
   check("with no writes and no page", answer.data.length === answerNoWrites,
     `${answer.data.length} bytes`);
@@ -708,13 +842,21 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("an id of zeros", cronSaw?.id === "0".repeat(32), cronSaw?.id);
   check("an empty body", JSON.stringify(cronSaw?.body) === "{}", JSON.stringify(cronSaw?.body));
   check("the CALL's time as ctx.now", cronSaw?.now === callNowMs, `${cronSaw?.now}`);
+  check("no visitor and no user", cronSaw?.visitor === null && cronSaw?.user === null,
+    `${cronSaw?.visitor} ${cronSaw?.user}`);
   check("the rows of its prefetch", cronSaw?.prefetched?.due?.length === 1,
     JSON.stringify(cronSaw?.prefetched));
   cronSaw = null;
-  const routed = failure(await call("handle_render", handleRenderRoutedArgs("cron_sweep", "/x")));
+  const routed = failure(
+    await call("handle_render", handleRenderRoutedArgs("cron_sweep", "/x"), noBrowser));
   check("a cron's CALL with a request in it fails",
     routed.includes("cron_sweep is a cron, and the server sent it a request"), routed);
   check("and its handle did not run", cronSaw === null);
+  cronSession = "signOut";
+  const signsOut = failure(await call("handle_render",
+    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser));
+  check("a cron that signs out fails", signsOut.includes("has no browser"), signsOut);
+  cronSession = null;
 }
 
 // A cron module that is not a prefetch and a handle, or that a route

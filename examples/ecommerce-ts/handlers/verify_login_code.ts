@@ -1,4 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import { assert } from "tigerweb-node";
 
 // [route] .verify_login_code
 // match POST /login/verify
@@ -14,11 +15,14 @@ export function route(req: RouteRequest): RouteResult | null {
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
   return {
     login_code: db.query("SELECT email, code, expires_at FROM login_codes WHERE email = ?1", msg.body.email),
+    user: db.query("SELECT user_id FROM users WHERE email = ?1", msg.body.email),
   };
 }
 
 // [handle] .verify_login_code
-export function handle(ctx: HandleContext, db: WriteDb): string {
+export function handle(
+  ctx: HandleContext, db: WriteDb,
+): string | { status: string; session: { signIn: string } } {
   const entry = ctx.prefetched.login_code;
   if (!entry) return "invalid_code";
   if (entry.code !== ctx.body.code) return "invalid_code";
@@ -27,7 +31,15 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (entry.expires_at < ctx.now) return "code_expired";
   // Consume the code.
   db.execute("DELETE FROM login_codes WHERE email = ?1", ctx.body.email);
-  return "ok";
+  // Sign in as the user with this email. The first time, the user is
+  // made, with the id of the browser it signs in on: the framework
+  // minted that id for this browser alone, and every later sign-in, on
+  // any browser, finds the user by its email.
+  const user = ctx.prefetched.user;
+  if (user) return { status: "ok", session: { signIn: user.user_id } };
+  assert(ctx.visitor !== null, "a request has a visitor");
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.body.email);
+  return { status: "ok", session: { signIn: ctx.visitor } };
 }
 
 // [render] .verify_login_code

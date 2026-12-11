@@ -1096,15 +1096,15 @@ test "status: multiple distinct statuses" {
     try std.testing.expect(has_name(&ss, "insufficient_inventory"));
 }
 
-test "status: session_action variant still extracts ok" {
+test "status: a session change still extracts ok" {
     const content =
         \\// [handle] .logout
         \\pub fn handle(ctx: Context, db: anytype) HandleResult {
         \\    _ = ctx; _ = db;
-        \\    return .{ .session_action = .clear };
+        \\    return .{ .session = .sign_out };
         \\}
     ;
-    // .session_action = .clear doesn't match status patterns, but ok is always added.
+    // .session = .sign_out does not match status patterns, but ok is always added.
     const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
     try std.testing.expectEqual(@as(u8, 1), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
@@ -2092,6 +2092,46 @@ test "prefetch_plan: msg.now as it is runs in one trip; arithmetic on it takes t
         \\  return {
         \\    old: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", msg.now - 86_400_000),
         \\  };
+        \\}
+    ;
+    try std.testing.expect(prefetch_plan(arena.allocator(), computed, false, '"', true, hints, 0) ==
+        .two_trips);
+}
+
+test "prefetch_plan: msg.visitor and msg.user as they are run in one trip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints;
+
+    // Who is asking, given as it is: the server writes both.
+    const as_is =
+        \\{
+        \\  return {
+        \\    seen: db.query("SELECT 1 FROM visits WHERE visitor = ?1", msg.visitor),
+        \\    account: db.query("SELECT email FROM users WHERE user_id = ?1", msg.user),
+        \\  };
+        \\}
+    ;
+    const plan = prefetch_plan(arena.allocator(), as_is, false, '"', true, hints, 0);
+    try std.testing.expectEqual(@as(usize, 2), plan.one_trip.len);
+    try std.testing.expect(plan.one_trip[0].params[0].source == .visitor);
+    try std.testing.expect(plan.one_trip[1].params[0].source == .user);
+
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+
+    try emit_manifest_queries(buf.writer(), plan.one_trip);
+    try std.testing.expectEqualStrings(
+        ", \"queries\": [{ \"params\": [{ \"source\": \"visitor\" }] }, " ++
+            "{ \"params\": [{ \"source\": \"user\" }] }]",
+        buf.items,
+    );
+
+    // Anything made from them is the sidecar's to compute: two trips.
+    const computed =
+        \\{
+        \\  return { account: db.query("SELECT 1 FROM users WHERE user_id = ?1", msg.user + "") };
         \\}
     ;
     try std.testing.expect(prefetch_plan(arena.allocator(), computed, false, '"', true, hints, 0) ==
@@ -3133,6 +3173,9 @@ test "cron_prefetch_check: a cron's queries take msg.now as it is, or a number" 
     const literal_param = [_]ParamSpec{.{ .source = .literal_int, .field = "", .int_val = 16 }};
     const id_param = [_]ParamSpec{.{ .source = .id, .field = "", .int_val = 0 }};
     const field_param = [_]ParamSpec{.{ .source = .body_field, .field = "since", .int_val = 0 }};
+    // A cron's run has no browser: nobody to name.
+    const visitor_param = [_]ParamSpec{.{ .source = .visitor, .field = "", .int_val = 0 }};
+    const user_param = [_]ParamSpec{.{ .source = .user, .field = "", .int_val = 0 }};
     const runnable = [_]PrefetchQuery{
         test_query("SELECT id FROM t WHERE at < ?1", &now_param),
         test_query("SELECT id FROM t LIMIT ?1", &literal_param),
@@ -3148,7 +3191,7 @@ test "cron_prefetch_check: a cron's queries take msg.now as it is, or a number" 
     const said = "error: src/purge.ts:4: [prefetch] .purge is a cron's: the server runs it " ++
         "with no request, so each query's parameters must be exactly `msg.now` or a number. " ++
         "Do any arithmetic in SQL: `WHERE created_at < ? - 86400000`, given `msg.now`\n";
-    for ([_][]const ParamSpec{ &id_param, &field_param }) |params| {
+    for ([_][]const ParamSpec{ &id_param, &field_param, &visitor_param, &user_param }) |params| {
         const refused = [_]PrefetchQuery{
             runnable[0],
             test_query("SELECT x FROM t WHERE x = ?1", params),

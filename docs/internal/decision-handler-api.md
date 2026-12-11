@@ -49,8 +49,9 @@ ergonomics.
 
 ## Handle returns just the status
 
-No writes array. No session field. No response wrapper. Session
-changes are writes — `db.execute("INSERT INTO sessions ...")`.
-The framework reads session state from the database, not from
-handle's return value. (Session as writes is deferred — only
-logout uses session_action currently.)
+No writes array. No response wrapper. The one exception is the
+session: a handle that signs the browser in or out returns
+`{ status, session: { signIn: "<user id>" } }` or
+`{ status, session: "signOut" }`, and the framework sets the cookie
+after the commit. There is no session table to write
+(`docs/internal/decision-sessions.md`).

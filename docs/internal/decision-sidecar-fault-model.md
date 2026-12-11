@@ -138,7 +138,7 @@ kill + restart.
 ## Writes as data — trust boundary
 
 The sidecar never touches the database. Handle() returns:
-`[status][session_action][write_count][writes...]`
+`[status][session][write_count][writes...]`
 
 Each write is `[sql][params]`. The server applies them atomically
 via `execute_writes()` inside a transaction. A compromised sidecar

@@ -374,9 +374,22 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [31]?PrefetchSpec {
                 .params = &.{.{ .source = .body_field, .field = "email", .int_val = 0, .absent = .empty }},
                 .key = "login_code",
             },
+            .{
+                .sql = "SELECT user_id FROM users WHERE email = ?1",
+                .mode = .query,
+                .params = &.{.{ .source = .body_field, .field = "email", .int_val = 0, .absent = .empty }},
+                .key = "user",
+            },
         } }, // .verify_login_code
         .{ .queries = &.{} }, // .logout — no SQL
-        .{ .queries = &.{} }, // .page_load_login — no SQL
+        .{ .queries = &.{
+            .{
+                .sql = "SELECT email FROM users WHERE user_id = ?1",
+                .mode = .query,
+                .params = &.{.{ .source = .user, .field = "", .int_val = 0 }},
+                .key = "account",
+            },
+        } }, // .page_load_login
         .{ .queries = &.{} }, // .charge_payment — no prefetch
         .{ .queries = &.{} }, // .process_image — no prefetch
         .{ .queries = &.{} }, // .send_order_email — no prefetch

@@ -283,10 +283,10 @@ const SimSidecar = struct {
     /// handler's `route`, null when the route was already applied.
     route_seen: ?RouteSeen,
 
-    /// The operation's time each CALL carried (`protocol.operation_time_size`),
-    /// with its function and slot: the first `call_times_max` CALLs, in
-    /// the order they were run. `call_times_count` counts every CALL,
-    /// past the first too.
+    /// The operation's time, visitor and user each CALL carried
+    /// (`protocol.operation_context_size`), with its function and slot:
+    /// the first `call_times_max` CALLs, in the order they were run.
+    /// `call_times_count` counts every CALL, past the first too.
     call_times: [call_times_max]CallTime,
     call_times_count: u32,
 
@@ -315,6 +315,13 @@ const SimSidecar = struct {
     calls_order: [calls_order_max]CallFor,
     calls_order_count: u32,
 
+    /// The session change a request's handle answer carries
+    /// (`build_handle_result`); a completion's and a cron's carry
+    /// their own, which no correct sidecar sends.
+    session: App.SessionAction,
+    completion_session: App.SessionAction,
+    cron_session: App.SessionAction,
+
     const call_times_max = 32;
     const cron_seen_max = 8;
     const calls_order_max = 32;
@@ -325,6 +332,8 @@ const SimSidecar = struct {
         function: Function,
         slot: u8,
         now_ms: i64,
+        visitor: u128,
+        user: u128,
     };
 
     pub const Function = enum { handle_render, route_prefetch, worker_completion };
@@ -418,6 +427,9 @@ const SimSidecar = struct {
             .cron_last = null,
             .calls_order = undefined,
             .calls_order_count = 0,
+            .session = .none,
+            .completion_session = .none,
+            .cron_session = .none,
         };
     }
 
@@ -520,10 +532,11 @@ const SimSidecar = struct {
         const function = std.meta.stringToEnum(Function, name) orelse
             @panic("sim sidecar: a CALL for a function no sidecar has");
         // Every CALL the sidecar runs is an operation's, and starts with
-        // its time.
-        const now_ms = protocol.operation_time_read(payload[11 + name_len ..]).?;
+        // its context: its time, and who is asking.
+        const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
+        const now_ms = context.now_ms;
+        const call_args = payload[11 + name_len + protocol.operation_context_size ..];
         const cron = if (function == .handle_render) cron: {
-            const call_args = payload[11 + name_len + protocol.operation_time_size ..];
             const operation: App.Operation =
                 @enumFromInt(std.mem.readInt(protocol.OperationValue, call_args[0..2], .big));
             break :cron App.is_cron(operation);
@@ -534,8 +547,12 @@ const SimSidecar = struct {
             else if (function == .worker_completion) .completion else .request;
         }
         self.calls_order_count += 1;
+        // A request has a visitor; a completion and a cron have no
+        // browser, and name nobody.
+        const request = !cron and function != .worker_completion;
+        assert((context.visitor != 0) == request);
+        if (!request) assert(context.user == 0);
         if (cron) {
-            const call_args = payload[11 + name_len + protocol.operation_time_size ..];
             self.process_cron_call(request_id, call_args, now_ms, shm_slot, slot_idx);
             return;
         }
@@ -544,10 +561,12 @@ const SimSidecar = struct {
                 .function = function,
                 .slot = slot_idx,
                 .now_ms = now_ms,
+                .visitor = context.visitor,
+                .user = context.user,
             };
         }
         self.call_times_count += 1;
-        const args = payload[11 + name_len + protocol.operation_time_size ..];
+        const args = call_args;
 
         // Build RESULT data based on function name. As large as a
         // RESULT can be: some tests send more than the server holds.
@@ -604,6 +623,7 @@ const SimSidecar = struct {
             } else if (flag == .success or self.handle_fails) {
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
+                    self.session,
                     dispatch_names,
                     self.dispatch_args_override orelse worker_dispatch_args,
                     self.write_sql,
@@ -629,6 +649,7 @@ const SimSidecar = struct {
             self.completion_dispatch_name = null;
             data_pos += build_handle_result(
                 data_buf[data_pos..],
+                self.completion_session,
                 dispatch_names,
                 worker_dispatch_args,
                 self.write_sql,
@@ -781,6 +802,7 @@ const SimSidecar = struct {
         };
         data_pos += build_handle_result(
             &data_buf,
+            if (scripted) self.cron_session else .none,
             .{ if (scripted) self.cron_dispatch_name else null, null },
             worker_dispatch_args,
             if (scripted) self.cron_write_sql else null,
@@ -1014,11 +1036,12 @@ const SimSidecar = struct {
     }
 
     /// Build handle RESULT data:
-    /// [status_name_len: u16 BE]["ok"][session_action: 0]
-    /// [write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
+    /// [status_name_len: u16 BE]["ok"][session: 0, 2, or 1 and the
+    /// user: 16 LE][write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
     fn build_handle_result(
         buf: []u8,
+        session: App.SessionAction,
         dispatch_names: [2]?[]const u8,
         dispatch_args: []const u8,
         write_sql: ?[]const u8,
@@ -1030,8 +1053,21 @@ const SimSidecar = struct {
         pos += 2;
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_name.len], status_name);
         pos += status_name.len;
-        buf[pos] = 0; // session_action = none
+        buf[pos] = @intFromEnum(switch (session) {
+            .none => protocol.SessionByte.none,
+            .sign_in => protocol.SessionByte.sign_in,
+            .sign_out => protocol.SessionByte.sign_out,
+        });
         pos += 1;
+        if (session == .sign_in) {
+            std.mem.writeInt(
+                u128,
+                buf[pos..][0..protocol.session_user_size],
+                session.sign_in,
+                .little,
+            );
+            pos += protocol.session_user_size;
+        }
         if (write_sql == null) assert(write_sql_second == null);
         const write_count_pos = pos;
         buf[write_count_pos] = 0;
@@ -1891,7 +1927,7 @@ pub const Answer = struct {
     buf: []u8,
     len: usize,
 
-    /// The status "ok", no session action, and the write count.
+    /// The status "ok", no session change, and the write count.
     pub const header_size = 2 + "ok".len + 1 + 1;
     /// The write each test makes: one row of `login_codes`.
     pub const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
@@ -1903,7 +1939,7 @@ pub const Answer = struct {
         };
         answer.int(u16, "ok".len);
         answer.bytes("ok");
-        answer.int(u8, 0); // session_action = none
+        answer.int(u8, @intFromEnum(protocol.SessionByte.none));
         answer.int(u8, write_count);
         assert(answer.len == header_size);
         return answer;

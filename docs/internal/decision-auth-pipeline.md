@@ -1,5 +1,13 @@
 # Auth Through the Pipeline
 
+**Superseded (2026-12-11) by `decision-sessions.md`.** The cookie now
+holds a visitor and a user; it is resolved once per request in
+`try_dispatch` (`resolve_identity`), kept on the connection, and every
+CALL carries both ids; a handle answers a sign-in or sign-out
+(`SessionAction`: `none`, `sign_in`, `sign_out`) and the server sets the
+cookie after the commit. What follows is the record of the earlier
+design, kept for its reasoning.
+
 ## Decision
 
 Auth resolution moved from server.zig into the state machine's

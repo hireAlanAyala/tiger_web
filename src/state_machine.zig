@@ -17,16 +17,16 @@ const PRNG = stdx.PRNG;
 /// Fault injection is at the prefetch dispatch level (app.zig), not storage.
 pub const StorageResult = enum { ok, not_found, err, busy, corruption };
 
-/// Handler's decision — status + optional session action.
-/// Session action moves to writes in a future phase; until then,
-/// only logout.zig sets it. All other handlers return bare status.
+/// Handler's decision — status + optional session change (sign in as a
+/// user, or sign out; `App.SessionAction`). Only logout.zig sets one in
+/// the shop; all other handlers return bare status.
 ///
 /// Defined here (not in handlers) because it's the interface contract
 /// between framework and handlers. Both native and sidecar handlers
 /// return this type.
 pub const HandleResult = struct {
     status: App.Status = .ok,
-    session_action: App.SessionAction = .none,
+    session: App.SessionAction = .none,
 };
 
 /// Validate a message's body for a given operation. Dispatches to the
@@ -117,35 +117,33 @@ pub fn StateMachineType(comptime Storage: type) type {
 
         /// Resolve the request's cookie (`tiger_id`'s value, null when
         /// it sent none) → identity. Cross-cutting auth concern owned by
-        /// the SM, not the handlers. Returns the identity — caller
-        /// stores it per-slot.
-        pub fn resolve_credential(
+        /// the SM, not the handlers. A cookie that does not verify (an
+        /// old format, another key, a byte changed) is no cookie: the
+        /// browser is a new visitor, with nobody signed in. Called once
+        /// per request; the caller keeps the identity to the request's
+        /// end.
+        pub fn resolve_identity(
             self: *StateMachine,
             cookie: ?[]const u8,
-        ) App.PrefetchIdentity {
-            if (cookie) |cv| {
-                if (auth.verify_cookie(cv, self.secret_key)) |verified| {
+        ) App.Identity {
+            if (cookie) |value| {
+                if (auth.verify_cookie(value, self.secret_key)) |verified| {
+                    assert(verified.visitor != 0);
                     return .{
-                        .user_id = verified.user_id,
-                        .kind = @enumFromInt(@intFromEnum(verified.kind)),
-                        .is_authenticated = @intFromBool(verified.kind == .authenticated),
-                        .is_new = 0,
-                        .reserved = .{0} ** 13,
+                        .visitor = verified.visitor,
+                        .user = verified.user,
+                        .is_new_visitor = false,
                     };
                 }
             }
-            // No credential or invalid — mint a new anonymous identity.
-            const user_id = mint_user_id(&self.prng);
             return .{
-                .user_id = user_id,
-                .kind = .anonymous,
-                .is_authenticated = 0,
-                .is_new = 1,
-                .reserved = .{0} ** 13,
+                .visitor = mint_visitor(&self.prng),
+                .user = 0,
+                .is_new_visitor = true,
             };
         }
 
-        fn mint_user_id(prng: *PRNG) u128 {
+        fn mint_visitor(prng: *PRNG) u128 {
             while (true) {
                 const id = prng.int(u128);
                 stdx.maybe(id == 0);
