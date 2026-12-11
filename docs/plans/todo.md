@@ -407,6 +407,143 @@
 
 ---
 
+## Review of the month's decisions (2026-12-11)
+
+Two reviews of everything decided from 2026-12-04 to 2026-12-10: the
+architecture chat, and an audit from TigerBeetle's principles that read
+the code. The owner's instruction: use the best of both. What follows
+is what came of it. The order before live updates is the plan; the
+rest is deferred, each with why and what would start it.
+
+### Before live updates (in order)
+
+- [x] **Records that contradicted the code**, corrected (2026-12-11).
+  From here each change corrects its own records.
+- [x] **No worker dispatch without a working log; a handler's SQL
+  cannot touch `tiger_web_` tables** (2026-12-11).
+- [ ] **Sessions for TypeScript handlers.** One signed cookie holding a
+  visitor id and a user id; every CALL carries both; a handle answers
+  `session: { signIn: id }` or `session: "signOut"`; protocol 11. Also
+  removes the assertion a sidecar's session answer could reach, and
+  the fuzzer sends session actions again. Live updates needs it to
+  know who is watching.
+- [ ] **A deadline on sending a response**, counted as time without
+  progress, not the life of the connection (a live stream stays open),
+  and **the Datastar multi-line framing** (item below, "Multi-line
+  HTML in a Datastar response"). Live updates holds connections open;
+  a client that stops reading must not hold a buffer for good. The
+  response pool's count (8) is revisited then.
+- [ ] **Failure outcomes counted**: how many requests ended in each
+  framework failure page, by outcome, in the metrics the server
+  already emits. With every answer a 200, this is the only signal.
+- [ ] **Live updates.** First step: a randomized test with many
+  mutations in flight, answered in any order, the committed writes
+  replayed in log order into a serial model and compared with the
+  database after each commit; a planted lost update must fail it
+  (today the fuzzer runs one request at a time, so one would pass).
+  Design rules taken from the reviews: requests, crons and worker
+  completions notify through one point, after the commit, never from
+  writes not yet committed; the race between a page's first render and
+  its subscription is handled; signing out closes that visitor's
+  streams; a reconnect is checked again. `docs/guide/live-partial-updates.md`
+  describes a builder and a push that do not exist: rewrite it from
+  the design.
+
+### Deferred until after the MVP
+
+- [ ] **Worker dispatches as a table in SQLite** (both reviews; reopens
+  a decision rejected twice, `decision-wal-dispatch-crash.md`, "Why
+  not a SQLite table?"; the owner agreed on 2026-12-11 to reopen it
+  after the MVP, measured first). A row per waiting dispatch, inserted
+  in the handle's transaction and deleted in the completion's, makes a
+  dispatch exactly as durable as its order. It would remove the
+  marker, the lineage check of the log, setting a tail aside and the
+  rebuild of the pending index from the log; the log stays as a record.
+  The -27% that got it rejected was a marker in every mutation; the
+  marker that shipped is written in worker transactions only, so the
+  table should cost about what is paid today. Measure before building:
+  no benchmark load dispatches a worker, so add one, then compare
+  today's marker with an insert and a delete at 0, 10, 25 and 100% of
+  requests dispatching. Time-box the prototype. What the design must
+  get right: at most `in_flight_workers_max` rows, no finished rows
+  kept, created by the server at start as `tiger_web_log` is, an id
+  never reused, the framework's own prepared statements outside
+  `writes_max`. Once it exists, a log that is off no longer needs to
+  refuse dispatches.
+- [ ] **A worker past its time limit keeps running** (see "Worker
+  system" above: the abort signal). A late result cannot be taken for
+  a current one (request ids are never reused and are checked), but
+  the sidecar's check and its write are not one step, so a late result
+  can overwrite a reused place's fresh one, which then ends dead: lost
+  work, not a wrong result. Fix: kill the process, as a request's
+  timeout does. Until then the records say that the outcome after a
+  timeout means no result arrived in time.
+- [ ] **A real TypeScript parser for the scanner** (the chat). Text
+  matching misread handlers several times this month. The worst case
+  is bounded: a mutation misread as a read is refused at run time when
+  it returns writes, so a misread costs a refused request, not a lost
+  update. Start when the next misread is found, or before the
+  one-round-trip prediction is widened.
+- [ ] **What always-200 still owes the operator** (the chat): a health
+  check address, a reference on each failure page that names the log
+  line, and cache headers that keep a proxy from storing a failure
+  page (check what the failure page sends today first).
+- [ ] **Sessions, what the first version does not do**: no table, so
+  signing out does not revoke a copied cookie (it lives a year); no
+  `Secure` attribute (the server does not know whether it is behind
+  TLS); no rotation of the visitor id.
+- [ ] **A stated durability contract before anyone is told to run
+  this in production**: neither file is synced, so a machine failure
+  can lose acknowledged writes, and a worker's effect can outlive the
+  transaction that ordered it. Decide what is promised and say it in
+  the guide. The restore of a log beside a newer database is modelled
+  and its fix designed, not built.
+- [ ] **A way to stop a server for a deploy** (the chat): the server
+  is killed today. With live connections a deploy cuts every stream.
+  Decide what a stop does (no new work, finish what is in flight).
+- [ ] **A sidecar's answer read leniently**: an unknown status becomes
+  `storage_error` with a warning (`sidecar_answer.zig`). It should be
+  a violation. (The unknown session byte goes with sessions.)
+- [ ] **Server shape** (the audit; none of it changes behaviour):
+  a slot's kind as a tagged union carrying its own data, in place of
+  `kind` beside `connection`, `cron_index`, `worker_entry`; one table
+  and one state for a dispatch, in place of `PendingDispatch.State`
+  and `WorkerDispatch.Entry.State`; `handle_lock`, which guards
+  nothing since the mutation turn; nine functions in `server.zig` and
+  two in `main.zig` over 70 lines; about 13 comments that tell history
+  ("Substep 2.3c", "Decision A") and two doc comments on
+  `acquire_idle_slot` that contradict each other; the worker lifecycle
+  and the sidecar connection lifecycle as files of their own.
+- [ ] **Tests that do not exist** (the audit): workers across server
+  restarts, sidecar deaths and deadlines together, through the server
+  (the recovery fuzzer drives the log and storage, not the server); a
+  server simulation that steps the wall clock (`TimeSim` can; only
+  `time.zig`'s own tests do).
+- [ ] **Kill by `pidfd`**, closing the window in which a pid is reused
+  between the server recording a kill and carrying it out.
+- [ ] **Rebuild time** (the chat): 16 s for a rebuild of a project's
+  server is long for a web framework's loop.
+
+### Considered and not done
+
+- **Clamping the operation's time so it never goes backwards, and
+  taking it when a mutation gets its turn** (the audit, from
+  TigerBeetle's prepare timestamps). Not done: the time is not an
+  order (the log's sequence is), a clamp after a clock that jumped
+  ahead leaves every operation in the future, and one time per
+  operation must be the same in route and handle
+  (`decision-operation-time.md`; owner, 2026-12-10).
+- **Keeping each cron's last run in the database** (the audit, from
+  TigerBeetle's pulse). Not done: a cron runs shortly after every
+  start by contract, and its query asks what is due
+  (`decision-cron.md`; owner, 2026-12-10).
+- **Stopping the server when the log cannot be written** (both
+  reviews first; then both settled on refusing dispatches). The owner's
+  decision to keep running stands; what the log could no longer
+  promise is now refused.
+- **A session table now** (the chat). Not for the MVP: live streams
+  are in the one process's memory, so a sign-out closes them directly.
+
 ## After the per-project compile (2026-12-05)
 
 What `project-compile.md` and `runtime-topology.md` left open when they
