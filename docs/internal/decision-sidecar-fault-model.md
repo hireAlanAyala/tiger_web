@@ -48,25 +48,26 @@ the hypervisor restarts the sidecar in milliseconds.
 ## Kill on protocol violation
 
 Corrupt frame, request_id mismatch, invalid READY frame, query
-limit exceeded → SIGKILL the sidecar process using the PID from
-the READY handshake. Not SIGTERM — don't trust a broken process
-to clean up. The hypervisor restarts it from clean state.
+limit exceeded → SIGKILL the sidecar process. Not SIGTERM — don't
+trust a broken process to clean up. The hypervisor restarts it from
+clean state.
 
-Built (2026-12-10), by closing the connection, not by SIGKILL: an
-answer that does not parse, or is over a limit the SDK refuses at the
-call, is refused, its request answered with the failure page (trying
-again will not help), and then the server closes the connection of the
-process that sent it, as the response timeout does. The process exits
-when its control socket closes and the supervisor starts another
-(`supervisor.zig` has no kill; the server knows the process by its
-READY id, not by a pid). Requests still waiting on it get the failure
-page, nothing applied. The condition is that no client can cause a
+Built (2026-12-10): an answer that does not parse, or is over a limit
+the SDK refuses at the call, is refused, its request answered with the
+failure page (trying again will not help), and then the server gives
+up on the process that sent it, as the response timeout does: it
+closes that process's connection and has the process killed (see
+"Killing a sidecar the server gave up on" below). Requests still
+waiting on it get the failure page, nothing applied. The condition is that no client can cause a
 close: an answer the SDK lets through is never a violation, so a
 refusal the SDK does not make at the call fails its request and keeps
 the sidecar (the gaps are listed in `docs/plans/limits.md`, (b)). A
 frame that fails its CRC or names no request in flight is not read at
 all: its request waits out the response timeout, which closes the
-connection too. An invalid READY was already refused with a close.
+connection too. A READY that is refused (malformed, another protocol
+version, another operation registry, a process id that is none or
+another's) is closed and not killed: that sidecar is healthy, and
+exits when its socket closes.
 
 A GC pause does NOT cause a protocol violation. It causes a
 response timeout (separate concern). These have different kill
@@ -121,6 +122,10 @@ The server validates the version and stores the PID. Only after
 valid READY does `sidecar_connected = true`. This prevents the
 race between restart and first request.
 
+As built, the number in READY is a random 64-bit id the sidecar
+picks, not a pid: the server tells its processes apart by it, and
+never kills by it. The pid it kills comes from the kernel (below).
+
 No startup health-check CALL needed. The first real request IS
 the health check. If it fails, same recovery path: failure page +
 kill + restart.
@@ -170,9 +175,50 @@ Only fires when `is_handler_pending()` is true — the .handle
 stage is synchronous and never triggers this.
 
 Uses the existing recovery path: kill → on_close → disconnect →
-the failure page, nothing applied (a 503 before 2026-12-10). The
-code closes the sidecar's connection rather than killing the
-process (`timeout_sidecar_response`, `server.zig`).
+the failure page, nothing applied (a 503 before 2026-12-10). Until
+2026-12-10 the code only closed the sidecar's connection, and a
+sidecar stuck in a synchronous loop (`for (;;) {}` in a handler)
+never returned to its event loop to see the close: nothing replaced
+it. It is now killed as well (below).
+
+## Killing a sidecar the server gave up on (2026-12-10)
+
+- **The pid comes from the kernel, at accept.** When the sidecar bus
+  accepts a control connection it asks the kernel which process is
+  on the other end (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS;
+  `IO.peer_pid`) and keeps it with the connection
+  (`message_bus.zig`). When the kernel gives none, a warning is logged
+  at accept and a process on that connection is never killed.
+- **The server decides, main kills.** `terminate_sidecar_connection`
+  (a response timeout, a protocol violation) records the pid in
+  `Server.sidecar_kills`, before it closes the connection. The server
+  makes no kill syscall: the simulation has no processes, and the
+  pipeline only updates state. main.zig takes the record after every
+  call into the server (`sidecar_kill_take`) and kills.
+- **Who kills what.** With a supervisor (`start ... -- <command>`):
+  the process group the sidecar runs in, when the supervisor started
+  that group (`kill(-pgid, SIGKILL)`); the supervisor reaps it and
+  starts another after its backoff. With no supervisor (`tiger-web
+  dev`, or `--sidecar` with a sidecar started by someone else): the
+  pid itself; under `dev` the CLI sees its sidecar exit and starts
+  another. SIGKILL, because a process in a loop handles no signal.
+- **Not killed:** a refused READY (healthy, exits on the close), and
+  a connection that closed from the sidecar's side or broke (EOF, a
+  socket error): that process is gone or going.
+- **Workers.** On the close, `workers_of_ended_process` marks that
+  process's workers to run again. No worker CALL is sent while a kill
+  the server asked for is not yet taken (`dispatch_pending_workers`),
+  so a worker is not given to another process while the one given up
+  on may still be running it.
+- **Pid reuse.** The pid is read when the process connects and used
+  while its connection is still open from the server's side. A pid is
+  reused only after its process exited and was reaped; the gap left
+  is a sidecar whose connecting process exits while another keeps the
+  socket open. Through the supervisor the kill only reaches a group it
+  started.
+
+Held by the sidecar simulation (`sim_sidecar_lifecycle.zig`) and end
+to end, with a handler in a loop, by `zig build test-project`.
 
 ## Responsibility boundaries
 
@@ -182,7 +228,8 @@ process (`timeout_sidecar_response`, `server.zig`).
 | MessageBus | Re-accepts on reconnect (tick_accept) |
 | SidecarClient | Protocol state machine (CALL/RESULT, request_id) |
 | SidecarHandlers | Pipeline dispatch, prefetch phase sequencing |
-| Server | Binary state, failure page, render fallback, kill, handshake |
+| Server | Binary state, failure page, render fallback, which process to kill, handshake |
+| main.zig | Kills the processes the server names (`supervisor.kill_sidecar`) |
 | Sidecar process | READY handshake, handler execution, returns data |
 | Hypervisor | Restarts sidecar after SIGKILL |
 

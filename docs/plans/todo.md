@@ -676,14 +676,27 @@ An item ticked off was fixed after; how is said at its end.
   unhandled. The scanner refuses `async` only in a prefetch. An async
   render is sent as the text `[object Promise]`. To do: the scanner
   refuses an async handle or render, and the sidecar refuses a Promise.
-- [ ] **A sidecar stuck in a synchronous loop is never replaced**
+- [x] **A sidecar stuck in a synchronous loop is never replaced**
   (read). The response timeout closes its connection, and the
   supervisor has no kill: it waits for the process to exit, which a
   sidecar does when it sees its control socket close
   (`src/framework/supervisor.zig`, `Process.step`). A blocked event
   loop never sees it, so the process stays, hung, and no other is
   started in its place. The comment on `pending_since` said "SIGKILL
-  if exceeded" (corrected).
+  if exceeded" (corrected). Fixed (2026-12-10): the bus asks the
+  kernel for the peer's pid at accept; a process given up on for
+  cause (timeout, violation) is named by the server and killed by
+  main.zig, its process group under the supervisor, the pid itself
+  under `dev`; no worker is sent while a kill is not yet done
+  (`decision-sidecar-fault-model.md`, "Killing a sidecar the server
+  gave up on"). Held by `sim_sidecar_lifecycle.zig` and by two
+  `test-project` tests with a handler in `for (;;) {}`.
+- [ ] **The request that timed out is told "try again", like the ones
+  queued behind it on the same sidecar** (read, 2026-12-10). Every
+  request waiting on a sidecar that is given up on gets the failure
+  page, nothing applied; for the one whose handler hung, trying again
+  hangs again. Telling it apart from those that were only waiting
+  needs the sidecar to say which CALL it is running.
 - [ ] **Sim runs at the same time break each other** (seen by the
   reviewers of the timeout fix, running tests in parallel; not rerun
   here). The worker sim tests share one log file,

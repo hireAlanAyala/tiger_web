@@ -101,8 +101,9 @@ to the handler.
 - **A worker can run more than once.** If the server stops after the
   worker called the payment service and before its result was saved,
   the worker runs again at the next start. If the process running your
-  code stops while a worker is running (a crash, or `tiger-web dev`
-  reloading your change), the server gives that worker to the new
+  code stops while a worker is running (a crash, a kill after a
+  handler of yours never returned, or `tiger-web dev` reloading your
+  change), the server gives that worker to the new
   process: up to three runs in all, then it counts as failed. A worker
   that was interrupted may already have done what it does: the charge
   may have gone through before the process died. So make the call it

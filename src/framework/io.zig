@@ -195,6 +195,68 @@ pub const IO = struct {
         return fd;
     }
 
+    /// The process on the other end of a connected Unix socket, as the
+    /// kernel recorded it when that process connected: `SO_PEERCRED`
+    /// on Linux, `LOCAL_PEERPID` on macOS. Null when the kernel gives
+    /// none (a peer in another pid namespace reads as 0).
+    ///
+    /// **Principled addition to TB's IO surface:** TB's peers are
+    /// replicas and clients it never signals. The server reads this
+    /// once, at accept, so that it can name the sidecar process to
+    /// kill when that process stops answering
+    /// (`docs/internal/decision-sidecar-fault-model.md`). The syscall
+    /// is called directly: `posix.getsockopt` leaves its length
+    /// argument unset on the way in.
+    pub fn peer_pid(_: *IO, fd: fd_t) ?posix.pid_t {
+        assert(fd >= 0);
+        const pid: posix.pid_t = switch (builtin.target.os.tag) {
+            .linux => pid: {
+                var credentials: PeerCredentials = undefined;
+                var size: posix.socklen_t = @sizeOf(PeerCredentials);
+                const result = posix.system.getsockopt(
+                    fd,
+                    posix.SOL.SOCKET,
+                    posix.SO.PEERCRED,
+                    @ptrCast(&credentials),
+                    &size,
+                );
+                if (posix.errno(result) != .SUCCESS) return null;
+                if (size != @sizeOf(PeerCredentials)) return null;
+                break :pid credentials.pid;
+            },
+            .macos, .ios, .tvos, .watchos => pid: {
+                var pid: posix.pid_t = 0;
+                var size: posix.socklen_t = @sizeOf(posix.pid_t);
+                const result = posix.system.getsockopt(
+                    fd,
+                    darwin_sol_local,
+                    darwin_local_peerpid,
+                    @ptrCast(&pid),
+                    &size,
+                );
+                if (posix.errno(result) != .SUCCESS) return null;
+                if (size != @sizeOf(posix.pid_t)) return null;
+                break :pid pid;
+            },
+            else => comptime unreachable,
+        };
+        if (pid <= 0) return null;
+        return pid;
+    }
+
+    /// Linux's `struct ucred` (socket(7)), which the standard library
+    /// does not declare.
+    const PeerCredentials = extern struct {
+        pid: posix.pid_t,
+        uid: posix.uid_t,
+        gid: posix.gid_t,
+    };
+
+    /// macOS `<sys/un.h>`: `SOL_LOCAL` and `LOCAL_PEERPID`, which the
+    /// standard library does not declare.
+    const darwin_sol_local: i32 = 0;
+    const darwin_local_peerpid: u32 = 0x002;
+
     /// Submit an async recv through io_uring.
     pub fn recv(
         self: *IO,
@@ -387,6 +449,19 @@ pub const IO = struct {
         };
     }
 };
+
+test "peer_pid: the peer of a socket is the process that connected it" {
+    var fds: [2]posix.fd_t = undefined;
+    const result = std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
+    try std.testing.expectEqual(@as(c_int, 0), result);
+    defer for (fds) |fd| posix.close(fd);
+
+    // `peer_pid` reads no state of the IO: no ring is needed.
+    var io: IO = undefined;
+    const self_pid: posix.pid_t = std.c.getpid();
+    try std.testing.expectEqual(@as(?posix.pid_t, self_pid), io.peer_pid(fds[0]));
+    try std.testing.expectEqual(@as(?posix.pid_t, self_pid), io.peer_pid(fds[1]));
+}
 
 // The per-OS implementations are TigerBeetle's, and so are their tests.
 // They are reached from here because a test binary cannot be rooted in

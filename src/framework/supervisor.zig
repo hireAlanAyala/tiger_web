@@ -4,8 +4,14 @@
 //! Neither knows the other exists. main.zig (composition root) wires
 //! them by reading public state from both:
 //!
-//!   server.sidecar_any_ready() == false → supervisor.request_restart()
-//!   server.sidecar_any_ready() == true  → supervisor.notify_connected()
+//!   server.sidecar_any_ready() becomes true → supervisor.notify_connected()
+//!   server.sidecar_kill_take() gives a pid  → kill_sidecar(supervisor, pid)
+//!
+//! A sidecar exits by itself when its control connection closes. One
+//! the server gave up on (no answer in time, an answer that breaks the
+//! protocol) may be stuck where it never sees the close: the server
+//! names its pid, and `kill_sidecar` kills the process group it runs
+//! in. Either way the exit is reaped here and another is started.
 //!
 //! TB pattern (Vortex LoggedProcess): std.process.Child for spawn,
 //! waitpid(WNOHANG) for non-blocking reap, no signal handlers.
@@ -58,7 +64,8 @@ pub const Supervisor = struct {
         for (self.processes) |*p| try p.spawn(self.argv, self.env, self.allocator);
     }
 
-    /// One tick — reap, kill stuck, restart for all processes.
+    /// One tick — reap and restart, for all processes. A process is
+    /// killed between ticks, by `kill_sidecar`, and reaped here.
     pub fn tick(self: *Supervisor, tick_count: u64) void {
         for (self.processes) |*p| p.tick(tick_count, self.argv, self.env, self.allocator);
     }
@@ -73,12 +80,80 @@ pub const Supervisor = struct {
     pub fn shutdown(self: *Supervisor) void {
         for (self.processes) |*p| p.shutdown();
     }
+
+    /// The process that started process group `group`, the group a
+    /// sidecar runs in: what is killed to stop that sidecar and all it
+    /// started. Null when no process of this supervisor's started it.
+    /// Pure: no syscall, testable without processes.
+    pub fn process_of_group(self: *Supervisor, group: posix.pid_t) ?*Process {
+        assert(group > 0);
+        for (self.processes) |*p| {
+            if (p.group != group) continue;
+            // Never spawned: its group is 0.
+            assert(p.state != .idle);
+            // Shut down, not to be started again.
+            if (p.state == .stopped) continue;
+            return p;
+        }
+        return null;
+    }
 };
+
+/// Kill the sidecar process `pid`, which the server gave up on
+/// (`Server.sidecar_kill_take`). With a supervisor that started it:
+/// its whole process group, which the supervisor then reaps and
+/// starts again. Otherwise (no supervisor, as under `tiger-web dev`,
+/// or a sidecar this one did not start): `pid` itself, and whoever
+/// started it notices the exit.
+///
+/// SIGKILL, not SIGTERM: a process stuck in a loop handles no signal,
+/// and a sidecar holds no state of its own to save.
+///
+/// The pid was read from the kernel when the sidecar connected
+/// (`IO.peer_pid`), and the server asks for the kill while that
+/// connection is still open from its side; main.zig calls this in the
+/// same turn of its loop. A pid is reused only once its process has
+/// exited and been reaped. So the limit: a sidecar whose connecting
+/// process exited while another process kept the socket open could
+/// have its pid reused in between, and the kill would reach whatever
+/// took it. Through the supervisor that is narrowed to a process in a
+/// group the supervisor started.
+pub fn kill_sidecar(supervisor: ?*Supervisor, pid: posix.pid_t) void {
+    assert(pid > 0);
+    if (supervisor) |sup| {
+        const group = getpgid(pid);
+        if (group < 0) switch (posix.errno(group)) {
+            .SRCH => return log.debug("sidecar pid={d}: already gone", .{pid}),
+            else => |errno| log.warn("sidecar pid={d}: its process group cannot be read " ++
+                "({s}): only it is killed", .{ pid, @tagName(errno) }),
+        };
+        if (group > 0) {
+            if (sup.process_of_group(group)) |process| {
+                process.kill_group();
+                return;
+            }
+        }
+        // Not a process this supervisor started (`--sidecar` without
+        // `--`): its own pid, as with no supervisor.
+    }
+    posix.kill(pid, posix.SIG.KILL) catch |err| switch (err) {
+        error.ProcessNotFound => return log.debug("sidecar pid={d}: already gone", .{pid}),
+        else => return log.warn("sidecar pid={d}: kill failed: {}", .{ pid, err }),
+    };
+    log.warn("sidecar pid={d}: killed (SIGKILL): the server gave up on it", .{pid});
+}
+
+/// getpgid(2), which the standard library does not declare.
+extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
 
 /// Per-process state. One sidecar child process.
 pub const Process = struct {
     child: ?std.process.Child,
     state: State,
+    /// The process group of the last child started: its pid
+    /// (`pgid = 0` at spawn). 0 before the first. Kept after the child
+    /// exits: what it started may still run in the group.
+    group: posix.pid_t,
 
     // Restart backoff.
     restart_at: u64,
@@ -97,6 +172,7 @@ pub const Process = struct {
         return .{
             .child = null,
             .state = .idle,
+            .group = 0,
             .restart_at = 0,
             .restart_count = 0,
         };
@@ -122,6 +198,8 @@ pub const Process = struct {
         try child.spawn();
 
         log.info("spawned sidecar pid={d}", .{child.id});
+        assert(child.id > 0);
+        self.group = child.id;
         self.child = child;
         self.state = .running;
     }
@@ -149,10 +227,11 @@ pub const Process = struct {
     /// Pure state machine — no IO. Testable without real processes.
     /// Phase 1 (reap): child exited → schedule restart with backoff.
     /// Phase 2 (restart): backoff expired → spawn.
-    /// No kill phase — the sidecar exits on its own when its control
-    /// connection closes (`packages/ts/src/sidecar.ts`; held end to
-    /// end by `zig build test-project`). The supervisor just watches
-    /// via waitpid.
+    /// No kill phase here: a sidecar exits on its own when its control
+    /// connection closes (`packages/ts/src/sidecar.ts`), and one the
+    /// server gave up on is killed by `kill_sidecar`, outside `step`.
+    /// Either way its exit is reaped like any other (both held end to
+    /// end by `zig build test-project`).
     pub const Action = enum { none, do_spawn };
 
     pub fn step(self: *Process, tick_count: u64, child_exited: bool) Action {
@@ -177,6 +256,21 @@ pub const Process = struct {
 
     pub fn notify_connected(self: *Process) void {
         self.restart_count = 0;
+    }
+
+    /// Kill the process group this process started (SIGKILL; why, at
+    /// `kill_sidecar`). Its exit is reaped by `tick` and the process is
+    /// started again after its backoff, as for any exit.
+    pub fn kill_group(self: *Process) void {
+        assert(self.group > 0);
+        assert(self.state == .running or self.state == .exited);
+        posix.kill(-self.group, posix.SIG.KILL) catch |err| switch (err) {
+            error.ProcessNotFound => {
+                return log.debug("sidecar group={d}: already gone", .{self.group});
+            },
+            else => return log.warn("sidecar group={d}: kill failed: {}", .{ self.group, err }),
+        };
+        log.warn("sidecar group={d}: killed (SIGKILL): the server gave up on it", .{self.group});
     }
 
     pub fn shutdown(self: *Process) void {
@@ -314,6 +408,26 @@ test "backoff increases across consecutive crashes" {
 
     _ = p.step(20, true);
     try std.testing.expectEqual(@as(u64, 24), p.restart_at);
+}
+
+test "process_of_group: the process that started the group, and only it" {
+    var processes = [_]Process{ Process.init_running(), Process.init_running(), Process.init() };
+    processes[0].group = 4100;
+    processes[1].group = 4200;
+    // Exited: what it started may still run in its group.
+    processes[1].state = .exited;
+    var supervisor: Supervisor = .{
+        .processes = &processes,
+        .argv = &.{"sidecar"},
+        .env = undefined,
+        .allocator = std.testing.allocator,
+    };
+    try std.testing.expectEqual(&processes[0], supervisor.process_of_group(4100).?);
+    try std.testing.expectEqual(&processes[1], supervisor.process_of_group(4200).?);
+    // A group no process of this supervisor started: a sidecar it did
+    // not start, or a process inside another group.
+    try std.testing.expectEqual(@as(?*Process, null), supervisor.process_of_group(4101));
+    try std.testing.expectEqual(@as(?*Process, null), supervisor.process_of_group(1));
 }
 
 test "notify_connected resets backoff after recovery" {

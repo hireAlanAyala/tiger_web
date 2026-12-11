@@ -76,6 +76,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var conn: Connection = undefined;
     conn.state = .closed;
     conn.recv_message = null;
+    conn.peer_pid = null;
     conn.recv_completion = .{};
     conn.send_completion = .{};
 

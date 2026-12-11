@@ -885,6 +885,13 @@ pub const TestHarness = struct {
     /// Present only for worker tests: dispatches are recorded in the
     /// WAL, so without one the server never queues a worker.
     wal: ?App.Wal,
+    /// The sidecar processes the server asked to kill, by pid, in the
+    /// order it asked: taken after every call into the server, as
+    /// main.zig takes them. The simulation has no processes to kill.
+    killed: [killed_max]std.posix.pid_t,
+    killed_count: u8,
+
+    const killed_max = 8;
 
     const wal_path = "/tmp/tiger_sim_sidecar_worker_test.wal";
     pub const http_listen_fd: SimIO.fd_t = 1;
@@ -911,6 +918,7 @@ pub const TestHarness = struct {
         h.storage.script_execute(project_schema);
         h.post_count = 0;
         h.wal = null;
+        h.killed_count = 0;
         // A stale file from a crashed run would be recovered as state.
         if (options.wal) std.posix.unlink(wal_path) catch {};
         try h.server_start(options.wal);
@@ -1135,19 +1143,43 @@ pub const TestHarness = struct {
     /// processing.
     pub fn run_server_until(h: *TestHarness, comptime predicate: fn (*TestHarness) bool) void {
         for (0..max_wait_ticks) |_| {
-            h.server.tick();
-            h.io.run_for_ns(10 * std.time.ns_per_ms);
+            h.tick_server();
             if (predicate(h)) return;
         }
         @panic("run_server_until: condition not reached");
     }
 
+    /// One tick of the server and its IO: the sidecars do nothing.
+    pub fn tick_server(h: *TestHarness) void {
+        h.server.tick();
+        h.kills_take();
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.kills_take();
+    }
+
     /// One tick of everything.
     pub fn tick_all(h: *TestHarness) void {
         h.server.tick();
+        h.kills_take();
         h.sidecar.tick();
         h.sidecar_b.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.kills_take();
+    }
+
+    /// Take the kills the server asked for, as main.zig does after each
+    /// call into the server, and record them.
+    pub fn kills_take(h: *TestHarness) void {
+        while (h.server.sidecar_kill_take()) |pid| {
+            assert(h.killed_count < killed_max);
+            h.killed[h.killed_count] = pid;
+            h.killed_count += 1;
+        }
+    }
+
+    /// The pids the server asked to kill, in order.
+    pub fn kills(h: *const TestHarness) []const std.posix.pid_t {
+        return h.killed[0..h.killed_count];
     }
 
     /// Run until HTTP response arrives. Tries both a response with a
@@ -1312,9 +1344,10 @@ pub const TestHarness = struct {
         return true;
     }
 
-    /// The server closed the primary sidecar's connection for an
-    /// answer that broke the protocol: the process exits when its
-    /// control socket closes, and its supervisor starts another.
+    /// The server gave up on the primary sidecar for an answer that
+    /// broke the protocol: it closed the connection and asked for the
+    /// process to be killed (`kills`), and its supervisor starts
+    /// another.
     pub fn sidecar_replace_closed(h: *TestHarness) void {
         assert(!h.server.sidecar_channels[0].ready);
         if (h.io.clients[sidecar_slot].connected) h.io.disconnect_client(sidecar_slot);
@@ -1495,10 +1528,7 @@ pub fn one_slot_handle_pending(h: *TestHarness) bool {
 
 /// Tick the server alone: the sidecar answers nothing meanwhile.
 pub fn run_server_ticks(h: *TestHarness, ticks: u32) void {
-    for (0..ticks) |_| {
-        h.server.tick();
-        h.io.run_for_ns(10 * std.time.ns_per_ms);
-    }
+    for (0..ticks) |_| h.tick_server();
 }
 
 pub fn one_slot_waits_for_the_turn(h: *TestHarness) bool {

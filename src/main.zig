@@ -20,7 +20,8 @@ const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
 
 const Server = ServerType(App, IO, App.Storage);
-const Supervisor = @import("framework/supervisor.zig").Supervisor;
+const supervisor = @import("framework/supervisor.zig");
+const Supervisor = supervisor.Supervisor;
 const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.main));
 
@@ -767,6 +768,8 @@ fn run_loop(state: *RunState) void {
     while (true) {
         const tick_start = state.time.monotonic();
         state.server.tick();
+        // Before the supervisor's tick, which reaps what was killed.
+        sidecar_kills_carry_out(state);
 
         // Stop tracing when size limit reached.
         if (state.active_writer()) |tw| {
@@ -858,7 +861,23 @@ fn run_loop(state: *RunState) void {
                 },
                 .block_ns => |wait_ns| state.io.run_once_for_ns(wait_ns),
             }
+            // The IO's callbacks reach the server too (a frame read
+            // from a sidecar's socket).
+            sidecar_kills_carry_out(state);
         }
+    }
+}
+
+/// Kill the sidecar processes the server gave up on (a response
+/// timeout, a protocol violation): it names them, by pid, and kills
+/// none itself (`Server.sidecar_kills`). Called after every call into
+/// the server, so that each kill follows its request in the same turn
+/// of the loop: the server sends no worker while one is not taken, and
+/// `tick` asserts all were taken. Who is killed, and why SIGKILL:
+/// `supervisor.kill_sidecar`.
+fn sidecar_kills_carry_out(state: *RunState) void {
+    while (state.server.sidecar_kill_take()) |pid| {
+        supervisor.kill_sidecar(if (state.supervisor) |*sup| sup else null, pid);
     }
 }
 

@@ -71,6 +71,9 @@ pub const SimIO = struct {
     /// a test of what the server does with bytes that arrive together
     /// (a request whose headers end inside the read that passes a limit).
     recv_whole: bool,
+    /// When false, the kernel gives no process for a peer
+    /// (`peer_pid` is null), as for a peer in another pid namespace.
+    peer_pid_known: bool,
 
     /// Logical tick counter for completion scheduling.
     current_tick: u64,
@@ -133,6 +136,7 @@ pub const SimIO = struct {
             .send_fault_probability = PRNG.Ratio.zero(),
             .send_now_fault_probability = PRNG.Ratio.zero(),
             .recv_whole = false,
+            .peer_pid_known = true,
             .current_tick = 0,
         };
         for (&sim.pending) |*p| {
@@ -544,6 +548,31 @@ pub const SimIO = struct {
         }
         return null;
     }
+
+    /// The process on the other end of an accepted client, as the
+    /// kernel would give it (`IO.peer_pid`): a pid of its own for each
+    /// connection the test makes, the same for a given seed and order
+    /// of connections, or null when `peer_pid_known` is false.
+    pub fn peer_pid(self: *SimIO, fd: fd_t) ?std.posix.pid_t {
+        assert(fd > 0);
+        if (!self.peer_pid_known) return null;
+        for (&self.clients, 0..) |*client, index| {
+            if (client.fd != fd) continue;
+            assert(client.accepted);
+            return self.client_peer_pid(index);
+        }
+        unreachable; // Only an fd `try_accept` returned is asked about.
+    }
+
+    /// What `peer_pid` gives for the client's present connection.
+    pub fn client_peer_pid(self: *const SimIO, client_index: usize) std.posix.pid_t {
+        assert(client_index < max_clients);
+        assert(self.clients[client_index].fd > 0);
+        return peer_pid_base + self.clients[client_index].fd;
+    }
+
+    /// Far from every fd: a pid is not mistaken for an fd in a test.
+    const peer_pid_base: std.posix.pid_t = 40_000;
 
     pub fn recv(
         self: *SimIO,

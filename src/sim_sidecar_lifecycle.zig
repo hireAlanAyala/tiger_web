@@ -160,6 +160,8 @@ test "sidecar: disconnect mid-request → nothing applied" {
     // The failure page, nothing applied (the pipeline was reset).
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_failure(.nothing_applied);
+    // A sidecar that went away is not killed: it is gone.
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
 }
 
 test "sidecar: reconnect after disconnect → 200" {
@@ -398,6 +400,9 @@ test "sidecar: READY from a different operation registry is refused → nothing 
     try mark.expect_hit();
     try std.testing.expect(!h.server.sidecar_any_ready());
     try std.testing.expect(!h.server.sidecar_channels[0].ready);
+    // Refused, not killed: it is healthy, and exits when its socket
+    // closes.
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
 
     // The refused sidecar must not serve: its operation numbers mean
     // something else to this binary.
@@ -718,8 +723,7 @@ test "sidecar: crash mid-RESULT — CRC mismatch yields nothing applied, no corr
     // Now tick the server — it should detect CRC mismatch and NOT
     // deliver the corrupted frame. The slot remains pending.
     for (0..50) |_| {
-        h.server.tick();
-        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.tick_server();
     }
 
     // The server should NOT have responded yet (CRC mismatch = frame dropped).
@@ -741,8 +745,7 @@ test "sidecar: crash mid-RESULT — CRC mismatch yields nothing applied, no corr
     // server answers all pending entries with the failure page.
     h.sidecar.disconnect();
     for (0..50) |_| {
-        h.server.tick();
-        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.tick_server();
     }
 
     // NOW we should get the failure page.
@@ -856,8 +859,7 @@ test "sidecar: HTTP before READY → suspend then succeed" {
 
     // Tick a few times — request should be suspended (no response yet).
     for (0..10) |_| {
-        h.server.tick();
-        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.tick_server();
     }
     // Should NOT have a response yet (suspended, not answered).
     const early_resp = h.io.read_response(TestHarness.http_slot);
@@ -1044,11 +1046,12 @@ test "request: a second sidecar process takes its share of the requests" {
     try std.testing.expect(h.request_slots_unowned());
 }
 
-test "sidecar: the response timeout closes the process that does not answer, not another" {
+test "sidecar: the response timeout kills the process that does not answer, not another" {
     // The stuck request is in slot 0 and was given to the process on
     // connection 1. The timeout closes connection 1, found by the
-    // request's process and not by its slot, and the process on
-    // connection 0, which answers, keeps its connection.
+    // request's process and not by its slot, and asks for that process
+    // to be killed. The process on connection 0, which answers, keeps
+    // its connection and is not killed.
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -1070,6 +1073,9 @@ test "sidecar: the response timeout closes the process that does not answer, not
     // Connection 1's process becomes ready, and never answers.
     h.connect_standby();
     h.sidecar_b.enabled = false;
+    const pid_a = h.io.client_peer_pid(h.sidecar.slot);
+    const pid_b = h.io.client_peer_pid(h.sidecar_b.slot);
+    try std.testing.expect(pid_a != pid_b);
 
     // The first request is answered. The next one on its client takes
     // slot 0 and goes to the process with fewer requests: connection 1's.
@@ -1094,6 +1100,7 @@ test "sidecar: the response timeout closes the process that does not answer, not
     try std.testing.expect(h.server.sidecar_bus.connections[1].state == .closed);
     try std.testing.expect(!h.server.sidecar_channels[1].ready);
     try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{pid_b}, h.kills());
 }
 
 fn waiter_sent_its_second_call(h: *TestHarness) bool {
@@ -1249,6 +1256,7 @@ test "sidecar: a violation fails its request, ends the others, the next process 
     h.connect_sidecar();
     h.connect_http();
     h.connect_http_b();
+    const pid = h.io.client_peer_pid(h.sidecar.slot);
     // A read on one trip, and a request on two, both waiting on the
     // one process.
     h.io.inject_get(TestHarness.http_slot, "/products");
@@ -1276,10 +1284,97 @@ test "sidecar: a violation fails its request, ends the others, the next process 
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
     try std.testing.expect(!h.server.sidecar_any_ready());
     try std.testing.expect(h.primary_closed());
+    // Killed as well: closed alone, a process stuck elsewhere would
+    // never see it.
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{pid}, h.kills());
 
     h.sidecar_replace_closed();
     h.prepare_next_request();
     h.inject_post();
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
     try next.expect_ok();
+}
+
+// =====================================================================
+// A process given up on is killed: the server names it by the pid the
+// kernel gave at accept, and whoever runs the server kills it
+// (`Server.sidecar_kills`, main.zig).
+// =====================================================================
+
+fn kill_asked(h: *TestHarness) bool {
+    for (h.server.sidecar_kills) |kill| if (kill != null) return true;
+    return false;
+}
+
+test "worker: one its process was running is not sent again until that process is killed" {
+    // The process stops answering, with a worker of its own running.
+    // The timeout gives it up: its worker is marked to run again, but
+    // no CALL for it goes out, to the other process, until the kill
+    // was taken. Otherwise the two would run it at once.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    const index = h.worker_in_flight_index().?;
+    try std.testing.expectEqual(h.sidecar.process, h.worker_slot_owner(index));
+
+    // A request to the same process, which no longer answers.
+    h.sidecar.enabled = false;
+    h.prepare_next_request();
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd11223344aabbccdd11223344");
+    h.run_server_until(TestHarness.handler_pending);
+    h.connect_standby();
+    const pid = h.io.client_peer_pid(h.sidecar.slot);
+
+    // Tick, without taking the kill, until the timeout asks for it.
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.server.tick();
+        if (kill_asked(&h)) break;
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.kills_take();
+    } else return error.TestUnexpectedResult;
+
+    // The connection closes and the worker is marked to run again; a
+    // poll sends nothing while the kill is not taken.
+    const mark = marks.check("It is run again");
+    h.io.run_for_ns(10 * std.time.ns_per_ms);
+    try mark.expect_hit();
+    h.server.poll();
+    try std.testing.expect(h.worker_in_flight_index() == null);
+    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.entries[0].runs);
+
+    h.kills_take();
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{pid}, h.kills());
+    h.server.poll();
+    const index_again = h.worker_in_flight_index().?;
+    try std.testing.expectEqual(h.sidecar_b.process, h.worker_slot_owner(index_again));
+    try std.testing.expectEqual(@as(u8, 2), h.server.pending_index.entries[0].runs);
+
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_failure(.nothing_applied);
+    h.complete_worker(.success, "{}");
+    h.run_until(TestHarness.worker_lifecycle_settled);
+}
+
+test "sidecar: when the kernel gives no pid, a process given up on is closed, not killed" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.io.peer_pid_known = false;
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+
+    const mark = marks.check("the kernel gave no process for it, so none is killed");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_failure(.nothing_applied);
+    try mark.expect_hit();
+    try std.testing.expect(h.primary_closed());
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
 }

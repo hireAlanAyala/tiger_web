@@ -91,8 +91,11 @@ const archive_item_source =
 /// two round trips: the sidecar answers the first with the operation
 /// and the query to run. Nothing else here sends that answer from the
 /// real sidecar.
+///
+/// Asked for `hang`, its `handle` never returns: a sidecar stuck in a
+/// synchronous loop, which sees nothing until it is killed.
 const find_item_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
     \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .find_item
@@ -115,7 +118,8 @@ const find_item_source =
     \\}
     \\
     \\// [handle] .find_item
-    \\export function handle(): string {
+    \\export function handle(ctx: HandleContext): string {
+    \\  if (ctx.body.query === "hang") for (;;) {}
     \\  return "ok";
     \\}
     \\
@@ -1252,6 +1256,110 @@ test "scaffolded project: the built server runs its sidecar, and restarts it" {
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
 }
 
+test "scaffolded project: the built server kills a sidecar stuck in a handler and starts another" {
+    // A handler in a synchronous loop: its sidecar never returns to its
+    // event loop, so it never sees its connection close. The server
+    // gives up on it after its response limit (5 s) and kills its
+    // process group; the supervisor starts another.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    {
+        try shell.pushd(project);
+        defer shell.popd();
+
+        try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
+    }
+
+    const socket_path = try shell.fmt("/tmp/tigerweb-hang-{d}.sock", .{std.os.linux.getpid()});
+    defer std.fs.cwd().deleteFile(socket_path) catch {};
+
+    var server = try ProjectServer.start_built(shell, project, socket_path, 0);
+    defer server.stop();
+
+    const port = server.port;
+    defer shared_memory_remove(shell, port);
+
+    try server.wait_until_body(.GET, "/", "No items yet");
+    const sidecar_first = (try server.sidecar_pid()).?;
+    // Should the server not kill it, nothing would: a failed run does,
+    // so that it leaves nothing spinning.
+    errdefer std.posix.kill(-sidecar_first, std.posix.SIG.KILL) catch {};
+
+    const started_ms = std.time.milliTimestamp();
+    const hung = try server.request(.GET, "/find?q=hang", null);
+    try hung.expect_failure(.nothing_applied);
+    try std.testing.expect(std.time.milliTimestamp() - started_ms >= 4_000);
+
+    // Its whole process group is gone, and another sidecar serves.
+    for (0..ready_poll_count_max) |_| {
+        std.posix.kill(-sidecar_first, 0) catch |err| switch (err) {
+            error.ProcessNotFound => break,
+            else => return err,
+        };
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else return error.StuckSidecarNeverKilled;
+    for (0..ready_poll_count_max) |_| {
+        if (try server.sidecar_pid()) |pid| {
+            if (pid != sidecar_first) break;
+        }
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else return error.SidecarNeverRestarted;
+    try server.wait_until_body(.GET, "/", "No items yet");
+
+    const log_text = try server.log_read();
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "killed (SIGKILL)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+}
+
+test "scaffolded project: dev kills a sidecar stuck in a handler and starts another" {
+    // No supervisor in the server here: the server kills the process
+    // that holds its socket, and `dev` sees its sidecar exit.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+    const sidecars = try dev.sidecar_processes();
+    try std.testing.expect(sidecars.len > 0);
+    errdefer for (sidecars) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+
+    const hung = try dev.request(.GET, "/find?q=hang", null);
+    try hung.expect_failure(.nothing_applied);
+
+    // Every process of that sidecar is gone, and another serves.
+    for (sidecars) |pid| {
+        for (0..ready_poll_count_max) |_| {
+            std.posix.kill(pid, 0) catch |err| switch (err) {
+                error.ProcessNotFound => break,
+                else => return err,
+            };
+            std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+        } else return error.StuckSidecarNeverKilled;
+    }
+    try dev.wait_until_log_count("[shm] polling started", 2);
+    try dev.wait_until_body(.GET, "/", "No items yet");
+
+    const log_text = try dev.log_read();
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "killed (SIGKILL)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+}
+
 /// The regions of shared memory of the server on `port`: one for
 /// requests, one for workers.
 fn shared_memory_count(shell: *Shell, port: u16) !u32 {
@@ -1399,9 +1507,10 @@ const ProjectServer = struct {
         // read from its log before the new process has emptied it.
         std.fs.cwd().deleteFile(try shell.fmt("{s}/dev.log", .{project})) catch {};
         // `exec` so the child's pid is the CLI's, and SIGTERM reaches
-        // its own shutdown path (which stops the sidecar's process
-        // group). Output goes to a file, not a pipe: nothing here
-        // drains a pipe while the server runs.
+        // its own shutdown path (which stops the server and the
+        // sidecar's `sh`, by its pid: what that `sh` started is left to
+        // exit when the server's socket closes). Output goes to a file,
+        // not a pipe: nothing here drains a pipe while the server runs.
         var child = std.process.Child.init(&.{
             "sh",
             "-c",
@@ -1487,6 +1596,32 @@ const ProjectServer = struct {
         const first = pids.next() orelse return null;
         assert(pids.next() == null);
         return try std.fmt.parseInt(std.posix.pid_t, first, 10);
+    }
+
+    /// The processes of the sidecar now running: those whose command
+    /// line names `tigerweb-sidecar` and that run in the project's
+    /// directory (the `sh` of the start hook, `npx`, `node`).
+    fn sidecar_processes(dev: *const ProjectServer) ![]const std.posix.pid_t {
+        const arena = dev.shell.arena.allocator();
+        var pids = std.ArrayList(std.posix.pid_t).init(arena);
+        var proc = try std.fs.openDirAbsolute("/proc", .{ .iterate = true });
+        defer proc.close();
+
+        var entries = proc.iterate();
+        while (try entries.next()) |entry| {
+            const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+            const cmdline_path = try dev.shell.fmt("/proc/{d}/cmdline", .{pid});
+            // A process may end while it is read.
+            const cmdline = std.fs.cwd().readFileAlloc(arena, cmdline_path, 64 * 1024) catch
+                continue;
+            if (std.mem.indexOf(u8, cmdline, "tigerweb-sidecar") == null) continue;
+            var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const cwd_path = try dev.shell.fmt("/proc/{d}/cwd", .{pid});
+            const cwd = std.fs.readLinkAbsolute(cwd_path, &cwd_buffer) catch continue;
+            if (!std.mem.eql(u8, cwd, dev.project)) continue;
+            try pids.append(pid);
+        }
+        return pids.items;
     }
 
     /// Idempotent: the test stops the server before reading the WAL and

@@ -500,6 +500,7 @@ const Stats = struct {
     pages_large: u64 = 0,
     timeouts: u64 = 0,
     violations: u64 = 0,
+    kills: u64 = 0,
 };
 
 const Env = struct {
@@ -558,12 +559,12 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
         "completions={d} completions_accepted={d} pages_large={d} timeouts={d} " ++
-        "violations={d}", .{
+        "violations={d} kills={d}", .{
         env.stats.requests,             env.stats.results,         env.stats.accepted,
         env.stats.refused,              env.stats.failed,          env.stats.unmapped,
         env.stats.either_accepted,      env.stats.routes_accepted, env.stats.completions,
         env.stats.completions_accepted, env.stats.pages_large,     env.stats.timeouts,
-        env.stats.violations,
+        env.stats.violations,           env.stats.kills,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 500) {
@@ -673,7 +674,22 @@ fn bus_connections_closed(env: *Env) bool {
 
 fn tick(env: *Env) void {
     env.server.tick();
+    _ = kills_take(env);
     env.io.run_for_ns(constants.tick_ms * std.time.ns_per_ms);
+    _ = kills_take(env);
+}
+
+/// Take the kills the server asked for, as main.zig does after each
+/// call into the server. Each is of the one sidecar process there is,
+/// by the pid its connection was accepted with. True when there was
+/// one.
+fn kills_take(env: *Env) bool {
+    const pid = env.server.sidecar_kill_take() orelse return false;
+    assert(pid == env.io.client_peer_pid(sidecar_client));
+    // One sidecar: one kill at a time.
+    assert(env.server.sidecar_kill_take() == null);
+    env.stats.kills += 1;
+    return true;
 }
 
 fn client_connect(env: *Env) void {
@@ -1232,6 +1248,7 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     };
     result_write(env, call, @intFromEnum(flag_value), data);
     env.server.poll();
+    const killed = kills_take(env);
 
     // Taken: the slot's CALL is over, or the slot has the next one.
     const slot = &env.server.shm_bus.region.?.slots[call.slot];
@@ -1247,15 +1264,18 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     } else {
         handle_checked(env, answered, data, before, after, entry);
     }
-    close_check(env, answered.verdict);
+    close_check(env, answered.verdict, killed);
 }
 
 /// A violation closes the sidecar's connection, and nothing else here
 /// does. A request still undecided then (not the one that violated,
 /// which was answered) ends with nothing applied, or, not yet given to
 /// the process that went, is served by the next.
-fn close_check(env: *Env, verdict: Verdict) void {
+fn close_check(env: *Env, verdict: Verdict, killed: bool) void {
     const closed = !env.server.sidecar_any_ready();
+    // A violation also asks for its process to be killed, and nothing
+    // else here does.
+    assert(killed == closed);
     switch (verdict) {
         .refuse => assert(closed),
         .refuse_any, .either => {},

@@ -106,6 +106,11 @@ arguments.
   starts it, starts it again if it dies, and tells it where to attach
   through two environment variables, `SHM` and `SOCK`: the same two
   your `.tigerweb` start hook is given by `dev`.
+- A handler that never returns (a loop that does not end) is given 5
+  seconds. Then the server kills that sidecar, with everything the
+  command started, and starts another. The request, and any other
+  waiting on that sidecar, gets the failure page saying nothing was
+  changed. Under `dev` the same happens, and `dev` starts the new one.
 - Set `SECRET_KEY` to 32 bytes. Without it the server signs session
   cookies with a development key and says so.
 

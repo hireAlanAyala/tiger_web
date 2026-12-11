@@ -480,6 +480,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         sidecar_channels: [App.sidecar_count]SidecarChannel =
             .{@as(SidecarChannel, .{})} ** App.sidecar_count,
 
+        /// The sidecar processes the server gave up on for cause (no
+        /// answer in time, an answer that breaks the protocol), by the
+        /// pid the kernel gave at accept, indexed by connection. The
+        /// server only records them (`terminate_sidecar_connection`):
+        /// it makes no syscall to kill, and the simulation has no
+        /// processes. Whoever runs the server takes them
+        /// (`sidecar_kill_take`) and kills (main.zig).
+        ///
+        /// At most one per connection: a connection asks while it is
+        /// connected, and terminating it ends that. Its index is
+        /// accepted again only in `tick`, which asserts that every
+        /// kill was taken since the last.
+        sidecar_kills: [App.sidecar_count]?std.posix.pid_t =
+            .{@as(?std.posix.pid_t, null)} ** App.sidecar_count,
+
         /// Whether any sidecar connection is ready.
         ///
         /// Two independent channels must both be up:
@@ -1870,6 +1885,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// 7. Metrics emission
         pub fn tick(server: *Server) void {
             assert(server.listen_fd > 0);
+            // Pair with `sidecar_kill_take`: the owner took every kill
+            // asked for since the last tick, before `tick_accept` can
+            // give a connection's index to another process.
+            for (server.sidecar_kills) |kill| assert(kill == null);
             server.tick_count +%= 1;
             server.time.tick();
             defer if (constants.verify) server.invariants();
@@ -3736,7 +3755,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (0..cancelled) |_| server.drain_suspended_after_dispatch();
         }
 
-        /// The sidecar process `process` is gone. Each worker that was
+        /// The sidecar process `process` is gone or, when the server
+        /// gave up on it (`terminate_sidecar_connection`), is killed
+        /// before any worker is sent again (when the kernel named its
+        /// pid; when not, it may still run). Each worker that was
         /// running in it was cut off somewhere the server cannot see:
         /// before its call to another service, after it, or in the
         /// middle. The decision is made here, for each, and written to
@@ -3797,23 +3819,60 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return best;
         }
 
-        /// Terminate a specific sidecar bus connection. Not ready from
-        /// now on, so no new work is given to a process that is going;
-        /// on_close fires (at once or later) and recovers any slots
-        /// holding the channel. The sidecar exits when its control
-        /// socket closes, and its supervisor starts another.
+        /// Give up on a live sidecar for cause (a response timeout, a
+        /// protocol violation): its process is to be killed, and its
+        /// connection is terminated. Not ready from now on, so no new
+        /// work is given to a process that is going; on_close fires (at
+        /// once or later) and recovers any slots holding the channel.
+        ///
+        /// The kill is asked for before the close: by the time
+        /// `workers_of_ended_process` marks this process's workers to
+        /// run again, the kill is on record, and no worker is sent while
+        /// a kill is not yet taken (`dispatch_pending_workers`). A
+        /// healthy sidecar would exit on the close alone; one stuck in
+        /// a synchronous loop never sees it.
+        ///
+        /// A READY refused does not come here: that sidecar is healthy
+        /// and exits when its socket closes.
         fn terminate_sidecar_connection(server: *Server, connection_idx: u8) void {
             assert(server.sidecar_bus_wired);
             assert(connection_idx < App.sidecar_count);
+            const connection = &server.sidecar_bus.connections[connection_idx];
+            // A connection already terminating asked when it began to.
+            if (connection.state == .connected) {
+                if (connection.peer_pid) |pid| {
+                    assert(pid > 0);
+                    assert(server.sidecar_kills[connection_idx] == null);
+                    server.sidecar_kills[connection_idx] = pid;
+                } else {
+                    log.mark.warn("sidecar: connection {d} is given up on; the kernel gave " ++
+                        "no process for it, so none is killed", .{connection_idx});
+                }
+            }
             server.sidecar_channels[connection_idx].ready = false;
             server.sidecar_bus.terminate_connection(connection_idx);
         }
 
-        /// Sidecar response timeout — terminate the connection if the SHM
-        /// dispatch has been pending for too long. A stuck handler (infinite
-        /// loop, deadlocked await, long GC) blocks the pipeline.
-        /// Uses existing recovery: kill → on_close → the failure page,
-        /// nothing applied.
+        /// A sidecar process to kill, taken off the record; null when
+        /// none is left. The caller kills it (main.zig): the server
+        /// sends no worker until every kill is taken, and `tick`
+        /// asserts that all were taken before it runs again.
+        pub fn sidecar_kill_take(server: *Server) ?std.posix.pid_t {
+            for (&server.sidecar_kills) |*kill| {
+                const pid = kill.* orelse continue;
+                assert(pid > 0);
+                kill.* = null;
+                return pid;
+            }
+            return null;
+        }
+
+        /// Sidecar response timeout — give up on the process if the SHM
+        /// dispatch has been pending for too long. A stuck handler
+        /// (infinite loop, deadlocked await, long GC) blocks the
+        /// pipeline. Its process is killed and its connection closed
+        /// (`terminate_sidecar_connection`); on_close gives the failure
+        /// page, nothing applied.
         /// The connection closed is the one of the process the CALL was
         /// given to: a process that answers is not cut off for one that
         /// does not.
@@ -3852,6 +3911,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn dispatch_pending_workers(server: *Server) void {
             // Reachability: gated by `sidecar_bus_wired` in tick.
             assert(server.sidecar_bus_wired);
+            // A process given up on may still be running a worker that
+            // `workers_of_ended_process` has marked to run again: none
+            // is sent until that process has been killed (every kill
+            // taken, `sidecar_kill_take`). The owner takes them after
+            // each call into the server, so this waits for a moment.
+            for (server.sidecar_kills) |kill| if (kill != null) return;
             const idx = &server.pending_index;
             assert(idx.len <= idx.entries.len);
             for (idx.entries[0..idx.len]) |*pd_entry| {
