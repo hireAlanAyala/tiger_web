@@ -893,18 +893,12 @@ pub const ts_status_patterns = ts_adapter.handle_patterns;
 
 /// Extract status literals from a function body.
 ///
-/// Locates the function body by finding the first `{` at or after
-/// `start_line` (1-based), then scans with brace-depth tracking
-/// until the body closes. Within the body, applies each pattern
-/// to extract status names.
+/// The body is the one `function_body` finds, as for every other check
+/// of a phase's body: past the signature, whose braces (an object type
+/// among the parameters) are not the body's. Within the body, applies
+/// each pattern to extract status names.
 ///
 /// Used for both handle and render extraction — patterns differ.
-///
-/// Known limitation: brace counting does not skip string literals or
-/// comments. A `{` or `}` inside a string would throw off the depth.
-/// In practice, handle/render bodies don't contain brace characters
-/// in string literals. If they did, the scanner would extract too few
-/// or too many statuses — self-correcting via the exhaustiveness check.
 pub fn extract_statuses_from_body(
     content: []const u8,
     start_line: u32,
@@ -912,67 +906,31 @@ pub fn extract_statuses_from_body(
 ) StatusSet {
     assert(start_line > 0); // 1-based
     var result = StatusSet{};
-
-    // Advance to start_line (1-based).
-    var pos: usize = 0;
-    var line_num: u32 = 1;
-    while (line_num < start_line and pos < content.len) {
-        if (content[pos] == '\n') line_num += 1;
-        pos += 1;
-    }
-
-    // Find the opening brace of the function body.
-    const brace_start = std.mem.indexOfScalar(u8, content[pos..], '{') orelse return result;
-    pos = pos + brace_start + 1;
-    var depth: u32 = 1;
-
-    // Scan through the function body.
-    while (pos < content.len and depth > 0) {
-        switch (content[pos]) {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                pos += 1;
-                continue;
-            },
-            else => {},
-        }
-        if (depth > 0) {
-            for (patterns) |pat| {
-                if (pos + pat.prefix.len <= content.len and
-                    std.mem.eql(u8, content[pos..][0..pat.prefix.len], pat.prefix))
-                {
-                    const name_start = pos + pat.prefix.len;
-                    var name_end = name_start;
-                    while (name_end < content.len) {
-                        if (is_terminator(content[name_end], pat.terminators)) break;
-                        const c = content[name_end];
-                        if (!std.ascii.isAlphanumeric(c) and c != '_') break;
-                        name_end += 1;
-                    }
-                    if (name_end > name_start) {
-                        // If pattern has a suffix, verify it follows the identifier.
-                        if (pat.suffix) |suffix| {
-                            var check = name_end;
-                            while (check < content.len) : (check += 1) {
-                                const c = content[check];
-                                if (c != ' ' and c != '\t') break;
-                            }
-                            if (check + suffix.len <= content.len and
-                                std.mem.eql(u8, content[check..][0..suffix.len], suffix))
-                            {
-                                result.add(content[name_start..name_end]);
-                            }
-                        } else {
-                            result.add(content[name_start..name_end]);
-                        }
-                    }
-                }
+    const body = function_body(content, start_line);
+    for (0..body.len) |pos| {
+        for (patterns) |pat| {
+            if (!std.mem.startsWith(u8, body[pos..], pat.prefix)) continue;
+            const name_start = pos + pat.prefix.len;
+            var name_end = name_start;
+            while (name_end < body.len) {
+                if (is_terminator(body[name_end], pat.terminators)) break;
+                const c = body[name_end];
+                if (!std.ascii.isAlphanumeric(c) and c != '_') break;
+                name_end += 1;
             }
+            if (name_end == name_start) continue;
+            // If pattern has a suffix, verify it follows the identifier.
+            if (pat.suffix) |suffix| {
+                var check = name_end;
+                while (check < body.len) : (check += 1) {
+                    const c = body[check];
+                    if (c != ' ' and c != '\t') break;
+                }
+                if (!std.mem.startsWith(u8, body[check..], suffix)) continue;
+            }
+            result.add(body[name_start..name_end]);
         }
-        pos += 1;
     }
-
     return result;
 }
 
@@ -1977,18 +1935,7 @@ pub const SqlStringIterator = struct {
     quote: u8,
 
     pub fn init(content: []const u8, start_line: u32, quote: u8) SqlStringIterator {
-        // Advance to start_line.
-        var pos: usize = 0;
-        var line: u32 = 1;
-        while (pos < content.len and line < start_line) : (pos += 1) {
-            if (content[pos] == '\n') line += 1;
-        }
-        const empty: SqlStringIterator = .{ .body = "", .pos = 0, .quote = quote };
-        const brace_start = function_body_open(content, pos) orelse return empty;
-        const body_start = brace_start + 1;
-        // An unclosed body runs to the end of the file.
-        const bpos = skip_balanced(content, brace_start, '{', '}') orelse content.len;
-        return .{ .body = content[body_start..bpos], .pos = 0, .quote = quote };
+        return .{ .body = function_body(content, start_line), .pos = 0, .quote = quote };
     }
 
     pub fn next(self: *SqlStringIterator) ?[]const u8 {
@@ -2334,6 +2281,25 @@ fn template_calls_worker(literal: []const u8) bool {
 fn line_of(content: []const u8, offset: usize) u32 {
     assert(offset <= content.len);
     return @intCast(1 + std.mem.count(u8, content[0..offset], "\n"));
+}
+
+/// The body of the function whose annotation is on `start_line`
+/// (1-based): from past its `{` (`function_body_open`) to past the `}`
+/// that closes it (`skip_balanced`, which steps over strings and
+/// comments). Empty when there is no body; an unclosed body runs to
+/// the end of the file. Every phase's body is read through here.
+pub fn function_body(content: []const u8, start_line: u32) []const u8 {
+    assert(start_line > 0);
+    var pos: usize = 0;
+    var line: u32 = 1;
+    while (pos < content.len and line < start_line) : (pos += 1) {
+        if (content[pos] == '\n') line += 1;
+    }
+    const brace_start = function_body_open(content, pos) orelse return "";
+    assert(content[brace_start] == '{');
+    const body_end = skip_balanced(content, brace_start, '{', '}') orelse content.len;
+    assert(body_end > brace_start);
+    return content[brace_start + 1 .. body_end];
 }
 
 /// Where the body of the function that follows `start` opens: the

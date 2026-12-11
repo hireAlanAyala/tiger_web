@@ -1125,6 +1125,53 @@ test "status: TypeScript pattern" {
     try std.testing.expect(has_name(&ss, "not_found"));
 }
 
+test "status: a brace in the signature is not the body" {
+    // A worker's completion handler names the result it reads as an
+    // object type. Its body, not that type, holds the statuses.
+    const content =
+        \\// [handle] .charge_payment
+        \\export function handle(ctx: CompletionContext<{ charge: string }>, db: WriteDb): string {
+        \\  if (ctx.worker_failed) {
+        \\    return "failed";
+        \\  }
+        \\  return "ok";
+        \\}
+    ;
+    const ss = extract_statuses_from_handle(content, 1, ts_status_patterns);
+    try std.testing.expectEqual(@as(u8, 2), ss.len);
+    try std.testing.expect(has_name(&ss, "ok"));
+    try std.testing.expect(has_name(&ss, "failed"));
+
+    // The same, the parameters over lines of their own.
+    const content_lines =
+        \\// [handle] .process_image
+        \\export function handle(
+        \\  ctx: CompletionContext<{ thumbnail_url: string; full_url: string }>, db: WriteDb,
+        \\): string {
+        \\  if (ctx.worker_failed) return "failed";
+        \\  return "ok";
+        \\}
+    ;
+    const ss_lines = extract_statuses_from_handle(content_lines, 1, ts_status_patterns);
+    try std.testing.expectEqual(@as(u8, 2), ss_lines.len);
+    try std.testing.expect(has_name(&ss_lines, "failed"));
+
+    // A render: its statuses are read from its body the same way.
+    const render =
+        \\// [render] .charge_payment
+        \\export function render(ctx: RenderContext & { extra: { a: 1 } }): string {
+        \\  switch (ctx.status) {
+        \\    case "failed": return "";
+        \\    case "ok": return "";
+        \\  }
+        \\}
+    ;
+    const rs = extract_statuses_from_body(render, 1, ts_adapter.render_patterns);
+    try std.testing.expectEqual(@as(u8, 2), rs.len);
+    try std.testing.expect(has_name(&rs, "failed"));
+    try std.testing.expect(has_name(&rs, "ok"));
+}
+
 test "status: no body (no brace) still returns ok" {
     const content = "// [handle] .get_product\n";
     const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
