@@ -10,6 +10,7 @@
 import { matchRoute } from "./routing.ts";
 import { writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
+import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
 
 export interface RouteEntry {
   method: string;
@@ -37,7 +38,9 @@ export const methodNames = ["get", "put", "post", "delete"] as const;
 
 /**
  * Run one route on a request. Null when the entry's method or pattern
- * does not match, or when the handler's `route` declines.
+ * does not match, or when the handler's `route` declines. Throws when
+ * `route` returns a promise: a promise is not an answer, and would be
+ * read as one that accepts with no id and no body (synchronous.ts).
  *
  * `path` is the request target, query string included.
  */
@@ -61,7 +64,12 @@ export function runRoute(
       }
     }
   }
-  return routeFn({ method, path, body, params }) || null;
+  const outcome = routeFn({ method, path, body, params });
+  if (thenable(outcome)) {
+    settleIgnored(outcome);
+    throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);
+  }
+  return outcome || null;
 }
 
 const idZero = "0".repeat(32);

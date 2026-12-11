@@ -116,8 +116,9 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 # gates — every gate a commit must pass; records the tree when all pass.
 # The pre-commit hook refuses a commit whose files are not that tree
 # (install: see the top of src/scripts/gates.sh). --docs: tidy only,
-# accepted for a commit of Markdown files only. A failing gate's output
-# is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
+# accepted for a commit of Markdown files only. Either mode first
+# refuses a changed file over tidy's 256 KiB blob limit. A failing
+# gate's output is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
 # check of both projects, tidy, scripts --help), ci -- scan (canonical
 # scan + freshness of generated/),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
@@ -267,6 +268,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
 | `packages/ts/src/prefetch_capture.ts` | What a `prefetch` declares, learned by running it (two round trips): queries matched to their names by identity; promises and anything that is not a query refused |
+| `packages/ts/src/synchronous.ts` | route, prefetch, handle and render are synchronous: the checks the sidecar makes at load (`async`) and at the call (a returned promise) |
 | `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
 | `packages/ts/src/answer.ts` | Encodes what the sidecar answers (route result, declarations, handle answer) and reads the rows of a CALL; asserts the limits the calls checked, refuses a page or answer that does not fit. Limits from the generated vectors |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
@@ -280,7 +282,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
 | `src/framework/connection.zig` | `ConnectionType(IO, request_body_max)` — per-connection state machine (accepting → receiving → ready → sending); its receive buffer is sized by the project's body limit, and it holds a large response buffer while sending one |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser, given the project's `request_body_max` (pure parser, no response encoding — see decisions/always-200.md); the send and large response buffer sizes |
-| `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `run_once_for_ns` (ours) |
+| `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `peer_pid` (the process on the other end of a Unix socket, from the kernel), `run_once_for_ns` (ours) |
 | `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum, and the limits (`sql_max`, `writes_max`, `queries_max`, `declarations_max`, `cell_value_max`, …), each with its reasoning. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the room for rows shrinks as the project's body limit grows; the operation is its wire value |
@@ -307,7 +309,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
 | `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`examples/ecommerce-zig/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker) |
 | `src/framework/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
-| `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart |
+| `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart; `kill_sidecar` kills a sidecar the server gave up on (its process group, or its pid when no supervisor started it) |
 | `src/framework/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
 
 ### Application: the binding (`src/`) and the shop (`examples/ecommerce-zig/`)
@@ -367,6 +369,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/sim_sidecar_native.zig` | Sidecar sim tests: the one operation with a Zig handle — its worker dispatches and writes, held to a sidecar's rules |
 | `src/sim_sidecar_sql_values.zig` | Sidecar sim tests: SQL a sidecar sends that cannot be run as given, values over the row format's limits |
 | `src/sim_sidecar_project.zig` | That project's root: the example's generated names, with one operation (`cancel_order`) given a native handler that dispatches a worker, for the "native worker" tests |
+| `src/annotation_scanner_test.zig` | The annotation scanner's tests, apart from the scanner (`state_machine_test.zig`'s shape): together they passed the 256 KiB blob limit |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 | `src/wal_recovery_test.zig` | What a start does with a log and the database's word about it: lineage, marker, entries set aside (stopped after each step), refusals. Real files, and SQLite for `Wal.open` |

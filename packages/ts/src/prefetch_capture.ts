@@ -9,12 +9,14 @@
 //
 // A prefetch is not `async` and returns no promise. The build refuses
 // the ones it can see (annotation_scanner.zig, "What a sidecar
-// handler's `prefetch` may be"); this refuses the rest, when they run:
-// a promise from a helper, a value that is not one of its queries, a
+// handler's `prefetch` may be"), and the sidecar an `async` one when it
+// loads it (synchronous.ts). This refuses the rest, when they run: a
+// promise from a helper, a value that is not one of its queries, a
 // query it does not return, a query over the server's limits for a
 // statement (answer.ts).
 
 import { statementRefusal, thrownAt } from "./answer.ts";
+import { settleIgnored, thenable } from "./synchronous.ts";
 import { queries_max } from "./protocol_generated.ts";
 
 export interface CapturedQuery {
@@ -52,20 +54,9 @@ class Declared {
 
 type PrefetchFn = (msg: unknown, db: unknown) => unknown;
 
-function thenable(value: unknown): boolean {
-  return value !== null && (typeof value === "object" || typeof value === "function") &&
-    typeof (value as { then?: unknown }).then === "function";
-}
-
 const not_async =
   "A prefetch declares what to read and returns it by name " +
   "(`return { order: db.query(...) }`); it is not async and waits for nothing.";
-
-/// Whether a function was written `async`. A sidecar checks every
-/// prefetch it loads, whether or not it will ever run it.
-export function prefetchIsAsync(prefetch: unknown): boolean {
-  return typeof prefetch === "function" && prefetch.constructor?.name === "AsyncFunction";
-}
 
 /// Run `prefetch` on `msg` and return the queries it declared, named.
 /// `expected` is the build's list for the operation.
@@ -103,9 +94,7 @@ export function capturePrefetch(
     open = false;
   }
   if (thenable(returned)) {
-    // Whatever it resolves to, or rejects with, is not waited for:
-    // only kept from being reported as a rejection nobody handled.
-    try { (returned as Promise<unknown>).then(() => {}, () => {}); } catch { /* not ours */ }
+    settleIgnored(returned);
     throw new PrefetchCaptureError(`prefetch returned a promise. ${not_async}`);
   }
 

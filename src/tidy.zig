@@ -627,10 +627,12 @@ fn tidy_line(file: SourceFile, line: []const u8, line_index: usize, errors: *Err
         if (std.mem.endsWith(u8, file.path, "flags.zig") and
             std.mem.startsWith(u8, string_value, "error: subcommand required")) return;
 
-        // Tiger-web addition: annotation_scanner has Zig + TypeScript
-        // test fixtures embedded as raw multiline strings — input to
-        // the scanner under test, intentionally wide.
-        if (std.mem.endsWith(u8, file.path, "annotation_scanner.zig") and
+        // Tiger-web addition: annotation_scanner's tests (in
+        // annotation_scanner_test.zig since 2026-12-10) have Zig +
+        // TypeScript fixtures embedded as raw multiline strings — input
+        // to the scanner under test, intentionally wide.
+        if ((std.mem.endsWith(u8, file.path, "annotation_scanner.zig") or
+            std.mem.endsWith(u8, file.path, "annotation_scanner_test.zig")) and
             (std.mem.indexOf(u8, string_value, "@import(") != null or
                 std.mem.indexOf(u8, string_value, "sql:") != null or
                 std.mem.indexOf(u8, string_value, "fn prefetch_one") != null)) return;

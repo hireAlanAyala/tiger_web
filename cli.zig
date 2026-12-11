@@ -982,6 +982,10 @@ const package_files = .{
         "node_modules/tigerweb-node/src/prefetch_capture.ts",
         @embedFile("packages/ts/src/prefetch_capture.ts"),
     },
+    .{
+        "node_modules/tigerweb-node/src/synchronous.ts",
+        @embedFile("packages/ts/src/synchronous.ts"),
+    },
     .{ "node_modules/tigerweb-node/src/answer.ts", @embedFile("packages/ts/src/answer.ts") },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{

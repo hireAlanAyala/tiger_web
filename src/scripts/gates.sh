@@ -8,6 +8,8 @@
 #        bash src/scripts/gates.sh --docs   tidy only; accepted for a commit
 #                                      that changes only documentation
 #
+# First, in either mode: no file that differs from HEAD is over tidy's
+# blob limit (256 KiB; tidy itself sees only committed history).
 # The gates, in order (each a `./zig/zig` command):
 #   build ci -- smoke     CI's smoke job: fmt --check, check (the shop),
 #                         check (the TypeScript example's project), tidy,
@@ -82,6 +84,28 @@ rm -f "$state/passed"
 gates_index=$(mktemp)
 trap 'rm -f "$gates_index"' EXIT
 index_of_worktree "$gates_index"
+
+# No file over tidy's blob limit (src/tidy.zig, "tidy no large blobs":
+# 256 KiB). Tidy reads committed history only, so a file that grows
+# past the limit in the working tree passes the gates, is committed,
+# and fails every run from then on, when history already holds it:
+# sim_sidecar.zig on 2026-12-09, annotation_scanner.zig on 2026-12-10.
+# Checked here, in either mode, on every file that differs from HEAD
+# as the gates' index sees it (modified, staged or new).
+blob_size_max=262144
+oversized=0
+while IFS= read -r -d '' path; do
+    size=$(GIT_INDEX_FILE=$gates_index git cat-file -s ":$path")
+    if [ "$size" -gt $blob_size_max ]; then
+        echo "$path: $size bytes, over tidy's limit of $blob_size_max (src/tidy.zig)"
+        oversized=1
+    fi
+done < <(GIT_INDEX_FILE=$gates_index git diff --cached --name-only --diff-filter=d -z HEAD)
+if [ $oversized -ne 0 ]; then
+    echo "a file is over the blob limit: nothing recorded, a commit will be refused"
+    exit 1
+fi
+
 failed=0
 for gate in "${gates[@]}"; do
     name=$(echo "$gate" | tr ' /=-' '____')

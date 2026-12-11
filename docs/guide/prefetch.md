@@ -14,6 +14,14 @@ database: it **declares** queries, and the server runs them. The rows
 are there when `handle` and `render` run, under the names `prefetch`
 gave them.
 
+All four are plain functions, not `async`: each is called and its
+answer taken the moment it returns. A promise is not an answer, and
+what an `async` handle did after its first `await` would happen after
+the request was answered, its writes lost. So the build refuses an
+`async` route, prefetch, handle or render, and one that returns a
+promise anyway fails its request. Work that waits, such as a call to
+another service, belongs in a [worker](workers.md).
+
 ```ts
 // [prefetch] .transfer_inventory
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {

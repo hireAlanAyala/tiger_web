@@ -160,6 +160,22 @@ const modules: Record<string, any> = {
       return declared;
     },
   },
+  // Phases that return a promise without being written `async`: the
+  // build and the load see only the keyword. The handle writes after
+  // its first wait, when the request has been answered.
+  handle_promise: {
+    handle: (_ctx: any, db: any) => Promise.resolve().then(() => {
+      db.execute(insert, id, "late");
+      return "ok";
+    }),
+    render: () => "page",
+  },
+  render_promise: { handle: () => "ok", render: () => Promise.resolve("page") },
+  route_promise: {
+    route: () => Promise.resolve({ id, body: {} }),
+    handle: () => "ok",
+    render: () => "page",
+  },
 };
 
 const OperationValues: Record<string, number> = {};
@@ -180,6 +196,7 @@ const registry: SidecarRegistry = {
       query_params: [],
     },
     { method: "post", pattern: "/queries", operation: "prefetch_queries_over", query_params: [] },
+    { method: "post", pattern: "/promise", operation: "route_promise", query_params: [] },
   ],
   prefetchKeyMap: {
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
@@ -500,6 +517,51 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const queries = failure(await call("route_prefetch", routePrefetchArgs("/queries")));
   check(`the ${queries_max + 1}th query fails the request`,
     queries.includes(`more than ${queries_max} queries declared`), queries);
+}
+
+// --- route, prefetch, handle and render are synchronous. A promise one
+// returns is refused: the request fails, as if the function had thrown,
+// and nothing it wrote is sent.
+{
+  const notAsync = "it is not async and waits for nothing";
+  const handled = failure(await handle("handle_promise"));
+  check("a handle that returns a promise fails the request",
+    handled.includes(`[handle] .handle_promise: handle returned a promise; ${notAsync}`),
+    handled);
+  const rendered = failure(await handle("render_promise"));
+  check("a render that returns a promise fails the request",
+    rendered.includes(`[render] .render_promise: render returned a promise; ${notAsync}`),
+    rendered);
+  const routedTwo = failure(await call("route_prefetch", routePrefetchArgs("/promise")));
+  check("two trips: a route that returns a promise fails the request",
+    routedTwo.includes(`[route] .route_promise: route returned a promise; ${notAsync}`),
+    routedTwo);
+  const routedOne = failure(
+    await call("handle_render", handleRenderRoutedArgs("route_promise", "/promise")));
+  check("one trip: a route that returns a promise fails the request",
+    routedOne.includes(`[route] .route_promise: route returned a promise; ${notAsync}`),
+    routedOne);
+  // The late write lands after the answer, in nothing that is sent:
+  // the next request's handle starts with no writes.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const after = await handle("db_writes_at_limit");
+  check("a late write is not sent with the next request", writeCount(after) === writes_max,
+    `count ${writeCount(after)}`);
+}
+
+// A function written `async` is refused when the sidecar loads it,
+// before it serves a request.
+for (const phase of ["route", "prefetch", "handle", "render"]) {
+  let refused = "";
+  try {
+    createSidecar(`${shmName}-never`, "", {
+      ...registry, modules: { load_async: { [phase]: async () => ({}) } },
+    });
+  } catch (e: any) {
+    refused = String(e?.message ?? e);
+  }
+  check(`an async ${phase} is refused at load`,
+    refused.startsWith(`load_async: ${phase} must not be async.`), refused);
 }
 
 unlinkSync(shmFile);

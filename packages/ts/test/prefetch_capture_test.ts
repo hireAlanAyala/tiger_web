@@ -6,9 +6,10 @@
 // Run: npx tsx packages/ts/test/prefetch_capture_test.ts
 
 import {
-  capturePrefetch, capture_queries_max, prefetchIsAsync, PrefetchCaptureError,
+  capturePrefetch, capture_queries_max, PrefetchCaptureError,
   type PrefetchCapture, type PrefetchKeyInfo,
 } from "../src/prefetch_capture.ts";
+import { isAsyncFunction } from "../src/synchronous.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -87,9 +88,9 @@ const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target
 
 // --- Not async, by any road.
 {
-  check("an async prefetch is known as one", prefetchIsAsync(async () => ({})) === true);
-  check("a plain one is not", prefetchIsAsync(() => ({})) === false);
-  check("nor is no prefetch", prefetchIsAsync(undefined) === false);
+  check("an async prefetch is known as one", isAsyncFunction(async () => ({})) === true);
+  check("a plain one is not", isAsyncFunction(() => ({})) === false);
+  check("nor is no prefetch", isAsyncFunction(undefined) === false);
 
   const direct = refusal(async (_m: any, db: any) => ({ a: db.query("S") }), one);
   check("an async prefetch is refused when run", direct.includes("returned a promise"), direct);

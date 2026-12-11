@@ -28,7 +28,10 @@ import {
   type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
-import { capturePrefetch, prefetchIsAsync, type PrefetchCapture } from "./prefetch_capture.ts";
+import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.ts";
+import {
+  isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
+} from "./synchronous.ts";
 import { readRowSet, writeParams } from "./serde.ts";
 import {
   handleAnswerEncode, prefetchedRead, routeAnswerEncode, routeBodyCheck, route_body_max,
@@ -96,15 +99,22 @@ if (!Number.isInteger(bodyMax) || bodyMax < 1 || bodyMax > route_body_max) {
   throw new Error(`bodyMax ${bodyMax}: it is a number of bytes from 1 to ${route_body_max}`);
 }
 
-// A prefetch declares; it does not wait. The build refuses an `async`
-// one; a sidecar handed handlers by any other road refuses it here,
-// before it serves a request.
+// route, prefetch, handle and render are synchronous (synchronous.ts).
+// The build refuses an `async` one; a sidecar handed handlers by any
+// other road refuses it here, before it serves a request.
+const asyncRefusals: Record<(typeof synchronousPhases)[number], string> = {
+  route: "It reads the request and returns the id and body at once.",
+  prefetch: "It declares what to read and returns it by name " +
+    "(`return { order: db.query(...) }`); the server reads it.",
+  handle: "Its writes and status are taken when it returns: what it does after an " +
+    "`await` is lost. Work that waits belongs in a worker.",
+  render: "The page is what it returns, when it returns.",
+};
 for (const [operation, mod] of Object.entries(modules)) {
-  if (prefetchIsAsync(mod?.prefetch)) {
-    throw new Error(
-      `${operation}: prefetch must not be async. It declares what to read and returns ` +
-      "it by name (`return { order: db.query(...) }`); the server reads it.",
-    );
+  for (const phase of synchronousPhases) {
+    if (isAsyncFunction(mod?.[phase])) {
+      throw new Error(`${operation}: ${phase} must not be async. ${asyncRefusals[phase]}`);
+    }
   }
 }
 
@@ -625,6 +635,12 @@ function handleRender(
     } catch (e: any) {
       throw phaseError("handle", opName, e);
     }
+    // Not "ok": the request fails as if handle had thrown, and nothing
+    // it wrote is sent.
+    if (thenable(r)) {
+      settleIgnored(r);
+      throw phaseError("handle", opName, `handle returned a promise; ${notAsync}`);
+    }
     if (typeof r === "string") status = r || "ok";
     else if (r && typeof r === "object") {
       status = (r as any).status || "ok";
@@ -641,11 +657,17 @@ function handleRender(
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.status = status;
     rc.body = body; rc.prefetched = prefetched;
+    let page: unknown;
     try {
-      html = mod.render(rc) || "";
+      page = mod.render(rc);
     } catch (e: any) {
       throw phaseError("render", opName, e);
     }
+    if (thenable(page)) {
+      settleIgnored(page);
+      throw phaseError("render", opName, `render returned a promise; ${notAsync}`);
+    }
+    html = (page as string) || "";
   }
   const t3 = _budgetProfileEnabled ? performance.now() : 0;
 

@@ -1,8 +1,9 @@
 # Workers: work that waits
 
 A handler answers a request from what is already in the database. It
-cannot wait for anything: no `await`, no call to another service. A
-worker is where that work goes. The handler asks for it, the request is
+cannot wait for anything: no `await`, no call to another service (the
+build refuses an `async` route, prefetch, handle or render). A worker
+is where that work goes. The handler asks for it, the request is
 answered, and the worker runs afterwards.
 
 Charging a card, sending an email and resizing an image are the usual
