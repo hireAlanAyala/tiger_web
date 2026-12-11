@@ -26,6 +26,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
+const stdx = @import("stdx");
 
 const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
@@ -1466,6 +1467,388 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     const after = try dev.request_with_cookie(.GET, "/login", null, out_cookie);
     try std.testing.expect(std.mem.indexOf(u8, after.response.body, "<div>Login</div>") != null);
 }
+
+test "example shop: an open order page is sent again when its order is written" {
+    // The example's live page (examples/ecommerce-ts/handlers/get_order.ts)
+    // through the real server and the real sidecar, opened over a socket
+    // as Datastar opens it: a write by a worker's completion and by a
+    // request is sent on the open stream; a write to a table the page
+    // did not read sends nothing; a visitor's places are bounded, and a
+    // place is given back when its client goes.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold_example(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    const product_id = "000000000000000000000000000000a1";
+    const order_id = "000000000000000000000000000000b2";
+    const created = try dev.request(
+        .POST,
+        "/products",
+        "{\"id\":\"" ++ product_id ++ "\",\"name\":\"Widget\",\"price_cents\":250,\"inventory\":5}",
+    );
+    try created.expect_ok();
+
+    // The page's `data-init` asks for the page itself, with the signals
+    // Datastar adds to a GET (none here).
+    const order_path = "/orders/" ++ order_id;
+    const stream_path = order_path ++ "?datastar=%7B%7D";
+    const page = try LiveStream.open(&dev, stream_path, null);
+    defer page.close();
+    // A new visitor: the stream's headers name it.
+    const cookie = page.set_cookie orelse return error.TestUnexpectedResult;
+    const first = try page.page_next();
+    try std.testing.expect(std.mem.indexOf(u8, first, "Order not found") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        first,
+        "data-init=\"@get('" ++ order_path ++ "')\"",
+    ) != null);
+
+    // A worker's completion: the order is placed (one write to the
+    // table the page read) and charged afterwards (charge_payment's
+    // handler, another). Events come until the page shows the charge;
+    // the two writes may come as one event.
+    const ordered = try dev.request(
+        .POST,
+        "/orders",
+        "{\"id\":\"" ++ order_id ++ "\",\"items\":[{\"product_id\":\"" ++ product_id ++
+            "\",\"quantity\":2}]}",
+    );
+    try ordered.expect_ok();
+    const paid = "payment: paid (ch_" ++ order_id[0..12] ++ ")";
+    for (0..3) |_| {
+        const event = try page.page_next();
+        if (std.mem.indexOf(u8, event, paid) != null) break;
+        try std.testing.expect(std.mem.indexOf(u8, event, "payment: charging") != null);
+    } else return error.StreamNeverShowedThePayment;
+
+    // A request's write.
+    const completed = try dev.request(
+        .POST,
+        order_path ++ "/complete",
+        "{\"result\":\"confirmed\"}",
+    );
+    try completed.expect_ok();
+    const confirmed = try page.page_next();
+    try std.testing.expect(std.mem.indexOf(u8, confirmed, "confirmed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, confirmed, paid) != null);
+
+    // A write to a table the page did not read: nothing, not even an
+    // equal page (unchanged pages are not sent, but no render is due).
+    const other = try dev.request(
+        .POST,
+        "/products",
+        "{\"id\":\"000000000000000000000000000000a3\",\"name\":\"Gadget\",\"price_cents\":100," ++
+            "\"inventory\":1}",
+    );
+    try other.expect_ok();
+    try page.expect_quiet(stream_quiet_ms);
+
+    // The visitor's other places: three more streams, and the next is
+    // refused with no page, told when to ask again, and ended without
+    // the terminating chunk so that the browser does ask again.
+    var streams: [stream_places_per_visitor - 1]*LiveStream = undefined;
+    for (&streams) |*stream| {
+        stream.* = try LiveStream.open(&dev, stream_path, cookie);
+        try std.testing.expect(stream.*.set_cookie == null);
+        const opened = try stream.*.page_next();
+        try std.testing.expect(std.mem.indexOf(u8, opened, "confirmed") != null);
+    }
+    defer {
+        for (streams[0 .. streams.len - 1]) |stream| stream.close();
+    }
+
+    const refused = try LiveStream.open(&dev, stream_path, cookie);
+    defer refused.close();
+
+    const retry_ms = try refused.retry_next();
+    try std.testing.expect(retry_ms >= stream_retry_first_min_ms);
+    try std.testing.expect(retry_ms <= stream_retry_first_max_ms);
+    try std.testing.expectEqual(@as(?[]const u8, null), try refused.event_next(stream_wait_ms));
+    try std.testing.expect(!refused.terminated);
+
+    // A client that goes gives its place back: the next request is a
+    // stream, once the server has seen the close.
+    streams[streams.len - 1].close();
+    const deadline_ms = std.time.milliTimestamp() + stream_wait_ms;
+    const reopened = for (0..stream_wait_ms) |_| {
+        const stream = try LiveStream.open(&dev, stream_path, cookie);
+        const event = (try stream.event_next(stream_wait_ms)) orelse {
+            stream.close();
+            return error.StreamEndedWithNoEvent;
+        };
+        if (std.mem.startsWith(u8, event, patch_event_head)) break stream;
+        // Refused: the close was not seen yet.
+        try std.testing.expect(std.mem.startsWith(u8, event, "retry: "));
+        stream.close();
+        if (std.time.milliTimestamp() > deadline_ms) return error.StreamPlaceNeverFreed;
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else unreachable;
+    defer reopened.close();
+
+    // A write to the table the page read that leaves the page as it
+    // was (another order, and its charge): rendered again, equal to the
+    // last page sent, and not sent.
+    const second = try dev.request(
+        .POST,
+        "/orders",
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[{\"product_id\":\"" ++
+            product_id ++ "\",\"quantity\":1}]}",
+    );
+    try second.expect_ok();
+    try page.expect_quiet(stream_quiet_ms);
+    // Watched meanwhile: only what has arrived is read.
+    try reopened.expect_quiet(0);
+}
+
+/// A stream of the server's (`docs/plans/live-updates.md`), opened over
+/// a socket as Datastar opens one: a GET over HTTP/1.1 with
+/// `Datastar-Request: true`. Read as it arrives: the headers, then the
+/// chunks of the body, decoded, then the body's SSE events. Every wait
+/// has a deadline.
+const LiveStream = struct {
+    socket: std.net.Stream,
+    /// The `tiger_id` the stream's headers set, if they set one.
+    set_cookie: ?[]const u8,
+    /// The bytes received, headers first; `chunks_pos` is the first not
+    /// decoded yet.
+    received: [received_max]u8,
+    received_len: usize,
+    chunks_pos: usize,
+    /// The body, decoded from its chunks; `events_pos` is where the
+    /// next event begins.
+    body: [received_max]u8,
+    body_len: usize,
+    events_pos: usize,
+    /// The terminating chunk was received: the stream finished, as a
+    /// stream the server ends never does.
+    terminated: bool,
+    /// The server closed the connection.
+    closed: bool,
+
+    const received_max = 256 * 1024;
+
+    fn open(dev: *const ProjectServer, path: []const u8, cookie: ?[]const u8) !*LiveStream {
+        const stream = try dev.shell.arena.allocator().create(LiveStream);
+        stream.* = .{
+            .socket = try std.net.tcpConnectToAddress(
+                std.net.Address.initIp4(.{ 127, 0, 0, 1 }, dev.port),
+            ),
+            .set_cookie = null,
+            .received = undefined,
+            .received_len = 0,
+            .chunks_pos = 0,
+            .body = undefined,
+            .body_len = 0,
+            .events_pos = 0,
+            .terminated = false,
+            .closed = false,
+        };
+        errdefer stream.socket.close();
+
+        const cookie_line = if (cookie) |value|
+            try dev.shell.fmt("Cookie: tiger_id={s}\r\n", .{value})
+        else
+            "";
+        try stream.socket.writeAll(try dev.shell.fmt(
+            "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n" ++
+                "Datastar-Request: true\r\n{s}\r\n",
+            .{ path, cookie_line },
+        ));
+        try stream.headers_read(dev.shell);
+        return stream;
+    }
+
+    fn close(stream: *LiveStream) void {
+        stream.socket.close();
+    }
+
+    /// The headers of a stream, and of its refusal: no length, chunked,
+    /// never buffered by a proxy.
+    fn headers_read(stream: *LiveStream, shell: *Shell) !void {
+        const deadline_ms = std.time.milliTimestamp() + stream_wait_ms;
+        const end = for (0..received_max) |_| {
+            if (std.mem.indexOf(u8, stream.received[0..stream.received_len], "\r\n\r\n")) |end| {
+                break end;
+            }
+            if (!try stream.fill(deadline_ms)) return error.StreamClosedInItsHeaders;
+        } else unreachable;
+        var lines = std.mem.splitSequence(u8, stream.received[0..end], "\r\n");
+        try std.testing.expectEqualStrings("HTTP/1.1 200 OK", lines.next().?);
+        var chunked = false;
+        var event_stream = false;
+        var unbuffered = false;
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HeaderInvalid;
+            const name = line[0..colon];
+            const value = std.mem.trim(u8, line[colon + 1 ..], " ");
+            if (std.ascii.eqlIgnoreCase(name, "content-length")) return error.StreamHasLength;
+            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                chunked = std.mem.eql(u8, value, "chunked");
+            }
+            if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+                event_stream = std.mem.eql(u8, value, "text/event-stream");
+            }
+            if (std.ascii.eqlIgnoreCase(name, "x-accel-buffering")) {
+                unbuffered = std.mem.eql(u8, value, "no");
+            }
+            if (std.ascii.eqlIgnoreCase(name, "set-cookie")) {
+                const prefix = "tiger_id=";
+                assert(std.mem.startsWith(u8, value, prefix));
+                const value_end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+                stream.set_cookie = try shell.arena.allocator().dupe(
+                    u8,
+                    value[prefix.len..value_end],
+                );
+            }
+        }
+        try std.testing.expect(chunked);
+        try std.testing.expect(event_stream);
+        try std.testing.expect(unbuffered);
+        stream.chunks_pos = end + "\r\n\r\n".len;
+    }
+
+    /// The next event that is a page (`datastar-patch-elements`), within
+    /// `stream_wait_ms`.
+    fn page_next(stream: *LiveStream) ![]const u8 {
+        const event = try stream.event_next(stream_wait_ms) orelse return error.StreamEnded;
+        if (!std.mem.startsWith(u8, event, patch_event_head)) {
+            std.debug.print("\nnot a page: \"{s}\"\n", .{event});
+            return error.StreamEventNotAPage;
+        }
+        return event;
+    }
+
+    /// The retry a refused stream is told, its one event.
+    fn retry_next(stream: *LiveStream) !u32 {
+        const event = try stream.event_next(stream_wait_ms) orelse return error.StreamEnded;
+        const prefix = "retry: ";
+        if (!std.mem.startsWith(u8, event, prefix)) {
+            std.debug.print("\nnot a retry: \"{s}\"\n", .{event});
+            return error.StreamEventNotARetry;
+        }
+        return std.fmt.parseInt(u32, event[prefix.len..], 10);
+    }
+
+    /// The next event, without the blank line that ends it, or null when
+    /// the server ended the stream first. A heartbeat (an SSE comment)
+    /// is not an event. Within `wait_ms`.
+    fn event_next(stream: *LiveStream, wait_ms: u32) !?[]const u8 {
+        const deadline_ms = std.time.milliTimestamp() + wait_ms;
+        for (0..received_max) |_| {
+            try stream.chunks_decode();
+            const rest = stream.body[stream.events_pos..stream.body_len];
+            if (std.mem.indexOf(u8, rest, "\n\n")) |end| {
+                stream.events_pos += end + 2;
+                if (rest[0] == ':') continue;
+                return rest[0..end];
+            }
+            if (stream.closed) {
+                // An event cut in half is not one.
+                try std.testing.expectEqual(@as(usize, 0), rest.len);
+                return null;
+            }
+            if (!try stream.fill(deadline_ms)) stream.closed = true;
+        }
+        unreachable;
+    }
+
+    /// Nothing arrives for `wait_ms`: no event, no heartbeat, no close.
+    fn expect_quiet(stream: *LiveStream, wait_ms: u32) !void {
+        try stream.chunks_decode();
+        try std.testing.expectEqual(stream.body_len, stream.events_pos);
+        if (stream.fill(std.time.milliTimestamp() + wait_ms)) |connected| {
+            try stream.chunks_decode();
+            std.debug.print("\nsent when nothing was due (still open: {}): \"{s}\"\n", .{
+                connected,
+                stream.body[stream.events_pos..stream.body_len],
+            });
+            return error.StreamNotQuiet;
+        } else |err| switch (err) {
+            error.StreamTimeout => {},
+            else => return err,
+        }
+    }
+
+    /// Read what has arrived, waiting until `deadline_ms`; false when
+    /// the server closed the connection.
+    fn fill(stream: *LiveStream, deadline_ms: i64) !bool {
+        // At the deadline, what has arrived is still read.
+        const wait_ms = @max(0, deadline_ms - std.time.milliTimestamp());
+        var fds = [_]std.posix.pollfd{.{
+            .fd = stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = try std.posix.poll(&fds, @intCast(wait_ms));
+        if (ready == 0) return error.StreamTimeout;
+        if (stream.received_len == received_max) return error.StreamOverflow;
+        const count = std.posix.read(
+            stream.socket.handle,
+            stream.received[stream.received_len..],
+        ) catch |err| switch (err) {
+            // The server ended the connection with data unread on its
+            // side (the request's): a close all the same.
+            error.ConnectionResetByPeer => return false,
+            else => return err,
+        };
+        stream.received_len += count;
+        return count > 0;
+    }
+
+    /// Decode the whole chunks received into the body: a size line in
+    /// hex, the bytes, CR LF. A chunk of size zero ends the body.
+    fn chunks_decode(stream: *LiveStream) !void {
+        for (0..received_max) |_| {
+            const rest = stream.received[stream.chunks_pos..stream.received_len];
+            const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse return;
+            const size = try std.fmt.parseInt(usize, rest[0..line_end], 16);
+            const data_start = line_end + 2;
+            if (rest.len < data_start + size + 2) return;
+            try std.testing.expectEqualStrings("\r\n", rest[data_start + size ..][0..2]);
+            try std.testing.expect(!stream.terminated);
+            if (size == 0) {
+                stream.terminated = true;
+            } else {
+                if (stream.body_len + size > received_max) return error.StreamOverflow;
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    stream.body[stream.body_len..][0..size],
+                    rest[data_start..][0..size],
+                );
+                stream.body_len += size;
+            }
+            stream.chunks_pos += data_start + size + 2;
+        }
+        unreachable;
+    }
+};
+
+/// How long an event the test expects is waited for: a re-render is due
+/// at once, and sent within the 500 ms one stream waits between two
+/// (`live_render_gap_ms` in `src/framework/constants.zig`).
+const stream_wait_ms = 10_000;
+/// How long a stream is watched for nothing: four times that gap.
+const stream_quiet_ms = 2_000;
+/// The places one visitor may hold (`live_streams_per_visitor_max`).
+const stream_places_per_visitor = 4;
+/// The retry the first refusal in 5 s is told: 5 s
+/// (`live_retry_min_ms`), moved up to 20% either way
+/// (`live_spread_percent`).
+const stream_retry_first_min_ms = 4_000;
+const stream_retry_first_max_ms = 6_000;
+/// The first line of a page's event (`src/framework/sse.zig`).
+const patch_event_head = "event: datastar-patch-elements\n";
 
 /// A `tiger_id` cookie's value: `<visitor>.<user>.<signature>`, each
 /// id 32 hex digits.

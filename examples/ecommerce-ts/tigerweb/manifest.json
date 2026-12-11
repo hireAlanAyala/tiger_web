@@ -39,7 +39,7 @@
     { "phase": "prefetch", "operation": "get_collection", "file": "handlers/get_collection.ts", "runtime": "sidecar", "has_body": true, "queries": [{ "params": [{ "source": "id" }] }], "keys": [{ "key": "collection", "mode": "query" }] },
     { "phase": "execute", "operation": "get_collection", "file": "handlers/get_collection.ts", "runtime": "sidecar", "has_body": true, "statuses": ["not_found", "ok"] },
     { "phase": "render", "operation": "get_collection", "file": "handlers/get_collection.ts", "runtime": "sidecar", "has_body": true },
-    { "phase": "translate", "operation": "get_order", "file": "handlers/get_order.ts", "runtime": "sidecar", "has_body": true, "route_match": { "method": "get", "pattern": "/orders/:id" }, "live": false },
+    { "phase": "translate", "operation": "get_order", "file": "handlers/get_order.ts", "runtime": "sidecar", "has_body": true, "route_match": { "method": "get", "pattern": "/orders/:id" }, "live": true },
     { "phase": "prefetch", "operation": "get_order", "file": "handlers/get_order.ts", "runtime": "sidecar", "has_body": true, "queries": [{ "params": [{ "source": "id" }] }], "keys": [{ "key": "order", "mode": "query" }] },
     { "phase": "execute", "operation": "get_order", "file": "handlers/get_order.ts", "runtime": "sidecar", "has_body": true, "statuses": ["not_found", "ok"] },
     { "phase": "render", "operation": "get_order", "file": "handlers/get_order.ts", "runtime": "sidecar", "has_body": true },

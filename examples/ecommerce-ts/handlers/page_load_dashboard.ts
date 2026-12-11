@@ -67,7 +67,7 @@ ${collections.length === 0 ? '<div class="card">No collections</div>' :
 <h2>Orders</h2>
 ${orders.length === 0 ? '<div class="card">No orders</div>' :
   orders.map((o: any) =>
-    `<div class="card">Order <strong>${o.id.slice(0, 8)}...</strong> &mdash; ${o.status} &mdash; ${price(o.total_cents)} &mdash; ${o.items_len} items</div>`
+    `<div class="card">Order <a href="/orders/${o.id}"><strong>${o.id.slice(0, 8)}...</strong></a> &mdash; ${o.status} &mdash; ${price(o.total_cents)} &mdash; ${o.items_len} items</div>`
   ).join("\n")}
 </section>
 </div>

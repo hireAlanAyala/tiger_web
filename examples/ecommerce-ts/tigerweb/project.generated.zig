@@ -501,7 +501,7 @@ pub const live_operations = [31]bool{
     false, // .remove_collection_member
     false, // .transfer_inventory
     false, // .create_order
-    false, // .get_order
+    true, // .get_order
     false, // .list_orders
     false, // .complete_order
     false, // .cancel_order

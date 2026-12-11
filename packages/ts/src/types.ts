@@ -203,7 +203,13 @@ export interface WriteDb {
   execute(sql: string, ...params: unknown[]): void;
 }
 
-/** Render context — status + prefetched data for producing HTML. */
+/** Render context — status + prefetched data for producing HTML.
+ *
+ *  A live operation (`// live` under its route's `// match GET`) is
+ *  rendered again, all four phases, whenever a table its queries read
+ *  is written: for the same browser (`visitor`, `user`) and with a new
+ *  `now`. The page is sent only when it differs from the last one sent,
+ *  so a render that prints `now` is sent at every such write. */
 export interface RenderContext<P = any> {
   operation: string;
   id: string;

@@ -1266,6 +1266,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         ) ?T {
             const stmt = self.prepare_and_bind(sql_str, args);
             defer self.run_end();
+            // Stopped at its row: reset as the call ends, or its read
+            // transaction stays open (`query_raw`). The row is copied
+            // out by then.
+            defer _ = c.sqlite3_reset(stmt);
 
             assert(c.sqlite3_stmt_readonly(stmt) != 0);
 
@@ -1384,7 +1388,14 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 self.raw_cache_put(slot, stmt, sets);
                 break :blk stmt;
             };
-            // Don't finalize — cached for reuse.
+            // Don't finalize — cached for reuse. Reset as the call ends,
+            // whatever it returns: a statement stopped at a row (`.query`
+            // takes one, a failure stops anywhere) holds its read
+            // transaction open until reset, and with it the connection's
+            // snapshot: `PRAGMA data_version` then never changes, so a
+            // commit from outside is never seen (`changes_check`), and no
+            // checkpoint passes it. The rows are copied out by then.
+            defer _ = c.sqlite3_reset(real_stmt);
 
             // Belt-and-suspenders: scanner validates SELECT at build time,
             // runtime validates here. Catches sidecar bugs.
@@ -3704,4 +3715,63 @@ test "commits: data_version marks every table when another connection commits" {
     // Once.
     s.changes_check();
     try std.testing.expectEqual(counter + 2, s.commits.counter);
+}
+
+test "commits: data_version sees another connection's commit after a query of one row" {
+    // A query that stops at its first row, the sidecar's (`query_raw`,
+    // `.query`) and a native handler's (`query`), and one that fails
+    // between rows (a value over its limit), each followed by another
+    // connection's commit: every table is marked. A statement left at a
+    // row kept its snapshot, and with it the old data_version, until
+    // its next run: a stream was not sent a write from outside.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&file_buf, "{s}/snapshots.db", .{dir_path});
+
+    var s = try SqliteStorageType(null).init(path);
+    defer s.deinit();
+
+    s.script_execute(
+        \\CREATE TABLE a (x INTEGER, v TEXT);
+        \\INSERT INTO a VALUES (1, 'short'), (2, 'short'), (3, printf('%.*c', 70000, 'v'));
+    );
+    s.changes_check();
+
+    var other: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &other));
+    defer _ = c.sqlite3_close(other.?);
+
+    const Row = struct { x: i64 };
+    var out_buf: [1024]u8 = undefined;
+    for (0..3) |run| {
+        switch (run) {
+            0 => try std.testing.expect(
+                s.query_raw("SELECT x FROM a ORDER BY x;", &.{}, 0, .query, &out_buf) != null,
+            ),
+            1 => try std.testing.expect(s.query(Row, "SELECT x FROM a ORDER BY x;", .{}) != null),
+            // The third row's value is over `protocol.cell_value_max`.
+            2 => try std.testing.expect(
+                s.query_raw("SELECT v FROM a ORDER BY x;", &.{}, 0, .query_all, &out_buf) == null,
+            ),
+            else => unreachable,
+        }
+        // No statement of the connection is left mid-run.
+        var stmt = c.sqlite3_next_stmt(s.db, null);
+        while (stmt) |running| : (stmt = c.sqlite3_next_stmt(s.db, running)) {
+            try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_stmt_busy(running));
+        }
+
+        const counter = s.commits.counter;
+        try std.testing.expectEqual(
+            c.SQLITE_OK,
+            c.sqlite3_exec(other.?, "UPDATE a SET x = x + 10;", null, null, null),
+        );
+        s.changes_check();
+        try std.testing.expectEqual(counter + 1, s.commits.counter);
+        try std.testing.expectEqual(counter + 1, s.commits.written_at[0]);
+    }
 }
