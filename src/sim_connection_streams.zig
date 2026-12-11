@@ -1,5 +1,5 @@
 //! The connection's side of a stream of live updates
-//! (`docs/plans/live-updates.md`): `.streaming`, its chunked events and
+//! (`docs/internal/decision-live-updates.md`): `.streaming`, its chunked events and
 //! heartbeats, the receive it keeps armed, its end from either side,
 //! and a refusal. Driven directly with `SimIO`, with no server: the
 //! server calls the functions these tests call (`stream_open`,

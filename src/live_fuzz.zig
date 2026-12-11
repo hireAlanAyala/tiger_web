@@ -1,5 +1,5 @@
 //! Live streams fuzzer: the streams' bookkeeping (`framework/live.zig`)
-//! against a model of its rules (`docs/plans/live-updates.md`), written
+//! against a model of its rules (`docs/internal/decision-live-updates.md`), written
 //! the plain way.
 //!
 //! The model keeps time as absolute ticks in 64 bits: when each stream
@@ -20,7 +20,9 @@
 //! every step the machine's state must be the model's. Checked besides:
 //!
 //! - Places: a request is refused exactly when the caps are full, and
-//!   its retry is within what the refusals of the window allow.
+//!   its retry is within what the refusals of the window allow. A
+//!   request whose first render ended without a page is told the retry
+//!   of one refusal more (`retry_now`), and no refusal is counted.
 //! - `next`: one re-render in flight at most; the stream named may be
 //!   re-rendered now (due, not sending, past its gap or backoff, and
 //!   overdue while a connection waits); one is named whenever one may
@@ -132,12 +134,15 @@ const Model = struct {
 
     /// The retry's bounds for the refusals in the window, as the model
     /// counts them: those surely counted, at most 5 s old, and those
-    /// that may be, under 5.5 s old (one bucket more).
-    fn retry_bounds(model: *const Model, now: u64) struct { min: u32, max: u32 } {
+    /// that may be, under 5.5 s old (one bucket more); and `uncounted`
+    /// more, now: the request told to ask again after its first page
+    /// was not given (`Streams.retry_now`) is reckoned as one.
+    fn retry_bounds(model: *const Model, now: u64, uncounted: u32) struct { min: u32, max: u32 } {
+        assert(uncounted <= 1);
         const window = constants.live_refusal_window_ms / constants.tick_ms;
         const bucket = constants.live_refusal_bucket_ticks;
-        var surely: u32 = 0;
-        var maybe: u32 = 0;
+        var surely: u32 = uncounted;
+        var maybe: u32 = uncounted;
         const held = @min(model.refusals_count, refusal_ring_size);
         for (model.refusals[0..held]) |at| {
             if (now - at <= window) surely += 1;
@@ -161,6 +166,7 @@ const Stats = struct {
     floods: u64 = 0,
     closed_rendering: u64 = 0,
     first_failed: u64 = 0,
+    first_retries: u64 = 0,
     sent: u64 = 0,
     unchanged: u64 = 0,
     failed: u64 = 0,
@@ -219,14 +225,15 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     }
     log.info("live fuzz: steps={d} opens={d} refused_visitor={d} refused_all={d} " ++
         "sent={d} unchanged={d} failed={d} capped={d} rerenders={d} overdue={d} " ++
-        "fairness={d} closed_rendering={d} first_failed={d} heartbeats={d} expired={d} " ++
-        "sessions={d} quiet={d} floods={d}", .{
+        "fairness={d} closed_rendering={d} first_failed={d} first_retries={d} heartbeats={d} " ++
+        "expired={d} sessions={d} quiet={d} floods={d}", .{
         stats.steps,             stats.opens,           stats.refused_visitor,
         stats.refused_all,       stats.sent,            stats.unchanged,
         stats.failed,            stats.backoff_capped,  stats.rerenders,
         stats.rerenders_overdue, stats.fairness_checks, stats.closed_rendering,
-        stats.first_failed,      stats.heartbeats,      stats.expired,
-        stats.sessions,          stats.quiet,           stats.floods,
+        stats.first_failed,      stats.first_retries,   stats.heartbeats,
+        stats.expired,           stats.sessions,        stats.quiet,
+        stats.floods,
     });
     if (events_max >= 10_000) {
         // The steps reached what they are for.
@@ -241,6 +248,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.fairness_checks > 0);
         assert(stats.closed_rendering > 0);
         assert(stats.first_failed > 0);
+        assert(stats.first_retries > 0);
         assert(stats.heartbeats > 0);
         assert(stats.expired > 0);
         assert(stats.sessions > 0);
@@ -431,7 +439,7 @@ const Harness = struct {
             const model = &harness.model;
             model.refusals[model.refusals_count % Model.refusal_ring_size] = harness.now;
             model.refusals_count += 1;
-            const bounds = model.retry_bounds(harness.now);
+            const bounds = model.retry_bounds(harness.now, 0);
             assert(result.refused >= bounds.min);
             assert(result.refused <= bounds.max);
             return;
@@ -618,6 +626,9 @@ const Harness = struct {
             if (stream.state == .open) harness.stats.first_failed += 1;
             assert(ended == .closed);
             harness.release(index);
+            // Its request is told to ask again, as a refusal now would
+            // be, and is not counted as one.
+            if (!rerender) harness.retry_now();
             return;
         }
         switch (rendered) {
@@ -644,6 +655,25 @@ const Harness = struct {
                 stream.render_after = harness.now + constants.live_render_gap_ticks;
             },
         }
+    }
+
+    /// The retry told a request whose first page was not given: within
+    /// the bounds of the refusals of the window and one more, and the
+    /// machine's count of refusals as it was.
+    fn retry_now(harness: *Harness) void {
+        const random: u64 = switch (harness.prng.int_inclusive(u8, 3)) {
+            0 => 0,
+            1 => std.math.maxInt(u64),
+            else => harness.prng.int(u64),
+        };
+        harness.streams.advance(harness.tick());
+        const refusals = harness.streams.refusals;
+        const retry = harness.streams.retry_now(harness.tick(), random);
+        assert(std.meta.eql(harness.streams.refusals, refusals));
+        const bounds = harness.model.retry_bounds(harness.now, 1);
+        assert(retry >= bounds.min);
+        assert(retry <= bounds.max);
+        harness.stats.first_retries += 1;
     }
 
     fn is_sending(stream: *const Model.Stream) bool {

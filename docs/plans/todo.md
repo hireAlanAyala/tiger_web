@@ -476,6 +476,18 @@ rest is deferred, each with why and what would start it.
   writes not yet committed; the race between a page's first render and
   its subscription is handled; signing out closes that visitor's
   streams; a reconnect is checked again.
+- [ ] **Live updates: a retry the browser applies** (2026-12-11,
+  `docs/internal/decision-live-updates.md`, "Places" and Evidence). A
+  stream request refused for no place, or whose first page was not
+  given, is answered with the headers and a `retry: N` chunk, then the
+  connection is ended at once. Measured in headless Chromium with
+  Datastar 1.0.0-RC.7's defaults, the chunk is lost to the network
+  error and Datastar asks again every second, so N spreads nothing. A
+  test server that closed 200 ms after the same bytes had its retry
+  applied. Owner's decision: how the end is delayed (a timer per
+  refused connection is a bounded state of its own, and a delay is a
+  timing assumption about the browser), or whether a page's `@get`
+  sets `retry` options instead.
 
 ### Deferred until after the MVP
 

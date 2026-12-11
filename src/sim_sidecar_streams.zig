@@ -1,5 +1,5 @@
 //! Sidecar simulation tests: streams of live updates
-//! (`docs/plans/live-updates.md`), the server's side of them: a Datastar
+//! (`docs/internal/decision-live-updates.md`), the server's side of them: a Datastar
 //! GET to a live operation takes a place or is refused, its request is
 //! the first render, the stream is kept with heartbeats until it lives
 //! its time, its client goes away or its visitor's session changes; and
@@ -402,8 +402,36 @@ test "streams: the refusal's retry grows with the refusals of the last seconds" 
     try std.testing.expect(retry <= refusals * 50 * 6 / 5);
 }
 
-test "streams: a first render that fails is answered with the failure page, and frees the place" {
-    const Failure = enum { handler_threw, sidecar_killed, time_limit, page_too_long, session };
+fn streams_first_render_failed(h: *const TestHarness) u64 {
+    const event: Trace.EventMetric = .streams_first_render_failed;
+    const aggregate = h.tracer.events_metric[event.slot()] orelse return 0;
+    return @intCast(aggregate.value);
+}
+
+/// `client` was told to ask again after its first page was not given:
+/// the stream's headers, one chunk with a retry a refusal now would be
+/// told (no refusals in these tests: 5 s, spread), and the connection
+/// ended without the terminating chunk (`stream_data` refuses one). Not
+/// the failure page, and not counted as a refusal.
+fn expect_first_render_retry(h: *TestHarness, client: usize) !void {
+    const retry = try refusal_retry(h, client);
+    try std.testing.expect(retry >= 4_000);
+    try std.testing.expect(retry <= 6_000);
+    const bytes = received(h, client);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "datastar-patch-elements") == null);
+    try std.testing.expectEqual(@as(u64, 0), streams_refused(h));
+    try std.testing.expectEqual(@as(u64, 1), streams_first_render_failed(h));
+}
+
+test "streams: a first render that fails is told to ask again, and frees the place" {
+    const Failure = enum {
+        handler_threw,
+        sidecar_killed,
+        sidecar_down,
+        time_limit,
+        page_too_long,
+        session,
+    };
     for (std.enums.values(Failure)) |failure| {
         var h: TestHarness = undefined;
         try h.init();
@@ -419,12 +447,20 @@ test "streams: a first render that fails is answered with the failure page, and 
             .handler_threw => h.sidecar.handle_fails = true,
             .page_too_long => h.sidecar.handle_result_data = answer.data(),
             .session => h.sidecar.session = .sign_out,
+            .sidecar_down => {
+                h.sidecar.disconnect();
+                h.run_server_until(TestHarness.sidecar_disconnected);
+            },
             .sidecar_killed, .time_limit => {},
         }
+        // A new visitor: its cookie goes on the answer.
+        h.io.cookie = .none;
         try client_connect(&h, client_first);
+        const mark = marks.check("stream: first page not given, told to ask again");
         h.io.inject_get_datastar(client_first, order_path);
         switch (failure) {
             .handler_threw, .page_too_long, .session => try wait_closed(&h, client_first, true),
+            .sidecar_down => try wait_closed(&h, client_first, false),
             .sidecar_killed => {
                 h.run_server_until(TestHarness.handler_pending);
                 try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
@@ -440,19 +476,34 @@ test "streams: a first render that fails is answered with the failure page, and 
                 try wait_closed(&h, client_first, false);
             },
         }
-        const resp = h.io.read_close_response(client_first).?;
-        try resp.expect_failure_datastar(switch (failure) {
-            .sidecar_killed, .time_limit => .nothing_applied,
-            .handler_threw, .page_too_long, .session => .failed,
-        });
+        try mark.expect_hit();
+        try expect_first_render_retry(&h, client_first);
+        try std.testing.expect(std.mem.indexOf(
+            u8,
+            received(&h, client_first),
+            "Set-Cookie: " ++ auth.cookie_name ++ "=",
+        ) != null);
         try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
         // A session change from a live operation breaks the protocol;
         // a sidecar past its time is given up on.
         const killed: usize = switch (failure) {
             .session, .time_limit => 1,
-            .handler_threw, .page_too_long, .sidecar_killed => 0,
+            .handler_threw, .page_too_long, .sidecar_killed, .sidecar_down => 0,
         };
         try std.testing.expectEqual(killed, h.kills().len);
+
+        // The browser asks again, and is given its stream.
+        h.sidecar.handle_fails = false;
+        h.sidecar.handle_result_data = null;
+        h.sidecar.session = .none;
+        switch (failure) {
+            .handler_threw, .page_too_long => {},
+            .sidecar_killed, .sidecar_down, .time_limit, .session => h.sidecar_replace_closed(),
+        }
+        h.io.cookie = cookie_of(1);
+        try stream_open(&h, client_first + 1, order_path);
+        try expect_stream(&h, client_first + 1, 0);
+        try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
     }
 }
 
@@ -539,7 +590,7 @@ test "streams: a sign-out ends that visitor's streams and not another's" {
     try stream_open(&h, client_first + 1, order_path);
 
     // Visitor a's third request waits for its first render when the
-    // sign-out commits: it is answered with the failure page.
+    // sign-out commits: it is told to ask again, as a refusal is.
     h.io.cookie = cookie_of(0xa);
     try client_connect(&h, client_first + 2);
     h.io.inject_get_datastar(client_first + 2, order_path);
@@ -561,8 +612,7 @@ test "streams: a sign-out ends that visitor's streams and not another's" {
     try wait_closed(&h, client_first + 2, true);
 
     try expect_stream(&h, client_first, 0);
-    const ended = h.io.read_close_response(client_first + 2).?;
-    try ended.expect_failure_datastar(.nothing_applied);
+    try expect_first_render_retry(&h, client_first + 2);
     try std.testing.expect(stream_settled(&h, client_first + 1));
     try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
     try std.testing.expectEqual(@as(u128, 0xb), h.server.live.streams.entries[1].visitor);

@@ -855,7 +855,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                             1,
                         );
-                        server.failure_respond(conn, .nothing_applied, .none);
+                        server.stream_first_render_failed(conn);
                         return;
                     }
                     server.dispatch_sidecar(conn, &route_result);
@@ -949,7 +949,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                     1,
                 );
-                server.failure_respond(conn, .nothing_applied, .none);
+                server.request_failure_respond(conn, .nothing_applied, .none);
                 return;
             }
 
@@ -959,7 +959,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                         1,
                     );
-                    server.failure_respond(conn, .nothing_applied, .none);
+                    server.request_failure_respond(conn, .nothing_applied, .none);
                     return;
                 }
                 if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
@@ -1930,14 +1930,72 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .stream => return .stream,
                 .refused => |retry_ms| {
                     server.tracer.count(.streams_refused, 1);
-                    const cookie_header = http_response.format_cookie_header(
-                        &conn.identity.?,
-                        .none,
-                        server.state_machine.secret_key,
-                    );
-                    const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                    conn.stream_refuse(retry_ms, cookie);
+                    server.stream_retry_respond(conn, retry_ms);
                     return .refused;
+                },
+            }
+        }
+
+        /// A stream request that took a place and is not given its first
+        /// page: its first render failed (the handler threw, the sidecar
+        /// was killed or is not there, the time limit passed, the page
+        /// does not fit a stream, the answer changed the session), or
+        /// its stream was ended (a session change, its lifetime) before
+        /// that page was sent. It is answered as a refusal is, never
+        /// with the failure page: an event appended to a page that is
+        /// fine, and a clean end, after which Datastar never asks again,
+        /// so that the page would not be live until reloaded. The retry
+        /// is the one a refusal now would be told (`Streams.retry_now`),
+        /// not counted as a refusal: its own counter, and the place, if
+        /// it still holds one, is freed by whoever ends its render or
+        /// its connection.
+        fn stream_first_render_failed(server: *Server, conn: *Connection) void {
+            assert(conn.state == .ready);
+            assert(conn.is_datastar_request);
+            const random = server.state_machine.prng.int(u64);
+            const retry_ms = server.live.streams.retry_now(server.tick_count, random);
+            log.mark.debug("stream: first page not given, told to ask again fd={d} retry={d}ms", .{
+                conn.fd,
+                retry_ms,
+            });
+            server.tracer.count(.streams_first_render_failed, 1);
+            server.stream_retry_respond(conn, retry_ms);
+        }
+
+        /// Answer the ready stream request with a stream's headers and
+        /// one `retry` of `retry_ms`, then end the connection
+        /// (`Connection.stream_refuse`), with a new visitor's cookie.
+        fn stream_retry_respond(server: *Server, conn: *Connection, retry_ms: u32) void {
+            assert(conn.state == .ready);
+            assert(retry_ms > 0);
+            const cookie_header = http_response.format_cookie_header(
+                &conn.identity.?,
+                .none,
+                server.state_machine.secret_key,
+            );
+            const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
+            conn.stream_refuse(retry_ms, cookie);
+        }
+
+        /// Answer a ready request the server could not carry out: the
+        /// failure page (`failure_respond`), or, for a request that
+        /// holds a stream's place (or held one the server ended), the
+        /// retry (`stream_first_render_failed`). A live operation is a
+        /// read, so a stream's request never has writes saved and not
+        /// shown, nor a session change to set.
+        fn request_failure_respond(
+            server: *Server,
+            conn: *Connection,
+            outcome: failure_page.Outcome,
+            session: App.SessionAction,
+        ) void {
+            assert(conn.state == .ready);
+            switch (server.live.place_of(server.connections, conn)) {
+                .none => server.failure_respond(conn, outcome, session),
+                .held, .ended => {
+                    assert(outcome != .saved_not_shown);
+                    assert(session == .none);
+                    server.stream_first_render_failed(conn);
                 },
             }
         }
@@ -2054,8 +2112,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// A stream's first render ended with a page, accepted: it is
         /// the stream's first event, or, when the stream was ended while
-        /// the render ran, the request gets the failure page (nothing
-        /// applied: a live operation is a read).
+        /// the render ran, the request is told to ask again
+        /// (`stream_first_render_failed`).
         fn stream_first_render_end(server: *Server, slot: *PipelineSlot, conn: *Connection) bool {
             assert(slot.kind == .request);
             const page = server.stream_page(slot);
@@ -2082,7 +2140,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                         1,
                     );
-                    server.failure_respond(conn, .nothing_applied, .none);
+                    server.stream_first_render_failed(conn);
                 },
                 .unchanged, .failed => unreachable,
             }
@@ -3845,16 +3903,25 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             const resp = unmapped_response(conn);
                             conn.set_response(resp.offset, resp.len);
                         },
+                        // A stream's request is told to ask again
+                        // (`request_failure_respond`).
                         .nothing_applied, .no_room => {
-                            server.failure_respond(conn, .nothing_applied, .none);
+                            server.request_failure_respond(conn, .nothing_applied, .none);
                         },
                         .failed, .violation, .no_log => {
-                            server.failure_respond(conn, .failed, .none);
+                            server.request_failure_respond(conn, .failed, .none);
                         },
                         // The writes committed, and the session change
-                        // with them: the cookie says so.
+                        // with them: the cookie says so. Only a native
+                        // handle's (`commit_render`), and a live
+                        // operation's handle is never native.
                         .saved_not_shown => {
-                            server.failure_respond(conn, .saved_not_shown, slot_session(slot));
+                            assert(slot.stream == null);
+                            server.request_failure_respond(
+                                conn,
+                                .saved_not_shown,
+                                slot_session(slot),
+                            );
                         },
                     }
                 }
@@ -4353,6 +4420,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) void {
             assert(conn.state == .ready);
             if (session != .none) assert(outcome == .saved_not_shown);
+            // Pair: a stream's request is never given the failure page
+            // (`request_failure_respond`).
+            assert(server.live.place_of(server.connections, conn) == .none);
             comptime assert(failure_page.response_size_max <= http.send_buf_max);
             const identity = conn.identity.?;
             const cookie_header = http_response.format_cookie_header(

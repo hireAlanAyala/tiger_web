@@ -1,4 +1,4 @@
-//! The server's side of live updates (`docs/plans/live-updates.md`):
+//! The server's side of live updates (`docs/internal/decision-live-updates.md`):
 //! the streams' bookkeeping (`live.zig`) bound to the connections that
 //! carry them. Its own file because `server.zig` is near the blob
 //! limit; the server holds one (`Server.live`) and calls it at the
@@ -22,7 +22,8 @@
 //! connection carries which stream. A stream ended by the server while
 //! its request has not been answered yet (it waits for a slot, or its
 //! first render is in flight) leaves the place `ended`: its request is
-//! answered with the failure page, never with a stream.
+//! told to ask again, as a refusal is, never given a stream (nor the
+//! failure page: `stream_first_render_failed` in `server.zig`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -50,7 +51,7 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             /// once it is answered: open in `streams`.
             held: u8,
             /// The server ended the stream before the request was
-            /// answered: it is answered with the failure page. Its
+            /// answered: it is told to ask again. Its
             /// first render, if in flight, runs on (`Streams.close`).
             ended,
         };
@@ -97,8 +98,8 @@ pub fn ServerStreamsType(comptime Connection: type) type {
         }
 
         /// The request on `conn` held a place the server ended before
-        /// its render started: it holds none now, and is answered with
-        /// the failure page.
+        /// its render started: it holds none now, and is told to ask
+        /// again.
         pub fn ended_take(
             server_streams: *ServerStreams,
             connections: []const Connection,
@@ -114,9 +115,9 @@ pub fn ServerStreamsType(comptime Connection: type) type {
         /// The first render of the stream `conn` holds, its request,
         /// ended. `.send`: answer it with `stream_open`. `.closed`: the
         /// render failed, or the stream was ended while it ran; the
-        /// connection holds no place now, and its request is answered
-        /// with the failure page, if it is not answered or gone already
-        /// (a slot cancelled answers first, then is reset).
+        /// connection holds no place now, and its request is told to
+        /// ask again, if it is not answered or gone already (a slot
+        /// cancelled answers first, then is reset).
         pub fn first_render_end(
             server_streams: *ServerStreams,
             connections: []const Connection,
@@ -237,8 +238,8 @@ pub fn ServerStreamsType(comptime Connection: type) type {
 
         /// End `stream` from the server's side: in the bookkeeping now,
         /// and on its connection: a stream is cut without the
-        /// terminating chunk; a request not answered yet is answered
-        /// with the failure page (`ended`); a connection the client has
+        /// terminating chunk; a request not answered yet is told to ask
+        /// again (`ended`); a connection the client has
         /// already ended is waited for (`connection_closed`).
         pub fn end(
             server_streams: *ServerStreams,

@@ -96,11 +96,23 @@ at most a quarter of the sidecar's time.
 **Failure.** A re-render that fails (the handler threw, the sidecar was
 killed, the time limit passed, the page does not fit) sends nothing.
 The stream stays due and is tried again after 1 s, doubling to 30 s. A
-first render that fails ends its stream, and the request is answered
-with the framework's failure page, as any failed request is. A
-stream's render whose handle answers a session change is refused as a
-violation. The failure page is never written into an open stream, and a
-stream never borrows a large response buffer.
+first render that fails (the same causes, or no sidecar ready) ends
+its stream, and the request is answered as a refusal is: the stream's
+headers, one `retry: N` chunk, the connection ended without the
+terminating chunk (`stream_first_render_failed` in `server.zig`). So is
+a request whose stream the server ended before its first page was sent.
+N is the retry a refusal would be told at that moment
+(`Streams.retry_now`), but it is not counted as a refusal: a failing
+sidecar must not lengthen the waits of requests refused for no place.
+The failure page would have been appended to a page that is otherwise
+fine, and ended the response cleanly, after which Datastar never asks
+again: a sidecar restart at the wrong moment left a tab stale until
+reloaded. A request rerouted to an operation that is not live, a
+navigation, and a request over HTTP/1.0 hold no place, and get the
+failure page as any request does. A stream's render whose handle
+answers a session change is refused as a violation. The failure page
+is never written into a stream request, and a stream never borrows a
+large response buffer.
 
 **The page's size.** A page is sent in the connection's own 64 KiB send
 buffer: at most 65,095 bytes for a page of one line
@@ -118,7 +130,12 @@ the connection closed without the terminating chunk, so the browser
 asks again after N ms. No page is rendered; the browser already has
 it. N is 50 ms for each refusal in the last 5 s (counted in 500 ms
 buckets, so up to 0.5 s more), at least 5 s and at most 60 s, moved up
-to 20% either way at random.
+to 20% either way at random. Measured in Chromium, the retry is not
+applied: the connection ends in the same moment as the chunk, the
+browser reports a network error before Datastar reads the chunk, and
+Datastar asks again after its own interval, 1 s (Evidence). Since each
+such answer is a 200, Datastar starts its count of failures again, so
+it never gives up.
 
 **Lifetime.** A stream ends after 10 minutes, moved up to 20% either
 way at random, without the terminating chunk, so the browser opens it
@@ -127,8 +144,8 @@ again. Places rotate, and the cookie is read again.
 **Identity.** The signed cookie, read when the stream opens. No session
 table. A session change (sign-in or sign-out) committed for a visitor
 ends that visitor's streams, a scan of at most 64 at that commit; a
-stream whose request was still waiting for its first render is answered
-with the failure page (nothing applied).
+stream whose request was still waiting for its first render is told to
+ask again, as a first render that fails is.
 
 **On the wire** (`src/framework/sse.zig`). `Transfer-Encoding:
 chunked`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`; each
@@ -145,8 +162,9 @@ receive and any send in flight; the connection is free only when both
 have come back (`.closing`). `SimIO` models this as io_uring behaves.
 
 **Counted** (`src/trace_event.zig`): `streams_open` (a gauge),
-`streams_refused`, `stream_rerenders_sent`,
-`stream_rerenders_unchanged`, `stream_rerenders_failed`.
+`streams_refused`, `streams_first_render_failed`,
+`stream_rerenders_sent`, `stream_rerenders_unchanged`,
+`stream_rerenders_failed`.
 
 ## What the reviews changed
 
@@ -200,7 +218,8 @@ from TigerBeetle's principles, changed it before it was built:
 - **A clean end when no place is free.** Measured: a stream that ends
   with the terminating chunk is finished for Datastar, which never asks
   again, and the page stays stale until reloaded. A refusal ends as an
-  error, so the browser asks again after the retry it was told.
+  error, so the browser asks again: after the retry it was told, as
+  designed; after Datastar's own second, as measured (Places).
 
 ## What it does not cover
 
@@ -239,7 +258,9 @@ Datastar 1.0.0-RC.7):
   finished stream and Datastar does not reconnect. Chunked, it is an
   error, and Datastar retries after 1, 2 and 4 s.
 - A stream that ends cleanly is not reconnected.
-- A `retry:` field is obeyed.
+- A `retry:` field is obeyed, with `retry: 'always'` and a response
+  that ends cleanly. With the default options and an abrupt end, see
+  "A first render that fails" below.
 - Patching the element that opened the stream is safe when its
   `data-init` text is unchanged and the mode is not replace. Otherwise
   the stream is opened again on every patch: about 5,000 requests in
@@ -259,6 +280,27 @@ sidecar:
   appeared on it.
 - Hiding the tab closed the stream; showing it again brought the
   change made meanwhile.
+
+**A first render that fails**, the example in headless Chromium with
+the real sidecar, its page carrying the guide's two notes
+(`docs/guide/live-partial-updates.md`):
+
+- With the sidecar kept down (the server up), hiding and showing the
+  tab asked for the stream again. Each request was answered with the
+  headers and a retry chunk; no failure notice was added to the page.
+  The page became live by itself about a second after the sidecar was
+  back, and a later write reached it.
+- The retry told (4.4 to 5.8 s) was not applied: Datastar reported a
+  network error and asked again every second. A server that sent the
+  same bytes and closed 200 ms later had its `retry: 4000` applied; one
+  that closed at once did not. A refusal for no place ends the same way.
+- The "reconnecting" note appeared 2.0 s after the first `retrying`
+  event, and was hidden when the next page arrived. After a sign-out
+  ended the stream, the page came back in 1.0 s and the note never
+  appeared.
+- With the server killed for good, `retries-failed` came 151 s after
+  the first failure, on the tenth attempt, and the "stopped updating"
+  note appeared.
 
 **Real sockets** (tests in `src/framework/io.zig`): after a shutdown a
 pending receive returns 0 and a pending send fails; a close with a
@@ -300,6 +342,12 @@ polls continuously.
 - `mutation_turn_fuzz` keeps streams open beside its mutations: every
   event is that visitor's page at a state the model had, never older
   than the last, and the last one matches the final state. 200 seeds.
+- `src/sim_sidecar_streams.zig`, "a first render that fails is told
+  to ask again": each way of failing (the handler threw, the sidecar
+  killed or not there, the time limit, a page over the stream's size,
+  a session change) is answered with the headers and a retry chunk,
+  frees its place, and a later request opens a stream. Answering with
+  the failure page again failed it and the sign-out test.
 - `src/project_tests.zig`, "an open order page is sent again when its
   order is written": the real sidecar and a real stream read from a
   socket.
@@ -315,4 +363,4 @@ never reached a stream. The statement is now reset when the query ends
 Each is in `docs/plans/todo.md`: per-row invalidation; revocation of a
 copied cookie; a deadline for one event sent to a reader that trickles;
 removing the render from worker completions; live operations with a
-Zig handler.
+Zig handler; a retry the browser applies.

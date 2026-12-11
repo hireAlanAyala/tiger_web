@@ -18,7 +18,7 @@ const log = marks.wrap_log(std.log.scoped(.connection));
 /// When a connection closes, it calls on_close_fn to free resources.
 /// The server tick does NOT scan connections for work.
 ///
-/// A stream of live updates (`docs/plans/live-updates.md`) is a
+/// A stream of live updates (`docs/internal/decision-live-updates.md`) is a
 /// connection in `.streaming`: the answer to its request was a chunked
 /// response that stays open, and the server sends it events (pages and
 /// heartbeats), one at a time. It ends from either side by its socket
@@ -614,12 +614,12 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.terminate();
         }
 
-        /// Refuse the ready stream request for no place: a stream's
-        /// headers, one chunk with the SSE retry of `retry_ms`, then the
-        /// connection ended without the terminating chunk, so that the
-        /// browser asks again after the retry. No stream is opened: the
-        /// connection closes once the refusal is sent, whatever the
-        /// request asked for.
+        /// Refuse the ready stream request, for no place or because its
+        /// first page could not be given: a stream's headers, one chunk
+        /// with the SSE retry of `retry_ms`, then the connection ended
+        /// without the terminating chunk, so that the browser asks again
+        /// after the retry. No stream is opened: the connection closes
+        /// once the refusal is sent, whatever the request asked for.
         pub fn stream_refuse(
             conn: *Connection,
             retry_ms: u32,

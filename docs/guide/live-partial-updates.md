@@ -102,10 +102,11 @@ table it reads.
 
 | Limit | What happens past it |
 |---|---|
-| 64 streams open on a server | The page keeps what it has and asks again after 4 to 72 seconds: longer the more requests are being refused. No handler runs for a refused request |
+| 64 streams open on a server | The page keeps what it has and is told to ask again after 4 to 72 seconds: longer the more requests are being refused. Chromium, measured, asks again every second instead (the retry is lost when the connection ends). No handler runs for a refused request |
 | 4 streams for one browser | The same: a fifth tab's page is not updated until another closes, or until the server rotates its streams |
 | One send every 500 ms for a page | Changes within that time arrive together, as one update |
-| The page's size: 65,095 bytes for a page of one line; each line break costs 15 bytes more | When the page is first opened, the browser gets the framework's failure notice and the page is not live until reloaded. Later, the update is not sent; the server tries again after 1 second, then 2, 4, up to 30 |
+| The page's size: 65,095 bytes for a page of one line; each line break costs 15 bytes more | When the stream is first opened, the browser is told to ask again, as for a refused request, and keeps asking: the page shows no notice and is not updated while its page is too long. Later, the update is not sent; the server tries again after 1 second, then 2, 4, up to 30 |
+| A first render that fails: the handler threw, the sidecar is restarting, the time limit passed | The same as a page too long when first opened: no notice, and the page becomes live by itself once it can be rendered |
 | Ten minutes for a stream | The server ends it and Datastar opens it again after about a second. The page it gets is the current one, usually unchanged; the user sees nothing |
 
 A navigation to the same route is not held to the stream's size limit:
@@ -117,7 +118,8 @@ Signing in or out ends the open streams of that browser. Datastar
 opens them again, and the pages come back rendered for the new user.
 
 A live operation's `handle` must not sign in or out. On a stream the
-server refuses such an answer, and the request fails.
+server refuses such an answer and the sidecar's connection with it, and
+the page is told to ask again, as for any first render that fails.
 
 ## Hidden tabs and server restarts
 
@@ -129,6 +131,9 @@ server refuses such an answer, and the request fails.
   once the server is up. After ten failed attempts in a row (about two
   and a half minutes when each fails at once) it gives up, and the
   page must be reloaded.
+- When only the sidecar is down or restarting, the server is still up
+  and tells the page to ask again; the page comes back by itself once
+  the sidecar is, and Datastar does not give up meanwhile.
 
 ## Showing that a page has stopped updating
 
@@ -139,10 +144,10 @@ event on `document`. Its `detail.type` is:
 - `retrying` after each attempt that failed, the end of a stream at
   its ten-minute lifetime included;
 - `retries-failed` once it has given up;
-- `finished` when the request is over for good.
+- `finished` when the request is over for good;
+- `datastar-patch-elements` for each page the stream brings.
 
-Nothing is fired when an attempt succeeds: the page that arrives is
-the sign. To tell the user that the page needs a reload:
+To tell the user that the page needs a reload:
 
 ```html
 <p id="stale" hidden>This page has stopped updating. Reload it to see changes.</p>
@@ -155,12 +160,39 @@ the sign. To tell the user that the page needs a reload:
 </script>
 ```
 
-The event names and when each is fired are taken from Datastar
-1.0.0-RC.7's source; this snippet has not been run in a browser. A
-"reconnecting" note built on `retrying` is possible but untested: show
-it after a second or two, since every stream's ten-minute end fires
-one, and render the note hidden in the page, so that the page sent on
-reconnecting hides it again.
+To show that the page is reconnecting, wait two seconds before showing
+it, since every stream's ten-minute end fires a `retrying` and the
+page comes back about a second later, and hide it when a page arrives:
+
+```html
+<p id="reconnecting" hidden>Reconnecting…</p>
+<script>
+  let reconnecting = null;
+  document.addEventListener("datastar-fetch", (event) => {
+    const type = event.detail.type;
+    if (type === "retrying" && reconnecting === null) {
+      reconnecting = setTimeout(() => {
+        document.getElementById("reconnecting").hidden = false;
+      }, 2000);
+    }
+    if (type === "datastar-patch-elements") {
+      clearTimeout(reconnecting);
+      reconnecting = null;
+      document.getElementById("reconnecting").hidden = true;
+    }
+  });
+</script>
+```
+
+Render both notes hidden in the page `render` returns, and the scripts
+in its `<head>`. Both were run on the example's order page in headless
+Chromium with Datastar 1.0.0-RC.7: with the server stopped, the
+reconnecting note appeared two seconds after the first failure and
+went away when the server was back and the page arrived; after a
+sign-out ended the stream, the page came back within a second and the
+note never appeared; with the server stopped for good, the stale note
+appeared after 151 seconds, on the tenth failed attempt. The
+reconnecting note stays shown beside it.
 
 ## Not yet
 
@@ -175,6 +207,9 @@ The server's metrics lines include:
 
 - `streams_open`: streams open now.
 - `streams_refused`: stream requests refused for want of a place.
+- `streams_first_render_failed`: stream requests told to ask again
+  because their first page could not be given (its render failed, or
+  the stream was ended first).
 - `stream_rerenders_sent`, `stream_rerenders_unchanged`,
   `stream_rerenders_failed`: pages rendered again and sent, the same as
   the last and not sent, or failed and to be tried again.

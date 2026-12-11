@@ -371,15 +371,19 @@ pub const EventMetric = union(enum) {
     worker_completions_by_failure: struct { outcome: CancelOutcome },
     cron_runs_by_failure: struct { outcome: CancelOutcome },
 
-    // Ours: live updates (`docs/plans/live-updates.md`, "Counted"). The
+    // Ours: live updates (`docs/internal/decision-live-updates.md`, "Counted"). The
     // streams open, a gauge set with the connection gauges
     // (`log_metrics`); the stream requests refused for no place, counted
-    // at each refusal (`stream_refuse` in `server.zig`); the re-renders,
+    // at each refusal (`stream_open` in `server.zig`); the stream
+    // requests that took a place and were not given their first page
+    // (it failed, or the stream was ended first), told to ask again
+    // (`stream_retry_respond`), not counted as refusals; the re-renders,
     // counted where each ends: a page sent, a page the same as the one
     // sent last (not sent), or none (failed: tried again after a
     // backoff). A re-render whose stream ended meanwhile is none of these.
     streams_open,
     streams_refused,
+    streams_first_render_failed,
     stream_rerenders_sent,
     stream_rerenders_unchanged,
     stream_rerenders_failed,
@@ -396,6 +400,7 @@ pub const EventMetric = union(enum) {
         .cron_runs_by_failure = enum_count(CancelOutcome),
         .streams_open = 1,
         .streams_refused = 1,
+        .streams_first_render_failed = 1,
         .stream_rerenders_sent = 1,
         .stream_rerenders_unchanged = 1,
         .stream_rerenders_failed = 1,

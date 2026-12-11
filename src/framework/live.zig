@@ -1,4 +1,4 @@
-//! The streams of live updates (`docs/plans/live-updates.md`): which
+//! The streams of live updates (`docs/internal/decision-live-updates.md`): which
 //! places are taken, which stream is re-rendered next and when, which
 //! needs a heartbeat, which has lived its time, and the retry a refused
 //! stream request is told. A pure state machine, as `cron.zig`'s
@@ -22,7 +22,7 @@
 //!   the checksum of the last one sent is not sent; one that failed
 //!   moves nothing and is retried after a backoff. A first render that
 //!   failed ends the stream: there is no page to keep current, and the
-//!   request is answered as any failed request is.
+//!   request is told to ask again (`retry_now`), as a refusal is.
 //! - `send_end`: the bytes of a page or a heartbeat are all sent.
 //! - `heartbeat_next`, `heartbeat_start`: a stream quiet for
 //!   `live_heartbeat_ms` is sent a comment.
@@ -263,6 +263,24 @@ pub const Streams = struct {
         assert(retry >= spread_min(constants.live_retry_min_ms));
         assert(retry <= spread_max(constants.live_retry_max_ms));
         return .{ .refused = retry };
+    }
+
+    /// The retry told a stream request that took a place and could not
+    /// be given its first page (its first render failed, or its stream
+    /// was ended before that page was sent): what a refusal now would
+    /// be told, the refusals of the window and one more, but not counted
+    /// as one. Ours, not a rule of a refusal: such a request was let in,
+    /// and a failing sidecar must not lengthen the waits of the requests
+    /// refused for no place. `random` spreads it, as a refusal's.
+    pub fn retry_now(streams: *Streams, tick: u32, random: u64) u32 {
+        streams.advance(tick);
+        const refusals = streams.refusals.count();
+        const retry = retry_ms(refusals + 1, random);
+        assert(retry >= spread_min(constants.live_retry_min_ms));
+        assert(retry <= spread_max(constants.live_retry_max_ms));
+        // Pair: nothing was counted.
+        assert(streams.refusals.count() == refusals);
+        return retry;
     }
 
     /// The stream ended, from either side: the server's (lifetime, a
@@ -702,6 +720,24 @@ test "live: the retry grows with refusals in the window, within its bounds" {
     const most = streams.open(later, visitor_a, std.math.maxInt(u64)).refused;
     try testing.expect(most <= spread_max(constants.live_retry_max_ms));
     try testing.expect(most >= spread_min(constants.live_retry_max_ms));
+}
+
+test "live: the retry after a first page not given is a refusal's now, not counted as one" {
+    var streams: Streams = undefined;
+    streams.init(0);
+    // No refusals: the least, spread.
+    try testing.expectEqual(spread_min(constants.live_retry_min_ms), streams.retry_now(0, 0));
+    try testing.expectEqual(@as(u32, 5_000), streams.retry_now(0, 1_000));
+    // Asked many times, it does not grow: none is counted.
+    for (0..5_000) |_| _ = streams.retry_now(0, 0);
+    try testing.expectEqual(@as(u32, 5_000), streams.retry_now(0, 1_000));
+    // A refusal after it is told what the first of the window is.
+    for (0..constants.live_streams_per_visitor_max) |_| _ = test_open(&streams, 0, visitor_a);
+    try testing.expectEqual(@as(u32, 5_000), streams.open(0, visitor_a, 1_000).refused);
+    // 200 refusals in the window: the retry now is the 201st's.
+    for (0..199) |_| _ = streams.open(0, visitor_a, 0);
+    try testing.expectEqual(@as(u32, 12_060), streams.retry_now(0, 2 * 2_010));
+    try testing.expectEqual(@as(u32, 12_060), streams.open(0, visitor_a, 2 * 2_010).refused);
 }
 
 test "live: due when a table read is written after the counter held" {

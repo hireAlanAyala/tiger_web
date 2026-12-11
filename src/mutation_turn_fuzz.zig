@@ -64,7 +64,7 @@
 //! process ending with requests in flight, a client that goes away with
 //! its request in flight.
 //!
-//! Streams (`docs/plans/live-updates.md`). Up to eight watchers, each
+//! Streams (`docs/internal/decision-live-updates.md`). Up to eight watchers, each
 //! of a visitor of its own, keep a stream open on one account's read
 //! (`get_product_inventory`, live in this project), and the sidecar's
 //! page names the visitor its CALL carried. Every event a watcher is
@@ -643,8 +643,9 @@ const Stats = struct {
     /// Steps that ended with both pipeline slots busy.
     slots_full: u64 = 0,
     streams_opened: u64 = 0,
-    /// Refused for no place, or the first render failed.
-    streams_refused: u64 = 0,
+    /// Told to ask again: the first render failed, or the stream was
+    /// ended before its first page was sent.
+    streams_retried: u64 = 0,
     /// Ended by the server while open (its lifetime).
     streams_ended: u64 = 0,
     stream_events: u64 = 0,
@@ -720,9 +721,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         stats.calls_silent,      stats.sidecar_restarts,   stats.kills,
         stats.turn_waits,        stats.slots_full,
     });
-    log.info("mutation turn fuzz: watchers={d} streams_opened={d} streams_refused={d} " ++
+    log.info("mutation turn fuzz: watchers={d} streams_opened={d} streams_retried={d} " ++
         "streams_ended={d} stream_events={d} watcher_leaves={d}", .{
-        env.swarm.watchers_count, stats.streams_opened, stats.streams_refused,
+        env.swarm.watchers_count, stats.streams_opened, stats.streams_retried,
         stats.streams_ended,      stats.stream_events,  stats.watcher_leaves,
     });
     const weights = env.swarm.request;
@@ -1375,8 +1376,10 @@ fn watcher_ask(env: *Env, index: u8) void {
     watcher.page_len = 0;
 }
 
-/// The answer to the watcher's GET: a stream's headers, or the failure
-/// page of a first render that failed (the connection then ends).
+/// The answer to the watcher's GET: a stream's headers and its first
+/// event, or, when its first page was not given (its first render
+/// failed, or its stream was ended first), the headers, one `retry`
+/// chunk and the connection's end. Never the failure page.
 fn watcher_open_read(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     assert(watcher.state == .opening);
@@ -1390,23 +1393,38 @@ fn watcher_open_read(env: *Env, index: u8) void {
         );
         return;
     }) + 4;
-    if (std.mem.startsWith(u8, data, sse.stream_status_and_headers)) {
-        // A cookie that verifies names no new visitor: no Set-Cookie.
-        assert(header_end == sse.stream_status_and_headers.len + 2);
-        watcher_consume(env, index, header_end);
-        watcher.state = .open;
-        env.stats.streams_opened += 1;
-        return watcher_events_take(env, index);
+    if (!std.mem.startsWith(u8, data, sse.stream_status_and_headers)) {
+        if (!io_client.server_closed) return;
+        const response = env.io.read_close_response(client).?;
+        if (response.failure()) |outcome| std.debug.panic(
+            "mutation turn fuzz: watcher {d} was given the failure page ({s})",
+            .{ index, @tagName(outcome) },
+        );
+        std.debug.panic(
+            "mutation turn fuzz: watcher {d} was answered a page, not a stream",
+            .{index},
+        );
     }
-    if (!io_client.server_closed) return;
-    const response = env.io.read_close_response(client).?;
-    const outcome = response.failure() orelse std.debug.panic(
-        "mutation turn fuzz: watcher {d} was answered a page, not a stream",
-        .{index},
-    );
-    assert(outcome == .nothing_applied or outcome == .failed);
-    env.stats.streams_refused += 1;
-    watcher_reconnect(env, index);
+    // A cookie that verifies names no new visitor: no Set-Cookie.
+    assert(header_end == sse.stream_status_and_headers.len + 2);
+    // Its first chunk says which: a page, or the retry.
+    const rest = data[header_end..];
+    const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse return;
+    const size = std.fmt.parseInt(u32, rest[0..line_end], 16) catch unreachable;
+    assert(size > 0);
+    if (rest.len < line_end + 2 + size + 2) return;
+    if (std.mem.startsWith(u8, rest[line_end + 2 ..], "retry: ")) {
+        // The connection ends after it: nothing more is sent.
+        if (!io_client.server_closed) return;
+        assert(rest.len == line_end + 2 + size + 2);
+        env.stats.streams_retried += 1;
+        watcher_reconnect(env, index);
+        return;
+    }
+    watcher_consume(env, index, header_end);
+    watcher.state = .open;
+    env.stats.streams_opened += 1;
+    return watcher_events_take(env, index);
 }
 
 /// The stream's whole chunks, each one event, checked and taken from

@@ -1610,7 +1610,7 @@ test "example shop: an open order page is sent again when its order is written" 
     try reopened.expect_quiet(0);
 }
 
-/// A stream of the server's (`docs/plans/live-updates.md`), opened over
+/// A stream of the server's (`docs/internal/decision-live-updates.md`), opened over
 /// a socket as Datastar opens one: a GET over HTTP/1.1 with
 /// `Datastar-Request: true`. Read as it arrives: the headers, then the
 /// chunks of the body, decoded, then the body's SSE events. Every wait

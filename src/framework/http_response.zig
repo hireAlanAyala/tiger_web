@@ -184,7 +184,7 @@ pub const stream_page_max: u32 = http.send_buf_max - sse.stream_event_offset -
 /// (one data line per line of the page) and the chunk around it, after
 /// a stream's headers, within a connection's own buffer. The caller is
 /// the server, before it sends a stream's page: one that does not fit
-/// is a render that failed (`docs/plans/live-updates.md`, "Failure").
+/// is a render that failed (`docs/internal/decision-live-updates.md`, "Failure").
 /// `connection.zig` stops the server on one that reaches it.
 ///
 /// The worst case is a page of only line breaks, 16 bytes each in the

@@ -193,7 +193,7 @@ fn name_equal(name: [*c]const u8, expected: []const u8) bool {
 }
 
 // =====================================================================
-// The tables a statement reads and writes (`docs/plans/live-updates.md`)
+// The tables a statement reads and writes (`docs/internal/decision-live-updates.md`)
 // =====================================================================
 
 /// Tables, one bit each (`TableNames`): what a statement reads or

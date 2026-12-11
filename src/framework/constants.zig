@@ -329,7 +329,7 @@ comptime {
 
 // ---------------------------------------------------------------------------
 // Live updates — the streams' bookkeeping (`live.zig`).
-// `docs/plans/live-updates.md` gives the rules. The server's own limits,
+// `docs/internal/decision-live-updates.md` gives the rules. The server's own limits,
 // not a sidecar's: nothing here crosses the wire to it.
 // ---------------------------------------------------------------------------
 

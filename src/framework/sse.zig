@@ -305,7 +305,7 @@ comptime {
 pub const headers_max = (status_and_headers ++ "\r\n").len + 256; // room for Set-Cookie
 
 // =====================================================================
-// Streams (live updates, `docs/plans/live-updates.md`)
+// Streams (live updates, `docs/internal/decision-live-updates.md`)
 // =====================================================================
 //
 // A stream is one chunked response that stays open: its headers, then
