@@ -28,6 +28,11 @@ const auth = @import("framework/auth.zig");
 const sim_io = @import("sim_io.zig");
 pub const SimIO = sim_io.SimIO;
 
+comptime {
+    // The connection's side of a stream, with SimIO and no server.
+    _ = @import("sim_connection_streams.zig");
+}
+
 // Silence framework log noise and cap address space.
 // Runs before all tests (declaration order in file).
 test {

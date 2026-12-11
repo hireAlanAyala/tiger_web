@@ -921,6 +921,86 @@ fn connections_not_sending(h: *TestHarness, _: void) bool {
     return h.pipeline_idle();
 }
 
+/// The page `hold_every_buffer` asks for: one that borrows a large
+/// buffer, for a navigation or a Datastar request.
+const random_page_held = 3;
+
+comptime {
+    assert(random_page_lens[random_page_held] > page_max_full);
+    assert(random_page_lens[random_page_held] <= page_large_max_datastar);
+}
+
+/// Whether the client's connection holds a large buffer.
+fn client_holds_buffer(h: *TestHarness, client: usize) bool {
+    const sim_client = &h.io.clients[client];
+    if (!sim_client.connected or !sim_client.accepted) return false;
+    for (h.server.connections) |*conn| {
+        if (conn.fd == sim_client.fd and conn.state != .free) {
+            return conn.send_buf_large != null;
+        }
+    }
+    return false;
+}
+
+fn client_idle(h: *TestHarness, client: usize) bool {
+    return client_connection_state(h, client) == .receiving;
+}
+
+/// The client's request is answered (its connection sends, or was
+/// closed), or every buffer is held.
+fn client_answered_or_pool_held(h: *TestHarness, client: usize) bool {
+    if (pool_free(h) == 0) return true;
+    if (h.io.clients[client].server_closed) return true;
+    return client_connection_state(h, client) == .sending;
+}
+
+/// Every large buffer held, once in each random run, at a random step:
+/// clients that do not read, sent large pages until no buffer is free.
+/// The random steps reach it too (once the sidecar is replaced after a
+/// violation, `random_run`), but by the overlap of two stalls; this
+/// makes it a fact of every run, whatever its seed. The steps after it
+/// go on from a pool that is all held: requests refused for room, and
+/// clients that read again or go away and give their buffer back.
+fn hold_every_buffer(h: *TestHarness, answer: *const Answer) void {
+    // Each attempt but a few ends with one more buffer held: a request
+    // may instead be answered with the failure page, when the RESULT
+    // of a request made before this step was a violation and the
+    // sidecar's connection closed under it (at most once: the sidecar
+    // that replaces it answers only with this page).
+    const attempts_max = 2 * pool_count + 2;
+    for (0..attempts_max) |_| {
+        if (pool_free(h) == 0) break;
+        const client = for (random_clients) |client| {
+            if (!client_holds_buffer(h, client)) break client;
+        } else unreachable; // More clients than buffers.
+        sidecar_replace_if_closed(h);
+        // A new connection: what the old one was doing ends with it.
+        if (h.io.clients[client].connected) h.io.disconnect_client(client);
+        h.io.connect_client(client, TestHarness.http_listen_fd);
+        tick_until(h, client, client_idle);
+        h.io.stall_client(client, true);
+        h.sidecar.handle_result_data = answer.data();
+        var body_buf: [128]u8 = undefined;
+        h.io.inject_post(client, "/products", h.post_body(&body_buf));
+        tick_until(h, client, client_answered_or_pool_held);
+    }
+    assert(pool_free(h) == 0);
+}
+
+/// A page over its limit is a protocol violation: the server closes the
+/// sidecar's connection and kills its process. Another takes its place,
+/// as the supervisor starts one. Without it, every request after a
+/// run's first violation (about one answer in five is one) was answered
+/// with the failure page and held no buffer: whether a run reached a
+/// pool all held hung on two stalls overlapping before it, and one test
+/// run in three saw none. The kills are not what this test checks:
+/// their record, which has room for a few, is emptied.
+fn sidecar_replace_if_closed(h: *TestHarness) void {
+    if (h.server.sidecar_channels[0].ready) return;
+    h.sidecar_replace_closed();
+    h.killed_count = 0;
+}
+
 /// What the random runs reached, for the check that they reach it.
 const RandomSeen = struct {
     /// Steps after which some buffer was held, or all of them.
@@ -939,12 +1019,16 @@ fn random_run(seed: u64, answers: []const Answer, seen: *RandomSeen) !void {
     try std.testing.expect(h.storage.execute(row_taken, .{}));
     h.io.send_now_fault_probability = PRNG.ratio(prng.range_inclusive(u64, 0, 3), 4);
 
-    for (0..400) |_| {
+    const steps = 400;
+    const hold_step = prng.int_inclusive(usize, steps - 1);
+    for (0..steps) |step| {
+        if (step == hold_step) hold_every_buffer(&h, &answers[random_page_held]);
         random_client_step(&h, &prng, random_clients[prng.index(&random_clients)], answers);
         // Now and then a send fails: a client the kernel gave up on.
         if (prng.chance(PRNG.ratio(1, 50))) h.io.send_fault_probability = PRNG.ratio(1, 1);
         for (0..prng.range_inclusive(u32, 1, 4)) |_| h.tick_all();
         h.io.send_fault_probability = PRNG.Ratio.zero();
+        sidecar_replace_if_closed(&h);
         if (pool_free(&h) < pool_count) seen.held += 1;
         if (pool_free(&h) == 0) seen.exhausted += 1;
     }

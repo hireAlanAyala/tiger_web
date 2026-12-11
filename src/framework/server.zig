@@ -734,6 +734,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     @ptrCast(server),
                     on_connection_ready,
                     on_connection_close,
+                    on_connection_stream_sent,
                     &server.response_pool,
                 );
             }
@@ -1878,6 +1879,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     server.try_dispatch(c);
                 }
             }
+        }
+
+        /// Callback: a stream's send ended. The server opens no stream
+        /// yet: its side of live updates is the next step of
+        /// `docs/plans/live-updates.md`, which tells `Streams.send_end`.
+        fn on_connection_stream_sent(_: *anyopaque, conn: *Connection) void {
+            assert(conn.state == .streaming);
+            unreachable;
         }
 
         /// Callback: connection closed. Free resources and handle
@@ -4561,7 +4570,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
                     .sending => connections_sending += 1,
-                    .closing, .free => {},
+                    .streaming, .closing, .free => {},
                 }
             }
             // Pair: the sum of by-state counters equals the total active count.

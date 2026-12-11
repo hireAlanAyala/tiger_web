@@ -94,6 +94,8 @@ pub const SimIO = struct {
     pub const SimClient = struct {
         connected: bool,
         accepted: bool,
+        /// The server shut its socket down or closed it: the client
+        /// has seen the end of what it is sent.
         server_closed: bool,
         fd: fd_t,
         /// Which listener this client connects to. Models the OS:
@@ -652,6 +654,9 @@ pub const SimIO = struct {
         if (self.prng.chance(self.send_fault_probability)) return null;
         for (&self.clients) |*client| {
             if (client.fd == fd and client.connected) {
+                // Shut down: the kernel refuses (EPIPE), as for the
+                // send in `complete`.
+                if (client.server_closed) return null;
                 if (client.stalled) return null;
                 const max = @min(buffer.len, client.recv_buf.len - client.recv_len);
                 if (max == 0) return null;
@@ -668,7 +673,19 @@ pub const SimIO = struct {
         return null;
     }
 
-    pub fn shutdown(self: *SimIO, fd: fd_t, _: std.posix.ShutdownHow) void {
+    /// Shut a socket down, both ways, as the kernel does: what is
+    /// pending on it completes, and nothing waits on it any more. A
+    /// receive in flight completes with the bytes the peer had sent
+    /// before, or with end of file (0); a send in flight, or one
+    /// started after, fails (-1, EPIPE), a stalled one included. Both
+    /// at their next turn in `run_for_ns`: io_uring wakes an operation
+    /// waiting on a socket when it is shut down, and kqueue reports its
+    /// event (end of file). The fd stays open until `close`.
+    pub fn shutdown(self: *SimIO, fd: fd_t, how: std.posix.ShutdownHow) void {
+        assert(fd > 0);
+        // The one way the server shuts a socket down: `connection.zig`
+        // and `message_bus.zig` end a connection both ways.
+        assert(how == .both);
         for (&self.clients) |*client| {
             if (client.fd == fd) {
                 client.server_closed = true;
@@ -676,19 +693,37 @@ pub const SimIO = struct {
         }
     }
 
+    /// Close an fd, as io_uring's kernel does. With no operation on it
+    /// in flight, the socket is closed and the peer sees it. With one,
+    /// the operation holds the socket open past the close of its fd: it
+    /// is not cancelled and not completed, the peer sees no close, and
+    /// it completes later as on an open socket (when the peer sends or
+    /// goes away), into a completion its owner may have reused. (On
+    /// kqueue the close drops its event instead, and it never
+    /// completes.) So the server never closes an fd with an operation
+    /// on it: it shuts the socket down and waits for every completion
+    /// first (`connection.zig`, `terminate`), and a completion that came
+    /// back after a close would fail the callbacks' assertions. Only a
+    /// server's teardown (`Server.deinit`) closes with operations in
+    /// flight, and nothing runs after it.
     pub fn close(self: *SimIO, fd: fd_t) void {
-        for (&self.pending) |*p| {
-            if (p.active and p.completion.fd == fd) {
-                p.completion.operation = .none;
-                p.active = false;
-                self.pending_count -= 1;
-            }
-        }
+        assert(fd > 0);
+        if (self.pending_on(fd) > 0) return;
         for (&self.clients) |*client| {
             if (client.fd == fd) {
                 client.server_closed = true;
             }
         }
+    }
+
+    /// The operations in flight on `fd`: for tests that check that a
+    /// connection's every completion came back.
+    pub fn pending_on(self: *const SimIO, fd: fd_t) u32 {
+        var count: u32 = 0;
+        for (&self.pending) |*p| {
+            if (p.active and p.completion.fd == fd) count += 1;
+        }
+        return count;
     }
 
     /// TB pattern: advance tick, then process all completions where
@@ -751,14 +786,14 @@ pub const SimIO = struct {
                 }
                 for (&self.clients) |*client| {
                     if (client.connected and client.fd == completion.fd) {
-                        // After shutdown, recv returns 0 (EOF / graceful close).
-                        // Models real POSIX: shutdown(SHUT_BOTH) → recv
-                        // returns 0. This unblocks terminate_join.
-                        if (client.server_closed) {
+                        const remaining = client.send_len - client.send_pos;
+                        // After shutdown: the bytes the peer had sent,
+                        // then end of file (0), never a wait (`shutdown`).
+                        // This unblocks `terminate_join` and `close_join`.
+                        if (client.server_closed and remaining == 0) {
                             completion.callback(completion.context, 0);
                             return;
                         }
-                        const remaining = client.send_len - client.send_pos;
                         if (remaining == 0) {
                             completion.operation = .recv;
                             self.enqueue(completion);
@@ -790,6 +825,12 @@ pub const SimIO = struct {
                 }
                 for (&self.clients) |*client| {
                     if (client.connected and client.fd == completion.fd) {
+                        // Shut down: the send fails (EPIPE), whether it
+                        // waited or not (`shutdown`).
+                        if (client.server_closed) {
+                            completion.callback(completion.context, -1);
+                            return;
+                        }
                         // Not read: the send waits, as a socket's
                         // whose peer's window is shut.
                         if (client.stalled) {

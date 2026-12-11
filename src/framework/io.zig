@@ -483,6 +483,136 @@ test "peer_pid: the peer of a socket is the process that connected it" {
     try std.testing.expectEqual(@as(?posix.pid_t, self_pid), io.peer_pid(fds[1]));
 }
 
+/// What the kernel does with a socket's operations in flight when it is
+/// shut down or closed: the behaviour `connection.zig` ends a stream by
+/// (`terminate`) and `SimIO` models (`shutdown`, `close`). Checked on
+/// the kernel the tests run on: io_uring.
+const InFlightTest = struct {
+    const Result = struct {
+        completion: IO.Completion = .{},
+        result: ?i32 = null,
+
+        fn callback(context: *anyopaque, result: i32) void {
+            const self: *Result = @ptrCast(@alignCast(context));
+            assert(self.result == null);
+            self.result = result;
+        }
+    };
+
+    io: IO,
+    server: fd_t,
+    client: fd_t,
+
+    const fd_t = posix.fd_t;
+
+    /// A TCP connection over loopback, the server's end accepted, both
+    /// ends' buffers small so that a send soon waits.
+    fn init(test_case: *InFlightTest) !void {
+        test_case.io = try IO.init();
+        errdefer test_case.io.deinit();
+        const any = try std.net.Address.parseIp4("127.0.0.1", 0);
+        const listener = try test_case.io.open_listener(any);
+        defer posix.close(listener);
+
+        var address: std.net.Address = undefined;
+        var address_size: posix.socklen_t = @sizeOf(std.net.Address);
+        try posix.getsockname(listener, &address.any, &address_size);
+
+        test_case.client = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        const small = std.mem.toBytes(@as(c_int, 4096));
+        try posix.setsockopt(test_case.client, posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+        try posix.connect(test_case.client, &address.any, address.getOsSockLen());
+        test_case.server = test_case.io.try_accept(listener).?;
+        try posix.setsockopt(test_case.server, posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
+    }
+
+    /// Send until the kernel takes no more: the client reads nothing.
+    fn fill(test_case: *InFlightTest) void {
+        var bytes: [4096]u8 = undefined;
+        @memset(&bytes, 'x');
+        // Until no byte is taken over a few rounds: the acknowledgments
+        // in flight free room for a while after the first refusal.
+        var rounds_quiet: u32 = 0;
+        for (0..1_000) |_| {
+            if (rounds_quiet == 3) return;
+            if (test_case.io.send_now(test_case.server, &bytes)) |_| {
+                rounds_quiet = 0;
+            } else {
+                rounds_quiet += 1;
+                std.time.sleep(10 * std.time.ns_per_ms);
+            }
+        }
+        @panic("fill: the kernel kept taking bytes");
+    }
+
+    fn run_until_done(test_case: *InFlightTest, results: []const *const Result) !void {
+        for (0..200) |_| {
+            for (results) |result| {
+                if (result.result == null) break;
+            } else return;
+            test_case.io.run_for_ns(10 * std.time.ns_per_ms);
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "io: a shutdown completes a receive and a send in flight" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var test_case: InFlightTest = undefined;
+    try test_case.init();
+    defer test_case.io.deinit();
+    defer posix.close(test_case.client);
+    defer posix.close(test_case.server);
+
+    test_case.fill();
+    var receive: InFlightTest.Result = .{};
+    var send: InFlightTest.Result = .{};
+    var byte: [1]u8 = undefined;
+    var bytes: [4096]u8 = undefined;
+    @memset(&bytes, 'y');
+    const callback = InFlightTest.Result.callback;
+    test_case.io.recv(test_case.server, &byte, &receive.completion, &receive, callback);
+    test_case.io.send(test_case.server, &bytes, &send.completion, &send, callback);
+    for (0..5) |_| test_case.io.run_for_ns(10 * std.time.ns_per_ms);
+    // Both wait: the client sends nothing and reads nothing.
+    try std.testing.expectEqual(@as(?i32, null), receive.result);
+    try std.testing.expectEqual(@as(?i32, null), send.result);
+
+    test_case.io.shutdown(test_case.server, .both);
+    try test_case.run_until_done(&.{ &receive, &send });
+    // End of file, and the send refused (EPIPE): neither waits on.
+    try std.testing.expectEqual(@as(?i32, 0), receive.result);
+    try std.testing.expectEqual(@as(?i32, -1), send.result);
+}
+
+test "io: a close leaves a receive in flight, and the socket open, until the peer ends it" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var test_case: InFlightTest = undefined;
+    try test_case.init();
+    defer test_case.io.deinit();
+
+    var receive: InFlightTest.Result = .{};
+    var byte: [1]u8 = undefined;
+    const callback = InFlightTest.Result.callback;
+    test_case.io.recv(test_case.server, &byte, &receive.completion, &receive, callback);
+    test_case.io.run_for_ns(10 * std.time.ns_per_ms);
+    test_case.io.close(test_case.server);
+    for (0..5) |_| test_case.io.run_for_ns(10 * std.time.ns_per_ms);
+    // Not cancelled, not completed.
+    try std.testing.expectEqual(@as(?i32, null), receive.result);
+    // And the client saw no close: the receive holds the socket open.
+    var client_byte: [1]u8 = undefined;
+    const client_read = posix.recv(test_case.client, &client_byte, posix.MSG.DONTWAIT);
+    try std.testing.expectError(error.WouldBlock, client_read);
+
+    // The receive completes when the peer ends the connection, long
+    // after its fd was closed: into a completion its owner may have
+    // reused by then.
+    posix.close(test_case.client);
+    try test_case.run_until_done(&.{&receive});
+    try std.testing.expectEqual(@as(?i32, 0), receive.result);
+}
+
 // The per-OS implementations are TigerBeetle's, and so are their tests.
 // They are reached from here because a test binary cannot be rooted in
 // `io/`: its files import their siblings of this file.

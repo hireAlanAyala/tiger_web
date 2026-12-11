@@ -164,6 +164,67 @@ comptime {
     assert(sse_headers_without_cookie + auth.set_cookie_header_max <= sse.headers_max);
 }
 
+/// The most bytes of page a stream's event carries, for a page of one
+/// line: what a connection's own buffer (`http.send_buf_max`) leaves
+/// once the answer that opens a stream is in it, the longest of its
+/// parts (`sse.encode_stream_open`): the headers with room for the
+/// longest cookie and the chunk's size line (`sse.stream_event_offset`,
+/// 391), the event's framing (`sse.patch_event_overhead`, 48) and the
+/// chunk's CR LF. 65,536 - 391 - 48 - 2 = 65,095.
+///
+/// One bound for every event of a stream, its first or a later one: a
+/// page fits a stream or does not, whenever it is rendered. A stream
+/// never borrows a large buffer (`response_pool.zig`): one per stream
+/// would be held for the stream's whole life.
+pub const stream_page_max: u32 = http.send_buf_max - sse.stream_event_offset -
+    sse.patch_event_overhead - sse.stream_chunk_tail.len;
+
+/// Whether `page` fits an event of a stream once encoded, beside
+/// `page_fits` for an answer that is not a stream: its patch event
+/// (one data line per line of the page) and the chunk around it, after
+/// a stream's headers, within a connection's own buffer. The caller is
+/// the server, before it sends a stream's page: one that does not fit
+/// is a render that failed (`docs/plans/live-updates.md`, "Failure").
+/// `connection.zig` stops the server on one that reaches it.
+///
+/// The worst case is a page of only line breaks, 16 bytes each in the
+/// event: such a page fits up to 4,068 bytes, where a page of one line
+/// fits up to 65,095.
+///
+/// What it costs: a page within `stream_page_max` is read once to
+/// count its line breaks, at most 64 KiB.
+pub fn stream_page_fits(page: []const u8) bool {
+    // A page longer than the one-line bound cannot fit: no need to read it.
+    if (page.len > stream_page_max) return false;
+    return sse.patch_event_size(page) <= stream_event_max;
+}
+
+/// The most bytes of a stream's event: what a connection's buffer
+/// leaves after the headers, the chunk's size line and its CR LF.
+const stream_event_max = http.send_buf_max - sse.stream_event_offset - sse.stream_chunk_tail.len;
+
+comptime {
+    assert(sse.stream_event_offset == 391);
+    assert(stream_page_max == 65_095);
+    assert(stream_page_max == stream_event_max - sse.patch_event_overhead);
+    // The worst case of `stream_page_fits`: a page of only line breaks,
+    // 16 bytes each in the event. The largest such page that fits, and
+    // one byte more that does not.
+    const line_break_event_bytes = sse.patch_event_line_overhead + 1;
+    assert(sse.patch_event_overhead + line_break_event_bytes * 4_068 <= stream_event_max);
+    assert(sse.patch_event_overhead + line_break_event_bytes * 4_069 > stream_event_max);
+    // A stream's page is one a connection's buffer holds as an answer
+    // that is not a stream, too: a stream's framing is the larger.
+    assert(stream_page_max < page_max(.connection, true));
+    // The stream's headers keep 256 bytes for a cookie, as an SSE
+    // answer's (`sse.stream_headers_max`): the longest the server
+    // writes fits.
+    assert(auth.set_cookie_header_max <= 256);
+    // Every chunk a connection's buffer holds has a size of at most
+    // five hex digits (`sse.stream_chunk_head_max`).
+    assert(http.send_buf_max < 1 << 20);
+}
+
 /// Write HTTP headers right-aligned into the reserved space before the body.
 /// Always 200 OK — see decisions/always-200.md.
 pub fn backfill_headers(send_buf: []u8, body_len: usize, set_cookie_header: ?[]const u8) Response {

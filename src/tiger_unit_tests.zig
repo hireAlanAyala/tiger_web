@@ -191,6 +191,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_sql_values.zig",
     "src/sim_sidecar_workers.zig",
     "src/sim_io.zig",
+    "src/sim_connection_streams.zig",
     // Benchmark files — compiled as separate binaries by build.zig.
     "src/aegis_checksum_benchmark.zig",
     "src/crc_frame_benchmark.zig",

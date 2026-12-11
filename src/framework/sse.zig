@@ -305,6 +305,210 @@ comptime {
 pub const headers_max = (status_and_headers ++ "\r\n").len + 256; // room for Set-Cookie
 
 // =====================================================================
+// Streams (live updates, `docs/plans/live-updates.md`)
+// =====================================================================
+//
+// A stream is one chunked response that stays open: its headers, then
+// each event as one HTTP chunk (`<size in hex>\r\n<event>\r\n`), each
+// written into the connection's own send buffer while no other part of
+// it is being sent (`connection.zig`, `.streaming`).
+//
+// No part of a stream is ever the terminating chunk (`0\r\n\r\n`), and
+// nothing in the server writes one: a stream ends only by its
+// connection being closed, from either side, before it. Measured
+// (Chromium 158, Datastar 1.0.0-RC.7): Datastar opens a stream again
+// only when it ends as an error, and a chunked response cut before its
+// terminating chunk is one; a stream that ends with it is finished,
+// and its page is live no more. So a stream that has lived its time, a
+// visitor's streams after a session change, and a refusal for no place
+// (which the browser must ask again) all end the same way. Chunked and
+// not delimited by the close for the same reason: a server that was
+// killed would end a close-delimited stream as if it had finished.
+
+/// The status line and headers of a stream, without the blank line that
+/// ends them: a Set-Cookie header may follow. No Content-Length (a
+/// stream has none) and no `Connection: close` (the connection is kept
+/// for the stream's whole life). `Cache-Control: no-cache` and
+/// `X-Accel-Buffering: no`: no proxy holds an event back.
+pub const stream_status_and_headers = "HTTP/1.1 200 OK\r\n" ++
+    "Content-Type: text/event-stream\r\n" ++
+    "Cache-Control: no-cache\r\n" ++
+    "X-Accel-Buffering: no\r\n" ++
+    "Transfer-Encoding: chunked\r\n";
+
+/// A stream's headers with room for the longest cookie, as `headers_max`.
+pub const stream_headers_max = (stream_status_and_headers ++ "\r\n").len + 256;
+
+/// The size line before a chunk's bytes: at most five hex digits, for a
+/// chunk under 1 MiB (every chunk is within a connection's send buffer:
+/// `http_response.stream_page_fits`), and CR LF.
+pub const stream_chunk_head_max = "fffff\r\n".len;
+const stream_chunk_size_max: u32 = 0xfffff;
+/// What ends a chunk's bytes.
+pub const stream_chunk_tail = "\r\n";
+
+/// Where an event's bytes begin in the buffer it is encoded into: after
+/// room for the headers and the chunk's size line, which are written
+/// right-aligned before it once the event's size is known (the shape of
+/// `http_response.backfill_headers`). The event is read once.
+pub const stream_event_offset = stream_headers_max + stream_chunk_head_max;
+
+/// An SSE comment and the blank line after it: the heartbeat. Datastar
+/// ignores both (an event whose type is not one of its own).
+const stream_heartbeat_event = ":\n\n";
+
+/// The part of a stream encoded into a buffer: where it lies.
+pub const StreamBytes = struct {
+    offset: u32,
+    len: u32,
+};
+
+/// The answer that opens a stream: its headers, then the page as its
+/// first event, one chunk. `page` is not in `buf`, and fits
+/// (`http_response.stream_page_fits`).
+pub fn encode_stream_open(
+    buf: []u8,
+    set_cookie_header: ?[]const u8,
+    page: []const u8,
+) StreamBytes {
+    const event = encode_stream_event(buf, page);
+    const headers_len = stream_headers_len(set_cookie_header);
+    assert(headers_len <= event.offset);
+    const start = event.offset - headers_len;
+    write_stream_headers(buf[start..][0..headers_len], set_cookie_header);
+    return .{ .offset = @intCast(start), .len = @intCast(headers_len + event.len) };
+}
+
+/// A page as the next event of a stream: one chunk. `page` is not in
+/// `buf`, and fits (`http_response.stream_page_fits`).
+pub fn encode_stream_event(buf: []u8, page: []const u8) StreamBytes {
+    const event_len = encode_patch_event(buf[stream_event_offset..], page);
+    assert(event_len > 0);
+    assert(event_len <= stream_chunk_size_max);
+    const tail_start = stream_event_offset + event_len;
+    stdx.copy_disjoint(.exact, u8, buf[tail_start..][0..stream_chunk_tail.len], stream_chunk_tail);
+
+    var head_buf: [stream_chunk_head_max]u8 = undefined;
+    const head = stream_chunk_head(&head_buf, @intCast(event_len));
+    const start = stream_event_offset - head.len;
+    stdx.copy_disjoint(.exact, u8, buf[start..][0..head.len], head);
+    return .{
+        .offset = @intCast(start),
+        .len = @intCast(head.len + event_len + stream_chunk_tail.len),
+    };
+}
+
+/// A stream's heartbeat: one chunk holding an SSE comment.
+pub fn encode_stream_heartbeat(buf: []u8) StreamBytes {
+    var head_buf: [stream_chunk_head_max]u8 = undefined;
+    const head = stream_chunk_head(&head_buf, stream_heartbeat_event.len);
+    const parts = [_][]const u8{ head, stream_heartbeat_event, stream_chunk_tail };
+    return .{ .offset = 0, .len = @intCast(write_parts(buf, &parts)) };
+}
+
+/// A stream refused for no place: a stream's headers, then one chunk
+/// holding an SSE `retry` field of `retry_ms`, which Datastar waits
+/// before it asks again. The connection is then ended (no terminating
+/// chunk: the browser asks again only after an error).
+pub fn encode_stream_refusal(
+    buf: []u8,
+    set_cookie_header: ?[]const u8,
+    retry_ms: u32,
+) StreamBytes {
+    assert(retry_ms > 0);
+    var digits_buf: [10]u8 = undefined;
+    const digits = stdx.format_u32(&digits_buf, retry_ms);
+    var event_buf: ["retry: ".len + 10 + "\n\n".len]u8 = undefined;
+    const event_parts = [_][]const u8{ "retry: ", digits, "\n\n" };
+    const event = event_buf[0..write_parts(&event_buf, &event_parts)];
+
+    const headers_len = stream_headers_len(set_cookie_header);
+    write_stream_headers(buf[0..headers_len], set_cookie_header);
+    var head_buf: [stream_chunk_head_max]u8 = undefined;
+    const head = stream_chunk_head(&head_buf, @intCast(event.len));
+    const parts = [_][]const u8{ head, event, stream_chunk_tail };
+    const len = headers_len + write_parts(buf[headers_len..], &parts);
+    return .{ .offset = 0, .len = @intCast(len) };
+}
+
+fn stream_headers_len(set_cookie_header: ?[]const u8) usize {
+    const cookie_len = if (set_cookie_header) |cookie| cookie.len else 0;
+    const len = stream_status_and_headers.len + cookie_len + "\r\n".len;
+    assert(len <= stream_headers_max);
+    return len;
+}
+
+fn write_stream_headers(buf: []u8, set_cookie_header: ?[]const u8) void {
+    if (set_cookie_header) |cookie| assert(cookie.len > 0);
+    const parts = [_][]const u8{
+        stream_status_and_headers,
+        set_cookie_header orelse "",
+        "\r\n",
+    };
+    assert(write_parts(buf, &parts) == buf.len);
+}
+
+/// A chunk's size line: the size in lowercase hex, without leading
+/// zeros, and CR LF. Written by hand: no `std.fmt` on the send path.
+fn stream_chunk_head(buf: *[stream_chunk_head_max]u8, size: u32) []const u8 {
+    assert(size > 0);
+    assert(size <= stream_chunk_size_max);
+    const hex = "0123456789abcdef";
+    var digits: [5]u8 = undefined;
+    var position: usize = digits.len;
+    var rest = size;
+    while (rest > 0) : (rest >>= 4) {
+        position -= 1;
+        digits[position] = hex[rest & 0xf];
+    }
+    const parts = [_][]const u8{ digits[position..], "\r\n" };
+    return buf[0..write_parts(buf, &parts)];
+}
+
+/// Copy `parts` one after another to the start of `buf`; the bytes
+/// written.
+fn write_parts(buf: []u8, parts: []const []const u8) usize {
+    var position: usize = 0;
+    for (parts) |part| {
+        stdx.copy_disjoint(.exact, u8, buf[position..][0..part.len], part);
+        position += part.len;
+    }
+    assert(position <= buf.len);
+    return position;
+}
+
+comptime {
+    // Five hex digits hold the size of any chunk a connection's buffer
+    // holds (the bound `http_response.stream_page_fits` keeps).
+    assert(stream_chunk_size_max == (1 << 20) - 1);
+    assert(stream_chunk_head_max == 5 + 2);
+    assert(stream_event_offset < 1024);
+}
+
+/// The chunks of a stream's body (after its headers), joined: what the
+/// browser's event-stream parser reads. Null when the body is not whole
+/// chunks, or holds the terminating chunk (no stream ever sends one).
+/// Written into `out`, which the caller sizes. For tests: the server
+/// never reads a stream.
+pub fn read_stream_chunks(body: []const u8, out: []u8) ?[]const u8 {
+    assert(out.len >= body.len);
+    var position: usize = 0;
+    var out_len: usize = 0;
+    while (position < body.len) {
+        const line_end = std.mem.indexOfPos(u8, body, position, "\r\n") orelse return null;
+        const size = std.fmt.parseInt(u32, body[position..line_end], 16) catch return null;
+        if (size == 0) return null;
+        const data_start = line_end + 2;
+        if (body.len < data_start + size + 2) return null;
+        if (!std.mem.eql(u8, body[data_start + size ..][0..2], "\r\n")) return null;
+        stdx.copy_disjoint(.exact, u8, out[out_len..][0..size], body[data_start..][0..size]);
+        out_len += size;
+        position = data_start + size + 2;
+    }
+    return out[0..out_len];
+}
+
+// =====================================================================
 // Tests
 // =====================================================================
 
@@ -505,4 +709,61 @@ test "encode_signal_event: every line has its own data line" {
     const read = read_event_value(buf[0..len], "datastar-patch-signals", "signals", &read_buf);
     try std.testing.expectEqualStrings(content, read.?);
     try std.testing.expectEqual(signal_event_overhead + 3, signal_event_size("{a}"));
+}
+
+test "stream: the opening answer is the headers, then the page as one chunk" {
+    var buf: [64 * 1024]u8 = undefined;
+    const page = "<ul>\n  <li>a</li>\n</ul>";
+    const cookie = "Set-Cookie: tiger_id=abc; Path=/\r\n";
+    const encoded = encode_stream_open(&buf, cookie, page);
+    const answer = buf[encoded.offset..][0..encoded.len];
+    const headers = stream_status_and_headers ++ cookie ++ "\r\n";
+    try std.testing.expect(std.mem.startsWith(u8, answer, headers));
+
+    var chunks_buf: [4096]u8 = undefined;
+    const event = read_stream_chunks(answer[headers.len..], &chunks_buf).?;
+    var event_buf: [4096]u8 = undefined;
+    const expected = event_buf[0..encode_patch_event(&event_buf, page)];
+    try std.testing.expectEqualStrings(expected, event);
+    // One chunk: its size line, the event, CR LF.
+    try std.testing.expectEqual(headers.len + "65\r\n".len + 0x65 + 2, answer.len);
+    try std.testing.expect(std.mem.startsWith(u8, answer[headers.len..], "65\r\n"));
+
+    var read_buf: [4096]u8 = undefined;
+    const read = read_event_value(event, "datastar-patch-elements", "elements", &read_buf);
+    try std.testing.expectEqualStrings(page, read.?);
+
+    // Without a cookie, the same event after the headers alone.
+    const plain = encode_stream_open(&buf, null, page);
+    try std.testing.expectEqual(encoded.len - cookie.len, plain.len);
+}
+
+test "stream: an event, a heartbeat and a refusal are one chunk each" {
+    var buf: [64 * 1024]u8 = undefined;
+    const event = encode_stream_event(&buf, "<p>x</p>");
+    try std.testing.expectEqualStrings(
+        "38\r\nevent: datastar-patch-elements\ndata: elements <p>x</p>\n\n\r\n",
+        buf[event.offset..][0..event.len],
+    );
+    const heartbeat = encode_stream_heartbeat(&buf);
+    try std.testing.expectEqualStrings("3\r\n:\n\n\r\n", buf[heartbeat.offset..][0..heartbeat.len]);
+    const refusal = encode_stream_refusal(&buf, null, 60_000);
+    try std.testing.expectEqualStrings(
+        stream_status_and_headers ++ "\r\n" ++ "e\r\nretry: 60000\n\n\r\n",
+        buf[refusal.offset..][0..refusal.len],
+    );
+    // No terminating chunk in any of them.
+    var chunks_buf: [4096]u8 = undefined;
+    try std.testing.expect(read_stream_chunks("0\r\n\r\n", &chunks_buf) == null);
+}
+
+test "stream: a chunk's size line, at each count of hex digits" {
+    var head_buf: [stream_chunk_head_max]u8 = undefined;
+    const sizes = [_]u32{ 1, 0xf, 0x10, 0xff, 0x100, 0xabcd, 0x10000, stream_chunk_size_max };
+    const heads = [_][]const u8{ "1", "f", "10", "ff", "100", "abcd", "10000", "fffff" };
+    for (sizes, heads) |size, head| {
+        const line = stream_chunk_head(&head_buf, size);
+        try std.testing.expectEqualStrings(head, line[0 .. line.len - 2]);
+        try std.testing.expectEqualStrings("\r\n", line[line.len - 2 ..]);
+    }
 }

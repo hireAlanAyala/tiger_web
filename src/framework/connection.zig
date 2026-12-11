@@ -2,6 +2,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
+const http_response = @import("http_response.zig");
+const sse = @import("sse.zig");
 const constants = @import("constants.zig");
 const ResponsePool = @import("response_pool.zig").ResponsePool;
 const Identity = @import("message.zig").Identity;
@@ -15,6 +17,13 @@ const log = marks.wrap_log(std.log.scoped(.connection));
 /// parsed, the connection calls on_ready_fn to dispatch immediately.
 /// When a connection closes, it calls on_close_fn to free resources.
 /// The server tick does NOT scan connections for work.
+///
+/// A stream of live updates (`docs/plans/live-updates.md`) is a
+/// connection in `.streaming`: the answer to its request was a chunked
+/// response that stays open, and the server sends it events (pages and
+/// heartbeats), one at a time. It ends from either side by its socket
+/// being shut down, and is freed when the kernel has given back every
+/// completion it still held (`terminate`, `.closing`).
 ///
 /// `request_body_max` is the project's request body limit (the
 /// binding's): the parser refuses a longer body, and the receive buffer
@@ -32,7 +41,18 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             ready,
             /// The server has placed a response in the outbox, sending it.
             sending,
-            /// Connection is being closed.
+            /// A stream: the request's answer was the first event of a
+            /// chunked response that stays open (`stream_open`). Its
+            /// receive is always armed, into a buffer of its own, so
+            /// that a closed tab is seen; a send is in progress or not
+            /// (`stream_sending`). The request stays in the receive
+            /// buffer, untouched, for the stream's whole life: the
+            /// server dispatches it again for each re-render.
+            streaming,
+            /// A stream that ended, from either side: its socket is
+            /// shut down, and the kernel still owns a completion of it,
+            /// its receive, its send or both. Freed (`do_close`) when
+            /// the last comes back.
             closing,
         };
 
@@ -51,6 +71,15 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// Server callback: dispatched when a connection is closed
         /// and resources can be freed (fd closed, slot released).
         on_close_fn: *const fn (*anyopaque, *Connection) void,
+        /// Server callback: a stream's send ended, all its bytes sent
+        /// (the answer that opened it, an event or a heartbeat). The
+        /// server tells the streams' bookkeeping (`live.zig`,
+        /// `Streams.send_end`). Not called for a send a stream's end
+        /// cut short: the stream is closed then, and `on_close_fn` says
+        /// so when the connection is free. May be called before the
+        /// function that started the send returns (the send completed
+        /// at once).
+        on_stream_sent_fn: *const fn (*anyopaque, *Connection) void,
         context: *anyopaque,
 
         // Buffers are embedded, not pooled. At 64KB send + 12KB recv per
@@ -64,7 +93,13 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         // the rare large page, not for every connection.
         recv_buf: [http.recv_buf_size(request_body_max)]u8,
         recv_pos: u32,
+        /// The one receive in flight: of a request's bytes while
+        /// `.receiving`, of `stream_recv_buf` while `.streaming`.
         recv_completion: IO.Completion,
+        /// Where a stream's receive reads: not `recv_buf`, which holds
+        /// the stream's request. Whatever it receives ends the stream,
+        /// so one byte is all it needs room for.
+        stream_recv_buf: [1]u8,
 
         send_buf: [http.send_buf_max]u8,
         /// A large response buffer, borrowed for a response whose page
@@ -107,6 +142,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             context: *anyopaque,
             on_ready_fn: *const fn (*anyopaque, *Connection) void,
             on_close_fn: *const fn (*anyopaque, *Connection) void,
+            on_stream_sent_fn: *const fn (*anyopaque, *Connection) void,
             response_pool: *ResponsePool,
         ) Connection {
             return .{
@@ -115,10 +151,12 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .io = io,
                 .on_ready_fn = on_ready_fn,
                 .on_close_fn = on_close_fn,
+                .on_stream_sent_fn = on_stream_sent_fn,
                 .context = context,
                 .recv_buf = undefined,
                 .recv_pos = 0,
                 .recv_completion = .{},
+                .stream_recv_buf = undefined,
                 .send_buf = undefined,
                 .send_buf_large = null,
                 .response_pool = response_pool,
@@ -165,6 +203,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             if (conn.send_buf_large) |buffer| assert(conn.response_pool.held(buffer));
             switch (conn.state) {
                 .free => {
+                    // Freed only once the kernel owns none of its
+                    // completions: none can fire on the connection
+                    // that reuses it (`do_close`).
                     assert(conn.fd == 0);
                     assert(conn.recv_completion.operation == .none);
                     assert(conn.send_completion.operation == .none);
@@ -175,29 +216,82 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.fd > 0);
                     assert(conn.identity == null);
                     assert(conn.recv_pos <= conn.recv_buf.len);
+                    assert(conn.send_completion.operation == .none);
                 },
                 .ready => {
                     assert(conn.fd > 0);
                     assert(conn.request_consumed > 0);
                     assert(conn.request_consumed <= conn.recv_pos);
+                    assert(conn.recv_completion.operation == .none);
+                    assert(conn.send_completion.operation == .none);
                 },
                 .sending => {
                     assert(conn.fd > 0);
                     assert(conn.send_len > 0);
                     assert(conn.send_start + conn.send_len <= conn.send_buffer().len);
                     assert(conn.send_pos <= conn.send_len);
+                    assert(conn.recv_completion.operation == .none);
                 },
+                .streaming => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
+                    // Else it would be free (`close_join`).
+                    assert(conn.recv_completion.operation != .none or
+                        conn.send_completion.operation != .none);
                 },
+            }
+        }
+
+        fn invariants_streaming(conn: *const Connection) void {
+            assert(conn.state == .streaming);
+            assert(conn.fd > 0);
+            assert(conn.is_datastar_request);
+            assert(conn.identity != null);
+            // The request, kept for the re-renders, and nothing after it.
+            assert(conn.request_consumed > 0);
+            assert(conn.request_consumed == conn.recv_pos);
+            // The receive is armed for the stream's whole life: what it
+            // completes with ends the stream.
+            assert(conn.recv_completion.operation == .recv);
+            assert(conn.send_start + conn.send_len <= conn.send_buf.len);
+            if (conn.stream_sending()) {
+                assert(conn.send_pos < conn.send_len);
+            } else {
+                assert(conn.send_len == 0);
+                assert(conn.send_pos == 0);
+                assert(conn.send_completion.operation == .none);
             }
         }
 
         fn recv_callback(ctx: *anyopaque, result: i32) void {
             const conn: *Connection = @ptrCast(@alignCast(ctx));
-            assert(conn.state == .receiving);
+            // A completion comes back only to the connection that
+            // submitted it: a connection is freed, and reused, only
+            // once the kernel holds none of its completions.
+            assert(conn.fd > 0);
+            assert(conn.recv_completion.operation == .none);
             defer if (constants.verify) conn.invariants();
 
+            switch (conn.state) {
+                .receiving => conn.recv_request(result),
+                // End of file, an error or a byte: the tab closed, or
+                // the client did what a stream's client never does.
+                // Either way the stream is over.
+                .streaming => {
+                    log.mark.debug(
+                        "stream: ended by the client fd={d} result={d}",
+                        .{ conn.fd, result },
+                    );
+                    conn.terminate();
+                },
+                .closing => conn.close_join(),
+                .free, .ready, .sending => unreachable,
+            }
+        }
+
+        fn recv_request(conn: *Connection, result: i32) void {
+            assert(conn.state == .receiving);
+            assert(conn.send_completion.operation == .none);
             stdx.maybe(result <= 0);
             if (result <= 0) {
                 log.mark.debug(
@@ -221,7 +315,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 // Need more bytes — re-submit recv immediately.
                 conn.submit_recv();
             }
-            // .closing is handled by do_close already called above.
+            // .free: the request was invalid, and do_close ran.
         }
 
         /// Try to parse an HTTP request from the current recv buffer.
@@ -300,8 +394,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// TB pattern: try synchronous send first (fast-path), only
         /// fall back to async if the socket would block.
         pub fn submit_send(conn: *Connection) void {
-            assert(conn.state == .sending);
+            assert(conn.state == .sending or conn.state == .streaming);
             assert(conn.send_pos < conn.send_len);
+            assert(conn.send_completion.operation == .none);
 
             const send_buf = conn.send_buffer();
             // Fast-path: try synchronous non-blocking send.
@@ -314,7 +409,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             }
 
             if (conn.send_pos >= conn.send_len) {
-                conn.send_complete();
+                conn.send_done();
                 return;
             }
 
@@ -325,9 +420,28 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.io.send(conn.fd, buf, &conn.send_completion, @ptrCast(conn), send_callback);
         }
 
+        /// Every byte of the send is sent: a response's, or a stream's
+        /// part.
+        fn send_done(conn: *Connection) void {
+            assert(conn.send_pos == conn.send_len);
+            assert(conn.send_completion.operation == .none);
+            switch (conn.state) {
+                .sending => conn.send_complete(),
+                .streaming => {
+                    // No send in progress: the next may start.
+                    conn.send_start = 0;
+                    conn.send_len = 0;
+                    conn.send_pos = 0;
+                    conn.on_stream_sent_fn(conn.context, conn);
+                },
+                .free, .receiving, .ready, .closing => unreachable,
+            }
+        }
+
         /// Complete a fully-sent response — shared by fast-path and callback.
         /// TB pattern: callback drives the next step immediately.
         fn send_complete(conn: *Connection) void {
+            assert(conn.state == .sending);
             assert(conn.send_pos >= conn.send_len);
             // Before either branch: the next pipelined request may be
             // dispatched below, and its large page may want this one.
@@ -372,13 +486,31 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
 
         fn send_callback(ctx: *anyopaque, result: i32) void {
             const conn: *Connection = @ptrCast(@alignCast(ctx));
-            assert(conn.state == .sending);
+            // As in `recv_callback`: only the connection that submitted
+            // the send gets its completion.
+            assert(conn.fd > 0);
+            assert(conn.send_completion.operation == .none);
             defer if (constants.verify) conn.invariants();
+
+            switch (conn.state) {
+                .sending, .streaming => {},
+                // The stream ended while its send was in flight: the
+                // shutdown made the kernel give it back, sent or not.
+                .closing => {
+                    conn.close_join();
+                    return;
+                },
+                .free, .receiving, .ready => unreachable,
+            }
 
             stdx.maybe(result <= 0);
             if (result <= 0) {
                 log.mark.debug("send: error fd={d} result={d}", .{ conn.fd, result });
-                conn.do_close();
+                switch (conn.state) {
+                    .sending => conn.do_close(),
+                    .streaming => conn.terminate(),
+                    else => unreachable,
+                }
                 return;
             }
 
@@ -386,22 +518,194 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.send_pos <= conn.send_len);
 
             if (conn.send_pos >= conn.send_len) {
-                conn.send_complete();
+                conn.send_done();
             } else {
                 // Partial send — re-submit immediately for remaining bytes.
                 conn.submit_send();
             }
         }
 
+        // =================================================================
+        // Streams (live updates)
+        // =================================================================
+        //
+        // The server calls these; every stream function but
+        // `stream_refuse` is for a connection the server made a stream.
+        // It asks the streams' bookkeeping (`live.zig`) before it sends:
+        // a stream has at most one send in progress, and a new event or
+        // heartbeat is started only after `on_stream_sent_fn` said the
+        // last one ended. A connection that is `.closing` is a stream
+        // that ended: the server sends it nothing more and waits for
+        // `on_close_fn`.
+        //
+        // A stream's events are encoded into the connection's own send
+        // buffer: a stream never borrows a large one. The server checks
+        // a page with `http_response.stream_page_fits` first.
+
+        /// Answer the ready request with `page` as the first event of a
+        /// stream, and keep the connection open: `.streaming`. The
+        /// request is a Datastar request, its identity resolved; its
+        /// bytes stay in the receive buffer for the stream's whole life.
+        /// `set_cookie_header` is the cookie the server gives, if any.
+        /// `on_stream_sent_fn` says when the answer is sent. A request
+        /// that came with bytes after it ends the stream at once: a
+        /// stream's client sends nothing more.
+        pub fn stream_open(
+            conn: *Connection,
+            page: []const u8,
+            set_cookie_header: ?[]const u8,
+        ) void {
+            assert(conn.state == .ready);
+            assert(conn.is_datastar_request);
+            assert(conn.identity != null);
+            assert(conn.send_buf_large == null);
+            assert(conn.request_consumed > 0);
+            assert(conn.request_consumed <= conn.recv_pos);
+            stream_page_check(page);
+
+            const encoded = sse.encode_stream_open(&conn.send_buf, set_cookie_header, page);
+            conn.state = .streaming;
+            // What the last response on this connection left: no send.
+            conn.send_start = 0;
+            conn.send_len = 0;
+            conn.send_pos = 0;
+            if (conn.recv_pos > conn.request_consumed) {
+                log.mark.debug("stream: bytes after its request fd={d}", .{conn.fd});
+                conn.terminate();
+                return;
+            }
+            // Armed before the send starts: a send may end at once, and
+            // the server is told in the middle of this call.
+            conn.io.recv(
+                conn.fd,
+                &conn.stream_recv_buf,
+                &conn.recv_completion,
+                @ptrCast(conn),
+                recv_callback,
+            );
+            conn.stream_send(encoded);
+        }
+
+        /// Send `page` as the stream's next event.
+        pub fn stream_event(conn: *Connection, page: []const u8) void {
+            assert(conn.state == .streaming);
+            assert(!conn.stream_sending());
+            stream_page_check(page);
+            conn.stream_send(sse.encode_stream_event(&conn.send_buf, page));
+        }
+
+        /// Send the stream a heartbeat: an SSE comment, which the
+        /// browser ignores, so that a quiet stream is not cut by a proxy
+        /// and a reader that went away is found by the kernel's send
+        /// timeout.
+        pub fn stream_heartbeat(conn: *Connection) void {
+            assert(conn.state == .streaming);
+            assert(!conn.stream_sending());
+            conn.stream_send(sse.encode_stream_heartbeat(&conn.send_buf));
+        }
+
+        /// End the stream from the server's side (it lived its time, or
+        /// its visitor's session changed), without the terminating
+        /// chunk, so that the browser opens it again. A send in progress
+        /// is cut short. `on_close_fn` says when the connection is free.
+        pub fn stream_end(conn: *Connection) void {
+            assert(conn.state == .streaming);
+            log.debug("stream: ended by the server fd={d}", .{conn.fd});
+            conn.terminate();
+        }
+
+        /// Refuse the ready stream request for no place: a stream's
+        /// headers, one chunk with the SSE retry of `retry_ms`, then the
+        /// connection ended without the terminating chunk, so that the
+        /// browser asks again after the retry. No stream is opened: the
+        /// connection closes once the refusal is sent, whatever the
+        /// request asked for.
+        pub fn stream_refuse(
+            conn: *Connection,
+            retry_ms: u32,
+            set_cookie_header: ?[]const u8,
+        ) void {
+            assert(conn.state == .ready);
+            assert(conn.is_datastar_request);
+            assert(conn.send_buf_large == null);
+            assert(retry_ms > 0);
+            const encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
+            conn.keep_alive = false;
+            conn.set_response(encoded.offset, encoded.len);
+        }
+
+        /// Whether a send of the stream is in progress.
+        pub fn stream_sending(conn: *const Connection) bool {
+            assert(conn.state == .streaming);
+            return conn.send_len > 0;
+        }
+
+        fn stream_send(conn: *Connection, encoded: sse.StreamBytes) void {
+            assert(conn.state == .streaming);
+            assert(conn.send_len == 0);
+            assert(encoded.len > 0);
+            assert(encoded.offset + encoded.len <= conn.send_buf.len);
+            conn.send_start = encoded.offset;
+            conn.send_len = encoded.len;
+            conn.send_pos = 0;
+            conn.submit_send();
+        }
+
+        /// A page that does not fit a stream is the server's to refuse
+        /// (`http_response.stream_page_fits`): one that reaches here is
+        /// a bug, and is not cut.
+        fn stream_page_check(page: []const u8) void {
+            if (!http_response.stream_page_fits(page)) {
+                @panic("stream page exceeded the connection's buffer once encoded");
+            }
+        }
+
+        /// End a stream: shut its socket down, both ways, and free the
+        /// connection once the kernel has given back every completion it
+        /// still holds. The shutdown is what makes it give them back:
+        /// the receive completes (end of file, or bytes the peer had
+        /// sent) and a send in flight completes (bytes it had sent, or
+        /// an error), on io_uring and on kqueue alike. A close instead
+        /// would leave them in flight (`do_close`). The model is
+        /// TigerBeetle's message bus (`terminate`, `terminate_join`,
+        /// `terminate_close`); `SimIO` models the kernel's side.
+        fn terminate(conn: *Connection) void {
+            assert(conn.state == .streaming);
+            conn.io.shutdown(conn.fd, .both);
+            conn.state = .closing;
+            conn.close_join();
+        }
+
+        /// Free the closing connection if the kernel holds none of its
+        /// completions; else the last to come back calls this again.
+        fn close_join(conn: *Connection) void {
+            assert(conn.state == .closing);
+            if (conn.recv_completion.operation != .none) return;
+            if (conn.send_completion.operation != .none) return;
+            conn.do_close();
+        }
+
         /// Close the connection: close fd, reset state, notify server.
         /// TB pattern: close happens immediately in the callback, not
         /// deferred to tick. The server's on_close_fn decrements
         /// connections_used and handles any pipeline cleanup.
+        ///
+        /// Only with no completion in the kernel's hands. On io_uring a
+        /// receive or send in flight holds the socket open past the
+        /// close of its fd (no FIN is sent, and the operation waits on
+        /// for as long as the peer does); on kqueue the close drops its
+        /// event, and it never comes back. Either way the connection
+        /// would be reused with a completion it cannot account for. A
+        /// connection that is not streaming has none here: every exit
+        /// but a completed send ends here from the callback of its one
+        /// operation (a send error, a peer that closed, invalid HTTP),
+        /// or with none submitted (a full receive buffer, a response
+        /// whose request asked for the close). A stream ends through
+        /// `terminate`, which waits for both of its own.
         pub fn do_close(conn: *Connection) void {
-            // Every exit but a completed send ends here: a send error, a
-            // peer that closed, invalid HTTP, a full receive buffer. A
-            // send is in flight only in `.sending`, and a connection in
-            // it closes only from `send_callback`, its send completed.
+            assert(conn.state != .free);
+            assert(conn.recv_completion.operation == .none);
+            assert(conn.send_completion.operation == .none);
             conn.send_buffer_release();
             if (conn.fd > 0) {
                 log.debug("closing connection fd={d}", .{conn.fd});
