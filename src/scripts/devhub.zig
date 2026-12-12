@@ -600,6 +600,7 @@ const coverage_events_max = .{
     .render = 100_000, // 5.8 s.
     .cron = 100_000, // A pure state machine: under a second without kcov.
     .live = 100_000, // A pure state machine against its model.
+    .failure_record = 1_000, // Each event writes, damages and reads a file.
     // Each event is a request through the whole server: fewer of them.
     .sidecar_answer = 10_000, // 3.7 s.
     .mutation_turn = 10_000, // 2.6 s without kcov.

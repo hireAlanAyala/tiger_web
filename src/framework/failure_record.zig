@@ -161,13 +161,29 @@ pub const Cause = enum(u8) {
     sidecar_closed = 12,
     /// The sidecar did not answer in time; its process was killed.
     time_limit = 13,
+    /// A worker's run threw: its failure text is the worker's.
+    worker_failed = 14,
+    /// A worker's run returned a result over `worker_result_max`.
+    worker_result_too_large = 15,
+    /// A worker's run asked more than `worker_queries_max` queries.
+    worker_queries_too_many = 16,
+    /// A worker's run passed its own timeout (`// timeout`).
+    worker_deadline = 17,
+    /// A worker's run was cut off: its sidecar process ended.
+    worker_process_ended = 18,
 };
 
 /// Every cause's kind, in one place.
 pub fn kind_of(cause: Cause) Kind {
     return switch (cause) {
-        .sidecar_failed, .query_failed, .write_failed => .application,
-        .answer_over_limit, .handle_refused, .page_too_large => .limit,
+        .sidecar_failed, .query_failed, .write_failed, .worker_failed => .application,
+        .answer_over_limit,
+        .handle_refused,
+        .page_too_large,
+        .worker_result_too_large,
+        .worker_queries_too_many,
+        .worker_deadline,
+        => .limit,
         .answer_violation => .protocol,
         .commit_failed,
         .no_room,
@@ -175,20 +191,23 @@ pub fn kind_of(cause: Cause) Kind {
         .send_failed,
         .sidecar_closed,
         .time_limit,
+        .worker_process_ended,
         => .infrastructure,
     };
 }
 
-/// What the operation was (`PipelineSlot.kind` in `server.zig`).
+/// What the operation was (`PipelineSlot.kind` in `server.zig`), or a
+/// worker's run, which holds no slot.
 pub const SlotKind = enum(u8) {
     request = 1,
     worker_completion = 2,
     cron = 3,
     stream = 4,
+    worker_run = 5,
 };
 
 /// Where it was: the server's stages (`server.CommitStage`) but `idle`,
-/// numbered for the file.
+/// numbered for the file. A worker's run has none: 0 in the file.
 pub const Stage = enum(u8) {
     route = 1,
     prefetch = 2,
@@ -300,7 +319,8 @@ pub const Record = struct {
     time_ms: i64,
     slot_kind: SlotKind,
     operation: protocol.OperationValue,
-    stage: Stage,
+    /// Null for a worker's run.
+    stage: ?Stage,
     cause: Cause,
     outcome: Outcome,
     applied_op: u64 = 0,
@@ -365,16 +385,33 @@ pub const Writer = struct {
     /// Open the file at `path`, making it if it is not there. A file
     /// whose header is not this format with these slots is moved aside
     /// (`aside_suffix`), never deleted, and a new one is made. The file
-    /// is scanned once, for the newest record. An error here is the
-    /// operator's (a directory the server cannot write): the caller
-    /// does not start.
-    pub fn open(path: [:0]const u8, options: Options) error{FailuresUnusable}!Writer {
+    /// is scanned once, for the newest record.
+    ///
+    /// `error.FailuresUnusable`: the path cannot be opened or made (a
+    /// directory the server cannot write), or names something that is
+    /// not a regular file: the operator's mistake, said at once, and
+    /// the caller does not start. `error.FailuresNoSpace`: the disk is
+    /// full, or the user's quota spent, while the file's header was
+    /// written: the caller starts without a record (as a write that
+    /// fails later is counted and the server keeps running), and the
+    /// next start moves the unfinished file aside.
+    pub fn open(
+        path: [:0]const u8,
+        options: Options,
+    ) error{ FailuresUnusable, FailuresNoSpace }!Writer {
         assert(path.len > 0);
         assert(options.slot_count > 0);
         assert(options.slot_count <= slots_max);
-        const fd = file_open(path, options) catch |err| {
-            log.err("{s}: the failure record cannot be opened ({})", .{ path, err });
-            return error.FailuresUnusable;
+        const fd = file_open(path, options) catch |err| switch (err) {
+            error.NoSpaceLeft, error.DiskQuota => {
+                log.warn("{s}: no room on the disk for the failure record's header " ++
+                    "({}): the server runs without one", .{ path, err });
+                return error.FailuresNoSpace;
+            },
+            else => {
+                log.err("{s}: the failure record cannot be opened ({})", .{ path, err });
+                return error.FailuresUnusable;
+            },
         };
         var writer = Writer{
             .target = .{ .file = fd },
@@ -426,6 +463,11 @@ pub const Writer = struct {
         assert(record.call.len <= protocol.frame_max);
         assert(record.answer.len <= protocol.frame_max);
         if (record.outcome != .saved_not_shown) assert(record.applied_op == 0);
+        // Pair: only a worker's run is outside the pipeline's stages,
+        // and only a run or a completion names a dispatch.
+        assert((record.stage == null) == (record.slot_kind == .worker_run));
+        if (record.slot_kind == .worker_run) assert(record.dispatch_op > 0);
+        if (record.dispatch_op == 0) assert(record.attempt == 0);
         assert(writer.tick_records <= failure_records_per_tick_max);
         if (writer.tick_records == failure_records_per_tick_max) {
             writer.tick_dropped += 1;
@@ -495,7 +537,7 @@ pub const Writer = struct {
             .operation = record.operation,
             .failure_text_len = @intCast(record.failure_text.len),
             .slot_kind = @intFromEnum(record.slot_kind),
-            .stage = @intFromEnum(record.stage),
+            .stage = if (record.stage) |stage| @intFromEnum(stage) else 0,
             .kind = @intFromEnum(kind_of(record.cause)),
             .cause = @intFromEnum(record.cause),
             .outcome = @intFromEnum(record.outcome),
@@ -560,7 +602,9 @@ fn file_open(path: [:0]const u8, options: Options) !std.posix.fd_t {
     const fd = try std.posix.open(path, flags, 0o600);
     errdefer std.posix.close(fd);
 
-    const size: u64 = @intCast((try std.posix.fstat(fd)).size);
+    const stat = try std.posix.fstat(fd);
+    if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
+    const size: u64 = @intCast(stat.size);
     if (size > 0) {
         var found: FileHeader = undefined;
         const read = try std.posix.pread(fd, std.mem.asBytes(&found), 0);
@@ -623,8 +667,8 @@ fn sequence_scan(source: Target, slot_count: u32) u64 {
         switch (slot_header_read(source, slot_count, @intCast(index), &header)) {
             .empty, .torn => {},
             .valid => {
-                // Pair: `write` puts record `sequence` in slot
-                // `sequence % slot_count`.
+                // Pair: `slot_header_read` checked that the slot is the
+                // one `write` puts record `sequence` in.
                 assert(header.sequence % slot_count == index);
                 sequence_max = @max(sequence_max orelse 0, header.sequence);
             },
@@ -715,6 +759,9 @@ pub fn slot_header_read(
     if (header.failure_text_len > protocol.failure_text_max) return .torn;
     if (header.call_len > protocol.frame_max) return .torn;
     if (header.answer_len > protocol.frame_max) return .torn;
+    // A header that checks in a slot its number does not name was
+    // copied there: not a record this file's writer put in that slot.
+    if (header.sequence % slot_count != index) return .torn;
     return .valid;
 }
 

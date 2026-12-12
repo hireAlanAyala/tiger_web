@@ -122,6 +122,7 @@ What the server keeps, and where:
 | `app.db.wal` | The server's write-ahead log, beside its database. Move them together, back them up together, restore them together |
 | `app.db.wal.aside-...` | Entries the server took out of its log at a start: the database did not hold what they record (the server had died in the middle of a request, or the database was restored from an older copy), or the end of the log could not be read. Kept for you to read. The server never reads them. Delete them when you have no use for them |
 | The table `tiger_web_log`, in `app.db` | One row, the server's own: which log belongs to this database, and how far the work of workers is saved. Your handlers cannot read or change it: every name that begins with `tiger_web_` (in any case) is the framework's. SQL of a handler, a worker or a prefetch that names one fails as SQL that cannot be run (the request gets the failure page, a worker's query fails), and the build stops at SQL it can read that names one. `schema apply` refuses a schema that creates, changes or uses a table, index, trigger or view so named, attaches another database, or sets `PRAGMA writable_schema` |
+| `app.db.failures` | The newest 256 failures, each under the reference its failure page shows: why it failed and, with `--failures-inputs` (which `dev` gives), what the handler was given. Sparse: about 4 KiB of disk per failure without inputs. `--failures=<N>` sets how many, 0 none. Read it with `tiger-web failures app.db`: [When something fails](failures.md) |
 | `/dev/shm/tiger-<port>`, `tiger-<port>-workers` | Memory shared with the sidecar, about 11 MB. One pair per port: the next server on the port replaces them |
 
 **Stopping it.** The server has no shutdown procedure. Kill it. What it
@@ -223,5 +224,6 @@ docker run -p 3000:3000 -v myapp-data:/data -e SECRET_KEY=<32 bytes> \
 
 | | |
 |---|---|
+| `tiger-web failures app.db [<reference>]` | The failures the server kept, newest first, or one in full by its reference ([When something fails](failures.md)) |
 | `tiger-web trace --max=50mb :3000` | Capture a Chrome Tracing file from the running server on port 3000 |
 | `tiger-web start --log-debug ...` | Debug log output |

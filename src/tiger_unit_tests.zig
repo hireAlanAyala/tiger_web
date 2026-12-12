@@ -83,6 +83,7 @@ comptime {
     _ = @import("framework/server_streams.zig");
     _ = @import("framework/failure_record.zig");
     _ = @import("framework/server_failures.zig");
+    _ = @import("failures_command.zig");
 
     // NOTE: framework/stdx/* files are intentionally NOT imported
     // here. tiger_unit_tests.zig has `stdx` wired as a module (via

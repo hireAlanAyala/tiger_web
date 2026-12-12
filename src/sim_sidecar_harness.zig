@@ -1347,6 +1347,30 @@ pub const TestHarness = struct {
         return found;
     }
 
+    /// How many records the failure record holds.
+    pub fn failures_count(h: *TestHarness) u32 {
+        const writer = &h.failures.?;
+        return failure_record.count_valid(writer.target, writer.slot_count);
+    }
+
+    /// The newest record, or null when there is none.
+    pub fn failure_newest(h: *TestHarness) ?failure_record.SlotHeader {
+        const writer = &h.failures.?;
+        var newest: ?failure_record.SlotHeader = null;
+        var header: failure_record.SlotHeader = undefined;
+        for (0..writer.slot_count) |index| {
+            const read = failure_record.slot_header_read(
+                writer.target,
+                writer.slot_count,
+                @intCast(index),
+                &header,
+            );
+            if (read != .valid) continue;
+            if (newest == null or header.sequence > newest.?.sequence) newest = header;
+        }
+        return newest;
+    }
+
     pub const FailureFound = struct {
         index: u32,
         header: failure_record.SlotHeader,

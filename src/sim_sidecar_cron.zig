@@ -8,6 +8,7 @@
 //! they are held to through the server.
 
 const std = @import("std");
+const failure_record = @import("framework/failure_record.zig");
 const assert = std.debug.assert;
 const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
@@ -355,6 +356,7 @@ const Failure = enum { handler, violation, timeout, closed, write };
 /// twice that after the second, and its interval again after the
 /// success, which resets the count.
 fn backoff_check(h: *TestHarness, failure: Failure) !void {
+    try h.failures_record(8, false);
     h.connect_sidecar();
     h.sidecar.cron_operation = purge;
     const purge_entry = entry(h, purge_index);
@@ -392,6 +394,20 @@ fn backoff_check(h: *TestHarness, failure: Failure) !void {
         };
         try sidecar_harness.expect_failures_counted(h, failures_before, .cron_runs, outcome, 1);
         try std.testing.expectEqual(failures, purge_entry.failures);
+        // Each failed run is recorded, as a cron's, with its cause.
+        try std.testing.expectEqual(failures, h.failures_count());
+        const record = h.failure_newest().?;
+        const cron_kind: u8 = @intFromEnum(failure_record.SlotKind.cron);
+        try std.testing.expectEqual(cron_kind, record.slot_kind);
+        try std.testing.expectEqual(@intFromEnum(purge), record.operation);
+        const cause: failure_record.Cause = switch (failure) {
+            .handler => .sidecar_failed,
+            .violation => .answer_violation,
+            .timeout => .time_limit,
+            .closed => .sidecar_closed,
+            .write => .write_failed,
+        };
+        try std.testing.expectEqual(@intFromEnum(cause), record.cause);
         const wait_expected = purge_interval_ticks << @intCast(failures - 1);
         try std.testing.expectEqual(wait_expected, purge_entry.wait_ticks);
         switch (failure) {
@@ -466,6 +482,7 @@ test "cron: a run refused for room waits its interval, and is not counted a fail
     try h.init_options(.{ .wal = true });
     defer h.deinit();
 
+    try h.failures_record(8, false);
     h.connect_sidecar();
     h.connect_http();
     h.sidecar.cron_operation = purge;
@@ -488,6 +505,8 @@ test "cron: a run refused for room waits its interval, and is not counted a fail
     try sidecar_harness.expect_failures_counted(&h, failures_before, .cron_runs, .no_room, 1);
     try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
     try std.testing.expectEqual(purge_interval_ticks, entry(&h, purge_index).wait_ticks);
+    // The failure is recorded; the refusal for room is not.
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
 }
 
 test "cron: a run that dispatches while the log is off is refused whole, and is not a failure" {

@@ -161,6 +161,25 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             deliveries: u8 = 0,
             /// How many queries the worker has been answered.
             queries: u8 = 0,
+            /// The run's reference (`failure_record.zig`), in its log
+            /// lines and its record when it does not return: set by the
+            /// server once the CALL is out (`Server.Workers`). Each run
+            /// has its own; in memory only, never in the log or a frame.
+            reference: u128 = 0,
+            /// Why the run failed, when `outcome` is `failed`: the
+            /// server's refusals here are told apart from the worker's
+            /// own failure, whose text is its result.
+            run_failure: RunFailure = .none,
+
+            pub const RunFailure = enum(u8) {
+                none,
+                /// The worker answered with the failure flag.
+                threw,
+                /// Its result was over `constants.worker_result_max`.
+                result_too_large,
+                /// It asked more than `constants.worker_queries_max`.
+                queries_too_many,
+            };
 
             pub fn dispatch_id(entry: *const Entry) DispatchId {
                 assert(entry.state != .free);
@@ -465,11 +484,14 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // document is not what the worker returned. The worker
             // failed to return something its completion can be given.
             if (result.data.len > constants.worker_result_max) {
-                log.warn("worker result is {d} bytes, the limit is {d}: taken as a failure", .{
+                log.warn("ref={x:0>32}: worker result is {d} bytes, the limit is {d}: " ++
+                    "taken as a failure", .{
+                    entry.reference,
                     result.data.len,
                     constants.worker_result_max,
                 });
                 entry.outcome = .failed;
+                entry.run_failure = .result_too_large;
                 entry.result_len = 0;
                 entry.state = .completed;
                 return;
@@ -478,6 +500,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 .success => .returned,
                 .failure => .failed,
             };
+            if (flag == .failure) entry.run_failure = .threw;
             stdx.copy_disjoint(
                 .exact,
                 u8,
@@ -518,7 +541,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(entry.queries <= constants.worker_queries_max);
             const over_limit = entry.queries == constants.worker_queries_max;
             if (over_limit) {
-                log.warn("worker slot {d}: more than {d} queries: taken as a failure", .{
+                log.warn("ref={x:0>32}: worker slot {d}: more than {d} queries: taken as " ++
+                    "a failure", .{
+                    entry.reference,
                     slot_index,
                     constants.worker_queries_max,
                 });
@@ -549,6 +574,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             if (over_limit) {
                 entry.outcome = .failed;
+                entry.run_failure = .queries_too_many;
                 entry.result_len = 0;
                 entry.state = .completed;
             } else {

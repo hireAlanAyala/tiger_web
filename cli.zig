@@ -59,7 +59,7 @@ const CLIArgs = union(enum) {
         \\
         \\  In a project that has been built, the commands of its server
         \\  (tigerweb/bin/tiger-web), which this program passes on to it:
-        \\  tiger-web start | trace | schema | benchmark   [their own arguments]
+        \\  tiger-web start | trace | schema | failures | benchmark   [their own arguments]
         \\
     ;
 };
@@ -137,11 +137,11 @@ pub fn main() !void {
 }
 
 // =============================================================
-// tiger-web start | trace | schema | benchmark
+// tiger-web start | trace | schema | failures | benchmark
 // =============================================================
 
 /// The commands of a project's server (`src/main.zig`, `CLIArgs`).
-const server_commands = [_][]const u8{ "start", "trace", "schema", "benchmark" };
+const server_commands = [_][]const u8{ "start", "trace", "schema", "failures", "benchmark" };
 
 /// If the command is one of the server's, become the project's server.
 ///

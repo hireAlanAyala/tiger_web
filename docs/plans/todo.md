@@ -703,6 +703,27 @@ fixed in the example. These were seen on the way and are open:
   else is told it was not found. The project test tries both from a
   second browser.
 
+## Found while building the failure record (2026-12-12)
+
+The record is built (`docs/internal/decision-failure-record.md`); what
+it defers is listed there and in `developer-primitives.md`, phase 2.
+Seen on the way and left open:
+
+- [ ] **`tiger-web failures` through the CLI needs a release build.**
+  The CLI passes the server's commands to `tigerweb/bin/tiger-web`,
+  which only `tiger-web build` makes; under `dev` only the Debug server
+  (`tigerweb/dev/bin/tiger-web`) exists, so a developer who never built
+  is told to build first. The guide says to run the dev server's
+  binary. Falling back to it for commands that only read is the
+  owner's call.
+- [ ] **`--help` after a server's subcommand is refused** (`tiger-web
+  schema --help`, `tiger-web failures --help`: "unexpected argument").
+  The commands' help is only in `tiger-web --help`.
+- [ ] **A worker's run keeps no frames** in its record, with or without
+  `--failures-inputs`: its CALL and RESULT are in the workers' shared
+  memory, not a slot's. Starts with replay of workers, which the
+  decision refuses.
+
 ## After the per-project compile (2026-12-05)
 
 What `project-compile.md` and `runtime-topology.md` left open when they

@@ -9,10 +9,15 @@
 //! slot stuck: `dispatch_sidecar`), there is no reference: its page has
 //! none, and no record is written.
 //!
-//! In this step only a request's failure is recorded. A worker's run, a
-//! worker's completion, a cron's run and a stream's render take a
-//! reference and get the line, and no record yet: `record_wanted` is
-//! where they are let in.
+//! Every kind of operation is recorded: a request (its first render of a
+//! stream too, which is told to ask again and shows the user nothing), a
+//! stream's re-render, a worker's completion and a cron's run that is
+//! given up on (`slot_failed`, but a refusal for room: `record_wanted`),
+//! a cron's run whose CALL never went out (`cron_unsent`), and a
+//! worker's run that did not return (`worker_run_failed`). A worker's
+//! run holds no slot: it takes a reference of its own when its CALL is
+//! sent (`WorkerDispatch.Entry.reference`), and its record names its
+//! dispatch and its attempt.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -132,29 +137,103 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 @tagName(failure_record.kind_of(failure.cause)),
                 @tagName(outcome),
             });
-            if (!record_wanted(server, slot)) return;
-            const writer = server.failures orelse return;
+            if (!record_wanted(slot, outcome)) return;
             const record = record_build(server, slot, operation, outcome, failure);
-            switch (writer.write(&record)) {
+            record_write(server, &record);
+        }
+
+        fn record_write(server: *Server, record: *const failure_record.Record) void {
+            const writer = server.failures orelse return;
+            switch (writer.write(record)) {
                 .written => server.tracer.count(.failure_records_written, 1),
                 .dropped => server.tracer.count(.failure_records_dropped, 1),
                 .unwritten => server.tracer.count(.failure_records_unwritten, 1),
             }
         }
 
-        /// Whether this failure is recorded in this step: a request's,
-        /// answered with the failure page. A stream's first render is
-        /// told to ask again, not given the page; it is recorded with
-        /// the streams' re-renders, workers and crons, in the next step.
-        fn record_wanted(server: *const Server, slot: *const PipelineSlot) bool {
-            switch (slot.kind) {
-                .request => {},
-                .worker_completion, .cron, .stream => return false,
+        /// Whether a slot given up on is recorded. A request's always,
+        /// as its client saw a failure (the page, or for a stream's
+        /// first render a retry and nothing on the screen); a stream's
+        /// re-render always. A worker's completion and a cron's run
+        /// refused for room the server lacks now are not failures:
+        /// the completion is delivered again and the cron runs again
+        /// without counting a failure (`cron.zig`); the line says so.
+        fn record_wanted(slot: *const PipelineSlot, outcome: CancelOutcome) bool {
+            return switch (slot.kind) {
+                .request, .stream => true,
+                .worker_completion, .cron => outcome != .no_room,
                 .none => unreachable,
-            }
-            const conn = slot.connection.?;
-            return server.live.place_of(server.connections, conn) == .none;
+            };
         }
+
+        /// A cron's run that ended before its CALL went out: its query
+        /// failed, or the CALL could not be sent (`cron_run_send`). Its
+        /// stage is `prefetch`, the step it ended in.
+        pub fn cron_unsent(
+            server: *Server,
+            slot: *const PipelineSlot,
+            operation: App.Operation,
+            cause: failure_record.Cause,
+        ) void {
+            assert(slot.kind == .cron);
+            assert(slot.stage == .idle);
+            assert(slot.reference != 0);
+            assert(cause == .query_failed or cause == .send_failed);
+            log.mark.warn("ref={x:0>32}: given up: cron .{s} at prefetch: {s} ({s}), failed", .{
+                slot.reference,
+                @tagName(operation),
+                @tagName(cause),
+                @tagName(failure_record.kind_of(cause)),
+            });
+            record_write(server, &.{
+                .reference = slot.reference,
+                .time_ms = slot.now_ms,
+                .slot_kind = .cron,
+                .operation = @intFromEnum(operation),
+                .stage = .prefetch,
+                .cause = cause,
+                .outcome = .failed,
+            });
+        }
+
+        /// A worker's run that did not return: one record per run, with
+        /// its own reference, its dispatch and its attempt (the run's
+        /// number, from 1). `text` is the worker's, when it threw. A run
+        /// writes nothing: `nothing_applied`.
+        pub fn worker_run_failed(
+            server: *Server,
+            run: WorkerRun,
+            cause: failure_record.Cause,
+            text: []const u8,
+        ) void {
+            assert(run.reference != 0);
+            assert(run.dispatch_op > 0);
+            assert(run.attempt >= 1);
+            assert(text.len <= protocol.failure_text_max);
+            if (text.len > 0) assert(cause == .worker_failed);
+            record_write(server, &.{
+                .reference = run.reference,
+                .time_ms = server.state_machine.now_ms,
+                .slot_kind = .worker_run,
+                .operation = @intFromEnum(run.operation),
+                .stage = null,
+                .cause = cause,
+                .outcome = .nothing_applied,
+                .dispatch_op = run.dispatch_op,
+                .dispatch_index = run.dispatch_index,
+                .attempt = run.attempt,
+                .failure_text = text,
+            });
+        }
+
+        /// What a worker's run's record names.
+        pub const WorkerRun = struct {
+            reference: u128,
+            operation: App.Operation,
+            dispatch_op: u64,
+            dispatch_index: u8,
+            attempt: u32,
+        };
 
         fn record_build(
             server: *const Server,
@@ -163,12 +242,17 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             outcome: CancelOutcome,
             failure: Failure,
         ) failure_record.Record {
-            assert(slot.kind == .request);
             assert(slot.now_ms > 0);
             var record = failure_record.Record{
                 .reference = slot.reference,
                 .time_ms = slot.now_ms,
-                .slot_kind = .request,
+                .slot_kind = switch (slot.kind) {
+                    .request => .request,
+                    .stream => .stream,
+                    .worker_completion => .worker_completion,
+                    .cron => .cron,
+                    .none => unreachable,
+                },
                 .operation = @intFromEnum(operation),
                 .stage = stage_of(slot.stage),
                 .cause = failure.cause,
@@ -183,6 +267,14 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                     record.applied_op = wal.op - 1;
                     if (!wal.disabled) record.applied_checksum = wal.parent;
                 }
+            }
+            if (slot.kind == .worker_completion) {
+                // The dispatch it completes; its attempt is the
+                // delivery of the worker's outcome, from 1.
+                record.dispatch_op = slot.sidecar.worker_completes_op;
+                record.dispatch_index = slot.sidecar.worker_completes_index;
+                assert(slot.sidecar.worker_delivery >= 1);
+                record.attempt = slot.sidecar.worker_delivery;
             }
             // A Zig handler has no frame (`docs/plans/developer-primitives.md`).
             if (slot.channel != null) {

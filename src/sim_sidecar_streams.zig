@@ -17,6 +17,7 @@
 //! and the connections' with them, are checked after every tick.
 
 const std = @import("std");
+const failure_record = @import("framework/failure_record.zig");
 const assert = std.debug.assert;
 const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
@@ -548,6 +549,7 @@ test "streams: a first render that fails is told to ask again, and frees the pla
         try h.init();
         defer h.deinit();
 
+        try h.failures_record(8, false);
         h.connect_sidecar();
         var answer = try Answer.init(0);
         defer answer.deinit();
@@ -589,6 +591,25 @@ test "streams: a first render that fails is told to ask again, and frees the pla
         }
         try mark.expect_hit();
         try expect_first_render_retry(&h, client_first);
+        // Recorded, though the user sees nothing; with no sidecar the
+        // request held no slot, and has no record.
+        if (failure == .sidecar_down) {
+            try std.testing.expectEqual(@as(u32, 0), h.failures_count());
+        } else {
+            try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+            const record = h.failure_newest().?;
+            const request_kind: u8 = @intFromEnum(failure_record.SlotKind.request);
+            try std.testing.expectEqual(request_kind, record.slot_kind);
+            const cause: failure_record.Cause = switch (failure) {
+                .handler_threw => .sidecar_failed,
+                .page_too_long => .answer_over_limit,
+                .session => .answer_violation,
+                .sidecar_killed => .sidecar_closed,
+                .time_limit => .time_limit,
+                .sidecar_down => unreachable,
+            };
+            try std.testing.expectEqual(@intFromEnum(cause), record.cause);
+        }
         try std.testing.expect(std.mem.indexOf(
             u8,
             received(&h, client_first),
@@ -969,6 +990,7 @@ test "streams: a re-render that fails sends nothing, and is tried again after a 
     try h.init();
     defer h.deinit();
 
+    try h.failures_record(8, false);
     h.connect_sidecar();
     h.connect_http();
     try stream_open(&h, client_first, order_path);
@@ -978,6 +1000,12 @@ test "streams: a re-render that fails sends nothing, and is tried again after a 
     const mark = marks.check("stream: re-render failed");
     _ = try run_until_counted(&h, .stream_rerenders_failed, 1);
     try mark.expect_hit();
+    // Recorded as a stream's, under the reference its line printed.
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+    const record = h.failure_newest().?;
+    const stream_kind: u8 = @intFromEnum(failure_record.SlotKind.stream);
+    try std.testing.expectEqual(stream_kind, record.slot_kind);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Cause.sidecar_failed), record.cause);
     h.sidecar.handle_fails = false;
     h.sidecar.page = "<div>two</div>";
     const ticks = try run_until_counted(&h, .stream_rerenders_sent, 1);

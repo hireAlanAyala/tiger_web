@@ -100,6 +100,7 @@ const Fuzzer = enum {
     render,
     cron,
     live,
+    failure_record,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -152,6 +153,9 @@ const Fuzzer = enum {
         // The streams' bookkeeping against its model: as cheap per
         // event as cron, with more rules and more state to cover.
         .live = 2,
+        // A file written, damaged and read: few states, but the one
+        // test of the reader against any bytes.
+        .failure_record = 1,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

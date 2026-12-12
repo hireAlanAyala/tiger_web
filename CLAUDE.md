@@ -97,6 +97,10 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 #
 # trace — attach to a running server, capture a Chrome Tracing file
 ./zig/zig build run -- trace --max=50mb :3000               # toggle tracing via admin socket
+#
+# failures — read the failure record beside a database (only reads)
+./zig/zig build run -- failures tiger_web.db                # every record, newest first
+./zig/zig build run -- failures tiger_web.db 3f9a0c51       # one in full, by its reference
 
 # --- Development commands (zig build targets) ---
 #
@@ -293,6 +297,15 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
   ATTACH and `PRAGMA writable_schema`; only the framework's own
   statements (`framework_statement`) are let through. `schema apply`
   refuses the same; the scanner stops at SQL literals that name one.
+- The failure record, `<db>.failures` (`failure_record.zig`,
+  `docs/internal/decision-failure-record.md`): a ring of fixed slots,
+  the newest failures, each under the reference its page and log lines
+  show. Made at its full size and sparse: a record without inputs is
+  4 KiB of disk. `--failures=<N>` slots (256, at most 16,384; 0 none);
+  `--failures-inputs` keeps each failure's CALL and answer (`dev`
+  passes it). A file of another shape is moved aside, never deleted; a
+  path that cannot be opened stops the start, a full disk does not.
+  `tiger-web failures <db> [<reference>] [--raw]` reads it.
 - Shared memory is named by port: `/dev/shm/tiger-<port>` and
   `tiger-<port>-workers`. One pair per port; the next server on the
   port replaces it.
@@ -326,7 +339,9 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | File | Role |
 |---|---|
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
-| `src/framework/server_workers.zig` | `ServerWorkersType(App, Server)` — the server's workers and crons, as functions that take the server (`Server.Workers`). It checks that a handle's dispatches can be taken and recorded, adds them to the pending index, sends their CALLs and their completions, and ends a worker that is dead. It also starts and ends the crons' runs. Its own file because `server.zig` is near the blob limit |
+| `src/framework/server_workers.zig` | `ServerWorkersType(App, Server)` — the server's workers and crons, as functions that take the server (`Server.Workers`). It checks that a handle's dispatches can be taken and recorded, adds them to the pending index, sends their CALLs and their completions, and ends a worker that is dead. It also starts and ends the crons' runs. A worker's run takes its own reference when its CALL is sent, and one that did not return is logged and recorded once. Its own file because `server.zig` is near the blob limit |
+| `src/framework/server_failures.zig` | `ServerFailuresType(App, Server)` — the server's side of the failure record (`Server.Failures`): the reference a slot takes with its time (`reference_take`), the one line every failure gets (`slot_failed`), and the record it leaves: a request, a stream's re-render, a completion and a cron's run given up on (not one refused for room, `record_wanted`), a cron whose CALL never went out (`cron_unsent`), a worker's run that did not return (`worker_run_failed`). Its own file because `server.zig` is near the blob limit |
+| `src/framework/failure_record.zig` | The failure record, `<db>.failures`: a file header and a ring of slots (a 4 KiB header, room for a CALL and its answer), sparse; one positioned write per record with no sync, at most 8 a tick (measured), the rest counted; a checksum per header and per frames, so a torn write spoils only its slot; the newest found by one scan at start; a file of another shape moved aside. `Cause` and `kind_of` (application, infrastructure, limit, protocol). Readers for tools and tests (`slot_header_read`, `slot_frames_read`, `find`) |
 | `src/framework/server_streams.zig` | `ServerStreamsType(Connection)` — the server's side of live updates (`Server.live`): the streams' bookkeeping bound to the connections that carry them. It opens or refuses a stream, ends its first render and its re-renders (`rerender_end`), and ends a stream when its client goes, its visitor's session changes or it has lived its time. Each tick it sends heartbeats. The glue that needs the pipeline stays in `server.zig`: a re-render is a slot of kind `.stream`, its stream's request dispatched again from the connection's receive buffer (`stream_rerender_try`, after workers and crons) |
 | `src/framework/live.zig` | `Streams` — the streams of live updates as a pure state machine, as `cron.zig`'s schedule is. It decides which places are taken, which stream is re-rendered next and when, which needs a heartbeat, which has lived its time, and the retry a refused request is told. The server gives it its tick, the storage's commit counters and a random value; `docs/internal/decision-live-updates.md` |
 | `src/framework/connection.zig` | `ConnectionType(IO, request_body_max)` — per-connection state machine (receiving → ready → sending, or → streaming → closing for a stream); its receive buffer is sized by the project's body limit, and it holds a large response buffer while sending one. A stream (`stream_open`, `stream_event`, `stream_heartbeat`, `stream_end`, `stream_refuse`) keeps its request in the receive buffer, a receive armed into a byte of its own, and one send at a time from its own send buffer; it ends by a shutdown and is free when the kernel has given back its receive and send |
@@ -338,9 +353,9 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the operation's context (time, visitor, user) first, then the operation as its wire value; the room for rows shrinks as the project's body limit grows. The worker_completion CALL (`build_worker_completion_frame`) |
 | `src/framework/sidecar_answer.zig` | `SidecarAnswerType(App)` — reads what a sidecar answered (the handle answer, a two-trip route result and its declarations) from bytes into a slot's sidecar state (`Slot`), refusing an answer whole; owns `handle_answer_max`. What needs the server (stages, the pending index, the large response buffers) stays in `server.zig` |
 | `src/framework/prefetch_params.zig` | Builds the parameters of a native prefetch's queries from the request (id, path parameters, JSON body fields, the operation's time, visitor and user) in the wire format, with the small bounded JSON readers it uses. Running the queries stays in `server.zig` |
-| `src/framework/failure_page.zig` | The framework's own page for a request it could not carry out — HTTP 200, a whole document for a navigation or one Datastar append event, saying only what is known (`Outcome`: nothing applied, failed, saved but not shown), with the cookie the server gives it (a new visitor's; the session change only when saved but not shown); `outcome_of` reads the marker back for tests and tools |
+| `src/framework/failure_page.zig` | The framework's own page for a request it could not carry out — HTTP 200, a whole document for a navigation or one Datastar append event, saying only what is known (`Outcome`: nothing applied, failed, saved but not shown) and, when the request held a slot, its reference (the record's and the log's), with the cookie the server gives it (a new visitor's; the session change only when saved but not shown); `outcome_of` reads the marker back for tests and tools |
 | `src/framework/response_pool.zig` | `ResponsePool` — the large (128 KiB) response buffers a sidecar's page over a connection's 64 KiB borrows, allocated at startup; one holder at a time: slot → connection → free |
-| `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers; each in-flight entry carries its worker's timeout in ticks, given by the server with the CALL (`expire_past_deadline`) |
+| `src/framework/worker_dispatch.zig` | `WorkerDispatchType(max_entries)` — concurrent CALL/RESULT over separate SHM region for workers; each in-flight entry carries its worker's timeout in ticks, given by the server with the CALL (`expire_past_deadline`), its run's reference, and why a failed run failed (`RunFailure`) |
 | `src/framework/cron.zig` | `Schedule` — the crons' schedule, a pure state machine in ticks: which cron runs next (due longest, ties by table order, one at a time), the wait after a run (the interval from its end; backoff after failures; a refusal for room is not one). The server asks and tells it (`cron_try_start`, `cron_run_end`); `docs/internal/decision-cron.md` |
 | `src/framework/worker.zig` | `WorkerType(Operation)` — `worker.<name>(id, body)` in a native handle: records the dispatch, in the bytes the log entry holds, in the scope of the handle that is running. The server commits it as it commits a sidecar's |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
@@ -376,7 +391,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 
 | File | Role |
 |---|---|
-| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema), RunState event loop, admin socket, runtime log level filtering |
+| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema/failures), RunState event loop, admin socket, runtime log level filtering |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
 | `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table, the workers' timeouts (`worker_timeout_ticks`), the crons (`crons`, `cron_intervals_ticks`, `is_cron`), the live operations (`is_live`; one with a Zig handler is refused at compile time) and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
 | `examples/ecommerce-zig/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
@@ -423,6 +438,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/sim_sidecar_sessions.zig` | Sidecar sim tests: sessions — the visitor and user each CALL names, new visitors and forged cookies, sign-in and sign-out set after the commit and not on failure, refusals (user zero, a completion's or cron's), the identity kept across a wait for the mutation turn |
 | `src/sim_sidecar_native.zig` | Sidecar sim tests: the one operation with a Zig handle — its worker dispatches and writes, held to a sidecar's rules |
 | `src/sim_sidecar_sql_values.zig` | Sidecar sim tests: SQL a sidecar sends that cannot be run as given, values over the row format's limits |
+| `src/sim_sidecar_failures.zig` | Sidecar sim tests: the failure record — the reference on the page, in the log lines and in the record; a record per failed request with its cause, stage and outcome, and its frames with inputs kept; a success, and a failure answered before a slot is taken, leave none; a worker's run that threw, returned too much, asked too many queries, passed its deadline or lost its process (one record per run), and a completion that does not commit |
 | `src/sim_sidecar_streams.zig` | Sidecar sim tests: streams of live updates. A Datastar GET to a live operation takes a place or is refused with a retry, and its request is the first render. The stream is kept with heartbeats until it lives its time, its client goes away or its visitor's session changes. A write to a table its page read renders it again (one and two trips; an unchanged page is not sent; a failure sends nothing and backs off; round robin, the gap, waiting behind a connection unless overdue, never during a send; a write during a re-render). Its clients are `SimIO`'s small ones |
 | `src/sim_sidecar_project.zig` | That project's root: the example's generated names, with one operation (`cancel_order`) given a native handler that dispatches a worker, for the "native worker" tests, a second cron (`list_items`, every 2 minutes) beside the example's, for the cron tests, a read-modify-write mode of the native handler for `mutation_turn_fuzz.zig`, and three reads made live (`get_order`, `get_collection` for the stream tests, `get_product_inventory` for that fuzzer's streams) |
 | `src/annotation_scanner_test.zig` | The annotation scanner's tests, apart from the scanner (`state_machine_test.zig`'s shape): together they passed the 256 KiB blob limit |
@@ -444,9 +460,11 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/row_format_fuzz.zig` | Row format fuzzer — random row sets through serialize/deserialize round-trip |
 | `src/message_bus_fuzz.zig` | Message bus transport fuzzer |
 | `src/cron_fuzz.zig` | Cron schedule fuzzer — `cron.zig`'s schedule against a model in absolute 64-bit time, random ticks and outcomes, starting near the tick counter's wrap |
+| `src/failure_record_fuzz.zig` | Failure record fuzzer — random records written (with and without frames, round the ring, past a tick's most), the file damaged (torn writes, slot headers zeroed, random or copied, cut short, its header damaged), then read and opened: nothing crashes, no record the writer did not write is returned, every undamaged record is returned exactly with its frames when they are whole, and `open` finds the newest (or moves a damaged file aside) |
 | `src/live_fuzz.zig` | Live streams fuzzer — `live.zig`'s bookkeeping against a model of its rules in absolute 64-bit time, starting near the tick counter's wrap. Each step opens, closes, commits, renders, sends or ends streams, and the machine's state must equal the model's after it |
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
+| `src/failures_command.zig` | `tiger-web failures <db> [<reference>] [--raw]` — the failure record listed newest first, or one record in full by its reference or a prefix of 8 or more digits, its CALL decoded; `--raw` writes the frames. Only reads; needs no project (an operation's name when the registry is the binary's) |
 | `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly; each request sends a valid, forged or no cookie, and the CALLs' visitor and user and the response's cookie are checked |
 | `src/mutation_turn_fuzz.zig` | The mutation turn (in `tiger-fuzz-sidecar`): many read-modify-write mutations in flight on one trip, two trips and the native path, beside reads, answered in random order, with faults; the log's entries replayed in order into a serial model and compared with the database after each commit; exactly once for requests told they applied, never for those told nothing changed. Watchers keep streams open on one account each, with a visitor of their own: every event is that account's page in a state the model had, for that visitor, never older than the last nor equal to it, and when nothing more commits each watcher's last event is the last state's page |
 | `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
@@ -470,7 +488,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | File | Role |
 |---|---|
 | `src/shell.zig` | In-process sh+coreutils combo — exec, exec_stdout, spawn_server_read_port |
-| `cli.zig` | The `tiger-web` CLI, the program that is handed out (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `tigerweb/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own: `start`, `trace`, `schema`, `benchmark` are passed on (`exec`) to the server the project built. Installed as `zig-out/dist/tiger-web`; `zig-out/bin/tiger-web` is the reference app's server |
+| `cli.zig` | The `tiger-web` CLI, the program that is handed out (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `tigerweb/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own: `start`, `trace`, `schema`, `failures`, `benchmark` are passed on (`exec`) to the server the project built. Installed as `zig-out/dist/tiger-web`; `zig-out/bin/tiger-web` is the reference app's server |
 | `build_project.zig` | Builds one project's server. Imported by `build.zig` for every server build, and run as the build file on a user's machine by the CLI |
 | `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |

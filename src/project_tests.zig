@@ -920,6 +920,34 @@ fn expect_failure_recorded(
         &header,
         frames,
     ));
+
+    // `tiger-web failures` reads it back: the listing names the record,
+    // and its reference's first 12 digits show it in full, its CALL
+    // decoded. The server `dev` built is the project's own.
+    try shell.pushd(project);
+    defer shell.popd();
+
+    const reference_hex = try shell.fmt("{x:0>32}", .{reference});
+    const listing = try shell.exec_stdout("tigerweb/dev/bin/tiger-web failures tiger_web.db", .{});
+    try std.testing.expect(std.mem.indexOf(u8, listing, reference_hex) != null);
+    try std.testing.expect(std.mem.indexOf(u8, listing, ".request_stamp") != null);
+    const shown = try shell.exec_stdout(
+        "tigerweb/dev/bin/tiger-web failures tiger_web.db {prefix}",
+        .{ .prefix = reference_hex[0..12] },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, shown, reference_hex) != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "[handle] .request_stamp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "handle_render") != null);
+    const raw = try shell.exec_stdout(
+        "tigerweb/dev/bin/tiger-web failures --raw tiger_web.db {prefix}",
+        .{ .prefix = reference_hex[0..12] },
+    );
+    // The bytes are the frames the file holds (the shell drops a lone
+    // trailing newline from what it captures).
+    const frames_len = header.call_len + header.answer_len;
+    try std.testing.expect(raw.len + 1 >= frames_len);
+    try std.testing.expect(raw.len <= frames_len);
+    try std.testing.expect(std.mem.eql(u8, raw, frames[0..raw.len]));
 }
 
 test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {

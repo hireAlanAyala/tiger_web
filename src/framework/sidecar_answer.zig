@@ -87,6 +87,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// released when the completion commits, delivered again or
             /// given up as dead when it does not (`pipeline_reset`).
             worker_entry: ?u8 = null,
+            /// Worker completion: which delivery of the worker's outcome
+            /// this is, from 1: its attempt in a failure record, kept
+            /// after `worker_entry` is let go.
+            worker_delivery: u8 = 0,
 
             /// A two-trip prefetch's declarations, as its route result
             /// carried them after the body: checked whole when the

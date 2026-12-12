@@ -12,7 +12,8 @@ const cron = @import("cron.zig");
 const fw_worker = @import("worker.zig");
 const marks = @import("marks.zig");
 const server_file = @import("server.zig");
-const WorkerOutcome = @import("protocol.zig").WorkerOutcome;
+const protocol = @import("protocol.zig");
+const WorkerOutcome = protocol.WorkerOutcome;
 // The server's scope: these lines are the server's, wherever they are.
 const log = marks.wrap_log(std.log.scoped(.server));
 
@@ -347,9 +348,17 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 assert(pending.runs >= 1);
                 assert(pending.runs <= constants.worker_runs_max);
 
+                Server.Failures.worker_run_failed(server, .{
+                    .reference = entry.reference,
+                    .operation = @enumFromInt(pending.operation),
+                    .dispatch_op = dispatch_id.op,
+                    .dispatch_index = dispatch_id.index,
+                    .attempt = pending.runs,
+                }, .worker_process_ended, "");
                 if (pending.runs < constants.worker_runs_max) {
-                    log.mark.warn("worker op={d} index={d}: its sidecar process ended while " ++
-                        "it ran (run {d} of {d}). It is run again", .{
+                    log.mark.warn("ref={x:0>32}: worker op={d} index={d}: its sidecar process " ++
+                        "ended while it ran (run {d} of {d}). It is run again", .{
+                        entry.reference,
                         dispatch_id.op,
                         dispatch_id.index,
                         pending.runs,
@@ -358,9 +367,14 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     server.worker_dispatch.run_again(entry);
                     pending.state = .pending;
                 } else {
-                    log.mark.warn("worker op={d} index={d}: its sidecar process ended while " ++
-                        "it ran, {d} times. It is not run again: its completion handler " ++
-                        "is told", .{ dispatch_id.op, dispatch_id.index, pending.runs });
+                    log.mark.warn("ref={x:0>32}: worker op={d} index={d}: its sidecar process " ++
+                        "ended while it ran, {d} times. It is not run again: its completion " ++
+                        "handler is told", .{
+                        entry.reference,
+                        dispatch_id.op,
+                        dispatch_id.index,
+                        pending.runs,
+                    });
                     server.worker_dispatch.end_dead(entry);
                 }
             }
@@ -420,6 +434,10 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 );
                 pd_entry.state = .in_flight;
                 pd_entry.runs += 1;
+                // The run's own reference: a run is not a slot's.
+                const entry = &server.worker_dispatch.entries[slot];
+                assert(entry.reference == 0);
+                entry.reference = Server.Failures.reference_take(server);
             }
         }
 
@@ -484,12 +502,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 const result = w_entry.result_data[0..w_entry.result_len];
                 if (outcome == .no_answer) assert(result.len == 0);
                 if (outcome == .failed and w_entry.deliveries == 0) {
-                    log.mark.warn("worker failed: .{s} (dispatch op={d} index={d}): {s}", .{
-                        @tagName(completion_op),
-                        dispatch_id.op,
-                        dispatch_id.index,
-                        result,
-                    });
+                    worker_failed_report(server, w_entry, pd_entry.runs, completion_op, result);
                 }
                 const body = if (outcome == .returned) result else "";
                 server.worker_dispatch.deliver(w_entry);
@@ -510,6 +523,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 slot.sidecar.worker_completes_op = dispatch_id.op;
                 slot.sidecar.worker_completes_index = dispatch_id.index;
                 slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
+                slot.sidecar.worker_delivery = w_entry.deliveries;
 
                 if (!send_worker_completion_for_slot(server, slot, msg, outcome, body)) {
                     log.warn(
@@ -519,6 +533,45 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     server.pipeline_reset(slot);
                 }
             }
+        }
+
+        /// A worker's run that failed, said once (on its outcome's first
+        /// delivery) and recorded once: one line and one record per run.
+        fn worker_failed_report(
+            server: *Server,
+            entry: *const WorkerDispatch.Entry,
+            runs: u8,
+            operation: App.Operation,
+            result: []const u8,
+        ) void {
+            assert(entry.outcome == .failed);
+            assert(entry.deliveries == 0);
+            const cause: @import("failure_record.zig").Cause = switch (entry.run_failure) {
+                .threw => .worker_failed,
+                .result_too_large => .worker_result_too_large,
+                .queries_too_many => .worker_queries_too_many,
+                .none => unreachable,
+            };
+            log.mark.warn("ref={x:0>32}: worker failed: .{s} (dispatch op={d} index={d}, " ++
+                "{s}): {s}", .{
+                entry.reference,
+                @tagName(operation),
+                entry.dispatch_op,
+                entry.dispatch_index,
+                @tagName(cause),
+                result,
+            });
+            const text = if (cause == .worker_failed)
+                result[0..@min(result.len, protocol.failure_text_max)]
+            else
+                "";
+            Server.Failures.worker_run_failed(server, .{
+                .reference = entry.reference,
+                .operation = operation,
+                .dispatch_op = entry.dispatch_op,
+                .dispatch_index = entry.dispatch_index,
+                .attempt = runs,
+            }, cause, text);
         }
 
         /// Start the cron that is due, if one is and it can run now:
@@ -590,6 +643,12 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 rows.row_set_count,
             ) else false;
             if (!sent) {
+                Server.Failures.cron_unsent(
+                    server,
+                    slot,
+                    operation,
+                    if (prefetched == null) .query_failed else .send_failed,
+                );
                 // Its query's failure is logged where it ran; a CALL
                 // not sent (the shared memory is not set up) is a
                 // failure as well, and it waits as one does. Its slot
@@ -654,8 +713,17 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 const pending = server.pending_index.find(entry.dispatch_id()).?;
                 const operation: App.Operation = @enumFromInt(pending.operation);
                 assert(entry.timeout_ticks == App.worker_timeout_ticks(operation));
-                log.mark.warn("worker missed its deadline: .{s} ran past its timeout of " ++
-                    "{d} s (dispatch op={d} index={d}). Its completion handler is told", .{
+                Server.Failures.worker_run_failed(server, .{
+                    .reference = entry.reference,
+                    .operation = operation,
+                    .dispatch_op = entry.dispatch_op,
+                    .dispatch_index = entry.dispatch_index,
+                    .attempt = pending.runs,
+                }, .worker_deadline, "");
+                log.mark.warn("ref={x:0>32}: worker missed its deadline: .{s} ran past its " ++
+                    "timeout of {d} s (dispatch op={d} index={d}). Its completion handler " ++
+                    "is told", .{
+                    entry.reference,
                     @tagName(operation),
                     entry.timeout_ticks * constants.tick_ms / std.time.ms_per_s,
                     entry.dispatch_op,

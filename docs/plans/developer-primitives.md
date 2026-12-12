@@ -88,13 +88,21 @@ reproduces. Neither replaces the other.
 
 ### 2. One reference, one failure record
 
-- [ ] A reference per request, given when the request is dispatched,
-  carried in the CALL frame, in every server and sidecar log line about
-  the request, and in a mutation's log entry.
-- [ ] Every failure makes one structured record: reference, operation,
+- [x] A reference per operation, taken with its slot as its time is
+  (a worker's run: when its CALL is sent), at the start of every server
+  log line about it (668f863 and stop 2;
+  `docs/internal/decision-failure-record.md`).
+- [ ] The reference carried in the CALL frame, in the sidecar's own log
+  lines, and in a mutation's log entry: a wire and log change, in both
+  languages.
+- [x] Every failure makes one structured record: reference, operation,
   phase, kind (application, infrastructure, limit, protocol), the input
-  (the body, a failing query's parameters), and what was applied.
-- [ ] Why a worker did not return is in that record, not in the
+  (the exact CALL and answer, with `--failures-inputs`), and what was
+  applied. Requests, stream re-renders, completions, crons and workers'
+  runs (`<db>.failures`, `failure_record.zig`).
+- [x] `tiger-web failures <db> [<reference>] [--raw]` lists the record
+  and shows one in full, its CALL decoded (`failures_command.zig`).
+- [x] Why a worker did not return is in that record, not in the
   completion's context (owner, 2026-12-12): whether it threw and with
   what, returned too much, ran out of time or lost its process is a
   developer's detail, as the teapot decision has it, and a handle
@@ -103,18 +111,19 @@ reproduces. Neither replaces the other.
   the operator keeps them; the log of writes does not hold it. The
   record should also name the dispatch (its log entry and index) and
   how many times the worker was started.
-- [ ] The teapot page shows the reference; in `tiger-web dev` it shows
-  the record (still 200, framed for Datastar when the request is). The
-  page itself exists since da17a4c (`src/framework/failure_page.zig`),
-  with no reference.
-- [ ] Log lines carry timestamps; a two-trip failure names its
-  operation; sidecar requests are counted per operation and outcome.
+- [x] The teapot page shows the reference (668f863).
+- [ ] In `tiger-web dev` the page shows the record (still 200, framed
+  for Datastar when the request is).
+- [x] A two-trip failure names its operation (668f863).
+- [ ] Log lines carry timestamps.
+- [ ] Sidecar requests are counted per operation and outcome.
 
 ### 3. Capture, replay, and running a lifecycle function
 
-- [ ] Records are kept: every invocation in development; in production
-  failures only, in a fixed space allocated at startup, under rules the
-  owner sets.
+- [x] Failures are kept, in a fixed space allocated at startup, under
+  the rules the owner set (`decision-failure-record.md`).
+- [ ] Every invocation kept in development, not only failures, in the
+  same file and format.
 - [ ] `tiger-web replay <reference>` runs the same lifecycle function on
   the recorded inputs, locally, releasing no effects.
 - [ ] The SDK runs any lifecycle function on a record or on supplied or
@@ -188,10 +197,13 @@ failure and debugging time."
 - **Workers.** One record per run that did not return, named by its
   dispatch (log entry and index) and the attempt. A worker is never
   replayed: it talks to the outside. Its record explains.
-- **First step** (not redone by replay): the reference on the slot,
-  the file, the reference on the page and in the log, and a two-trip
-  failure named by its operation. Then the inspection command, then
-  replay as the sidecar's own dispatch fed a stored frame.
+- **What remains** (built: the reference, the file, the page, the
+  log lines, every kind of operation's record, the inspection command;
+  `docs/internal/decision-failure-record.md`): the reference in the
+  CALL frame and the sidecar's own lines; timestamps on log lines;
+  per-operation counts; every call recorded in development; the record
+  on the page in development; then replay, as the sidecar's own
+  dispatch fed a stored frame.
 
 What replay will and will not be, to be said in the guide as plainly:
 it reproduces route, prefetch, handle and render when they depend only

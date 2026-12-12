@@ -61,6 +61,7 @@ pub fn main() !void {
         .start => |cli| cmd_start(cli, &args),
         .trace => |cli| cmd_trace(cli),
         .schema => |cli| cmd_schema(cli),
+        .failures => |cli| cmd_failures(cli),
         .benchmark => |cli| cmd_benchmark(cli),
     }
 }
@@ -174,7 +175,11 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .slot_count = opts.failures,
             .inputs = opts.failures_inputs,
             .registry_checksum = comptime protocol.registry_checksum(App.Operation),
-        }) catch return error.InvalidConfig;
+        }) catch |err| switch (err) {
+            // Said by `open`; the server runs without a record.
+            error.FailuresNoSpace => break :blk null,
+            error.FailuresUnusable => return error.InvalidConfig,
+        };
     };
     defer if (failures) |*writer| writer.deinit();
 
@@ -358,6 +363,89 @@ fn cmd_trace(cli: TraceArgs) void {
     }
 
     std.posix.close(fd);
+}
+
+fn cmd_failures(cli: FailuresArgs) void {
+    failures_run(gpa.allocator(), cli) catch |err| {
+        std.io.getStdErr().writer().print("error: {}\n", .{err}) catch {};
+        std.process.exit(1);
+    };
+}
+
+/// The operations' names, for a record of this server's registry.
+fn operation_name(operation: u16) ?[]const u8 {
+    const value = std.meta.intToEnum(App.Operation, operation) catch return null;
+    return @tagName(value);
+}
+
+fn failures_run(allocator: std.mem.Allocator, cli: FailuresArgs) !void {
+    const command = @import("failures_command.zig");
+    const stdout = std.io.getStdOut().writer();
+    const stderr = std.io.getStdErr().writer();
+    // A path that names the record itself (`.failures`, or one moved
+    // aside) is read as given; any other is a database's.
+    const path = if (std.mem.indexOf(u8, cli.db, failures_suffix) != null)
+        cli.db
+    else
+        try std.fmt.allocPrint(allocator, "{s}" ++ failures_suffix, .{cli.db});
+    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+        try stderr.print("error: {s}: {}\n", .{ path, err });
+        std.process.exit(1);
+    };
+    defer file.close();
+
+    const source: failure_record.Target = .{ .file = file.handle };
+    const slot_count = try failures_slot_count(file, source, stderr, path);
+    const names = command.Names{
+        .registry_checksum = comptime protocol.registry_checksum(App.Operation),
+        .name_of = &operation_name,
+    };
+    const prefix = cli.reference orelse {
+        const count = try command.list(allocator, source, slot_count, names, stdout);
+        if (count == 0) try stderr.print("{s}: no records\n", .{path});
+        return;
+    };
+    var header: failure_record.SlotHeader = undefined;
+    const index = command.lookup(source, slot_count, prefix, &header) catch |err| {
+        try stderr.print("error: {s}: '{s}': {s}\n", .{ path, prefix, switch (err) {
+            error.PrefixInvalid => "a reference is 8 to 32 hex digits",
+            error.NotFound => "no record has this reference",
+            error.Ambiguous => "more than one record's reference begins so: give more digits",
+        } });
+        std.process.exit(1);
+    };
+    const frames = try allocator.create([failure_record.frames_size]u8);
+    defer allocator.destroy(frames);
+
+    const len = header.call_len + header.answer_len;
+    const checked = len > 0 and
+        failure_record.slot_frames_read(source, slot_count, index, &header, frames);
+    const frames_checked: ?[]const u8 = if (checked) frames[0..len] else null;
+    try command.show(if (cli.raw) stderr else stdout, &header, names, frames_checked);
+    if (cli.raw) {
+        if (frames_checked) |bytes| try stdout.writeAll(bytes);
+    }
+}
+
+/// The slots of the file: its header's, or, when the header does not
+/// check (a file moved aside for it), as many as its size holds.
+fn failures_slot_count(
+    file: std.fs.File,
+    source: failure_record.Target,
+    stderr: anytype,
+    path: []const u8,
+) !u32 {
+    if (failure_record.file_header_read(source)) |header| return header.slot_count;
+    const size = (try file.stat()).size;
+    const slots = if (size <= failure_record.header_size)
+        0
+    else
+        (size - failure_record.header_size) / failure_record.slot_size;
+    const slot_count: u32 = @intCast(@min(slots, failure_record.slots_max));
+    try stderr.print("{s}: its header is not this format's: reading the {d} slots its " ++
+        "size holds\n", .{ path, slot_count });
+    if (slot_count == 0) std.process.exit(1);
+    return slot_count;
 }
 
 pub fn cmd_schema(cli: SchemaArgs) void {
@@ -962,6 +1050,7 @@ const Command = union(enum) {
     start: StartArgs,
     trace: TraceArgs,
     schema: SchemaArgs,
+    failures: FailuresArgs,
     benchmark: BenchmarkArgs,
 
     pub const help =
@@ -969,12 +1058,19 @@ const Command = union(enum) {
         \\  tiger-web start     [options] [-- sidecar-command...]
         \\  tiger-web trace     --max=<size> :<port>
         \\  tiger-web schema    [--db=<path>] apply <file.sql>
+        \\  tiger-web failures  [--raw] <db> [<reference>]
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:
         \\  start      Run the server
         \\  trace      Attach to a running server, capture a Chrome Tracing file
         \\  schema     Apply SQL schema to the database
+        \\  failures   The failure record beside <db> (<db>.failures; a path with
+        \\             .failures in it, one moved aside too, is read as given):
+        \\             every record, newest first; with a reference (8 to 32 of
+        \\             its hex digits), that record in full; --raw writes its
+        \\             CALL then its answer to stdout. Only reads: safe beside a
+        \\             running server
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
         \\
         \\Development commands (via zig build):
@@ -998,7 +1094,7 @@ pub const StartArgs = struct {
     sidecar: ?[]const u8 = null,
     db: [:0]const u8 = "tiger_web.db",
     /// Slots of the failure record, `<db>.failures`: each keeps one
-    /// failed request (`failure_record.zig`). 0 keeps none.
+    /// failure (`failure_record.zig`). 0 keeps none.
     failures: u32 = failure_record.slots_default,
     /// Keep each failure's CALL and answer, the user's input with
     /// them. `tiger-web dev` passes it.
@@ -1041,6 +1137,17 @@ pub const BenchmarkArgs = struct {
     /// Weights are relative; PRNG-driven selection per request so
     /// replay under the same seed is deterministic.
     ops: []const u8 = "create_product:80,list_products:20",
+};
+
+/// `tiger-web failures`: reads the failure record (`failures_command.zig`).
+pub const FailuresArgs = struct {
+    /// Write the record's CALL and answer, as bytes, to stdout.
+    raw: bool = false,
+    @"--": void,
+    /// The database the record is beside, or the record's own file.
+    db: []const u8,
+    /// A record's reference, or at least 8 of its first hex digits.
+    reference: ?[]const u8 = null,
 };
 
 pub const SchemaArgs = struct {
