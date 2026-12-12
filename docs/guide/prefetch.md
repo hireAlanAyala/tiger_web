@@ -22,6 +22,31 @@ the request was answered, its writes lost. So the build refuses an
 promise anyway fails its request. Work that waits, such as a call to
 another service, belongs in a [worker](workers.md).
 
+They are deterministic too: run again on the same operation (a live
+page rendered again, a test), each gives the same answer. So the build
+refuses, in their bodies, what reads or waits on the world outside what
+they were given, and says what to use instead:
+
+| Refused | Use instead |
+|---|---|
+| `Date.now()`, `new Date()` (no argument), `Date()`, `performance.now()` | `ctx.now`, the operation's time (`req.now` in route, `msg.now` in prefetch); `new Date(ctx.now)` is allowed |
+| `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues()` | `ctx.random` (`req.random`, `msg.random`) |
+| `fetch(...)` | a [worker](workers.md) |
+| `await`, `.then(...)`, `new Promise`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask` | a [worker](workers.md) |
+
+```
+error: src/get_order.ts:14: [render] .get_order uses `Date.now()`, which
+reads the machine's clock: use `ctx.now`, the operation's time
+```
+
+The build reads code: the words in a comment, a string, SQL or a
+template's text are not refused, and a template's `${...}` parts are
+code. A method of something else (`order.fetch(...)`) is not the
+global. What it does not read: the body of a helper your function
+calls, and state kept at the top of a module (a counter, a cache).
+Both break the same rule without a build error; keep them out of
+handlers. A worker is exempt: it is where the outside is reached.
+
 The id `route` returns is 32 lowercase hex digits (dashes are allowed
 and removed), or none at all (nothing, null or the empty string),
 which is the id of all zeros. Anything

@@ -108,12 +108,12 @@ deleted. `tiger-web failures app.db.failures.aside-...` reads it.
 the request your handler was given and what it answered. Its file is
 beside the development database, `tiger_web.db.failures`.
 
-`tiger-web failures` is a command of your project's built server, so
-it needs one `tiger-web build` first. Without it, the server `dev` runs
-reads the file as well:
+`tiger-web failures` is a command of your project's server. It needs
+no `tiger-web build`: in a project only run with `dev`, it reads with
+the server `dev` built, so this works as it is:
 
 ```
-tigerweb/dev/bin/tiger-web failures tiger_web.db
+tiger-web failures tiger_web.db
 ```
 
 ## What it does not do yet

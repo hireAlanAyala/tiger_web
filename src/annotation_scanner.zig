@@ -1798,6 +1798,15 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         errors += 1;
     }
 
+    // --- Deterministic phases ---
+    //
+    // A sidecar handler's route, prefetch, handle and render call
+    // nothing that differs between two runs of the operation ("What a
+    // sidecar handler may not call").
+    for (files.items) |file| {
+        errors += try nondeterminism_check(file, annotations.items, stderr);
+    }
+
     // --- SQL validation ---
     //
     // Extract SQL string literals from prefetch/handle/render bodies.
@@ -2325,18 +2334,44 @@ const CodeTokenIterator = struct {
     /// this is set: then it is returned whole, quotes included, for the
     /// check that reads its text (`body_names_string`).
     strings: bool = false,
+    /// A template literal's text is skipped and its `${...}` parts are
+    /// read as code, when this is set, for the check that refuses a
+    /// call wherever code makes it (`NondeterminismIterator`). Not with
+    /// `templates`, which returns the literal whole.
+    template_parts: bool = false,
+    /// While `template_parts`: whether `pos` is in a template's text,
+    /// and the brace depth inside each `${...}` that is open, innermost
+    /// last.
+    template_text: bool = false,
+    template_depths: [template_nesting_max]u32 = undefined,
+    template_count: u8 = 0,
+    /// Where a `${` opened past `template_nesting_max`: the iterator
+    /// stops there, and the check that asked refuses the body.
+    template_overflow: ?usize = null,
 
     const Token = struct { start: usize, end: usize };
 
+    /// The most `${...}` parts open inside one another, each in a
+    /// template of the part before. Handlers nest two or three (a page,
+    /// a list in it, an attribute of an item); eight leaves room, and a
+    /// body nested deeper is refused as not read, never passed.
+    const template_nesting_max = 8;
+
     fn next(self: *CodeTokenIterator) ?Token {
         assert(self.line_comment.len > 0);
+        if (self.template_parts) assert(!self.templates);
         const body = self.body;
         while (self.pos < body.len) {
             const pos_before = self.pos;
             defer assert(self.pos > pos_before);
 
             const rest = body[self.pos..];
-            if (std.mem.startsWith(u8, rest, self.line_comment) or
+            if (self.template_text) {
+                if (!self.template_text_skip()) return null;
+            } else if (self.template_parts and body[self.pos] == '`') {
+                self.pos += 1;
+                self.template_text = true;
+            } else if (std.mem.startsWith(u8, rest, self.line_comment) or
                 std.mem.startsWith(u8, rest, "\\\\"))
             {
                 // Line comment, or a Zig multiline string line (two
@@ -2361,10 +2396,59 @@ const CodeTokenIterator = struct {
                 while (self.pos < body.len and is_identifier_char(body[self.pos])) self.pos += 1;
                 return .{ .start = pos_before, .end = self.pos };
             } else {
+                if (self.template_parts) self.template_brace(body[self.pos]);
                 self.pos += 1;
             }
         }
         return null;
+    }
+
+    /// Past a template's text, up to the `${` that opens a part (the
+    /// part is then code) or past the closing backtick (the code around
+    /// the template goes on). False when parts nest too deep to read.
+    fn template_text_skip(self: *CodeTokenIterator) bool {
+        assert(self.template_parts);
+        assert(self.template_text);
+        const body = self.body;
+        while (self.pos < body.len) {
+            if (body[self.pos] == '\\') {
+                self.pos = @min(self.pos + 2, body.len); // The escaped character too.
+            } else if (body[self.pos] == '`') {
+                self.pos += 1;
+                self.template_text = false;
+                return true;
+            } else if (std.mem.startsWith(u8, body[self.pos..], "${")) {
+                if (self.template_count == template_nesting_max) {
+                    self.template_overflow = self.pos;
+                    self.pos = body.len;
+                    return false;
+                }
+                self.template_depths[self.template_count] = 0;
+                self.template_count += 1;
+                self.pos += 2;
+                self.template_text = false;
+                return true;
+            } else {
+                self.pos += 1;
+            }
+        }
+        return true; // An unclosed template runs to the end of the body.
+    }
+
+    /// A brace of code: in a `${...}` part, the one that closes the
+    /// part returns to its template's text.
+    fn template_brace(self: *CodeTokenIterator, char: u8) void {
+        assert(!self.template_text);
+        if (self.template_count == 0) return; // Code outside every template.
+        const depth = &self.template_depths[self.template_count - 1];
+        if (char == '{') depth.* += 1;
+        if (char != '}') return;
+        if (depth.* > 0) {
+            depth.* -= 1;
+        } else {
+            self.template_count -= 1;
+            self.template_text = true;
+        }
     }
 };
 
@@ -3843,6 +3927,295 @@ pub fn synchronous_message(phase: Phase) []const u8 {
         .render => "must not be async and returns no promise. The page is what it " ++
             "returns, when it returns: remove `async`",
         .prefetch, .worker, .cron => unreachable,
+    };
+}
+
+// =====================================================================
+// What a sidecar handler may not call
+//
+// A handler is a function of what it is given: the request, its rows,
+// the operation's time (`now`) and randomness (`random`). Run again on
+// the same operation (a stream's re-render, a replay of the log, a
+// test), it gives the same answer. What reads the machine's clock,
+// draws from an unseeded generator, reaches outside the server or runs
+// after the handler has returned breaks that, so the build refuses each
+// in the body of a route, prefetch, handle and render:
+//
+//     await                                   (wait)
+//     Date.now(  new Date()  new Date  Date(  performance.now(   (time)
+//     Math.random(  crypto.randomUUID(  crypto.getRandomValues(  (random)
+//     fetch(                                  (outside)
+//     setTimeout(  setInterval(  setImmediate(  queueMicrotask(   (wait)
+//     .then(  new Promise                     (wait)
+//
+// A prefetch is not told about `await`, `.then(` and `new Promise` here:
+// its own contract refuses them (`prefetch_declared`). A worker is exempt: it is `async` and is
+// where the outside is reached.
+//
+// The reading is of code: comments, string literals and a template's
+// text are not code, a template's `${...}` parts are. The parts of a
+// form may have whitespace between them, and a global is a global only
+// when no `.` precedes it (`order.fetch(` is a method). What it does not
+// read: the body of a helper the handler calls, and state of the module
+// (a counter at the top of the file); a regex literal holding `//` or a
+// quote may hide what follows it on its line. A global reached another
+// way (`globalThis.fetch(`, a renamed copy) is not seen.
+// =====================================================================
+
+pub const Nondeterministic = enum {
+    @"await",
+    date_now,
+    date_new,
+    date_call,
+    performance_now,
+    math_random,
+    crypto_random_uuid,
+    crypto_get_random_values,
+    fetch,
+    set_timeout,
+    set_interval,
+    set_immediate,
+    queue_microtask,
+    then,
+    promise_new,
+    /// Template parts nested past what the build reads.
+    templates_deep,
+
+    pub const Kind = enum { time, random, outside, wait, unread };
+
+    pub fn kind(form: Nondeterministic) Kind {
+        return switch (form) {
+            .date_now, .date_new, .date_call, .performance_now => .time,
+            .math_random, .crypto_random_uuid, .crypto_get_random_values => .random,
+            .fetch => .outside,
+            .@"await", .set_timeout, .set_interval, .set_immediate => .wait,
+            .queue_microtask, .then, .promise_new => .wait,
+            .templates_deep => .unread,
+        };
+    }
+
+    pub fn text(form: Nondeterministic) []const u8 {
+        return switch (form) {
+            .@"await" => "`await`",
+            .date_now => "`Date.now()`",
+            .date_new => "`new Date()`",
+            .date_call => "`Date()`",
+            .performance_now => "`performance.now()`",
+            .math_random => "`Math.random()`",
+            .crypto_random_uuid => "`crypto.randomUUID()`",
+            .crypto_get_random_values => "`crypto.getRandomValues()`",
+            .fetch => "`fetch()`",
+            .set_timeout => "`setTimeout()`",
+            .set_interval => "`setInterval()`",
+            .set_immediate => "`setImmediate()`",
+            .queue_microtask => "`queueMicrotask()`",
+            .then => "`.then()`",
+            .promise_new => "`new Promise`",
+            .templates_deep => std.fmt.comptimePrint(
+                "template literals nested more than {d} deep",
+                .{CodeTokenIterator.template_nesting_max},
+            ),
+        };
+    }
+};
+
+/// A global called by its name: `object(` or `object.member(`. Order
+/// matters only for `Date`: `Date.now(` is read before `Date(`.
+const nondeterministic_calls = [_]struct {
+    object: []const u8,
+    member: ?[]const u8,
+    form: Nondeterministic,
+}{
+    .{ .object = "Date", .member = "now", .form = .date_now },
+    .{ .object = "Date", .member = null, .form = .date_call },
+    .{ .object = "performance", .member = "now", .form = .performance_now },
+    .{ .object = "Math", .member = "random", .form = .math_random },
+    .{ .object = "crypto", .member = "randomUUID", .form = .crypto_random_uuid },
+    .{ .object = "crypto", .member = "getRandomValues", .form = .crypto_get_random_values },
+    .{ .object = "fetch", .member = null, .form = .fetch },
+    .{ .object = "setTimeout", .member = null, .form = .set_timeout },
+    .{ .object = "setInterval", .member = null, .form = .set_interval },
+    .{ .object = "setImmediate", .member = null, .form = .set_immediate },
+    .{ .object = "queueMicrotask", .member = null, .form = .queue_microtask },
+};
+
+/// Each form of `Nondeterministic` in a body, in order, with where it
+/// starts in the body.
+pub const NondeterminismIterator = struct {
+    tokens: CodeTokenIterator,
+
+    pub const Found = struct { pos: usize, form: Nondeterministic };
+
+    pub fn init(body: []const u8, line_comment: []const u8) NondeterminismIterator {
+        assert(line_comment.len > 0);
+        return .{ .tokens = .{
+            .body = body,
+            .line_comment = line_comment,
+            .template_parts = true,
+        } };
+    }
+
+    pub fn next(self: *NondeterminismIterator) ?Found {
+        const body = self.tokens.body;
+        while (self.tokens.next()) |token| {
+            assert(token.end <= body.len);
+            if (nondeterministic_form(body, token)) |form| {
+                return .{ .pos = token.start, .form = form };
+            }
+        }
+        const overflow = self.tokens.template_overflow orelse return null;
+        self.tokens.template_overflow = null;
+        assert(self.tokens.pos == body.len);
+        return .{ .pos = overflow, .form = .templates_deep };
+    }
+};
+
+fn nondeterministic_form(body: []const u8, token: CodeTokenIterator.Token) ?Nondeterministic {
+    assert(token.start < token.end);
+    const word = body[token.start..token.end];
+    if (code_member(body, token.start)) {
+        if (std.mem.eql(u8, word, "then") and code_call_follows(body, token.end)) return .then;
+        return null;
+    }
+    if (std.mem.eql(u8, word, "await")) return .@"await";
+    if (std.mem.eql(u8, word, "new")) return nondeterministic_new(body, token.end);
+    // `new Date(x)`: read at its `new`.
+    if (code_word_precedes(body, token.start, "new")) return null;
+    for (nondeterministic_calls) |call| {
+        if (!std.mem.eql(u8, word, call.object)) continue;
+        var end = token.end;
+        if (call.member) |member| end = code_member_follows(body, end, member) orelse continue;
+        if (code_call_follows(body, end)) return call.form;
+    }
+    return null;
+}
+
+/// `new Date` with no argument (`new Date()`, or no parentheses at
+/// all), or `new Promise` in any form. `new Date(ctx.now)` is the
+/// operation's time.
+fn nondeterministic_new(body: []const u8, new_end: usize) ?Nondeterministic {
+    assert(new_end <= body.len);
+    const start = code_skip_whitespace(body, new_end);
+    var end = start;
+    while (end < body.len and is_identifier_char(body[end])) end += 1;
+    const word = body[start..end];
+    if (std.mem.eql(u8, word, "Promise")) return .promise_new;
+    if (!std.mem.eql(u8, word, "Date")) return null;
+
+    const open = code_skip_whitespace(body, end);
+    if (open == body.len or body[open] != '(') return .date_new;
+    const argument = code_skip_whitespace(body, open + 1);
+    if (argument < body.len and body[argument] == ')') return .date_new;
+    return null;
+}
+
+fn code_skip_whitespace(body: []const u8, start: usize) usize {
+    var pos = start;
+    while (pos < body.len and std.ascii.isWhitespace(body[pos])) pos += 1;
+    return pos;
+}
+
+/// The identifier at `start` follows a `.` (`order.fetch`, `p?.then`),
+/// not a spread (`...fetch`).
+fn code_member(body: []const u8, start: usize) bool {
+    var pos = start;
+    while (pos > 0 and std.ascii.isWhitespace(body[pos - 1])) pos -= 1;
+    if (pos == 0 or body[pos - 1] != '.') return false;
+    return !(pos >= 3 and body[pos - 2] == '.' and body[pos - 3] == '.');
+}
+
+/// The identifier that ends just before `start`, whitespace between, is
+/// `word`.
+fn code_word_precedes(body: []const u8, start: usize, word: []const u8) bool {
+    var end = start;
+    while (end > 0 and std.ascii.isWhitespace(body[end - 1])) end -= 1;
+    var begin = end;
+    while (begin > 0 and is_identifier_char(body[begin - 1])) begin -= 1;
+    return std.mem.eql(u8, body[begin..end], word);
+}
+
+/// `.member` follows `end`, whitespace allowed around the dot: the
+/// position past the member.
+fn code_member_follows(body: []const u8, end: usize, member: []const u8) ?usize {
+    const dot = code_skip_whitespace(body, end);
+    if (dot == body.len or body[dot] != '.') return null;
+    const start = code_skip_whitespace(body, dot + 1);
+    var member_end = start;
+    while (member_end < body.len and is_identifier_char(body[member_end])) member_end += 1;
+    if (!std.mem.eql(u8, body[start..member_end], member)) return null;
+    return member_end;
+}
+
+fn code_call_follows(body: []const u8, end: usize) bool {
+    const open = code_skip_whitespace(body, end);
+    return open < body.len and body[open] == '(';
+}
+
+/// The forms of `Nondeterministic` in the bodies of a sidecar file's
+/// route, prefetch, handle and render, one error each. A worker is
+/// exempt; a prefetch's `await`, `.then(` and promise are refused by its
+/// contract (`prefetch_declared`), not again here.
+pub fn nondeterminism_check(
+    file: FileRecord,
+    annotations: []const Annotation,
+    writer: anytype,
+) !u32 {
+    const adapter = find_adapter(file.path) orelse return 0;
+    if (adapter.runtime != .sidecar) return 0;
+
+    var errors: u32 = 0;
+    for (annotations) |ann| {
+        if (!ann.has_body) continue;
+        if (!std.mem.eql(u8, ann.file, file.path)) continue;
+        switch (ann.phase) {
+            .translate, .prefetch, .execute, .render => {},
+            .worker, .cron => continue,
+        }
+
+        const body = function_body(file.content, ann.line);
+        if (body.len == 0) continue;
+        const body_offset = @intFromPtr(body.ptr) - @intFromPtr(file.content.ptr);
+        assert(body_offset + body.len <= file.content.len);
+        var found = NondeterminismIterator.init(body, adapter.comment_prefix);
+        while (found.next()) |use| {
+            const prefetch_refuses = switch (use.form) {
+                .@"await", .then, .promise_new => true,
+                else => false,
+            };
+            if (ann.phase == .prefetch and prefetch_refuses) continue;
+            try writer.print("error: {s}:{d}: [{s}] .{s} uses {s}, which {s}\n", .{
+                file.path,
+                line_of(file.content, body_offset + use.pos),
+                user_phase_name(ann.phase),
+                ann.operation,
+                use.form.text(),
+                nondeterministic_message(ann.phase, use.form),
+            });
+            errors += 1;
+        }
+    }
+    return errors;
+}
+
+/// Why the form is refused and what to use instead, in the words of the
+/// phase's own parameter: the end of "uses <form>, which ...".
+pub fn nondeterministic_message(phase: Phase, form: Nondeterministic) []const u8 {
+    assert(phase != .worker);
+    assert(phase != .cron);
+    return switch (form.kind()) {
+        .time => switch (phase) {
+            .translate => "reads the machine's clock: use `req.now`, the operation's time",
+            .prefetch => "reads the machine's clock: use `msg.now`, the operation's time",
+            else => "reads the machine's clock: use `ctx.now`, the operation's time",
+        },
+        .random => switch (phase) {
+            .translate => "is not the operation's randomness: use `req.random`",
+            .prefetch => "is not the operation's randomness: use `msg.random`",
+            else => "is not the operation's randomness: use `ctx.random`",
+        },
+        .outside => "reaches outside the server: do it in a [worker]",
+        .wait => "waits: work that waits belongs in a [worker]",
+        .unread => "the build does not read: nest them less",
     };
 }
 

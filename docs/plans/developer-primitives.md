@@ -85,9 +85,18 @@ reproduces. Neither replaces the other.
   `ctx.fw.random`.
 - [x] The build refuses an `async` route, prefetch, handle or render
   (dbdae02, 2026-12-10).
-- [ ] The build refuses `await`, promises, `Date.now`, `new Date()`
+- [x] The build refuses `await`, promises, `Date.now`, `new Date()`
   without an argument, `Math.random`, `fetch` and timers in the body of
-  handle and render, as it refuses waiting in a prefetch.
+  handle and render, as it refuses waiting in a prefetch (2026-12-12,
+  `nondeterminism_check` in `src/annotation_scanner.zig`). It reads the
+  code of the annotated function's own body, in route, prefetch, handle
+  and render: comments, strings and a template's text are not code, a
+  template's `${...}` parts are. Also refused: `new Date` with no
+  parentheses, `Date()`, `performance.now(`, `crypto.randomUUID(` and
+  `crypto.getRandomValues(`, `setImmediate(`, `queueMicrotask(`. Not
+  read: a helper the handler calls, module-level state (both below,
+  under "Deferred"), and a global reached another way
+  (`globalThis.fetch(`). A worker is exempt.
 - [x] The sidecar refuses a promise returned by handle or render (which
   also ends the lost-writes defect): at load (an `async` function) and
   at the call (dbdae02, `packages/ts/src/synchronous.ts`).
@@ -236,6 +245,11 @@ Deferred, with why:
   Starts if a storm is seen to overwrite its own cause.
 - **Refusing module-level state in a handler at build.** Would close
   the largest hole in replay; reads source, per language.
+- **Reading the helpers a handler calls.** The build's refusals of
+  time, randomness, the outside and waiting read the annotated
+  function's own body; a helper in the same file or another module is
+  not read, so `Date.now()` there passes. Would need the call graph,
+  per language; starts with module-level state, which needs the same.
 
 ## What the example's bugs ask of the framework (2026-12-12)
 

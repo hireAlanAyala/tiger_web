@@ -923,24 +923,29 @@ fn expect_failure_recorded(
 
     // `tiger-web failures` reads it back: the listing names the record,
     // and its reference's first 12 digits show it in full, its CALL
-    // decoded. The server `dev` built is the project's own.
+    // decoded. The project has only been run with `dev` (its build was
+    // refused), so the CLI passes the command to the server `dev` built.
     try shell.pushd(project);
     defer shell.popd();
 
+    const release = shell.cwd.access("tigerweb/bin/tiger-web", .{});
+    try std.testing.expectError(error.FileNotFound, release);
+    try shell.cwd.access("tigerweb/dev/bin/tiger-web", .{});
+
     const reference_hex = try shell.fmt("{x:0>32}", .{reference});
-    const listing = try shell.exec_stdout("tigerweb/dev/bin/tiger-web failures tiger_web.db", .{});
+    const listing = try shell.exec_stdout("{cli} failures tiger_web.db", .{ .cli = cli_exe });
     try std.testing.expect(std.mem.indexOf(u8, listing, reference_hex) != null);
     try std.testing.expect(std.mem.indexOf(u8, listing, ".request_stamp") != null);
     const shown = try shell.exec_stdout(
-        "tigerweb/dev/bin/tiger-web failures tiger_web.db {prefix}",
-        .{ .prefix = reference_hex[0..12] },
+        "{cli} failures tiger_web.db {prefix}",
+        .{ .cli = cli_exe, .prefix = reference_hex[0..12] },
     );
     try std.testing.expect(std.mem.indexOf(u8, shown, reference_hex) != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "[handle] .request_stamp") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "handle_render") != null);
     const raw = try shell.exec_stdout(
-        "tigerweb/dev/bin/tiger-web failures --raw tiger_web.db {prefix}",
-        .{ .prefix = reference_hex[0..12] },
+        "{cli} failures --raw tiger_web.db {prefix}",
+        .{ .cli = cli_exe, .prefix = reference_hex[0..12] },
     );
     // The bytes are the frames the file holds (the shell drops a lone
     // trailing newline from what it captures).
@@ -2444,6 +2449,13 @@ test "scaffolded project: the CLI passes the server's commands on to the built s
     try std.testing.expectEqual(@as(u8, 1), unbuilt.term.Exited);
     try std.testing.expect(std.mem.indexOf(u8, unbuilt.stderr, "tiger-web build") != null);
     try std.testing.expectError(error.FileNotFound, shell.cwd.access("forwarded.db", .{}));
+    // `failures` only reads, and the server `dev` runs would do too:
+    // with neither, the CLI names both ways to have one.
+    const unread = try shell.exec_raw("{cli} failures forwarded.db", .{ .cli = cli_exe });
+    try std.testing.expect(unread.term == .Exited);
+    try std.testing.expectEqual(@as(u8, 1), unread.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, unread.stderr, "tiger-web build") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unread.stderr, "tiger-web dev") != null);
 
     try shell.exec("{cli} build src/", .{ .cli = cli_exe });
 

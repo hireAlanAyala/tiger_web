@@ -60,6 +60,7 @@ const CLIArgs = union(enum) {
         \\  In a project that has been built, the commands of its server
         \\  (tigerweb/bin/tiger-web), which this program passes on to it:
         \\  tiger-web start | trace | schema | failures | benchmark   [their own arguments]
+        \\  `failures` only reads: with no build, it goes to the server `dev` runs.
         \\
     ;
 };
@@ -143,6 +144,20 @@ pub fn main() !void {
 /// The commands of a project's server (`src/main.zig`, `CLIArgs`).
 const server_commands = [_][]const u8{ "start", "trace", "schema", "failures", "benchmark" };
 
+/// The commands that only read a file the server left, and so are the
+/// same from either of the project's servers: a project that has only
+/// been run with `dev` has only the Debug one. The others run, write or
+/// measure as the server that ships, and take only that one.
+const server_commands_reading = [_][]const u8{"failures"};
+
+comptime {
+    for (server_commands_reading) |reading| {
+        for (server_commands) |command| {
+            if (std.mem.eql(u8, reading, command)) break;
+        } else unreachable;
+    }
+}
+
 /// If the command is one of the server's, become the project's server.
 ///
 /// This program holds no server, so it cannot run these itself. It
@@ -150,7 +165,9 @@ const server_commands = [_][]const u8{ "start", "trace", "schema", "failures", "
 /// (`exec`, not a child process: nothing stays in between to pass
 /// signals and exit codes through). The arguments go on unchanged, so
 /// `tiger-web start ...` is one command line in a project directory
-/// and on the machine the server is copied to.
+/// and on the machine the server is copied to. A command that only
+/// reads takes the server `dev` left when `build` left none
+/// (`server_for`).
 ///
 /// Returns when the command is this program's own.
 fn server_forward(gpa: std.mem.Allocator) !void {
@@ -162,24 +179,53 @@ fn server_forward(gpa: std.mem.Allocator) !void {
         if (std.mem.eql(u8, argv[1], command)) break;
     } else return;
 
-    std.fs.cwd().access(server_release_path, .{}) catch {
-        stderr.print(
-            "error: no server at {s}: '{s}' is a command of this project's server.\n" ++
-                "Build it first, from the project's directory: tiger-web build <handlers path>\n",
-            .{ server_release_path, argv[1] },
-        ) catch {};
+    const reading = for (server_commands_reading) |command| {
+        if (std.mem.eql(u8, argv[1], command)) break true;
+    } else false;
+    const release_exists = path_exists(server_release_path);
+    const dev_exists = path_exists(server_dev_path);
+    const server_path = server_for(reading, release_exists, dev_exists) orelse {
+        if (reading) {
+            stderr.print(
+                "error: no server at {s} or {s}: '{s}' is a command of this project's " ++
+                    "server.\nBuild it or run it first, from the project's directory: " ++
+                    "tiger-web build <handlers path>, or tiger-web dev <handlers path>\n",
+                .{ server_release_path, server_dev_path, argv[1] },
+            ) catch {};
+        } else {
+            stderr.print(
+                "error: no server at {s}: '{s}' is a command of this project's server.\n" ++
+                    "Build it first, from the project's directory: " ++
+                    "tiger-web build <handlers path>\n",
+                .{ server_release_path, argv[1] },
+            ) catch {};
+        }
         std.process.exit(1);
     };
 
     const server_argv = try gpa.alloc([]const u8, argv.len);
     defer gpa.free(server_argv);
 
-    server_argv[0] = server_release_path;
+    server_argv[0] = server_path;
     for (argv[1..], server_argv[1..]) |argument, *target| target.* = argument;
 
     const err = std.process.execv(gpa, server_argv);
-    stderr.print("error: could not run {s}: {}\n", .{ server_release_path, err }) catch {};
+    stderr.print("error: could not run {s}: {}\n", .{ server_path, err }) catch {};
     std.process.exit(1);
+}
+
+/// Which of the project's servers a command is passed to: the one that
+/// ships, `build`'s, when it exists; else, for a command that only
+/// reads, the one `dev` runs; else none.
+fn server_for(reading: bool, release_exists: bool, dev_exists: bool) ?[]const u8 {
+    if (release_exists) return server_release_path;
+    if (reading and dev_exists) return server_dev_path;
+    return null;
+}
+
+fn path_exists(path: []const u8) bool {
+    std.fs.cwd().access(path, .{}) catch return false;
+    return true;
 }
 
 // =============================================================

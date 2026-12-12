@@ -50,6 +50,8 @@ const pattern_path_params = scanner.pattern_path_params;
 const prefetch_plan = scanner.prefetch_plan;
 const declaration_async = scanner.declaration_async;
 const synchronous_message = scanner.synchronous_message;
+const NondeterminismIterator = scanner.NondeterminismIterator;
+const nondeterminism_check = scanner.nondeterminism_check;
 const prefetch_declared_max = scanner.prefetch_declared_max;
 const PrefetchMode = scanner.PrefetchMode;
 const PrefetchContractError = scanner.PrefetchContractError;
@@ -3038,6 +3040,242 @@ test "synchronous_message: says what to do instead" {
     }
     const handle = synchronous_message(.execute);
     try std.testing.expect(std.mem.indexOf(u8, handle, "belongs in a worker") != null);
+}
+
+// --- What a sidecar handler may not call ---
+
+/// The forms `NondeterminismIterator` finds in `body`, by name, joined
+/// by commas.
+fn test_nondeterministic(body: []const u8, buffer: []u8) ![]const u8 {
+    var stream = std.io.fixedBufferStream(buffer);
+    var found = NondeterminismIterator.init(body, "//");
+    while (found.next()) |use| {
+        assert(use.pos < body.len);
+        if (stream.pos > 0) try stream.writer().writeByte(',');
+        try stream.writer().writeAll(@tagName(use.form));
+    }
+    return stream.getWritten();
+}
+
+/// What `nondeterminism_check` reports for one TypeScript file.
+fn test_nondeterminism_check(content: []const u8, report: *std.ArrayList(u8)) !u32 {
+    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
+    defer free_test_scan(&annotations);
+
+    const scan_errors = try scan_file_content(
+        std.testing.allocator,
+        content,
+        "//",
+        "file.ts",
+        &annotations,
+    );
+    try std.testing.expectEqual(@as(u32, 0), scan_errors);
+    const file: FileRecord = .{ .path = "file.ts", .content = content };
+    return nondeterminism_check(file, annotations.items, report.writer());
+}
+
+test "nondeterminism: each form is refused, whitespace between its parts" {
+    const refused = [_]struct { code: []const u8, form: []const u8 }{
+        .{ .code = "const row = await db.get(1);", .form = "await" },
+        .{ .code = "const t = Date.now();", .form = "date_now" },
+        .{ .code = "const t = Date\n  . now ( );", .form = "date_now" },
+        .{ .code = "const d = new Date();", .form = "date_new" },
+        .{ .code = "const d = new  Date( \n );", .form = "date_new" },
+        .{ .code = "const d = new Date;", .form = "date_new" },
+        .{ .code = "const s = Date();", .form = "date_call" },
+        .{ .code = "const t = performance.now();", .form = "performance_now" },
+        .{ .code = "const r = Math.random();", .form = "math_random" },
+        .{ .code = "const id = crypto.randomUUID();", .form = "crypto_random_uuid" },
+        .{ .code = "crypto.getRandomValues(bytes);", .form = "crypto_get_random_values" },
+        .{ .code = "fetch(url);", .form = "fetch" },
+        .{ .code = "const a = fetch\n(url);", .form = "fetch" },
+        .{ .code = "const a = [...fetch(url)];", .form = "fetch" },
+        .{ .code = "setTimeout(f, 10);", .form = "set_timeout" },
+        .{ .code = "setInterval(f, 10);", .form = "set_interval" },
+        .{ .code = "setImmediate(f);", .form = "set_immediate" },
+        .{ .code = "queueMicrotask(f);", .form = "queue_microtask" },
+        .{ .code = "p.then(f);", .form = "then" },
+        .{ .code = "p\n  .then (f);", .form = "then" },
+        .{ .code = "p?.then(f);", .form = "then" },
+        .{ .code = "const p = new Promise((resolve) => resolve(1));", .form = "promise_new" },
+        .{ .code = "const p = new Promise<void>((resolve) => resolve());", .form = "promise_new" },
+    };
+    var buffer: [256]u8 = undefined;
+    for (refused) |case| {
+        const found = try test_nondeterministic(case.code, &buffer);
+        try std.testing.expectEqualStrings(case.form, found);
+    }
+}
+
+test "nondeterminism: what only looks like a form is not one" {
+    const accepted = [_][]const u8{
+        "const q = prefetch(msg);",
+        "const o = fetchOrder(1); const f = refetch(2); const s = mySetTimeout(f);",
+        "const o = order.fetch(1); const p = api . fetch(2);",
+        "const d = new Date(ctx.now); const e = new Date(row.created_at * 1000);",
+        "const u = Date.UTC(2026, 1, 1); const p = Date.parse(text); let d: Date;",
+        "const then = 1; const x = order.await; const r = obj.random();",
+        "// Date.now(), Math.random(), fetch(url), await x, p.then(f)",
+        "/* setTimeout(f, 10) and new Promise(r) */",
+        "const a = \"fetch(url) await Date.now()\"; const b = 'setTimeout(f)';",
+        "db.query(\"SELECT fetch(x), random() FROM t WHERE then = ?1\", ctx.id);",
+        "const page = `<script>setTimeout(() => fetch(u).then(f), 1); await x;</script>`;",
+        "const page = `${ctx.id} Math.random() ${row.name}`;",
+        "const page = `a ${ { b: 1 }.b } c`; const d = new Date(ctx.now);",
+        "const page = `a ${'}'} b ${\"`\"} c`;",
+    };
+    var buffer: [256]u8 = undefined;
+    for (accepted) |code| {
+        try std.testing.expectEqualStrings("", try test_nondeterministic(code, &buffer));
+    }
+}
+
+test "nondeterminism: a template's `${...}` parts are code" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("math_random", try test_nondeterministic(
+        "const page = `<p>${Math.random()}</p>`;",
+        &buffer,
+    ));
+    // A template in a part, and its own part.
+    try std.testing.expectEqualStrings("date_now", try test_nondeterministic(
+        "const page = `<ul>${items.map((i) => `<li>${i.name} ${Date.now()}</li>`)}</ul>`;",
+        &buffer,
+    ));
+    // Braces of code in a part, then code after the template.
+    try std.testing.expectEqualStrings("fetch,set_timeout", try test_nondeterministic(
+        "const page = `a ${ fetch({ b: 1 }) } setTimeout(f) c`; setTimeout(f);",
+        &buffer,
+    ));
+    // Parts nested past what the build reads are refused, not passed.
+    var nested: [256]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&nested);
+    for (0..9) |_| try stream.writer().writeAll("`${");
+    try std.testing.expectEqualStrings("templates_deep", try test_nondeterministic(
+        stream.getWritten(),
+        &buffer,
+    ));
+}
+
+test "nondeterminism: refused in a handle and a render, with what to use instead" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const errors = try test_nondeterminism_check(
+        \\// [route] .a
+        \\export function route(req) {
+        \\  return { id: crypto.randomUUID() };
+        \\}
+        \\// [prefetch] .a
+        \\export function prefetch(msg) {
+        \\  setTimeout(f, 1);
+        \\  return { a: db.query("SELECT 1 WHERE x = ?1", msg.id) };
+        \\}
+        \\// [handle] .a
+        \\export function handle(ctx, db) {
+        \\  if (Math.random() > 0.5) return "ok";
+        \\  return "ok";
+        \\}
+        \\// [render] .a
+        \\export function render(ctx) {
+        \\  return `<p>${new Date()}</p><p>${fetch(ctx.id)}</p>`;
+        \\}
+    , &report);
+    try std.testing.expectEqual(@as(u32, 5), errors);
+    try std.testing.expectEqualStrings(
+        "error: file.ts:3: [route] .a uses `crypto.randomUUID()`, which is not the " ++
+            "operation's randomness: use `req.random`\n" ++
+            "error: file.ts:7: [prefetch] .a uses `setTimeout()`, which waits: work that " ++
+            "waits belongs in a [worker]\n" ++
+            "error: file.ts:12: [handle] .a uses `Math.random()`, which is not the " ++
+            "operation's randomness: use `ctx.random`\n" ++
+            "error: file.ts:17: [render] .a uses `new Date()`, which reads the machine's " ++
+            "clock: use `ctx.now`, the operation's time\n" ++
+            "error: file.ts:17: [render] .a uses `fetch()`, which reaches outside the " ++
+            "server: do it in a [worker]\n",
+        report.items,
+    );
+
+    // Each form, in a handle and in a render.
+    const forms = [_][]const u8{
+        "await x",                   "Date.now()",    "new Date()",          "Date()",
+        "performance.now()",         "Math.random()", "crypto.randomUUID()", "fetch(u)",
+        "crypto.getRandomValues(b)", "setTimeout(f)", "setInterval(f)",      "setImmediate(f)",
+        "queueMicrotask(f)",         "p.then(f)",     "new Promise(f)",
+    };
+    for (forms) |form| {
+        for ([_][]const u8{ "handle(ctx, db)", "render(ctx)" }) |function| {
+            var content: [256]u8 = undefined;
+            const phase = function[0..std.mem.indexOfScalar(u8, function, '(').?];
+            const source = try std.fmt.bufPrint(
+                &content,
+                "// [{s}] .a\nexport function {s} {{\n  const x = {s};\n  return \"ok\";\n}}\n",
+                .{ phase, function, form },
+            );
+            report.clearRetainingCapacity();
+            try std.testing.expectEqual(@as(u32, 1), try test_nondeterminism_check(
+                source,
+                &report,
+            ));
+        }
+    }
+}
+
+test "nondeterminism: a prefetch's waits are its contract's, a worker's are its own" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+    // `await` in a prefetch: `prefetch_declared` refuses it, with its
+    // own message; this check says nothing more.
+    try std.testing.expectEqual(@as(u32, 0), try test_nondeterminism_check(
+        \\// [prefetch] .a
+        \\export function prefetch(msg) {
+        \\  const p = new Promise(f); p.then(g);
+        \\  return { a: await db.query("SELECT 1 WHERE x = ?1", msg.id) };
+        \\}
+    , &report));
+    try std.testing.expectEqual(@as(u32, 0), try test_nondeterminism_check(
+        \\// [worker] .charge
+        \\export async function charge(ctx, db) {
+        \\  const row = await db.query("SELECT 1 WHERE x = ?1", ctx.id);
+        \\  await new Promise((resolve) => setTimeout(resolve, 10));
+        \\  const answer = await fetch(`https://example.com/${ctx.id}?t=${Date.now()}`);
+        \\  return answer.json().then((x) => x);
+        \\}
+    , &report));
+    try std.testing.expectEqualStrings("", report.items);
+}
+
+test "nondeterminism: every handler of the example passes, its workers included" {
+    const allocator = std.testing.allocator;
+    var dir = try std.fs.cwd().openDir("examples/ecommerce-ts/handlers", .{ .iterate = true });
+    defer dir.close();
+
+    var report = std.ArrayList(u8).init(allocator);
+    defer report.deinit();
+
+    var files: u32 = 0;
+    var workers_waiting: u32 = 0;
+    var iterator = dir.iterate();
+    while (try iterator.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".ts")) continue;
+        const content = try dir.readFileAlloc(allocator, entry.name, 1024 * 1024);
+        defer allocator.free(content);
+
+        try std.testing.expectEqual(@as(u32, 0), try test_nondeterminism_check(
+            content,
+            &report,
+        ));
+        files += 1;
+        if (std.mem.indexOf(u8, content, "// [worker]") != null and
+            std.mem.indexOf(u8, content, "await new Promise") != null)
+        {
+            workers_waiting += 1;
+        }
+    }
+    try std.testing.expectEqualStrings("", report.items);
+    try std.testing.expect(files >= 26);
+    // The three workers wait: their exemption is what lets them pass.
+    try std.testing.expectEqual(@as(u32, 3), workers_waiting);
 }
 
 test "function_header: from the annotation to the body, types and all" {

@@ -167,9 +167,11 @@
    - [x] **A cron's writes do not reach open pages.** Done with live
      updates (2026-12-11): a run's writes commit like any other, and a
      live page that read a table they wrote is sent again.
-   - [ ] **`Date.now()` in a cron is not refused.** It reads a clock the
+   - [x] **`Date.now()` in a cron is not refused.** It reads a clock the
      run's log entry does not hold; `ctx.now` is the run's time. The
-     same holds for every handler: one check for all.
+     same holds for every handler: one check for all. Done 2026-12-12:
+     the build refuses it in a cron's prefetch and handle as in every
+     handler's (`nondeterminism_check`).
    - [ ] **A run does what one handle may** (21 writes, 4 dispatches).
      A cron with more due takes it in later runs; a run larger than
      that is not possible.
@@ -709,13 +711,18 @@ The record is built (`docs/internal/decision-failure-record.md`); what
 it defers is listed there and in `developer-primitives.md`, phase 2.
 Seen on the way and left open:
 
-- [ ] **`tiger-web failures` through the CLI needs a release build.**
+- [x] **`tiger-web failures` through the CLI needs a release build.**
   The CLI passes the server's commands to `tigerweb/bin/tiger-web`,
   which only `tiger-web build` makes; under `dev` only the Debug server
   (`tigerweb/dev/bin/tiger-web`) exists, so a developer who never built
   is told to build first. The guide says to run the dev server's
   binary. Falling back to it for commands that only read is the
   owner's call.
+  Done 2026-12-12: `failures`, which only reads, goes to the release
+  server when it exists and else to the dev server; with neither, the
+  CLI says to run `build` or `dev`. `start`, `trace`, `schema` and
+  `benchmark` still take only the release server (`server_forward` in
+  `cli.zig`).
 - [ ] **`--help` after a server's subcommand is refused** (`tiger-web
   schema --help`, `tiger-web failures --help`: "unexpected argument").
   The commands' help is only in `tiger-web --help`.
@@ -767,7 +774,9 @@ and `docs/internal/decision-runtime-topology.md`.
   operation's time, `now` (2026-12-10,
   `docs/internal/decision-operation-time.md`), but nothing refuses the
   system clock in a handler. The first phase of
-  `docs/plans/developer-primitives.md` is where it is refused.
+  `docs/plans/developer-primitives.md` is where it is refused. Done
+  2026-12-12 for the annotated function's own body
+  (`nondeterminism_check`); a helper it calls is not read.
 - **The build cache filled the disk (2026-12-11).** The repository's
   `.zig-cache` reached 99 GB in six days. 24 GB was the project test's
   cache for the CLI under test: every change to the framework source
