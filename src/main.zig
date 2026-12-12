@@ -1271,7 +1271,8 @@ const Command = union(enum) {
         \\             refused, or the handlers could not answer. --all: every
         \\             record that can be replayed, oldest first, each CALL in
         \\             a process of its own, the handlers' output held back;
-        \\             a line for each CALL that differs, then the counts
+        \\             a line for each CALL that differs or is not answered
+        \\             in 10 s (its process killed), then the counts
         \\             (replayed, same, different, skipped and why). Exit 2
         \\             also when nothing could be replayed
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput

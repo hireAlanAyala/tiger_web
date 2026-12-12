@@ -138,7 +138,8 @@ pub fn run(
     };
     defer handlers_process.stop(out);
 
-    if (!try ready_check(out, &handlers_process, &records[0].header, "its output is above")) {
+    const header_first = &records[0].header;
+    if (!try ready_check(out, &handlers_process, header_first, "its output is above", null)) {
         return .refused;
     }
 
@@ -173,6 +174,31 @@ const all_processes_max = 4;
 /// to see its handlers' output and stack (`tiger-web replay <db>
 /// <reference>`).
 const all_differences_shown_max = 16;
+
+/// How long `--all` gives a CALL's process, from its turn to its
+/// answer: its READY, then the answer to its CALL. Live, a request's
+/// CALL is given `protocol.sidecar_response_timeout_ms` (5 s), by a
+/// process started long before; here the process is started for the
+/// CALL, which takes about 350 ms alone (node, the TypeScript loader,
+/// the handlers' modules) and longer with `all_processes_max` loading
+/// at once on a machine busy with a test run. 5 s more for that, over
+/// ten times what was measured: an answer given in time live is given
+/// in time here. A handler that did not answer live was killed and its
+/// record holds no answer, so it is skipped; one past this bound loops
+/// or waits only in replay. Its process group is killed (the process
+/// and anything it started), it is said as a CALL that differs, and
+/// the run goes on to the next. A READY not given by then refuses the
+/// run, as a process that ends before it does.
+///
+/// The single replay has no bound: a debugger may hold it
+/// (`NODE_OPTIONS=--inspect-brk`), and its user is watching it.
+const all_call_timeout_ms = protocol.sidecar_response_timeout_ms + 5_000;
+
+comptime {
+    assert(all_call_timeout_ms > protocol.sidecar_response_timeout_ms);
+    assert(all_call_timeout_ms % 1_000 == 0);
+    assert(all_call_timeout_ms <= std.math.maxInt(i32));
+}
 
 /// What `--all` counts.
 const Tally = struct {
@@ -323,12 +349,15 @@ fn batch_replay(
     }
     for (records, processes[0..records.len]) |*record, *process| {
         const header = &record.header;
+        // The turn begins: the process has been loading since it was
+        // started, beside the batch's others.
+        var deadline = try Deadline.start(all_call_timeout_ms);
         const where = try std.fmt.allocPrint(arena_instance.allocator(), "its output is held " ++
             "back by --all: replay one record to see it (tiger-web replay {s} {x:0>32})", .{
             path,
             header.reference,
         });
-        if (!try ready_check(out, process, header, where)) return false;
+        if (!try ready_check(out, process, header, where, &deadline)) return false;
 
         const shown = tally.different < all_differences_shown_max;
         const outcome = try all_call_replay(
@@ -338,31 +367,63 @@ fn batch_replay(
             record,
             project.names,
             shown,
+            &deadline,
         );
         ended += 1;
         const term = try process.end();
-        switch (outcome) {
-            .same => tally.same += 1,
-            .different => tally.different += 1,
-            .unanswered => {
-                tally.different += 1;
-                if (shown) {
-                    try difference_head_write(out, header, project.names);
-                    try out.print("  the handlers' process ended without answering: {}\n", .{
-                        term,
-                    });
-                }
-            },
-        }
+        try outcome_count(out, outcome, term, header, project.names, shown, tally);
         _ = arena_instance.reset(.retain_capacity);
     }
     assert(ended == started);
     return true;
 }
 
+/// A CALL's outcome counted, and, for one with no answer when it is
+/// `shown`, said (`all_call_replay` said a difference's).
+fn outcome_count(
+    out: anytype,
+    outcome: CallOutcome,
+    term: std.process.Child.Term,
+    header: *const SlotHeader,
+    names: command.Names,
+    shown: bool,
+    tally: *Tally,
+) !void {
+    switch (outcome) {
+        .same => tally.same += 1,
+        .different => tally.different += 1,
+        .unanswered => {
+            tally.different += 1;
+            if (!shown) return;
+            try difference_head_write(out, header, names);
+            try out.print("  the handlers' process ended without answering: {}\n", .{term});
+        },
+        .late => {
+            tally.different += 1;
+            if (!shown) return;
+            try difference_head_write(out, header, names);
+            try out.print("  no answer in {d} s: its process was killed (live, a CALL is " ++
+                "given {d} s)\n", .{
+                @divExact(all_call_timeout_ms, 1_000),
+                @divExact(protocol.sidecar_response_timeout_ms, 1_000),
+            });
+        },
+    }
+}
+
+/// What became of one CALL of `--all`.
+const CallOutcome = enum {
+    same,
+    different,
+    /// The process ended before it answered.
+    unanswered,
+    /// Not answered in `all_call_timeout_ms`: its process was killed.
+    late,
+};
+
 /// One CALL of `--all`: given to its process, its answer compared with
 /// the recorded one, and, when it differs and is `shown`, said with its
-/// decoded difference.
+/// decoded difference. `.late` when it was not answered by `deadline`.
 fn all_call_replay(
     arena: std.mem.Allocator,
     out: anytype,
@@ -370,11 +431,19 @@ fn all_call_replay(
     record: *const Replayed,
     names: command.Names,
     shown: bool,
-) !enum { same, different, unanswered } {
+    deadline: *Deadline,
+) !CallOutcome {
     assert(record.call.len > 0);
     assert(record.answer.len > 0);
-    process.call_send(record.call) catch return .unanswered;
-    const now = try process.frame_receive() orelse return .unanswered;
+    switch (process.call_send(record.call, deadline) catch return .unanswered) {
+        .sent => {},
+        .late => return .late,
+    }
+    const now = switch (try process.frame_receive(deadline)) {
+        .frame => |frame| frame,
+        .ended => return .unanswered,
+        .late => return .late,
+    };
     if (std.mem.eql(u8, record.answer, now)) return .same;
     if (!shown) return .different;
 
@@ -558,10 +627,24 @@ const HandlersProcess = struct {
     answers: std.fs.File,
     /// One frame read at a time: the answer in hand.
     frame: *[protocol.frame_max]u8,
+    output: Output,
 
     /// What the handlers print: the terminal's (one replay), or held
-    /// back (`--all`: `run_all` says why).
+    /// back (`--all`: `run_all` says why). Held back, the process leads
+    /// a process group of its own, killed whole when it ends
+    /// (`all_call_timeout_ms`), and its input does not block. Shown, it
+    /// stays in replay's group, the terminal's: a debugger reads the
+    /// terminal, and Ctrl-C reaches it.
     const Output = enum { shown, held_back };
+
+    /// A frame, or why there is none.
+    const Received = union(enum) {
+        frame: []const u8,
+        /// The process ended before it.
+        ended,
+        /// Its deadline passed first (`--all` only).
+        late,
+    };
 
     fn start(
         allocator: std.mem.Allocator,
@@ -590,17 +673,35 @@ const HandlersProcess = struct {
         child.stdin_behavior = .Pipe;
         child.stdout_behavior = if (output == .shown) .Inherit else .Ignore;
         child.stderr_behavior = if (output == .shown) .Inherit else .Ignore;
+        // Zero: a group of its own, numbered by its pid. Set in the child
+        // before its exec, which `spawn` waits for.
+        if (output == .held_back) child.pgid = 0;
         try child.spawn();
+        errdefer {
+            if (output == .held_back) group_kill(child.id);
+            _ = child.wait() catch {};
+        }
+
+        if (output == .held_back) {
+            const stdin = child.stdin.?.handle;
+            const flags = try std.posix.fcntl(stdin, std.posix.F.GETFL, 0);
+            const nonblock: usize = 1 << @bitOffsetOf(std.posix.O, "NONBLOCK");
+            _ = try std.posix.fcntl(stdin, std.posix.F.SETFL, flags | nonblock);
+        }
         return .{
             .allocator = allocator,
             .child = child,
             .answers = .{ .handle = fds[0] },
             .frame = frame,
+            .output = output,
         };
     }
 
-    /// Its input closed, it ends.
+    /// Its input closed, it ends. Held back, its group is killed first:
+    /// a process that answered and does not end, or never answered,
+    /// would hold the wait forever, and nothing it started is left.
     fn end(process: *HandlersProcess) !std.process.Child.Term {
+        if (process.output == .held_back) group_kill(process.child.id);
         process.allocator.destroy(process.frame);
         if (process.child.stdin) |stdin| {
             stdin.close();
@@ -608,6 +709,21 @@ const HandlersProcess = struct {
         }
         process.answers.close();
         return process.child.wait();
+    }
+
+    /// Every process of the group `leader` leads. One already ended
+    /// and not yet waited for still holds its group, so the group is
+    /// there until `wait`.
+    fn group_kill(leader: std.posix.pid_t) void {
+        assert(leader > 0);
+        std.posix.kill(-leader, std.posix.SIG.KILL) catch |err| switch (err) {
+            // Every member ended and the leader was waited for: not
+            // reached before `wait`, but nothing is left to kill.
+            error.ProcessNotFound => {},
+            // The group is replay's own child's: never another user's.
+            error.PermissionDenied => unreachable,
+            error.Unexpected => {},
+        };
     }
 
     /// Ended, its exit said when it is not 0.
@@ -621,29 +737,105 @@ const HandlersProcess = struct {
         term_write(out, term) catch {};
     }
 
-    fn call_send(process: *HandlersProcess, call: []const u8) !void {
+    /// The CALL written to the process's input, by `deadline` when one
+    /// is given (held back: the input does not block, and a CALL is
+    /// larger than a pipe holds).
+    fn call_send(
+        process: *HandlersProcess,
+        call: []const u8,
+        deadline: ?*Deadline,
+    ) !enum { sent, late } {
         assert(call.len <= protocol.frame_max);
+        assert((deadline != null) == (process.output == .held_back));
         var length: [4]u8 = undefined;
         std.mem.writeInt(u32, &length, @intCast(call.len), .little);
         const stdin = process.child.stdin.?;
-        try stdin.writeAll(&length);
-        try stdin.writeAll(call);
+        const by = deadline orelse {
+            try stdin.writeAll(&length);
+            try stdin.writeAll(call);
+            return .sent;
+        };
+        for ([_][]const u8{ &length, call }) |bytes| {
+            var written: usize = 0;
+            while (written < bytes.len) {
+                if (!try by.wait(stdin.handle, std.posix.POLL.OUT)) return .late;
+                const count = std.posix.write(stdin.handle, bytes[written..]) catch |err|
+                    switch (err) {
+                        error.WouldBlock => continue,
+                        else => |e| return e,
+                    };
+                written += count;
+            }
+        }
+        return .sent;
     }
 
-    /// The next frame, or null when the process ended before it.
-    fn frame_receive(process: *HandlersProcess) !?[]const u8 {
+    /// The next frame, by `deadline` when one is given.
+    fn frame_receive(process: *HandlersProcess, deadline: ?*Deadline) !Received {
         var length: [4]u8 = undefined;
-        process.answers.reader().readNoEof(&length) catch |err| switch (err) {
-            error.EndOfStream => return null,
-            else => |e| return e,
-        };
+        switch (try process.bytes_receive(&length, deadline)) {
+            .received => {},
+            .ended => return .ended,
+            .late => return .late,
+        }
         const len = std.mem.readInt(u32, &length, .little);
         if (len > protocol.frame_max) return error.FrameTooLong;
-        process.answers.reader().readNoEof(process.frame[0..len]) catch |err| switch (err) {
-            error.EndOfStream => return null,
-            else => |e| return e,
-        };
-        return process.frame[0..len];
+        switch (try process.bytes_receive(process.frame[0..len], deadline)) {
+            .received => {},
+            .ended => return .ended,
+            .late => return .late,
+        }
+        return .{ .frame = process.frame[0..len] };
+    }
+
+    /// `buffer` filled from the answers' pipe. Each read is made once
+    /// the pipe holds bytes or has closed, so none blocks past
+    /// `deadline`.
+    fn bytes_receive(
+        process: *HandlersProcess,
+        buffer: []u8,
+        deadline: ?*Deadline,
+    ) !enum { received, ended, late } {
+        const fd = process.answers.handle;
+        var read: usize = 0;
+        while (read < buffer.len) {
+            if (deadline) |by| if (!try by.wait(fd, std.posix.POLL.IN)) return .late;
+            const count = try std.posix.read(fd, buffer[read..]);
+            if (count == 0) return .ended;
+            read += count;
+        }
+        assert(read == buffer.len);
+        return .received;
+    }
+};
+
+/// When a CALL's turn in `--all` ends (`all_call_timeout_ms`), on the
+/// monotonic clock.
+const Deadline = struct {
+    timer: std.time.Timer,
+    timeout_ms: u32,
+
+    fn start(timeout_ms: u32) !Deadline {
+        assert(timeout_ms > 0);
+        return .{ .timer = try std.time.Timer.start(), .timeout_ms = timeout_ms };
+    }
+
+    /// Until `fd` is ready for `events` (or closed at the other end):
+    /// true, or false when the deadline passed first.
+    fn wait(deadline: *Deadline, fd: std.posix.fd_t, events: i16) !bool {
+        assert(events == std.posix.POLL.IN or events == std.posix.POLL.OUT);
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        // Each pass waits for what is left of the time, so the loop ends
+        // when it is spent: poll returns before it only when ready.
+        while (true) {
+            const elapsed_ms = deadline.timer.read() / std.time.ns_per_ms;
+            if (elapsed_ms >= deadline.timeout_ms) return false;
+            const left_ms: i32 = @intCast(deadline.timeout_ms - elapsed_ms);
+            if (try std.posix.poll(&fds, left_ms) > 0) {
+                assert(fds[0].revents != 0);
+                return true;
+            }
+        }
     }
 };
 
@@ -659,18 +851,30 @@ fn term_write(out: anytype, term: std.process.Child.Term) !void {
 
 /// The handlers' READY: the protocol version their SDK speaks and the
 /// registry they were loaded with, which must be the record's.
-/// `output_where` ends the line said when it never came.
+/// `output_where` ends the line said when it never came, by `deadline`
+/// when one is given.
 fn ready_check(
     out: anytype,
     process: *HandlersProcess,
     header: *const SlotHeader,
     output_where: []const u8,
+    deadline: ?*Deadline,
 ) !bool {
-    const frame = try process.frame_receive() orelse {
-        try out.print("error: the handlers' process ended before it was ready: {s}\n", .{
-            output_where,
-        });
-        return false;
+    const frame = switch (try process.frame_receive(deadline)) {
+        .frame => |frame| frame,
+        .ended => {
+            try out.print("error: the handlers' process ended before it was ready: {s}\n", .{
+                output_where,
+            });
+            return false;
+        },
+        .late => {
+            try out.print("error: the handlers' process was not ready in {d} s: {s}\n", .{
+                @divExact(all_call_timeout_ms, 1_000),
+                output_where,
+            });
+            return false;
+        },
     };
     const ready = protocol.parse_ready_frame(frame) orelse {
         try out.print("error: the handlers' process began with {d} bytes that are not " ++
@@ -705,14 +909,20 @@ fn call_replay(
     const header = &record.header;
     try record_describe(out, header, names, record.call);
     try out.writeAll("--- the handlers' output ---\n");
-    process.call_send(record.call) catch |err| {
+    // No deadline: a debugger may hold the handlers (`all_call_timeout_ms`).
+    const sent = process.call_send(record.call, null) catch |err| {
         try out.print("error: the CALL could not be sent ({}): the handlers' process " ++
             "ended\n", .{err});
         return .refused;
     };
-    const now = try process.frame_receive() orelse {
-        try out.writeAll("--- the handlers' process ended without answering ---\n");
-        return .refused;
+    assert(sent == .sent);
+    const now = switch (try process.frame_receive(null)) {
+        .frame => |frame| frame,
+        .ended => {
+            try out.writeAll("--- the handlers' process ended without answering ---\n");
+            return .refused;
+        },
+        .late => unreachable,
     };
     try out.writeAll("--- end of the handlers' output ---\n");
     const function = command.call_function(record.call);

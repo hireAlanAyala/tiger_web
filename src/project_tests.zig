@@ -1075,6 +1075,45 @@ const count_seen_source =
     \\
 ;
 
+/// A handler that loops forever only when replayed. Its prefetch's
+/// parameter is built in the handler, so it takes two trips, each a
+/// CALL. Live, one sidecar process runs both: the first trip sets the
+/// flag at the top of the module and the second answers. Replayed by
+/// `--all`, the second CALL runs in a fresh process, where the flag was
+/// never set.
+const wait_primed_source =
+    \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
+    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\
+    \\let primed = false;
+    \\
+    \\// [route] .wait_primed
+    \\// match GET /primed
+    \\// query q
+    \\export function route(req: RouteRequest): RouteResult | null {
+    \\  return { id: "0".repeat(32), body: { query: req.params.q || "" } };
+    \\}
+    \\
+    \\// [prefetch] .wait_primed
+    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\  primed = true;
+    \\  const like = `%${String(msg.body.query || "")}%`;
+    \\  return { total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like) };
+    \\}
+    \\
+    \\// [handle] .wait_primed
+    \\export function handle(_ctx: HandleContext): string {
+    \\  while (!primed) {}
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .wait_primed
+    \\export function render(_ctx: RenderContext): string {
+    \\  return "<p>primed</p>";
+    \\}
+    \\
+;
+
 test "scaffolded project: a recorded call is replayed, compared, and applies nothing" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -1312,6 +1351,7 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
     defer dir.close();
 
     try dir.writeFile(.{ .sub_path = "src/count_seen.ts", .data = count_seen_source });
+    try dir.writeFile(.{ .sub_path = "src/wait_primed.ts", .data = wait_primed_source });
 
     var dev = try ProjectServer.start(shell, project);
     defer dev.stop();
@@ -1373,14 +1413,24 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
     // sidecar process, it answered seen=2; alone, seen=1.
     const seen_second = try dev.request(.GET, "/seen", null);
     try std.testing.expect(std.mem.indexOf(u8, seen_second.body, "<p>seen=2</p>") != null);
+    // Live, the first trip set the flag its second trip waits for.
+    const primed = try dev.request(.GET, "/primed?q=test", null);
+    try std.testing.expect(std.mem.indexOf(u8, primed.body, "<p>primed</p>") != null);
     dev.stop();
 
     const count_seen = try registry_value(shell, project, "count_seen");
     const seen_reference = (try record_newest(shell, project, count_seen, .request, true))
         .reference;
     const seen_hex = try shell.fmt("{x:0>32}", .{seen_reference});
+    const wait_primed = try registry_value(shell, project, "wait_primed");
+    const primed_reference = (try record_newest(shell, project, wait_primed, .request, true))
+        .reference;
+    // The counter differs. The second trip of the flag's request loops:
+    // its process is killed at the bound and it is said as a difference,
+    // the run goes on, and nothing of it is left running. Without the
+    // bound the run never ends: the test's own limit fails it.
     {
-        const replay = try shell.exec_raw("{cli} replay --all tiger_web.db", .{ .cli = cli_exe });
+        const replay = try all_exec_bounded(shell, project);
         try replay_expect(replay, 1, &.{
             try shell.fmt("different: {s} CALL 1 .count_seen({d}), recorded ", .{
                 seen_hex,
@@ -1389,12 +1439,23 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
             "  page differs from line 1, column 9\n",
             "    recorded      <p>seen=2</p>\n",
             "    now           <p>seen=1</p>\n",
-            " same, 1 different; skipped ",
+            try shell.fmt("different: {x:0>32} CALL 2 .wait_primed({d}), recorded ", .{
+                primed_reference,
+                wait_primed,
+            }),
+            "  no answer in 10 s: its process was killed (live, a CALL is given 5 s)\n",
+            " same, 2 different; skipped ",
             "  skipped 1: a worker's run (never replayed)\n",
             "Each CALL ran in a process of its own.",
             "tiger-web replay tiger_web.db <reference>",
-        }, &.{"count_seen handle: seen="});
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, replay.stdout, "different: "));
+        }, &.{ "count_seen handle: seen=", try shell.fmt("{x:0>32} CALL 1", .{
+            primed_reference,
+        }) });
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, replay.stdout, "different: "));
+        // Every other call was replayed: those of the first run, the
+        // counter's second, and the flag's first trip.
+        try std.testing.expect(try all_replayed_count(replay.stdout) >= 12);
+        try std.testing.expectEqual(@as(u32, 0), try replay_processes_count(project));
     }
 
     // An exported record is replayed the same way.
@@ -1418,6 +1479,75 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
         });
         try replay_expect(replay, 2, &.{"--all replays every record"}, &.{});
     }
+}
+
+/// `tiger-web replay --all tiger_web.db`, from the project's directory,
+/// as `shell.exec_raw` runs it, but failed past a time limit, where
+/// `exec_raw` would wait forever for a run that never ends. The limit
+/// is the bound of the one CALL that loops (10 s) and the rest of the
+/// run (a few seconds alone), with room for a machine running every
+/// gate at once.
+fn all_exec_bounded(shell: *Shell, project: []const u8) !std.process.Child.RunResult {
+    const timeout_ns = 120 * std.time.ns_per_s;
+    var child = try shell.spawn(.{
+        .stdout_behavior = .Pipe,
+        .stderr_behavior = .Pipe,
+    }, "{cli} replay --all tiger_web.db", .{ .cli = cli_exe });
+    var poller = std.io.poll(shell.gpa, enum { stdout, stderr }, .{
+        .stdout = child.stdout.?,
+        .stderr = child.stderr.?,
+    });
+    defer poller.deinit();
+
+    var timer = try std.time.Timer.start();
+    while (true) {
+        const elapsed_ns = timer.read();
+        if (elapsed_ns >= timeout_ns) {
+            _ = child.kill() catch {};
+            std.debug.print("\nreplay --all did not end in {d} s ({s}); its output:\n" ++
+                "{s}\n", .{
+                timeout_ns / std.time.ns_per_s,
+                project,
+                poller.fifo(.stdout).readableSlice(0),
+            });
+            return error.ExecTimeout;
+        }
+        if (!try poller.pollTimeout(timeout_ns - elapsed_ns)) break;
+    }
+    const arena = shell.arena.allocator();
+    return .{
+        .term = try child.wait(),
+        .stdout = try arena.dupe(u8, poller.fifo(.stdout).readableSlice(0)),
+        .stderr = try arena.dupe(u8, poller.fifo(.stderr).readableSlice(0)),
+    };
+}
+
+/// How many processes run in the project's directory: none once replay
+/// and the server have ended, unless one was left behind. Each is
+/// printed.
+fn replay_processes_count(project: []const u8) !u32 {
+    var project_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const project_real = try std.fs.cwd().realpath(project, &project_buffer);
+    var proc = try std.fs.openDirAbsolute("/proc", .{ .iterate = true });
+    defer proc.close();
+
+    var count: u32 = 0;
+    var entries = proc.iterate();
+    while (try entries.next()) |entry| {
+        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        var path_buffer: [64]u8 = undefined;
+        var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/cwd", .{pid});
+        // Ended since it was listed, or another user's.
+        const cwd = std.fs.readLinkAbsolute(cwd_path, &cwd_buffer) catch continue;
+        if (!std.mem.eql(u8, cwd, project_real)) continue;
+        var line_buffer: [512]u8 = undefined;
+        const line_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/cmdline", .{pid});
+        const line = std.fs.cwd().readFile(line_path, &line_buffer) catch "";
+        std.debug.print("left running in {s}: {d} {s}\n", .{ project_real, pid, line });
+        count += 1;
+    }
+    return count;
 }
 
 /// The number before `replayed`'s colon in `--all`'s summary.

@@ -203,8 +203,9 @@ reproduces. Neither replaces the other.
   fresh process, and fails when any answer differs: the determinism
   check for what the build and the sidecar's guard cannot block
   (module-level state, files, the environment), run at the end of a
-  project's test run or a `dev` session. It checks only the calls
-  recorded, against the code as it is now
+  project's test run or a `dev` session; a call not answered in 10 s
+  is killed and named. It checks only the calls recorded, against the
+  code as it is now
   (`decision-failure-record.md`, "Replay of every record").
 
 ### 4. Simulating the application

@@ -275,6 +275,19 @@ What your handlers print is not shown: replay the one named, alone,
 to see it (`tiger-web replay test.db 9c1d0e4f`). A record that cannot
 be replayed (the table below) is skipped and counted, not an error.
 
+Each request has 10 seconds: the 5 a handler is given live, and 5 to
+start its node process. A handler that runs forever only when replayed
+(it waits for something an earlier request set) is stopped there, with
+anything it started, and named as a difference:
+
+```
+different: 4b7e1c0d9a2f43e8b6d5c1a0f9e8d7c6 CALL 2 .wait_primed(12), recorded 2026-12-12T09:14:05.031Z
+  no answer in 10 s: its process was killed (live, a CALL is given 5 s)
+```
+
+Replaying one request alone has no time limit, so that you can stop in
+it with a debugger.
+
 The exit code is 0 when every request replayed gave its recorded
 answer, 1 when one did not, and 2 when nothing could be replayed or
 your handlers' process could not start. To make it part of your tests:

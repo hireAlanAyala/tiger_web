@@ -411,7 +411,8 @@ session, over every call `--failures-calls` kept.
 - **The output.** Quiet for the same ones. For each CALL that differs,
   a line naming it (reference, CALL number, operation, when recorded)
   and the decoded difference as the single replay prints it, or that
-  the handlers' process ended without answering, with how it ended.
+  the handlers' process ended without answering, with how it ended, or
+  that it did not answer in time.
   The first 16 are shown (`all_differences_shown_max`, its reasoning
   beside it: one stateful handler makes most of its operation's calls
   differ, so past a few the list repeats one cause), the rest counted.
@@ -425,10 +426,26 @@ session, over every call `--failures-calls` kept.
   checked nothing is not a pass.
 - **Bounded.** One pass over the file's slots (the ring's size, at most
   16,384), at most `all_processes_max` records' frames and processes in
-  memory at a time, an arena reset per CALL. Nothing bounds how long a
-  handler takes, as in the single replay: live, a handler that loops
-  was timed out and its record has no answer, so it is skipped; one
-  that loops only in replay hangs the run.
+  memory at a time, an arena reset per CALL.
+- **A time limit for each CALL** (`all_call_timeout_ms`, 10 s, its
+  reasoning beside it). From its turn, a CALL's process has that long
+  to give its READY and then its answer: the 5 s a request's CALL is
+  given live (`sidecar_response_timeout_ms`), and 5 s more because the
+  process is started for the CALL (about 350 ms alone, more with four
+  loading at once on a busy machine). Live, a handler that loops was
+  timed out and its record holds no answer, so it is skipped; one past
+  the limit here loops or waits only in replay, which is what the check
+  looks for. Its process is killed, with everything it started: under
+  `--all` each handlers' process leads a process group of its own, and
+  the group is sent SIGKILL when the process ends, whether it answered
+  or not (an answered process that did not end would hold the wait).
+  The CALL is said as a difference (`no answer in 10 s: its process was
+  killed`), counted with them, and the run goes on: the exit is 1. A
+  READY not given in time refuses the run, as a process that ends
+  before it does. The waits are `poll` on the pipes, the input
+  non-blocking (a CALL can be larger than a pipe holds). The single
+  replay has no limit and stays in the terminal's process group: a
+  debugger may hold it, and Ctrl-C reaches it.
 - **What it does not prove.** Only the calls that were recorded, so
   only the paths the test run or session took; a handler can depend on
   module state on a path never recorded. Only against the same code:
@@ -454,8 +471,18 @@ session, over every call `--failures-calls` kept.
   all the same, beside the running server, its worker's run skipped
   and counted, the handlers' output held back (exit 0); the counter's
   second call makes `--all` exit 1 naming that CALL with its page
-  decoded; an export replays the same way; a reference with `--all` is
-  refused. With the comparison forced to `same`, the test fails
+  decoded; a handler whose second trip loops unless its first ran in
+  the same process (a flag at the top of its module) is said as not
+  answering in 10 s, the other calls replayed, exit 1, the run ended
+  within the test's own limit (120 s) and no process left in the
+  project's directory (`/proc`); without the limit the test fails at
+  its own (checked by planting it). A handlers' process is node and the
+  esbuild service tsx starts, both in its group; with the kill and the
+  wait planted away, the `/proc` check names both. esbuild ends by
+  itself when node's pipe closes, so a kill of node alone also leaves
+  nothing today; the group is killed so that nothing a handler or a
+  loader starts depends on that. An export replays the same way; a
+  reference with `--all` is refused. With the comparison forced to `same`, the test fails
   (checked by planting it). The skip reasons a scaffolded project
   cannot make (native Zig, protocol) are the single replay's unit
   tests, on the same `refusal`.
@@ -503,10 +530,6 @@ returned exactly, and the newest undamaged record is found.
   the server does; a phase alone needs an entry per phase and inputs
   the server never built, a second dispatch beside the one shared.
   Starts as that phase item, on the same dispatch.
-- **A time bound in `replay --all`.** A handler that loops only in
-  replay hangs the run, as the single replay waits for a debugger. A
-  bound needs a poll on the answers' pipe and a kill; it starts when
-  `--all` runs unattended in a project's CI and one is seen to hang.
 - **Replaying a sequence by seed** (the simulator, phase 4). One
   record is one call; a sequence needs the application's handlers
   under the framework's simulation, which is its own design.
