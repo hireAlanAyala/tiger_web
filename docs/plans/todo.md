@@ -54,10 +54,13 @@
      worker (`workerRoutesCheck`, as `cronModulesCheck` for a cron).
      Held by a simulation test (`sim_sidecar_round_trips.zig`), the
      SDK's limits test and the sidecar answer fuzzer's oracle.
-   - **The scanner proves a completion handler names each value of
+   - **The scanner proves a completion handler tests each value of
      `ctx.outcome`** (`"returned"`, `"failed"`, `"no_answer"`), not
-     that it branches on them; a status written `"failed"` names the
-     outcome `"failed"` too.
+     that it does the right thing for each. A value counts only where
+     it is tested: `case "x":`, or a comparison with `===`, `==`, `!==`
+     or `!=`, the literal on either side, in either quote. A status
+     returned as `"failed"`, a SQL string or a comment does not count
+     (fixed 2026-12-12; `body_tests_string`).
    - [ ] **A worker past its timeout is not told** (found 2026-12-10,
      when a worker got its own timeout, `// timeout 2m`). The server
      stops waiting and runs the completion handler, but the sidecar is

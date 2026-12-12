@@ -1709,9 +1709,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // --- Worker handler validation ---
     //
     // Worker operations have two phases: [worker] + [handle].
-    // The [handle] must name each way a worker can end, as the string
+    // The [handle] must test each way a worker can end, as the string
     // `ctx.outcome` holds (`worker_outcome_check`): a completion handler
-    // that never names one treats it as another.
+    // that never tests one treats it as another.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
 
@@ -2104,14 +2104,15 @@ pub const SqlStringIterator = struct {
 pub const worker_outcomes = std.meta.fieldNames(protocol.WorkerOutcome);
 
 /// A worker's `[handle]` (`handle`, its `body`) against the ways its
-/// worker can end: it names each value of `ctx.outcome` as a string
-/// literal of its code, and does not read `worker_failed`, the flag the
-/// outcome replaced. Returns the errors found, each reported to
-/// `writer`.
+/// worker can end: it tests each value of `ctx.outcome` as a string
+/// literal of its code (`body_tests_string`: a `case`, or a comparison),
+/// and does not read `worker_failed`, the flag the outcome replaced.
+/// Returns the errors found, each reported to `writer`.
 ///
-/// Like `body_uses_identifier`, this proves the handler names every
+/// Like `body_uses_identifier`, this proves the handler tests every
 /// outcome, not that it does the right thing for each: a `switch` with
-/// a `case` for each is what it accepts, and what the guide shows.
+/// a `case` for each is what the guide shows. A literal returned as a
+/// status (`return "failed"`) is not a test, and the error says so.
 pub fn worker_outcome_check(
     writer: anytype,
     handle: Annotation,
@@ -2128,16 +2129,92 @@ pub fn worker_outcome_check(
         errors += 1;
     }
     inline for (worker_outcomes) |outcome| {
-        if (!body_names_string(body, outcome, line_comment)) {
+        if (!body_tests_string(body, outcome, line_comment)) {
+            const named = body_names_string(body, outcome, line_comment);
+            const said: []const u8 = if (named)
+                " (\"" ++ outcome ++ "\" appears, but not as a test of ctx.outcome: " ++
+                    "a returned status is not a test of the outcome)"
+            else
+                "";
             try writer.print("error: {s}:{d}: [handle] .{s} does not handle the outcome " ++
-                "\"" ++ outcome ++ "\": a worker's [handle] names each value of " ++
-                "ctx.outcome (\"returned\", \"failed\", \"no_answer\")\n", .{
-                handle.file, handle.line, handle.operation,
+                "\"" ++ outcome ++ "\"{s}: a worker's [handle] tests each value of " ++
+                "ctx.outcome (\"returned\", \"failed\", \"no_answer\"), with " ++
+                "case \"x\": or a comparison\n", .{
+                handle.file, handle.line, handle.operation, said,
             });
             errors += 1;
         }
     }
     return errors;
+}
+
+/// True when `body` tests the string `value`, a literal of its code
+/// (`body_names_string`'s rules), where it stands: `case "value":`, or a
+/// comparison with `===`, `==`, `!==` or `!=` with it on either side
+/// (`ctx.outcome === "value"`, `"value" !== ctx.outcome`), whitespace
+/// between them allowed. A literal anywhere else (returned, an argument,
+/// a value) tests nothing. Errs towards rejecting: an operator or `case`
+/// whose line holds a comment opener before it is not counted, so a
+/// comment cannot pass for a test.
+pub fn body_tests_string(
+    body: []const u8,
+    value: []const u8,
+    line_comment: []const u8,
+) bool {
+    assert(value.len > 0);
+    assert(line_comment.len > 0);
+
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment, .strings = true };
+    while (tokens.next()) |token| {
+        if (!string_token_is(body, token, value)) continue;
+        if (string_token_tested(body, token, line_comment)) return true;
+    }
+    return false;
+}
+
+/// The string literal `token` is closed, in single or double quotes,
+/// and its text is `value` exactly.
+fn string_token_is(body: []const u8, token: CodeTokenIterator.Token, value: []const u8) bool {
+    assert(token.start < token.end);
+    assert(token.end <= body.len);
+    const quote = body[token.start];
+    if (quote != '"' and quote != '\'') return false;
+    // An unclosed string runs to the end of its line: no value.
+    if (token.end - token.start < 2 or body[token.end - 1] != quote) return false;
+    return std.mem.eql(u8, body[token.start + 1 .. token.end - 1], value);
+}
+
+/// The string literal `token` stands where it is tested: after `case`
+/// and before `:`, or beside an equality operator.
+fn string_token_tested(
+    body: []const u8,
+    token: CodeTokenIterator.Token,
+    line_comment: []const u8,
+) bool {
+    assert(token.start < token.end);
+    assert(token.end <= body.len);
+    const whitespace = " \t\r\n";
+    const after = std.mem.trimLeft(u8, body[token.end..], whitespace);
+    if (std.mem.startsWith(u8, after, "==")) return true; // `==` and `===`.
+    if (std.mem.startsWith(u8, after, "!=")) return true; // `!=` and `!==`.
+
+    const before = std.mem.trimRight(u8, body[0..token.start], whitespace);
+    // What precedes is code only when its line opens no comment before it.
+    const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |n| n + 1 else 0;
+    const line = before[line_start..];
+    if (std.mem.indexOf(u8, line, line_comment) != null) return false;
+    if (std.mem.indexOf(u8, line, "/*") != null) return false;
+
+    if (std.mem.endsWith(u8, before, "==")) return true; // `==`, `===`, `!==`.
+    if (std.mem.endsWith(u8, before, "!=")) return true;
+    if (!std.mem.endsWith(u8, before, "case")) return false;
+    // `case` alone, not the tail of `lowercase` or a field `.case`.
+    const keyword_start = before.len - "case".len;
+    if (keyword_start > 0) {
+        const previous = before[keyword_start - 1];
+        if (is_identifier_char(previous) or previous == '.') return false;
+    }
+    return std.mem.startsWith(u8, after, ":");
 }
 
 /// True when `body` holds a string literal of code, in single or
@@ -2154,11 +2231,7 @@ pub fn body_names_string(
 
     var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment, .strings = true };
     while (tokens.next()) |token| {
-        const quote = body[token.start];
-        if (quote != '"' and quote != '\'') continue;
-        // An unclosed string runs to the end of its line: no value.
-        if (token.end - token.start < 2 or body[token.end - 1] != quote) continue;
-        if (std.mem.eql(u8, body[token.start + 1 .. token.end - 1], value)) return true;
+        if (string_token_is(body, token, value)) return true;
     }
     return false;
 }

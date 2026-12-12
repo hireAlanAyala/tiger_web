@@ -213,13 +213,15 @@ and was refused is not delivered again: "What does not change"). The CALL carrie
 no body for the other two, and the SDK refuses one that does. The
 worker's error text goes to the server log, not to the handler.
 
-The build checks that a worker's `[handle]` names all three values as
+The build checks that a worker's `[handle]` tests all three values as
 string literals of its code (`worker_outcome_check` in
-`annotation_scanner.zig`): a `switch (ctx.outcome)` with a `case` for
-each is what it accepts. It refuses a handler that reads
-`worker_failed`, the boolean this replaced, and says what replaced it.
-It checks names, not branches: a status written `"failed"` also names
-the outcome `"failed"`.
+`annotation_scanner.zig`): a value counts where it is tested, `case
+"x":` or a comparison with `===`, `==`, `!==` or `!=` (the literal on
+either side), and nowhere else. A status returned as `"failed"` is not
+a test of the outcome `"failed"`, and the error says so. It refuses a
+handler that reads `worker_failed`, the boolean this replaced, and
+says what replaced it. It checks that each outcome is tested, not what
+the handler does for it.
 
 The names are the same in the Zig enum, on the wire and in the SDK.
 Renaming the enum's values (from `success`, `failure`, `dead`) did not

@@ -96,8 +96,10 @@ payment because the handler's writes are saved; make that page
   section), or the process running it stopped on each of its three
   runs (Rules, below).
 
-The build refuses a worker's handler that does not name all three. A
-`switch` with a `case` for each, as above, is the way to write it: an
+The build refuses a worker's handler that does not test all three, with
+a `case` or a comparison (`ctx.outcome === "failed"`); returning
+`"failed"` as a status is not a test of the outcome. A `switch` with a
+`case` for each, as above, is the way to write it: an
 order whose charge failed must not be left looking as if nothing
 happened. The build also refuses `ctx.worker_failed`, the boolean that
 `ctx.outcome` replaced.

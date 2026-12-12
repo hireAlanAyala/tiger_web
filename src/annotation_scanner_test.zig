@@ -33,6 +33,7 @@ const scan_file_content = scanner.scan_file_content;
 const SqlStringIterator = scanner.SqlStringIterator;
 const body_uses_identifier = scanner.body_uses_identifier;
 const body_names_string = scanner.body_names_string;
+const body_tests_string = scanner.body_tests_string;
 const worker_outcome_check = scanner.worker_outcome_check;
 const worker_declared = scanner.worker_declared;
 const WorkerCallIterator = scanner.WorkerCallIterator;
@@ -577,10 +578,11 @@ const outcomes_switch =
 test "worker outcomes: a switch with a case for each is accepted" {
     var buffer: [1024]u8 = undefined;
     try std.testing.expectEqualStrings("", try test_worker_outcomes(outcomes_switch, &buffer));
-    // Compared, not switched on: the names are what is read.
+    // Compared, not switched on, with the literal on either side.
     try std.testing.expectEqualStrings("", try test_worker_outcomes(
         "function handle(ctx) { if (ctx.outcome === \"returned\") return \"ok\";" ++
-            " return ctx.outcome == 'no_answer' ? \"failed\" : \"failed\"; }",
+            " if ('failed' != ctx.outcome) return ctx.outcome == 'no_answer' ? \"a\" : \"b\";" ++
+            " return \"c\"; }",
         &buffer,
     ));
     // The three are the protocol's names.
@@ -608,8 +610,8 @@ test "worker outcomes: each one missing is named, with the file and operation" {
         const expected = try std.fmt.bufPrint(
             &expected_buffer,
             "error: t.ts:7: [handle] .charge_payment does not handle the outcome \"{s}\": " ++
-                "a worker's [handle] names each value of ctx.outcome " ++
-                "(\"returned\", \"failed\", \"no_answer\")\n",
+                "a worker's [handle] tests each value of ctx.outcome " ++
+                "(\"returned\", \"failed\", \"no_answer\"), with case \"x\": or a comparison\n",
             .{outcome},
         );
         try std.testing.expectEqualStrings(expected, said);
@@ -624,7 +626,8 @@ test "worker outcomes: the old flag is refused, with what replaced it" {
     // Even beside the three names: the flag is gone from the context.
     const said = try test_worker_outcomes(
         "function handle(ctx) { if (ctx.worker_failed) return \"failed\";" ++
-            " const all = [\"returned\", \"failed\", \"no_answer\"]; return \"ok\"; }",
+            " switch (ctx.outcome) { case \"returned\": case \"failed\":" ++
+            " case \"no_answer\": return \"ok\"; } }",
         &buffer,
     );
     try std.testing.expectEqualStrings("error: t.ts:7: [handle] .charge_payment reads " ++
@@ -655,6 +658,95 @@ test "worker outcomes: a name only in a comment, a template or a longer string i
         "no_answer",
         "//",
     ));
+}
+
+test "worker outcomes: a test is a case or a comparison, in either quote, with any spacing" {
+    const accepted = [_][]const u8{
+        "f() { switch (o) { case \"failed\": return 1; } }",
+        "f() { switch (o) { case 'failed' : return 1; } }",
+        "f() { switch (o) {\n  case\n    \"failed\"\n  :\n return 1; } }",
+        "f() { if (ctx.outcome === \"failed\") return 1; }",
+        "f() { if (ctx.outcome==='failed') return 1; }",
+        "f() { if (ctx.outcome == \"failed\") return 1; }",
+        "f() { if (ctx.outcome !== \"failed\") return 1; }",
+        "f() { if (ctx.outcome != 'failed') return 1; }",
+        "f() { if (\"failed\" === ctx.outcome) return 1; }",
+        "f() { if ('failed'!==ctx.outcome) return 1; }",
+        "f() { if (\"failed\"\n    == ctx.outcome) return 1; }",
+        "f() { if (ctx.outcome ===\n    \"failed\") return 1; }",
+    };
+    for (accepted) |body| {
+        try std.testing.expect(body_tests_string(body, "failed", "//"));
+    }
+}
+
+test "worker outcomes: a literal that is not a test of the outcome does not count" {
+    const refused = [_][]const u8{
+        // A status the handle returns.
+        "f() { return \"failed\"; }",
+        "f() { return 'failed'; }",
+        // In a comment, beside an operator or a case.
+        "f() { // case \"failed\":\n }",
+        "f() { /* ctx.outcome === \"failed\" */ }",
+        "f() { // if (ctx.outcome ===\n  \"failed\"; }",
+        "f() { // just in case\n  \"failed\": 1 }",
+        // In SQL, or as an argument.
+        "f() { db.execute(\"UPDATE t SET s = 'failed' WHERE s != 'failed'\", id); }",
+        "f() { db.execute(\"UPDATE t SET s = ?1\", \"failed\"); }",
+        // A value, an assignment, an ordering, a key, a longer word.
+        "f() { const s = \"failed\"; }",
+        "f() { s = \"failed\"; }",
+        "f() { if (s >= \"failed\") return 1; }",
+        "f() { return { \"failed\": 1 }; }",
+        "f() { switch (o) { showcase \"failed\": 1 } }",
+        "f() { x.case \"failed\": 1 }",
+        "f() { case \"failed\"; }",
+        "f() { if (ctx.outcome === `failed`) return 1; }",
+        "f() { if (ctx.outcome === \"failed \") return 1; }",
+    };
+    for (refused) |body| {
+        try std.testing.expect(!body_tests_string(body, "failed", "//"));
+    }
+}
+
+test "worker outcomes: a returned status does not handle the outcome of its name" {
+    var buffer: [1024]u8 = undefined;
+    const said = try test_worker_outcomes(
+        "function handle(ctx) {\n  switch (ctx.outcome) {\n" ++
+            "    case \"returned\": return \"ok\";\n" ++
+            "    case \"no_answer\": return \"failed\";\n  }\n" ++
+            "  // \"failed\" falls through to here\n  return \"failed\";\n}",
+        &buffer,
+    );
+    try std.testing.expectEqualStrings("error: t.ts:7: [handle] .charge_payment does not " ++
+        "handle the outcome \"failed\" (\"failed\" appears, but not as a test of " ++
+        "ctx.outcome: a returned status is not a test of the outcome): a worker's [handle] " ++
+        "tests each value of ctx.outcome (\"returned\", \"failed\", \"no_answer\"), with " ++
+        "case \"x\": or a comparison\n", said);
+}
+
+test "worker outcomes: the example's three workers test each outcome" {
+    const workers = [_][]const u8{ "charge_payment", "process_image", "send_order_email" };
+    var dir = try std.fs.cwd().openDir("examples/ecommerce-ts/handlers", .{});
+    defer dir.close();
+
+    for (workers) |worker| {
+        var path_buffer: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, "{s}.ts", .{worker});
+        const content = try dir.readFileAlloc(std.testing.allocator, path, 64 * 1024);
+        defer std.testing.allocator.free(content);
+
+        var annotation_buffer: [64]u8 = undefined;
+        const annotation =
+            try std.fmt.bufPrint(&annotation_buffer, "// [handle] .{s}\n", .{worker});
+        const at = std.mem.indexOf(u8, content, annotation).?;
+        const line: u32 = @intCast(std.mem.count(u8, content[0..at], "\n") + 1);
+        const body = SqlStringIterator.init(content, line, '`').body;
+        assert(body.len > 0);
+        for (scanner.worker_outcomes) |outcome| {
+            try std.testing.expect(body_tests_string(body, outcome, "//"));
+        }
+    }
 }
 
 // --- function body ---

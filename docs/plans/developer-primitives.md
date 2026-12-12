@@ -94,6 +94,15 @@ reproduces. Neither replaces the other.
 - [ ] Every failure makes one structured record: reference, operation,
   phase, kind (application, infrastructure, limit, protocol), the input
   (the body, a failing query's parameters), and what was applied.
+- [ ] Why a worker did not return is in that record, not in the
+  completion's context (owner, 2026-12-12): whether it threw and with
+  what, returned too much, ran out of time or lost its process is a
+  developer's detail, as the teapot decision has it, and a handle
+  decides on `ctx.outcome` alone. Today the why is one line in the
+  server's log and one in the sidecar's output, kept only as long as
+  the operator keeps them; the log of writes does not hold it. The
+  record should also name the dispatch (its log entry and index) and
+  how many times the worker was started.
 - [ ] The teapot page shows the reference; in `tiger-web dev` it shows
   the record (still 200, framed for Datastar when the request is). The
   page itself exists since da17a4c (`src/framework/failure_page.zig`),
