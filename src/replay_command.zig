@@ -13,7 +13,9 @@
 //! a log line or an assertion, or attaches a debugger, and runs it
 //! again. A determinism check second: an answer that differs from the
 //! recorded one comes from changed handlers, or from something a
-//! handler read that it was not given.
+//! handler read that it was not given. Which of the two is said by the
+//! fingerprints of the handlers' code (`Code`): the record's, stated by
+//! the live sidecar's READY, and the replay process's, stated by its.
 //!
 //! Every record is checked before anything runs: a record without its
 //! frames (production without `--failures-inputs`, a worker's run, a
@@ -139,13 +141,24 @@ pub fn run(
     defer handlers_process.stop(out);
 
     const header_first = &records[0].header;
-    if (!try ready_check(out, &handlers_process, header_first, "its output is above", null)) {
-        return .refused;
-    }
+    const handlers_now = try ready_check(
+        out,
+        &handlers_process,
+        header_first,
+        "its output is above",
+        null,
+    ) orelse return .refused;
 
     var exit: Exit = .same;
     for (records) |*record| {
-        const outcome = try call_replay(arena, out, &handlers_process, record, project.names);
+        const outcome = try call_replay(
+            arena,
+            out,
+            &handlers_process,
+            record,
+            project.names,
+            handlers_now,
+        );
         if (@intFromEnum(outcome) > @intFromEnum(exit)) exit = outcome;
         if (outcome == .refused) break;
     }
@@ -200,10 +213,45 @@ comptime {
     assert(all_call_timeout_ms <= std.math.maxInt(i32));
 }
 
+/// Whether the handlers that answer a CALL now are the ones that
+/// answered it when it was recorded, by their fingerprints (the
+/// record's, `SlotHeader.handlers_fingerprint`, and the handlers'
+/// process's READY): what a different answer means. Replay never
+/// refuses for changed handlers: a record run against newer code is a
+/// regression check.
+const Code = enum {
+    /// The same fingerprint: a different answer comes from something a
+    /// handler read that it was not given.
+    same,
+    /// Another fingerprint: the handlers, the project's lockfile or the
+    /// SDK changed since; a different answer may be the edit.
+    changed,
+    /// The record names no code (0: no sidecar answered it, or one that
+    /// did not say), or the handlers' process did not say.
+    unknown,
+
+    fn of(recorded: u128, now: u128) Code {
+        if (recorded == 0 or now == 0) return .unknown;
+        return if (recorded == now) .same else .changed;
+    }
+
+    /// What a CALL that differs with this code means, in a line.
+    fn meaning(code: Code) []const u8 {
+        return switch (code) {
+            .same => "the handlers are the ones recorded: a handler depends on something " ++
+                "it was not given",
+            .changed => "the handlers have changed since this was recorded",
+            .unknown => "the record does not say which handlers answered it",
+        };
+    }
+};
+
 /// What `--all` counts.
 const Tally = struct {
     same: u32 = 0,
     different: u32 = 0,
+    /// `different`, by whether the handlers were the recorded ones.
+    different_by_code: std.EnumArray(Code, u32) = std.EnumArray(Code, u32).initFill(0),
     skipped: std.EnumArray(Unreplayable, u32) = std.EnumArray(Unreplayable, u32).initFill(0),
 
     fn skipped_total(tally: *const Tally) u32 {
@@ -357,7 +405,9 @@ fn batch_replay(
             path,
             header.reference,
         });
-        if (!try ready_check(out, process, header, where, &deadline)) return false;
+        const handlers_now = try ready_check(out, process, header, where, &deadline) orelse
+            return false;
+        const code = Code.of(header.handlers_fingerprint, handlers_now);
 
         const shown = tally.different < all_differences_shown_max;
         const outcome = try all_call_replay(
@@ -366,12 +416,15 @@ fn batch_replay(
             process,
             record,
             project.names,
-            shown,
+            .{ .shown = shown, .code = code },
             &deadline,
         );
         ended += 1;
         const term = try process.end();
-        try outcome_count(out, outcome, term, header, project.names, shown, tally);
+        try outcome_count(out, outcome, term, header, project.names, .{
+            .shown = shown,
+            .code = code,
+        }, tally);
         _ = arena_instance.reset(.retain_capacity);
     }
     assert(ended == started);
@@ -386,22 +439,23 @@ fn outcome_count(
     term: std.process.Child.Term,
     header: *const SlotHeader,
     names: command.Names,
-    shown: bool,
+    said: Said,
     tally: *Tally,
 ) !void {
+    if (outcome != .same) tally.different_by_code.getPtr(said.code).* += 1;
     switch (outcome) {
         .same => tally.same += 1,
         .different => tally.different += 1,
         .unanswered => {
             tally.different += 1;
-            if (!shown) return;
-            try difference_head_write(out, header, names);
+            if (!said.shown) return;
+            try difference_head_write(out, header, names, said.code);
             try out.print("  the handlers' process ended without answering: {}\n", .{term});
         },
         .late => {
             tally.different += 1;
-            if (!shown) return;
-            try difference_head_write(out, header, names);
+            if (!said.shown) return;
+            try difference_head_write(out, header, names, said.code);
             try out.print("  no answer in {d} s: its process was killed (live, a CALL is " ++
                 "given {d} s)\n", .{
                 @divExact(all_call_timeout_ms, 1_000),
@@ -410,6 +464,13 @@ fn outcome_count(
         },
     }
 }
+
+/// How `--all` says a CALL that differs: in full or only counted, and
+/// whether its handlers were the recorded ones.
+const Said = struct {
+    shown: bool,
+    code: Code,
+};
 
 /// What became of one CALL of `--all`.
 const CallOutcome = enum {
@@ -430,7 +491,7 @@ fn all_call_replay(
     process: *HandlersProcess,
     record: *const Replayed,
     names: command.Names,
-    shown: bool,
+    said: Said,
     deadline: *Deadline,
 ) !CallOutcome {
     assert(record.call.len > 0);
@@ -445,9 +506,9 @@ fn all_call_replay(
         .late => return .late,
     };
     if (std.mem.eql(u8, record.answer, now)) return .same;
-    if (!shown) return .different;
+    if (!said.shown) return .different;
 
-    try difference_head_write(out, &record.header, names);
+    try difference_head_write(out, &record.header, names, said.code);
     const function = command.call_function(record.call);
     const recorded_decoded = try command.answer_decode(arena, function, record.answer);
     const now_decoded = try command.answer_decode(arena, function, now);
@@ -459,13 +520,19 @@ fn all_call_replay(
     return .different;
 }
 
-/// The line that names a CALL whose answer differs.
-fn difference_head_write(out: anytype, header: *const SlotHeader, names: command.Names) !void {
+/// The lines that name a CALL whose answer differs, and what its
+/// handlers were.
+fn difference_head_write(
+    out: anytype,
+    header: *const SlotHeader,
+    names: command.Names,
+    code: Code,
+) !void {
     try out.print("different: {x:0>32} CALL {d} ", .{ header.reference, header.call_number });
     try command.operation_write(out, names, header);
     try out.writeAll(", recorded ");
     try command.time_write(out, header.time_ms);
-    try out.writeAll("\n");
+    try out.print("\n  {s}\n", .{code.meaning()});
 }
 
 /// `--all`'s counts: what was replayed, what was skipped and why.
@@ -475,22 +542,45 @@ fn summary_write(out: anytype, tally: *const Tally, path: []const u8) !void {
             tally.different - all_differences_shown_max,
         });
     }
-    try out.print("replayed {d}: {d} same, {d} different; skipped {d}\n", .{
+    const by_code = &tally.different_by_code;
+    assert(by_code.get(.same) + by_code.get(.changed) + by_code.get(.unknown) == tally.different);
+    try out.print("replayed {d}: {d} same, {d} different", .{
         tally.same + tally.different,
         tally.same,
         tally.different,
-        tally.skipped_total(),
     });
+    if (tally.different > 0) {
+        try out.print(" ({d} with the handlers recorded, {d} with handlers changed since", .{
+            by_code.get(.same),
+            by_code.get(.changed),
+        });
+        if (by_code.get(.unknown) > 0) try out.print(", {d} unknown", .{by_code.get(.unknown)});
+        try out.writeAll(")");
+    }
+    try out.print("; skipped {d}\n", .{tally.skipped_total()});
     for (tally.skipped.values, 0..) |count, index| {
         if (count == 0) continue;
         const reason = std.EnumArray(Unreplayable, u32).Indexer.keyForIndex(index);
         try out.print("  skipped {d}: {s}\n", .{ count, reason.summary() });
     }
     if (tally.different > 0) {
-        try out.print("Either the handlers have changed since these were recorded, or one of " ++
-            "them depends on\nsomething it was not given: state kept at the top of a module, " ++
-            "the environment,\na file it reads. Each CALL ran in a process of its own. Replay " ++
-            "one alone to see\nits handlers' output: tiger-web replay {s} <reference>\n", .{path});
+        if (by_code.get(.same) > 0) {
+            try out.print("{d} differ with the handlers that were recorded: a handler depends " ++
+                "on something it\nwas not given: state kept at the top of a module, the " ++
+                "environment, a file it reads.\n", .{by_code.get(.same)});
+        }
+        if (by_code.get(.changed) > 0) {
+            try out.print("{d} differ with handlers changed since they were recorded: the " ++
+                "difference may be\nthe change.\n", .{by_code.get(.changed)});
+        }
+        if (by_code.get(.unknown) > 0) {
+            try out.print("{d} differ with handlers the record does not name: either they " ++
+                "have changed, or one\ndepends on something it was not given.\n", .{
+                by_code.get(.unknown),
+            });
+        }
+        try out.print("Each CALL ran in a process of its own. Replay one alone to see its " ++
+            "handlers' output:\ntiger-web replay {s} <reference>\n", .{path});
     } else if (tally.same == 0) {
         try out.writeAll("error: nothing was replayed: no record holds a CALL with its " ++
             "answer (tiger-web dev keeps them;\na server keeps them with --failures-calls)\n");
@@ -850,41 +940,43 @@ fn term_write(out: anytype, term: std.process.Child.Term) !void {
 }
 
 /// The handlers' READY: the protocol version their SDK speaks and the
-/// registry they were loaded with, which must be the record's.
-/// `output_where` ends the line said when it never came, by `deadline`
-/// when one is given.
+/// registry they were loaded with, which must be the record's, and the
+/// fingerprint of their code, returned (0 when it does not say), which
+/// is compared and never refused. Null when refused. `output_where`
+/// ends the line said when it never came, by `deadline` when one is
+/// given.
 fn ready_check(
     out: anytype,
     process: *HandlersProcess,
     header: *const SlotHeader,
     output_where: []const u8,
     deadline: ?*Deadline,
-) !bool {
+) !?u128 {
     const frame = switch (try process.frame_receive(deadline)) {
         .frame => |frame| frame,
         .ended => {
             try out.print("error: the handlers' process ended before it was ready: {s}\n", .{
                 output_where,
             });
-            return false;
+            return null;
         },
         .late => {
             try out.print("error: the handlers' process was not ready in {d} s: {s}\n", .{
                 @divExact(all_call_timeout_ms, 1_000),
                 output_where,
             });
-            return false;
+            return null;
         },
     };
     const ready = protocol.parse_ready_frame(frame) orelse {
         try out.print("error: the handlers' process began with {d} bytes that are not " ++
             "a READY\n", .{frame.len});
-        return false;
+        return null;
     };
     if (ready.version != protocol.protocol_version) {
         try out.print("error: the handlers speak protocol version {d}, and this server " ++
             "{d}: build the project again\n", .{ ready.version, protocol.protocol_version });
-        return false;
+        return null;
     }
     if (ready.registry_checksum != header.registry_checksum) {
         try out.print("error: the handlers were loaded with registry {x:0>8}, and the " ++
@@ -892,9 +984,9 @@ fn ready_check(
             ready.registry_checksum,
             header.registry_checksum,
         });
-        return false;
+        return null;
     }
-    return true;
+    return ready.handlers_fingerprint;
 }
 
 /// Replay one record: say what it is, give its CALL to the handlers,
@@ -905,9 +997,11 @@ fn call_replay(
     process: *HandlersProcess,
     record: *const Replayed,
     names: command.Names,
+    handlers_now: u128,
 ) !Exit {
     const header = &record.header;
-    try record_describe(out, header, names, record.call);
+    const code = Code.of(header.handlers_fingerprint, handlers_now);
+    try record_describe(out, header, names, record.call, handlers_now);
     try out.writeAll("--- the handlers' output ---\n");
     // No deadline: a debugger may hold the handlers (`all_call_timeout_ms`).
     const sent = process.call_send(record.call, null) catch |err| {
@@ -949,9 +1043,16 @@ fn call_replay(
         const at = std.mem.indexOfDiff(u8, record.answer, now).?;
         try out.print("  the bytes differ at byte {d}, in no part decoded above\n", .{at});
     }
-    try out.writeAll("Either the handlers have changed since this was recorded, or one of " ++
-        "them depends on\nsomething it was not given: state kept at the top of a module, " ++
-        "the environment,\na file it reads. Replay runs the handlers as they are now.\n");
+    switch (code) {
+        .same => try out.writeAll("The handlers are the ones recorded: a handler depends on " ++
+            "something it was not\ngiven: state kept at the top of a module, the environment, " ++
+            "a file it reads.\n"),
+        .changed => try out.writeAll("The handlers have changed since this was recorded: the " ++
+            "difference may be the\nchange. Replay runs the handlers as they are now.\n"),
+        .unknown => try out.writeAll("The record does not say which handlers answered it. " ++
+            "Either they have changed\nsince, or one depends on something it was not given: " ++
+            "state kept at the top of a\nmodule, the environment, a file it reads.\n"),
+    }
     return .different;
 }
 
@@ -962,6 +1063,7 @@ fn record_describe(
     header: *const SlotHeader,
     names: command.Names,
     call: []const u8,
+    handlers_now: u128,
 ) !void {
     try out.print("replay {x:0>32} CALL {d}\n", .{ header.reference, header.call_number });
     try out.writeAll("recorded          ");
@@ -982,7 +1084,15 @@ fn record_describe(
     }
     try out.writeAll("operation         ");
     try command.operation_write(out, names, header);
-    try out.writeAll("\n");
+    try out.writeAll("\nhandlers          ");
+    try command.fingerprint_write(out, header.handlers_fingerprint);
+    try out.writeAll(" recorded, ");
+    try command.fingerprint_write(out, handlers_now);
+    try out.print(" now ({s})\n", .{switch (Code.of(header.handlers_fingerprint, handlers_now)) {
+        .same => "the same",
+        .changed => "changed",
+        .unknown => "unknown",
+    }});
     try command.call_write(out, call, names, header.registry_checksum);
 }
 
@@ -1149,4 +1259,33 @@ test "replay: a file of one reference's records names it, and one of several is 
         output.writer(),
     ));
     try testing.expect(std.mem.indexOf(u8, output.items, "more than one reference") != null);
+}
+
+test "replay: a difference is said with whether the handlers were the recorded ones" {
+    try testing.expectEqual(Code.same, Code.of(0xabc, 0xabc));
+    try testing.expectEqual(Code.changed, Code.of(0xabc, 0xabd));
+    try testing.expectEqual(Code.unknown, Code.of(0, 0xabc));
+    try testing.expectEqual(Code.unknown, Code.of(0xabc, 0));
+    try testing.expectEqual(Code.unknown, Code.of(0, 0));
+
+    var output = std.ArrayList(u8).init(testing.allocator);
+    defer output.deinit();
+
+    var tally = Tally{ .same = 3, .different = 4 };
+    tally.different_by_code.set(.same, 1);
+    tally.different_by_code.set(.changed, 3);
+    try summary_write(output.writer(), &tally, "app.db");
+    try testing.expect(std.mem.indexOf(u8, output.items, "replayed 7: 3 same, 4 different " ++
+        "(1 with the handlers recorded, 3 with handlers changed since); skipped 0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output.items, "1 differ with the handlers that " ++
+        "were recorded") != null);
+    try testing.expect(std.mem.indexOf(u8, output.items, "3 differ with handlers changed") != null);
+    try testing.expect(std.mem.indexOf(u8, output.items, "unknown") == null);
+
+    output.clearRetainingCapacity();
+    tally.different_by_code.set(.unknown, 1);
+    tally.different_by_code.set(.changed, 2);
+    try summary_write(output.writer(), &tally, "app.db");
+    try testing.expect(std.mem.indexOf(u8, output.items, "(1 with the handlers recorded, " ++
+        "2 with handlers changed since, 1 unknown)") != null);
 }

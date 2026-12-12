@@ -389,10 +389,16 @@ const processId = await new Promise<bigint>((resolve) => {
     connection.on("data", (data) => {
       received = Buffer.concat([received, data]);
       // [len:4 BE][crc:4][tag:1][version:2][checksum:4][process:8 BE]
-      if (received.length >= 8 + 15) resolve(received.readBigUInt64BE(8 + 7));
+      // [handlers_fingerprint:16 BE]
+      if (received.length >= 8 + 31) {
+        check("READY carries the handlers' fingerprint it was given",
+          received.readBigUInt64BE(8 + 15) === 0xfeedn && received.readBigUInt64BE(8 + 23) === 0xf00dn);
+        resolve(received.readBigUInt64BE(8 + 7));
+      }
     });
   });
-  server.listen(socketPath, () => createSidecar(shmName, socketPath, registry));
+  server.listen(socketPath, () =>
+    createSidecar(shmName, socketPath, registry, 0xfeedn << 64n | 0xf00dn));
 });
 
 let requestId = 100n;
@@ -1168,7 +1174,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     try {
       createSidecar(`${shmName}-never`, "", {
         ...registry, modules: { load_cron: mod }, crons: { load_cron: 60_000 },
-      });
+      }, 1n);
     } catch (e: any) {
       refused = String(e?.message ?? e);
     }
@@ -1179,7 +1185,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     createSidecar(`${shmName}-never`, "", {
       ...registry, modules: { load_cron: { prefetch, handle } }, crons: { load_cron: 60_000 },
       routeTable: [{ method: "get", pattern: "/c", operation: "load_cron", query_params: [] }],
-    });
+    }, 1n);
   } catch (e: any) {
     named = String(e?.message ?? e);
   }
@@ -1197,7 +1203,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
       modules: { load_worker: { handle: () => "ok" } }, crons: {},
       workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
       routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
-    });
+    }, 1n);
   } catch (e: any) {
     named = String(e?.message ?? e);
   }
@@ -1228,7 +1234,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
       createSidecar(`${shmName}-never`, "", {
         ...registry, modules: { load_worker: mod }, crons: {},
         workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
-      });
+      }, 1n);
     } catch (e: any) {
       refused = String(e?.message ?? e);
     }
@@ -1243,7 +1249,7 @@ for (const phase of ["route", "prefetch", "handle", "render"]) {
   try {
     createSidecar(`${shmName}-never`, "", {
       ...registry, modules: { load_async: { [phase]: async () => ({}) } },
-    });
+    }, 1n);
   } catch (e: any) {
     refused = String(e?.message ?? e);
   }

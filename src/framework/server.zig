@@ -65,6 +65,11 @@ pub const SidecarChannel = struct {
     /// this id, and the id is what tells the server which workers a
     /// connection that closed took with it.
     process: u64 = 0,
+    /// The code that process answers with, as its READY said; 0 for
+    /// unknown. Copied into each record of a CALL it answered
+    /// (`server_failures.zig`); kept past the close until the slots
+    /// that held the channel are recorded (`sidecar_on_close`).
+    handlers_fingerprint: u128 = 0,
 };
 
 /// The server orchestrator, parameterized on the App, IO, and Storage types.
@@ -4433,11 +4438,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.sidecar_channels[connection_index] = .{
                 .ready = true,
                 .process = ready.process,
+                .handlers_fingerprint = ready.handlers_fingerprint,
             };
-            log.info(
-                "sidecar: slot {d} ready (version={d}, registry=0x{x:0>8}, process=0x{x})",
-                .{ connection_index, ready.version, ready.registry_checksum, ready.process },
-            );
+            log.info("sidecar: slot {d} ready (version={d}, registry=0x{x:0>8}, " ++
+                "process=0x{x}, handlers={x:0>32})", .{
+                connection_index,
+                ready.version,
+                ready.registry_checksum,
+                ready.process,
+                ready.handlers_fingerprint,
+            });
         }
 
         fn sidecar_process_distinct(server: *const Server, process: u64) bool {
@@ -4480,7 +4490,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             );
 
             const process_ended = server.sidecar_channels[connection_index].process;
-            server.sidecar_channels[connection_index] = .{};
+            // Not ready, no process; its fingerprint kept until the
+            // slots below are recorded, as answered by that code.
+            const handlers_fingerprint = server.sidecar_channels[connection_index]
+                .handlers_fingerprint;
+            server.sidecar_channels[connection_index] = .{
+                .handlers_fingerprint = handlers_fingerprint,
+            };
+            defer server.sidecar_channels[connection_index].handlers_fingerprint = 0;
             // A connection that closed before READY had no work.
             if (process_ended != 0) Workers.workers_of_ended_process(server, process_ended);
 

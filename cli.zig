@@ -1078,6 +1078,10 @@ const package_files = .{
     .{ "node_modules/tigerweb-node/src/dispatch.ts", @embedFile("packages/ts/src/dispatch.ts") },
     .{ "node_modules/tigerweb-node/src/replay.ts", @embedFile("packages/ts/src/replay.ts") },
     .{
+        "node_modules/tigerweb-node/src/fingerprint.ts",
+        @embedFile("packages/ts/src/fingerprint.ts"),
+    },
+    .{
         "node_modules/tigerweb-node/src/shm_client.ts",
         @embedFile("packages/ts/src/shm_client.ts"),
     },

@@ -207,6 +207,12 @@ reproduces. Neither replaces the other.
   is killed and named. It checks only the calls recorded, against the
   code as it is now
   (`decision-failure-record.md`, "Replay of every record").
+- [x] Every record names the code that answered it: the sidecar hashes
+  its handlers' source, the lockfile and the SDK at start and says so in
+  READY (protocol 14); replay states its own and says whether a
+  different answer came with the same code (a handler that depends on
+  what it was not given) or changed code (`decision-failure-record.md`,
+  "The handlers' fingerprint").
 
 ### 4. Simulating the application
 
@@ -287,7 +293,8 @@ it reproduces route, prefetch, handle and render when they depend only
 on what they were given. A module-level variable or a read of the
 environment breaks it without a word (a helper that reads the clock or
 draws randomness no longer does: the sidecar refuses it, `ambient.ts`). A record run against newer code is a regression test,
-not a reproduction. Zig handlers have no frame, so no replay.
+not a reproduction, and replay says when the code is newer (the
+handlers' fingerprint). Zig handlers have no frame, so no replay.
 
 Deferred, with why:
 

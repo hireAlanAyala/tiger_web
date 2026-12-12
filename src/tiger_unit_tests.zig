@@ -215,6 +215,8 @@ const excluded_files = [_][]const u8{
     // does not have (the path of the built server; the scaffold).
     "src/integration_tests.zig",
     "src/project_tests.zig",
+    // Imported by project_tests.zig, in its binary.
+    "src/project_tests_fingerprint.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

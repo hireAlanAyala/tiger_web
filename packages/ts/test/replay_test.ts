@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sidecarDispatch, type SidecarRegistry } from "../src/dispatch.ts";
 import { callFrameRead, replayAnswer, replayHello, replay_fd_variable } from "../src/replay.ts";
+import { handlersFingerprint } from "../src/fingerprint.ts";
 import {
   buildCallFrame, operation_context_size, protocol_version, registryChecksum, ResultFlag,
 } from "../src/protocol_generated.ts";
@@ -146,11 +147,13 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
 
 // --- The READY replay begins with.
 {
-  const hello = replayHello(OperationValues);
+  const hello = replayHello(OperationValues, 0xabcn);
   const dv = new DataView(hello.buffer);
-  check("READY: its tag, version and registry", hello.length === 15 && hello[0] === 0x20 &&
+  check("READY: its tag, version, registry and fingerprint", hello.length === 31 &&
+    hello[0] === 0x20 &&
     dv.getUint16(1, false) === protocol_version &&
-    dv.getUint32(3, false) === registryChecksum(OperationValues));
+    dv.getUint32(3, false) === registryChecksum(OperationValues) &&
+    dv.getBigUint64(15, false) === 0n && dv.getBigUint64(23, false) === 0xabcn);
 }
 
 // --- The bin, as the server starts it: pipes in and out, in a project of its own.
@@ -185,6 +188,7 @@ export const modules: Record<string, any> = {
     stdio: ["pipe", "pipe", "pipe", "pipe"],
     env: { ...process.env, [replay_fd_variable]: "3" },
   });
+  const fingerprint = handlersFingerprint(project);
   rmSync(project, { recursive: true });
   const stdout = String(run.stdout);
   const stderr = String(run.stderr);
@@ -201,6 +205,8 @@ export const modules: Record<string, any> = {
   if (frames.length === 3) {
     check("the READY names the handlers' registry",
       frames[0].readUInt32BE(3) === registryChecksum(OperationValues));
+    check("the READY states the fingerprint of the code it loaded",
+      (frames[0].readBigUInt64BE(15) << 64n | frames[0].readBigUInt64BE(23)) === fingerprint);
     check("the first answer is the echo's page", frames[1][9] === ResultFlag.success &&
       frames[1].includes("<p>plum</p>"));
     check("a helper that reads the clock is refused in replay too",

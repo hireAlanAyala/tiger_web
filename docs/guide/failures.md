@@ -185,10 +185,33 @@ different: the answer is not the recorded one.
   page differs from line 1, column 9
     recorded      <p>seen=2</p>
     now           <p>seen=1</p>
-Either the handlers have changed since this was recorded, or one of them depends on
-something it was not given: state kept at the top of a module, the environment,
-a file it reads. Replay runs the handlers as they are now.
+The handlers are the ones recorded: a handler depends on something it was not
+given: state kept at the top of a module, the environment, a file it reads.
 ```
+
+Replay knows whether your code changed since the request was
+recorded. When it starts, each sidecar process takes a fingerprint of
+the code it runs: your handlers and the files of your project they
+import, your lockfile, and the SDK. Each record keeps the fingerprint
+of the process that answered, and replay's own process takes one the
+same way. The `handlers` line near the top of the output shows both
+(`9f3a51c0e2d4 recorded, 9f3a51c0e2d4 now (the same)`), and the
+verdict of a difference says which case it is:
+
+- **The same code:** the handlers are the ones recorded, so the
+  difference comes from something a handler read that the request did
+  not give it. That is a bug to fix.
+- **Changed code:** `The handlers have changed since this was
+  recorded`. The difference may be your edit. Replay still runs it.
+- **Unknown:** the record does not say which handlers answered it (it
+  was not answered by a sidecar, or it is older than the fingerprint).
+  Replay says both reasons are possible.
+
+The fingerprint does not see a file a handler reads at run time, the
+environment, a package changed in `node_modules` without a lockfile
+change, or an import whose path is computed or goes through a
+`tsconfig` alias. `tiger-web failures app.db <reference>` shows it as
+`handlers`.
 
 A difference is shown by what it is: the status, each write, each
 worker dispatched, the session (sign in, sign out), and the page from
@@ -265,16 +288,22 @@ not, with what differs, and then counts:
 
 ```
 different: 9c1d0e4f2a7b48c6b3e5d1f0a2c4e6b8 CALL 1 .count_seen(5), recorded 2026-12-12T09:14:03.512Z
+  the handlers are the ones recorded: a handler depends on something it was not given
   page differs from line 1, column 9
     recorded      <p>seen=2</p>
     now           <p>seen=1</p>
-replayed 13: 12 same, 1 different; skipped 1
+replayed 13: 12 same, 1 different (1 with the handlers recorded, 0 with handlers changed since); skipped 1
   skipped 1: a worker's run (never replayed)
-Either the handlers have changed since these were recorded, or one of them depends on
-something it was not given: state kept at the top of a module, the environment,
-a file it reads. Each CALL ran in a process of its own. Replay one alone to see
-its handlers' output: tiger-web replay test.db <reference>
+1 differ with the handlers that were recorded: a handler depends on something it
+was not given: state kept at the top of a module, the environment, a file it reads.
+Each CALL ran in a process of its own. Replay one alone to see its handlers' output:
+tiger-web replay test.db <reference>
 ```
+
+Each difference says whether your handlers changed since it was
+recorded, and the count splits the differences the same way. In a
+test run, differences with the handlers recorded are the ones to look
+at; after an edit, a record of before may differ because of it.
 
 What your handlers print is not shown: replay the one named, alone,
 to see it (`tiger-web replay test.db 9c1d0e4f`). A record that cannot
@@ -287,6 +316,7 @@ anything it started, and named as a difference:
 
 ```
 different: 4b7e1c0d9a2f43e8b6d5c1a0f9e8d7c6 CALL 2 .wait_primed(12), recorded 2026-12-12T09:14:05.031Z
+  the handlers are the ones recorded: a handler depends on something it was not given
   no answer in 10 s: its process was killed (live, a CALL is given 5 s)
 ```
 

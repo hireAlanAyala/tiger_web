@@ -14,6 +14,7 @@ import { resolve } from "node:path";
 import { ambientInstall } from "../ambient.ts";
 import { registryFrom, sidecarDispatch } from "../dispatch.ts";
 import { replayHello, replayReport, replayServe, replay_fd_variable } from "../replay.ts";
+import { handlersFingerprint } from "../fingerprint.ts";
 
 const fdText = process.env[replay_fd_variable] ?? "";
 const fd = Number(fdText);
@@ -24,6 +25,16 @@ if (!/^[0-9]+$/.test(fdText) || fd < 3) {
 }
 
 const genPath = resolve(process.cwd(), "tigerweb/handlers.generated.ts");
+
+// The code this process answers with, as the live sidecar states its own
+// (fingerprint.ts): replay compares it with the record's.
+let fingerprint: bigint;
+try {
+  fingerprint = handlersFingerprint(process.cwd());
+} catch (e: any) {
+  console.error(`error: ${e?.message ?? e} — run 'tiger-web build' or 'tiger-web dev' first`);
+  process.exit(2);
+}
 
 // Before the handler modules load, as the live sidecar does: a
 // reference one takes at load is then the wrapper that refuses it in a
@@ -44,5 +55,5 @@ try {
 
 const registry = registryFrom(gen);
 const answer = sidecarDispatch(registry, replayReport);
-replayServe(answer, replayHello(registry.OperationValues), 0, fd);
+replayServe(answer, replayHello(registry.OperationValues, fingerprint), 0, fd);
 process.exit(0);

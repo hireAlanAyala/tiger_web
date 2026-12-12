@@ -116,17 +116,28 @@ let passed = 0;
   assert(protocol_version === primitives.constants.protocol_version, "protocol_version");
   assert(ready_frame_size === primitives.constants.ready_frame_size, "ready_frame_size");
 
-  const buf = new Uint8Array(16);
-  const len = buildReadyFrame(buf, 0xDEADBEEF, 0x0102030405060708n);
+  const buf = new Uint8Array(32);
+  const fingerprint = 0x1112131415161718_191a1b1c1d1e1f20n;
+  const len = buildReadyFrame(buf, 0xDEADBEEF, 0x0102030405060708n, fingerprint);
   assert(len === ready_frame_size, "READY frame length");
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
   assert(dv.getUint16(1, false) === protocol_version, "READY version");
   assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
   assert(dv.getBigUint64(7, false) === 0x0102030405060708n, "READY process id");
+  // The fingerprint, big-endian, as protocol.zig's test builds it.
+  assert(buf[15] === 0x11 && buf[30] === 0x20, "READY handlers fingerprint bytes");
+  assert((dv.getBigUint64(15, false) << 64n | dv.getBigUint64(23, false)) === fingerprint,
+    "READY handlers fingerprint");
   let refused = false;
-  try { buildReadyFrame(buf, 1, 0n); } catch { refused = true; }
+  try { buildReadyFrame(buf, 1, 0n, 1n); } catch { refused = true; }
   assert(refused, "READY refuses the process id 0");
+  refused = false;
+  try { buildReadyFrame(buf, 1, 1n, 0n); } catch { refused = true; }
+  assert(refused, "READY refuses the fingerprint 0: the SDK always knows its code");
+  refused = false;
+  try { buildReadyFrame(buf, 1, 1n, 1n << 128n); } catch { refused = true; }
+  assert(refused, "READY refuses a fingerprint past 128 bits");
 
   passed++;
   console.log("  READY frame build: OK");

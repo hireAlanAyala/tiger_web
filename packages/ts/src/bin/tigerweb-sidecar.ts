@@ -8,6 +8,7 @@ import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
 import { registryFrom } from "../dispatch.ts";
 import { ambientInstall } from "../ambient.ts";
+import { handlersFingerprint } from "../fingerprint.ts";
 
 const shmName = process.argv[2];
 const sockPath = process.argv[3];
@@ -26,8 +27,15 @@ const genPath = resolve(process.cwd(), "tigerweb/handlers.generated.ts");
 ambientInstall();
 
 try {
+  // The code this process answers with, said in its READY
+  // (fingerprint.ts): once, before the handlers load, so it is what is
+  // about to be loaded.
+  const fingerprintStart = performance.now();
+  const fingerprint = handlersFingerprint(process.cwd());
+  console.log(`[shm] handlers ${(fingerprint >> 80n).toString(16).padStart(12, "0")} ` +
+    `(fingerprint in ${(performance.now() - fingerprintStart).toFixed(1)} ms)`);
   const gen = await import(genPath);
-  createSidecar(shmName, sockPath, registryFrom(gen));
+  createSidecar(shmName, sockPath, registryFrom(gen), fingerprint);
 } catch (e: any) {
   if (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND") {
     console.error(`error: ${genPath} not found — run 'tiger-web build' first`);

@@ -256,6 +256,10 @@ const SimSidecar = struct {
     /// The id this process gives in READY. Its own, and another one
     /// each time it is restarted as a new process.
     process: u64,
+    /// The fingerprint of the code it states in READY: one of its own
+    /// per sidecar, so records name the process that answered. A test
+    /// sets another before a READY to stand for edited handlers.
+    handlers_fingerprint: u128,
 
     /// When set, a handle_render RESULT is flagged a failure, as when
     /// the handler threw, and still carries everything a success
@@ -384,6 +388,7 @@ const SimSidecar = struct {
 
     const process_first: u64 = 0x5100;
     const process_step: u64 = 0x1_0000;
+    const handlers_fingerprint_first: u128 = 0xf1f2_0000_0000_0000_0000_0000_0000_5100;
 
     const RouteDecline = enum {
         never,
@@ -465,6 +470,7 @@ const SimSidecar = struct {
             .frames_seen = undefined,
             .frames_seen_count = 0,
             .process = process_first + slot,
+            .handlers_fingerprint = handlers_fingerprint_first + slot,
             .dispatch_args_override = null,
             .completion_calls_processed = 0,
             .completion_last = null,
@@ -518,7 +524,12 @@ const SimSidecar = struct {
     /// checksum, announcing this protocol version.
     pub fn inject_ready_with(self: *SimSidecar, registry_checksum: u32, version: u16) void {
         var ready_payload: [protocol.ready_frame_size]u8 = undefined;
-        protocol.build_ready_frame(&ready_payload, registry_checksum, self.process);
+        protocol.build_ready_frame(
+            &ready_payload,
+            registry_checksum,
+            self.process,
+            self.handlers_fingerprint,
+        );
         std.mem.writeInt(u16, ready_payload[1..3], version, .big);
         var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
         const wire = build_wire_frame(&wire_buf, &ready_payload);

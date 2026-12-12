@@ -41,7 +41,8 @@ stream, worker run), the stage it was given up in, the cause and its
 kind, what the user was told (nothing applied, failed, saved but not
 shown) and, when saved, the log entry that holds what was applied,
 and which of its operation's CALLs the frames are (`call_number`, from
-1; 0 when none was sent). A
+1; 0 when none was sent), and the fingerprint of the handlers that
+answered that CALL (`handlers_fingerprint`, below; format version 3). A
 worker's run or completion adds its dispatch (log entry and index) and
 attempt. The sidecar's failure text follows, at most 1,024 bytes. Two
 checksums: one of the header (which covers the second), one of the
@@ -302,8 +303,7 @@ not as a user reads it.
   randomness, the outside and timers are refused in replay as live,
   by the same guard (`ambient.ts`). A record run against newer code is
   a regression check, not a reproduction. The verdict of a difference
-  says both reasons: replay cannot tell them apart (below, the
-  fingerprint).
+  says which of the two it is, by the handlers' fingerprint (below).
 - **One dispatch, two callers.** The function that turns a CALL into a
   RESULT (`sidecarDispatch` in `packages/ts/src/dispatch.ts`) was moved
   out of `sidecar.ts`; the live sidecar gives it the frames shared
@@ -481,9 +481,9 @@ session, over every call `--failures-calls` kept.
   debugger may hold it, and Ctrl-C reaches it.
 - **What it does not prove.** Only the calls that were recorded, so
   only the paths the test run or session took; a handler can depend on
-  module state on a path never recorded. Only against the same code:
-  a handler edited since gives `different` for a reason that is not a
-  fault, which the verdict says. And a CALL whose live answer happened
+  module state on a path never recorded. A handler edited since gives
+  `different` for a reason that is not a fault: the difference is
+  counted apart, as with handlers changed since (below). And a CALL whose live answer happened
   to be the one a fresh module gives (the first call after a start) is
   not a witness: the counter's first call passes. The file and the
   environment are those of the replay, not the live run: the check
@@ -520,6 +520,80 @@ session, over every call `--failures-calls` kept.
   cannot make (native Zig, protocol) are the single replay's unit
   tests, on the same `refusal`.
 
+## The handlers' fingerprint (built 2026-12-12, protocol 14)
+
+Replay runs the handlers as they are now. When an answer differs it
+needs to say whether the code changed since the record, or a handler
+depends on something it was not given. TigerBeetle names the code that
+made a state by the release in every message header
+(`vsr/message_header.zig`, `release`); a record here names the code
+that answered its CALL.
+
+- **The sidecar hashes what it loads, and says so in READY.** Once at
+  start, before READY, it takes a 128-bit hash of its code
+  (`packages/ts/src/fingerprint.ts`): the generated registry and every
+  file of the project a relative import reaches from it (read from
+  the text, so the same files on every machine, whatever loaded first),
+  the project's lockfiles (they stand for `node_modules`, which is
+  never walked), and every `.ts` file of the SDK's own source (its
+  version is always 0.1.0). Paths relative to their root, sorted, each
+  file framed by its path's length, its path, its length and its
+  bytes, each part by a tag and a count; SHA-256, the first 16 bytes. No
+  absolute path and no time is in it. Not the scanner's hash in the
+  built server, considered first: `dev` reloads an edited handler
+  without compiling the server again, so a hash built into the server
+  goes stale where replay is used most.
+- **What it misses**, so a difference with "the same code" can still
+  be a change: an import whose path is computed or not relative (a
+  `tsconfig` alias, the package's own name), a file outside the
+  project's directory, a package changed in `node_modules` with no
+  lockfile change, Node and tsx themselves. A file the handlers read at
+  run time and the environment are not in it on purpose: they are what
+  a difference with the same code points to. An import inside a
+  comment adds a file, never drops one.
+- **Bounded and cheap.** At most `fingerprint_files_max` files (4,096)
+  and `fingerprint_bytes_max` bytes (64 MiB), each with its reasoning
+  beside it; past them the sidecar does not start. Measured 2026-12-12,
+  Node 22: the example (a registry and 29 handlers, 128 KiB; a 17 KiB
+  lockfile; the SDK's 27 files, 207 KiB) in 2 ms at start. The sidecar
+  says it on start (`[shm] handlers <12 hex digits> (fingerprint in N
+  ms)`).
+- **READY carries it** (31 bytes, protocol 14). The server keeps it per
+  channel beside the process id (`SidecarChannel.handlers_fingerprint`),
+  so several processes, a restart and each of `dev`'s reloads state
+  their own, and never refuses on it. A record of a CALL copies its
+  channel's into the slot header, from its padding; a record of a
+  channel that closed keeps it, the channel's value being cleared only
+  after the slots it held are recorded. A record with no CALL answered
+  by a sidecar (a native handler's, one given up on before a sidecar
+  was chosen or before its CALL was sent, a worker's run) holds 0,
+  unknown. Format version 3: a file of version 2 is moved aside.
+- **Replay states its own** in its READY, hashed the same way from the
+  same directory, and compares: the same, `the handlers are the ones
+  recorded: a handler depends on something it was not given`; another,
+  `the handlers have changed since this was recorded`; either 0,
+  unknown, and both reasons are said. It never refuses for a different
+  fingerprint: a record run against newer code is a regression check.
+  The single replay shows both, short (`handlers  9f3a51c0e2d4
+  recorded, 9f3a51c0e2d4 now (the same)`); `--all` says it under each
+  difference and splits the count (`N different (S with the handlers
+  recorded, C with handlers changed since[, U unknown])`), still exiting
+  1 on any difference. `tiger-web failures` shows it in a record's full
+  view.
+- **Tests.** `packages/ts/test/fingerprint_test.ts` (the same files
+  give the same value in another directory; a changed byte in a
+  handler or a file it imports, a renamed file, a changed, added or
+  removed lockfile, a changed SDK file each change it; a file nothing
+  imports and one in `node_modules` do not; the order found does not;
+  the framing; a vector computed apart, in Python; the bounds). Sim
+  (`sim_sidecar_calls.zig`, `sim_sidecar_failures.zig`): two
+  processes' records each name their own, a process restarted with new
+  code names that, and a CALL cut off by its process's close names the
+  process's code. End to end (`src/project_tests_fingerprint.zig`): the
+  module counter replays as the same code with a different answer;
+  after its handler is edited under `dev`, its older record replays as
+  changed code, and `--all` counts both as changed.
+
 ## Reading it: `tiger-web failures`
 
 `tiger-web failures <db> [<reference>] [--raw]` lists the records newest
@@ -547,17 +621,6 @@ returned exactly, and the newest undamaged record is found.
   the log's format is the logger's, apart from this.
 - **Requests counted per operation and outcome.** Separate from the
   record; the tracer counts records written, dropped and unwritten.
-- **A fingerprint of the handlers' code in the record**, so that a
-  `different` verdict could say which of its two reasons holds. Cheap
-  for a built server and no wire change: the scanner hashes every
-  handler file it reads into `project.generated.zig`, the server
-  writes it into the slot header (format version 3), and replay
-  compares it with the hash of the files now. Wrong under `dev`,
-  where replay is used most: `dev` reloads an edited handler without
-  compiling the server again, so the server's hash goes stale. Exact
-  there only if the sidecar hashes what it loaded and says so in its
-  READY, a wire change in both languages. Deferred: the developer
-  knows whether they edited, and the verdict names both reasons.
 - **Replaying one phase, or with edited inputs** (the owner's "cli
   repl", developer-primitives phase 3). Replay gives a whole CALL, as
   the server does; a phase alone needs an entry per phase and inputs

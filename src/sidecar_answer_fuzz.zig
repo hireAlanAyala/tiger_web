@@ -808,7 +808,7 @@ fn sidecar_connect(env: *Env) void {
     } else @panic("sidecar answer fuzz: the sidecar's connection was not accepted");
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
-    protocol.build_ready_frame(&ready, registry_checksum, env.process);
+    protocol.build_ready_frame(&ready, registry_checksum, env.process, 0);
     var wire: [8 + protocol.ready_frame_size]u8 = undefined;
     env.io.inject_bytes(sidecar_client, sim_io.build_wire_frame(&wire, &ready));
     for (0..request_ticks_max) |_| {

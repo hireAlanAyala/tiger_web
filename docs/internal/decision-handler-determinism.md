@@ -130,7 +130,13 @@ What it still does not prove:
   checked, and the counter's first call after a start, which saw the
   state a fresh module has, passes.
 - Only against the same code: a handler edited since gives `different`
-  for a reason that is no fault.
+  for a reason that is no fault. Replay says which it is: each record
+  names the fingerprint of the code that answered it, stated by the
+  sidecar in its READY (protocol 14), and replay's process states its
+  own (`decision-failure-record.md`, "The handlers' fingerprint"). A
+  difference with the same code is a handler that read what it was not
+  given; the fingerprint misses imports it cannot read (a computed path,
+  a `tsconfig` alias) and packages changed without the lockfile.
 - Only what changed between the run and the replay: a file or a
   variable of the environment read by a handler gives the same answer
   if it holds the same value when replayed.

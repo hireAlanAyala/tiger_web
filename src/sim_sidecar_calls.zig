@@ -4,7 +4,8 @@
 //! request's one CALL, or both of two round trips or of a reroute; a
 //! completion's, a cron's run's, a stream's re-render's. A CALL whose
 //! operation failed is in the failure's record and in no other. Without
-//! the flag no call is recorded.
+//! the flag no call is recorded. Each record names the fingerprint of
+//! the code of the process that answered it, as its READY stated.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -424,4 +425,68 @@ test "calls: a call past the tick's most records is dropped and counted" {
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
     try next.expect_ok();
     try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+}
+
+test "calls: a record names the handlers' code of the process that answered it" {
+    // Two processes, each stating its own fingerprint in its READY; a
+    // request to each. Then the first is replaced by a process of new
+    // code (+1 is no other process's: the harness numbers them two
+    // apart), as `dev` restarts it after an edit: its records name that.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_standby();
+    try h.failures_record_calls(slot_count);
+    h.connect_http();
+    h.connect_http_b();
+    try std.testing.expect(h.sidecar.handlers_fingerprint != h.sidecar_b.handlers_fingerprint);
+    try std.testing.expect(h.sidecar.handlers_fingerprint != 0);
+    try std.testing.expect(h.sidecar_b.handlers_fingerprint != 0);
+    h.sidecar.enabled = false;
+    h.sidecar_b.enabled = false;
+    h.io.inject_get(TestHarness.http_slot, product_path);
+    h.io.inject_get(TestHarness.http_slot_b, "/products/bbccddee22334455bbccddee22334455");
+    h.run_server_until(sidecar_harness.two_slots_handle_pending);
+    h.sidecar.enabled = true;
+    h.sidecar_b.enabled = true;
+    const responses = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    try responses.a.expect_ok();
+    try responses.b.expect_ok();
+
+    try std.testing.expectEqual(@as(u32, 2), h.failures_count());
+    var named_first: u32 = 0;
+    var named_second: u32 = 0;
+    const writer = &h.failures.?;
+    var header: SlotHeader = undefined;
+    for (0..writer.slot_count) |index| {
+        const read = failure_record.slot_header_read(
+            writer.target,
+            writer.slot_count,
+            @intCast(index),
+            &header,
+        );
+        if (read != .valid) continue;
+        if (header.handlers_fingerprint == h.sidecar.handlers_fingerprint) named_first += 1;
+        if (header.handlers_fingerprint == h.sidecar_b.handlers_fingerprint) named_second += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), named_first);
+    try std.testing.expectEqual(@as(u32, 1), named_second);
+
+    // New code in the first process's place.
+    const fingerprint_old = h.sidecar.handlers_fingerprint;
+    h.sidecar_b.disconnect();
+    h.run_server_until(TestHarness.standby_closed);
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    h.sidecar.restart_as_new_process();
+    h.sidecar.handlers_fingerprint = fingerprint_old + 1;
+    h.connect_sidecar();
+    h.io.clear_response(TestHarness.http_slot);
+    h.io.inject_get(TestHarness.http_slot, product_path);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+    try std.testing.expectEqual(@as(u32, 3), h.failures_count());
+    try std.testing.expectEqual(fingerprint_old + 1, h.failure_newest().?.handlers_fingerprint);
 }

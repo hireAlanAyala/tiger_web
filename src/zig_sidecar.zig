@@ -333,6 +333,9 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
         &ready_payload,
         comptime protocol.registry_checksum(message.Operation),
         process,
+        // Unknown: this benchmark's handlers are compiled into it, and
+        // its CALLs are never recorded for replay.
+        0,
     );
 
     var wire_buf: [8 + payload_size]u8 = undefined;

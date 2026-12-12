@@ -19,7 +19,9 @@
 // process writes is a READY (the live sidecar's, `buildReadyFrame`):
 // the protocol version and the registry checksum of the handlers it
 // loaded, which the server checks against the record before it sends
-// a CALL.
+// a CALL, and the fingerprint of its code (fingerprint.ts), which the
+// server compares with the record's to say whether a different answer
+// comes from changed handlers.
 
 import { readSync, writeSync } from "node:fs";
 import {
@@ -70,11 +72,15 @@ export function callFrameRead(frame: Uint8Array): CallRead {
   };
 }
 
-/** The READY payload replay begins with: the version this SDK speaks and
- *  the checksum of the registry the handlers were loaded with. */
-export function replayHello(operationValues: Record<string, number>): Uint8Array {
+/** The READY payload replay begins with: the version this SDK speaks,
+ *  the checksum of the registry the handlers were loaded with, and the
+ *  fingerprint of the code it loaded. */
+export function replayHello(
+  operationValues: Record<string, number>, handlersFingerprint: bigint,
+): Uint8Array {
   const payload = new Uint8Array(ready_frame_size);
-  buildReadyFrame(payload, registryChecksum(operationValues), replay_process_id);
+  buildReadyFrame(
+    payload, registryChecksum(operationValues), replay_process_id, handlersFingerprint);
   return payload;
 }
 

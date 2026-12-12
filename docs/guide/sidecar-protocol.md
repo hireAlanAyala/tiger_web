@@ -37,13 +37,14 @@ framework's failure page, saying nothing was changed and to try again
 (`src/framework/failure_page.zig`).
 
 Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
-[CRC Convention](#crc-convention). READY payload (15 bytes):
+[CRC Convention](#crc-convention). READY payload (31 bytes):
 
 ```
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
+[handlers_fingerprint: u128 BE]
 ```
 
-- `version` is `protocol_version` (13, the handlers' randomness).
+- `version` is `protocol_version` (14, the handlers' fingerprint).
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -53,6 +54,14 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
   (`tigerweb/operations.json`) the sidecar was built from. Operations
   cross the wire as bare `u16` values, so a sidecar built from a different
   registry than the server binary would have every operation misread.
+- `handlers_fingerprint` is a hash of the code this process answers
+  with, taken once when it starts: the TypeScript SDK hashes the
+  handlers' source it loads, the project's lockfile and its own source
+  (`packages/ts/src/fingerprint.ts`). The server never refuses on it: it
+  copies it into the failure record of each CALL the process answers,
+  and `tiger-web replay` compares it with its own process's to say
+  whether a different answer comes from changed code. 0 means unknown;
+  an SDK that cannot say sends 0.
 
 `registry_checksum` is CRC32 (the same CRC as frames, no length
 prefix) over these bytes for each operation, in ascending value order:
@@ -675,7 +684,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 13 | Sent in READY; the server refuses any other |
+| `protocol_version` | 14 | Sent in READY; the server refuses any other |
 | `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and worker_completion |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |

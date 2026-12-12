@@ -311,6 +311,15 @@ fn reference_begins(reference: u128, prefix: []const u8) bool {
 
 /// One record in full: its header's fields by name, then, when it kept
 /// them, its frames (`frames` holds them, read and checked).
+/// The fingerprint of the handlers that answered a CALL
+/// (`SlotHeader.handlers_fingerprint`), short: its first 12 hex digits,
+/// 48 bits, enough to tell a few edits apart by eye; replay compares all
+/// 128. `unknown` for 0.
+pub fn fingerprint_write(out: anytype, fingerprint: u128) !void {
+    if (fingerprint == 0) return out.writeAll("unknown");
+    try out.print("{x:0>12}", .{@as(u48, @intCast(fingerprint >> 80))});
+}
+
 pub fn show(
     allocator: std.mem.Allocator,
     out: anytype,
@@ -329,6 +338,9 @@ pub fn show(
     try operation_write(out, names, header);
     try out.print("\nstage             {s}\n", .{stage_name(header.stage)});
     try out.print("call number       {d}\n", .{header.call_number});
+    try out.writeAll("handlers          ");
+    try fingerprint_write(out, header.handlers_fingerprint);
+    try out.writeAll("\n");
     if (header.answered() and header.cause == 0) {
         try out.writeAll("kind              none: a call answered, not a failure\n");
         try out.writeAll("cause             none\n");

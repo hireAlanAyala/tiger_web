@@ -255,6 +255,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .cause = null,
                 .outcome = .answered,
                 .call_number = slot.call_number,
+                .handlers_fingerprint = slot.channel.?.handlers_fingerprint,
                 .call = frames.call,
                 .answer = frames.answer,
             };
@@ -412,8 +413,12 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 const frames = server.shm_bus.frames(index, slot.sidecar.request_id);
                 record.call = frames.call;
                 record.answer = frames.answer;
-                // The frames are its last CALL's, when it sent one.
+                // The frames are its last CALL's, when it sent one, and
+                // the code that answered it is the channel's.
                 record.call_number = slot.call_number;
+                if (slot.call_number > 0) {
+                    record.handlers_fingerprint = slot.channel.?.handlers_fingerprint;
+                }
             }
             return record;
         }

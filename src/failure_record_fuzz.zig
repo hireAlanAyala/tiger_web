@@ -270,6 +270,9 @@ fn record_random(run: *Run, index: u32) failure_record.Record {
     const answer_len = frame_len_random(prng);
     const frames = run.frames[index];
     prng.fill(frames[0 .. call_len + answer_len]);
+    const call_number: u8 = if (answered)
+        prng.range_inclusive(u8, 1, 2)
+    else if (slot_kind == .worker_run) 0 else prng.int_inclusive(u8, 2);
     return .{
         .reference = prng.range_inclusive(u128, 1, std.math.maxInt(u128)),
         .time_ms = @intCast(prng.range_inclusive(u64, 1, std.math.maxInt(i64))),
@@ -278,9 +281,9 @@ fn record_random(run: *Run, index: u32) failure_record.Record {
         .stage = stage,
         .cause = if (answered) null else prng.enum_uniform(failure_record.Cause),
         .outcome = outcome,
-        .call_number = if (answered)
-            prng.range_inclusive(u8, 1, 2)
-        else if (slot_kind == .worker_run) 0 else prng.int_inclusive(u8, 2),
+        .call_number = call_number,
+        // Unknown (0) now and then, as from a sidecar that does not say.
+        .handlers_fingerprint = if (call_number > 0 and prng.boolean()) prng.int(u128) else 0,
         .applied_op = if (outcome == .saved_not_shown or answered) prng.int(u64) else 0,
         .applied_checksum = prng.int(u128),
         .dispatch_op = dispatch_op,
@@ -472,6 +475,7 @@ fn header_check(header: *const SlotHeader, expected: *const Expected) void {
     }
     assert(header.outcome == @intFromEnum(record.outcome));
     assert(header.call_number == record.call_number);
+    assert(header.handlers_fingerprint == record.handlers_fingerprint);
     assert(header.applied_op == record.applied_op);
     assert(header.applied_checksum == record.applied_checksum);
     assert(header.dispatch_op == record.dispatch_op);

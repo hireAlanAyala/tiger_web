@@ -455,6 +455,7 @@ pub const CallTag = enum(u8) {
 // applied (`failure_page.zig`).
 //
 // Layout: [tag: 0x20][version: u16 BE][registry_checksum: u32 BE]
+//         [process: u64 BE][handlers_fingerprint: u128 BE]
 //
 // version: protocol version. Server rejects mismatches.
 //
@@ -463,6 +464,14 @@ pub const CallTag = enum(u8) {
 // bare numbers, so a sidecar built from a different registry than the server
 // binary would have every operation misread, silently. The server
 // refuses to pair with it instead.
+//
+// handlers_fingerprint: a hash of the code that answers: the handlers'
+// source the process loaded, the project's lockfile and the SDK's own
+// source (`packages/ts/src/fingerprint.ts`), taken once when it starts.
+// Opaque to the server, which never refuses on it: it is copied into
+// each failure record of a CALL that process answered, so that replay
+// can tell changed handlers from a handler that depends on what it was
+// not given (`docs/internal/decision-failure-record.md`). 0 is unknown.
 //
 // No pid — the supervisor owns the process and already has the pid
 // from std.process.Child.id. The server owns the connection, not
@@ -501,10 +510,14 @@ pub const CallTag = enum(u8) {
 /// Version 13 is the handlers' randomness: the operation's context
 /// ends with its 32-byte seed (`operation_context_size`, 72 bytes in
 /// all; `handler_random.zig`).
-pub const protocol_version: u16 = 13;
+/// Version 14 is the handlers' fingerprint: READY ends with a 128-bit
+/// hash of the code the process loaded (`handlers_fingerprint`), which
+/// the server keeps per process and copies into the failure record.
+pub const protocol_version: u16 = 14;
 
-/// tag(1) + version(2) + registry_checksum(4) + process(8).
-pub const ready_frame_size = 15;
+/// tag(1) + version(2) + registry_checksum(4) + process(8) +
+/// handlers_fingerprint(16).
+pub const ready_frame_size = 31;
 
 pub const ReadyPayload = struct {
     version: u16,
@@ -513,13 +526,23 @@ pub const ReadyPayload = struct {
     /// number no other process has had. The server names it in the
     /// work it gives that process and no other. 0 is no process.
     process: u64,
+    /// The code the process answers with, as it hashed it when it
+    /// started; 0 when it does not say. Never refused: copied into the
+    /// failure records of the CALLs it answers.
+    handlers_fingerprint: u128,
 };
 
-pub fn build_ready_frame(buf: *[ready_frame_size]u8, checksum: u32, process: u64) void {
+pub fn build_ready_frame(
+    buf: *[ready_frame_size]u8,
+    checksum: u32,
+    process: u64,
+    handlers_fingerprint: u128,
+) void {
     buf[0] = @intFromEnum(CallTag.ready);
     std.mem.writeInt(u16, buf[1..3], protocol_version, .big);
     std.mem.writeInt(u32, buf[3..7], checksum, .big);
     std.mem.writeInt(u64, buf[7..15], process, .big);
+    std.mem.writeInt(u128, buf[15..31], handlers_fingerprint, .big);
 }
 
 pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
@@ -530,13 +553,19 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
     // alone so the server reports the real problem, a version mismatch,
     // rather than an invalid frame.
     if (version != protocol_version) {
-        return .{ .version = version, .registry_checksum = 0, .process = 0 };
+        return .{
+            .version = version,
+            .registry_checksum = 0,
+            .process = 0,
+            .handlers_fingerprint = 0,
+        };
     }
     if (frame.len != ready_frame_size) return null;
     return .{
         .version = version,
         .registry_checksum = std.mem.readInt(u32, frame[3..7], .big),
         .process = std.mem.readInt(u64, frame[7..15], .big),
+        .handlers_fingerprint = std.mem.readInt(u128, frame[15..31], .big),
     };
 }
 
@@ -1604,15 +1633,19 @@ test "parse rejects truncated frame" {
 
 test "READY frame round-trip" {
     var frame: [ready_frame_size]u8 = undefined;
-    build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708);
+    const fingerprint: u128 = 0x1112131415161718_191a1b1c1d1e1f20;
+    build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708, fingerprint);
     try std.testing.expectEqual(@intFromEnum(CallTag.ready), frame[0]);
     const ready = parse_ready_frame(&frame).?;
     try std.testing.expectEqual(protocol_version, ready.version);
     try std.testing.expectEqual(@as(u32, 0xDEADBEEF), ready.registry_checksum);
     try std.testing.expectEqual(@as(u64, 0x0102030405060708), ready.process);
-    // Big-endian, after the checksum.
+    try std.testing.expectEqual(fingerprint, ready.handlers_fingerprint);
+    // Big-endian, after the checksum, then the fingerprint after it.
     try std.testing.expectEqual(@as(u8, 0x01), frame[7]);
     try std.testing.expectEqual(@as(u8, 0x08), frame[14]);
+    try std.testing.expectEqual(@as(u8, 0x11), frame[15]);
+    try std.testing.expectEqual(@as(u8, 0x20), frame[30]);
 }
 
 test "READY frame rejects truncated version" {
@@ -1622,7 +1655,7 @@ test "READY frame rejects truncated version" {
 
 test "READY frame rejects wrong length for the current version" {
     var frame: [ready_frame_size + 1]u8 = undefined;
-    build_ready_frame(frame[0..ready_frame_size], 1, 1);
+    build_ready_frame(frame[0..ready_frame_size], 1, 1, 1);
     frame[ready_frame_size] = 0;
     try std.testing.expect(parse_ready_frame(frame[0 .. ready_frame_size - 1]) == null);
     try std.testing.expect(parse_ready_frame(&frame) == null);
@@ -1638,7 +1671,7 @@ test "READY frame from another version reports that version" {
 
 test "READY frame rejects wrong tag" {
     var frame: [ready_frame_size]u8 = undefined;
-    build_ready_frame(&frame, 1, 1);
+    build_ready_frame(&frame, 1, 1, 1);
     frame[0] = @intFromEnum(CallTag.call);
     try std.testing.expect(parse_ready_frame(&frame) == null);
 }

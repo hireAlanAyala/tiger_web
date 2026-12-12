@@ -33,8 +33,8 @@ const EntryHeader = @import("framework/wal.zig").EntryHeader;
 const failure_page = @import("framework/failure_page.zig");
 const failure_record = @import("framework/failure_record.zig");
 
-const cli_exe: []const u8 = @import("test_options").cli_exe;
-const zig_exe: []const u8 = @import("test_options").zig_exe;
+pub const cli_exe: []const u8 = @import("test_options").cli_exe;
+pub const zig_exe: []const u8 = @import("test_options").zig_exe;
 
 /// Before it listens, `dev` compiles the project's server: SQLite the
 /// first time on a machine, seconds after that. Then the sidecar starts
@@ -45,7 +45,7 @@ const ready_poll_count_max = 1200;
 /// How long a newly started sidecar is left alone before it is asked
 /// anything: time for it to read every slot of the shared memory once
 /// and act on what it finds there. It polls many times a millisecond.
-const sidecar_settle_ms = 500;
+pub const sidecar_settle_ms = 500;
 
 const wal_size_max = 1024 * 1024;
 const dev_log_size_max = 1024 * 1024;
@@ -684,6 +684,13 @@ const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
 const item_id = "0123456789abcdef0123456789abcdef";
 const item_name = "project-test-item";
 
+// The handlers' fingerprint in records and replay: in a file of its own,
+// as this one is near the size past which a file is split. It shares
+// this file's helpers, so it is in this binary, not one of its own.
+comptime {
+    _ = @import("project_tests_fingerprint.zig");
+}
+
 test "scaffolded project: its own operations are executed and recorded" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -1047,7 +1054,7 @@ fn expect_call_recorded(shell: *Shell, project: []const u8, operation: u16) !voi
 /// a fresh process, its second request answers what the first did: what
 /// replay's comparison exists to catch. Its handle prints, as a
 /// developer's log line does.
-const count_seen_source =
+pub const count_seen_source =
     \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
     \\
     \\let seen = 0;
@@ -1444,7 +1451,8 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
                 wait_primed,
             }),
             "  no answer in 10 s: its process was killed (live, a CALL is given 5 s)\n",
-            " same, 2 different; skipped ",
+            " same, 2 different (2 with the handlers recorded, 0 with handlers changed " ++
+                "since); skipped ",
             "  skipped 1: a worker's run (never replayed)\n",
             "Each CALL ran in a process of its own.",
             "tiger-web replay tiger_web.db <reference>",
@@ -1467,7 +1475,8 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
         const replay = try shell.exec_raw("{cli} replay --all seen.record", .{ .cli = cli_exe });
         try replay_expect(replay, 1, &.{
             try shell.fmt("different: {s} CALL 1 .count_seen(", .{seen_hex}),
-            "replayed 1: 0 same, 1 different; skipped 0\n",
+            "replayed 1: 0 same, 1 different (1 with the handlers recorded, 0 with " ++
+                "handlers changed since); skipped 0\n",
         }, &.{});
     }
 
@@ -1562,7 +1571,7 @@ fn all_replayed_count(stdout: []const u8) !u32 {
 
 /// The newest record of `operation` (any, when null) of `slot_kind` in
 /// the project's failure record, answered or not.
-fn record_newest(
+pub fn record_newest(
     shell: *Shell,
     project: []const u8,
     operation: ?u16,
@@ -1617,7 +1626,7 @@ fn project_files_digest(shell: *Shell, project: []const u8) !u64 {
 /// A replay exited with `code`, its output holding every one of `holds`
 /// and none of `lacks` (the handlers' output and stack are on its
 /// standard error and output both: either is searched).
-fn replay_expect(
+pub fn replay_expect(
     replay: std.process.Child.RunResult,
     code: u8,
     holds: []const []const u8,
@@ -3097,7 +3106,7 @@ test "scaffolded project: a sidecar restart reruns a running worker, not a finis
 }
 
 /// Replace `before` by `after` in a handler file of the project.
-fn handler_edit(
+pub fn handler_edit(
     shell: *Shell,
     dir: std.fs.Dir,
     path: []const u8,
@@ -3394,7 +3403,7 @@ fn shared_memory_remove(shell: *Shell, port: u16) void {
 
 /// Scaffold a project in a fresh directory and install its
 /// dependencies. Returns the absolute path.
-fn project_scaffold(shell: *Shell) ![]const u8 {
+pub fn project_scaffold(shell: *Shell) ![]const u8 {
     var random_bytes: [4]u8 = undefined;
     std.crypto.random.bytes(&random_bytes);
     const random_suffix: [8]u8 = std.fmt.bytesToHex(random_bytes, .lower);
@@ -3483,7 +3492,7 @@ const toolchain_cache_size_max = 2 * 1024 * 1024 * 1024;
 /// Closed by the process's exit.
 var toolchain_cache_lock: ?std.fs.File = null;
 
-fn toolchain_cache(shell: *Shell) ![]const u8 {
+pub fn toolchain_cache(shell: *Shell) ![]const u8 {
     try std.fs.cwd().makePath(toolchain_cache_path);
     if (toolchain_cache_lock == null) toolchain_cache_lock = try toolchain_cache_bound();
     return std.fs.cwd().realpathAlloc(shell.arena.allocator(), toolchain_cache_path);
@@ -3544,7 +3553,7 @@ fn directory_size(dir: std.fs.Dir) !u64 {
     return size;
 }
 
-const Response = struct {
+pub const Response = struct {
     status: std.http.Status,
     body: []const u8,
 
@@ -3555,7 +3564,7 @@ const Response = struct {
     }
 
     /// A handler's page, not the framework's failure page.
-    fn expect_ok(response: Response) !void {
+    pub fn expect_ok(response: Response) !void {
         try std.testing.expectEqual(std.http.Status.ok, response.status);
         try std.testing.expectEqual(@as(?failure_page.Outcome, null), response.failure());
     }
@@ -3572,13 +3581,13 @@ const Response = struct {
 /// The project being served, by a process started in its directory:
 /// `tiger-web dev`, or the built server as a deployment starts it.
 /// What the process logs is in `dev.log`.
-const ProjectServer = struct {
+pub const ProjectServer = struct {
     shell: *Shell,
     project: []const u8,
     child: ?std.process.Child,
     port: u16,
 
-    fn start(shell: *Shell, project: []const u8) !ProjectServer {
+    pub fn start(shell: *Shell, project: []const u8) !ProjectServer {
         // A second start in the same project: not the first one's port,
         // read from its log before the new process has emptied it.
         std.fs.cwd().deleteFile(try shell.fmt("{s}/dev.log", .{project})) catch {};
@@ -3702,7 +3711,7 @@ const ProjectServer = struct {
 
     /// Idempotent: the test stops the server before reading the WAL and
     /// the `defer` stops it again.
-    fn stop(dev: *ProjectServer) void {
+    pub fn stop(dev: *ProjectServer) void {
         if (dev.child) |*child| {
             std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
             _ = child.wait() catch {};
@@ -3710,7 +3719,7 @@ const ProjectServer = struct {
         }
     }
 
-    fn log_read(dev: *const ProjectServer) ![]const u8 {
+    pub fn log_read(dev: *const ProjectServer) ![]const u8 {
         const path = try dev.shell.fmt("{s}/dev.log", .{dev.project});
         return std.fs.cwd().readFileAlloc(dev.shell.arena.allocator(), path, dev_log_size_max);
     }
@@ -3721,7 +3730,7 @@ const ProjectServer = struct {
     }
 
     /// Wait until the log holds `text` at least `count` times.
-    fn wait_until_log_count(dev: *const ProjectServer, text: []const u8, count: u32) !void {
+    pub fn wait_until_log_count(dev: *const ProjectServer, text: []const u8, count: u32) !void {
         assert(text.len > 0);
         assert(count > 0);
         for (0..ready_poll_count_max) |_| {
@@ -3760,7 +3769,7 @@ const ProjectServer = struct {
 
     /// The server answers the failure page (nothing applied) until a
     /// sidecar has paired with it.
-    fn wait_until_serving(dev: *const ProjectServer) !void {
+    pub fn wait_until_serving(dev: *const ProjectServer) !void {
         var status_last: ?std.http.Status = null;
         for (0..ready_poll_count_max) |_| {
             if (dev.request(.GET, "/", null)) |response| {
@@ -3778,7 +3787,7 @@ const ProjectServer = struct {
     /// nothing applied) and a rebuild
     /// takes the server away (connection refused): poll until the
     /// request is answered 200 with `expected` in its body.
-    fn wait_until_body(
+    pub fn wait_until_body(
         dev: *const ProjectServer,
         method: std.http.Method,
         path: []const u8,
@@ -3868,7 +3877,7 @@ const ProjectServer = struct {
         };
     }
 
-    fn request(
+    pub fn request(
         dev: *const ProjectServer,
         method: std.http.Method,
         path: []const u8,
@@ -3895,7 +3904,7 @@ const ProjectServer = struct {
 };
 
 /// The number the project's registry assigned to an operation.
-fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u16 {
+pub fn registry_value(shell: *Shell, project: []const u8, operation: []const u8) !u16 {
     const arena = shell.arena.allocator();
     const path = try shell.fmt("{s}/tigerweb/operations.json", .{project});
     const text = try std.fs.cwd().readFileAlloc(arena, path, 64 * 1024);

@@ -126,9 +126,10 @@ export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: numbe
 
 `;
 
-out += `/** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE] */
+out += `/** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
+ *  [handlers_fingerprint: u128 BE] */
 export function buildReadyFrame(
-  buf: Uint8Array, registryChecksumValue: number, processId: bigint,
+  buf: Uint8Array, registryChecksumValue: number, processId: bigint, handlersFingerprint: bigint,
 ): number {
   if (buf.length < ready_frame_size) {
     throw new RangeError(\`READY frame requires \${ready_frame_size} bytes\`);
@@ -141,12 +142,20 @@ export function buildReadyFrame(
   if (processId <= 0n || processId > 0xffff_ffff_ffff_ffffn) {
     throw new RangeError(\`READY process id must be a non-zero u64, got \${processId}\`);
   }
+  // The hash of the code this process answers with (fingerprint.ts),
+  // which the server copies into each record of a CALL it answers. 0
+  // says unknown, which this SDK never is.
+  if (handlersFingerprint <= 0n || handlersFingerprint >= 1n << 128n) {
+    throw new RangeError(\`READY handlers fingerprint must be a non-zero u128, got \${handlersFingerprint}\`);
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.ready; pos += 1;
   dv.setUint16(pos, protocol_version, false); pos += 2;
   dv.setUint32(pos, registryChecksumValue, false); pos += 4;
   dv.setBigUint64(pos, processId, false); pos += 8;
+  dv.setBigUint64(pos, handlersFingerprint >> 64n, false); pos += 8;
+  dv.setBigUint64(pos, handlersFingerprint & 0xffff_ffff_ffff_ffffn, false); pos += 8;
   return pos;
 }
 

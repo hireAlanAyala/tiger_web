@@ -68,8 +68,9 @@ const ChecksumStream = checksum_module.ChecksumStream;
 /// The format a server reads and writes. A file of another version is
 /// moved aside, never read as this one (`open`). Version 2: call
 /// records (`Outcome.answered`, cause 0) and the CALL's number in its
-/// operation (`SlotHeader.call_number`).
-pub const format_version: u32 = 2;
+/// operation (`SlotHeader.call_number`). Version 3: the fingerprint of
+/// the handlers that answered (`SlotHeader.handlers_fingerprint`).
+pub const format_version: u32 = 3;
 
 /// "tigerfai" in ASCII, as a little-endian u64: what tells a failure
 /// file from anything else at the path.
@@ -304,6 +305,13 @@ pub const SlotHeader = extern struct {
     /// The log entry of what was applied: its checksum, with
     /// `applied_op`.
     applied_checksum: u128 = 0,
+    /// The code of the sidecar process that answered the CALL, as its
+    /// READY said (`protocol.ReadyPayload.handlers_fingerprint`): replay
+    /// compares it with its own process's to tell changed handlers from
+    /// a handler that depends on what it was not given. 0 is unknown: no
+    /// sidecar held the operation (a native handler's, one given up on
+    /// before a sidecar was chosen), or a worker's run.
+    handlers_fingerprint: u128 = 0,
     /// The record's number: the newest has the highest.
     sequence: u64 = 0,
     /// The operation's time (`PipelineSlot.now_ms`), in milliseconds
@@ -341,7 +349,7 @@ pub const SlotHeader = extern struct {
     call_number: u8 = 0,
     /// The sidecar's text with the failure flag: why, in its words.
     failure_text: [protocol.failure_text_max]u8 = @splat(0),
-    padding: [2944]u8 = @splat(0),
+    padding: [2928]u8 = @splat(0),
 
     comptime {
         assert(@sizeOf(SlotHeader) == header_size);
@@ -379,6 +387,8 @@ pub const Record = struct {
     outcome: Outcome,
     /// `SlotHeader.call_number`.
     call_number: u8 = 0,
+    /// `SlotHeader.handlers_fingerprint`: the channel's, 0 for none.
+    handlers_fingerprint: u128 = 0,
     applied_op: u64 = 0,
     applied_checksum: u128 = 0,
     dispatch_op: u64 = 0,
@@ -600,6 +610,8 @@ pub const Writer = struct {
         // and only a run or a completion names a dispatch.
         assert((record.stage == null) == (record.slot_kind == .worker_run));
         if (record.slot_kind == .worker_run) assert(record.call_number == 0);
+        // Pair: only a CALL a sidecar answered names the code that did.
+        if (record.call_number == 0) assert(record.handlers_fingerprint == 0);
         if (record.slot_kind == .worker_run) assert(record.dispatch_op > 0);
         if (record.dispatch_op == 0) assert(record.attempt == 0);
         assert(writer.tick_records <= failure_records_per_tick_max);
@@ -658,6 +670,7 @@ pub const Writer = struct {
         var header = SlotHeader{
             .reference = record.reference,
             .applied_checksum = record.applied_checksum,
+            .handlers_fingerprint = record.handlers_fingerprint,
             .sequence = writer.sequence_next,
             .time_ms = record.time_ms,
             .applied_op = record.applied_op,
@@ -1191,6 +1204,7 @@ test "failure record: call records, a CALL each, found together under their refe
     route_trip.outcome = .answered;
     route_trip.call_number = 1;
     route_trip.failure_text = "";
+    route_trip.handlers_fingerprint = 0xc0de_0001;
     var handle_trip = route_trip;
     handle_trip.stage = .handle_pending;
     handle_trip.call_number = 2;
@@ -1214,7 +1228,11 @@ test "failure record: call records, a CALL each, found together under their refe
         try testing.expectEqual(@as(u8, 0), header.cause);
         try testing.expectEqual(@as(u8, 0), header.kind);
         try testing.expectEqual(@as(u64, if (call_number == 2) 9 else 0), header.applied_op);
+        try testing.expectEqual(@as(u128, 0xc0de_0001), header.handlers_fingerprint);
     }
+    // A failure with no CALL sent names no code.
+    try testing.expectEqual(@as(?u32, 0), find(writer.target, 4, 0xdef, &header));
+    try testing.expectEqual(@as(u128, 0), header.handlers_fingerprint);
     try testing.expectEqual(@as(usize, 1), find_all(writer.target, 4, 0xdef, &found_buffer).len);
     // The newest of the reference is its last CALL.
     try testing.expectEqual(found[1].index, find(writer.target, 4, 0xabc, &header).?);
