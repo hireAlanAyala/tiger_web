@@ -707,8 +707,12 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
 
         /// A page that does not fit a stream is the server's to refuse
         /// (`http_response.stream_page_fits`): one that reaches here is
-        /// a bug, and is not cut.
+        /// a bug, and is not cut. A walk of the page, which the server
+        /// made before (`stream_page_refused`): checked only when
+        /// `constants.verify`. Without it, a page that does not fit
+        /// still stops at the encoder's bounded writes into `send_buf`.
         fn stream_page_check(page: []const u8) void {
+            if (!constants.verify) return;
             if (!http_response.stream_page_fits(page)) {
                 @panic("stream page exceeded the connection's buffer once encoded");
             }
@@ -719,7 +723,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// still holds. The shutdown is what makes it give them back:
         /// the receive completes (end of file, or bytes the peer had
         /// sent) and a send in flight completes (bytes it had sent, or
-        /// an error), on io_uring and on kqueue alike. A close instead
+        /// an error): on io_uring as tested with real sockets
+        /// (`io.zig`, Linux only), on kqueue as read. A close instead
         /// would leave them in flight (`do_close`). The model is
         /// TigerBeetle's message bus (`terminate`, `terminate_join`,
         /// `terminate_close`); `SimIO` models the kernel's side.

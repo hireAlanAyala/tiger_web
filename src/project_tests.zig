@@ -1510,8 +1510,11 @@ test "example shop: an open order page is sent again when its order is written" 
     try std.testing.expect(std.mem.indexOf(
         u8,
         first,
-        "data-init=\"@get('" ++ order_path ++ "')\"",
+        "data-init=\"@get('" ++ order_path ++ "', {retry: 'error'})\"",
     ) != null);
+    // Both notes, hidden until the page's script shows one.
+    try std.testing.expect(std.mem.indexOf(u8, first, "<p id=\"reconnecting\" hidden>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "<p id=\"stale\" hidden>") != null);
 
     // A worker's completion: the order is placed (one write to the
     // table the page read) and charged afterwards (charge_payment's

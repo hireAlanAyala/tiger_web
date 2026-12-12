@@ -795,7 +795,7 @@ fn server_init(env: *Env, seed: u64) !void {
     env.storage.script_execute(project_schema);
     accounts_init(env);
 
-    env.io = SimIO.init(env.prng.int(u64));
+    env.io.init_in_place(env.prng.int(u64));
     env.io.send_now_fault_probability = PRNG.ratio(env.prng.int_inclusive(u64, 3), 4);
     env.time_sim = time_mod.init_time(.{});
     env.sm = StateMachine.init(&env.storage, 0, sim_io.test_key);

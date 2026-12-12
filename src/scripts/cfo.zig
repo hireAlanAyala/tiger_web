@@ -102,6 +102,7 @@ const Fuzzer = enum {
     live,
     sidecar_answer,
     mutation_turn,
+    streams,
 
     /// Every fuzzer of both binaries (`fuzzers.zig`).
     const names_all = fuzzer_registry.names ++ fuzzer_registry.names_sidecar;
@@ -159,6 +160,10 @@ const Fuzzer = enum {
         // serial model: as slow per event, and the one randomized test
         // of the mutation turn.
         .mutation_turn = 3,
+        // Many tabs' streams through the whole server, against what a
+        // browser may be sent: as slow per event, and the one
+        // randomized test of the streams' places, sessions and holds.
+        .streams = 3,
     });
 
     // Fuzzers go through two binaries, both built from fuzz_tests.zig:

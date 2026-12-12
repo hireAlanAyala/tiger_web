@@ -50,8 +50,10 @@ pub const SimIO = struct {
     pub const client_small_first = clients_large;
     const client_small_send_size = 4 * 1024;
     const client_small_recv_size = 16 * 1024;
-    /// A completion per client for each direction, and some.
-    const max_pending = 256;
+    /// A completion per client for each direction, and some: every
+    /// client may hold a connection with a receive and a send in flight
+    /// at once (a stream, a refusal held), as `streams_fuzz.zig`'s do.
+    const max_pending = 2 * max_clients + 16;
     /// The most bytes of a request a test injects at once: a server's
     /// receive buffer, for the project compiled into this binary.
     const request_size_max = http.recv_buf_size(App.request_body_max);
@@ -156,30 +158,37 @@ pub const SimIO = struct {
     };
 
     pub fn init(seed: u64) SimIO {
-        var sim = SimIO{
-            .pending = undefined,
-            .pending_count = 0,
-            .clients = undefined,
-            .client_buffers_large = undefined,
-            .client_buffers_small = undefined,
-            .next_fd = 100,
-            .prng = PRNG.from_seed(seed),
-            .accept_fault_probability = PRNG.Ratio.zero(),
-            .recv_fault_probability = PRNG.Ratio.zero(),
-            .send_fault_probability = PRNG.Ratio.zero(),
-            .send_now_fault_probability = PRNG.Ratio.zero(),
-            .recv_whole = false,
-            .cookie = .{ .signed = .{ .visitor = 1, .user = 1 } },
-            .peer_pid_known = true,
-            .current_tick = 0,
-        };
+        var sim: SimIO = undefined;
+        sim.init_in_place(seed);
+        return sim;
+    }
+
+    /// `init` where the SimIO already is. Ours: a SimIO is megabytes
+    /// (its clients' buffers), and built by value it takes twice that
+    /// of the stack, past the default 8 MiB of a fuzzer run directly
+    /// (`tiger-fuzz-sidecar mutation_turn <seed>`), where `zig build`
+    /// raises the limit. A fuzzer whose SimIO is on the heap uses this.
+    pub fn init_in_place(sim: *SimIO, seed: u64) void {
+        // Field by field: a struct literal is built on the stack first.
+        // The pending completions, the clients and their buffers are
+        // set below or by each client's use.
+        sim.pending_count = 0;
+        sim.next_fd = 100;
+        sim.prng = PRNG.from_seed(seed);
+        sim.accept_fault_probability = PRNG.Ratio.zero();
+        sim.recv_fault_probability = PRNG.Ratio.zero();
+        sim.send_fault_probability = PRNG.Ratio.zero();
+        sim.send_now_fault_probability = PRNG.Ratio.zero();
+        sim.recv_whole = false;
+        sim.cookie = .{ .signed = .{ .visitor = 1, .user = 1 } };
+        sim.peer_pid_known = true;
+        sim.current_tick = 0;
         for (&sim.pending) |*p| {
             p.* = .{ .completion = undefined, .active = false };
         }
         for (&sim.clients) |*c| {
             c.* = SimClient.init();
         }
-        return sim;
     }
 
     pub fn deinit(_: *SimIO) void {}

@@ -2141,7 +2141,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // page a stream does not carry.
             assert(slot.sidecar.handle_session == .none);
             const html = slot.sidecar.html();
-            assert(http_response.stream_page_fits(html));
+            // A walk of the page: `stream_page_refused` checked it.
+            if (constants.verify) assert(http_response.stream_page_fits(html));
             const entry = &server.live.streams.entries[slot.stream.?];
             assert(entry.rendering);
             assert(entry.counter_dispatched <= slot.reads_counter.?);
@@ -4672,7 +4673,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// A slot that runs a stream's render pairs with its place and
         /// its entry, and no entry renders without one.
         fn invariants_streams(server: *const Server) void {
-            server.live.invariants(server.connections);
+            server.live.invariants(server.connections, server.tick_count);
             var rendering: u32 = 0;
             for (&server.live.streams.entries) |*entry| {
                 rendering += @intFromBool(entry.rendering);

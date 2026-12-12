@@ -55,6 +55,16 @@ export function render(ctx: RenderContext): string {
 
 // `id` is the order's id as the server read it from the path: 32 hex
 // digits.
+//
+// `retry: 'error'`: a stream answered with an error status (a proxy's
+// 502 while the server restarts) is asked for again, as a failed
+// connection is; Datastar's default ends it for good.
+//
+// The two notes say when the page is not being kept current: one while
+// the stream reconnects (shown after two seconds, since every stream's
+// ten-minute end reconnects within one), one once Datastar has given up
+// and the page needs a reload. Their scripts are in the head, which the
+// morph leaves alone.
 function page(id: string, content: string): string {
   return `<!DOCTYPE html>
 <html>
@@ -62,9 +72,30 @@ function page(id: string, content: string): string {
 <meta charset="utf-8">
 <title>Order</title>
 <script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.7/bundles/datastar.js"></script>
+<script>
+  let reconnecting = null;
+  document.addEventListener("datastar-fetch", (event) => {
+    const type = event.detail.type;
+    if ((type === "retrying" || type === "error") && reconnecting === null) {
+      reconnecting = setTimeout(() => {
+        document.getElementById("reconnecting").hidden = false;
+      }, 2000);
+    }
+    if (type === "datastar-patch-elements") {
+      clearTimeout(reconnecting);
+      reconnecting = null;
+      document.getElementById("reconnecting").hidden = true;
+    }
+    if (type === "retries-failed") {
+      document.getElementById("stale").hidden = false;
+    }
+  });
+</script>
 </head>
 <body>
-<div id="order" data-init="@get('/orders/${id}')">
+<p id="reconnecting" hidden>Reconnecting…</p>
+<p id="stale" hidden>This page has stopped updating. Reload it to see changes.</p>
+<div id="order" data-init="@get('/orders/${id}', {retry: 'error'})">
 ${content}
 </div>
 </body>

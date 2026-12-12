@@ -664,7 +664,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     const taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('taken', 'x', 1);";
     assert(env.storage.execute(taken, .{}));
 
-    env.io = SimIO.init(env.prng.int(u64));
+    env.io.init_in_place(env.prng.int(u64));
     env.io.send_now_fault_probability = PRNG.ratio(env.prng.int_inclusive(u64, 3), 4);
     env.time_sim = time_mod.init_time(.{});
     env.sm = StateMachine.init(&env.storage, 0, test_key);

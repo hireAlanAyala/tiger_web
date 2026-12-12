@@ -495,7 +495,9 @@ test "streams: the refusal's retry grows with the refusals of the last seconds" 
         } else return error.TestUnexpectedResult;
         for (flood_first..SimIO.max_clients) |client| {
             const retry = try refusal_retry(&h, client);
-            if (retry_first == null) retry_first = retry;
+            // The least of the first round: the client refused first is
+            // not the first in index order.
+            if (retry_first == null or retry < retry_first.?) retry_first = retry;
         }
     }
     try std.testing.expectEqual(@as(u64, 3 * flood_count), streams_refused(&h));

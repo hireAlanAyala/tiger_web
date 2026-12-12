@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
+const constants = @import("constants.zig");
 const proto = @import("protocol.zig");
 const wal = @import("wal.zig");
 const marks = @import("marks.zig");
@@ -254,7 +255,9 @@ pub const TableNames = struct {
     /// The bit of the table of this name, numbering it when it is new.
     pub fn bit(names: *TableNames, name: []const u8) TableSet {
         assert(names.count <= tables_numbered_max);
-        assert(!(name.len >= reserved_prefix.len and
+        // A walk of the name, on every statement a cached statement
+        // reads or writes: paranoia, not a cheap assert.
+        if (constants.verify) assert(!(name.len >= reserved_prefix.len and
             std.ascii.eqlIgnoreCase(name[0..reserved_prefix.len], reserved_prefix)));
         if (name.len > table_name_max) return table_overflow;
         for (0..names.count) |number| {
@@ -792,6 +795,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// own statement, and its value at the last `changes_check`.
         data_version_stmt: *c.sqlite3_stmt,
         data_version: i64 = 0,
+        /// The `changes_check` calls in a row that could not read
+        /// `data_version`, saturating: its warning is logged when they
+        /// start and when they end, not at every tick.
+        data_version_unread: u32 = 0,
 
         /// The statement that moves the marker (`log_marker_advance`),
         /// prepared when the row is first read or created.
@@ -874,10 +881,21 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             self.writes_outside_transaction_mark();
             const version = self.data_version_read() orelse {
                 // Not known: taken as changed. More is sent, never less.
-                log.warn("changes_check: data_version: {s}", .{c.sqlite3_errmsg(self.db)});
+                if (self.data_version_unread == 0) {
+                    log.mark.warn("changes_check: data_version cannot be read: {s}", .{
+                        c.sqlite3_errmsg(self.db),
+                    });
+                }
+                self.data_version_unread +|= 1;
                 self.commits.commit(tables_all);
                 return;
             };
+            if (self.data_version_unread > 0) {
+                log.mark.info("changes_check: data_version read again, after {d} checks", .{
+                    self.data_version_unread,
+                });
+                self.data_version_unread = 0;
+            }
             if (version != self.data_version) {
                 self.data_version = version;
                 self.commits.commit(tables_all);
@@ -3715,6 +3733,61 @@ test "commits: data_version marks every table when another connection commits" {
     // Once.
     s.changes_check();
     try std.testing.expectEqual(counter + 2, s.commits.counter);
+}
+
+test "commits: data_version that cannot be read marks every table, logged as it starts and ends" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&file_buf, "{s}/unread.db", .{dir_path});
+
+    var s = try SqliteStorageType(null).init(path);
+    defer s.deinit();
+
+    s.script_execute("CREATE TABLE a (x INTEGER);");
+    s.changes_check();
+
+    // The read gives no row, as a busy database does: its statement is
+    // swapped for one that never has one, and put back after.
+    const data_version_stmt = s.data_version_stmt;
+    var no_row: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(
+        c.SQLITE_OK,
+        c.sqlite3_prepare_v2(s.db, "SELECT 1 WHERE 0;", -1, &no_row, null),
+    );
+    s.data_version_stmt = no_row.?;
+    const counter = s.commits.counter;
+    {
+        const mark = marks.check("changes_check: data_version cannot be read");
+        s.changes_check();
+        try mark.expect_hit();
+    }
+    {
+        const mark = marks.check("changes_check: data_version cannot be read");
+        s.changes_check();
+        s.changes_check();
+        try mark.expect_not_hit();
+    }
+    try std.testing.expectEqual(@as(u32, 3), s.data_version_unread);
+    // Each unread check marks every table.
+    try std.testing.expectEqual(counter + 3, s.commits.counter);
+
+    s.data_version_stmt = data_version_stmt;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_finalize(no_row.?));
+    {
+        const mark = marks.check("changes_check: data_version read again");
+        s.changes_check();
+        try mark.expect_hit();
+    }
+    try std.testing.expectEqual(@as(u32, 0), s.data_version_unread);
+    {
+        const mark = marks.check("changes_check: data_version read again");
+        s.changes_check();
+        try mark.expect_not_hit();
+    }
 }
 
 test "commits: data_version sees another connection's commit after a query of one row" {

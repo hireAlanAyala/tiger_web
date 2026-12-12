@@ -97,7 +97,8 @@ re-render that took T, from its dispatch to the sidecar's answer, no
 re-render starts for 3T, a stream overdue for 5 s included: re-renders
 take at most a quarter of the sidecar's time, however many streams and
 however slow their pages. The 500 ms gap alone did not bound it:
-measured, 64 streams at 5 ms a render took 64% of the sidecar.
+measured, 64 streams at 5 ms a render took 64% of the sidecar
+(Evidence).
 T is measured on the server's monotonic clock, the tracer's, which the
 simulation moves by the tick. A re-render with no answer (its sidecar
 killed or gone) sets no wait: its time is the pause's to answer.
@@ -179,7 +180,7 @@ wait, as for any full server.
 **A send that does not end** (`constants.live_send_max_ms`). A stream
 whose send, an event or a heartbeat, has been in progress for 30 s is
 ended. Measured, 8 readers taking 300 bytes a second held their places
-about 100 s, until the kernel gave up on them.
+about 100 s, until the kernel gave up on them (Evidence).
 
 **Lifetime.** A stream ends after 10 minutes, moved up to 20% either
 way at random, without the terminating chunk, so the browser opens it
@@ -304,7 +305,9 @@ never taken back), so it is asserted instead.
   times in a row, waiting 1, 2, 4, 8 and 16 s and then 30 s between
   attempts (Datastar 1.0.0-RC.7's defaults), and then gives up: about
   two and a half minutes when each attempt fails at once. The page
-  then needs a reload.
+  then needs a reload. Behind a proxy each attempt is a 502 instead,
+  which `{retry: 'error'}` (the guide's) retries at a steady interval
+  with no count, so the page never gives up.
 - **A completion's render is still required** of a worker, and the
   TypeScript sidecar never runs it (`docs/plans/todo.md`).
 
@@ -388,10 +391,11 @@ sidecar held down, four answers "first page not given" were waited the
 same way, and the page was live once the sidecar was back, with no
 failure notice.
 
-**Real sockets** (tests in `src/framework/io.zig`): after a shutdown a
-pending receive returns 0 and a pending send fails; a close with a
-receive pending cancels nothing. So a stream is ended by a shutdown,
-never a close.
+**Real sockets** (tests in `src/framework/io.zig`, run on Linux only,
+on io_uring): after a shutdown a pending receive returns 0 and a
+pending send fails; a close with a receive pending cancels nothing. So
+a stream is ended by a shutdown, never a close. That kqueue behaves
+the same is from reading its code and documentation, not from a test.
 
 **SQLite prepares a statement again inside a step** whenever a bound
 value may change its plan (`LIMIT ?1` does on every run), which is why
@@ -399,21 +403,87 @@ the capture stays on for a statement's whole run. The cost on the
 pipeline benchmarks is about 2 to 3% (`list_products` 64.1 to 66.0 µs,
 Debug).
 
-**Cost with the real sidecar** (ReleaseSafe; 64 streams, 16 visitors
-with 4 each, each on its own order; one writer confirming other orders
-in the same table for 10 s; three runs each):
+**Cost with the real sidecar** (ReleaseSafe; scripts and raw results
+of the measurement run kept outside the repository; 10 s of writes,
+three runs each; a writer, and in the 5 ms runs a reader, each one
+request at a time):
 
-| | Writes a second | p99 |
-|---|---|---|
-| 64 streams | 11,355 / 12,401 / 11,287 | 0.21 to 0.26 ms |
-| No streams | 12,118 / 12,269 / 12,209 | 0.22 ms |
+| Pages | Writes a second | Read p99 | Events a second a stream | A write seen after (median / p99 / worst) |
+|---|---|---|---|---|
+| No streams | 12,198 / 12,615 / 12,529 | 0.16 ms | | |
+| 64 on the written order, cheap | 12,297 / 12,117 / 12,773 | | 2.0 | 250 / 495 / 502 ms |
+| 64, each on its own order, round robin | 11,379 / 12,428 / 12,484 | | 1.9 | 250 / 495 / 502 ms |
+| 64, a 55.6 KB page | 12,223 / 12,326 / 11,895 | | 2.0 | 250 / 490 / 502 ms |
+| 64, a 5 ms render | 4,323 / 4,231 / 4,132 | 5.2 ms | 2.0 | 257 / 489 / 511 ms |
 
-Each run made 1,344 re-renders (64 streams, each held to one per
-500 ms), every one an unchanged page that was not sent. This is the
-cost of table-level invalidation to a writer when the pages do not
-change. It does not measure pages that change on every write, and the
-Node process's share of the CPU could not be read, because the sidecar
-polls continuously.
+So a writer is seen about 250 ms later on average and 500 ms at worst,
+the 500 ms gap; cheap renders cost a writer nothing measurable; a
+55.6 KB page sent twice a second to 64 streams is about 7 MiB a second
+(6,961 KiB). A 5 ms render was the exception: 64 × 2 × 5 ms is 64% of
+the sidecar, and requests waited behind the re-renders.
+
+**After the budget** (`live_rerender_wait_factor`, the same runs):
+
+| Pages | Writes a second | Read p99 | Events a second a stream | A write seen after (median / p99 / worst) |
+|---|---|---|---|---|
+| 64, a 5 ms render | 8,945 / 9,092 / 9,077 | 0.22 to 0.26 ms | 0.77 | 658 / 1,498 / 1,918 ms |
+| 64 on the written order, cheap | 12,458 / 12,602 / 12,618 | | 2.0 | 260 / 752 to 787 / 1,120 ms |
+
+The 5 ms pages now take a quarter of the sidecar: the reader's p99 is
+back near no streams, writes recover to three quarters, and each page
+is sent every 1.3 s instead of every 0.5 s. Cheap pages keep their
+rate and a writer loses nothing, but a write is seen later at the
+tail: one write makes all 64 streams due at once, each re-render
+waits three times the one before it, measured from dispatch to answer,
+which is the sidecar's round trip more than the render (about 2 ms,
+as the tail implies: 64 × 4 × 2.3 ms),
+and the last of the 64 is sent up to about 600 ms after the gap would
+have allowed. This is the price of the rule for cheap pages.
+
+**Slow readers** (8 of the 64 streams read 300 bytes a second, 55.6 KB
+pages, 180 s; three runs): the other 56 were served as before (a write
+seen after 250 ms on average, 504 ms at worst; writes 11,994 to
+12,076 a second). Each slow reader held its place for 100 to 107 s,
+until the kernel's send timeout closed it, receiving about 34 KB and no
+whole event. The 30 s rule (`live_send_max_ms`) now ends them first.
+
+**Browsers** (the example's order page, headless; Chromium 160,
+Firefox 162, WebKit 27.2): in each, an update arrived 1 to 34 ms after
+its write; a refused fifth stream asked again the told retry later plus
+199 to 211 ms, six times in a row; after the server was killed for
+3.6 s the page was live again 3.4 to 5.5 s after it was back; a
+stream's end at its lifetime (20 s in a build for the test) was asked
+again 1.0 s later and the next write reached the page. Hidden tabs:
+headless Firefox and WebKit report a background tab as visible, so
+that was checked in Chromium only.
+
+**Behind a proxy** (Chromium 160; nginx 1.24 with its default, with
+`proxy_http_version 1.1`, with that and `proxy_ignore_headers
+X-Accel-Buffering`, with that and `proxy_buffering off`; Caddy): with
+nginx's default (HTTP/1.0 to the server) the page was answered once,
+the stream ended cleanly, and Datastar never asked again. With HTTP/1.1
+every variant and Caddy delivered updates within 1 to 6 ms, refusals'
+retries were obeyed (told plus 195 to 213 ms) and lifetime ends were
+asked again after 1.0 s; buffering did not need turning off. A server
+restart behind any of them: the attempt during the outage got the
+proxy's 502, and Datastar stopped for good. With `@get(url, {retry:
+'error'})` (Datastar 1.0.0-RC.7 retries an error status then, at its
+current interval, uncounted; a network error and a clean end are
+handled as by default), through Caddy: the 502s were asked again 2 s
+apart and the page was live 1.5 s after the server was back; refusals'
+retries were obeyed (told plus 202 to 212 ms); lifetime ends were asked
+again after 1.0 s. Without a proxy it behaved as the default. The
+guide and the example use it.
+
+**What survives an update** (Chromium, a test page with a typed input,
+a textarea, a checkbox, a select, a scrolled box, a selection,
+`<details>`, `<dialog>` and an inline script; one update with nothing
+changed, one with a changed value, one inserting a row above): with
+stable ids every state survived each update, but `<details>` and
+`<dialog>` lost `open`, unless they carried `data-preserve-attr="open"`.
+Without ids, after the inserted row every element below it was a new
+node: typed text, focus, checkbox, select and scroll were lost and the
+inline script ran again. `data-ignore-morph` without ids did not help.
 
 **Tests:**
 
@@ -447,6 +517,7 @@ never reached a stream. The statement is now reset when the query ends
 ## Deferred
 
 Each is in `docs/plans/todo.md`: per-row invalidation; revocation of a
-copied cookie; a deadline for one event sent to a reader that trickles;
-removing the render from worker completions; live operations with a
-Zig handler.
+copied cookie past the session window; removing the render from worker
+completions; live operations with a Zig handler; a server not yet
+ready that tells a stream to wait at least 4 s; hidden tabs in Firefox
+and WebKit.

@@ -39,4 +39,5 @@ pub const names = [_][]const u8{
 pub const names_sidecar = [_][]const u8{
     "sidecar_answer",
     "mutation_turn",
+    "streams",
 };

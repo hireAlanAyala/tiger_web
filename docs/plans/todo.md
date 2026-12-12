@@ -539,12 +539,28 @@ rest is deferred, each with why and what would start it.
   (`docs/internal/decision-live-updates.md`). A page is sent again for
   a whole table, not for the rows it read: per-row invalidation would
   need what each query read and each write touched. A cookie copied
-  before a sign-out can still open a stream. Access that depends on a
-  row the page does not read is not checked again when that row
-  changes. A reader that trickles holds its stream's connection with
-  no deadline for one event. A page is the whole document each time,
-  at most 65,095 bytes. Datastar gives up after ten failed attempts in
-  a row (about two and a half minutes), and the page needs a reload.
+  before a sign-out can still open a stream more than 5 s after it (the
+  session window). Access that depends on a row the page does not read
+  is not checked again when that row changes. A reader that takes each
+  event in just under 30 s keeps its stream, its pages late. A page is
+  the whole document each time, at most 65,095 bytes. Without a proxy,
+  Datastar gives up after ten failed attempts in a row (about two and
+  a half minutes), and the page needs a reload.
+- [ ] **Live updates: a server not yet ready tells a stream to wait at
+  least 4 s** (2026-12-11). A stream request that arrives while the
+  sidecar is starting is answered with a refusal's retry, at least
+  4 s, longer than Datastar's own first retries (1 then 2 s), so a
+  page opened just after a deploy is live a few seconds later than it
+  could be. Decide whether a not-ready answer should tell a shorter
+  retry.
+- [ ] **Live updates: hidden tabs in Firefox and WebKit** (2026-12-11).
+  That a hidden tab closes its stream and opens it when shown was
+  measured in Chromium only; headless Firefox 162 and WebKit 27.2
+  report a background tab as visible, so it is unverified there.
+- [ ] **`gates.sh`'s cache trim can race a build** (2026-12-11): the
+  trim of the build cache over its limit runs while a build started in
+  its window may be reading the cache. Trim only before any build
+  starts, or under a lock.
 - [ ] **A stated durability contract before anyone is told to run
   this in production**: neither file is synced, so a machine failure
   can lose acknowledged writes, and a worker's effect can outlive the

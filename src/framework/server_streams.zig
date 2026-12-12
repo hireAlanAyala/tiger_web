@@ -300,8 +300,14 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             switch (place.*) {
                 .held => |held| {
                     assert(held == stream);
+                    // A client that ended the stream while it renders:
+                    // with no send of its stream in progress
+                    // (`Streams.next`) its connection is freed at once,
+                    // never left closing, and its close cancels this
+                    // render before it lets go of the place
+                    // (`on_connection_close`, then `connection_closed`).
                     if (conn.state != .streaming) {
-                        assert(conn.state == .closing or conn.state == .free);
+                        assert(conn.state == .free);
                         server_streams.streams.close(stream, tick);
                         place.* = .none;
                     }
@@ -461,21 +467,13 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             } else unreachable;
             for (0..streams_max + 1) |_| {
                 const stream = server_streams.streams.heartbeat_next(tick_now) orelse break;
-                const connection_index = server_streams.connection_of(stream);
-                const conn = &connections[connection_index];
-                switch (conn.state) {
-                    .streaming => {
-                        server_streams.streams.heartbeat_start(stream, tick_now);
-                        conn.stream_heartbeat();
-                    },
-                    // Ended by the client: its connection is not free
-                    // yet. Over now, so that nothing more is sent.
-                    .closing => {
-                        server_streams.streams.close(stream, tick_now);
-                        server_streams.places[connection_index] = .none;
-                    },
-                    .free, .receiving, .ready, .sending, .refusing => unreachable,
-                }
+                const conn = &connections[server_streams.connection_of(stream)];
+                // A heartbeat is named only with no send in progress, and
+                // a held place's connection is closing only while one is
+                // (`invariants`).
+                assert(conn.state == .streaming);
+                server_streams.streams.heartbeat_start(stream, tick_now);
+                conn.stream_heartbeat();
             } else unreachable;
             // The refusals held their time, oldest first: every hold is
             // as long, so the first not over ends the pass.
@@ -513,6 +511,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
         pub fn invariants(
             server_streams: *const ServerStreams,
             connections: []const Connection,
+            tick_now: u32,
         ) void {
             assert(connections.len == connections_max);
             server_streams.streams.invariants();
@@ -535,10 +534,19 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                         // render ends, in the same call.
                         assert(conn.state != .refusing);
                         if (conn.state == .streaming) assert(entry.rendered);
+                        // A client's end frees its connection at once
+                        // unless a send is in flight (`terminate`), and
+                        // a send's error leaves it in progress here,
+                        // never ended (`Streams.send_end`): a closing
+                        // connection that holds a place has a send.
+                        if (conn.state == .closing) {
+                            assert(entry.rendered);
+                            assert(entry.sending);
+                        }
                     },
                 }
             }
-            server_streams.invariants_holds(connections);
+            server_streams.invariants_holds(connections, tick_now);
             for (&server_streams.streams.entries, holders) |*entry, count| {
                 switch (entry.state) {
                     .free => assert(count == 0),
@@ -556,6 +564,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
         fn invariants_holds(
             server_streams: *const ServerStreams,
             connections: []const Connection,
+            tick_now: u32,
         ) void {
             var count: u32 = 0;
             var prev: ?u8 = null;
@@ -566,6 +575,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 assert(hold.held);
                 assert(hold.prev == prev);
                 if (prev) |before| assert(hold.sent -% server_streams.holds[before].sent < 1 << 31);
+                // `periodic` ends a hold at the first tick of its time's
+                // end: none is seen past it.
+                assert(tick_now -% hold.sent <= constants.live_refusal_hold_ticks);
                 const conn = &connections[connection_index];
                 assert(conn.state == .refusing or conn.state == .closing);
                 if (conn.state == .refusing) assert(conn.send_len == 0);
