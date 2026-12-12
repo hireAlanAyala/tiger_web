@@ -36,7 +36,11 @@ CREATE TABLE orders (
     -- Written by the charge_payment and send_order_email workers' handlers.
     payment_status TEXT NOT NULL DEFAULT '',
     charge_id TEXT NOT NULL DEFAULT '',
-    email_status TEXT NOT NULL DEFAULT ''
+    email_status TEXT NOT NULL DEFAULT '',
+    -- Whose order it is: the browser that placed it, and the user
+    -- signed in there, if any (create_order.ts). Only they see it.
+    visitor TEXT NOT NULL DEFAULT '',
+    user_id TEXT
 );
 
 CREATE TABLE order_items (

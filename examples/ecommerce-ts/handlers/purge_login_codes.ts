@@ -8,6 +8,12 @@ import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerw
 // A run deletes at most 16 codes: what one handle may write is bounded
 // (21 writes), and a cron runs again a minute after this run ends. More
 // codes expired than one run takes are taken by the runs that follow.
+// The oldest go first; codes that expired at the same millisecond are
+// taken in order of their email, so which 16 a run takes is decided by
+// the rows and not by how SQLite happened to read them.
+//
+// `expires_at` is in milliseconds since the epoch, as `msg.now` is:
+// request_login_code.ts writes `ctx.now` plus ten minutes.
 
 // [cron] .purge_login_codes
 // every 1m
@@ -16,7 +22,7 @@ import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerw
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
   return {
     expired: db.queryAll(
-      "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at LIMIT 16",
+      "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
       msg.now,
     ),
   };

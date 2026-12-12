@@ -21,13 +21,23 @@ import { esc, price } from "tigerweb-node";
 // match GET /orders/:id
 // live
 export function route(req: RouteRequest): RouteResult | null {
+  // An order's id is 32 lowercase hex digits (create_order.ts). Any
+  // other path is not an order's page: the render puts the id into an
+  // attribute and a Datastar expression, so nothing else may reach it.
+  if (!/^[0-9a-f]{32}$/.test(req.params.id)) return null;
   return { id: req.params.id };
 }
+
+// An order is shown only to whoever placed it: the same browser, or
+// the same user signed in on another. To anyone else it does not exist,
+// on a navigation and on the stream alike (the stream's renders are
+// for the visitor that opened it). `msg.user` is null when nobody is
+// signed in, and `user_id = NULL` matches no row.
 
 // [prefetch] .get_order
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
   return {
-    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1", msg.id),
+    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", msg.id, msg.visitor, msg.user),
   };
 }
 
@@ -42,7 +52,7 @@ export function render(ctx: RenderContext): string {
   switch (ctx.status) {
     case "ok": {
       const o = ctx.prefetched.order;
-      return page(ctx.id, `<div id="order-line">Order ${esc(o.id)} &mdash; ${o.status} &mdash; ${price(o.total_cents)}` +
+      return page(ctx.id, `<div id="order-line">Order ${esc(o.id)} &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}` +
         (o.payment_status ? ` &mdash; payment: ${esc(o.payment_status)}` : ``) +
         (o.charge_id ? ` (${esc(o.charge_id)})` : ``) +
         (o.email_status ? ` &mdash; email: ${esc(o.email_status)}` : ``) +
@@ -53,8 +63,7 @@ export function render(ctx: RenderContext): string {
   throw new Error("unreachable: " + ctx.status);
 }
 
-// `id` is the order's id as the server read it from the path: 32 hex
-// digits.
+// `id` is the order's id: 32 hex digits, which `route` checked.
 //
 // `retry: 'error'`: a stream answered with an error status (a proxy's
 // 502 while the server restarts) is asked for again, as a failed

@@ -56,7 +56,9 @@ test "1-RT: an id the handler's route takes from the body is predicted from the 
     );
 }
 
-test "1-RT: a body without the id predicts what the handler's route falls back to" {
+test "1-RT: a body without the id predicts what the handler's route reads: no text" {
+    // create_product.ts reads `String(parsed.id || "")` (and refuses
+    // anything but 32 hex digits).
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -67,7 +69,7 @@ test "1-RT: a body without the id predicts what the handler's route falls back t
     const text = @intFromEnum(protocol.TypeTag.text);
     var params_buf: [256]u8 = undefined;
     const params = try test_params_seen(&h, "/products", "{\"name\":\"Widget\"}", &params_buf);
-    try std.testing.expectEqualSlices(u8, [_]u8{ 1, 1, text, 0, 32 } ++ "0" ** 32, params);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 1, text, 0, 0 }, params);
 }
 
 test "1-RT: a parameter the handler's route takes from the path is predicted from the path" {

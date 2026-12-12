@@ -1,4 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import { esc } from "tigerweb-node";
 
 // [route] .get_product_inventory
 // match GET /products/:id/inventory
@@ -23,7 +24,7 @@ export function handle(ctx: HandleContext): string {
 // [render] .get_product_inventory
 export function render(ctx: RenderContext): string {
   switch (ctx.status) {
-    case "ok": return `<div class="inventory">${ctx.prefetched.product.inventory}</div>`;
+    case "ok": return `<div class="inventory">${esc(String(ctx.prefetched.product.inventory))}</div>`;
     case "not_found": return '<div class="error">Product not found</div>';
   }
   throw new Error("unreachable: " + ctx.status);

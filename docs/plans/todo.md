@@ -66,6 +66,18 @@
      pile up exactly when things are already going wrong. Needs a way
      to tell the process (an abort signal handed to the worker, e.g.
      `ctx.signal`), in the protocol and the SDK.
+   - [ ] **A completion handler cannot tell a worker that threw from
+     one that ran out of time** (found 2026-12-11, in the example's
+     `charge_payment.ts`). The CALL carries the outcome (`1` failure,
+     `2` dead: `decision-worker-api.md`, section 6), but the SDK folds
+     both into `ctx.worker_failed`. They mean different things: a throw
+     is the worker's own answer, while a dead worker (out of time, or
+     its runs ended by its process) may still have done its work, or
+     may yet (the charge goes through after the handler ran). So
+     a handler that writes "failed" can be wrong, and the example
+     writes `'unknown'` for both, which a real shop then checks against
+     its provider. Exposing the outcome (e.g. `ctx.worker_outcome:
+     "failed" | "timed_out"`) is an SDK and scanner change, not built.
    - [ ] **One worker can take every place** (found 2026-12-10). The 16
      places for workers (`in_flight_workers_max`) are shared, and a
      worker with a long timeout calling a service that has gone down

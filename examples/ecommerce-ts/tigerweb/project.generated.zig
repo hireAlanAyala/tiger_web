@@ -151,7 +151,8 @@ pub const Status = enum(u8) {
     not_found = 7,
     not_signed_in = 8,
     order_not_pending = 9,
-    version_conflict = 10,
+    too_many_products = 10,
+    version_conflict = 11,
 
     pub fn from_string(name: []const u8) ?Status {
         inline for (@typeInfo(Status).@"enum".fields) |f| {
@@ -212,7 +213,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
             .{
                 .sql = "SELECT id FROM products WHERE id = ?1",
                 .mode = .query,
-                .params = &.{.{ .source = .body_field, .field = "id", .int_val = 0, .absent = .zeros }},
+                .params = &.{.{ .source = .body_field, .field = "id", .int_val = 0, .absent = .empty }},
                 .key = "existing",
             },
         } }, // .create_product
@@ -260,7 +261,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
             .{
                 .sql = "SELECT id FROM collections WHERE id = ?1",
                 .mode = .query,
-                .params = &.{.{ .source = .body_field, .field = "id", .int_val = 0, .absent = .zeros }},
+                .params = &.{.{ .source = .body_field, .field = "id", .int_val = 0, .absent = .empty }},
                 .key = "existing",
             },
         } }, // .create_collection
@@ -321,17 +322,17 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
         null, // .create_order — 2-RT
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1",
+                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
                 .mode = .query,
-                .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+                .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
                 .key = "order",
             },
         } }, // .get_order
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders ORDER BY id LIMIT ?1",
+                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE visitor = ?1 OR user_id = ?2 ORDER BY id LIMIT ?3",
                 .mode = .query_all,
-                .params = &.{.{ .source = .literal_int, .field = "", .int_val = 50 }},
+                .params = &.{ .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 }, .{ .source = .literal_int, .field = "", .int_val = 50 } },
                 .key = "orders",
             },
         } }, // .list_orders
@@ -366,9 +367,9 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
                 .key = "collections",
             },
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders ORDER BY id LIMIT ?1",
+                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE visitor = ?1 OR user_id = ?2 ORDER BY id LIMIT ?3",
                 .mode = .query_all,
-                .params = &.{.{ .source = .literal_int, .field = "", .int_val = 50 }},
+                .params = &.{ .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 }, .{ .source = .literal_int, .field = "", .int_val = 50 } },
                 .key = "orders",
             },
         } }, // .page_load_dashboard
@@ -403,7 +404,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
         .{ .queries = &.{} }, // .create_item — no prefetch
         .{ .queries = &.{
             .{
-                .sql = "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at LIMIT 16",
+                .sql = "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
                 .mode = .query_all,
                 .params = &.{.{ .source = .now, .field = "", .int_val = 0 }},
                 .key = "expired",

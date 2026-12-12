@@ -31,11 +31,25 @@ export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db:
 // `ctx.id` is the order id that was dispatched. `ctx.worker_failed` is
 // true when the worker threw or did not answer in time, and then there
 // is no result to read.
+//
+// A failed worker does not mean the card was not charged. One that ran
+// out of time keeps running and its charge may still go through, and
+// one that threw may have thrown after the provider took the money;
+// `ctx.worker_failed` does not say which happened. So the order is
+// marked `unknown`, not `failed`: a real shop asks the provider about
+// it by its idempotency key (the order id), for example from a cron
+// that looks for orders left `unknown`, and only then marks it paid or
+// failed.
+//
+// Only an order still `charging` is marked: the worker can run again
+// after its charge was recorded (a machine failure that lost the log's
+// record of the completion: docs/internal/decision-wal-dispatch-crash.md),
+// and a second run that fails must not overwrite `paid`.
 
 // [handle] .charge_payment
 export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteDb): string {
   if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?1 AND payment_status != 'failed'", ctx.id);
+    db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
     return "failed";
   }
   db.execute(

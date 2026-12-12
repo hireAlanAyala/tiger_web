@@ -39,7 +39,9 @@ export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db:
 // [handle] .charge_payment
 export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteDb): string {
   if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?1", ctx.id);
+    // Not "failed": the charge may have gone through all the same
+    // ("How long a worker may run", below).
+    db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
     return "failed";
   }
   db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",

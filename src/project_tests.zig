@@ -1328,19 +1328,27 @@ test "example shop: workers charge an order, send its email and make a product's
     const order_id = "000000000000000000000000000000b2";
     const product = "{\"id\":\"" ++ product_id ++
         "\",\"name\":\"Widget\",\"price_cents\":250,\"inventory\":5}";
-    const created = try dev.request(.POST, "/products", product);
-    try created.expect_ok();
+    const created = try dev.request_with_cookie(.POST, "/products", product, null);
+    try created.response.expect_ok();
+    // The browser of this test: an order is shown only to whoever
+    // placed it (get_order.ts).
+    const cookie = created.set_cookie orelse return error.TestUnexpectedResult;
 
     // create_order dispatches charge_payment. The worker reads the
     // order, "charges" it, and its handler marks the order paid with
     // the charge's id (which the worker made from the order's).
     const order = "{\"id\":\"" ++ order_id ++
         "\",\"items\":[{\"product_id\":\"" ++ product_id ++ "\",\"quantity\":2}]}";
-    const ordered = try dev.request(.POST, "/orders", order);
-    try ordered.expect_ok();
-    try std.testing.expect(std.mem.indexOf(u8, ordered.body, "Order created") != null);
+    const ordered = try dev.request_with_cookie(.POST, "/orders", order, cookie);
+    try ordered.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, ordered.response.body, "Order created") != null);
     const order_path = "/orders/" ++ order_id;
-    try dev.wait_until_body(.GET, order_path, "payment: paid (ch_" ++ order_id[0..12] ++ ")");
+    try dev.wait_until_body_as(
+        .GET,
+        order_path,
+        cookie,
+        "payment: paid (ch_" ++ order_id[0..12] ++ ")",
+    );
 
     // complete_order dispatches send_order_email when it is given an
     // address.
@@ -1350,7 +1358,7 @@ test "example shop: workers charge an order, send its email and make a product's
         "{\"result\":\"confirmed\",\"email\":\"buyer@example.com\"}",
     );
     try completed.expect_ok();
-    try dev.wait_until_body(.GET, order_path, "email: sent");
+    try dev.wait_until_body_as(.GET, order_path, cookie, "email: sent");
 
     // update_product dispatches process_image when it is given an
     // image. The order took two of the product and with them its
@@ -1378,6 +1386,119 @@ test "example shop: workers charge an order, send its email and make a product's
             @as(u32, 1),
             try wal_entries_count(shell, project, operation, 1),
         );
+    }
+}
+
+test "example shop: an order is checked before it is placed" {
+    // What examples/ecommerce-ts/handlers/create_order.ts refuses, and
+    // what it does with a product listed twice; and what get_order.ts
+    // refuses as an order's id. Through the real server and sidecar.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold_example(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    const product_id = "000000000000000000000000000000a1";
+    const created = try dev.request_with_cookie(
+        .POST,
+        "/products",
+        "{\"id\":\"" ++ product_id ++ "\",\"name\":\"Widget\",\"price_cents\":250,\"inventory\":5}",
+        null,
+    );
+    try created.response.expect_ok();
+    const cookie = created.set_cookie orelse return error.TestUnexpectedResult;
+    const inventory_path = "/products/" ++ product_id ++ "/inventory";
+    const line = "{\"product_id\":\"" ++ product_id ++ "\",\"quantity\":";
+
+    // A product listed twice is one line of both quantities: three and
+    // three is more than the five there are, and nothing is taken.
+    const over = try dev.request_with_cookie(
+        .POST,
+        "/orders",
+        "{\"id\":\"000000000000000000000000000000b1\",\"items\":[" ++
+            line ++ "3}," ++ line ++ "3}]}",
+        cookie,
+    );
+    try over.response.expect_ok();
+    const insufficient = "Insufficient inventory";
+    try std.testing.expect(std.mem.indexOf(u8, over.response.body, insufficient) != null);
+    try dev.wait_until_body(.GET, inventory_path, "<div class=\"inventory\">5</div>");
+
+    // Two and one: three taken, one line of three.
+    const order_id = "000000000000000000000000000000b2";
+    const placed = try dev.request_with_cookie(
+        .POST,
+        "/orders",
+        "{\"id\":\"" ++ order_id ++ "\",\"items\":[" ++ line ++ "2}," ++ line ++ "1}]}",
+        cookie,
+    );
+    try placed.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, placed.response.body, "Order created") != null);
+    try dev.wait_until_body(.GET, inventory_path, "<div class=\"inventory\">2</div>");
+    try dev.wait_until_body_as(.GET, "/orders/" ++ order_id, cookie, "$7.50");
+
+    // Not orders: refused by `route`, as a URL nothing answers is.
+    const refused = [_][]const u8{
+        // No id, or one that is not 32 lowercase hex digits.
+        "{\"items\":[" ++ line ++ "1}]}",
+        "{\"id\":\"\",\"items\":[" ++ line ++ "1}]}",
+        "{\"id\":\"000000000000000000000000000000B3\",\"items\":[" ++ line ++ "1}]}",
+        "{\"id\":\"b3\",\"items\":[" ++ line ++ "1}]}",
+        // No items, or items that are not a product and a positive
+        // whole quantity.
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[]}",
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[{\"quantity\":1}]}",
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[" ++ line ++ "0}]}",
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[" ++ line ++ "-1}]}",
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[" ++ line ++ "1.5}]}",
+        "{\"id\":\"000000000000000000000000000000b3\",\"items\":[" ++ line ++ "\"1\"}]}",
+    };
+    for (refused) |body| {
+        const answer = try dev.request_with_cookie(.POST, "/orders", body, cookie);
+        try std.testing.expectEqualStrings("invalid request\n", answer.response.body);
+    }
+    // Not JSON: `route` throws, and the request fails with nothing applied.
+    const malformed = try dev.request_with_cookie(.POST, "/orders", "{\"id\":", cookie);
+    try malformed.response.expect_failure(.failed);
+    try dev.wait_until_body(.GET, inventory_path, "<div class=\"inventory\">2</div>");
+
+    // Eleven products: more than one handle may write. Said, not failed.
+    var many = std.ArrayList(u8).init(shell.arena.allocator());
+    try many.appendSlice("{\"id\":\"000000000000000000000000000000b4\",\"items\":[");
+    for (0..11) |index| {
+        if (index > 0) try many.append(',');
+        try many.writer().print(
+            "{{\"product_id\":\"{x:0>32}\",\"quantity\":1}}",
+            .{0xc0 + index},
+        );
+    }
+    try many.appendSlice("]}");
+    const too_many = try dev.request_with_cookie(.POST, "/orders", many.items, cookie);
+    try too_many.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        too_many.response.body,
+        "An order holds at most 10 products",
+    ) != null);
+
+    // An order's page is at 32 lowercase hex digits; nothing else
+    // reaches its render, which puts the id into an attribute.
+    const paths_refused = [_][]const u8{
+        "/orders/x')%3Balert(1)%3B('",
+        "/orders/000000000000000000000000000000B2",
+        "/orders/" ++ order_id ++ "0",
+    };
+    for (paths_refused) |path| {
+        const answer = try dev.request_with_cookie(.GET, path, null, cookie);
+        try std.testing.expectEqualStrings("invalid request\n", answer.response.body);
     }
 }
 
@@ -1557,19 +1678,34 @@ test "example shop: an open order page is sent again when its order is written" 
     // table the page read) and charged afterwards (charge_payment's
     // handler, another). Events come until the page shows the charge;
     // the two writes may come as one event.
-    const ordered = try dev.request(
+    // Placed by the stream's own browser: an order is shown only to
+    // whoever placed it (get_order.ts).
+    const ordered = try dev.request_with_cookie(
         .POST,
         "/orders",
         "{\"id\":\"" ++ order_id ++ "\",\"items\":[{\"product_id\":\"" ++ product_id ++
             "\",\"quantity\":2}]}",
+        cookie,
     );
-    try ordered.expect_ok();
+    try ordered.response.expect_ok();
     const paid = "payment: paid (ch_" ++ order_id[0..12] ++ ")";
     for (0..3) |_| {
         const event = try page.page_next();
         if (std.mem.indexOf(u8, event, paid) != null) break;
         try std.testing.expect(std.mem.indexOf(u8, event, "payment: charging") != null);
     } else return error.StreamNeverShowedThePayment;
+
+    // Another browser does not see it, on a navigation or on a stream,
+    // and its stream is not sent the order's writes.
+    const stranger = try dev.request(.GET, order_path, null);
+    try stranger.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, stranger.body, "Order not found") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stranger.body, paid) == null);
+    const stranger_page = try LiveStream.open(&dev, stream_path, null);
+    defer stranger_page.close();
+
+    const stranger_first = try stranger_page.page_next();
+    try std.testing.expect(std.mem.indexOf(u8, stranger_first, "Order not found") != null);
 
     // A request's write.
     const completed = try dev.request(
@@ -1581,6 +1717,7 @@ test "example shop: an open order page is sent again when its order is written" 
     const confirmed = try page.page_next();
     try std.testing.expect(std.mem.indexOf(u8, confirmed, "confirmed") != null);
     try std.testing.expect(std.mem.indexOf(u8, confirmed, paid) != null);
+    try stranger_page.expect_quiet(stream_quiet_ms);
 
     // A write to a table the page did not read: nothing, not even an
     // equal page (unchanged pages are not sent, but no render is due).
@@ -2775,10 +2912,23 @@ const ProjectServer = struct {
         path: []const u8,
         expected: []const u8,
     ) !void {
+        return dev.wait_until_body_as(method, path, null, expected);
+    }
+
+    /// `wait_until_body` for the browser whose `tiger_id` is `cookie`
+    /// (a new visitor each time when null).
+    fn wait_until_body_as(
+        dev: *const ProjectServer,
+        method: std.http.Method,
+        path: []const u8,
+        cookie: ?[]const u8,
+        expected: []const u8,
+    ) !void {
         assert(expected.len > 0);
         var status_last: ?std.http.Status = null;
         for (0..ready_poll_count_max) |_| {
-            if (dev.request(method, path, null)) |response| {
+            if (dev.request_with_cookie(method, path, null, cookie)) |answer| {
+                const response = answer.response;
                 status_last = response.status;
                 if (response.status == .ok and response.failure() == null and
                     std.mem.indexOf(u8, response.body, expected) != null) return;

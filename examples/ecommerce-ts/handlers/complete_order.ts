@@ -45,7 +45,7 @@ export function render(ctx: RenderContext): string {
   switch (ctx.status) {
     case "ok": {
       const o = ctx.prefetched.order;
-      return `<div class="card">Order ${esc(o.id.slice(0, 8))}... &mdash; ${o.status} &mdash; ${price(o.total_cents)}</div>`;
+      return `<div class="card">Order ${esc(o.id.slice(0, 8))}... &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}</div>`;
     }
     case "not_found": return '<div class="error">Order not found</div>';
     case "order_not_pending": return '<div class="error">Order is not pending</div>';

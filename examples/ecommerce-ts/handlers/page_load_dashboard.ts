@@ -7,12 +7,14 @@ export function route(_req: RouteRequest): RouteResult | null {
   return {};
 }
 
+// Only the orders of whoever asks (get_order.ts).
+
 // [prefetch] .page_load_dashboard
-export function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
   return {
     products: db.queryAll("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 ORDER BY id LIMIT ?1", 50),
     collections: db.queryAll("SELECT id, name, active FROM collections WHERE active = 1 ORDER BY id LIMIT ?1", 50),
-    orders: db.queryAll("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders ORDER BY id LIMIT ?1", 50),
+    orders: db.queryAll("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE visitor = ?1 OR user_id = ?2 ORDER BY id LIMIT ?3", msg.visitor, msg.user, 50),
   };
 }
 
@@ -51,7 +53,7 @@ h2 { margin: 20px 0 8px; font-size: 16px; border-bottom: 1px solid #ccc; padding
 <h2>Products</h2>
 ${products.length === 0 ? '<div class="card">No products</div>' :
   products.map(p =>
-    `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)} &mdash; inv: ${p.inventory} &mdash; v${p.version}<div class="meta">${p.id}</div></div>`
+    `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)} &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}<div class="meta">${esc(p.id)}</div></div>`
   ).join("\n")}
 </section>
 </div>
@@ -60,14 +62,14 @@ ${products.length === 0 ? '<div class="card">No products</div>' :
 <h2>Collections</h2>
 ${collections.length === 0 ? '<div class="card">No collections</div>' :
   collections.map((c: any) =>
-    `<div class="card"><strong>${esc(c.name)}</strong><div class="meta">${c.id}</div></div>`
+    `<div class="card"><strong>${esc(c.name)}</strong><div class="meta">${esc(c.id)}</div></div>`
   ).join("\n")}
 </section>
 <section>
 <h2>Orders</h2>
 ${orders.length === 0 ? '<div class="card">No orders</div>' :
   orders.map((o: any) =>
-    `<div class="card">Order <a href="/orders/${o.id}"><strong>${o.id.slice(0, 8)}...</strong></a> &mdash; ${o.status} &mdash; ${price(o.total_cents)} &mdash; ${o.items_len} items</div>`
+    `<div class="card">Order <a href="/orders/${esc(o.id)}"><strong>${esc(o.id.slice(0, 8))}...</strong></a> &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)} &mdash; ${esc(String(o.items_len))} items</div>`
   ).join("\n")}
 </section>
 </div>

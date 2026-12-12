@@ -6,7 +6,9 @@ export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
   const name = String(parsed.name || "");
   if (name.length === 0) return null;
-  const id = String(parsed.id || "0".repeat(32));
+  // The client names it: 32 lowercase hex digits (create_order.ts).
+  const id = String(parsed.id || "");
+  if (!/^[0-9a-f]{32}$/.test(id)) return null;
   return { id, body: { id, name } };
 }
 

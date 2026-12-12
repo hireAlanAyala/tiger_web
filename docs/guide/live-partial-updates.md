@@ -15,16 +15,23 @@ is live. The route has `// live` under its `// match GET`:
 // match GET /orders/:id
 // live
 export function route(req: RouteRequest): RouteResult | null {
+  if (!/^[0-9a-f]{32}$/.test(req.params.id)) return null;
   return { id: req.params.id };
 }
 
 // [prefetch] .get_order
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
   return {
-    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1", msg.id),
+    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", msg.id, msg.visitor, msg.user),
   };
 }
 ```
+
+The route takes only an id of 32 hex digits, because the render puts the
+id into an attribute and a Datastar expression. The query finds the
+order only for the browser that placed it, or the user signed in there:
+a stream is rendered for the browser that opened it, so anyone else's
+stream shows "not found" and is sent nothing when the order changes.
 
 The render returns the whole document, with one element that asks for
 the same route with Datastar:

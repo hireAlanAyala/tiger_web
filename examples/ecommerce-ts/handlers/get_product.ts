@@ -27,9 +27,9 @@ export function render(ctx: RenderContext): string {
     case "ok": {
       const p = ctx.prefetched.product;
       return `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
-        ` &mdash; inv: ${p.inventory} &mdash; v${p.version}` +
+        ` &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}` +
         (!p.active ? ` <span class="error">[inactive]</span>` : ``) +
-        `<div class="meta">${p.id}</div>` +
+        `<div class="meta">${esc(p.id)}</div>` +
         (p.description ? `<div class="meta">${esc(p.description)}</div>` : ``) +
         (p.image_status === "ready" ? `<img src="${esc(p.thumbnail_url)}" alt="">` : ``) +
         (p.image_status && p.image_status !== "ready" ? `<div class="meta">image: ${esc(p.image_status)}</div>` : ``) +

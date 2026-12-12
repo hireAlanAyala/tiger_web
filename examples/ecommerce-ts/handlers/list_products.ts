@@ -31,6 +31,6 @@ export function render(ctx: RenderContext): string {
     .filter((p: any) => p.active)
     .map((p: any) =>
       `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
-      ` &mdash; inv: ${p.inventory} &mdash; v${p.version}</div>`)
+      ` &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}</div>`)
     .join("");
 }
