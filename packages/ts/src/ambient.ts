@@ -36,7 +36,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 export type Phase = "route" | "prefetch" | "handle" | "render";
 
 /** What reaching a source does, as the build's check names it
- *  (annotation_scanner.zig, `Nondeterministic.Kind`). */
+ *  (annotation_body_checks.zig, `Nondeterministic.Kind`). */
 type Kind = "time" | "random" | "outside" | "wait";
 
 /** A phase reached a source it is not given. */
@@ -65,7 +65,7 @@ const phaseParameter: Record<Phase, string> = {
 };
 
 /** Why `form` is refused and what to use instead: the build's words
- *  (`nondeterministic_message`, annotation_scanner.zig). */
+ *  (`nondeterministic_message`, annotation_body_checks.zig). */
 function refusalMessage(form: string, kind: Kind, phase: Phase): string {
   const parameter = phaseParameter[phase];
   switch (kind) {

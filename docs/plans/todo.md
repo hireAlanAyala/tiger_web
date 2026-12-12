@@ -1162,7 +1162,7 @@ An item ticked off was fixed after; how is said at its end.
   waits. The check of `async` in its declaration was fixed the same day
   (it stops at the `=>`); its body was not. Fixing it means changing
   how the scanner finds where a function's body starts
-  (`function_body_open` in `annotation_scanner.zig`): an arrow whose
+  (`function_body_open` in `annotation_body_checks.zig`): an arrow whose
   body is an expression has no brace of its own.
 - [x] **A sidecar stuck in a synchronous loop is never replaced**
   (read). The response timeout closes its connection, and the

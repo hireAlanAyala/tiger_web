@@ -216,7 +216,7 @@ worker's error text goes to the server log, not to the handler.
 
 The build checks that a worker's `[handle]` tests all three values as
 string literals of its code (`worker_outcome_check` in
-`annotation_scanner.zig`): a value counts where it is tested, `case
+`annotation_body_checks.zig`): a value counts where it is tested, `case
 "x":` or a comparison with `===`, `==`, `!==` or `!=` (the literal on
 either side), and nowhere else. A status returned as `"failed"` is not
 a test of the outcome `"failed"`, and the error says so. It refuses a

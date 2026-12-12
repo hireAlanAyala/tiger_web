@@ -8,7 +8,7 @@
 // Work that waits belongs in a worker (docs/guide/workers.md).
 //
 // The build refuses an `async` declaration of any of the four
-// (annotation_scanner.zig, "What a sidecar handler's `route`, `handle`
+// (annotation_body_checks.zig, "What a sidecar handler's `route`, `handle`
 // and `render` may be", and the same for `prefetch`); the sidecar
 // refuses one when it loads the handlers (`isAsyncFunction`), and a
 // promise one returns when it runs (`thenable`, `settleIgnored`).

@@ -66,7 +66,7 @@ the `Proxy`. A request through the sidecar takes tens of microseconds.
 
 ## The build's check stays
 
-`nondeterminism_check` (`src/annotation_scanner.zig`) refuses the same
+`nondeterminism_check` (`src/annotation_body_checks.zig`) refuses the same
 forms in the annotated function's own body when the project is built.
 That is the earlier error: it is shown before anything runs, with the
 file and line. The run-time refusal covers what the build cannot read:

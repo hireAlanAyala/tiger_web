@@ -151,7 +151,7 @@ export const bodyMax = ${manifest.body_max};
 }
 
 // The names each prefetch returns its queries under, in the order it
-// makes them, as the scanner read them (annotation_scanner.zig, "What a
+// makes them, as the scanner read them (annotation_body_checks.zig, "What a
 // sidecar handler's `prefetch` may be"). The sidecar names the row sets
 // of a request by this list.
 interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }

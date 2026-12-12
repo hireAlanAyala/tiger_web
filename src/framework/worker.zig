@@ -95,7 +95,7 @@ fn dispatch(comptime name: []const u8, id: u128, body: anytype) void {
     comptime body_check(name, @TypeOf(body));
 
     // The build refuses a call that is not in the body of a [handle]
-    // (annotation_scanner.zig, `worker_uses_check`), so this is a
+    // (annotation_body_checks.zig, `worker_uses_check`), so this is a
     // helper the scanner was not shown.
     const scope = scope_running orelse
         @panic("worker." ++ name ++ ": called while no [handle] is running");

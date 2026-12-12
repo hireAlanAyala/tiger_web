@@ -1,11 +1,13 @@
-//! The annotation scanner's tests (`annotation_scanner.zig`), in a file
+//! The annotation scanner's tests (`annotation_scanner.zig`, and the
+//! checks of a body it keeps in `annotation_body_checks.zig`), in a file
 //! of their own as `state_machine_test.zig` and `wal_test.zig` are: the
 //! scanner and its tests together passed the 256 KiB a file may have
 //! (tidy, "tidy no large blobs"). What the tests name of the scanner is
-//! named here once, through its import.
+//! named here once, through its imports.
 
 const std = @import("std");
 const scanner = @import("annotation_scanner.zig");
+const body_checks = @import("annotation_body_checks.zig");
 const assert = std.debug.assert;
 const Phase = scanner.Phase;
 const PrefetchQuery = scanner.PrefetchQuery;
@@ -31,14 +33,14 @@ const extract_statuses_from_body = scanner.extract_statuses_from_body;
 const extract_statuses_from_handle = scanner.extract_statuses_from_handle;
 const scan_file_content = scanner.scan_file_content;
 const SqlStringIterator = scanner.SqlStringIterator;
-const body_uses_identifier = scanner.body_uses_identifier;
-const body_names_string = scanner.body_names_string;
-const body_tests_string = scanner.body_tests_string;
-const worker_outcome_check = scanner.worker_outcome_check;
+const body_uses_identifier = body_checks.body_uses_identifier;
+const body_names_string = body_checks.body_names_string;
+const body_tests_string = body_checks.body_tests_string;
+const worker_outcome_check = body_checks.worker_outcome_check;
 const worker_declared = scanner.worker_declared;
-const WorkerCallIterator = scanner.WorkerCallIterator;
-const worker_uses_check = scanner.worker_uses_check;
-const handle_may_write = scanner.handle_may_write;
+const WorkerCallIterator = body_checks.WorkerCallIterator;
+const worker_uses_check = body_checks.worker_uses_check;
+const handle_may_write = body_checks.handle_may_write;
 const sql_starts_with_select = scanner.sql_starts_with_select;
 const sql_starts_with_write = scanner.sql_starts_with_write;
 const body_references_sql = scanner.body_references_sql;
@@ -48,15 +50,15 @@ const route_trace_ts = scanner.route_trace_ts;
 const route_request_name = scanner.route_request_name;
 const pattern_path_params = scanner.pattern_path_params;
 const prefetch_plan = scanner.prefetch_plan;
-const declaration_async = scanner.declaration_async;
-const synchronous_message = scanner.synchronous_message;
-const NondeterminismIterator = scanner.NondeterminismIterator;
-const nondeterminism_check = scanner.nondeterminism_check;
-const prefetch_declared_max = scanner.prefetch_declared_max;
-const PrefetchMode = scanner.PrefetchMode;
-const PrefetchContractError = scanner.PrefetchContractError;
-const prefetch_declared = scanner.prefetch_declared;
-const function_header = scanner.function_header;
+const declaration_async = body_checks.declaration_async;
+const synchronous_message = body_checks.synchronous_message;
+const NondeterminismIterator = body_checks.NondeterminismIterator;
+const nondeterminism_check = body_checks.nondeterminism_check;
+const prefetch_declared_max = body_checks.prefetch_declared_max;
+const PrefetchMode = body_checks.PrefetchMode;
+const PrefetchContractError = body_checks.PrefetchContractError;
+const prefetch_declared = body_checks.prefetch_declared;
+const function_header = body_checks.function_header;
 const has_name = scanner.has_name;
 const OperationEntry = scanner.OperationEntry;
 const OperationValue = scanner.OperationValue;
@@ -588,15 +590,15 @@ test "worker outcomes: a switch with a case for each is accepted" {
         &buffer,
     ));
     // The three are the protocol's names.
-    try std.testing.expectEqual(@as(usize, 3), scanner.worker_outcomes.len);
-    try std.testing.expectEqualStrings("returned", scanner.worker_outcomes[0]);
-    try std.testing.expectEqualStrings("failed", scanner.worker_outcomes[1]);
-    try std.testing.expectEqualStrings("no_answer", scanner.worker_outcomes[2]);
+    try std.testing.expectEqual(@as(usize, 3), body_checks.worker_outcomes.len);
+    try std.testing.expectEqualStrings("returned", body_checks.worker_outcomes[0]);
+    try std.testing.expectEqualStrings("failed", body_checks.worker_outcomes[1]);
+    try std.testing.expectEqualStrings("no_answer", body_checks.worker_outcomes[2]);
 }
 
 test "worker outcomes: each one missing is named, with the file and operation" {
     var buffer: [1024]u8 = undefined;
-    for (scanner.worker_outcomes) |outcome| {
+    for (body_checks.worker_outcomes) |outcome| {
         // The switch with this one's case taken out.
         var content_buffer: [outcomes_switch.len]u8 = undefined;
         var quoted_buffer: [16]u8 = undefined;
@@ -745,7 +747,7 @@ test "worker outcomes: the example's three workers test each outcome" {
         const line: u32 = @intCast(std.mem.count(u8, content[0..at], "\n") + 1);
         const body = SqlStringIterator.init(content, line, '`').body;
         assert(body.len > 0);
-        for (scanner.worker_outcomes) |outcome| {
+        for (body_checks.worker_outcomes) |outcome| {
             try std.testing.expect(body_tests_string(body, outcome, "//"));
         }
     }

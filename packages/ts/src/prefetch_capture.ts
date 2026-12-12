@@ -8,7 +8,7 @@
 // request (two round trips).
 //
 // A prefetch is not `async` and returns no promise. The build refuses
-// the ones it can see (annotation_scanner.zig, "What a sidecar
+// the ones it can see (annotation_body_checks.zig, "What a sidecar
 // handler's `prefetch` may be"), and the sidecar an `async` one when it
 // loads it (synchronous.ts). This refuses the rest, when they run: a
 // promise from a helper, a value that is not one of its queries, a

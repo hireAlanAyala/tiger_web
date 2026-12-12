@@ -83,7 +83,7 @@ returns there, and the adapter read what had been recorded so far.
 
 How the contract is held:
 
-- **The build** (`annotation_scanner.zig`, "What a sidecar handler's
+- **The build** (`annotation_body_checks.zig`, "What a sidecar handler's
   `prefetch` may be") refuses a prefetch that is `async`, declares a
   promise as its return type, or names `await`, `async`, `Promise` or
   `then` in its body. It also requires one `return` of an object

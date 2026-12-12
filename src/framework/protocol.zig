@@ -264,7 +264,7 @@ comptime {
 /// prefetch with more gets, and who checks:
 /// - one the build can read (every prefetch of a native handler, and a
 ///   sidecar's whose queries are in its source): a build error from
-///   the scanner (`prefetch_declared_max` in `annotation_scanner.zig`);
+///   the scanner (`prefetch_declared_max` in `annotation_body_checks.zig`);
 /// - a sidecar's, when it runs: the SDK throws at the 17th `db.query`
 ///   (`capture_queries_max` in `prefetch_capture.ts`), failing the
 ///   request;

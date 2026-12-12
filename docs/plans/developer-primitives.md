@@ -88,7 +88,7 @@ reproduces. Neither replaces the other.
 - [x] The build refuses `await`, promises, `Date.now`, `new Date()`
   without an argument, `Math.random`, `fetch` and timers in the body of
   handle and render, as it refuses waiting in a prefetch (2026-12-12,
-  `nondeterminism_check` in `src/annotation_scanner.zig`). It reads the
+  `nondeterminism_check` in `src/annotation_body_checks.zig`). It reads the
   code of the annotated function's own body, in route, prefetch, handle
   and render: comments, strings and a template's text are not code, a
   template's `${...}` parts are. Also refused: `new Date` with no

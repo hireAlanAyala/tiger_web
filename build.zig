@@ -1046,6 +1046,7 @@ fn build_unit_tests(
         "src/framework/multiversion.zig",
         "src/annotation_scanner.zig",
         "src/annotation_scanner_test.zig",
+        "src/annotation_body_checks.zig",
         "src/framework/supervisor.zig",
     });
 
