@@ -328,16 +328,20 @@ dispatch comes from the sidecar.
 
 ## What does not change
 
-- A worker operation is `[worker]` + `[handle]` + `[render]` with no
-  `[route]` and no `[prefetch]` (decided 2026-04-09: the worker queries
-  what it needs; a prefetch after it adds no determinism).
-- A completion's render pushes nothing. The build still requires it,
-  the TypeScript sidecar never runs it, and a completion has no
-  connection to send a page on. A page that shows what a completion wrote is updated
-  because the completion's writes committed: a live page that read the
-  table is sent again (`decision-live-updates.md`, 2026-12-11).
-  Removing the render from completions is deferred
-  (`docs/plans/todo.md`).
+- A worker operation is `[worker]` + `[handle]`, with no `[route]`
+  and no `[prefetch]` (decided 2026-04-09: the worker queries what it
+  needs; a prefetch after it adds no determinism) and no `[render]`
+  (2026-12-11). A completion has no browser and no connection to send
+  a page on: a page that shows what a completion wrote is updated
+  because the completion's writes committed, a live page that read the
+  table being sent again (`decision-live-updates.md`). The render was
+  required until then and nothing ran it. Now the build refuses one
+  (`worker_check` in `annotation_scanner.zig`), the sidecar refuses at
+  load a worker module that exports one (`workerModulesCheck` in
+  `sidecar.ts`), as both do for a cron, and the server takes a page in
+  a completion's or a cron's answer as a protocol violation
+  (`page_refused` in `server.zig`), as it takes a session change from
+  them.
 - The handler author's steps are the same in Zig and TypeScript
   (section 11).
 - No fire-and-forget workers (owner, 2026-04-09).

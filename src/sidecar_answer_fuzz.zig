@@ -238,6 +238,9 @@ const HandleLimit = enum {
     /// A sign-in or sign-out: refused from a completion or a cron,
     /// which have no browser.
     session_no_browser,
+    /// A page of a few bytes: refused from a completion or a cron,
+    /// which have no browser and no render.
+    page_no_browser,
 };
 
 const RouteLimit = enum {
@@ -355,8 +358,8 @@ const Encoder = struct {
 /// verdict depends on them.
 const HandleContext = struct {
     mutation: bool,
-    /// The request's kind of response; null for a worker's completion,
-    /// whose page is not sent.
+    /// The request's kind of response; null for a worker's completion
+    /// or a cron's run, which have no page.
     datastar: ?bool,
     pool_free: u8,
     /// The dispatches the pending index has room for.
@@ -1263,8 +1266,8 @@ fn completion_answer(env: *Env, call: Call) void {
     result_check(env, call, flag, data, answered);
 }
 
-/// A cron's run: a handle_render CALL with no route and no body, whose
-/// page is not sent. Answered as a completion is, any flag but one the
+/// A cron's run: a handle_render CALL with no route and no body, and no
+/// page. Answered as a completion is, any flag but one the
 /// server cannot read (waiting it out would take the request in flight
 /// down with it).
 fn cron_answer(env: *Env, call: Call) void {
@@ -2010,13 +2013,9 @@ fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
 /// or past what a connection's own buffer holds.
 fn page_len_random(env: *Env, context: HandleContext) u32 {
     const prng = &env.prng;
-    const datastar = context.datastar orelse {
-        // A completion's page is not sent: no budget.
-        return if (prng.chance(PRNG.ratio(1, 8)))
-            prng.int_inclusive(u32, 150_000)
-        else
-            prng.int_inclusive(u32, 300);
-    };
+    // A completion and a cron have no render: no page
+    // (`.page_no_browser`).
+    const datastar = context.datastar orelse return 0;
     const connection_max = page_max(.connection, datastar);
     const large_max = page_max(.large, datastar);
     return switch (prng.int_inclusive(u8, 9)) {
@@ -2033,7 +2032,11 @@ fn page_len_random(env: *Env, context: HandleContext) u32 {
 fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
     const prng = &env.prng;
     const limit = prng.enum_weighted(HandleLimit, env.weights.handle_limit);
-    var shape: HandleShape = .{ .page_len = prng.int_inclusive(u32, 64) };
+    // A completion's or a cron's page is refused: none, but where the
+    // limit is a page's.
+    var shape: HandleShape = .{
+        .page_len = if (context.datastar == null) 0 else prng.int_inclusive(u32, 64),
+    };
     const datastar = context.datastar orelse prng.boolean();
     switch (limit) {
         .writes_at => shape.writes = protocol.writes_max,
@@ -2066,6 +2069,7 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         .session_unknown => shape.session = .unknown_byte,
         .session_user_zero => shape.session = .sign_in_zero,
         .session_no_browser => shape.session = if (prng.boolean()) .sign_in else .sign_out,
+        .page_no_browser => shape.page_len = prng.range_inclusive(u32, 1, 64),
         .frame_full => {
             // A mutation's rows fill the frame; a read's page does,
             // over every budget.
@@ -2097,6 +2101,9 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
     if (context.datastar) |datastar| {
         if (page_len > page_max(.large, false)) return .refuse;
         if (page_len > page_max(.large, datastar)) return .refuse_kept;
+    } else if (page_len > 0) {
+        // A completion's or a cron's: it has no browser and no render.
+        return .refuse;
     }
     if (shape.dispatches > context.dispatch_room) return .nothing_applied;
     if (context.datastar) |datastar| {

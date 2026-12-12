@@ -58,7 +58,7 @@ const OperationValue = scanner.OperationValue;
 const registry_value_max = scanner.registry_value_max;
 const registry_parse = scanner.registry_parse;
 const registry_assign = scanner.registry_assign;
-const worker_phase_misplaced = scanner.worker_phase_misplaced;
+const worker_check = scanner.worker_check;
 const registry_derive_mutations = scanner.registry_derive_mutations;
 const statuses_framework = scanner.statuses_framework;
 const statuses_collect = scanner.statuses_collect;
@@ -1842,22 +1842,6 @@ test "emit_is_worker: one arm per answer, and no empty arm" {
     try std.testing.expect(std.mem.indexOf(u8, stream.getWritten(), "=> false") != null);
 }
 
-test "worker_phase_misplaced: a worker has no route and no prefetch" {
-    const annotations = [_]Annotation{
-        test_annotation(.worker, "send_email"),
-        test_annotation(.execute, "send_email"),
-        test_annotation(.render, "send_email"),
-        test_annotation(.translate, "send_email"),
-        test_annotation(.prefetch, "send_email"),
-        test_annotation(.translate, "create_item"),
-        test_annotation(.prefetch, "create_item"),
-    };
-    const expected = [_]bool{ false, false, false, true, true, false, false };
-    for (annotations, expected) |ann, misplaced| {
-        try std.testing.expectEqual(misplaced, worker_phase_misplaced(&annotations, ann));
-    }
-}
-
 // --- Status list ---
 
 test "ts handle: a status returned as a bare string is extracted" {
@@ -3155,6 +3139,67 @@ test "cron_check: a prefetch and a handle in its file, in TypeScript, at most cr
         "at a time, and the last of 16 due together waits for the other 15; one cron can " ++
         "serve several kinds of work (each its own query for what is due)\n";
     try std.testing.expectEqualStrings(said, report.items);
+}
+
+test "worker_check: a handle, and no route, prefetch or render" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const worker = test_phase(.worker, "send_email", "src/email.ts", 2);
+    const handle = test_phase(.execute, "send_email", "src/email.ts", 9);
+    const render = test_phase(.render, "send_email", "src/email.ts", 14);
+    const route = test_phase(.translate, "send_email", "src/email.ts", 1);
+    const prefetch = test_phase(.prefetch, "send_email", "src/email.ts", 5);
+    // What a worker is; a request beside it is not the worker's.
+    try std.testing.expectEqual(@as(u32, 0), try worker_check(report.writer(), &.{
+        worker,
+        handle,
+        test_phase(.translate, "create_item", "src/item.ts", 1),
+        test_phase(.render, "create_item", "src/item.ts", 20),
+    }));
+    try std.testing.expectEqualStrings("", report.items);
+
+    const cases = [_]struct { annotations: []const Annotation, said: []const u8 }{
+        .{
+            .annotations = &.{worker},
+            .said = "error: src/email.ts:2: worker .send_email missing [handle] phase: a " ++
+                "worker's [handle] commits what the worker returned\n",
+        },
+        .{
+            .annotations = &.{ worker, handle, render },
+            .said = "error: src/email.ts:14: .send_email is a worker: it cannot have a " ++
+                "[render]. Its completion has no browser to answer: pages update because " ++
+                "its writes committed\n",
+        },
+        .{
+            .annotations = &.{ worker, handle, route },
+            .said = "error: src/email.ts:1: .send_email is a worker: it cannot have a " ++
+                "[route]. Its [handle] completes the worker, given its result, and no " ++
+                "request runs it\n",
+        },
+        .{
+            .annotations = &.{ worker, handle, prefetch },
+            .said = "error: src/email.ts:5: .send_email is a worker: it cannot have a " ++
+                "[prefetch]. Its [handle] completes the worker, given its result, and no " ++
+                "request runs it\n",
+        },
+    };
+    for (cases) |case| {
+        report.clearRetainingCapacity();
+        const errors = try worker_check(report.writer(), case.annotations);
+        try std.testing.expectEqual(@as(u32, 1), errors);
+        try std.testing.expectEqualStrings(case.said, report.items);
+    }
+
+    // A [worker] on a cron is reported once, by `cron_check`.
+    report.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u32, 0), try worker_check(report.writer(), &.{
+        test_cron("purge", "src/purge.ts"),
+        test_phase(.prefetch, "purge", "src/purge.ts", 4),
+        test_phase(.execute, "purge", "src/purge.ts", 9),
+        test_phase(.worker, "purge", "src/purge.ts", 12),
+    }));
+    try std.testing.expectEqualStrings("", report.items);
 }
 
 fn test_query(sql: []const u8, params: anytype) PrefetchQuery {

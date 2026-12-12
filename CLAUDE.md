@@ -297,7 +297,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 
 | File | Role |
 |---|---|
-| `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout`, a cron's `// every` and a route's `// live` (`live_check`: a read with a GET match and a render) |
+| `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), checks each operation's phases (a request: route, prefetch, handle, render; a worker: `[worker]` and handle, no render, `worker_check`; a cron: `[cron]`, prefetch and handle, `cron_check`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout`, a cron's `// every` and a route's `// live` (`live_check`: a read with a GET match and a render) |
 | `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
 | `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor and user: `operation_context_size`), the session byte of a handle answer (`SessionByte`), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |

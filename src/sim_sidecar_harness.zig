@@ -140,7 +140,7 @@ pub const CronSeen = struct {
 /// How the simulated sidecar answers a cron's CALL.
 pub const CronAnswer = enum {
     /// The handle ran: status ok, with `cron_write_sql` and
-    /// `cron_dispatch_name` if set, and no page.
+    /// `cron_dispatch_name` if set, and `cron_page` (none by default).
     ok,
     /// Flagged a failure, as when the handler threw.
     fails,
@@ -338,6 +338,10 @@ const SimSidecar = struct {
     /// The page a request's handle answer carries (`build_handle_result`):
     /// a stream's test changes it to see a re-render sent.
     page: []const u8,
+    /// The page a completion's answer and a scripted cron's carry: none,
+    /// as a correct sidecar sends. A test sets one to see it refused.
+    completion_page: []const u8,
+    cron_page: []const u8,
 
     const call_times_max = 32;
     const cron_seen_max = 8;
@@ -451,6 +455,8 @@ const SimSidecar = struct {
             .completion_session = .none,
             .cron_session = .none,
             .page = "<div>sim</div>",
+            .completion_page = "",
+            .cron_page = "",
         };
     }
 
@@ -683,7 +689,7 @@ const SimSidecar = struct {
                 self.write_sql,
                 self.write_sql_second,
             );
-            const html = "<div>sim</div>";
+            const html = self.completion_page;
             stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
             data_pos += html.len;
             if (self.handle_result_cut_short) data_pos = 1;
@@ -836,6 +842,9 @@ const SimSidecar = struct {
             if (scripted) self.cron_write_sql else null,
             null,
         );
+        const html = if (scripted) self.cron_page else "";
+        stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
+        data_pos += html.len;
         if (answer == .violation) data_pos = 1;
         result_write(shm_slot, request_id, flag, data_buf[0..data_pos]);
     }

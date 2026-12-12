@@ -19,10 +19,12 @@
      (2026-12-11, `docs/internal/decision-live-updates.md`): a
      completion's render pushes nothing; a live page that read the
      table its writes touched is sent again.
-   - [ ] **A completion's render is required and never run.** The
-     build asks a worker for a `[render]`, and the TypeScript sidecar
-     does not call it. Removing it from the annotations, the scanner
-     and the SDK is left.
+   - [x] **A completion's render is required and never run.** Done
+     (2026-12-11): a worker is `[worker]` + `[handle]`. The build
+     refuses a `[render]` on one (`worker_check`), the sidecar a module
+     that exports one (`workerModulesCheck`), and the server a
+     completion's or a cron's answer that carries a page (a violation,
+     `page_refused`).
    - ~~**Dispatch from native Zig handlers.**~~ **Done** (2026-12-05):
      `worker.<name>(id, body)` in a Zig `handle`, the same log entry,
      transaction, refusals and recovery as a dispatch from the sidecar

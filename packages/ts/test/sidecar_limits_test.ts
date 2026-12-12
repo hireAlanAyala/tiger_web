@@ -903,7 +903,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   try {
     createSidecar(`${shmName}-never`, "", {
       ...registry,
-      modules: { load_worker: { handle: () => "ok", render: () => "" } }, crons: {},
+      modules: { load_worker: { handle: () => "ok" } }, crons: {},
       workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
       routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
     });
@@ -913,6 +913,36 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("a worker a route names is refused at load",
     named === "load_worker: a route names it, and a worker's handle runs only when its " +
       "worker has ended, never for a request", named);
+}
+
+// A worker module that has no handle, or has a route, a prefetch or a
+// render, is refused when the sidecar loads it: its completion is run
+// for no request and answers no browser.
+{
+  const handle = () => "ok";
+  const notRequest = "Its handle completes the worker, given its result, and no request runs it";
+  const shapes: Array<[string, any, string]> = [
+    ["no handle", {},
+      "load_worker: a worker's handle commits what the worker returned, and this one has no handle"],
+    ["a render", { handle, render: () => "" },
+      "load_worker: a worker cannot have a render. Its completion has no browser to answer: " +
+        "pages update because its writes committed"],
+    ["a route", { handle, route: () => null }, `load_worker: a worker cannot have a route. ${notRequest}`],
+    ["a prefetch", { handle, prefetch: () => ({}) },
+      `load_worker: a worker cannot have a prefetch. ${notRequest}`],
+  ];
+  for (const [name, mod, expected] of shapes) {
+    let refused = "";
+    try {
+      createSidecar(`${shmName}-never`, "", {
+        ...registry, modules: { load_worker: mod }, crons: {},
+        workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
+      });
+    } catch (e: any) {
+      refused = String(e?.message ?? e);
+    }
+    check(`a worker with ${name} is refused at load`, refused === expected, refused);
+  }
 }
 
 // A function written `async` is refused when the sidecar loads it,

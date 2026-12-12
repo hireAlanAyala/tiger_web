@@ -1571,17 +1571,18 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
-    // Check exhaustiveness — two handler patterns:
+    // Check exhaustiveness — three handler patterns:
     // HTTP operations: [route] + [prefetch] + [handle] + [render]
-    // Worker operations: [worker] + [handle] + [render] (no route, no prefetch)
+    // Worker operations: [worker] + [handle] (`worker_check`)
+    // Cron operations: [cron] + [prefetch] + [handle] (`cron_check`)
     //
     // An operation is a worker if it has a [worker] annotation.
     // The exhaustiveness check is per-operation, not per-enum-variant,
     // because the scanner discovers operations from annotations.
 
     // Collect all unique operation names from annotations: a cron's
-    // phases are checked by `cron_check`, a worker's and a request's
-    // below.
+    // phases are checked by `cron_check`, a worker's by `worker_check`,
+    // a request's below.
     const OperationKind = enum { request, worker, cron };
     var all_ops = std.StringHashMap(OperationKind).init(allocator);
     defer all_ops.deinit();
@@ -1596,61 +1597,31 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         try all_ops.put(ann.operation, kind);
     }
     errors += try cron_check(stderr, annotations.items);
-
-    // A worker completion is not reached by a request: a route or a
-    // prefetch on it would never run.
-    for (annotations.items) |ann| {
-        if (!worker_phase_misplaced(annotations.items, ann)) continue;
-        try stderr.print(
-            "error: {s}:{d}: .{s} is a worker, it cannot have a [{s}] phase\n",
-            .{ ann.file, ann.line, ann.operation, user_phase_name(ann.phase) },
-        );
-        errors += 1;
-    }
+    errors += try worker_check(stderr, annotations.items);
 
     var op_iter = all_ops.iterator();
     while (op_iter.next()) |entry| {
         const op = entry.key_ptr.*;
-        const kind = entry.value_ptr.*;
-
-        if (kind == .cron) continue; // `cron_check`.
-        if (kind == .worker) {
-            // Worker: needs [worker] + [handle] + [render].
-            const required = [_]Phase{ .worker, .execute, .render };
-            for (required) |phase| {
-                var found = false;
-                for (annotations.items) |ann| {
-                    if (ann.phase == phase and std.mem.eql(u8, ann.operation, op)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    try stderr.print(
-                        "error: worker .{s} missing [{s}] phase\n",
-                        .{ op, user_phase_name(phase) },
-                    );
-                    errors += 1;
+        switch (entry.value_ptr.*) {
+            .request => {},
+            .cron, .worker => continue, // `cron_check`, `worker_check`.
+        }
+        // HTTP: needs [route] + [prefetch] + [handle] + [render].
+        const required = [_]Phase{ .translate, .prefetch, .execute, .render };
+        for (required) |phase| {
+            var found = false;
+            for (annotations.items) |ann| {
+                if (ann.phase == phase and std.mem.eql(u8, ann.operation, op)) {
+                    found = true;
+                    break;
                 }
             }
-        } else {
-            // HTTP: needs [route] + [prefetch] + [handle] + [render].
-            const required = [_]Phase{ .translate, .prefetch, .execute, .render };
-            for (required) |phase| {
-                var found = false;
-                for (annotations.items) |ann| {
-                    if (ann.phase == phase and std.mem.eql(u8, ann.operation, op)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    try stderr.print(
-                        "error: missing handler for [{s}] .{s}\n",
-                        .{ user_phase_name(phase), op },
-                    );
-                    errors += 1;
-                }
+            if (!found) {
+                try stderr.print(
+                    "error: missing handler for [{s}] .{s}\n",
+                    .{ user_phase_name(phase), op },
+                );
+                errors += 1;
             }
         }
     }
@@ -1700,10 +1671,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // there's only one outcome, so the render body handles it implicitly.
         if (handle_statuses.len <= 1) continue;
 
-        // Find the matching [render] annotation for this operation.
+        // Find the matching [render] annotation for this operation. A
+        // worker's and a cron's handle have none (`worker_check`,
+        // `cron_check`), and no other phase that must cover their
+        // statuses. A request's missing render is caught by the exhaustiveness
+        // check above.
         const render_ann = for (annotations.items) |r| {
             if (r.phase == .render and std.mem.eql(u8, r.operation, ann.operation)) break r;
-        } else continue; // No render annotation — already caught by exhaustiveness check above.
+        } else continue;
 
         if (!render_ann.has_body) continue; // Bodyless render — nothing to check.
 
@@ -1733,7 +1708,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // --- Worker handler validation ---
     //
-    // Worker operations have three phases: [worker] + [handle] + [render].
+    // Worker operations have two phases: [worker] + [handle].
     // The [handle] must read ctx.worker_failed: a completion handler
     // that never looks at the flag treats a failed worker as a success.
     for (annotations.items) |ann| {
@@ -4071,17 +4046,50 @@ pub fn registry_assign(
     return added;
 }
 
-/// Whether `ann` is a [route] or [prefetch] of an operation that the
-/// scan also gives a [worker] phase. The server only ever runs a
-/// worker operation to complete a dispatch, with the worker's result
-/// as its input.
-pub fn worker_phase_misplaced(annotations: []const Annotation, ann: Annotation) bool {
-    if (ann.phase != .translate and ann.phase != .prefetch) return false;
-    for (annotations) |other| {
-        if (other.phase != .worker) continue;
-        if (std.mem.eql(u8, other.operation, ann.operation)) return true;
+/// Every worker against the other phases of its operation: a `[handle]`,
+/// and no `[route]`, `[prefetch]` or `[render]`. The server runs a
+/// worker operation only to complete a dispatch, with the worker's
+/// result as its input: no request reaches it, and no browser is
+/// answered. A page that shows what the worker did updates because the
+/// completion's writes committed (live updates), not because the
+/// completion renders. A `[worker]` on a cron is `cron_check`'s. Returns
+/// the errors found, each reported to `writer`.
+pub fn worker_check(writer: anytype, annotations: []const Annotation) !u32 {
+    var errors: u32 = 0;
+    for (annotations) |worker| {
+        if (worker.phase != .worker) continue;
+        if (cron_declared(annotations, worker.operation)) continue;
+        var handle_found = false;
+        for (annotations) |other| {
+            if (!std.mem.eql(u8, other.operation, worker.operation)) continue;
+            const why: []const u8 = switch (other.phase) {
+                // A second [worker] is reported as a duplicate handler.
+                .worker => continue,
+                .execute => {
+                    handle_found = true;
+                    continue;
+                },
+                // Not a worker: `cron_declared` above.
+                .cron => unreachable,
+                .translate, .prefetch => "Its [handle] completes the worker, given its " ++
+                    "result, and no request runs it",
+                .render => "Its completion has no browser to answer: pages update because " ++
+                    "its writes committed",
+            };
+            try writer.print("error: {s}:{d}: .{s} is a worker: it cannot have a [{s}]. " ++
+                "{s}\n", .{
+                other.file, other.line, other.operation, user_phase_name(other.phase), why,
+            });
+            errors += 1;
+        }
+        if (handle_found) continue;
+        try writer.print("error: {s}:{d}: worker .{s} missing [handle] phase: a worker's " ++
+            "[handle] commits what the worker returned\n", .{
+            worker.file, worker.line, worker.operation,
+        });
+        errors += 1;
     }
-    return false;
+    return errors;
 }
 
 /// Whether the scan gives operation `name` a `[cron]` phase.

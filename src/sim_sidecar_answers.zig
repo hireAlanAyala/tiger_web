@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
 const PRNG = @import("stdx").PRNG;
 const marks = @import("framework/marks.zig");
+const App = @import("app.zig");
 const http = @import("framework/http.zig");
 const two_trips_path = sidecar_harness.two_trips_path;
 const Server = sidecar_harness.Server;
@@ -1130,4 +1131,44 @@ test "2-RT concurrent: two requests succeed" {
     try resps.b.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, resps.a.body, "<div>sim</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, resps.b.body, "<div>sim</div>") != null);
+}
+
+test "sidecar: a worker's completion that answers a page is refused, its dispatch dead" {
+    // A completion has no browser and no render: no correct sidecar
+    // sends a page for it. It is a violation, as a session change from
+    // it is, and nothing of the answer is applied.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const wal_op_dispatched = try h.dispatch_worker();
+
+    h.sidecar.completion_page = "<div>nobody reads this</div>";
+    const mark = marks.check("bytes, and has no browser");
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.run_until(TestHarness.sidecar_disconnected);
+    try mark.expect_hit();
+    // Refused, it ends as dead in the log.
+    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(sidecar_harness.worker_operation, seen.operation);
+}
+
+test "sidecar: a cron's run that answers a page is refused as a failure of the run" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar_unsettled();
+    h.sidecar.cron_operation = .purge_login_codes;
+    h.sidecar.cron_page = "<p>";
+    const mark = marks.check("bytes, and has no browser");
+    h.run_until(TestHarness.sidecar_disconnected);
+    try mark.expect_hit();
+    const purge_index = for (App.crons, 0..) |operation, index| {
+        if (operation == .purge_login_codes) break index;
+    } else unreachable;
+    try std.testing.expectEqual(@as(u32, 1), h.server.cron_schedule.entries[purge_index].failures);
 }

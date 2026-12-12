@@ -1,7 +1,7 @@
 // Charge payment for an order.
 // Dispatched by create_order: worker.charge_payment(order_id, { amount }).
 
-import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
+import type { CompletionContext, WriteDb, WorkerContext, ReadDb } from "tigerweb-node";
 
 // The worker: runs after the order is committed. It may wait and may
 // call other services; it reads the database and writes nothing. What
@@ -44,13 +44,5 @@ export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteD
   return "ok";
 }
 
-// Nobody is waiting for this page: a completion is not a request.
-
-// [render] .charge_payment
-export function render(ctx: RenderContext): string {
-  switch (ctx.status) {
-    case "failed": return "";
-    case "ok": return "";
-  }
-  throw new Error("unreachable: " + ctx.status);
-}
+// No render: a completion answers no browser. A page that shows the
+// payment shows it because these writes committed.

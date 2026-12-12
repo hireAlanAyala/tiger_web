@@ -148,6 +148,11 @@ export interface HandleContext<P = any> {
 //     db.execute("UPDATE orders SET charge_id = ?1 WHERE id = ?2", ctx.body.charge_id, ctx.id);
 //     return "ok";
 //   }
+//
+// A worker's operation is these two, and no `render`: its completion
+// answers no browser (the build refuses a `[render]`, and the sidecar a
+// module that exports one). A page that shows what the worker did
+// updates because the completion's writes committed.
 
 /** The type of `worker` (worker.ts): `worker.<name>(id, body)` asks for
  *  the worker `<name>` to run after the calling handle's writes are
@@ -177,7 +182,9 @@ export interface ReadDb {
   queryAll(sql: string, ...params: unknown[]): Promise<any[]>;
 }
 
-/** The context of the `[handle]` that completes a worker. */
+/** The context of the `[handle]` that completes a worker. There is no
+ *  render after it, and no `RenderContext` for a completion: its status
+ *  and writes are all it answers. */
 export interface CompletionContext<R = Record<string, any>> {
   operation: string;
   /** The id the worker was dispatched with. */

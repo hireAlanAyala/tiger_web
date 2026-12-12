@@ -1,7 +1,7 @@
 // Send the confirmation email of a completed order.
 // Dispatched by complete_order: worker.send_order_email(order_id, { email }).
 
-import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
+import type { CompletionContext, WriteDb, WorkerContext, ReadDb } from "tigerweb-node";
 
 // [worker] .send_order_email
 export async function send_order_email(ctx: WorkerContext<{ email: string }>, db: ReadDb) {
@@ -22,13 +22,4 @@ export function handle(ctx: CompletionContext, db: WriteDb): string {
   }
   db.execute("UPDATE orders SET email_status = 'sent' WHERE id = ?1 AND email_status != 'sent'", ctx.id);
   return "ok";
-}
-
-// [render] .send_order_email
-export function render(ctx: RenderContext): string {
-  switch (ctx.status) {
-    case "failed": return "";
-    case "ok": return "";
-  }
-  throw new Error("unreachable: " + ctx.status);
 }

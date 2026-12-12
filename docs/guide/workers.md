@@ -27,9 +27,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 
 ```ts
 // charge_payment.ts
-import type {
-  CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb,
-} from "tigerweb-node";
+import type { CompletionContext, WriteDb, WorkerContext, ReadDb } from "tigerweb-node";
 
 // [worker] .charge_payment
 export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db: ReadDb) {
@@ -48,15 +46,6 @@ export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteD
     ctx.id, ctx.body.charge_id);
   return "ok";
 }
-
-// [render] .charge_payment
-export function render(ctx: RenderContext): string {
-  switch (ctx.status) {
-    case "failed": return "";
-    case "ok": return "";
-  }
-  return "";
-}
 ```
 
 1. **The call.** `worker` is imported from the SDK.
@@ -74,11 +63,11 @@ export function render(ctx: RenderContext): string {
    when the worker has ended, and writes the outcome. It is an
    ordinary `handle`: no `await`, writes through `db.execute`.
 
-The worker's own file needs no `[route]` and no `[prefetch]`: nothing
-requests it from outside. Its `[render]` is required, but nothing it
-returns is shown: the request that asked for the worker was answered
-long before. A page that shows the order sees the payment because the
-handler's writes are saved; make that page
+The worker's own file has no `[route]`, `[prefetch]` or `[render]`, and
+the build refuses one: nothing requests it from outside, and no
+browser waits for its handler, since the request that asked for the
+worker was answered long before. A page that shows the order sees the
+payment because the handler's writes are saved; make that page
 [live](live-partial-updates.md) and it is sent again when they are.
 
 ## What each part is given

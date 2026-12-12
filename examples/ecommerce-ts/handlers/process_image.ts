@@ -2,7 +2,7 @@
 // Dispatched by update_product when it is given an image:
 // worker.process_image(product_id, { url }).
 
-import type { CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb } from "tigerweb-node";
+import type { CompletionContext, WriteDb, WorkerContext, ReadDb } from "tigerweb-node";
 
 // [worker] .process_image
 // timeout 2m
@@ -31,13 +31,4 @@ export function handle(
     "UPDATE products SET thumbnail_url = ?2, image_url = ?3, image_status = 'ready' WHERE id = ?1",
     ctx.id, ctx.body.thumbnail_url, ctx.body.full_url);
   return "ok";
-}
-
-// [render] .process_image
-export function render(ctx: RenderContext): string {
-  switch (ctx.status) {
-    case "failed": return "";
-    case "ok": return "";
-  }
-  throw new Error("unreachable: " + ctx.status);
 }

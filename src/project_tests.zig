@@ -343,7 +343,7 @@ const stamp_request_source =
 /// fraction and a boolean.
 const stamp_item_source =
     \\import type {
-    \\  CompletionContext, WriteDb, RenderContext, WorkerContext, ReadDb,
+    \\  CompletionContext, WriteDb, WorkerContext, ReadDb,
     \\} from "tigerweb-node";
     \\import { appendFileSync } from "node:fs";
     \\
@@ -389,16 +389,6 @@ const stamp_item_source =
     \\  }
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `done:${seen}`, ctx.id);
     \\  return "ok";
-    \\}
-    \\
-    \\// [render] .stamp_item
-    \\export function render(ctx: RenderContext): string {
-    \\  switch (ctx.status) {
-    \\    case "failed":
-    \\    case "ok":
-    \\      return "";
-    \\  }
-    \\  return "";
     \\}
     \\
 ;
@@ -453,11 +443,6 @@ const stamp_late_source =
     \\  const name = ctx.worker_failed ? "late:failed" : "late:answered";
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
     \\  return "ok";
-    \\}
-    \\
-    \\// [render] .stamp_late
-    \\export function render(): string {
-    \\  return "";
     \\}
     \\
 ;

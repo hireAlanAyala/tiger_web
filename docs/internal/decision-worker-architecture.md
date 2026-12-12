@@ -98,9 +98,9 @@ the pending index are one commit. The worker's result is kept until
 that commit.
 
 **A completion handler is a `[handle]`.** A worker's file holds
-`[worker]`, `[handle]` and `[render]`, and no `[route]` or
-`[prefetch]`: nothing requests it from outside, and it is given the
-worker's result, not rows. The scanner refuses a completion handler
+`[worker]` and `[handle]`, and no `[route]`, `[prefetch]` or
+`[render]`: nothing requests it from outside, it is given the
+worker's result, not rows, and no browser waits for it. The scanner refuses a completion handler
 that never reads `ctx.worker_failed`.
 
 **Backpressure is comptime.** `in_flight_workers_max` (16) is a

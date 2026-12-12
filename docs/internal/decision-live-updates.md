@@ -258,7 +258,10 @@ never taken back), so it is asserted instead.
 - **Pushing from a completion's render.** A completion has no browser:
   which page, on which connection, for which user would be a second
   design. A page that reads the table the completion wrote is sent
-  again anyway, rendered by its own handler for its own visitor.
+  again anyway, rendered by its own handler for its own visitor. A
+  worker's operation has no render at all since 2026-12-11: the build
+  refuses a `[render]` on one, the SDK a module that exports one, and
+  the server a completion's answer that carries a page.
 - **Per-row invalidation.** It needs the rows or keys each query read
   and each write touched: more state per stream and work at every
   commit. A table is coarser and never misses a change; an unchanged
@@ -308,8 +311,6 @@ never taken back), so it is asserted instead.
   then needs a reload. Behind a proxy each attempt is a 502 instead,
   which `{retry: 'error'}` (the guide's) retries at a steady interval
   with no count, so the page never gives up.
-- **A completion's render is still required** of a worker, and the
-  TypeScript sidecar never runs it (`docs/plans/todo.md`).
 
 ## Evidence
 

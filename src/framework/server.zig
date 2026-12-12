@@ -3396,15 +3396,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// within that budget that does not fit just fails. Checked
         /// here, before `.execute_writes`, so a page that cannot be
         /// sent fails the request with none of its writes applied. A
-        /// worker completion's page or a cron's is not sent: no limit.
+        /// worker's completion and a cron's run have no browser and no
+        /// render (the build refuses one, the SDK refuses a module with
+        /// one at load, and renders nothing for them): any page from
+        /// them is a violation, as a session change from them is.
         fn page_refused(slot: *const PipelineSlot) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             const html_len = slot.sidecar.html_len;
             assert(slot.sidecar.html_offset + html_len == slot.sidecar.handle_len);
             const conn = slot.connection orelse {
-                // A completion's or a cron's: not sent.
                 assert(slot.kind == .worker_completion or slot.kind == .cron);
-                return null;
+                assert(slot.stream == null);
+                if (html_len == 0) return null;
+                log.mark.warn("sidecar: handle RESULT refused: .{s} answered a page of {d} " ++
+                    "bytes, and has no browser (a worker's completion or a cron)", .{
+                    @tagName(slot.sidecar.operation), html_len,
+                });
+                return .violation;
             };
             if (slot.stream != null) return stream_page_refused(slot);
             const datastar = conn.is_datastar_request;

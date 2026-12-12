@@ -52,7 +52,8 @@ of the owner's conditions hold today, because nothing else exists.
   dashboard use case". Neither pool nor timeout exists.
 - **A completion's `render` exists to be pushed over SSE, later**
   (`decision-worker-api.md`): the phase is in the API so that handlers
-  need not change when there is a channel. Not built.
+  need not change when there is a channel. Not built, and withdrawn
+  on 2026-12-11: a worker has no render (`decision-worker-api.md`).
 - **Fan-out inside the commit path is a reason to look again at the
   one-pipeline design** (`decision-runtime-topology.md`).
 - **Streaming gets its own plan and its own boundary**
@@ -117,5 +118,6 @@ Live updates answered the questions above
   read was written after its page was rendered.
 - **Rendering for N watchers.** Not in the commit path: each stream is
   rendered again by its own operation, one at a time.
-- **A completion's render** still pushes nothing: a page is updated
-  because the completion's writes committed.
+- **A completion's render** pushes nothing, and since 2026-12-11 there
+  is none: a page is updated because the completion's writes
+  committed.

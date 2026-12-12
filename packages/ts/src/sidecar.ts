@@ -120,6 +120,31 @@ export function cronModulesCheck(
   }
 }
 
+/** Refuse a worker module that has no handle, or that has a route, a
+ *  prefetch or a render: the build's checks, for modules from any other
+ *  road. A worker's handle completes it, given its result; no request
+ *  runs it, and no browser is answered: a page that shows what the
+ *  worker did updates because the completion's writes committed. */
+export function workerModulesCheck(
+  workers: Record<string, unknown>,
+  modules: Record<string, any>,
+): void {
+  for (const operation of Object.keys(workers)) {
+    const mod = modules[operation];
+    if (typeof mod?.handle !== "function") {
+      throw new Error(`${operation}: a worker's handle commits what the worker returned, ` +
+        "and this one has no handle");
+    }
+    for (const phase of ["route", "prefetch", "render"]) {
+      if (mod[phase] === undefined) continue;
+      const why = phase === "render"
+        ? "Its completion has no browser to answer: pages update because its writes committed"
+        : "Its handle completes the worker, given its result, and no request runs it";
+      throw new Error(`${operation}: a worker cannot have a ${phase}. ${why}`);
+    }
+  }
+}
+
 /** Refuse a route that names a worker: a worker's handle completes the
  *  worker, given its result, and no request runs it. The build refuses
  *  a [route] on a worker; this is its check for a route table from any
@@ -168,12 +193,14 @@ for (const [operation, mod] of Object.entries(modules)) {
   }
 }
 
-// A cron is a prefetch and a handle: the server runs it with no
-// request, so there is nothing to route and nobody to render for. The
-// build refuses any other shape; a sidecar handed modules by another
-// road refuses it here, before it serves a request.
+// A cron is a prefetch and a handle, and a worker's operation a worker
+// and a handle: the server runs neither for a request, so there is
+// nothing to route and nobody to render for. The build refuses any
+// other shape; a sidecar handed modules by another road refuses it
+// here, before it serves a request.
 const crons: Record<string, number> = registry.crons ?? {};
 cronModulesCheck(crons, modules, routeTable);
+workerModulesCheck(registry.workerFunctions ?? {}, modules);
 workerRoutesCheck(registry.workerFunctions ?? {}, routeTable);
 
 const _decoder = new TextDecoder();
@@ -653,8 +680,9 @@ const WORKER_OUTCOME_SUCCESS = 0;
 const WORKER_OUTCOME_DEAD = 2;
 
 /// A worker finished, failed or was given up on: run the handler that
-/// completes it. Not a request: no route, no prefetched rows, nobody to
-/// render for. The answer has the layout of a handle_render RESULT.
+/// completes it. Not a request: no route, no prefetched rows, no render
+/// (`workerModulesCheck`). The answer has the layout of a handle_render
+/// RESULT, with no page: the server refuses one.
 function dispatchWorkerCompletion(
   requestId: bigint, context: OperationContext, args: Uint8Array,
 ): Uint8Array {
@@ -710,7 +738,8 @@ function phaseError(phase: string, operation: string, e: any): Error {
   return error;
 }
 
-/// Run `handle` (and `render`, for a request) and build the RESULT.
+/// Run `handle` (and `render`, for a request) and build the RESULT. A
+/// completion's and a cron's carry no page: the server refuses one.
 function handleRender(
   requestId: bigint, opName: string, ctx: any, render: boolean,
   startTime: number, t0: number,
