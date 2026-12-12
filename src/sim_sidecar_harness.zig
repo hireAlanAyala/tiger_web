@@ -26,6 +26,7 @@ const http = @import("framework/http.zig");
 const sse = @import("framework/sse.zig");
 const wal_framework = @import("framework/wal.zig");
 const EntryHeader = wal_framework.EntryHeader;
+const revocations = @import("framework/revocations.zig");
 
 /// The example's tables. A project without Zig code gives the server
 /// no schema: `tiger-web schema apply` creates its tables in the
@@ -1072,9 +1073,30 @@ const SimSidecar = struct {
         return pos;
     }
 
+    /// A session change in a RESULT's bytes, as a sidecar writes it
+    /// (`protocol.SessionByte`): the byte, then the user when the byte
+    /// names one. Returns the bytes written.
+    pub fn session_write(buf: []u8, session: App.SessionAction) usize {
+        const byte: protocol.SessionByte = switch (session) {
+            .none => .none,
+            .sign_in => .sign_in,
+            .sign_out => .sign_out,
+            .revoke => .revoke,
+            .revoke_sign_in => .revoke_sign_in,
+        };
+        buf[0] = @intFromEnum(byte);
+        const user: u128 = switch (session) {
+            .none, .sign_out => return 1,
+            .sign_in, .revoke, .revoke_sign_in => |user| user,
+        };
+        assert(protocol.SessionByte.names_user(byte));
+        std.mem.writeInt(u128, buf[1..][0..protocol.session_user_size], user, .little);
+        return 1 + protocol.session_user_size;
+    }
+
     /// Build handle RESULT data:
-    /// [status_name_len: u16 BE]["ok"][session: 0, 2, or 1 and the
-    /// user: 16 LE][write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
+    /// [status_name_len: u16 BE]["ok"][session: 0 or 2, or 1, 3 or 4
+    /// and the user: 16 LE][write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
     fn build_handle_result(
         buf: []u8,
@@ -1090,21 +1112,7 @@ const SimSidecar = struct {
         pos += 2;
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_name.len], status_name);
         pos += status_name.len;
-        buf[pos] = @intFromEnum(switch (session) {
-            .none => protocol.SessionByte.none,
-            .sign_in => protocol.SessionByte.sign_in,
-            .sign_out => protocol.SessionByte.sign_out,
-        });
-        pos += 1;
-        if (session == .sign_in) {
-            std.mem.writeInt(
-                u128,
-                buf[pos..][0..protocol.session_user_size],
-                session.sign_in,
-                .little,
-            );
-            pos += protocol.session_user_size;
-        }
+        pos += session_write(buf[pos..], session);
         if (write_sql == null) assert(write_sql_second == null);
         const write_count_pos = pos;
         buf[write_count_pos] = 0;
@@ -1610,6 +1618,18 @@ pub const TestHarness = struct {
     /// The header of the log's last entry, read from the file as the
     /// next start would find it: entry after entry, by their lengths.
     pub fn wal_entry_last(h: *TestHarness) !EntryHeader {
+        return (try h.wal_last()).header;
+    }
+
+    /// The revocation the log's last entry records, or null.
+    pub fn wal_revocation_last(h: *TestHarness) !?revocations.Cutoff {
+        return (try h.wal_last()).revocation;
+    }
+
+    fn wal_last(h: *TestHarness) !struct {
+        header: EntryHeader,
+        revocation: ?revocations.Cutoff,
+    } {
         assert(h.wal != null);
         // A test's log holds a few dozen entries of at most `entry_max`
         // bytes; one that holds more than this has gone wrong.
@@ -1619,19 +1639,24 @@ pub const TestHarness = struct {
 
         var header: EntryHeader = undefined;
         var offset: usize = 0;
+        var offset_last: usize = 0;
         var entries: u32 = 0;
         while (offset < bytes.len) : (entries += 1) {
             assert(offset + @sizeOf(EntryHeader) <= bytes.len);
             header = std.mem.bytesToValue(EntryHeader, bytes[offset..][0..@sizeOf(EntryHeader)]);
             assert(header.entry_len >= @sizeOf(EntryHeader));
             assert(header.entry_len <= wal_framework.entry_max);
+            offset_last = offset;
             offset += header.entry_len;
         }
         assert(offset == bytes.len);
         // The root, and an entry after it.
         assert(entries >= 2);
         assert(header.op > 0);
-        return header;
+        return .{
+            .header = header,
+            .revocation = header.revocation(bytes[offset_last..][0..header.entry_len]),
+        };
     }
 
     pub fn server_died(h: *TestHarness) bool {

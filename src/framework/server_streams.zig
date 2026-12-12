@@ -14,6 +14,7 @@
 //! - `sent`: a stream's send ended (`on_stream_sent_fn`).
 //! - `connection_closed`: a connection is free (`on_close_fn`).
 //! - `visitor_end`: a session change committed for a visitor.
+//! - `user_end`: a revoke of a user committed.
 //! - `periodic`: every tick, heartbeats, the streams that have lived
 //!   their time or whose send is overdue, and the refusals held their
 //!   time.
@@ -434,6 +435,26 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             var iterator = server_streams.streams.visitor_streams(visitor);
             while (iterator.next()) |stream| {
                 log.mark.debug("stream: ended by a session change stream={d}", .{stream});
+                server_streams.end(connections, stream, tick);
+            }
+        }
+
+        /// A revoke of `user` committed: every stream whose cookie named
+        /// the user ends, on any browser, and is opened again with the
+        /// cookie, which names nobody now (`decision-sessions.md`). No
+        /// window: a request whose cookie names the user is resolved to
+        /// nobody from the commit on (`resolve_identity`), and a stream's
+        /// identity is resolved when it opens, in the same call.
+        pub fn user_end(
+            server_streams: *ServerStreams,
+            connections: []Connection,
+            user: u128,
+            tick: u32,
+        ) void {
+            assert(user != 0);
+            var iterator = server_streams.streams.user_streams(user);
+            while (iterator.next()) |stream| {
+                log.mark.debug("stream: ended by a revoke stream={d}", .{stream});
                 server_streams.end(connections, stream, tick);
             }
         }

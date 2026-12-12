@@ -198,7 +198,14 @@ request sent before the new cookie arrived) is refused before any
 handler runs and told to retry after 1 s. When the list is full the
 newest change takes the oldest's place, with a warning. **Beyond the
 5 s, a copied cookie still opens a stream**, as it can make any
-request: signing out does not revoke it.
+request: signing out does not revoke it. A revoke does
+(`decision-sessions.md`, "Revocation"): when it commits, every stream
+of that user, whatever its visitor, is ended (`live.user_end`, a scan
+of at most 64; each entry keeps the user it was opened for), and a
+revoked cookie opens none after, since its user is resolved, at the
+revoke's cutoff, in the call that opens the stream. A session that
+expires while its stream is open keeps it until the stream's lifetime
+ends; it is read again then.
 
 **On the wire** (`src/framework/sse.zig`). `Transfer-Encoding:
 chunked`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`; each
@@ -290,7 +297,10 @@ never taken back), so it is asserted instead.
 
 - **A copied cookie after sign-out**, more than 5 s after it, can still
   open a stream, as it can make any request: signing out does not
-  revoke it (`decision-sessions.md`).
+  revoke it (`decision-sessions.md`). A revoke of the user does, and
+  ends the streams already open.
+- **Expiry while open.** A stream opened by a cookie that expires
+  during its lifetime runs to the lifetime's end (at most 12 minutes).
 - **A permission row the page did not read.** A stream is sent again
   only when a table its page read is written. If whether a visitor may
   see the page depends on a row the page's queries do not read,

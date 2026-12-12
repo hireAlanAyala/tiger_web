@@ -111,27 +111,67 @@ export function writeRecord(
 }
 
 /// A handle's session change, as the wire carries it (protocol.zig,
-/// `SessionByte`): none, sign out, or sign in as `user`, the id's 16
-/// bytes little-endian, never zero. Read from what the handle returned
-/// by `sessionRead`.
+/// `SessionByte`): none, sign out, sign in as `user`, revoke `user`
+/// (every cookie of it issued up to now names nobody, on every
+/// browser), or revoke `user` and sign this browser in as it; `user`
+/// the id's 16 bytes little-endian, never zero. Read from what the
+/// handle returned by `sessionRead`.
 export type SessionAnswer =
   | { kind: "none" }
   | { kind: "signOut" }
-  | { kind: "signIn"; user: Uint8Array };
+  | { kind: "signIn"; user: Uint8Array }
+  | { kind: "revoke"; user: Uint8Array }
+  | { kind: "revokeSignIn"; user: Uint8Array };
 
 const sessionNone: SessionAnswer = { kind: "none" };
 const sessionSignOut: SessionAnswer = { kind: "signOut" };
 const sessionIdPattern = /^[0-9a-fA-F]{32}$/;
-const sessionByte = { none: 0, signIn: 1, signOut: 2 } as const;
+const sessionByte = { none: 0, signIn: 1, signOut: 2, revoke: 3, revokeSignIn: 4 } as const;
+const sessionShapes =
+  `{ signIn: id }, { signIn: id, revoke: true }, { revoke: id } or "signOut", ` +
+  `id the user's 32 hex characters, not all zero`;
+
+/// A user id as a handle writes it, 32 hex characters not all zero, in
+/// the wire's 16 bytes little-endian; null for anything else.
+function sessionUser(id: unknown): Uint8Array | null {
+  if (typeof id !== "string" || !sessionIdPattern.test(id) || /^0+$/.test(id)) return null;
+  const user = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) user[i] = parseInt(id.substring((15 - i) * 2, (16 - i) * 2), 16);
+  return user;
+}
+
+/// The change an object `session` names, or null when it is none of
+/// the shapes: exactly `{ signIn }`, `{ signIn, revoke: true }` or
+/// `{ revoke }`.
+function sessionObjectRead(session: object): SessionAnswer | null {
+  const keys = Object.keys(session).sort().join(",");
+  const fields = session as { signIn?: unknown; revoke?: unknown };
+  if (keys === "signIn") {
+    const user = sessionUser(fields.signIn);
+    return user === null ? null : { kind: "signIn", user };
+  }
+  if (keys === "revoke,signIn") {
+    if (fields.revoke !== true) return null;
+    const user = sessionUser(fields.signIn);
+    return user === null ? null : { kind: "revokeSignIn", user };
+  }
+  if (keys === "revoke") {
+    const user = sessionUser(fields.revoke);
+    return user === null ? null : { kind: "revoke", user };
+  }
+  return null;
+}
 
 /// The session change a handle returned beside its status, `session`
-/// of `{ status, session }`: absent, `"signOut"`, or `{ signIn: id }`
-/// with `id` the 32 hex characters of a user id that is not zero.
-/// `browser` is false for a worker's completion and a cron's run, which
-/// have none: any change from them is refused. Throws, failing the
-/// request, for anything else, as the server would refuse the answer
-/// whole. `sessionAction`, the name before sessions, is refused by
-/// name: a handle that still returns it would otherwise sign nobody in.
+/// of `{ status, session }`: absent, `"signOut"`, `{ signIn: id }`,
+/// `{ signIn: id, revoke: true }` or `{ revoke: id }`, with `id` the 32
+/// hex characters of a user id that is not zero. `browser` is false for
+/// a worker's completion and a cron's run, which have none: a change of
+/// a browser's session from them is refused, a plain revoke is not.
+/// Throws, failing the request, for anything else, as the server would
+/// refuse the answer whole. `sessionAction`, the name before sessions,
+/// is refused by name: a handle that still returns it would otherwise
+/// sign nobody in.
 export function sessionRead(
   operation: string, answer: Record<string, unknown>, browser: boolean,
 ): SessionAnswer {
@@ -145,30 +185,23 @@ export function sessionRead(
   let read: SessionAnswer | null = null;
   if (session === "signOut") {
     read = sessionSignOut;
-  } else if (session !== null && typeof session === "object" &&
-    Object.keys(session).length === 1 && Object.hasOwn(session, "signIn")) {
-    const id = (session as { signIn: unknown }).signIn;
-    if (typeof id === "string" && sessionIdPattern.test(id) && !/^0+$/.test(id)) {
-      const user = new Uint8Array(16);
-      for (let i = 0; i < 16; i++) user[i] = parseInt(id.substring((15 - i) * 2, (16 - i) * 2), 16);
-      read = { kind: "signIn", user };
-    }
+  } else if (session !== null && typeof session === "object" && !Array.isArray(session)) {
+    read = sessionObjectRead(session);
   }
   if (read === null) {
     throw new Error(
-      `[handle] .${operation}: session is ${JSON.stringify(session)}; it is ` +
-      `{ signIn: "<the user's id, 32 hex characters, not all zero>" } or "signOut"`);
+      `[handle] .${operation}: session is ${JSON.stringify(session)}; it is ${sessionShapes}`);
   }
-  if (!browser) {
+  if (!browser && read.kind !== "revoke") {
     throw new Error(
       `[handle] .${operation}: a worker's completion or a cron has no browser, ` +
-      `and cannot sign in or out`);
+      `and cannot sign in or out; it can revoke a user: { revoke: id }`);
   }
   return read;
 }
 
 /// Write a handle's answer at `start` in `buf`:
-///   [status_len:2 BE][status][session:1][user:16, sign in only]
+///   [status_len:2 BE][status][session:1][user:16, but for none and sign out]
 ///   [write_count:1][writes...][dispatch_count:1][dispatches...][page]
 /// and return where it ends. Throws, failing the request, when the
 /// page is over what a response carries (`page_max`), or the page or
@@ -187,7 +220,7 @@ export function handleAnswerEncode(
   try {
     pos = writeText16(dv, pos, status, "status");
     dv.setUint8(pos, sessionByte[session.kind]); pos += 1;
-    if (session.kind === "signIn") {
+    if (session.kind !== "none" && session.kind !== "signOut") {
       assert(session.user.length === 16, "a user id is 16 bytes (sessionRead)");
       buf.set(session.user, pos); pos += 16;
     }

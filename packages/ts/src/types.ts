@@ -46,8 +46,18 @@ export type Now = number;
 // `session: "signOut"`. The cookie is written after the handle's
 // writes are committed, so a request that fails changes no session.
 //
+// A session lasts 30 days from its sign-in, and ends sooner when its
+// user is revoked: `session: { revoke: userId }` signs that user out
+// on every browser (every cookie of it issued up to now names nobody),
+// and `session: { signIn: userId, revoke: true }` does that and signs
+// this browser in again. Signing out is this browser's only: a copy of
+// its cookie taken elsewhere stays signed in until it is revoked or
+// its 30 days end. A revoke is a write: from a handle of a read it
+// fails the request.
+//
 // A cron's run and a worker's completion have no browser: both are
-// null there, and returning a session from them fails the operation.
+// null there. They may revoke a user; signing in or out from them
+// fails the operation.
 //
 // A prefetch may pass `msg.visitor` or `msg.user` to a query as it is,
 // as it may `msg.now`, and the server runs the query in the same round

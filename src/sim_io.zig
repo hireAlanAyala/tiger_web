@@ -180,7 +180,7 @@ pub const SimIO = struct {
         sim.send_fault_probability = PRNG.Ratio.zero();
         sim.send_now_fault_probability = PRNG.Ratio.zero();
         sim.recv_whole = false;
-        sim.cookie = .{ .signed = .{ .visitor = 1, .user = 1 } };
+        sim.cookie = .{ .signed = .{ .visitor = 1, .user = 1, .issued_ms = cookie_issued_ms } };
         sim.peer_pid_known = true;
         sim.current_tick = 0;
         for (&sim.pending) |*p| {
@@ -917,6 +917,11 @@ pub const SimIO = struct {
 // --- Helpers used by SimIO methods ---
 
 pub const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";
+
+/// The time the cookies of the tests are stamped with: the simulated
+/// clock's start (`TimeSim`'s epoch), in milliseconds. A cookie of a
+/// signed-in user stamped then is valid for 30 days of simulated time.
+pub const cookie_issued_ms: i64 = 1_700_000_000 * std.time.ms_per_s;
 
 /// Write "Cookie: <name>=<signed_value>\r\n" into buf. Returns bytes written.
 pub fn write_cookie_header(cookie: SimIO.RequestCookie, buf: []u8) usize {

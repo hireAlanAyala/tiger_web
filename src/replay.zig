@@ -21,6 +21,7 @@ const cs = @import("framework/checksum.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const message = @import("project").message;
 const protocol = @import("framework/protocol.zig");
+const revocations = @import("framework/revocations.zig");
 const Storage = @import("app.zig").Storage;
 
 const EntryHeader = wal_mod.EntryHeader;
@@ -294,8 +295,15 @@ fn inspect(args: InspectArgs) void {
             // Read full entry and print SQL writes + dispatches.
             const n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (n == hdr.entry_len) {
-                const body = buf[@sizeOf(EntryHeader)..hdr.entry_len];
+                const entry = buf[0..hdr.entry_len];
+                const body = hdr.body_sections(entry) orelse entry[@sizeOf(EntryHeader)..];
                 print_writes(stdout, body, hdr.write_count);
+                if (hdr.revocation(entry)) |cutoff| {
+                    stdout.print("  revoke user={x:0>32} before_ms={d}\n", .{
+                        cutoff.user,
+                        cutoff.before_ms,
+                    }) catch {};
+                }
                 if (hdr.dispatch_count > 0) {
                     // Skip writes to reach dispatch section.
                     if (Wal.skip_writes_section(body, hdr.write_count)) |dstart| {
@@ -382,26 +390,17 @@ fn replay(args: ReplayArgs) void {
             if (hdr.op > stop) break;
         }
 
-        if (hdr.write_count > 0 and hdr.entry_len > @sizeOf(EntryHeader)) {
+        if (entry_replays(&hdr)) {
             // Read full entry.
             const n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (n != hdr.entry_len) break;
 
-            // Execute writes inside a transaction.
-            storage.begin();
-            const ok = execute_entry_writes(
-                &storage,
-                buf[@sizeOf(EntryHeader)..hdr.entry_len],
-                hdr.write_count,
-            );
-            if (ok) {
-                storage.commit();
+            if (replay_entry(&storage, buf[0..hdr.entry_len])) {
                 entries_replayed += 1;
-                log.debug("op={d} {s} writes={d} — applied", .{
-                    hdr.op, op_name_or_unknown(hdr.operation), hdr.write_count,
+                log.debug("op={d} {s} writes={d} revoke={d} — applied", .{
+                    hdr.op, op_name_or_unknown(hdr.operation), hdr.write_count, hdr.revoke,
                 });
             } else {
-                storage.rollback();
                 stdout.print("warning: op={d} write failed, rolled back\n", .{hdr.op}) catch {};
             }
         }
@@ -410,6 +409,38 @@ fn replay(args: ReplayArgs) void {
     }
 
     stdout.print("replay complete: {d} entries applied\n", .{entries_replayed}) catch {};
+}
+
+/// The entry changes the database when replayed: it has writes, or
+/// revokes a user's sessions.
+pub fn entry_replays(hdr: *const EntryHeader) bool {
+    if (hdr.entry_len <= @sizeOf(EntryHeader)) return false;
+    return hdr.write_count > 0 or hdr.revoke != 0;
+}
+
+/// Replay one whole entry in a transaction of its own, as the server
+/// committed it: its writes, then the revocation it recorded
+/// (`tiger_web_revoked`, pruned from the entry's timestamp as the
+/// server pruned it: `revocations.prune_below_ms`). Rolled back, and
+/// false, when a write fails or the entry is not one a server writes.
+pub fn replay_entry(storage: *Storage, entry: []const u8) bool {
+    const hdr = std.mem.bytesToValue(EntryHeader, entry[0..@sizeOf(EntryHeader)]);
+    assert(hdr.entry_len == entry.len);
+    const body = hdr.body_sections(entry) orelse return false;
+    const revoke: ?revocations.Cutoff = if (hdr.revoke == 0) null else hdr.revocation(entry) orelse
+        return false;
+    if (hdr.timestamp < 0) return false;
+    storage.begin();
+    var ok = execute_entry_writes(storage, body, hdr.write_count);
+    if (ok) {
+        if (revoke) |cutoff| {
+            const prune_ms = revocations.prune_below_ms(hdr.timestamp);
+            ok = prune_ms <= cutoff.before_ms and
+                storage.revoke_write(cutoff.user, cutoff.before_ms, prune_ms);
+        }
+    }
+    if (ok) storage.commit() else storage.rollback();
+    return ok;
 }
 
 /// Execute SQL writes from a WAL entry against storage.
@@ -475,16 +506,10 @@ fn query(args: QueryArgs) void {
             if (hdr.op > stop) break;
         }
 
-        if (hdr.write_count > 0 and hdr.entry_len > @sizeOf(EntryHeader)) {
+        if (entry_replays(&hdr)) {
             const n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (n != hdr.entry_len) break;
-            storage.begin();
-            const writes_slice = buf[@sizeOf(EntryHeader)..hdr.entry_len];
-            if (execute_entry_writes(&storage, writes_slice, hdr.write_count)) {
-                storage.commit();
-            } else {
-                storage.rollback();
-            }
+            _ = replay_entry(&storage, buf[0..hdr.entry_len]);
         }
         offset += hdr.entry_len;
     }

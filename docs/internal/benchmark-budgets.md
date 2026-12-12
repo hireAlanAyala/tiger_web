@@ -69,9 +69,10 @@ warmer. The `max` row uses the actual max across the three.
 
 ### hmac_session_benchmark.zig
 
-Kernel: `framework/auth.zig:verify_cookie` — 97-byte cookie: length
-check, separator decode, hex decode of user_id and HMAC, HMAC-SHA256
-recompute, `timingSafeEql`. Fixed input (no parameter).
+Kernel: `framework/auth.zig:verify_cookie` — 147-byte cookie (visitor,
+user, issue time, MAC): length check, separator decode, hex decode of
+the ids, the stamp and the HMAC, HMAC-SHA256 recompute over 40 bytes,
+`timingSafeEql`. Fixed input (no parameter).
 
 | Run | Duration |
 |---|---|
@@ -81,6 +82,24 @@ recompute, `timingSafeEql`. Fixed input (no parameter).
 | max | 2691 ns |
 | 10× | 26 910 ns |
 | **budget** | **30 000 ns** |
+
+The 130-byte cookie measured 9 516, 9 636, 9 527 and 10 796 ns on
+2026-12-11 (this table's machine has since changed); the 147-byte one
+8 857, 9 228 and 7 046 ns in the same session: no change past the
+noise. The budget stands.
+
+Second kernel, `revocations_check`: `framework/revocations.zig`
+`check` against a full cache (256 cutoffs) for a user with no entry,
+the longest scan a signed-in request makes. Calibrated 2026-12-11:
+
+| Run | Duration |
+|---|---|
+| 1 | 580 ns |
+| 2 | 309 ns |
+| 3 | 243 ns |
+| max | 580 ns |
+| 10× | 5 800 ns |
+| **budget** | **6 000 ns** |
 
 ### wal_parse_benchmark.zig
 

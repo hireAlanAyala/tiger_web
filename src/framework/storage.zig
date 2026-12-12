@@ -27,6 +27,7 @@ const stdx = @import("stdx");
 const constants = @import("constants.zig");
 const proto = @import("protocol.zig");
 const wal = @import("wal.zig");
+const revocations = @import("revocations.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
@@ -59,14 +60,17 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
 
 /// The names the framework keeps for its own tables: every table,
 /// index, trigger and view whose name begins with this, in any case
-/// (SQLite's names are not case-sensitive). Today one table is the
-/// framework's, `tiger_web_log`; the whole prefix is reserved so that
-/// a later one cannot meet a project's table of the same name.
+/// (SQLite's names are not case-sensitive). Today two tables are the
+/// framework's, `tiger_web_log` and `tiger_web_revoked`; the whole
+/// prefix is reserved so that a later one cannot meet a project's table
+/// of the same name.
 ///
-/// What it protects: the log's lineage and marker (`LogIdentity`). A
-/// handler that read the row could act on it, and one that wrote it
-/// would make the next start misread the log against the database
-/// (`wal.zig`, recovery). What SQL naming it gets: the statement is
+/// What it protects: the log's lineage and marker (`LogIdentity`), and
+/// the cutoffs of revoked sessions (`revoke_write`). A handler that
+/// read the log's row could act on it, and one that wrote it would make
+/// the next start misread the log against the database (`wal.zig`,
+/// recovery); one that wrote a cutoff would revoke a user, or bring a
+/// revoked one back, without the framework knowing. What SQL naming it gets: the statement is
 /// not prepared (`authorize`), and fails as any SQL that cannot be run
 /// does: a request's prefetch query or write fails the request with
 /// nothing applied, a worker's query is answered as a failed query, a
@@ -78,7 +82,9 @@ pub const reserved_prefix = proto.table_name_reserved_prefix;
 
 /// Set while the framework prepares or runs one of its own statements
 /// (the log's row: `log_identity_read`, `log_identity_create`,
-/// `log_marker_prepare`, `log_marker_advance`), and only then: every
+/// `log_marker_prepare`, `log_marker_advance`; the revocations:
+/// `revoked_prepare`, `revoke_write`, `revoked_read`, `revoked_load`),
+/// and only then: every
 /// other statement on the connection is a project's, and is held to
 /// `authorize`. SQLite asks the authorizer while it prepares a
 /// statement, and again when it prepares one anew inside a step (after
@@ -807,6 +813,12 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// ever moves forward.
         log_marker_op: u64 = 0,
 
+        /// The revocations' statements (`revoke_write`, `revoked_read`),
+        /// prepared at `init`, when the table is made.
+        revoke_upsert_stmt: *c.sqlite3_stmt = undefined,
+        revoke_prune_stmt: *c.sqlite3_stmt = undefined,
+        revoked_read_stmt: *c.sqlite3_stmt = undefined,
+
         /// Test only: the next `commit` is where the process dies. The
         /// transaction is rolled back, as SQLite does for one that was
         /// open when its process ended, and `test_died` is set: the
@@ -863,6 +875,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 .stmt_cache = .{null} ** stmt_cache_size,
                 .data_version_stmt = data_version_stmt.?,
             };
+            storage.revoked_prepare();
             storage.data_version = storage.data_version_read() orelse
                 @panic("storage: cannot read data_version");
             return storage;
@@ -1178,6 +1191,156 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             return true;
         }
 
+        // =================================================================
+        // The revocations of sessions (`revocations.zig`)
+        // =================================================================
+        //
+        // `tiger_web_revoked`: a row per revoked user, its cutoff in
+        // milliseconds. A cookie of the user issued at or before it
+        // names nobody (`StateMachine.resolve_identity`). Written only
+        // in the transaction of the handle that revoked, with the rows
+        // whose cutoff is past every cookie's lifetime deleted, so the
+        // table holds the revocations of the last
+        // `constants.session_lifetime_ms` before the newest. Made at
+        // `init` in every database the server opens: it is the
+        // framework's, as `tiger_web_log` is.
+
+        const revoked_create_sql =
+            "CREATE TABLE IF NOT EXISTS tiger_web_revoked (" ++
+            "user BLOB PRIMARY KEY NOT NULL, " ++
+            "before_ms INTEGER NOT NULL) WITHOUT ROWID;";
+        const revoke_upsert_sql =
+            "INSERT INTO tiger_web_revoked (user, before_ms) VALUES (?1, ?2) " ++
+            "ON CONFLICT (user) DO UPDATE SET before_ms = max(before_ms, excluded.before_ms);";
+        const revoke_prune_sql = "DELETE FROM tiger_web_revoked WHERE before_ms < ?1;";
+        const revoked_read_sql = "SELECT before_ms FROM tiger_web_revoked WHERE user = ?1;";
+        const revoked_load_sql =
+            "SELECT user, before_ms FROM tiger_web_revoked ORDER BY before_ms DESC LIMIT ?1;";
+
+        fn revoked_prepare(self: *Storage) void {
+            framework_statement_begin();
+            defer framework_statement_end();
+
+            exec(self.db, revoked_create_sql);
+            const statements = [_]struct { sql: [*:0]const u8, stmt: **c.sqlite3_stmt }{
+                .{ .sql = revoke_upsert_sql, .stmt = &self.revoke_upsert_stmt },
+                .{ .sql = revoke_prune_sql, .stmt = &self.revoke_prune_stmt },
+                .{ .sql = revoked_read_sql, .stmt = &self.revoked_read_stmt },
+            };
+            for (statements) |statement| {
+                var stmt: ?*c.sqlite3_stmt = null;
+                const rc = c.sqlite3_prepare_v2(self.db, statement.sql, -1, &stmt, null);
+                if (rc != c.SQLITE_OK) {
+                    @panic("storage: cannot prepare the revocations' statements");
+                }
+                statement.stmt.* = stmt.?;
+            }
+        }
+
+        /// In the transaction of the handle that revokes: `user`'s
+        /// cutoff is at least `before_ms`, and every cutoff older than
+        /// `prune_below_ms` is deleted. False when SQLite refused a
+        /// write (a full disk): the caller rolls back, as for any write
+        /// that fails.
+        pub fn revoke_write(self: *Storage, user: u128, before_ms: i64, prune_below_ms: i64) bool {
+            assert(self.in_transaction());
+            assert(user != 0);
+            assert(before_ms > 0);
+            assert(prune_below_ms <= before_ms);
+
+            framework_statement_begin();
+            defer framework_statement_end();
+
+            const user_bytes = std.mem.toBytes(user);
+            const upsert = self.revoke_upsert_stmt;
+            _ = c.sqlite3_reset(upsert);
+            bind_ok(c.sqlite3_bind_blob(upsert, 1, &user_bytes, 16, null));
+            bind_ok(c.sqlite3_bind_int64(upsert, 2, before_ms));
+            const upsert_rc = c.sqlite3_step(upsert);
+            _ = c.sqlite3_reset(upsert);
+
+            const prune = self.revoke_prune_stmt;
+            _ = c.sqlite3_reset(prune);
+            bind_ok(c.sqlite3_bind_int64(prune, 1, prune_below_ms));
+            const prune_rc = if (upsert_rc == c.SQLITE_DONE) c.sqlite3_step(prune) else upsert_rc;
+            _ = c.sqlite3_reset(prune);
+            if (prune_rc != c.SQLITE_DONE) {
+                log.mark.warn("revoke: write refused: {s}", .{c.sqlite3_errmsg(self.db)});
+                return false;
+            }
+            return true;
+        }
+
+        /// `user`'s cutoff, or null when it has none: one point read,
+        /// for a cookie the cache cannot answer for
+        /// (`Revocations.Check.unknown`), and under `constants.verify`
+        /// for every check. Stops the server when it cannot be read:
+        /// in WAL mode a read waits for no writer, so a failure is a
+        /// database that is no longer the one it opened.
+        pub fn revoked_read(self: *Storage, user: u128) ?i64 {
+            assert(user != 0);
+            framework_statement_begin();
+            defer framework_statement_end();
+
+            const stmt = self.revoked_read_stmt;
+            _ = c.sqlite3_reset(stmt);
+            const user_bytes = std.mem.toBytes(user);
+            bind_ok(c.sqlite3_bind_blob(stmt, 1, &user_bytes, 16, null));
+            const rc = c.sqlite3_step(stmt);
+            const before_ms: ?i64 = switch (rc) {
+                c.SQLITE_ROW => c.sqlite3_column_int64(stmt, 0),
+                c.SQLITE_DONE => null,
+                else => @panic("storage: cannot read tiger_web_revoked"),
+            };
+            // Ends the read transaction the step began, if any.
+            _ = c.sqlite3_reset(stmt);
+            if (before_ms) |value| assert(value > 0);
+            return before_ms;
+        }
+
+        /// The newest cutoffs, newest first, into `out`, and the newest
+        /// of those that did not fit (zero when none): what a server
+        /// starting caches (`Revocations.init`). The table is the
+        /// framework's alone: a row that is not what `revoke_write`
+        /// writes stops the server.
+        pub fn revoked_load(self: *Storage, out: []revocations.Cutoff) struct {
+            count: u32,
+            floor_ms: i64,
+        } {
+            assert(!self.in_transaction());
+            assert(out.len > 0);
+            framework_statement_begin();
+            defer framework_statement_end();
+
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, revoked_load_sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) @panic("storage: cannot read tiger_web_revoked");
+            defer _ = c.sqlite3_finalize(stmt.?);
+
+            bind_ok(c.sqlite3_bind_int64(stmt.?, 1, @intCast(out.len + 1)));
+
+            var count: u32 = 0;
+            var floor_ms: i64 = 0;
+            while (true) {
+                const step = c.sqlite3_step(stmt.?);
+                if (step == c.SQLITE_DONE) break;
+                if (step != c.SQLITE_ROW) @panic("storage: cannot read tiger_web_revoked");
+                const user = column_u128(stmt.?, 0) orelse
+                    @panic("storage: tiger_web_revoked holds a user that is not 16 bytes");
+                const before_ms = c.sqlite3_column_int64(stmt.?, 1);
+                if (user == 0 or before_ms <= 0) {
+                    @panic("storage: tiger_web_revoked holds a row the server does not write");
+                }
+                if (count == out.len) {
+                    floor_ms = before_ms;
+                    break;
+                }
+                out[count] = .{ .user = user, .before_ms = before_ms };
+                count += 1;
+            }
+            return .{ .count = count, .floor_ms = floor_ms };
+        }
+
         fn log_table_exists(self: *Storage) bool {
             framework_statement_begin();
             defer framework_statement_end();
@@ -1246,6 +1409,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 _ = c.sqlite3_finalize(stmt);
                 self.log_marker_stmt = null;
             }
+            _ = c.sqlite3_finalize(self.revoke_upsert_stmt);
+            _ = c.sqlite3_finalize(self.revoke_prune_stmt);
+            _ = c.sqlite3_finalize(self.revoked_read_stmt);
 
             // Closing with a statement still open is refused, and the
             // connection would stay open with its file: every
@@ -3139,8 +3305,57 @@ test "schema: a project with none gets an empty database" {
     var s = try SqliteStorageType(null).init(":memory:");
     defer s.deinit();
 
-    try std.testing.expectEqual(@as(i64, 0), test_count(&s, "SELECT count(*) FROM sqlite_master"));
+    // The one table is the framework's own, of revoked sessions.
+    try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM sqlite_master"));
+    try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM sqlite_master " ++
+        "WHERE name = 'tiger_web_revoked'"));
     try std.testing.expectEqual(@as(i64, 0), test_count(&s, "PRAGMA user_version"));
+}
+
+test "revoked: a cutoff only grows, older ones are pruned, the newest loaded with a floor" {
+    var s = try SqliteStorageType(null).init(":memory:");
+    defer s.deinit();
+
+    try std.testing.expectEqual(@as(?i64, null), s.revoked_read(1));
+
+    s.begin();
+    try std.testing.expect(s.revoke_write(1, 1_000, 0));
+    try std.testing.expect(s.revoke_write(2, 2_000, 0));
+    // A cutoff below the one kept does not lower it.
+    try std.testing.expect(s.revoke_write(1, 500, 0));
+    s.commit();
+    try std.testing.expectEqual(@as(?i64, 1_000), s.revoked_read(1));
+
+    // A write rolled back leaves nothing.
+    s.begin();
+    try std.testing.expect(s.revoke_write(3, 3_000, 0));
+    s.rollback();
+    try std.testing.expectEqual(@as(?i64, null), s.revoked_read(3));
+
+    // Pruning deletes the cutoffs below its bound, not at it.
+    s.begin();
+    try std.testing.expect(s.revoke_write(4, 4_000, 1_000));
+    try std.testing.expect(s.revoke_write(5, 5_000, 1_000));
+    s.commit();
+    try std.testing.expectEqual(@as(?i64, 1_000), s.revoked_read(1));
+    s.begin();
+    try std.testing.expect(s.revoke_write(6, 6_000, 1_001));
+    s.commit();
+    try std.testing.expectEqual(@as(?i64, null), s.revoked_read(1));
+    try std.testing.expectEqual(@as(?i64, 2_000), s.revoked_read(2));
+
+    // Rows 2, 4, 5, 6: the newest two, and the newest of those left
+    // out as the floor.
+    var out: [2]revocations.Cutoff = undefined;
+    const loaded = s.revoked_load(&out);
+    try std.testing.expectEqual(@as(u32, 2), loaded.count);
+    try std.testing.expectEqual(revocations.Cutoff{ .user = 6, .before_ms = 6_000 }, out[0]);
+    try std.testing.expectEqual(revocations.Cutoff{ .user = 5, .before_ms = 5_000 }, out[1]);
+    try std.testing.expectEqual(@as(i64, 4_000), loaded.floor_ms);
+    var out_all: [8]revocations.Cutoff = undefined;
+    const all = s.revoked_load(&out_all);
+    try std.testing.expectEqual(@as(u32, 4), all.count);
+    try std.testing.expectEqual(@as(i64, 0), all.floor_ms);
 }
 
 test "schema: created when fresh, migrated when behind, left alone when current" {

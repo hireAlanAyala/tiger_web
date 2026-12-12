@@ -2523,6 +2523,11 @@ fn skip_balanced(content: []const u8, start: usize, open: u8, close: u8) ?usize 
 ///
 /// A handler writes through `db` and dispatches through `worker`, and
 /// has no other way to do either, so a body that names neither cannot.
+/// A revoke writes too (`tiger_web_revoked`, and a log entry): a body
+/// that names `revoke` (TypeScript's `{ revoke: id }` and
+/// `{ signIn: id, revoke: true }`, Zig's `.revoke`) or `revoke_sign_in`
+/// (Zig's) may revoke. Without this a handle that only revokes is a
+/// read, and the server refuses its revoke.
 /// Naming one counts even when it is only passed to a helper: the
 /// answer errs towards "writes", which costs a transaction and a WAL
 /// entry. The other error would apply writes outside both, and the
@@ -2535,6 +2540,8 @@ pub fn handle_may_write(body: []const u8, line_comment: []const u8) bool {
     while (tokens.next()) |token| {
         const name = body[token.start..token.end];
         if (std.mem.eql(u8, name, "worker")) return true;
+        if (std.mem.eql(u8, name, "revoke")) return true;
+        if (std.mem.eql(u8, name, "revoke_sign_in")) return true;
         if (!std.mem.eql(u8, name, "db")) continue;
         if (token_is_discarded(body, token)) continue;
         return true;

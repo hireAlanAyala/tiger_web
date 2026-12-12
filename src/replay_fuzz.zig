@@ -14,6 +14,7 @@ const wal_mod = @import("framework/wal.zig");
 const wt = @import("wal_testing.zig");
 const Storage = @import("app.zig").Storage;
 const replay = @import("replay.zig");
+const revocations = @import("framework/revocations.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -129,6 +130,48 @@ const Model = struct {
 const Phase1Result = struct {
     entries_written: u64,
     pending_count: usize,
+    revokes: Revokes,
+};
+
+/// The revokes phase 1 logs, and the model of `tiger_web_revoked` they
+/// leave: each user's cutoff (zero for none, or pruned), as a server's
+/// transactions wrote and pruned it (`revocations.prune_below_ms`).
+/// A revoke's entry is stamped six hours after the last, so that rows
+/// fall out of the 30 days and are pruned.
+const Revokes = struct {
+    const users = [_]u128{ 0x51, 0x52, 0x53, 0x54, 0x55, 0x56 };
+    const step_s: i64 = 6 * std.time.s_per_hour;
+
+    count: u64 = 0,
+    cutoff_newest_ms: i64 = 0,
+    table: [users.len]i64 = @splat(0),
+
+    fn next(revokes: *Revokes, prng: *PRNG) struct { cutoff: revocations.Cutoff, timestamp: i64 } {
+        revokes.count += 1;
+        const timestamp: i64 = @intCast(revokes.count * step_s);
+        const user_index = prng.index(&users);
+        // Monotone, as the server's are (`Revocations.cutoff`).
+        const before_ms = @max(timestamp * std.time.ms_per_s, revokes.cutoff_newest_ms) +
+            @as(i64, @intCast(prng.int_inclusive(u64, 999)));
+        revokes.cutoff_newest_ms = before_ms;
+        const prune_ms = revocations.prune_below_ms(timestamp);
+        for (&revokes.table) |*row| {
+            if (row.* != 0 and row.* < prune_ms) row.* = 0;
+        }
+        revokes.table[user_index] = @max(revokes.table[user_index], before_ms);
+        return .{
+            .cutoff = .{ .user = users[user_index], .before_ms = before_ms },
+            .timestamp = timestamp,
+        };
+    }
+
+    /// The table a replay made holds the model, row for row.
+    fn check(revokes: *const Revokes, storage: *Storage) void {
+        for (users, revokes.table) |user, before_ms| {
+            const row = storage.revoked_read(user);
+            if (before_ms == 0) assert(row == null) else assert(row.? == before_ms);
+        }
+    }
 };
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
@@ -159,17 +202,19 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     defer entries_log.deinit();
 
     const phase1 = try phase_1_write_entries(&prng, wal_path, events_max, &entries_log);
-    const phase2 = try phase_2_replay_writes(wal_path);
+    const phase2 = try phase_2_replay_writes(wal_path, &phase1.revokes);
     phase_3_verify_pending_index(wal_path, phase1.pending_count);
 
-    log.info("Replay fuzz done: written={d} replayed={d} pending={d}", .{
+    log.info("Replay fuzz done: written={d} replayed={d} pending={d} revokes={d}", .{
         phase1.entries_written, phase2.entries_replayed, phase1.pending_count,
+        phase1.revokes.count,
     });
     // Generator-coverage gate — at tiny events_max a legit run can
     // produce no entries (every roll lands on .root or !is_mutation).
     if (events_max >= 100) {
         assert(phase1.entries_written > 0);
         assert(phase2.entries_replayed > 0);
+        assert(phase1.revokes.count > 0);
     }
 
     try crash_restart_equivalence(wal_path, &prng, phase2.file_size, entries_log.items, seed);
@@ -203,6 +248,7 @@ fn phase_1_write_entries(
     var scratch: [8192]u8 = undefined;
     var entries_written: u64 = 0;
     var model: Model = .{};
+    var revokes: Revokes = .{};
 
     for (0..events_max) |i| {
         const op = prng.enum_uniform(Operation);
@@ -250,6 +296,18 @@ fn phase_1_write_entries(
             model.add_entry(wal.op - 1, &dispatches);
         } else if (roll >= 90 and model.len > 0) {
             wal.append_dead_dispatch(.fuzz_worker, timestamp, model.remove_random(prng), &scratch);
+        } else if (roll < 10) {
+            const revoke = revokes.next(prng);
+            wt.append_writes_revoke(
+                &wal,
+                &marker,
+                op,
+                revoke.timestamp,
+                writes,
+                1,
+                revoke.cutoff,
+                &scratch,
+            );
         } else {
             wt.append_writes(&wal, &marker, op, timestamp, writes, 1, "", 0, &scratch);
         }
@@ -260,7 +318,11 @@ fn phase_1_write_entries(
     }
     wal.deinit();
 
-    return .{ .entries_written = entries_written, .pending_count = model.len };
+    return .{
+        .entries_written = entries_written,
+        .pending_count = model.len,
+        .revokes = revokes,
+    };
 }
 
 /// Build the deterministic SQL-write payload for a phase-1 entry.
@@ -346,7 +408,7 @@ fn build_dispatch_payload(prng: *PRNG, buf: []u8, name: []const u8) usize {
 /// Phase 2: replay the WAL against a fresh in-memory SQLite. Returns
 /// the file size (used by phase 4 as the truncation upper bound) and
 /// the count of entries successfully replayed.
-fn phase_2_replay_writes(wal_path: [:0]const u8) !Phase2Result {
+fn phase_2_replay_writes(wal_path: [:0]const u8, revokes: *const Revokes) !Phase2Result {
     var storage = try Storage.init(":memory:");
     defer storage.deinit();
 
@@ -385,20 +447,14 @@ fn phase_2_replay_writes(wal_path: [:0]const u8) !Phase2Result {
             hdr.entry_len > wal_mod.entry_max) break;
         if (offset + hdr.entry_len > file_size) break;
 
-        if (hdr.write_count > 0) {
+        if (replay.entry_replays(hdr)) {
             const full_n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (full_n != hdr.entry_len) break;
-            storage.begin();
-            const writes_slice = buf[@sizeOf(wal_mod.EntryHeader)..hdr.entry_len];
-            if (replay.execute_entry_writes(&storage, writes_slice, hdr.write_count)) {
-                storage.commit();
-                entries_replayed += 1;
-            } else {
-                storage.rollback();
-            }
+            if (replay.replay_entry(&storage, buf[0..hdr.entry_len])) entries_replayed += 1;
         }
         offset += hdr.entry_len;
     }
+    revokes.check(&storage);
     return .{ .file_size = file_size, .entries_replayed = entries_replayed };
 }
 

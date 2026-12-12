@@ -146,6 +146,49 @@ comptime {
 /// HMAC-SHA256 key length for cookie signing.
 pub const auth_key_length: u32 = 32;
 
+/// How long a sign-in lasts: a cookie that names a user and was issued
+/// more than this before the time its request is resolved names nobody
+/// (the same visitor, signed out; its cookie is rewritten so).
+/// Absolute: a request does not renew it, since a renewal on use lets
+/// a copied cookie live as long as it is used. Why 30 days: a shop's
+/// customer signs in about once a month at most, and a month is the
+/// longest a stolen copy is good for even when no one revokes it. It
+/// also bounds the revocations kept (`tiger_web_revoked`): a cutoff
+/// older than this can refuse no cookie that has not expired, and is
+/// deleted. Who checks: `StateMachine.resolve_identity`.
+pub const session_lifetime_ms: i64 = 30 * std.time.ms_per_day;
+
+/// How far after a request's time a cookie's issue time may be and
+/// still name its user. The server stamps a cookie with its own clock,
+/// so a later stamp means its clock stepped back since (or the key
+/// signed for someone else's clock). Accepting it would make the
+/// session last past `session_lifetime_ms` by the step; a stamp past
+/// this is refused as an expired one is (the visitor kept, signed
+/// out). Why 60 s: a clock kept by NTP slews or steps by far less, and
+/// a step of more than a minute is rare enough that signing those
+/// browsers out is the safe answer. Who checks:
+/// `StateMachine.resolve_identity`.
+pub const session_issued_ahead_max_ms: i64 = 60 * std.time.ms_per_s;
+
+/// The revocations kept in memory (`revocations.zig`): the cutoffs of
+/// this many users, the newest, and below them a floor, the newest
+/// cutoff that was dropped. A signed-in cookie issued after the floor
+/// whose user has none of them is valid with no read of the database;
+/// one issued at or before the floor costs one point read. What it
+/// bounds: memory (32 bytes each, 8 KiB) and the scan of a signed-in
+/// request's resolution. Why 256: revocations are rare (a password
+/// changed, a device signed out, an account closed), so the floor
+/// trails the newest by weeks for most shops, and a scan of 256 users
+/// costs far less than the cookie's HMAC (measured in
+/// `hmac_session_benchmark.zig`). Who checks: `Revocations.committed`.
+pub const revocations_cache_max: u32 = 256;
+
+comptime {
+    assert(session_lifetime_ms == 2_592_000_000);
+    assert(session_issued_ahead_max_ms < session_lifetime_ms);
+    assert(revocations_cache_max > 0);
+}
+
 // ---------------------------------------------------------------------------
 // Timing — tick intervals.
 // ---------------------------------------------------------------------------

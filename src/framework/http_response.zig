@@ -25,8 +25,8 @@ pub const Response = struct {
 /// buffer's page; 28 for the 10 of any u32) +
 /// "Cache-Control: no-cache\r\n" (25) +
 /// "Connection: keep-alive\r\n" (24) +
-/// "Set-Cookie: tiger_id=...;...\r\n" (`auth.set_cookie_header_max`, 203) +
-/// "\r\n" (2) = 339 at most (a Content-Length of 10 digits). Round up
+/// "Set-Cookie: tiger_id=...;...\r\n" (`auth.set_cookie_header_max`, 220) +
+/// "\r\n" (2) = 356 at most (a Content-Length of 10 digits). Round up
 /// for safety; checked below.
 pub const header_reserve: u32 = 384;
 
@@ -39,7 +39,7 @@ comptime {
         "Content-Length: ".len + 10 + "\r\nConnection: keep-alive\r\n".len +
         "Cache-Control: no-cache\r\n".len +
         auth.set_cookie_header_max + "\r\n".len;
-    assert(headers_max == 339);
+    assert(headers_max == 356);
     assert(headers_max <= header_reserve);
 }
 
@@ -293,10 +293,13 @@ pub const CookieHeader = struct {
 };
 
 /// The Set-Cookie header a response carries: the request's identity
-/// with the handle's session change applied, signed. Zero-length when
-/// the cookie the browser sent stays right: a visitor it already had,
-/// and no session change. A new visitor gets one whatever the handle
-/// answered. Signing out keeps the visitor and writes the user id zero.
+/// with the handle's session change applied, signed, stamped with
+/// `identity.issued_ms`. Zero-length when the cookie the browser sent
+/// stays right: a visitor it already had, a session still valid, and no
+/// change to this browser's session (a plain revoke changes none). A
+/// new visitor, and one whose session was over (`user_ended`), get one
+/// whatever the handle answered. Signing out keeps the visitor and
+/// writes the user id zero.
 ///
 /// Called only for an answer whose session change took effect: after
 /// the commit (a handler's page, or the page for writes saved and not
@@ -307,20 +310,18 @@ pub fn format_cookie_header(
     secret_key: *const [auth.key_length]u8,
 ) CookieHeader {
     assert(identity.visitor != 0);
-    if (identity.is_new_visitor) assert(identity.user == 0);
+    assert(identity.issued_ms > 0);
+    if (identity.cookie_stale()) assert(identity.user == 0);
     var result = CookieHeader{ .buf = undefined, .len = 0 };
 
-    const user: u128 = switch (session) {
-        .none => identity.user,
-        .sign_in => |user_signed_in| user_signed_in,
-        .sign_out => 0,
-    };
-    if (session == .sign_in) assert(user != 0);
-    if (session == .none and !identity.is_new_visitor) return result;
+    const changes = session.changes_browser();
+    if (!changes and !identity.cookie_stale()) return result;
+    const user: u128 = if (changes) session.user_after() else identity.user;
+    if (session == .sign_in or session == .revoke_sign_in) assert(user != 0);
 
     const hdr = auth.format_set_cookie_header(
         &result.buf,
-        .{ .visitor = identity.visitor, .user = user },
+        .{ .visitor = identity.visitor, .user = user, .issued_ms = identity.issued_ms },
         secret_key,
     );
     assert(hdr.len == auth.set_cookie_header_max);

@@ -1673,9 +1673,9 @@ test "handle_may_write: a body that names neither db nor worker is a read" {
     // Only in a comment, only in a string, only as part of a longer name.
     try std.testing.expect(!test_handle_may_write(
         \\function handle(ctx) {
-        \\  // db.execute("DELETE FROM items") was here; worker too
-        \\  const dbname = "db"; const coworker = `worker`;
-        \\  return dbname + coworker;
+        \\  // db.execute("DELETE FROM items") was here; worker too; revoke
+        \\  const dbname = "db"; const coworker = `worker`; const revoked = "revoke";
+        \\  return dbname + coworker + revoked;
         \\}
     , "//"));
 }
@@ -1695,6 +1695,20 @@ test "handle_may_write: naming db or worker is a write" {
     // Dispatch only, no SQL.
     try std.testing.expect(test_handle_may_write(
         "function handle(ctx, db, worker) { worker.send_email(ctx.id, {}); return \"ok\"; }",
+        "//",
+    ));
+    // A revoke, and no SQL: it writes the framework's table.
+    try std.testing.expect(test_handle_may_write(
+        "function handle(ctx) { return { status: \"ok\", session: { revoke: ctx.user } }; }",
+        "//",
+    ));
+    try std.testing.expect(test_handle_may_write(
+        "function handle(ctx) { return { session: { signIn: ctx.user, revoke: true } }; }",
+        "//",
+    ));
+    try std.testing.expect(test_handle_may_write(
+        "pub fn handle(ctx: Context, db: anytype) R { _ = db; " ++
+            "return .{ .session = .{ .revoke_sign_in = ctx.user } }; }",
         "//",
     ));
     // An assignment that is not a discard.

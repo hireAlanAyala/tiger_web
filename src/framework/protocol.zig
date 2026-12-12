@@ -494,7 +494,10 @@ pub const CallTag = enum(u8) {
 /// bytes in all), and a handle answer's session byte (0 none, 1 sign
 /// in, 2 sign out) is followed by the user id when it signs in
 /// (`SessionByte`). Any other session byte is a violation.
-pub const protocol_version: u16 = 11;
+/// Version 12 is revocation: session bytes 3 (revoke a user) and 4
+/// (revoke a user and sign this browser in as that user), each
+/// followed by the user id.
+pub const protocol_version: u16 = 12;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
@@ -1813,22 +1816,44 @@ comptime {
 }
 
 /// A handle answer's session part, right after its status: one byte,
-/// then, for `sign_in` only, the user id to sign in as, 16 bytes
-/// little-endian as every id of a frame (`session_user_size`). The id is
-/// never zero. A worker's completion and a cron's run have no browser
-/// and answer `none`. Anything else is a violation: the answer is
+/// then, for every byte but `none` and `sign_out`, the user id it
+/// names, 16 bytes little-endian as every id of a frame
+/// (`session_user_size`). The id is never zero.
+///
+/// - `sign_in`: this browser is signed in as the user.
+/// - `sign_out`: this browser is signed out.
+/// - `revoke`: every cookie of the user issued up to now stops naming
+///   it, on every browser; this one is not changed
+///   (`docs/internal/decision-sessions.md`).
+/// - `revoke_sign_in`: `revoke`, then this browser is signed in as the
+///   user, with a cookie issued after the cutoff.
+///
+/// A worker's completion and a cron's run have no browser: they may
+/// answer `none` or `revoke`, nothing else. A revoke writes, so only a
+/// mutation answers one. Anything else is refused: the answer is
 /// refused whole (`sidecar_answer.zig`), and the SDK refuses the same
 /// at the handle that returned it (`answer.ts`).
 pub const SessionByte = enum(u8) {
     none = 0,
     sign_in = 1,
     sign_out = 2,
+    revoke = 3,
+    revoke_sign_in = 4,
+
+    /// The byte is followed by a user id.
+    pub fn names_user(byte: SessionByte) bool {
+        return switch (byte) {
+            .none, .sign_out => false,
+            .sign_in, .revoke, .revoke_sign_in => true,
+        };
+    }
 };
 
 pub const session_user_size = 16;
 
 // Handle RESULT payload layout:
-//   [status_len: u16 BE][status_str][session: u8][user: 16, sign in only]
+//   [status_len: u16 BE][status_str][session: u8]
+//   [user: 16 LE, when the session byte names one (`names_user`)]
 //   [write_count: u8][writes...]
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.

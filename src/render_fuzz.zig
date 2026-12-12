@@ -198,15 +198,17 @@ fn iteration(
     // names the visitor and the user the session change leaves.
     const cookie_prefix = "\r\nSet-Cookie: " ++ auth.cookie_name ++ "=";
     const cookie_at = std.mem.indexOf(u8, wire, cookie_prefix);
-    const wanted_cookie = input.identity.is_new_visitor or input.session != .none;
+    // A plain revoke changes no cookie of this browser.
+    const wanted_cookie = input.identity.cookie_stale() or input.session.changes_browser();
     if (wanted_cookie) {
         const value_start = cookie_at.? + cookie_prefix.len;
         const value = wire[value_start..][0..auth.cookie_value_max];
         const cookie = auth.verify_cookie(value, key).?;
         assert(cookie.visitor == input.identity.visitor);
+        assert(cookie.issued_ms == input.identity.issued_ms);
         assert(cookie.user == switch (input.session) {
-            .none => input.identity.user,
-            .sign_in => |user| user,
+            .none, .revoke => input.identity.user,
+            .sign_in, .revoke_sign_in => |user| user,
             .sign_out => 0,
         });
         counters.with_cookie += 1;
@@ -345,16 +347,23 @@ fn random_session(prng: *PRNG) message.SessionAction {
         // asserts it): the low bit forced.
         .sign_in => .{ .sign_in = prng.int(u128) | 1 },
         .sign_out => .sign_out,
+        .revoke => .{ .revoke = prng.int(u128) | 1 },
+        .revoke_sign_in => .{ .revoke_sign_in = prng.int(u128) | 1 },
     };
 }
 
-/// A visitor is never zero; a new visitor has nobody signed in.
+/// A visitor is never zero; a new visitor, or one whose session was
+/// over, has nobody signed in. Stamped at any time a cookie can carry.
 fn random_identity(prng: *PRNG) message.Identity {
     const is_new_visitor = prng.boolean();
+    const user_ended = !is_new_visitor and prng.boolean();
+    const anonymous = is_new_visitor or user_ended or prng.boolean();
     return .{
         .visitor = prng.int(u128) | 1,
-        .user = if (is_new_visitor or prng.boolean()) 0 else prng.int(u128) | 1,
+        .user = if (anonymous) 0 else prng.int(u128) | 1,
         .is_new_visitor = is_new_visitor,
+        .user_ended = user_ended,
+        .issued_ms = @intCast(prng.range_inclusive(u64, 1, std.math.maxInt(i64))),
     };
 }
 

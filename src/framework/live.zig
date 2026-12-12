@@ -112,6 +112,9 @@ pub fn StreamsType(comptime operations_count: u16) type {
             state: State,
             /// Who opened it: the visitor of its cookie. Never zero.
             visitor: u128,
+            /// The user its cookie named when it opened; zero for nobody.
+            /// A revoke of the user ends it (`user_streams`).
+            user: u128,
             /// The operation its route names: a live one.
             operation: u16,
             /// The tables its last render read, of those that ended with a
@@ -213,21 +216,25 @@ pub fn StreamsType(comptime operations_count: u16) type {
             closed,
         };
 
-        /// A visitor's open streams, in place order. Closing the one just
-        /// named while iterating is allowed.
+        /// A visitor's open streams, or a user's, in place order: one of
+        /// `visitor` and `user` is zero, and the other names whose.
+        /// Closing the one just named while iterating is allowed.
         pub const VisitorStreams = struct {
             streams: *const Streams,
             visitor: u128,
+            user: u128,
             index: u8,
 
             pub fn next(iterator: *VisitorStreams) ?u8 {
                 assert(iterator.index <= streams_max);
+                assert((iterator.visitor == 0) != (iterator.user == 0));
                 while (iterator.index < streams_max) {
                     const stream = iterator.index;
                     iterator.index += 1;
                     const entry = &iterator.streams.entries[stream];
                     if (entry.state != .open) continue;
-                    if (entry.visitor == iterator.visitor) return stream;
+                    if (iterator.visitor != 0 and entry.visitor == iterator.visitor) return stream;
+                    if (iterator.user != 0 and entry.user == iterator.user) return stream;
                 }
                 return null;
             }
@@ -236,6 +243,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
         pub const entry_free: Entry = .{
             .state = .free,
             .visitor = 0,
+            .user = 0,
             .operation = 0,
             .reads = 0,
             .counter = 0,
@@ -353,6 +361,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     streams.entries[stream] = entry_free;
                     streams.entries[stream].state = .open;
                     streams.entries[stream].visitor = visitor;
+                    streams.entries[stream].user = user;
                     streams.entries[stream].operation = operation;
                     streams.entries[stream].life_ticks =
                         spread(constants.live_lifetime_ticks, random);
@@ -681,7 +690,14 @@ pub fn StreamsType(comptime operations_count: u16) type {
         /// ends them all.
         pub fn visitor_streams(streams: *const Streams, visitor: u128) VisitorStreams {
             assert(visitor != 0);
-            return .{ .streams = streams, .visitor = visitor, .index = 0 };
+            return .{ .streams = streams, .visitor = visitor, .user = 0, .index = 0 };
+        }
+
+        /// The open streams whose cookie named `user`, on any browser: a
+        /// revoke of the user committed (`decision-sessions.md`).
+        pub fn user_streams(streams: *const Streams, user: u128) VisitorStreams {
+            assert(user != 0);
+            return .{ .streams = streams, .visitor = 0, .user = user, .index = 0 };
         }
 
         /// The ticks left of `operation`'s pause: zero when it is not

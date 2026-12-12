@@ -306,8 +306,17 @@ fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
     const dispatch = dispatch_section();
     const op = env.wal.op;
     switch (kind) {
-        .plain => env.wal.prepare_writes(.fuzz_write, 1, "", 0, "", 0, &env.scratch),
-        .dispatch => env.wal.prepare_writes(.fuzz_write, 1, "", 0, &dispatch, 1, &env.scratch),
+        .plain => env.wal.prepare_writes(.fuzz_write, 1, "", 0, "", 0, null, &env.scratch),
+        .dispatch => env.wal.prepare_writes(
+            .fuzz_write,
+            1,
+            "",
+            0,
+            &dispatch,
+            1,
+            null,
+            &env.scratch,
+        ),
         .completion => env.wal.prepare_completion(
             .fuzz_worker,
             1,
@@ -316,6 +325,7 @@ fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
             "",
             0,
             .{ .op = completes, .index = 0 },
+            null,
             &env.scratch,
         ),
         .dead => unreachable,

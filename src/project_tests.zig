@@ -1408,28 +1408,10 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try std.testing.expectEqualStrings("0" ** 32, cookie_user(visitor_cookie));
 
     // A code is asked for and given; the cookie is sent back each time.
-    const email = "buyer@example.com";
-    const requested = try dev.request_with_cookie(
-        .POST,
-        "/login/request",
-        "{\"email\":\"" ++ email ++ "\"}",
-        visitor_cookie,
-    );
-    try requested.response.expect_ok();
-    try std.testing.expectEqual(@as(?[]const u8, null), requested.set_cookie);
-    const code = try login_code_read(shell, project, email);
-    const verified = try dev.request_with_cookie(
-        .POST,
-        "/login/verify",
-        try shell.fmt("{{\"email\":\"{s}\",\"code\":\"{s}\"}}", .{ email, &code }),
-        visitor_cookie,
-    );
-    try verified.response.expect_ok();
-    try std.testing.expect(std.mem.indexOf(u8, verified.response.body, "Verified") != null);
     // Signed in: the same visitor, and the user made for it, whose id
     // is the visitor's (`verify_login_code.ts`).
-    const user_cookie = verified.set_cookie orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(visitor, cookie_visitor(user_cookie));
+    const email = "buyer@example.com";
+    const user_cookie = try login(&dev, shell, project, email, visitor_cookie);
     try std.testing.expectEqualStrings(visitor, cookie_user(user_cookie));
 
     // A later request is the user's: its prefetch reads the account by
@@ -1451,6 +1433,76 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try std.testing.expectEqualStrings("0" ** 32, cookie_user(out_cookie));
     const after = try dev.request_with_cookie(.GET, "/login", null, out_cookie);
     try std.testing.expect(std.mem.indexOf(u8, after.response.body, "<div>Login</div>") != null);
+}
+
+test "example shop: signed in on two browsers, one signs out the other and stays" {
+    // `logout_everywhere.ts` answers `{ signIn: user, revoke: true }`:
+    // every cookie of the user issued before is ended; this browser's
+    // new one is not.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold_example(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    const email = "two@example.com";
+    var user_cookies: [2][]const u8 = undefined;
+    for (&user_cookies) |*user_cookie| {
+        const first = try dev.request_with_cookie(.GET, "/login", null, null);
+        try first.response.expect_ok();
+        const visitor_cookie = first.set_cookie orelse return error.TestUnexpectedResult;
+        user_cookie.* = try login(&dev, shell, project, email, visitor_cookie);
+    }
+    // One user, two browsers.
+    const user = cookie_user(user_cookies[0]);
+    try std.testing.expectEqualStrings(user, cookie_user(user_cookies[1]));
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        cookie_visitor(user_cookies[0]),
+        cookie_visitor(user_cookies[1]),
+    ));
+    const signed_in = try shell.fmt("<div data-user=\"{s}\">Signed in as {s}</div>", .{
+        user, email,
+    });
+    for (user_cookies) |user_cookie| {
+        const page = try dev.request_with_cookie(.GET, "/login", null, user_cookie);
+        try std.testing.expect(std.mem.indexOf(u8, page.response.body, signed_in) != null);
+    }
+
+    // The second browser signs out everywhere else, and stays signed in
+    // with a new cookie.
+    const everywhere = try dev.request_with_cookie(
+        .POST,
+        "/logout/everywhere",
+        null,
+        user_cookies[1],
+    );
+    try everywhere.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, everywhere.response.body, "every other") != null);
+    const kept = everywhere.set_cookie orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(cookie_visitor(user_cookies[1]), cookie_visitor(kept));
+    try std.testing.expectEqualStrings(user, cookie_user(kept));
+    const page_kept = try dev.request_with_cookie(.GET, "/login", null, kept);
+    try std.testing.expect(std.mem.indexOf(u8, page_kept.response.body, signed_in) != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), page_kept.set_cookie);
+
+    // The first browser, and the second's old cookie, name nobody now:
+    // the same visitor, its cookie rewritten so.
+    for (user_cookies) |ended_cookie| {
+        const page = try dev.request_with_cookie(.GET, "/login", null, ended_cookie);
+        try page.response.expect_ok();
+        try std.testing.expect(std.mem.indexOf(u8, page.response.body, "<div>Login</div>") != null);
+        const rewritten = page.set_cookie orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(cookie_visitor(ended_cookie), cookie_visitor(rewritten));
+        try std.testing.expectEqualStrings("0" ** 32, cookie_user(rewritten));
+    }
 }
 
 test "example shop: an open order page is sent again when its order is written" {
@@ -1838,16 +1890,50 @@ const stream_retry_first_max_ms = 6_000;
 /// The first line of a page's event (`src/framework/sse.zig`).
 const patch_event_head = "event: datastar-patch-elements\n";
 
-/// A `tiger_id` cookie's value: `<visitor>.<user>.<signature>`, each
-/// id 32 hex digits.
+/// A `tiger_id` cookie's value: `<visitor>.<user>.<issued>.<signature>`,
+/// each id 32 hex digits, the stamp 16 (`auth.zig`).
+const cookie_value_len = 32 + 1 + 32 + 1 + 16 + 1 + 64;
+
 fn cookie_visitor(value: []const u8) []const u8 {
-    assert(value.len == 32 + 1 + 32 + 1 + 64);
+    assert(value.len == cookie_value_len);
     return value[0..32];
 }
 
 fn cookie_user(value: []const u8) []const u8 {
-    assert(value.len == 32 + 1 + 32 + 1 + 64);
+    assert(value.len == cookie_value_len);
     return value[33..65];
+}
+
+/// The browser whose cookie is `visitor_cookie` signs in as `email`
+/// with a code (`request_login_code.ts`, `verify_login_code.ts`): the
+/// cookie that names it signed in.
+fn login(
+    dev: *const ProjectServer,
+    shell: *Shell,
+    project: []const u8,
+    email: []const u8,
+    visitor_cookie: []const u8,
+) ![]const u8 {
+    const requested = try dev.request_with_cookie(
+        .POST,
+        "/login/request",
+        try shell.fmt("{{\"email\":\"{s}\"}}", .{email}),
+        visitor_cookie,
+    );
+    try requested.response.expect_ok();
+    try std.testing.expectEqual(@as(?[]const u8, null), requested.set_cookie);
+    const code = try login_code_read(shell, project, email);
+    const verified = try dev.request_with_cookie(
+        .POST,
+        "/login/verify",
+        try shell.fmt("{{\"email\":\"{s}\",\"code\":\"{s}\"}}", .{ email, &code }),
+        visitor_cookie,
+    );
+    try verified.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, verified.response.body, "Verified") != null);
+    const user_cookie = verified.set_cookie orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(cookie_visitor(visitor_cookie), cookie_visitor(user_cookie));
+    return user_cookie;
 }
 
 /// The last login code the log records for `email`: the write of

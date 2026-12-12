@@ -42,11 +42,15 @@
 //!   [u8 entry_flags]      0=normal, 1=completion, 2=dead_dispatch
 //!   [u8 completes_index]  with completes_op: which of that entry's dispatches
 //!   [u8 version]          `format_version`, in every entry
-//!   [13 bytes reserved]   zero
+//!   [u8 revoke]           1: the body ends with a revocation; else 0
+//!   [12 bytes reserved]   zero
 //!
-//! Body: variable-size, two sections in order.
+//! Body: variable-size, sections in order.
 //!   [writes...]           write_count × { u16 sql_len, sql, u8 param_count, params }
 //!   [dispatches...]       dispatch_count × { u8 name_len, name, u16 args_len, args }
+//!   [revocation]          with `revoke`: { u128 user LE, i64 before_ms LE }
+//!                         (`revocations.record_size`, 24): the cutoff the
+//!                         handle's transaction wrote to `tiger_web_revoked`
 //!
 //! Design decisions:
 //!
@@ -98,6 +102,7 @@ const cs = @import("checksum.zig");
 const pd = @import("pending_dispatch.zig");
 const protocol = @import("protocol.zig");
 const constants = @import("constants.zig");
+const revocations = @import("revocations.zig");
 
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.wal));
@@ -117,6 +122,9 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// server's parser requires, makes 15: the bound has 15 to spare. They
 /// are not subtracted: one bound for the frame and the entry body is
 /// simpler to check than a figure that follows the RESULT's layout.
+/// A revocation's record (24 bytes) is logged for a RESULT whose
+/// session byte names a user (16 bytes, not logged as such): such a
+/// RESULT has 31 bytes not logged, so its body fits the bound too.
 /// A worker's completion is a RESULT of the same layout. A
 /// dead-dispatch entry has no body, the root entry 16 bytes.
 ///
@@ -149,8 +157,9 @@ pub const EntryFlags = enum(u8) {
 /// The layout of an entry: this header and the two body sections. It
 /// changes whenever a byte of either means something else. Version 1
 /// was the first to be numbered: the 80-byte header with a two-byte
-/// operation. Version 2: the root entry carries the lineage.
-pub const format_version: u8 = 2;
+/// operation. Version 2: the root entry carries the lineage. Version 3:
+/// the `revoke` byte and the revocation that ends a body.
+pub const format_version: u8 = 3;
 
 /// What the database says about this log (`storage.zig`,
 /// `LogIdentity`), given to `init`.
@@ -250,16 +259,21 @@ pub const EntryHeader = extern struct {
     /// another version's layout does not begin with this version's
     /// root and is refused whole (`error.NotALog`), not misread.
     version: u8 = format_version, // 1 byte, @66
+    /// 1: the handle revoked a user's sessions, and the body ends with
+    /// the revocation (`revocations.record_size`); 0 otherwise. Only a
+    /// normal or completion entry has one. Read from disk as a number.
+    revoke: u8 = 0, // 1 byte, @67
     /// Zero. Room for the header to grow without moving a field.
-    reserved: [13]u8 = [_]u8{0} ** 13, // 13 bytes, @67
+    reserved: [12]u8 = [_]u8{0} ** 12, // 12 bytes, @68
 
     comptime {
-        // Fields: 16+16+8+8+8+4+2+1+1+1+1+1+13 = 80 bytes, no tail padding.
+        // Fields: 16+16+8+8+8+4+2+1+1+1+1+1+1+12 = 80 bytes, no tail padding.
         assert(@sizeOf(EntryHeader) == 80);
         assert(@offsetOf(EntryHeader, "operation") == 60);
         assert(@offsetOf(EntryHeader, "completes_index") == 65);
         assert(@offsetOf(EntryHeader, "version") == 66);
-        assert(@offsetOf(EntryHeader, "reserved") == 67);
+        assert(@offsetOf(EntryHeader, "revoke") == 67);
+        assert(@offsetOf(EntryHeader, "reserved") == 68);
         assert(stdx.no_padding(EntryHeader));
     }
 
@@ -277,6 +291,34 @@ pub const EntryHeader = extern struct {
         return @intFromEnum(self.entry_flags) == @intFromEnum(EntryFlags.completion);
     }
 
+    /// The body's writes and dispatches: the body without the
+    /// revocation that ends it. Null when the entry, read from disk,
+    /// says it has one and is too short for it, or has a `revoke` byte
+    /// that is neither 0 nor 1.
+    pub fn body_sections(self: *const EntryHeader, full_entry: []const u8) ?[]const u8 {
+        assert(full_entry.len == self.entry_len);
+        assert(self.entry_len >= @sizeOf(EntryHeader));
+        const body = full_entry[@sizeOf(EntryHeader)..];
+        return switch (self.revoke) {
+            0 => body,
+            1 => if (body.len < revocations.record_size)
+                null
+            else
+                body[0 .. body.len - revocations.record_size],
+            else => null,
+        };
+    }
+
+    /// The revocation the entry's transaction wrote, or null when it
+    /// has none or the record is not one (`revocations.record_read`).
+    pub fn revocation(self: *const EntryHeader, full_entry: []const u8) ?revocations.Cutoff {
+        assert(full_entry.len == self.entry_len);
+        if (self.revoke != 1) return null;
+        if (full_entry.len < @sizeOf(EntryHeader) + revocations.record_size) return null;
+        const record = full_entry[full_entry.len - revocations.record_size ..];
+        return revocations.record_read(record[0..revocations.record_size]);
+    }
+
     pub fn valid_checksum(self: *const EntryHeader, full_entry: []const u8) bool {
         assert(full_entry.len >= @sizeOf(EntryHeader));
         assert(full_entry.len == self.entry_len);
@@ -292,6 +334,21 @@ pub fn WalType(comptime Operation: type) type {
         // An entry stores the operation's number in a field of this
         // width; a narrower enum would be stored as if it were this.
         assert(@typeInfo(Operation).@"enum".tag_type == protocol.OperationValue);
+    }
+    comptime {
+        // A revoke's record is logged after the RESULT's writes and
+        // dispatches (`body_max`): the RESULT's bytes that are not
+        // logged pay for it. Tag, request id, flag, status length,
+        // session byte, write count and dispatch count
+        // (`result_prefix_size`, `handle_result_min_size`), and the user
+        // the session byte names, which the record holds again. Here,
+        // in the type, and not at the top of the file: a file that
+        // takes `EntryHeader` alone (`project_tests.zig`) is compiled
+        // without the build's options, which `revocations.zig` reaches.
+        const result_unlogged = protocol.result_prefix_size + protocol.handle_result_min_size +
+            protocol.session_user_size;
+        assert(result_unlogged == 31);
+        assert(result_unlogged >= revocations.record_size);
     }
     return struct {
         const Wal = @This();
@@ -1126,7 +1183,7 @@ pub fn WalType(comptime Operation: type) type {
                 return;
             }
             // Skip past the writes section to reach dispatches.
-            const body = entry_data[@sizeOf(EntryHeader)..hdr.entry_len];
+            const body = hdr.body_sections(entry_data[0..hdr.entry_len]) orelse return;
             var pos = skip_writes_section(body, hdr.write_count) orelse return;
             for (0..hdr.dispatch_count) |index| {
                 const parsed = pd.parse_one_dispatch(body, &pos) orelse break;
@@ -1201,13 +1258,16 @@ pub fn WalType(comptime Operation: type) type {
             write_count: u8,
             dispatches_data: []const u8,
             dispatch_count: u8,
+            revoke: ?revocations.Cutoff,
             buf: []u8,
         ) void {
             assert(operation.is_mutation());
             assert(wal.op > 0);
             assert(dispatch_count <= constants.dispatches_per_handle_max);
-            // Buffer must hold the full entry — header plus both body sections.
-            assert(buf.len >= @sizeOf(EntryHeader) + writes_data.len + dispatches_data.len);
+            // Buffer must hold the full entry — header plus the body's sections.
+            const record_len: usize = if (revoke == null) 0 else revocations.record_size;
+            assert(buf.len >= @sizeOf(EntryHeader) + writes_data.len + dispatches_data.len +
+                record_len);
             var hdr = EntryHeader{
                 .entry_len = undefined, // set by entry_prepare
                 .checksum = 0,
@@ -1220,7 +1280,7 @@ pub fn WalType(comptime Operation: type) type {
                 .dispatch_count = dispatch_count,
                 .entry_flags = .normal,
             };
-            wal.entry_prepare(&hdr, writes_data, dispatches_data, buf);
+            wal.entry_prepare(&hdr, writes_data, dispatches_data, revoke, buf);
         }
 
         /// Assemble a completion entry: a worker's completion handler
@@ -1235,6 +1295,7 @@ pub fn WalType(comptime Operation: type) type {
             dispatches_data: []const u8,
             dispatch_count: u8,
             completes: pd.DispatchId,
+            revoke: ?revocations.Cutoff,
             buf: []u8,
         ) void {
             assert(operation.is_mutation());
@@ -1254,7 +1315,7 @@ pub fn WalType(comptime Operation: type) type {
                 .dispatch_count = dispatch_count,
                 .entry_flags = .completion,
             };
-            wal.entry_prepare(&hdr, writes_data, dispatches_data, buf);
+            wal.entry_prepare(&hdr, writes_data, dispatches_data, revoke, buf);
         }
 
         /// Write the prepared entry, inside the transaction it
@@ -1330,7 +1391,7 @@ pub fn WalType(comptime Operation: type) type {
                 .dispatch_count = 0,
                 .entry_flags = .dead_dispatch,
             };
-            wal.entry_prepare(&hdr, "", "", buf);
+            wal.entry_prepare(&hdr, "", "", null, buf);
             assert(!wal.prepared.?.worker);
             wal.entry_write(buf);
         }
@@ -1341,11 +1402,19 @@ pub fn WalType(comptime Operation: type) type {
             hdr: *EntryHeader,
             section_a: []const u8,
             section_b: []const u8,
+            revoke: ?revocations.Cutoff,
             buf: []u8,
         ) void {
             assert(wal.op > 0);
             assert(hdr.op == wal.op);
             assert(wal.prepared == null);
+            assert(hdr.revoke == 0);
+            if (revoke) |cutoff| {
+                assert(hdr.entry_flags != .dead_dispatch);
+                assert(cutoff.user != 0);
+                assert(cutoff.before_ms > 0);
+                hdr.revoke = 1;
+            }
             // The entry before this one is committed: were it not, a
             // crash now would leave two entries the database does not
             // hold, and recovery reads the first as the last.
@@ -1361,7 +1430,8 @@ pub fn WalType(comptime Operation: type) type {
                 return;
             }
 
-            const body_len = section_a.len + section_b.len;
+            const record_len: usize = if (revoke == null) 0 else revocations.record_size;
+            const body_len = section_a.len + section_b.len + record_len;
             const entry_len: u32 = @intCast(@sizeOf(EntryHeader) + body_len);
             assert(entry_len <= buf.len);
             hdr.entry_len = entry_len;
@@ -1383,6 +1453,10 @@ pub fn WalType(comptime Operation: type) type {
                     buf[@sizeOf(EntryHeader) + section_a.len ..][0..section_b.len],
                     section_b,
                 );
+            }
+            if (revoke) |cutoff| {
+                const record = buf[entry_len - revocations.record_size ..];
+                revocations.record_write(record[0..revocations.record_size], cutoff);
             }
 
             // Compute checksum over everything after the checksum field.

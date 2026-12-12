@@ -30,6 +30,7 @@ const storage = @import("framework/storage.zig");
 const Trace = @import("trace.zig");
 const SimIO = @import("sim_io.zig").SimIO;
 const test_key = @import("sim_io.zig").test_key;
+const cookie_issued_ms = @import("sim_io.zig").cookie_issued_ms;
 const project = @import("project");
 const TestHarness = sidecar_harness.TestHarness;
 const Server = sidecar_harness.Server;
@@ -51,7 +52,7 @@ comptime {
 }
 
 fn cookie_of(visitor: u128) SimIO.RequestCookie {
-    return .{ .signed = .{ .visitor = visitor, .user = 1 } };
+    return .{ .signed = .{ .visitor = visitor, .user = 1, .issued_ms = cookie_issued_ms } };
 }
 
 /// The server's connection for `client`, while it has one.
@@ -737,6 +738,39 @@ test "streams: a sign-out ends that visitor's streams and not another's" {
     try std.testing.expect(stream_settled(&h, client_first + 1));
     try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
     try std.testing.expectEqual(@as(u128, 0xb), h.server.live.streams.entries[1].visitor);
+}
+
+test "streams: a revoke ends every stream of its user, of any visitor, and no other's" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    // Two browsers of user 1, one of user 2.
+    h.io.cookie = cookie_of(0xa);
+    try stream_open(&h, client_first, order_path);
+    h.io.cookie = cookie_of(0xb);
+    try stream_open(&h, client_first + 1, order_path);
+    h.io.cookie = .{ .signed = .{ .visitor = 0xc, .user = 2, .issued_ms = cookie_issued_ms } };
+    try stream_open(&h, client_first + 2, order_path);
+
+    // A third browser, of another user, revokes user 1.
+    h.connect_http();
+    h.io.cookie = .{ .signed = .{ .visitor = 0xd, .user = 3, .issued_ms = cookie_issued_ms } };
+    h.sidecar.session = .{ .revoke = 1 };
+    const mark = marks.check("stream: ended by a revoke");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try mark.expect_hit();
+    h.sidecar.session = .none;
+    try wait_closed(&h, client_first, true);
+    try wait_closed(&h, client_first + 1, true);
+
+    try expect_stream(&h, client_first, 0);
+    try expect_stream(&h, client_first + 1, 0);
+    try std.testing.expect(stream_settled(&h, client_first + 2));
+    try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
 }
 
 // =====================================================================
@@ -1472,7 +1506,7 @@ test "streams: a stream request with the cookie a sign-out replaced is refused f
     try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
 
     // With the new cookie, it opens.
-    h.io.cookie = .{ .signed = .{ .visitor = 1, .user = 0 } };
+    h.io.cookie = .{ .signed = .{ .visitor = 1, .user = 0, .issued_ms = cookie_issued_ms } };
     try stream_open(&h, client_first + 1, order_path);
     try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
 

@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
+const revocations = @import("framework/revocations.zig");
 
 /// Any value but zero: these logs belong to no database.
 pub const lineage: u128 = 0x7469676572_5f776562_5f74657374;
@@ -57,8 +58,27 @@ pub fn append_writes(
         write_count,
         dispatches_data,
         dispatch_count,
+        null,
         buf,
     );
+    const written = wal.commit_prepared(marker, buf);
+    assert(written);
+    wal.transaction_committed();
+}
+
+/// A mutation's entry that revokes a user's sessions, committed: its
+/// writes and the revocation (`EntryHeader.revoke`).
+pub fn append_writes_revoke(
+    wal: anytype,
+    marker: *Marker,
+    operation: anytype,
+    timestamp: i64,
+    writes_data: []const u8,
+    write_count: u8,
+    revoke: revocations.Cutoff,
+    buf: []u8,
+) void {
+    wal.prepare_writes(operation, timestamp, writes_data, write_count, "", 0, revoke, buf);
     const written = wal.commit_prepared(marker, buf);
     assert(written);
     wal.transaction_committed();
@@ -85,6 +105,7 @@ pub fn append_completion(
         dispatches_data,
         dispatch_count,
         completes,
+        null,
         buf,
     );
     const written = wal.commit_prepared(marker, buf);

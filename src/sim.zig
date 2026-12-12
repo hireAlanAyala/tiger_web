@@ -46,7 +46,11 @@ test {
 const format_u32 = sim_io.format_u32;
 const write_cookie_header = sim_io.write_cookie_header;
 /// The cookie a request built here sends: the one SimIO sends by default.
-const default_cookie: SimIO.RequestCookie = .{ .signed = .{ .visitor = 1, .user = 1 } };
+const default_cookie: SimIO.RequestCookie = .{ .signed = .{
+    .visitor = 1,
+    .user = 1,
+    .issued_ms = sim_io.cookie_issued_ms,
+} };
 
 const Server = ServerType(App, SimIO, App.Storage);
 const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789ab!";

@@ -11,6 +11,7 @@ const constants = @import("constants.zig");
 const marks = @import("marks.zig");
 const fw_worker = @import("worker.zig");
 const cron = @import("cron.zig");
+const revocations = @import("revocations.zig");
 const ServerStreamsType = @import("server_streams.zig").ServerStreamsType;
 const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
 const TableSet = @import("storage.zig").TableSet;
@@ -3032,12 +3033,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // sidecar's handle goes through in `.handle_pending` and
             // `.execute_writes`, in the same order.
             const wal_op_before = if (server.wal) |wal| wal.op else 0;
-            var refused = server.native_handle_refused(msg.operation, &write_view, &dispatches);
+            // A native handler is trusted: a revoke from a read is a bug.
+            const revoke = sm.revoke_cutoff(handle_result.session, slot.now_ms);
+            if (revoke != null) assert(is_mutation);
+            var refused = server.native_handle_refused(
+                msg.operation,
+                &write_view,
+                &dispatches,
+                revoke != null,
+            );
             if (refused == null and is_mutation) {
                 const now_s = operation_time_s(slot);
-                if (!server.append_writes_to_wal(msg.operation, now_s, &write_view, &dispatches)) {
-                    refused = .failed;
+                if (revoke) |cutoff| {
+                    if (!sm.revoke_write(cutoff, now_s)) refused = .failed;
                 }
+                if (refused == null and !server.append_writes_to_wal(
+                    msg.operation,
+                    now_s,
+                    &write_view,
+                    &dispatches,
+                    revoke,
+                )) refused = .failed;
             }
             if (refused) |outcome| {
                 if (is_mutation) {
@@ -3053,7 +3069,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 sm.commit_batch();
                 if (server.wal) |wal| wal.transaction_committed();
                 assert(!slot.native_applied);
-                slot.native_applied = write_view.record_count > 0 or dispatches.count > 0;
+                slot.native_applied = write_view.record_count > 0 or dispatches.count > 0 or
+                    revoke != null;
                 // After the commit, as for a sidecar's handle: derived
                 // state does not run ahead of the transaction.
                 if (dispatches.count > 0) {
@@ -3071,15 +3088,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
 
             // A native handler is trusted: a user id of zero is a bug.
-            if (handle_result.session == .sign_in) assert(handle_result.session.sign_in != 0);
-            if (handle_result.session != .none) {
-                server.live.visitor_end(
-                    server.connections,
-                    identity.visitor,
-                    session_user(handle_result.session),
-                    server.tick_count,
-                );
+            if (handle_result.session.revokes()) |user| assert(user != 0);
+            if (handle_result.session.changes_browser()) {
+                if (handle_result.session != .sign_out) {
+                    assert(handle_result.session.user_after() != 0);
+                }
             }
+            server.session_committed(slot, handle_result.session);
             slot.pipeline_resp = .{
                 .status = handle_result.status,
                 .session = handle_result.session,
@@ -3126,6 +3141,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             operation: App.Operation,
             write_view: *const Storage.WriteView,
             dispatches: *const fw_worker.DispatchScope,
+            revokes: bool,
         ) ?CancelOutcome {
             const wal_body_max = @import("wal.zig").body_max;
             assert(write_view.record_count <= proto_limits.writes_max);
@@ -3136,15 +3152,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             // A refused dispatch is told as itself: the length below
             // lacks the calls that were not kept.
-            const body_size = write_view.record_pos + dispatches.len;
+            const record_size: u32 = if (revokes) revocations.record_size else 0;
+            const body_size = write_view.record_pos + dispatches.len + record_size;
             if (dispatches.refused == null and body_size > wal_body_max) {
-                log.mark.warn("handle refused: .{s}: its {d} writes ({d} bytes) and {d} " ++
-                    "dispatches ({d} bytes) come to {d} bytes, the limit is {d}", .{
+                log.mark.warn("handle refused: .{s}: its {d} writes ({d} bytes), {d} " ++
+                    "dispatches ({d} bytes) and a revoke ({d} bytes) come to {d} bytes, " ++
+                    "the limit is {d}", .{
                     @tagName(operation),
                     write_view.record_count,
                     write_view.record_pos,
                     dispatches.count,
                     dispatches.len,
+                    record_size,
                     body_size,
                     wal_body_max,
                 });
@@ -3198,6 +3217,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             now: i64,
             write_view: *const Storage.WriteView,
             dispatches: *const fw_worker.DispatchScope,
+            revoke: ?revocations.Cutoff,
         ) bool {
             assert(operation.is_mutation());
             assert(now >= 0);
@@ -3205,7 +3225,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: `native_handle_refused` refused a handle over the
             // limits, so the entry's body fits (`entry_prepare`).
             assert(write_view.refused == null);
-            assert(write_view.record_pos + dispatches.len <= @import("wal.zig").body_max);
+            const record_size: u32 = if (revoke == null) 0 else revocations.record_size;
+            assert(write_view.record_pos + dispatches.len + record_size <=
+                @import("wal.zig").body_max);
             const wal = server.wal orelse return true;
             // A mutation's writes are recorded whenever there is a log.
             const record_buf = write_view.record_buf.?;
@@ -3216,6 +3238,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 write_view.record_count,
                 dispatches.bytes(),
                 dispatches.count,
+                revoke,
                 &server.wal_scratch,
             );
             // Pair: the marker moves for exactly the entries recovery
@@ -3579,15 +3602,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 sm.commit_batch();
                 if (server.wal) |wal| wal.transaction_committed();
             }
-            // Only a request's answer changes a session (`invariants`).
-            if (slot.sidecar.handle_session != .none) {
-                server.live.visitor_end(
-                    server.connections,
-                    slot.identity.?.visitor,
-                    session_user(slot.sidecar.handle_session),
-                    server.tick_count,
-                );
-            }
+            server.session_committed(slot, slot.sidecar.handle_session);
 
             // Update pending index AFTER commit — derived state must
             // not advance before the transaction is durable. In the
@@ -3648,6 +3663,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.handle_write_count > 0) assert(slot.sidecar.is_mutation);
             const sm = server.state_machine;
             const use_recording = slot.sidecar.is_mutation and server.wal != null;
+            // Pair: a revoke from a read was refused with the RESULT.
+            const revoke = sm.revoke_cutoff(slot.sidecar.handle_session, slot.now_ms);
+            if (revoke != null) assert(slot.sidecar.is_mutation);
 
             if (slot.sidecar.handle_write_count > 0) {
                 var write_view = if (use_recording)
@@ -3659,18 +3677,29 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     slot.sidecar.handle_writes(),
                     slot.sidecar.handle_write_count,
                 )) return false;
+                // The revocation after the handle's own writes, in its
+                // transaction and before its log entry.
+                if (revoke) |cutoff| {
+                    if (!sm.revoke_write(cutoff, operation_time_s(slot))) return false;
+                }
 
                 if (use_recording) {
                     const recorded = if (write_view.record_buf) |buf|
                         buf[0..write_view.record_pos]
                     else
                         "";
-                    return slot_append_wal(server, slot, recorded, write_view.record_count);
+                    return slot_append_wal(server, slot, recorded, write_view.record_count, revoke);
                 }
-            } else if (slot.sidecar.worker_completes_op != 0 and slot.sidecar.is_mutation) {
-                return slot_append_wal(server, slot, "", 0);
-            } else if (slot.sidecar.handle_dispatch_count > 0 and slot.sidecar.is_mutation) {
-                return slot_append_wal(server, slot, "", 0);
+                return true;
+            }
+            if (revoke) |cutoff| {
+                if (!sm.revoke_write(cutoff, operation_time_s(slot))) return false;
+            }
+            if (!slot.sidecar.is_mutation) return true;
+            if (slot.sidecar.worker_completes_op != 0 or
+                slot.sidecar.handle_dispatch_count > 0 or revoke != null)
+            {
+                return slot_append_wal(server, slot, "", 0, revoke);
             }
             return true;
         }
@@ -3686,6 +3715,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *PipelineSlot,
             recorded_writes: []const u8,
             record_count: u8,
+            revoke: ?revocations.Cutoff,
         ) bool {
             assert(slot.sidecar.is_mutation);
             const wal = server.wal orelse return true;
@@ -3694,7 +3724,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // none skipped for room, and the entry's body fits.
             assert(record_count == slot.sidecar.handle_write_count);
             assert(recorded_writes.len == slot.sidecar.handle_writes_len);
-            assert(recorded_writes.len + slot.sidecar.handle_dispatches_len <=
+            // A revoke's record has room: its RESULT named the user in
+            // 16 bytes the entry does not log (`wal.body_max`).
+            const record_size: u32 = if (revoke == null) 0 else revocations.record_size;
+            assert(recorded_writes.len + slot.sidecar.handle_dispatches_len + record_size <=
                 @import("wal.zig").body_max);
 
             if (slot.sidecar.worker_completes_op != 0) {
@@ -3708,6 +3741,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     slot.sidecar.handle_dispatches(),
                     slot.sidecar.handle_dispatch_count,
                     worker_completes(slot),
+                    revoke,
                     &server.wal_scratch,
                 );
             } else {
@@ -3718,6 +3752,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     record_count,
                     slot.sidecar.handle_dispatches(),
                     slot.sidecar.handle_dispatch_count,
+                    revoke,
                     &server.wal_scratch,
                 );
             }
@@ -4559,14 +4594,36 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return .none;
         }
 
-        /// The user a visitor has after the session change `session`
-        /// commits: the one signed in, or none after a sign-out.
-        fn session_user(session: App.SessionAction) u128 {
-            return switch (session) {
-                .none => unreachable,
-                .sign_in => |user| user,
-                .sign_out => 0,
-            };
+        /// A handle's session change committed, with its transaction
+        /// (`docs/internal/decision-sessions.md`). A revoke: the cache
+        /// takes the cutoff, and every stream signed in as its user, on
+        /// any browser, is ended. A sign-in is stamped, after the
+        /// cutoff, onto the identity the cookie is written from, the
+        /// slot's and its connection's (for the page of writes saved
+        /// and not shown). A change of this browser ends its streams.
+        fn session_committed(
+            server: *Server,
+            slot: *PipelineSlot,
+            session: App.SessionAction,
+        ) void {
+            const sm = server.state_machine;
+            assert(!sm.storage.in_transaction());
+            if (session == .none) return;
+            // Only a request's answer changes a browser (`invariants`).
+            if (session.changes_browser()) assert(slot.kind == .request);
+            if (sm.revoke_cutoff(session, slot.now_ms)) |cutoff| {
+                sm.revoke_committed(cutoff, operation_time_s(slot));
+                server.live.user_end(server.connections, cutoff.user, server.tick_count);
+            }
+            if (!session.changes_browser()) return;
+            const user = session.user_after();
+            if (user != 0) {
+                const issued_ms = sm.sign_in_stamp(slot.now_ms);
+                slot.identity.?.issued_ms = issued_ms;
+                slot.connection.?.identity.?.issued_ms = issued_ms;
+            }
+            const visitor = slot.identity.?.visitor;
+            server.live.visitor_end(server.connections, visitor, user, server.tick_count);
         }
 
         /// Cross-check structural invariants after every tick.
@@ -4737,7 +4794,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(identity.visitor != 0);
                     assert(identity.visitor == conn_identity.visitor);
                     assert(identity.user == conn_identity.user);
-                    if (identity.is_new_visitor) assert(identity.user == 0);
+                    assert(identity.issued_ms == conn_identity.issued_ms);
+                    if (identity.cookie_stale()) assert(identity.user == 0);
                 },
                 .stream => {
                     const conn = slot.connection.?;

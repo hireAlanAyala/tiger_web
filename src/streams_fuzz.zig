@@ -8,7 +8,8 @@
 //! every stream's page reads (`get_product_inventory`, live in this
 //! project); every write adds one to its version, so the version names
 //! the database's state. Writes come from requests (`transfer_inventory`,
-//! whose answer may also sign its visitor in as a new user or out) and
+//! whose answer may also sign its visitor in as a new user or out, revoke
+//! a user another visitor has, or revoke one and sign in as it) and
 //! from another SQLite connection, as the `sqlite3` tool would write
 //! (`PRAGMA data_version`).
 //!
@@ -34,7 +35,15 @@
 //!   unchanged page is not sent), and older than any session change of
 //!   its visitor committed after its stream was seen open;
 //! - a session change ends every open stream of its visitor in the tick
-//!   it commits;
+//!   it commits; a revoke ends every open stream whose page names its
+//!   user, of any visitor, in the tick it commits;
+//! - a page names the user its cookie names, or nobody when a revoke
+//!   committed before the ask covers the cookie (its stamp at or before
+//!   the cutoff), either one when the revoke committed while asking; a
+//!   page naming nobody for a revoked cookie is no older than the revoke;
+//! - a request whose cookie a revoke covers is answered with a cookie
+//!   that names nobody; one no revoke covers, with none (unless its own
+//!   answer signs in or out); a sign-in is stamped after every cutoff;
 //! - a stream opened while four other tabs of its visitor, or 64 tabs,
 //!   held a stream throughout, is a failure; so is a refusal for no
 //!   place while fewer than four of its visitor's, and fewer than 64 in
@@ -73,6 +82,7 @@ const wal_mod = @import("framework/wal.zig");
 const App = @import("app.zig");
 const project = @import("project");
 const sim_io = @import("sim_io.zig");
+const auth = @import("framework/auth.zig");
 const SimIO = sim_io.SimIO;
 const Trace = @import("trace.zig");
 
@@ -219,15 +229,34 @@ const Encoder = struct {
 // The model: the row's version, the visitors' sessions.
 // =====================================================================
 
-const Session = union(enum) { none, sign_in: u128, sign_out };
+const Session = union(enum) {
+    none,
+    sign_in: u128,
+    sign_out,
+    revoke: u128,
+    revoke_sign_in: u128,
+};
+
+/// A revoke committed: its user, its cutoff (from its log entry) and
+/// the version its commit made. Cookies stamped at or before the cutoff
+/// name nobody from then on.
+const Revoke = struct { user: u128, before_ms: i64, version: i64 };
+const revokes_max: u32 = 512;
+
+/// What a cookie names once resolved, as the model can tell: a user (or
+/// nobody), or either the cookie's user or nobody, when a revoke that
+/// covers it committed around its request.
+const Resolved = union(enum) { user: u128, either };
 
 /// A session change committed: the version its commit made, the user it
 /// set, and the tick it committed in.
 const Change = struct { version: i64, user: u128, tick: u64 };
 
 const Visitor = struct {
-    /// The user the browser's cookie names: the last one a response set.
+    /// The user the browser's cookie names: the last one a response set,
+    /// and the time that cookie is stamped with.
     browser_user: u128,
+    browser_issued_ms: i64,
     /// The user the server set last, and the one before.
     user: u128,
     user_before: u128,
@@ -250,6 +279,13 @@ const Request = struct {
     visitor: u8,
     /// The session change its answer carried, once the sidecar answered.
     session: Session = .none,
+    /// The cookie it sent, and the revokes committed when it was sent.
+    cookie_user: u128 = 0,
+    cookie_issued_ms: i64 = 0,
+    sent_revokes: u32 = 0,
+    /// The newest cutoff when its commit was read: a sign-in's cookie is
+    /// stamped after it.
+    stamp_floor_ms: i64 = 0,
     /// The version its commit made, once the log has it.
     commit: ?i64 = null,
     answered: bool = false,
@@ -284,8 +320,14 @@ const Watcher = struct {
 
     // The ask.
     nonce: u32,
-    /// The user its cookie names.
+    /// The user its cookie names, and the cookie's stamp.
     user: u128,
+    issued_ms: i64,
+    /// The revokes committed when it asked.
+    ask_revokes: u32,
+    /// The user its first page named: what the server resolved the
+    /// cookie to, and what every later page names.
+    user_called: u128,
     /// A byte was sent right after its request.
     pipelined: bool,
     ask_tick: u64,
@@ -434,6 +476,11 @@ const Stats = struct {
     done: u64 = 0,
     commits: u64 = 0,
     sign_ins: u64 = 0,
+    revokes: u64 = 0,
+    /// Open streams ended by a revoke of their page's user, and pages
+    /// and responses that named nobody for a revoked cookie.
+    ended_revoke: u64 = 0,
+    resolved_revoked: u64 = 0,
     sign_outs: u64 = 0,
     outside_writes: u64 = 0,
     handle_failures: u64 = 0,
@@ -500,6 +547,8 @@ const Env = struct {
     change_ticks: [change_ticks_kept]u64,
     changes: u64,
     user_next: u128,
+    revokes: [revokes_max]Revoke,
+    revokes_count: u32,
 
     requests: []Request,
     tag_next: u64,
@@ -576,6 +625,11 @@ fn stats_log(env: *const Env) void {
         stats.hold_leaves,   stats.stream_leaves, stats.ask_leaves,
         stats.final_checked,
     });
+    log.info("streams fuzz: revokes={d} ended_revoke={d} resolved_revoked={d}", .{
+        stats.revokes,
+        stats.ended_revoke,
+        stats.resolved_revoked,
+    });
 }
 
 /// Each path the fuzzer is for was taken, once a run is long enough
@@ -600,6 +654,7 @@ fn reach_check(env: *const Env, events_max: u64) void {
         .{ "bytes after a request", stats.pipelined_asks },
         .{ "sign-ins", stats.sign_ins },
         .{ "sign-outs", stats.sign_outs },
+        .{ "revokes", stats.revokes },
     };
     for (paths) |path| {
         if (path[1] == 0) std.debug.panic("streams fuzz: no {s} in {d} events", .{
@@ -621,6 +676,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.changes = 0;
     env.change_ticks = @splat(0);
     env.user_next = 0x100;
+    env.revokes_count = 0;
     env.tag_next = 1;
     env.nonce_next = 1;
     env.wake = true;
@@ -633,6 +689,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.stats = .{};
     for (&env.visitors) |*visitor| visitor.* = .{
         .browser_user = 0,
+        .browser_issued_ms = sim_io.cookie_issued_ms,
         .user = 0,
         .user_before = 0,
         .changes = 0,
@@ -665,6 +722,9 @@ fn watcher_init(env: *Env, watcher: *Watcher, index: u8) void {
         .fd = 0,
         .nonce = 0,
         .user = 0,
+        .issued_ms = sim_io.cookie_issued_ms,
+        .ask_revokes = 0,
+        .user_called = 0,
         .pipelined = false,
         .ask_tick = 0,
         .ask_version = 0,
@@ -1085,7 +1145,7 @@ fn commit_apply(env: *Env, entry: []const u8) void {
     assert(header.completes_op == 0);
     assert(header.operation == @intFromEnum(App.Operation.transfer_inventory));
     assert(header.write_count == 1);
-    const tag = write_tag(entry[@sizeOf(EntryHeader)..]);
+    const tag = write_tag(header.body_sections(entry).?);
     const request = request_get(env, tag) orelse std.debug.panic(
         "streams fuzz: the log commits request {d}, which is not in flight",
         .{tag},
@@ -1095,9 +1155,16 @@ fn commit_apply(env: *Env, entry: []const u8) void {
     env.version += 1;
     request.commit = env.version;
     env.stats.commits += 1;
+    const revoked: ?u128 = switch (request.session) {
+        .revoke, .revoke_sign_in => |user| user,
+        else => null,
+    };
+    assert(header.revoke == @intFromBool(revoked != null));
+    if (revoked) |user| revoke_apply(env, header.revocation(entry).?, user);
+    request.stamp_floor_ms = revoke_newest_ms(env);
     switch (request.session) {
-        .none => {},
-        .sign_in => |user| {
+        .none, .revoke => {},
+        .sign_in, .revoke_sign_in => |user| {
             env.stats.sign_ins += 1;
             visitor_change(env, request.visitor, user);
         },
@@ -1106,6 +1173,59 @@ fn commit_apply(env: *Env, entry: []const u8) void {
             visitor_change(env, request.visitor, 0);
         },
     }
+}
+
+/// A revoke committed, in this tick: every stream whose page names its
+/// user is over, its connection shut down by now, and no event of it
+/// may show this version or later.
+fn revoke_apply(env: *Env, cutoff: @import("framework/revocations.zig").Cutoff, user: u128) void {
+    assert(cutoff.user == user);
+    assert(cutoff.before_ms >= revoke_newest_ms(env));
+    assert(env.revokes_count < revokes_max);
+    env.revokes[env.revokes_count] = .{
+        .user = user,
+        .before_ms = cutoff.before_ms,
+        .version = env.version,
+    };
+    env.revokes_count += 1;
+    env.stats.revokes += 1;
+    for (env.watchers[0..env.swarm.watchers_count], 0..) |*watcher, index| {
+        if (watcher.state != .open) continue;
+        if (watcher.user_called != user) continue;
+        watcher.change_limit = @min(watcher.change_limit, env.version);
+        const io_client = watcher_io(env, @intCast(index));
+        if (!io_client.server_closed and io_client.connected) std.debug.panic(
+            "streams fuzz: user {x} was revoked at version {d}, and watcher {d}'s stream, " ++
+                "whose page names it, open since tick {d}, was not ended",
+            .{ user, env.version, index, watcher.open_tick },
+        );
+        if (watcher.left_tick == null and watcher.byte_tick == null) {
+            env.stats.ended_revoke += 1;
+        }
+    }
+}
+
+fn revoke_newest_ms(env: *const Env) i64 {
+    if (env.revokes_count == 0) return 0;
+    return env.revokes[env.revokes_count - 1].before_ms;
+}
+
+/// The first revoke that covers a cookie of `user` stamped at
+/// `issued_ms`: its index, or null when none does.
+fn revoke_covering(env: *const Env, user: u128, issued_ms: i64) ?u32 {
+    if (user == 0) return null;
+    for (env.revokes[0..env.revokes_count], 0..) |revoke, index| {
+        if (revoke.user == user and issued_ms <= revoke.before_ms) return @intCast(index);
+    }
+    return null;
+}
+
+/// What a cookie sent when `revokes_before` revokes had committed is
+/// resolved to: nobody when one of those covers it, either when only a
+/// later one does, its user otherwise.
+fn cookie_resolved(env: *const Env, user: u128, issued_ms: i64, revokes_before: u32) Resolved {
+    const index = revoke_covering(env, user, issued_ms) orelse return .{ .user = user };
+    return if (index < revokes_before) .{ .user = 0 } else .either;
 }
 
 /// The tag the second parameter of the entry's one write names.
@@ -1238,7 +1358,14 @@ fn request_send(env: *Env, client_index: u8) void {
     env.tag_next += 1;
     const request = &env.requests[tag % requests_max];
     if (request.tag != 0) assert(request.answered);
-    request.* = .{ .tag = tag, .visitor = client.visitor };
+    const visitor = &env.visitors[client.visitor];
+    request.* = .{
+        .tag = tag,
+        .visitor = client.visitor,
+        .cookie_user = visitor.browser_user,
+        .cookie_issued_ms = visitor.browser_issued_ms,
+        .sent_revokes = env.revokes_count,
+    };
 
     // SimIO keeps what a connection sent in one buffer: the server read
     // the last request whole before it answered it.
@@ -1259,7 +1386,8 @@ fn request_send(env: *Env, client_index: u8) void {
     const cookie = env.io.cookie;
     env.io.cookie = .{ .signed = .{
         .visitor = visitor_id(client.visitor),
-        .user = env.visitors[client.visitor].browser_user,
+        .user = request.cookie_user,
+        .issued_ms = request.cookie_issued_ms,
     } };
     env.io.inject_post(connection, path, request.body(&body_buffer));
     env.io.cookie = cookie;
@@ -1331,8 +1459,8 @@ fn response_check(env: *Env, request: *Request, response: SimIO.HttpResponse) vo
             "streams fuzz: request {d} was told nothing changed, and the log has it at {d}",
             .{ request.tag, version },
         );
-        assert(cookie == null);
-        return;
+        // No session change; a cookie only for one a revoke covers.
+        return response_cookie_ended_check(env, request, cookie);
     }
     if (request.commit == null) std.debug.panic(
         "streams fuzz: request {d} was shown its page, and the log does not have it",
@@ -1341,11 +1469,8 @@ fn response_check(env: *Env, request: *Request, response: SimIO.HttpResponse) vo
     var page_buffer: [page_max]u8 = undefined;
     assert(std.mem.eql(u8, response.body, request_page(&page_buffer, request.tag)));
     const user: u128 = switch (request.session) {
-        .none => {
-            assert(cookie == null);
-            return;
-        },
-        .sign_in => |user| user,
+        .none, .revoke => return response_cookie_ended_check(env, request, cookie),
+        .sign_in, .revoke_sign_in => |user| user,
         .sign_out => 0,
     };
     const identity = cookie orelse std.debug.panic(
@@ -1354,7 +1479,48 @@ fn response_check(env: *Env, request: *Request, response: SimIO.HttpResponse) vo
     );
     assert(identity.visitor == visitor_id(request.visitor));
     assert(identity.user == user);
+    // A sign-in is stamped after every cutoff committed before it.
+    if (user != 0) assert(identity.issued_ms > request.stamp_floor_ms);
     env.visitors[request.visitor].browser_user = user;
+    env.visitors[request.visitor].browser_issued_ms = identity.issued_ms;
+}
+
+/// The cookie of a response that changed no session of its browser:
+/// one naming nobody when a revoke covers the cookie the request sent
+/// (certainly when it committed before the request was sent), none
+/// when no revoke does.
+fn response_cookie_ended_check(env: *Env, request: *const Request, cookie: anytype) void {
+    const resolved = cookie_resolved(
+        env,
+        request.cookie_user,
+        request.cookie_issued_ms,
+        request.sent_revokes,
+    );
+    const identity = cookie orelse {
+        switch (resolved) {
+            .user => |user| if (user == 0 and request.cookie_user != 0) std.debug.panic(
+                "streams fuzz: request {d}'s cookie was revoked, and its answer set no cookie",
+                .{request.tag},
+            ),
+            .either => {},
+        }
+        return;
+    };
+    assert(identity.visitor == visitor_id(request.visitor));
+    assert(identity.user == 0);
+    if (revoke_covering(env, request.cookie_user, request.cookie_issued_ms) == null) {
+        std.debug.panic("streams fuzz: request {d}'s cookie, which no revoke covers, was " ++
+            "rewritten", .{request.tag});
+    }
+    env.stats.resolved_revoked += 1;
+    // The browser has it, unless a later answer set another already.
+    const visitor = &env.visitors[request.visitor];
+    if (visitor.browser_user == request.cookie_user and
+        visitor.browser_issued_ms == request.cookie_issued_ms)
+    {
+        visitor.browser_user = 0;
+        visitor.browser_issued_ms = identity.issued_ms;
+    }
 }
 
 // =====================================================================
@@ -1394,6 +1560,8 @@ fn watcher_ask(env: *Env, index: u8) void {
     const visitor = &env.visitors[watcher.visitor];
     const stale = visitor.changes > 0 and env.prng.chance(env.swarm.stale);
     const user = if (stale) visitor.user_before else visitor.browser_user;
+    // A stale cookie is stamped at the start: older than any cutoff.
+    const issued_ms = if (stale) sim_io.cookie_issued_ms else visitor.browser_issued_ms;
     const nonce = env.nonce_next;
     env.nonce_next += 1;
 
@@ -1404,7 +1572,11 @@ fn watcher_ask(env: *Env, index: u8) void {
         &id_hex, index, nonce,
     }) catch unreachable;
     const cookie = env.io.cookie;
-    env.io.cookie = .{ .signed = .{ .visitor = visitor_id(watcher.visitor), .user = user } };
+    env.io.cookie = .{ .signed = .{
+        .visitor = visitor_id(watcher.visitor),
+        .user = user,
+        .issued_ms = issued_ms,
+    } };
     env.io.inject_get_datastar(watcher_client_first + index, path);
     env.io.cookie = cookie;
     const pipelined = env.prng.chance(env.swarm.pipelined);
@@ -1420,6 +1592,9 @@ fn watcher_ask(env: *Env, index: u8) void {
         .fd = fd,
         .nonce = nonce,
         .user = user,
+        .issued_ms = issued_ms,
+        .ask_revokes = env.revokes_count,
+        .user_called = 0,
         .pipelined = pipelined,
         .ask_tick = env.ticks,
         .ask_version = env.version,
@@ -1463,9 +1638,45 @@ fn chunk_next(data: []const u8) ?Chunk {
     return .{ .payload = data[line_end + 2 ..][0..size], .end = end };
 }
 
+/// Since the ask, its visitor's session changed, or a revoke of its
+/// cookie's user committed: either ends a stream it may have opened.
+fn ask_crossed(env: *const Env, watcher: *const Watcher) bool {
+    if (env.visitors[watcher.visitor].changes != watcher.ask_changes) return true;
+    return cookie_resolved(env, watcher.user, watcher.issued_ms, watcher.ask_revokes) == .either;
+}
+
+/// The headers an ask's answer adds: none, or the cookie of a cookie a
+/// revoke covers, the same visitor and nobody signed in. Certainly one
+/// when a revoke that committed before the ask covers it.
+fn watcher_cookie_check(env: *Env, index: u8, headers: []const u8) void {
+    const watcher = &env.watchers[index];
+    const resolved = cookie_resolved(env, watcher.user, watcher.issued_ms, watcher.ask_revokes);
+    if (headers.len == 0) {
+        switch (resolved) {
+            .user => |user| if (user == 0 and watcher.user != 0) watcher_panic(env, index, "was " ++
+                "not given a cookie naming nobody, its cookie revoked"),
+            .either => {},
+        }
+        return;
+    }
+    const prefix = "Set-Cookie: " ++ auth.cookie_name ++ "=";
+    if (!std.mem.startsWith(u8, headers, prefix)) watcher_panic(env, index, "was answered " ++
+        "with a header that is not a cookie");
+    const value = headers[prefix.len..][0..auth.cookie_value_max];
+    const cookie = auth.verify_cookie(value, sim_io.test_key) orelse
+        watcher_panic(env, index, "was given a cookie that does not verify");
+    if (cookie.visitor != visitor_id(watcher.visitor)) watcher_panic(env, index, "was given " ++
+        "another visitor's cookie");
+    if (cookie.user != 0) watcher_panic(env, index, "was given a cookie naming a user");
+    if (revoke_covering(env, watcher.user, watcher.issued_ms) == null) {
+        watcher_panic(env, index, "was given a cookie, and no revoke covers its own");
+    }
+}
+
 /// The answer to an ask: the stream's headers, then its first page, or
-/// one retry chunk. Never the failure page, never a cookie (the ask's
-/// verifies). Ended before it is whole only by a byte after the request
+/// one retry chunk. Never the failure page; a cookie only for one a
+/// revoke covers, which names nobody (`watcher_cookie_check`). Ended
+/// before it is whole only by a byte after the request
 /// (the server ends such a stream at once), or by a session change of
 /// the visitor while its first page was being sent.
 fn watcher_answer_read(env: *Env, index: u8) void {
@@ -1483,7 +1694,7 @@ fn watcher_answer_read(env: *Env, index: u8) void {
         "streams fuzz: watcher {d} was answered '{s}', not a stream",
         .{ index, data[0..header_end] },
     );
-    assert(header_end == sse.stream_status_and_headers.len + 2);
+    watcher_cookie_check(env, index, data[sse.stream_status_and_headers.len .. header_end - 2]);
     const chunk = chunk_next(data[header_end..]) orelse return watcher_answer_cut(env, index);
     const rest_len = data.len - header_end - chunk.end;
     if (std.mem.startsWith(u8, chunk.payload, "retry: ")) {
@@ -1503,8 +1714,7 @@ fn watcher_answer_cut(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     const io_client = watcher_io(env, index);
     if (!io_client.server_closed) return;
-    const changed = env.visitors[watcher.visitor].changes != watcher.ask_changes;
-    if (!watcher.pipelined and !changed) std.debug.panic(
+    if (!watcher.pipelined and !ask_crossed(env, watcher)) std.debug.panic(
         "streams fuzz: watcher {d}'s ask {d} ended with {d} bytes and no whole answer",
         .{ index, watcher.nonce, io_client.recv_len },
     );
@@ -1545,7 +1755,7 @@ fn watcher_retry_check(env: *Env, index: u8, chunk: []const u8) void {
 /// first page not given, which needs a cause.
 fn watcher_retry_place_check(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
-    const changed = env.visitors[watcher.visitor].changes != watcher.ask_changes;
+    const changed = ask_crossed(env, watcher);
     const sidecar_gone = env.epoch != watcher.ask_epoch;
     if (watcher.calls > 0) {
         if (!watcher.failure_answered and !changed and !sidecar_gone) {
@@ -1578,7 +1788,13 @@ fn session_rule(env: *const Env, watcher: *const Watcher) SessionRule {
     const visitor = &env.visitors[watcher.visitor];
     if (visitor.changes != watcher.ask_changes) return .either;
     const latest = visitor.latest() orelse return .must_not;
-    if (latest.user == watcher.user) return .must_not;
+    // The window compares the user the cookie is resolved to.
+    const resolved = cookie_resolved(env, watcher.user, watcher.issued_ms, watcher.ask_revokes);
+    const user = switch (resolved) {
+        .user => |user| user,
+        .either => return .either,
+    };
+    if (latest.user == user) return .must_not;
     // Its stream was asked for at a tick after `ask_tick`, and by now.
     if (watcher.ask_tick + 1 >= latest.tick + window_ticks + 1) return .must_not;
     if (session_list_crowded(env, env.ticks)) return .either;
@@ -1590,7 +1806,9 @@ fn session_rule(env: *const Env, watcher: *const Watcher) SessionRule {
 /// with places free and not across a session change.
 fn watcher_first_page_check(env: *Env, index: u8, event: []const u8) void {
     const watcher = &env.watchers[index];
+    watcher.user_called = first_page_user(env, index, event);
     const version = event_version(env, index, event);
+    watcher_first_page_revokes(env, index, version);
     if (version < watcher.ask_version) watcher_panic(env, index, "was shown a version older " ++
         "than its ask");
     if (watcher.others_held_min >= per_visitor_max) std.debug.panic(
@@ -1612,6 +1830,45 @@ fn watcher_first_page_check(env: *Env, index: u8, event: []const u8) void {
     env.stats.streams_opened += 1;
 }
 
+/// The user a first page names: its cookie's, or nobody for a cookie a
+/// revoke covers, as `cookie_resolved` says.
+fn first_page_user(env: *Env, index: u8, event: []const u8) u128 {
+    const watcher = &env.watchers[index];
+    const start = std.mem.indexOf(u8, event, "<div>") orelse event_panic(env, index, event);
+    var fields = std.mem.splitScalar(u8, event[start + "<div>".len ..], '|');
+    _ = fields.next() orelse event_panic(env, index, event);
+    const user_text = fields.next() orelse event_panic(env, index, event);
+    const user = std.fmt.parseInt(u128, user_text, 16) catch event_panic(env, index, event);
+    switch (cookie_resolved(env, watcher.user, watcher.issued_ms, watcher.ask_revokes)) {
+        .user => |expected| if (user != expected) event_panic(env, index, event),
+        .either => if (user != watcher.user and user != 0) event_panic(env, index, event),
+    }
+    if (user == 0 and watcher.user != 0) env.stats.resolved_revoked += 1;
+    return user;
+}
+
+/// A first page and the revokes that cover the ask's cookie. Naming
+/// nobody, it was rendered after the first of them committed. Naming
+/// the cookie's user, it was resolved before any of them: the first
+/// that committed since must have ended the stream, and no event is as
+/// new as it.
+fn watcher_first_page_revokes(env: *Env, index: u8, version: i64) void {
+    const watcher = &env.watchers[index];
+    const first = revoke_covering(env, watcher.user, watcher.issued_ms) orelse return;
+    const revoke = env.revokes[first];
+    if (watcher.user_called == 0) {
+        if (version < revoke.version) watcher_panic(env, index, "named nobody on a page " ++
+            "older than the revoke that covers its cookie");
+        return;
+    }
+    assert(first >= watcher.ask_revokes);
+    if (version >= revoke.version) watcher_panic(env, index, "named a revoked user on a page " ++
+        "rendered after the revoke");
+    watcher.change_limit = @min(watcher.change_limit, revoke.version);
+    if (!watcher_io(env, index).server_closed) watcher_panic(env, index, "was given its " ++
+        "first page from before a revoke of its user, and the stream was not ended");
+}
+
 /// Session changes of the visitor since the ask. One its page read past
 /// came before the stream opened: the cookie must name its user, unless
 /// its window may have passed. The first its page did not read ends
@@ -1621,7 +1878,7 @@ fn watcher_first_page_changes(env: *Env, index: u8, version: i64) void {
     const visitor = &env.visitors[watcher.visitor];
     if (visitor.changes == watcher.ask_changes) return;
     const latest = visitor.latest().?;
-    if (latest.version <= version and latest.user != watcher.user and
+    if (latest.version <= version and latest.user != watcher.user_called and
         env.ticks + 1 < latest.tick + window_ticks and
         !session_list_crowded(env, env.ticks))
     {
@@ -1659,7 +1916,7 @@ fn event_version(env: *Env, index: u8, event: []const u8) i64 {
     const page = stream_page(
         &page_buffer,
         visitor_id(watcher.visitor),
-        watcher.user,
+        watcher.user_called,
         version,
         index,
         watcher.nonce,
@@ -1998,8 +2255,16 @@ fn call_watcher(env: *Env, call: Call) ?u8 {
     assert(ask.watcher < env.swarm.watchers_count);
     const watcher = &env.watchers[ask.watcher];
     assert(ask.nonce == watcher.nonce);
-    // Every render of a stream names who opened it.
-    if (call.visitor != visitor_id(watcher.visitor) or call.user != watcher.user) {
+    // Every render of a stream names who opened it: its cookie's user,
+    // or nobody for a cookie a revoke covers; once open, its first
+    // page's.
+    const resolved = cookie_resolved(env, watcher.user, watcher.issued_ms, watcher.ask_revokes);
+    const user_ok = switch (resolved) {
+        .user => |user| call.user == user,
+        .either => call.user == watcher.user or call.user == 0,
+    };
+    const user_open_ok = watcher.state != .open or call.user == watcher.user_called;
+    if (call.visitor != visitor_id(watcher.visitor) or !user_ok or !user_open_ok) {
         std.debug.panic("streams fuzz: a render of watcher {d}'s stream names visitor {x} " ++
             "and user {x}; it opened as visitor {x} and user {x}", .{
             ask.watcher, call.visitor, call.user, visitor_id(watcher.visitor), watcher.user,
@@ -2084,18 +2349,17 @@ fn transfer_answer(env: *Env, call: Call, seen: HandleRender) void {
     assert(seen.path.len > 0);
     const request = request_of_body(env, seen.body);
     assert(call.visitor == visitor_id(request.visitor));
+    const resolved =
+        cookie_resolved(env, request.cookie_user, request.cookie_issued_ms, request.sent_revokes);
+    switch (resolved) {
+        .user => |user| assert(call.user == user),
+        .either => assert(call.user == request.cookie_user or call.user == 0),
+    }
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
         return result_write(env, call, .failure, "the handler threw");
     }
-    request.session = if (!env.prng.chance(env.swarm.session))
-        .none
-    else if (env.prng.boolean())
-        .sign_out
-    else session: {
-        env.user_next += 1;
-        break :session .{ .sign_in = env.user_next };
-    };
+    request.session = if (!env.prng.chance(env.swarm.session)) .none else session_choose(env);
     var encoder: Encoder = .{ .buffer = env.answer };
     answer_head_encode(&encoder, request.session, 1);
     encoder.int(u16, write_sql.len);
@@ -2106,6 +2370,28 @@ fn transfer_answer(env: *Env, call: Call, seen: HandleRender) void {
     var page_buffer: [page_max]u8 = undefined;
     answer_tail_encode(&encoder, request_page(&page_buffer, request.tag));
     result_write(env, call, .success, encoder.written());
+}
+
+/// A session change: a sign-out, a sign-in as a new user, or a revoke
+/// of a user some visitor has now (alone, or with a sign-in as it: the
+/// same account on another browser, signing every other one out).
+fn session_choose(env: *Env) Session {
+    switch (env.prng.int_inclusive(u8, 3)) {
+        0 => return .sign_out,
+        1 => {},
+        2, 3 => if (env.revokes_count + 1 < revokes_max) {
+            const visitor = &env.visitors[env.prng.int_inclusive(u8, env.swarm.visitors_count - 1)];
+            if (visitor.user != 0) {
+                return if (env.prng.boolean())
+                    .{ .revoke = visitor.user }
+                else
+                    .{ .revoke_sign_in = visitor.user };
+            }
+        },
+        else => unreachable,
+    }
+    env.user_next += 1;
+    return .{ .sign_in = env.user_next };
 }
 
 /// A stream's render, first or again: the version its CALL's row
@@ -2174,7 +2460,7 @@ fn request_of_body(env: *Env, body: []const u8) *Request {
     return request;
 }
 
-/// `[status_len][status "ok"][session][user, sign in only][write_count]`.
+/// `[status_len][status "ok"][session][user, when the byte names one][write_count]`.
 fn answer_head_encode(encoder: *Encoder, session: Session, write_count: u8) void {
     const status = "ok";
     encoder.int(u16, status.len);
@@ -2182,9 +2468,15 @@ fn answer_head_encode(encoder: *Encoder, session: Session, write_count: u8) void
     switch (session) {
         .none => encoder.int(u8, @intFromEnum(protocol.SessionByte.none)),
         .sign_out => encoder.int(u8, @intFromEnum(protocol.SessionByte.sign_out)),
-        .sign_in => |user| {
+        .sign_in, .revoke, .revoke_sign_in => |user| {
             assert(user != 0);
-            encoder.int(u8, @intFromEnum(protocol.SessionByte.sign_in));
+            const byte: protocol.SessionByte = switch (session) {
+                .sign_in => .sign_in,
+                .revoke => .revoke,
+                .revoke_sign_in => .revoke_sign_in,
+                else => unreachable,
+            };
+            encoder.int(u8, @intFromEnum(byte));
             std.mem.writeInt(
                 u128,
                 encoder.buffer[encoder.len..][0..protocol.session_user_size],

@@ -900,3 +900,179 @@ test "seeded: update versioning monotonicity" {
 // Each helper is a direct call to test_execute with compile-time type
 // checking on all arguments. Optional assertion fields use Zig's
 // anonymous struct defaults — null/0 = don't check.
+
+// =====================================================================
+// Sessions: expiry and revocation (`docs/internal/decision-sessions.md`).
+// =====================================================================
+
+const constants = @import("framework/constants.zig");
+const marks = @import("framework/marks.zig");
+const revocations = @import("framework/revocations.zig");
+
+const session_now_ms: i64 = 1_765_000_000_000;
+
+/// The identity a cookie of `user`, visitor 7, stamped `issued_ms`
+/// resolves to at the state machine's clock.
+fn session_resolve(sm: *TestStateMachine, user: u128, issued_ms: i64) App.Identity {
+    var buf: [auth.cookie_value_max]u8 = undefined;
+    const value = auth.sign_cookie(&buf, .{
+        .visitor = 7,
+        .user = user,
+        .issued_ms = issued_ms,
+    }, sm_test_key);
+    const identity = sm.resolve_identity(value);
+    assert(identity.visitor == 7);
+    assert(!identity.is_new_visitor);
+    if (identity.user_ended) assert(identity.user == 0);
+    return identity;
+}
+
+/// A revoke of `user` at `now_ms`, committed as the server commits
+/// one: written in a transaction, then told to the cache.
+fn session_revoke(sm: *TestStateMachine, user: u128, now_ms: i64) revocations.Cutoff {
+    const cutoff = sm.revoke_cutoff(.{ .revoke = user }, now_ms).?;
+    const timestamp_s = @divFloor(now_ms, std.time.ms_per_s);
+    sm.begin_batch();
+    assert(sm.revoke_write(cutoff, timestamp_s));
+    sm.commit_batch();
+    sm.revoke_committed(cutoff, timestamp_s);
+    return cutoff;
+}
+
+test "sessions: a cookie is valid exactly 30 days after its stamp, ended a millisecond later" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(session_now_ms);
+
+    const at_edge = session_resolve(&sm, 5, session_now_ms - constants.session_lifetime_ms);
+    try std.testing.expectEqual(@as(u128, 5), at_edge.user);
+    try std.testing.expect(!at_edge.user_ended);
+
+    const mark = marks.check("session: expired");
+    const past = session_resolve(&sm, 5, session_now_ms - constants.session_lifetime_ms - 1);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u128, 0), past.user);
+    try std.testing.expect(past.user_ended);
+    try std.testing.expect(past.cookie_stale());
+
+    // A cookie that names nobody does not expire.
+    const anonymous = session_resolve(&sm, 0, session_now_ms - 10 * constants.session_lifetime_ms);
+    try std.testing.expect(!anonymous.user_ended);
+}
+
+test "sessions: a stamp up to the margin ahead of the clock is valid, past it ended" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(session_now_ms);
+
+    const ahead_max_ms = constants.session_issued_ahead_max_ms;
+    const at_edge = session_resolve(&sm, 5, session_now_ms + ahead_max_ms);
+    try std.testing.expectEqual(@as(u128, 5), at_edge.user);
+
+    const mark = marks.check("session: issued ahead of the clock");
+    const past = session_resolve(&sm, 5, session_now_ms + ahead_max_ms + 1);
+    try mark.expect_hit();
+    try std.testing.expect(past.user_ended);
+}
+
+test "sessions: a revoke ends cookies at or before its cutoff, not after, not another user's" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(session_now_ms);
+
+    const cutoff = session_revoke(&sm, 5, session_now_ms);
+    try std.testing.expectEqual(session_now_ms, cutoff.before_ms);
+    const mark = marks.check("session: revoked");
+    try std.testing.expect(session_resolve(&sm, 5, cutoff.before_ms).user_ended);
+    try mark.expect_hit();
+    try std.testing.expect(!session_resolve(&sm, 5, cutoff.before_ms + 1).user_ended);
+    try std.testing.expect(!session_resolve(&sm, 6, cutoff.before_ms).user_ended);
+}
+
+test "sessions: a clock that steps back neither frees a cookie nor revokes a new sign-in" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+
+    // A sign-in at T.
+    sm.set_time(session_now_ms);
+    const issued_ms = sm.sign_in_stamp(session_now_ms);
+    try std.testing.expectEqual(session_now_ms, issued_ms);
+
+    // The clock steps back 10 s; a revoke then still covers the cookie.
+    const back_ms = session_now_ms - 10 * std.time.ms_per_s;
+    sm.set_time(back_ms);
+    const cutoff = session_revoke(&sm, 5, back_ms);
+    try std.testing.expectEqual(issued_ms, cutoff.before_ms);
+    try std.testing.expect(session_resolve(&sm, 5, issued_ms).user_ended);
+
+    // A sign-in a second later is stamped after the cutoff, ahead of the
+    // clock by less than the margin: valid.
+    sm.set_time(back_ms + std.time.ms_per_s);
+    const issued_again_ms = sm.sign_in_stamp(back_ms + std.time.ms_per_s);
+    try std.testing.expectEqual(cutoff.before_ms + 1, issued_again_ms);
+    const again = session_resolve(&sm, 5, issued_again_ms);
+    try std.testing.expectEqual(@as(u128, 5), again.user);
+
+    // A second revoke, still behind, is past every stamp given.
+    const cutoff_second = session_revoke(&sm, 5, back_ms + std.time.ms_per_s);
+    try std.testing.expectEqual(issued_again_ms, cutoff_second.before_ms);
+    try std.testing.expect(session_resolve(&sm, 5, issued_again_ms).user_ended);
+}
+
+test "sessions: past the cache's size, a cookie at or before the floor is read from the table" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(session_now_ms);
+
+    // Users 1 ..= cache_max + 1, a millisecond apart: user 1's entry is
+    // let go of, and the floor is its cutoff.
+    const users = constants.revocations_cache_max + 1;
+    var cutoff_first: i64 = 0;
+    for (1..users + 1) |user| {
+        const now_ms = session_now_ms + @as(i64, @intCast(user));
+        sm.set_time(now_ms);
+        const cutoff = session_revoke(&sm, user, now_ms);
+        if (user == 1) cutoff_first = cutoff.before_ms;
+    }
+    try std.testing.expectEqual(cutoff_first, sm.revocations.floor_ms);
+    try std.testing.expectEqual(@as(?i64, null), sm.revocations.cutoff_of(1));
+
+    // Not known to the cache: read, and right both ways.
+    const check = sm.revocations.check(1, cutoff_first);
+    try std.testing.expectEqual(revocations.Check.unknown, check);
+    try std.testing.expect(session_resolve(&sm, 1, cutoff_first).user_ended);
+    try std.testing.expect(!session_resolve(&sm, 1, cutoff_first + 1).user_ended);
+    const never = users + 1;
+    const check_never = sm.revocations.check(never, cutoff_first);
+    try std.testing.expectEqual(revocations.Check.unknown, check_never);
+    try std.testing.expect(!session_resolve(&sm, never, cutoff_first).user_ended);
+    // Known: the newest.
+    try std.testing.expect(session_resolve(&sm, users, sm.now_ms).user_ended);
+}
+
+test "sessions: a restart loads the revocations, and stamps a sign-in after the newest" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(session_now_ms);
+    const cutoff = session_revoke(&sm, 5, session_now_ms);
+
+    // Another process on the same database, its clock behind.
+    var sm_next = TestStateMachine.init(&storage, 1, sm_test_key);
+    const back_ms = session_now_ms - std.time.ms_per_s;
+    sm_next.set_time(back_ms);
+    try std.testing.expectEqual(@as(?i64, cutoff.before_ms), sm_next.revocations.cutoff_of(5));
+    try std.testing.expect(session_resolve(&sm_next, 5, cutoff.before_ms).user_ended);
+    try std.testing.expect(sm_next.sign_in_stamp(back_ms) > cutoff.before_ms);
+}

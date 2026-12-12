@@ -72,11 +72,44 @@ export function handle(_ctx: HandleContext) {
   streams. Datastar opens them again, and the pages come back rendered
   for the new user.
 
+## How long a sign-in lasts
+
+A sign-in lasts 30 days from the moment it was made. Using the site
+does not extend it; signing in again starts a new 30 days. After that
+the browser's next request has `user` null, and the browser keeps its
+`visitor`.
+
+## Signing a user out everywhere
+
+A sign-out only changes the browser that asked. To end a user's
+sign-ins on every browser, a `handle` revokes the user:
+
+```ts
+// Sign this user out on every browser, this one included.
+return { status: "ok", session: { revoke: userId } };
+
+// Sign out every other browser, and keep this one signed in.
+return { status: "ok", session: { signIn: ctx.user, revoke: true } };
+```
+
+The example's `handlers/logout_everywhere.ts` does the second.
+
+- Every browser signed in as that user before the revoke is signed out
+  on its next request, and its live pages are closed at once.
+- `{ signIn, revoke: true }` signs this browser in again after the
+  revoke, so it stays signed in.
+- A revoke takes effect only if the handle's writes are saved, as a
+  sign-in does.
+- A worker's completion and a cron may revoke (`{ revoke: userId }`),
+  for an account closed by a job. They cannot sign a browser in.
+- A handle that revokes is a write, even with no `db` call: rebuild the
+  project after adding one.
+
 ## What a session does not do
 
 - A sign-out changes this browser's cookie. A copy of the cookie taken
-  before it is still signed in, for up to a year, live pages included:
-  there is no list of sessions on the server to strike it from.
+  before it is still signed in until its 30 days end or its user is
+  revoked, live pages included.
 - The cookie has no `Secure` attribute. Serve the site over TLS and
   have your proxy add it if it should never travel in clear.
 - Changing the server's key (`SECRET_KEY`) signs everyone out and

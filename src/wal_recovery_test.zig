@@ -104,7 +104,7 @@ const Fixture = struct {
     /// log is closed, as the process's death closes it.
     fn dispatch_uncommitted(f: *Fixture, wal: *Wal) void {
         const d = sample_dispatch();
-        wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, &f.scratch);
+        wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, null, &f.scratch);
         var lost = f.marker;
         assert(wal.commit_prepared(&lost, &f.scratch));
         wal.deinit();
@@ -120,6 +120,7 @@ const Fixture = struct {
             "",
             0,
             .{ .op = op, .index = 0 },
+            null,
             &f.scratch,
         );
         var lost = f.marker;
@@ -702,7 +703,7 @@ const lineage_b: u128 = 0xb2;
 fn transaction_dispatch(f: *Fixture, storage: *Storage, wal: *Wal, dies: bool) bool {
     const d = sample_dispatch();
     storage.begin();
-    wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, &f.scratch);
+    wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, null, &f.scratch);
     if (!wal.commit_prepared(storage, &f.scratch)) {
         wal.transaction_rolled_back();
         storage.rollback();

@@ -481,6 +481,13 @@ rest is deferred, each with why and what would start it.
 
 ### Deferred until after the MVP
 
+- [ ] **Write ownership: `// writes:` and `// shared_writes:` on a
+  handle** (owner, 2026-12-11: a missing feature, to be built after the
+  MVP; not a design that was dropped). A handle declares the columns it
+  alone may write, or the columns it writes with others, and the build
+  refuses any other writer. Designed in
+  `docs/plans/draft_handle-write-ownership.md` (2026-04-30); nothing of
+  it is in the scanner, and no other list named it until now.
 - [ ] **Live updates: a live operation with a Zig handler** (2026-12-11,
   `docs/internal/decision-live-updates.md`). The build refuses one
   (`src/app.zig`, after `is_live`): a stream's first render is answered
@@ -530,19 +537,32 @@ rest is deferred, each with why and what would start it.
   check address, a reference on each failure page that names the log
   line, and cache headers that keep a proxy from storing a failure
   page (check what the failure page sends today first).
-- [ ] **Sessions, what the first version does not do**: no table, so
-  signing out does not revoke a copied cookie (it lives a year), and
-  nothing ends a session but a sign-out; no `Secure` attribute (the
-  server does not know whether it is behind TLS); no rotation of the
-  visitor id, nor of the key (changing it makes every browser a new
-  visitor); a request answered as unmapped sets no cookie, so a new
-  visitor's first request to an address no route has gets none.
+- [ ] **Sessions, what is not done** (expiry and revocation landed
+  2026-12-11, `docs/internal/decision-sessions.md`): no `Secure`
+  attribute (the server does not know whether it is behind TLS); no
+  rotation of the visitor id, nor of the key (changing it makes every
+  browser a new visitor); a request answered as unmapped sets no
+  cookie, so a new visitor's first request to an address no route has
+  gets none. Open from the revocation work:
+  - a clock set back across a restart lets a cookie stamped up to 60 s
+    ahead escape a revoke made in that minute (the new process does
+    not know the old one's stamps);
+  - start-up recovery does not replay the log's revocations into the
+    table, and a restored copy of the database forgets later ones;
+    decide whether a revoke's entry should move the marker as a
+    worker's does;
+  - a request resolved before a revoke and waiting for the mutation
+    turn runs as the revoked user (accepted; documented);
+  - pruning by the wall clock: a clock set far ahead and back prunes
+    early.
 - [ ] **Live updates, what the first version does not do**
   (`docs/internal/decision-live-updates.md`). A page is sent again for
   a whole table, not for the rows it read: per-row invalidation would
   need what each query read and each write touched. A cookie copied
   before a sign-out can still open a stream more than 5 s after it (the
-  session window). Access that depends on a row the page does not read
+  session window), until its 30 days end or its user is revoked; a
+  session that expires while its stream is open keeps it to the
+  stream's lifetime. Access that depends on a row the page does not read
   is not checked again when that row changes. A reader that takes each
   event in just under 30 s keeps its stream, its pages late. A page is
   the whole document each time, at most 65,095 bytes. Without a proxy,

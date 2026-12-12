@@ -2,9 +2,15 @@ const std = @import("std");
 const assert = std.debug.assert;
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
+const constants = @import("framework/constants.zig");
+const revocations = @import("framework/revocations.zig");
+const Revocations = revocations.Revocations;
 // Tracer removed from SM — owned by server. See framework/trace.zig.
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
+
+const marks = @import("framework/marks.zig");
+const log = marks.wrap_log(std.log.scoped(.state_machine));
 
 /// Storage result — the availability contract between framework and database.
 ///
@@ -77,16 +83,24 @@ pub fn StateMachineType(comptime Storage: type) type {
         /// to its end (`PipelineSlot.now_ms`). Zero until the first tick.
         now_ms: i64,
 
+        /// The revocations of sessions, cached from the database's
+        /// `tiger_web_revoked` (`revocations.zig`): read at `init`,
+        /// told each revoke after its commit by the server.
+        revocations: Revocations,
+
         pub fn init(
             storage: *Storage,
             prng_seed: u64,
             secret_key: *const [auth.key_length]u8,
         ) StateMachine {
+            var newest: [constants.revocations_cache_max]revocations.Cutoff = undefined;
+            const loaded = storage.revoked_load(&newest);
             return .{
                 .storage = storage,
                 .prng = PRNG.from_seed(prng_seed),
                 .secret_key = secret_key,
                 .now_ms = 0,
+                .revocations = Revocations.init(newest[0..loaded.count], loaded.floor_ms),
             };
         }
 
@@ -116,23 +130,33 @@ pub fn StateMachineType(comptime Storage: type) type {
         }
 
         /// Resolve the request's cookie (`tiger_id`'s value, null when
-        /// it sent none) → identity. Cross-cutting auth concern owned by
-        /// the SM, not the handlers. A cookie that does not verify (an
-        /// old format, another key, a byte changed) is no cookie: the
-        /// browser is a new visitor, with nobody signed in. Called once
-        /// per request; the caller keeps the identity to the request's
-        /// end.
+        /// it sent none) → identity, at the server's clock (`now_ms`,
+        /// the tick the request was dispatched in). Cross-cutting auth
+        /// concern owned by the SM, not the handlers. A cookie that does
+        /// not verify (an old format, another key, a byte changed) is no
+        /// cookie: the browser is a new visitor, with nobody signed in.
+        /// One that verifies and names a user whose session is over
+        /// (`session_over`) keeps its visitor, names nobody, and is
+        /// rewritten so (`user_ended`). Called once per request; the
+        /// caller keeps the identity to the request's end.
         pub fn resolve_identity(
             self: *StateMachine,
             cookie: ?[]const u8,
         ) App.Identity {
+            // A cookie written for this request is stamped now; zero
+            // before the first tick, which no request precedes.
+            const issued_ms = @max(self.now_ms, 1);
             if (cookie) |value| {
                 if (auth.verify_cookie(value, self.secret_key)) |verified| {
                     assert(verified.visitor != 0);
+                    assert(verified.issued_ms > 0);
+                    const over = verified.user != 0 and self.session_over(verified);
                     return .{
                         .visitor = verified.visitor,
-                        .user = verified.user,
+                        .user = if (over) 0 else verified.user,
                         .is_new_visitor = false,
+                        .user_ended = over,
+                        .issued_ms = issued_ms,
                     };
                 }
             }
@@ -140,7 +164,109 @@ pub fn StateMachineType(comptime Storage: type) type {
                 .visitor = mint_visitor(&self.prng),
                 .user = 0,
                 .is_new_visitor = true,
+                .issued_ms = issued_ms,
             };
+        }
+
+        /// The session a signed-in cookie names is over: it was issued
+        /// more than `session_lifetime_ms` before now, more than
+        /// `session_issued_ahead_max_ms` after now (the clock stepped
+        /// back since), or at or before its user's cutoff (revoked).
+        fn session_over(self: *StateMachine, cookie: auth.CookieIdentity) bool {
+            assert(cookie.user != 0);
+            const now_ms = self.now_ms;
+            if (cookie.issued_ms > now_ms + constants.session_issued_ahead_max_ms) {
+                log.mark.debug("session: issued ahead of the clock", .{});
+                return true;
+            }
+            if (now_ms - cookie.issued_ms > constants.session_lifetime_ms) {
+                log.mark.debug("session: expired", .{});
+                return true;
+            }
+            if (self.revoked(cookie.user, cookie.issued_ms)) {
+                log.mark.debug("session: revoked", .{});
+                return true;
+            }
+            return false;
+        }
+
+        /// A cookie of `user` issued at `issued_ms` is at or before the
+        /// user's cutoff: from the cache, or one point read when it
+        /// cannot tell (`Revocations.Check.unknown`). Under
+        /// `constants.verify` the table is read every time and the cache
+        /// must agree with it.
+        fn revoked(self: *StateMachine, user: u128, issued_ms: i64) bool {
+            const result = switch (self.revocations.check(user, issued_ms)) {
+                .valid => false,
+                .revoked => true,
+                .unknown => unknown: {
+                    const before_ms = self.storage.revoked_read(user);
+                    break :unknown before_ms != null and issued_ms <= before_ms.?;
+                },
+            };
+            if (constants.verify) {
+                const before_ms = self.storage.revoked_read(user);
+                assert(result == (before_ms != null and issued_ms <= before_ms.?));
+                if (self.revocations.cutoff_of(user)) |cached| assert(cached == before_ms.?);
+            }
+            return result;
+        }
+
+        /// The revocation a handle's session change makes, made at the
+        /// operation's time `now_ms`, or null when it revokes nobody.
+        /// The same before and after the commit: nothing else changes
+        /// the cache in between (`Revocations.cutoff`).
+        pub fn revoke_cutoff(
+            self: *const StateMachine,
+            session: App.SessionAction,
+            now_ms: i64,
+        ) ?revocations.Cutoff {
+            assert(now_ms > 0);
+            const user = session.revokes() orelse return null;
+            assert(user != 0);
+            return .{ .user = user, .before_ms = self.revocations.cutoff(now_ms) };
+        }
+
+        /// Write a revocation in the handle's transaction, before its
+        /// log entry. `timestamp_s` is the entry's (`prune_below_ms`).
+        /// False: the write failed, and the caller rolls back.
+        pub fn revoke_write(
+            self: *StateMachine,
+            cutoff: revocations.Cutoff,
+            timestamp_s: i64,
+        ) bool {
+            assert(self.storage.in_transaction());
+            assert(cutoff.user != 0);
+            return self.storage.revoke_write(
+                cutoff.user,
+                cutoff.before_ms,
+                revocations.prune_below_ms(timestamp_s),
+            );
+        }
+
+        /// A revocation's transaction committed: the cache takes it,
+        /// with the same pruning the table did.
+        pub fn revoke_committed(
+            self: *StateMachine,
+            cutoff: revocations.Cutoff,
+            timestamp_s: i64,
+        ) void {
+            assert(!self.storage.in_transaction());
+            self.revocations.committed(
+                cutoff.user,
+                cutoff.before_ms,
+                revocations.prune_below_ms(timestamp_s),
+            );
+            if (constants.verify) {
+                assert(self.storage.revoked_read(cutoff.user).? == cutoff.before_ms);
+            }
+        }
+
+        /// The stamp of a cookie a committed sign-in writes, at the
+        /// operation's time (`Revocations.stamp`).
+        pub fn sign_in_stamp(self: *StateMachine, now_ms: i64) i64 {
+            assert(now_ms > 0);
+            return self.revocations.stamp(now_ms);
         }
 
         fn mint_visitor(prng: *PRNG) u128 {

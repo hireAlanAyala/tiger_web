@@ -29,5 +29,6 @@
   "send_order_email": 27,
   "list_items": 28,
   "create_item": 29,
-  "purge_login_codes": 30
+  "purge_login_codes": 30,
+  "logout_everywhere": 31
 }

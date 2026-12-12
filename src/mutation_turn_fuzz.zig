@@ -1367,7 +1367,11 @@ fn watcher_ask(env: *Env, index: u8) void {
     const path = std.fmt.bufPrint(&path_buffer, "/products/{s}/inventory", .{&id_hex}) catch
         unreachable;
     const cookie = env.io.cookie;
-    env.io.cookie = .{ .signed = .{ .visitor = watcher_visitor(index), .user = 0 } };
+    env.io.cookie = .{ .signed = .{
+        .visitor = watcher_visitor(index),
+        .user = 0,
+        .issued_ms = sim_io.cookie_issued_ms,
+    } };
     env.io.inject_get_datastar(watcher_client_first + index, path);
     env.io.cookie = cookie;
     watcher.state = .opening;

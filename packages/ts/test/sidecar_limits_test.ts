@@ -786,7 +786,8 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 }
 
 // --- A handle's session change: the byte after the status, and the
-// user id after it when it signs in. Anything else fails the request.
+// user id after it when it names one (sign in, revoke, revoke and sign
+// in). Anything else fails the request.
 {
   const sessionAt = 2 + 2; // after [status_len:2]["ok"]
   const answerFor = async (returned: unknown) => {
@@ -807,6 +808,17 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     JSON.stringify(idBytes) === JSON.stringify([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
     `${failure(signIn)} ${idBytes}`);
   check("and the write count after it", signIn.data[sessionAt + 17] === 0);
+  const littleEndian = JSON.stringify([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  const revoke = await answerFor({ status: "ok", session: { revoke: user } });
+  check("revoke: byte 3, then the id, 16 bytes little-endian",
+    revoke.flag === ResultFlag.success && revoke.data[sessionAt] === 3 &&
+    JSON.stringify(Array.from(revoke.data.subarray(sessionAt + 1, sessionAt + 17))) === littleEndian &&
+    revoke.data[sessionAt + 17] === 0, failure(revoke));
+  const revokeSignIn = await answerFor({ status: "ok", session: { revoke: true, signIn: user } });
+  check("revoke and sign in: byte 4, then the id",
+    revokeSignIn.flag === ResultFlag.success && revokeSignIn.data[sessionAt] === 4 &&
+    JSON.stringify(Array.from(revokeSignIn.data.subarray(sessionAt + 1, sessionAt + 17))) ===
+      littleEndian && revokeSignIn.data[sessionAt + 17] === 0, failure(revokeSignIn));
   const refusals: Array<[string, unknown, string]> = [
     ["an id of zero", { signIn: "0".repeat(32) }, "not all zero"],
     ["an id too short", { signIn: "abc" }, "32 hex characters"],
@@ -814,10 +826,16 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     ["a number for an id", { signIn: 7 }, "32 hex characters"],
     ["another word", "signIn", "or \"signOut\""],
     ["a key too many", { signIn: user, as: "admin" }, "32 hex characters"],
+    ["a revoke of zero", { revoke: "0".repeat(32) }, "not all zero"],
+    ["a revoke not hex", { revoke: "x" }, "32 hex characters"],
+    ["revoke: false beside a sign-in", { signIn: user, revoke: false }, "{ revoke: id }"],
+    ["revoke: an id beside a sign-in", { signIn: user, revoke: user }, "{ revoke: id }"],
+    ["revoke: true alone", { revoke: true }, "{ revoke: id }"],
+    ["an array", [user], "{ revoke: id }"],
   ];
   for (const [what, session, text] of refusals) {
     const refused = failure(await answerFor({ status: "ok", session }));
-    check(`sign in refused: ${what}`, refused.includes(text), refused);
+    check(`session refused: ${what}`, refused.includes(text), refused);
   }
   const old = failure(await answerFor({ status: "ok", sessionAction: "set_authenticated" }));
   check("the old sessionAction is refused by name", old.includes("`sessionAction` is gone"), old);
@@ -856,6 +874,16 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const signsOut = failure(await call("handle_render",
     handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser));
   check("a cron that signs out fails", signsOut.includes("has no browser"), signsOut);
+  cronSession = { signIn: "0102030405060708090a0b0c0d0e0f10", revoke: true };
+  const revokesSignsIn = failure(await call("handle_render",
+    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser));
+  check("a cron that revokes and signs in fails", revokesSignsIn.includes("has no browser"),
+    revokesSignsIn);
+  cronSession = { revoke: "0102030405060708090a0b0c0d0e0f10" };
+  const revokes = await call("handle_render",
+    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser);
+  check("a cron may revoke a user: byte 3 and the id", revokes.flag === ResultFlag.success &&
+    revokes.data[2 + 2] === 3 && revokes.data.length === answerNoWrites + 16, failure(revokes));
   cronSession = null;
 }
 

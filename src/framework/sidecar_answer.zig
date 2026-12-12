@@ -354,13 +354,15 @@ pub fn SidecarAnswerType(comptime App: type) type {
             if (!slot.is_mutation) {
                 const write_count = slot.handle_write_count;
                 const dispatch_count = slot.handle_dispatch_count;
-                if (write_count > 0 or dispatch_count > 0) {
-                    log.mark.warn("sidecar: read operation .{s} returned {d} writes and " ++
-                        "{d} dispatches. Refused: the operation is not marked as a " ++
-                        "write. Rebuild the project.", .{
+                const revokes = slot.handle_session.revokes() != null;
+                if (write_count > 0 or dispatch_count > 0 or revokes) {
+                    log.mark.warn("sidecar: read operation .{s} returned {d} writes, " ++
+                        "{d} dispatches and {s}. Refused: the operation is not marked as " ++
+                        "a write. Rebuild the project.", .{
                         @tagName(slot.operation),
                         write_count,
                         dispatch_count,
+                        if (revokes) "a revoke" else "no revoke",
                     });
                     return .failed;
                 }
@@ -409,10 +411,12 @@ pub fn SidecarAnswerType(comptime App: type) type {
         }
 
         /// The session part of a handle answer at `pos`: one byte, and
-        /// the user id after it when it signs in
+        /// the user id after it when it names one
         /// (`protocol.SessionByte`). Refused: a byte that is none of
-        /// them, an id of zero, and any session change from a worker's
-        /// completion or a cron's run, which have no browser.
+        /// them, an id of zero, and any change but a plain revoke from a
+        /// worker's completion or a cron's run, which have no browser.
+        /// A revoke from a read operation is refused with its writes
+        /// (`parse_handle_answer`).
         fn parse_session_into_slot(
             slot: *Slot,
             data: []const u8,
@@ -427,26 +431,25 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return error.Session;
             };
             pos += 1;
+            var user: u128 = 0;
+            if (session_byte.names_user()) {
+                if (pos + protocol.session_user_size > data.len) return error.Short;
+                user = std.mem.readInt(u128, data[pos..][0..protocol.session_user_size], .little);
+                pos += protocol.session_user_size;
+                if (user == 0) {
+                    log.mark.warn("sidecar: handle RESULT refused: .{s} names user zero " ++
+                        "in its session change", .{@tagName(slot.operation)});
+                    return error.Session;
+                }
+            }
             slot.handle_session = switch (session_byte) {
                 .none => .none,
                 .sign_out => .sign_out,
-                .sign_in => sign_in: {
-                    if (pos + protocol.session_user_size > data.len) return error.Short;
-                    const user = std.mem.readInt(
-                        u128,
-                        data[pos..][0..protocol.session_user_size],
-                        .little,
-                    );
-                    pos += protocol.session_user_size;
-                    if (user == 0) {
-                        log.mark.warn("sidecar: handle RESULT refused: .{s} signs in " ++
-                            "as user zero", .{@tagName(slot.operation)});
-                        return error.Session;
-                    }
-                    break :sign_in .{ .sign_in = user };
-                },
+                .sign_in => .{ .sign_in = user },
+                .revoke => .{ .revoke = user },
+                .revoke_sign_in => .{ .revoke_sign_in = user },
             };
-            if (slot.handle_session != .none) {
+            if (slot.handle_session.changes_browser()) {
                 const no_browser = slot.worker_completes_op != 0 or App.is_cron(slot.operation);
                 if (no_browser) {
                     log.mark.warn("sidecar: handle RESULT refused: .{s} changes a " ++

@@ -44,6 +44,7 @@ pub const Operation = enum(u16) {
     list_items = 28,
     create_item = 29,
     purge_login_codes = 30,
+    logout_everywhere = 31,
 
     /// Derived by the scanner from each [handle]: an operation is a
     /// read only when its handler cannot write or dispatch. An
@@ -82,6 +83,7 @@ pub const Operation = enum(u16) {
             .list_items,
             .create_item,
             .purge_login_codes,
+            .logout_everywhere,
             => true,
         };
     }
@@ -123,6 +125,7 @@ pub const Operation = enum(u16) {
             .list_items,
             .create_item,
             .purge_login_codes,
+            .logout_everywhere,
             => false,
         };
     }
@@ -146,8 +149,9 @@ pub const Status = enum(u8) {
     insufficient_inventory = 5,
     invalid_code = 6,
     not_found = 7,
-    order_not_pending = 8,
-    version_conflict = 9,
+    not_signed_in = 8,
+    order_not_pending = 9,
+    version_conflict = 10,
 
     pub fn from_string(name: []const u8) ?Status {
         inline for (@typeInfo(Status).@"enum".fields) |f| {
@@ -161,7 +165,7 @@ pub const Status = enum(u8) {
 /// operations.json. A sidecar reports the checksum of its registry
 /// in READY and the server refuses a different one. protocol.zig
 /// asserts at comptime that this equals the enum's own checksum.
-pub const registry_checksum: u32 = 0xc08bb072;
+pub const registry_checksum: u32 = 0x19ae8567;
 
 /// The routes, from the handlers' `// match` directives, most specific
 /// pattern first. `Route` is the framework's route type for this
@@ -174,6 +178,7 @@ pub fn routes(comptime Route: type) []const Route {
         .{ .operation = .cancel_order, .method = .post, .pattern = "/orders/:id/cancel", .query_params = &.{} },
         .{ .operation = .complete_order, .method = .post, .pattern = "/orders/:id/complete", .query_params = &.{} },
         .{ .operation = .get_product_inventory, .method = .get, .pattern = "/products/:id/inventory", .query_params = &.{} },
+        .{ .operation = .logout_everywhere, .method = .post, .pattern = "/logout/everywhere", .query_params = &.{} },
         .{ .operation = .request_login_code, .method = .post, .pattern = "/login/request", .query_params = &.{} },
         .{ .operation = .verify_login_code, .method = .post, .pattern = "/login/verify", .query_params = &.{} },
         .{ .operation = .delete_collection, .method = .delete, .pattern = "/collections/:id", .query_params = &.{} },
@@ -200,7 +205,7 @@ pub fn routes(comptime Route: type) []const Route {
 /// [prefetch], and where each parameter is found in the request.
 /// Indexed by operation value. Null: two round trips, or a native
 /// handler. `PrefetchSpec` is the framework's type.
-pub fn prefetch_specs(comptime PrefetchSpec: type) [31]?PrefetchSpec {
+pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
     return .{
         null, // .root
         .{ .queries = &.{
@@ -404,6 +409,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [31]?PrefetchSpec {
                 .key = "expired",
             },
         } }, // .purge_login_codes
+        .{ .queries = &.{} }, // .logout_everywhere — no SQL
     };
 }
 
@@ -411,7 +417,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [31]?PrefetchSpec {
 /// for a run of it to answer. Its `// timeout` directive's, or the
 /// default for a worker that declares none. Indexed by operation
 /// value. Null: not a worker.
-pub const worker_timeouts_ms = [31]?u32{
+pub const worker_timeouts_ms = [32]?u32{
     null, // not a worker: .root
     null, // not a worker: .create_product
     null, // not a worker: .get_product
@@ -443,12 +449,13 @@ pub const worker_timeouts_ms = [31]?u32{
     null, // not a worker: .list_items
     null, // not a worker: .create_item
     null, // not a worker: .purge_login_codes
+    null, // not a worker: .logout_everywhere
 };
 
 /// Each cron's interval in milliseconds: its `// every` directive's,
 /// from the end of one run to the start of the next. Indexed by
 /// operation value. Null: not a cron.
-pub const cron_intervals_ms = [31]?u32{
+pub const cron_intervals_ms = [32]?u32{
     null, // not a cron: .root
     null, // not a cron: .create_product
     null, // not a cron: .get_product
@@ -480,12 +487,13 @@ pub const cron_intervals_ms = [31]?u32{
     null, // not a cron: .list_items
     null, // not a cron: .create_item
     60000, // .purge_login_codes
+    null, // not a cron: .logout_everywhere
 };
 
 /// Whether each operation is live: its `[route]` has `// live`, and a
 /// page of it that a browser holds open is sent again when a table
 /// it read is written. Indexed by operation value.
-pub const live_operations = [31]bool{
+pub const live_operations = [32]bool{
     false, // .root
     false, // .create_product
     false, // .get_product
@@ -517,6 +525,7 @@ pub const live_operations = [31]bool{
     false, // .list_items
     false, // .create_item
     false, // .purge_login_codes
+    false, // .logout_everywhere
 };
 
 /// The project's native (Zig) handlers, by operation. An operation

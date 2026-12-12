@@ -210,7 +210,9 @@ back the dispatcher:
   `tiger_id` cookie), resolved once per request onto its connection
   and kept across a wait for the mutation turn; every CALL carries
   both after the time, and a handle's sign-in or sign-out is set in
-  the cookie after the commit (`docs/internal/decision-sessions.md`).
+  the cookie after the commit; a revoke is written in its transaction
+  and told to the revocations' cache and the streams after it
+  (`docs/internal/decision-sessions.md`).
 - `sidecar_channels: [sidecar_count]SidecarChannel` — per-Unix-socket
   transport state, one channel per sidecar process the supervisor
   spawned. Each carries a `ready` flag (READY-handshake state) and
@@ -241,7 +243,8 @@ which is rendered again: one at a time, 500 ms apart for a stream,
 round robin, after completions and crons. Its request, kept in the
 receive buffer, runs through the pipeline again as a `.stream` slot; an
 unchanged page is not sent. Streams end after about ten minutes, when
-their client goes, and when their visitor's session changes, never
+their client goes, when their visitor's session changes and when
+their user is revoked, never
 with the terminating chunk, so Datastar opens them again. See
 `docs/internal/decision-live-updates.md`.
 
@@ -276,7 +279,14 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
   accepts work: a worker entry past the marker did not commit and is
   moved, with what follows it, to `<db>.wal.aside-...`; a log of
   another lineage is refused
-  (`docs/internal/decision-wal-dispatch-crash.md`). The prefix
+  (`docs/internal/decision-wal-dispatch-crash.md`).
+- The cutoffs of revoked sessions (table `tiger_web_revoked`: a user,
+  and the time at or before which its cookies name nobody), written in
+  the transaction of the handle that revokes and recorded at the end of
+  its log entry (WAL format 3); the newest 256 and a floor are cached
+  in memory (`revocations.zig`). A signed-in cookie also ends 30 days
+  after the stamp it carries (`docs/internal/decision-sessions.md`).
+  The prefix
   `tiger_web_` is reserved for the framework's tables: SQLite's
   authorizer (`authorize` in `storage.zig`, installed on every
   connection) denies a handler's SQL any action on such a name, and
@@ -299,7 +309,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), checks each operation's phases (a request: route, prefetch, handle, render; a worker: `[worker]` and handle, no render, `worker_check`; a cron: `[cron]`, prefetch and handle, `cron_check`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout`, a cron's `// every` and a route's `// live` (`live_check`: a read with a GET match and a render) |
 | `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor and user: `operation_context_size`), the session byte of a handle answer (`SessionByte`), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
+| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor and user: `operation_context_size`), the session byte of a handle answer (`SessionByte`: none, sign in, sign out, revoke, revoke and sign in, protocol 12), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
@@ -323,7 +333,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/sse.zig` | Datastar events (one `data:` line per line of a page) and a stream's parts: its headers (chunked, `X-Accel-Buffering: no`), an event or heartbeat as one chunk, the refusal with `retry: N`; never the terminating chunk. `http_response.stream_page_max` (65,095 bytes) is the page one event holds |
 | `src/framework/http.zig` | HTTP/1.0+1.1 request parser, given the project's `request_body_max` (pure parser, no response encoding — see decisions/always-200.md); the send and large response buffer sizes |
 | `src/framework/io.zig` | The IO layer: wraps TigerBeetle's IO (`io/linux.zig` io_uring, `io/darwin.zig` kqueue), `try_accept` for synchronous non-blocking accept, `peer_pid` (the process on the other end of a Unix socket, from the kernel), `run_once_for_ns` (ours) |
-| `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index |
+| `src/framework/wal.zig` | `WalType(Operation)` — SQL-write WAL: entries, the order of a transaction (`commit_prepared`), and the start that reads the log against the database's lineage and marker (`open`, `recover`, `set_aside`) and rebuilds the pending index. An entry whose handle revoked ends with the revoke's record (`EntryHeader.revoke`, `revocation`, `body_sections`; format 3) |
 | `src/framework/protocol.zig` | Sidecar wire protocol — self-describing binary rows, frame IO, type tags, registry checksum, and the limits (`sql_max`, `writes_max`, `queries_max`, `declarations_max`, `cell_value_max`, …), each with its reasoning. Also the time limits the build names: a request CALL's (`sidecar_response_timeout_ms`, 5 s), a worker's timeout range and default (`worker_timeout_min_ms`, `worker_timeout_default_ms`, `worker_timeout_max_ms`), `in_flight_workers_max`, and the crons' (`cron_interval_min_ms`, `cron_interval_max_ms`, `crons_max`, `cron_backoff_max_ms`); `constants.zig` gives them on. Knows no project: its limits are framework limits, and a project asserts its own needs fit (`examples/ecommerce-zig/project.zig`) |
 | `src/framework/sidecar_dispatch.zig` | handle_render CALL layout — `HandleRenderType(body_max)` (`build_args`, `build_frame`): the operation's context (time, visitor, user) first, then the operation as its wire value; the room for rows shrinks as the project's body limit grows. The worker_completion CALL (`build_worker_completion_frame`) |
 | `src/framework/sidecar_answer.zig` | `SidecarAnswerType(App)` — reads what a sidecar answered (the handle answer, a two-trip route result and its declarations) from bytes into a slot's sidecar state (`Slot`), refusing an answer whole; owns `handle_answer_max`. What needs the server (stages, the pending index, the large response buffers) stays in `server.zig` |
@@ -335,7 +345,8 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/worker.zig` | `WorkerType(Operation)` — `worker.<name>(id, body)` in a native handle: records the dispatch, in the bytes the log entry holds, in the scope of the handle that is running. The server commits it as it commits a sidecar's |
 | `src/framework/pending_dispatch.zig` | `PendingIndexType(max)` — in-memory pending dispatch index, rebuilt from WAL on recovery |
 | `src/framework/message_bus.zig` | `MessageBusType(IO, options)` — sidecar Unix socket transport, connection pool, direct `accept()` per tick |
-| `src/framework/auth.zig` | The `tiger_id` cookie: a visitor and a user, signed with HMAC-SHA256 (`sign_cookie`, `verify_cookie`, `format_set_cookie_header`); no session is kept on the server (`docs/internal/decision-sessions.md`) |
+| `src/framework/auth.zig` | The `tiger_id` cookie: a visitor, a user and the time it was issued, 147 bytes, signed with HMAC-SHA256 (`sign_cookie`, `verify_cookie`, `format_set_cookie_header`); no session is kept on the server (`docs/internal/decision-sessions.md`) |
+| `src/framework/revocations.zig` | `Revocations` — the revoked users' cutoffs as the server keeps them: the newest `revocations_cache_max` and a floor, exact because the server is the table's one writer (`check`: valid, revoked, or unknown and read); the cutoff a revoke writes and the stamp a sign-in gets, both kept monotone across a clock that steps back; the log record (`record_write`, `record_read`) and the prune bound (`prune_below_ms`) |
 | `src/framework/marks.zig` | Coverage marks — links log sites to test assertions |
 | `src/framework/stdx.zig` | Ported from TB's stdx — `no_padding`, `equal_bytes`, `maybe`, `format_u32`, `parse_uuid` |
 | `src/framework/checksum.zig` | Aegis128L checksum — zero-key MAC, matches TB's vsr/checksum.zig |
@@ -348,7 +359,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/handler_dispatch.zig` | `HandlerDispatchType(Operation, Message, Status, HandleResult, handler_imports)` — PrefetchCache and comptime dispatch to a project's native handlers, derived from the scanner's table of them (`handler_imports` in the project file); `examples/ecommerce-zig/project.zig` binds it for the reference app |
 | `src/framework/project.zig` | The types of a project's generated tables: `RouteType(Operation)`, `PrefetchSpec`/`QuerySpec`/`ParamSpec`, `routes_check`, `worker_timeouts_check` (each worker's timeout, `worker_timeouts_ms`, in range and whole ticks) and `cron_intervals_check` (each cron's interval, `cron_intervals_ms`: in range, whole ticks, at most `crons_max`, no route, a prefetch the server runs). The project file imports nothing from the framework; its tables are functions that take these types |
 | `src/framework/bench.zig` | Micro benchmarking harness — smoke/benchmark dual mode, matches TB's testing/bench.zig |
-| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`examples/ecommerce-zig/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its one table of its own is the log's row (`LogIdentity`: lineage and marker). For live updates: the tables each statement reads and writes, from SQLite's authorizer (`TableSet`, `TableNames`, 63 names and a shared bit), the commit that last wrote each table (`Commits`, moved after COMMIT returns), and `changes_check` once a tick (writes outside a transaction, and `PRAGMA data_version` for writes from another program) |
+| `src/framework/storage.zig` | `SqliteStorageType(schema)` — SQLite backend with ReadView (prefetch) and WriteView (handle), prepared statements, WAL mode. Holds no tables of a project: a project's schema is a parameter (`examples/ecommerce-zig/project.zig` gives the shop's; null means applied from outside by `tiger-web schema apply`). Its tables of its own are the log's row (`LogIdentity`: lineage and marker) and `tiger_web_revoked` (`revoke_write`, `revoked_read`, `revoked_load`). For live updates: the tables each statement reads and writes, from SQLite's authorizer (`TableSet`, `TableNames`, 63 names and a shared bit), the commit that last wrote each table (`Commits`, moved after COMMIT returns), and `changes_check` once a tick (writes outside a transaction, and `PRAGMA data_version` for writes from another program) |
 | `src/framework/html.zig` | HTML rendering primitives — `raw`, `escaped`, `uuid` building blocks used by handler render functions |
 | `src/framework/supervisor.zig` | Sidecar process supervisor — spawn, monitor, restart; `kill_sidecar` kills a sidecar the server gave up on (its process group, or its pid when no supervisor started it) |
 | `src/framework/trace_writer.zig` | Size-limited trace writer — wraps a file writer, stops at byte budget |
@@ -376,7 +387,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | File | Role |
 |---|---|
 | `examples/ecommerce-zig/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
-| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `resolve_identity` (a request's cookie to its visitor and user, or a new visitor); `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
+| `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `resolve_identity` (a request's cookie to its visitor and user, or a new visitor; a session past 30 days, stamped ahead of the clock or revoked names nobody), the revocations' cache and the revoke's write, commit and sign-in stamp (`revoke_cutoff`, `revoke_write`, `revoke_committed`, `sign_in_stamp`); `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
 | `examples/ecommerce-zig/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
 | `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig` |
 

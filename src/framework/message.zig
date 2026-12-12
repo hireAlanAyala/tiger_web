@@ -11,15 +11,48 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const protocol = @import("protocol.zig");
 
-/// What a handle answers about the browser's session, beside its
-/// status: nothing, sign in as a user (never zero), or sign out. The
-/// server writes the cookie after the commit, from the request's
-/// identity with this applied (`http_response.format_cookie_header`);
+/// What a handle answers about sessions, beside its status: nothing,
+/// sign this browser in as a user, sign it out, revoke a user (every
+/// cookie of that user issued up to now stops naming it, on every
+/// browser), or revoke a user and sign this browser in as it. A user is
+/// never zero. The server writes the cookie and the revocation after
+/// the commit, from the request's identity with this applied
+/// (`http_response.format_cookie_header`, `revocations.zig`);
 /// docs/internal/decision-sessions.md.
 pub const SessionAction = union(enum) {
     none,
     sign_in: u128,
     sign_out,
+    revoke: u128,
+    revoke_sign_in: u128,
+
+    /// The user whose cookies this revokes, or null.
+    pub fn revokes(session: SessionAction) ?u128 {
+        return switch (session) {
+            .none, .sign_in, .sign_out => null,
+            .revoke, .revoke_sign_in => |user| user,
+        };
+    }
+
+    /// The change sets this browser's cookie: it signs in or out. A
+    /// plain revoke changes no browser's cookie by itself.
+    pub fn changes_browser(session: SessionAction) bool {
+        return switch (session) {
+            .none, .revoke => false,
+            .sign_in, .sign_out, .revoke_sign_in => true,
+        };
+    }
+
+    /// The user this browser has after the change, when it changes it:
+    /// the one signed in, or zero after a sign-out.
+    pub fn user_after(session: SessionAction) u128 {
+        assert(session.changes_browser());
+        return switch (session) {
+            .none, .revoke => unreachable,
+            .sign_in, .revoke_sign_in => |user| user,
+            .sign_out => 0,
+        };
+    }
 };
 
 /// Pipeline response — the framework envelope: the handler's decision.
@@ -37,11 +70,24 @@ pub fn PipelineResponseType(comptime Status: type) type {
 /// every phase. `visitor` is never zero; `user` is zero when nobody is
 /// signed in. `is_new_visitor`: the cookie was absent or did not
 /// verify, and `visitor` was minted for this request, so the response
-/// carries a cookie whatever the handler answers.
+/// carries a cookie whatever the handler answers. `user_ended`: the
+/// cookie named a user whose session is over (expired, revoked, or
+/// stamped ahead of the server's clock): `user` is zero, and the
+/// response carries a cookie that says so. `issued_ms`: the time a
+/// cookie written for this request is stamped with: the server's clock
+/// when the identity was resolved, and, after a commit that signs this
+/// browser in, the sign-in's stamp (`Revocations.stamp`).
 pub const Identity = struct {
     visitor: u128,
     user: u128,
     is_new_visitor: bool,
+    user_ended: bool = false,
+    issued_ms: i64 = 1,
+
+    /// The response sets the cookie even with no session change.
+    pub fn cookie_stale(identity: *const Identity) bool {
+        return identity.is_new_visitor or identity.user_ended;
+    }
 };
 
 /// Fixed-size message — extern struct with no padding for WAL serialization.

@@ -41,6 +41,16 @@
 //! answer made, when it was taken and shown, and be sent exactly when
 //! there is a change or the visitor is new.
 //!
+//! Sessions end (`decision-sessions.md`). Cookies name users of a small
+//! pool, stamped recently, over 30 days ago, ahead of the clock, or
+//! around their user's cutoff; answers revoke users of the pool (alone,
+//! or with a sign-in; a completion and a cron too). The model of the
+//! cutoffs is read from the log entries the revokes made, and the table
+//! must hold it after every RESULT. The property: no cookie issued at or
+//! before its user's cutoff, over 30 days old, or ahead of the clock
+//! names its user in a CALL, and its response rewrites it; one issued
+//! after names it; a sign-in is stamped after every cutoff committed.
+//!
 //! The database and the log are read right before each RESULT is
 //! written and right after the server took it: the server applies an
 //! answer in the poll that reads it. The response is checked when the
@@ -57,6 +67,7 @@ const shm_layout = @import("framework/shm_layout.zig");
 const auth = @import("framework/auth.zig");
 const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
+const revocations = @import("framework/revocations.zig");
 const App = @import("app.zig");
 const sim_io = @import("sim_io.zig");
 const FailureOutcome = @import("framework/failure_page.zig").Outcome;
@@ -235,9 +246,12 @@ const HandleLimit = enum {
     frame_full,
     session_unknown,
     session_user_zero,
-    /// A sign-in or sign-out: refused from a completion or a cron,
-    /// which have no browser.
+    session_revoke_zero,
+    /// A sign-in or sign-out, or a revoke with a sign-in: refused from
+    /// a completion or a cron, which have no browser.
     session_no_browser,
+    /// A revoke: refused from a read, as its writes are.
+    session_revoke_read,
     /// A page of a few bytes: refused from a completion or a cron,
     /// which have no browser and no render.
     page_no_browser,
@@ -387,9 +401,22 @@ const HandleShape = struct {
 };
 
 /// The session part of a built handle answer: none, a sign-in (as a
-/// user not zero) or a sign-out; or one the server refuses, a byte that
-/// is none of them or a sign-in as user zero.
-const SessionShape = enum { none, sign_in, sign_out, unknown_byte, sign_in_zero };
+/// user not zero), a sign-out, a revoke of a user of the pool, or a
+/// revoke with a sign-in as it; or one the server refuses, a byte that
+/// is none of them or one that names user zero.
+const SessionShape = enum {
+    none,
+    sign_in,
+    sign_out,
+    revoke,
+    revoke_sign_in,
+    unknown_byte,
+    sign_in_zero,
+    revoke_zero,
+};
+
+/// The users cookies and revokes name, few so that they meet.
+const users_pool = [_]u128{ 0x11, 0x22, 0x33, 0x44 };
 
 const writes_built_max = protocol.writes_max + 1;
 const dispatches_built_max = constants.dispatches_per_handle_max + 1;
@@ -508,6 +535,15 @@ const Request = struct {
     cookie_buf: [auth.cookie_value_max]u8 = undefined,
     /// The session change of the answer `.page` shows.
     session: App.SessionAction = .none,
+    /// The user the cookie's session names when the request starts:
+    /// its user, or zero when the session is over (the model's).
+    user_expected: u128 = 0,
+    /// A revoke of the cookie's user committed while the request was
+    /// in flight: its identity may have been resolved either side.
+    user_ambiguous: bool = false,
+    /// The newest cutoff committed when its answer was taken: a
+    /// sign-in's cookie is stamped after it.
+    stamp_floor_ms: i64 = 0,
     /// What `.either_handle` changed when it was taken.
     either_entry_len: u32 = 0,
     either_rows_delta: i64 = 0,
@@ -535,6 +571,10 @@ const Stats = struct {
     /// is a new visitor's.
     sessions: u64 = 0,
     new_visitors: u64 = 0,
+    /// Revokes committed, and cookies whose session was over (expired,
+    /// revoked, ahead of the clock) rewritten to name nobody.
+    revokes: u64 = 0,
+    sessions_ended: u64 = 0,
 };
 
 const Env = struct {
@@ -570,6 +610,11 @@ const Env = struct {
     read_buf: []u8,
     expected_buf: []u8,
     request: Request,
+    /// The model of `tiger_web_revoked` for the pool's users (zero for
+    /// none), from the log entries the revokes made, and the newest
+    /// cutoff of any user.
+    revoked_ms: [users_pool.len]i64,
+    cutoff_newest_ms: i64,
     email_next: u32,
     post_next: u32,
     stats: Stats,
@@ -598,13 +643,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
         "completions={d} completions_accepted={d} crons={d} crons_accepted={d} " ++
         "pages_large={d} timeouts={d} violations={d} kills={d} sessions={d} " ++
-        "new_visitors={d}", .{
+        "new_visitors={d} revokes={d} sessions_ended={d}", .{
         env.stats.requests,             env.stats.results,         env.stats.accepted,
         env.stats.refused,              env.stats.failed,          env.stats.unmapped,
         env.stats.either_accepted,      env.stats.routes_accepted, env.stats.completions,
         env.stats.completions_accepted, env.stats.crons,           env.stats.crons_accepted,
         env.stats.pages_large,          env.stats.timeouts,        env.stats.violations,
         env.stats.kills,                env.stats.sessions,        env.stats.new_visitors,
+        env.stats.revokes,              env.stats.sessions_ended,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 500) {
@@ -636,6 +682,8 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
         else => unreachable,
     };
     env.request = .{};
+    env.revoked_ms = @splat(0);
+    env.cutoff_newest_ms = 0;
     env.email_next = 0;
     env.post_next = 0;
     env.stats = .{};
@@ -866,14 +914,22 @@ fn request_start(env: *Env) void {
 fn cookie_choose(env: *Env) void {
     const prng = &env.prng;
     const request = &env.request;
+    const user: u128 = switch (prng.int_inclusive(u8, 3)) {
+        0 => 0,
+        1, 2 => users_pool[prng.index(&users_pool)],
+        3 => prng.int(u128) | 1,
+        else => unreachable,
+    };
     const identity: auth.CookieIdentity = .{
         .visitor = prng.int(u128) | 1,
-        .user = if (prng.boolean()) 0 else prng.int(u128) | 1,
+        .user = user,
+        .issued_ms = issued_choose(env, user),
     };
     env.io.cookie = switch (prng.int_inclusive(u8, 3)) {
         0 => .none,
         1, 2 => signed: {
             request.cookie = identity;
+            request.user_expected = if (session_valid(env, identity)) user else 0;
             break :signed .{ .raw = auth.sign_cookie(&request.cookie_buf, identity, test_key) };
         },
         3 => forged: {
@@ -887,6 +943,73 @@ fn cookie_choose(env: *Env) void {
         },
         else => unreachable,
     };
+}
+
+/// A cookie's stamp: recent, over the lifetime ago, ahead of the
+/// clock, or at, before or after its user's cutoff. Away from the
+/// bounds by more than a request's ticks, so that the clock moving
+/// while the request waits does not change what the session is.
+fn issued_choose(env: *Env, user: u128) i64 {
+    const prng = &env.prng;
+    const now_ms = env.server.state_machine.now_ms;
+    assert(now_ms > constants.session_lifetime_ms);
+    const hour_ms: u64 = std.time.ms_per_hour;
+    const cutoff_ms: i64 = if (pool_index(user)) |index| env.revoked_ms[index] else 0;
+    const choice = prng.int_inclusive(u8, 5);
+    if (choice >= 3 and cutoff_ms > 0) return cutoff_ms + @as(i64, choice) - 4;
+    return switch (choice) {
+        0, 3...5 => now_ms - @as(i64, @intCast(prng.int_inclusive(u64, 29 * 24 * hour_ms))),
+        1 => now_ms - constants.session_lifetime_ms -
+            @as(i64, @intCast(prng.range_inclusive(u64, hour_ms, 48 * hour_ms))),
+        2 => now_ms + constants.session_issued_ahead_max_ms +
+            @as(i64, @intCast(prng.range_inclusive(u64, hour_ms, 48 * hour_ms))),
+        else => unreachable,
+    };
+}
+
+/// The session a cookie names is valid now, as the model says: within
+/// its lifetime, not ahead of the clock, after its user's cutoff.
+fn session_valid(env: *const Env, cookie: auth.CookieIdentity) bool {
+    if (cookie.user == 0) return true;
+    const now_ms = env.server.state_machine.now_ms;
+    if (cookie.issued_ms > now_ms + constants.session_issued_ahead_max_ms) return false;
+    if (now_ms - cookie.issued_ms > constants.session_lifetime_ms) return false;
+    const index = pool_index(cookie.user) orelse return true;
+    return cookie.issued_ms > env.revoked_ms[index];
+}
+
+fn pool_index(user: u128) ?usize {
+    return std.mem.indexOfScalar(u128, &users_pool, user);
+}
+
+/// The log entry a RESULT appended, if it records a revoke: the cutoff
+/// is at least the operation's time and every cutoff before it, and
+/// the table holds it. The model takes it. Then, whatever the entry,
+/// the table holds the model for every user of the pool.
+fn revoke_observe(env: *Env, call: Call, entry: ?[]const u8) void {
+    if (entry) |bytes| {
+        const header = entry_header(bytes);
+        assert(header.revoke <= 1);
+        if (header.revoke == 1) {
+            assert(header.entry_flags != .dead_dispatch);
+            const cutoff = header.revocation(bytes).?;
+            assert(cutoff.before_ms >= call.context.now_ms);
+            assert(cutoff.before_ms >= env.cutoff_newest_ms);
+            assert(env.storage.revoked_read(cutoff.user).? == cutoff.before_ms);
+            env.cutoff_newest_ms = cutoff.before_ms;
+            if (pool_index(cutoff.user)) |index| env.revoked_ms[index] = cutoff.before_ms;
+            if (env.request.active) {
+                if (env.request.cookie) |cookie| {
+                    if (cookie.user == cutoff.user) env.request.user_ambiguous = true;
+                }
+            }
+            env.stats.revokes += 1;
+        }
+    }
+    for (users_pool, env.revoked_ms) |user, before_ms| {
+        const row = env.storage.revoked_read(user);
+        if (before_ms == 0) assert(row == null) else assert(row.? == before_ms);
+    }
 }
 
 fn request_end(env: *Env) void {
@@ -1117,7 +1240,13 @@ fn call_answer(env: *Env, call: Call) void {
     if (env.request.context == null) {
         if (env.request.cookie) |cookie| {
             assert(call.context.visitor == cookie.visitor);
-            assert(call.context.user == cookie.user);
+            // Its session as the model said when it started, or, with
+            // a revoke of its user since, either side of it.
+            if (call.context.user != env.request.user_expected) {
+                assert(env.request.user_ambiguous);
+                assert(env.request.user_expected == cookie.user);
+                assert(call.context.user == 0);
+            }
         } else {
             assert(call.context.visitor != 0);
             assert(call.context.user == 0);
@@ -1464,6 +1593,7 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
             call.context.now_ms;
         assert(header.timestamp == @divFloor(stamped_ms, std.time.ms_per_s));
     }
+    revoke_observe(env, call, entry);
     if (answered.route != null) {
         route_checked(env, answered, before, after, entry);
     } else if (answered.completes != null) {
@@ -1582,6 +1712,7 @@ fn handle_checked(
             stdx.copy_disjoint(.exact, u8, env.saved[0..page.len], page);
             env.request.saved_len = @intCast(page.len);
             env.request.session = record.session;
+            env.request.stamp_floor_ms = env.cutoff_newest_ms;
             if (page.len > page_max(.connection, env.request.datastar)) {
                 env.stats.pages_large += 1;
             }
@@ -1605,11 +1736,15 @@ fn handle_checked(
         .either => {
             stdx.copy_disjoint(.exact, u8, env.saved[0..data.len], data);
             env.request.saved_len = @intCast(data.len);
+            env.request.stamp_floor_ms = env.cutoff_newest_ms;
             env.request.either_entry_len = 0;
             if (entry) |bytes| {
                 // Kept past the next RESULT: the entry buffer is reused.
                 assert(data.len + bytes.len <= env.saved.len or bytes.len == 0);
-                env.request.either_entry_len = @intCast(bytes.len);
+                // Its revoke's record is not of the answer's bytes.
+                const sections = entry_header(bytes).body_sections(bytes).?;
+                env.request.either_entry_len =
+                    @intCast(@sizeOf(wal_mod.EntryHeader) + sections.len);
                 entry_account(answered, data, bytes);
             }
             env.request.either_rows_delta = after.rows - before.rows;
@@ -1652,7 +1787,8 @@ fn entry_check(
     entry: ?[]const u8,
     completion: bool,
 ) void {
-    const logged = completion or record.write_count > 0 or record.dispatch_count > 0;
+    const revokes = record.session.revokes() != null;
+    const logged = completion or record.write_count > 0 or record.dispatch_count > 0 or revokes;
     if (!logged) {
         assert(entry == null);
         return;
@@ -1662,6 +1798,8 @@ fn entry_check(
     assert(header.operation == answered.operation);
     assert(header.write_count == record.write_count);
     assert(header.dispatch_count == record.dispatch_count);
+    assert(header.revoke == @intFromBool(revokes));
+    if (header.revocation(bytes)) |cutoff| assert(cutoff.user == record.session.revokes().?);
     if (completion) {
         assert(header.entry_flags == .completion);
         assert(header.completes_op == answered.completes.?.op);
@@ -1683,7 +1821,7 @@ fn entry_account(answered: Answered, answer: []const u8, entry: []const u8) void
     assert(header.operation == answered.operation);
     const writes_start = answer_header_len(answer);
     assert(answer[writes_start - 1] == header.write_count);
-    const body = entry[@sizeOf(wal_mod.EntryHeader)..];
+    const body = header.body_sections(entry).?;
     const writes_len = App.Wal.skip_writes_section(body, header.write_count).?;
     const writes = answer[writes_start..][0..writes_len];
     assert(std.mem.eql(u8, writes, body[0..writes_len]));
@@ -1739,9 +1877,14 @@ fn completion_checked(
 }
 
 /// The body of the entry a built answer made is its writes section and
-/// its dispatches, without the count between them.
+/// its dispatches, without the count between them, and its revoke's
+/// record (`revoke_observe` checks it).
 fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
-    const body = entry[@sizeOf(wal_mod.EntryHeader)..];
+    const header = entry_header(entry);
+    const body = header.body_sections(entry).?;
+    if (header.revoke == 1) {
+        assert(body.len + revocations.record_size + @sizeOf(wal_mod.EntryHeader) == entry.len);
+    }
     const writes = env.answer[record.writes_start..record.dispatch_count_at];
     const dispatches = env.answer[record.dispatch_count_at + 1 .. record.page_start];
     assert(body.len == writes.len + dispatches.len);
@@ -1816,23 +1959,38 @@ fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAct
         return;
     }
     const new_visitor = request.cookie == null;
+    // The session the cookie named was over: from the CALLs when there
+    // were any, else from the model (either way across a revoke).
+    const user_resolved: ?u128 = if (request.context) |context|
+        context.user
+    else if (request.user_ambiguous) null else request.user_expected;
+    const cookie_user: u128 = if (request.cookie) |cookie| cookie.user else 0;
+    const ended: ?bool = if (user_resolved) |user| cookie_user != 0 and user == 0 else null;
     const value = response.set_cookie orelse {
-        assert(session == .none);
+        assert(!session.changes_browser());
         assert(!new_visitor);
+        assert(ended != true);
         return;
     };
-    assert(session != .none or new_visitor);
+    assert(session.changes_browser() or new_visitor or ended != false);
     const identity = auth.verify_cookie(value, test_key).?;
     if (request.cookie) |cookie| assert(identity.visitor == cookie.visitor);
     if (request.context) |context| assert(identity.visitor == context.visitor);
-    const user_before: u128 = if (request.cookie) |cookie| cookie.user else 0;
-    const user_after: u128 = switch (session) {
-        .none => user_before,
-        .sign_in => |user| user,
-        .sign_out => 0,
-    };
-    assert(identity.user == user_after);
-    if (session != .none) env.stats.sessions += 1;
+    assert(identity.issued_ms > 0);
+    if (session.changes_browser()) {
+        assert(identity.user == session.user_after());
+        if (identity.user != 0) {
+            // A sign-in is stamped after every cutoff committed before
+            // it, and not before its operation's time.
+            assert(identity.issued_ms > request.stamp_floor_ms);
+            if (request.context) |context| assert(identity.issued_ms >= context.now_ms);
+        }
+        env.stats.sessions += 1;
+    } else {
+        // A new visitor's or an ended session's: nobody signed in.
+        assert(identity.user == 0);
+        if (ended == true) env.stats.sessions_ended += 1;
+    }
     if (new_visitor) env.stats.new_visitors += 1;
 }
 
@@ -1841,8 +1999,8 @@ fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAct
 /// the write count.
 fn answer_header_len(answer: []const u8) usize {
     const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
-    const sign_in = answer[session_at] == @intFromEnum(protocol.SessionByte.sign_in);
-    const user_len: usize = if (sign_in) protocol.session_user_size else 0;
+    const byte: protocol.SessionByte = @enumFromInt(answer[session_at]);
+    const user_len: usize = if (byte.names_user()) protocol.session_user_size else 0;
     return session_at + 1 + user_len + 1;
 }
 
@@ -1850,14 +2008,17 @@ fn answer_header_len(answer: []const u8) usize {
 fn answer_session(answer: []const u8) App.SessionAction {
     const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
     const byte: protocol.SessionByte = @enumFromInt(answer[session_at]);
+    if (!byte.names_user()) return if (byte == .sign_out) .sign_out else .none;
+    const user = std.mem.readInt(
+        u128,
+        answer[session_at + 1 ..][0..protocol.session_user_size],
+        .little,
+    );
     return switch (byte) {
-        .none => .none,
-        .sign_out => .sign_out,
-        .sign_in => .{ .sign_in = std.mem.readInt(
-            u128,
-            answer[session_at + 1 ..][0..protocol.session_user_size],
-            .little,
-        ) },
+        .none, .sign_out => unreachable,
+        .sign_in => .{ .sign_in = user },
+        .revoke => .{ .revoke = user },
+        .revoke_sign_in => .{ .revoke_sign_in = user },
     };
 }
 
@@ -1972,9 +2133,17 @@ fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
     const prng = &env.prng;
     var shape: HandleShape = .{ .page_len = page_len_random(env, context) };
     // A request's answer signs in or out now and then; a completion's
-    // or a cron's does not (`.session_no_browser`).
-    if (context.datastar != null and prng.chance(PRNG.ratio(1, 4))) {
-        shape.session = if (prng.boolean()) .sign_in else .sign_out;
+    // or a cron's does not (`.session_no_browser`). A mutation's, any
+    // of them, revokes now and then (`.session_revoke_read`).
+    if (prng.chance(PRNG.ratio(1, 4))) {
+        const browser = context.datastar != null;
+        shape.session = switch (prng.int_inclusive(u8, 3)) {
+            0 => if (browser) .sign_in else .none,
+            1 => if (browser) .sign_out else .none,
+            2 => if (context.mutation) .revoke else .none,
+            3 => if (context.mutation and browser) .revoke_sign_in else .none,
+            else => unreachable,
+        };
     }
     if (context.mutation) {
         if (!prng.chance(PRNG.ratio(1, 4))) {
@@ -2068,7 +2237,14 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         .page_large_over => shape.page_len = page_max(.large, datastar) + 1,
         .session_unknown => shape.session = .unknown_byte,
         .session_user_zero => shape.session = .sign_in_zero,
-        .session_no_browser => shape.session = if (prng.boolean()) .sign_in else .sign_out,
+        .session_revoke_zero => shape.session = .revoke_zero,
+        .session_no_browser => shape.session = switch (prng.int_inclusive(u8, 2)) {
+            0 => .sign_in,
+            1 => .sign_out,
+            2 => .revoke_sign_in,
+            else => unreachable,
+        },
+        .session_revoke_read => shape.session = .revoke,
         .page_no_browser => shape.page_len = prng.range_inclusive(u32, 1, 64),
         .frame_full => {
             // A mutation's rows fill the frame; a read's page does,
@@ -2088,16 +2264,19 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
 /// page of `page_len`: the limits, then what the request can take.
 fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Verdict {
     switch (shape.session) {
-        .none => {},
-        .sign_in, .sign_out => if (context.datastar == null) return .refuse,
-        .unknown_byte, .sign_in_zero => return .refuse,
+        .none, .revoke => {},
+        .sign_in, .sign_out, .revoke_sign_in => if (context.datastar == null) return .refuse,
+        .unknown_byte, .sign_in_zero, .revoke_zero => return .refuse,
     }
     if (shape.writes > protocol.writes_max) return .refuse;
     if (shape.sql_len_index != null) {
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
     }
     if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
-    if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0)) return .refuse_kept;
+    const revokes = shape.session == .revoke or shape.session == .revoke_sign_in;
+    if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0 or revokes)) {
+        return .refuse_kept;
+    }
     if (context.datastar) |datastar| {
         if (page_len > page_max(.large, false)) return .refuse;
         if (page_len > page_max(.large, datastar)) return .refuse_kept;
@@ -2158,24 +2337,44 @@ fn handle_build(
     return record;
 }
 
-/// The session part, `[byte]` or `[1][user 16 LE]`; returns the change
-/// the server takes from it (none for one it refuses).
+/// The session part, `[byte]` or `[byte][user 16 LE]`; returns the
+/// change the server takes from it (none for one it refuses). A revoke
+/// names a user of the pool; a sign-in now and then one too.
 fn session_build(prng: *PRNG, encoder: *Encoder, shape: SessionShape) App.SessionAction {
+    const unknown_min = @intFromEnum(protocol.SessionByte.revoke_sign_in) + 1;
     switch (shape) {
         .none, .sign_out, .unknown_byte => {
             encoder.int(u8, switch (shape) {
                 .none => @intFromEnum(protocol.SessionByte.none),
                 .sign_out => @intFromEnum(protocol.SessionByte.sign_out),
-                .unknown_byte => prng.range_inclusive(u8, 3, 255),
+                .unknown_byte => prng.range_inclusive(u8, unknown_min, 255),
                 else => unreachable,
             });
             return if (shape == .sign_out) .sign_out else .none;
         },
-        .sign_in, .sign_in_zero => {
-            const user: u128 = if (shape == .sign_in) prng.int(u128) | 1 else 0;
-            encoder.int(u8, @intFromEnum(protocol.SessionByte.sign_in));
+        .sign_in, .sign_in_zero, .revoke, .revoke_sign_in, .revoke_zero => {
+            const byte: protocol.SessionByte = switch (shape) {
+                .sign_in, .sign_in_zero => .sign_in,
+                .revoke, .revoke_zero => .revoke,
+                .revoke_sign_in => .revoke_sign_in,
+                else => unreachable,
+            };
+            const pool_user = users_pool[prng.index(&users_pool)];
+            const user: u128 = switch (shape) {
+                .sign_in_zero, .revoke_zero => 0,
+                .sign_in => if (prng.boolean()) pool_user else prng.int(u128) | 1,
+                .revoke, .revoke_sign_in => pool_user,
+                else => unreachable,
+            };
+            encoder.int(u8, @intFromEnum(byte));
             encoder.int(u128, @byteSwap(user));
-            return if (user == 0) .none else .{ .sign_in = user };
+            if (user == 0) return .none;
+            return switch (byte) {
+                .sign_in => .{ .sign_in = user },
+                .revoke => .{ .revoke = user },
+                .revoke_sign_in => .{ .revoke_sign_in = user },
+                else => unreachable,
+            };
         },
     }
 }
