@@ -173,6 +173,43 @@ A worker's completion handler is given its own `ctx.now`, the time it
 runs; the worker function itself is not given one
 ([workers](workers.md)).
 
+## Randomness: `random`
+
+Beside `now`, each of the four functions is given the operation's
+randomness: `req.random` in `route`, `msg.random` in `prefetch`,
+`ctx.random` in `handle` and `render`, and in the `handle` of a worker's
+completion and of a cron. Every value is drawn by a name you choose:
+
+```ts
+ctx.random.id("order")                  // a new id: 32 lowercase hex digits
+ctx.random.int("login_code", 1000000)   // a whole number in [0, 1000000)
+ctx.random.bytes("token", 32)           // 32 bytes, a Uint8Array
+```
+
+```ts
+// [handle] .request_login_code
+const code = String(ctx.random.int("login_code", 1000000)).padStart(6, "0");
+```
+
+The same call gives the same value in every function of one operation:
+`render` can show the id `handle` wrote by drawing it again. Another
+name gives another value, and so does every other operation. Nothing is
+kept between calls, so adding a call changes no other call's value.
+
+Use it instead of `Math.random()` or `crypto`. The framework can then
+run a recorded operation again and get the same writes and the same
+page. A name is 1 to 64 characters' worth of UTF-8 bytes; `int` takes
+an `n` from 1 to 2^32, `bytes` from 1 to 256. Anything else throws, and
+the request fails with the reason.
+
+Two things it is not. With the development key (`SECRET_KEY` unset) the
+values can be worked out from what a failure page shows, as cookies can
+be forged. And a kept input (`--failures-inputs`) holds the seed, so it
+reproduces every value the operation drew: a code drawn this way is as
+secret as those files. A value passed to a prefetch query makes the
+operation take two round trips. A `[worker]` function is not given
+`random`, and may use the platform's.
+
 ## Work that waits
 
 Calling another service, or anything else that takes time, is not for

@@ -186,7 +186,8 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
 
   // Frame 4: handle_render CALL from the server's own builder, after
   // two trips: the operation's context first (its time, the visitor
-  // with LE bytes 0x21..0x30, the user 0x31..0x40), then the operation, the id,
+  // with LE bytes 0x21..0x30, the user 0x31..0x40, the seed
+  // 0x41..0x60), then the operation, the id,
   // no route section, the body "{}" and no row sets.
   {
     const { payload, dv: fdv } = readFrame();
@@ -200,6 +201,9 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
     assertEq(context.now, 1_765_000_000_123, "handle_render: the operation's time");
     assertEq(context.visitor, "302f2e2d2c2b2a292827262524232221", "handle_render: the visitor");
     assertEq(context.user, "403f3e3d3c3b3a393837363534333231", "handle_render: the user");
+    // The seed, as it is: bytes 0x41..0x60.
+    assertEq(context.seed.length, 32, "handle_render: the seed's size");
+    for (let i = 0; i < 32; i++) assertEq(context.seed[i], 0x41 + i, `handle_render: seed byte ${i}`);
     const rest = args.subarray(operation_context_size);
     const rdv = new DataView(rest.buffer, rest.byteOffset, rest.byteLength);
     assertEq(rdv.getUint16(0, false), 0x0114, "handle_render: operation");

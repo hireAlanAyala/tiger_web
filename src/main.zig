@@ -745,7 +745,9 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
 
     const dev_default_key = "tiger-web-dev-default-key-0!!!!!";
     const secret_env = std.posix.getenv("SECRET_KEY") orelse blk: {
-        log.warn("SECRET_KEY not set — using development default (not safe for production)", .{});
+        log.warn("SECRET_KEY not set — using development default (not safe for production: " ++
+            "cookies can be forged, and handlers' random values follow from a failure's " ++
+            "reference)", .{});
         break :blk dev_default_key;
     };
     if (secret_env.len != auth.key_length) {

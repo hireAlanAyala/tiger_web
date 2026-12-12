@@ -24,6 +24,7 @@ const assert = std.debug.assert;
 const marks = @import("marks.zig");
 const failure_record = @import("failure_record.zig");
 const protocol = @import("protocol.zig");
+const handler_random = @import("handler_random.zig");
 const server_file = @import("server.zig");
 // The server's scope: these lines are the server's, wherever they are.
 const log = marks.wrap_log(std.log.scoped(.server));
@@ -63,6 +64,24 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 @import("stdx").maybe(reference == 0);
                 if (reference != 0) return reference;
             }
+        }
+
+        /// A slot being taken takes its reference and, with it, the
+        /// seed its handlers' randomness is drawn from
+        /// (`handler_random.zig`): one HMAC of the reference under the
+        /// server's secret key. The reference is shown (failure pages,
+        /// log lines); the key is what keeps the seed from following
+        /// from it. Both stay the slot's until `pipeline_reset`, and
+        /// every CALL of its operation carries the seed.
+        pub fn slot_reference_take(server: *Server, slot: *PipelineSlot) void {
+            assert(slot.kind != .none);
+            assert(slot.reference == 0);
+            assert(slot.now_ms > 0);
+            slot.reference = reference_take(server);
+            slot.random = .{ .seed = handler_random.seed_derive(
+                server.state_machine.secret_key,
+                slot.reference,
+            ) };
         }
 
         /// The operation a failure is of. The slot names it, but for a

@@ -190,7 +190,8 @@ outcome := 0 returned | 1 failed | 2 no_answer
 `now_ms` is the completion's own operation time, which begins every
 CALL's args since protocol version 10 (e6f3cb0, 2026-12-10). Since
 version 11 a visitor and a user follow it, both zero for a completion,
-which no browser asked for (`protocol.operation_context_size`,
+which no browser asked for, and since version 13 the completion's own
+random seed (`protocol.operation_context_size`,
 `build_worker_completion_frame` in `src/framework/sidecar_dispatch.zig`).
 
 The RESULT is identical to the `handle_render` RESULT, so the server

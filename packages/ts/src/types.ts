@@ -7,6 +7,8 @@
 // Every phase is given `now`, the operation's time: `req.now` in route,
 // `msg.now` in prefetch, `ctx.now` in handle and render, and in the
 // handle that completes a worker. Use it, not `Date.now()`: see `Now`.
+// They are given `random` beside it, the operation's randomness: use it,
+// not `Math.random()` or `crypto`: see `Random`.
 
 /** The operation's time, in milliseconds since the Unix epoch: what
  *  `Date.now()` returns, so `new Date(ctx.now)` works. The server reads
@@ -29,6 +31,30 @@
  *  round trips. A `[worker]` function is not given it, and may read the
  *  real clock. */
 export type Now = number;
+
+/** The operation's randomness: values drawn by name from a seed the
+ *  framework gives each operation. The same call gives the same value in
+ *  every phase of one operation (route, prefetch, handle, render), and
+ *  when the operation's recorded CALL is run again; another name or
+ *  another operation gives an independent value. Calls keep no state:
+ *  adding one changes no other's value.
+ *
+ *      const code = String(ctx.random.int("login_code", 1_000_000)).padStart(6, "0");
+ *
+ *  Not for secrets that must outlive a leak of the server's key or of a
+ *  recorded CALL: both give the seed (docs/internal/decision-handler-random.md).
+ *  A `[worker]` function is not given it, and may use the platform's. */
+export interface Random {
+  /** A new id: 32 lowercase hex digits, never all zeros.
+   *  `name` is 1 to 64 bytes of UTF-8; anything else throws. */
+  id(name: string): string;
+  /** A whole number in [0, n), for a whole n from 1 to 2^32.
+   *  `name` as for `id`; an n out of range throws. */
+  int(name: string, n: number): number;
+  /** n bytes, for a whole n from 1 to 256; a shorter call is a prefix.
+   *  `name` as for `id`; an n out of range throws. */
+  bytes(name: string, n: number): Uint8Array;
+}
 
 // --- Who is asking (`visitor`, `user`) ---
 //
@@ -77,6 +103,8 @@ export interface RouteRequest {
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
+  /** The operation's randomness (`Random`). */
+  random: Random;
 }
 
 /** Route result — what the route function returns. null = no match.
@@ -98,6 +126,9 @@ export interface PrefetchMessage {
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
+  /** The operation's randomness (`Random`). A value drawn from it and
+   *  passed to a query makes the operation take two round trips. */
+  random: Random;
 }
 
 /** A query a prefetch has declared. It holds no rows: return it under
@@ -132,6 +163,8 @@ export interface HandleContext<P = any> {
   visitor: string | null;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
+  /** The operation's randomness (`Random`): a cron's run has its own. */
+  random: Random;
   prefetched: P;
   body: Record<string, any>;
 }
@@ -181,8 +214,9 @@ export type Workers = {
 };
 
 /** What a `[worker]` function is given: the id and body of the
- *  `worker.<name>(id, body)` call that asked for it. No `now`: a worker
- *  runs outside any operation, and may read the real clock. */
+ *  `worker.<name>(id, body)` call that asked for it. No `now` and no
+ *  `random`: a worker runs outside any operation, and may read the real
+ *  clock and use the platform's randomness. */
 export interface WorkerContext<B = Record<string, any>> {
   id: string;
   body: B;
@@ -211,6 +245,9 @@ export interface CompletionContext<R = Record<string, any>> {
   /** A completion has no browser: null (see "Who is asking" above). */
   visitor: null;
   user: null;
+  /** This completion's randomness (`Random`): its own, not its
+   *  dispatch's, as its `now` is. */
+  random: Random;
   /** How the worker ended. `"returned"`: it returned, and `body` is
    *  what it returned. `"failed"`: it threw, or returned something the
    *  framework could not take (a result too large, too many queries).
@@ -249,6 +286,9 @@ export interface RenderContext<P = any> {
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
+  /** The operation's randomness (`Random`): the same values `handle`
+   *  drew. A live page rendered again is a new operation, with new ones. */
+  random: Random;
   status: string;
   prefetched: P;
   body: Record<string, any>;

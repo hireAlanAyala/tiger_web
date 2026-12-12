@@ -21,6 +21,7 @@ import {
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
 import { assert } from "./types.ts";
+import { random_seed_size } from "./random.ts";
 import type { Dispatch } from "./worker.ts";
 import type { CapturedQuery } from "./prefetch_capture.ts";
 
@@ -363,23 +364,32 @@ function statementEncode(
 /// The operation's context, which the args of every CALL of an
 /// operation begin with (src/framework/protocol.zig,
 /// `operation_context_size`): [now_ms: u64 BE][visitor: 16 LE]
-/// [user: 16 LE], the same in every CALL of one operation.
+/// [user: 16 LE][seed: 32], the same in every CALL of one operation.
 ///
 /// `now`: milliseconds since the Unix epoch, what `Date.now()` returns,
 /// given to each phase as `now`. `visitor` and `user`: who is asking,
 /// as 32 lowercase hex characters, the way ids are given; zero is
 /// null. A request always has a visitor, and has a user when someone
 /// is signed in; a worker's completion and a cron's run have neither.
+/// `seed`: the operation's randomness, 32 bytes, from which `random`
+/// draws (random.ts); a view of the args, to be copied before they are
+/// reused.
 ///
 /// Throws, failing the CALL, when the args are too short to hold it,
 /// the time is zero or past what a number holds exactly (2^53 ms, the
-/// year 287,396), or a user comes with no visitor: the server sends
-/// none of them, and a context read wrongly is worse than none.
+/// year 287,396), a user comes with no visitor, or the seed is all
+/// zeros: the server sends none of them, and a context read wrongly is
+/// worse than none.
 export interface OperationContext {
   now: number;
   visitor: string | null;
   user: string | null;
+  seed: Uint8Array;
 }
+
+// The seed ends the context: time (8), visitor and user (16 each), seed.
+assert(8 + 16 + 16 + random_seed_size === operation_context_size,
+  "the operation's context is its time, visitor, user and seed");
 
 export function operationContextRead(args: Uint8Array): OperationContext {
   if (args.length < operation_context_size) {
@@ -396,7 +406,11 @@ export function operationContextRead(args: Uint8Array): OperationContext {
   if (visitor === null && user !== null) {
     throw new Error(`a CALL names user ${user} with no visitor`);
   }
-  return { now: Number(nowMs), visitor, user };
+  const seed = args.subarray(40, 40 + random_seed_size);
+  if (seed.every((byte) => byte === 0)) {
+    throw new Error("a CALL's seed is all zeros: no operation's");
+  }
+  return { now: Number(nowMs), visitor, user, seed };
 }
 
 const hexDigits: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));

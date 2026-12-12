@@ -332,6 +332,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// and in its record (`server_failures.zig`). Random,
             /// never zero; zero when the slot is idle.
             reference: u128 = 0,
+            /// The seed of its handlers' randomness, taken with the
+            /// reference (`Failures.slot_reference_take`); zeros when idle.
+            random: @import("handler_random.zig").HandlerRandom = .{ .seed = @splat(0) },
             /// The sidecar did not answer this slot's CALL in time: its
             /// connection is being closed for it, and the close cancels
             /// the slot as a time limit, not a death.
@@ -919,8 +922,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.identity = conn.identity.?;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
-            assert(slot.reference == 0);
-            slot.reference = Failures.reference_take(server);
+            Failures.slot_reference_take(server, slot);
             server.commit_dispatch(slot);
         }
 
@@ -1016,14 +1018,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.identity = conn.identity.?;
             slot.channel = channel;
             slot.pending_since = server.tick_count;
-            // Fixed here, for both round trips and any wait for the
-            // mutation turn in between. A request that waits for the
-            // turn before it holds a slot (`mutation_wait`) has run no
-            // phase yet, and takes the time when it is dispatched again.
+            // Time, reference and seed are fixed here, for both round
+            // trips and any wait for the mutation turn in between. A
+            // request that waits for the turn before it holds a slot
+            // (`mutation_wait`) has run no phase yet, and takes new
+            // ones when it is dispatched again.
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
-            assert(slot.reference == 0);
-            slot.reference = Failures.reference_take(server);
+            Failures.slot_reference_take(server, slot);
 
             switch (server.dispatch_sidecar_slot(slot, route, &parsed)) {
                 .sent => server.stream_render_start(slot, conn),
@@ -1301,7 +1303,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
-            // [context:40][method:1][path_len:2][path][body_len:2][body]
+            // [context:72][method:1][path_len:2][path][body_len:2][body]
             const args_max = proto_limits.operation_context_size + 1 + 2 +
                 http.max_header_size + 2 + App.request_body_max;
             var args_buf: [args_max]u8 = undefined;
@@ -2301,8 +2303,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.channel = channel;
             slot.pending_since = server.tick_count;
             slot.now_ms = server.state_machine.now_ms;
-            assert(slot.reference == 0);
-            slot.reference = Failures.reference_take(server);
+            Failures.slot_reference_take(server, slot);
             switch (server.dispatch_sidecar_slot(slot, &route, &parsed)) {
                 .sent => server.stream_render_start(slot, conn),
                 .mutation_turn_taken => unreachable,
@@ -2621,8 +2622,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// The operation's context its CALLs begin with
-        /// (`protocol.operation_context_size`): its time, and who is
-        /// asking. A request's visitor is never zero; a worker's
+        /// (`protocol.operation_context_size`): its time, who is
+        /// asking and its seed. A request's visitor is never zero; a worker's
         /// completion and a cron's run have no browser, and name no
         /// visitor and no user.
         pub fn operation_context(slot: *const PipelineSlot) proto_limits.OperationContext {
@@ -2639,11 +2640,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .now_ms = slot.now_ms,
                         .visitor = identity.visitor,
                         .user = identity.user,
+                        .seed = slot.random.seed,
                     };
                 },
                 .worker_completion, .cron => {
                     assert(slot.identity == null);
-                    return .{ .now_ms = slot.now_ms, .visitor = 0, .user = 0 };
+                    const seed = slot.random.seed;
+                    return .{ .now_ms = slot.now_ms, .visitor = 0, .user = 0, .seed = seed };
                 },
             }
         }
@@ -3047,6 +3050,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const fw = Handlers.FwCtx{
                 .identity = identity,
                 .now = operation_time_s(slot),
+                .random = slot.random,
             };
 
             if (is_mutation) sm.begin_batch();
@@ -3324,6 +3328,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const fw = Handlers.FwCtx{
                 .identity = slot.identity.?,
                 .now = operation_time_s(slot),
+                .random = slot.random,
             };
 
             const ro = Storage.ReadView.init(sm.storage);

@@ -48,7 +48,9 @@ frames.
 With inputs kept, the frames are the exact CALL the server sent and the
 answer that came back. The CALL holds everything a handler is given
 (time, visitor, user, id, body, every query's rows), so it is the record
-replay needs, with no format of its own.
+replay needs, with no format of its own. It holds the operation's random
+seed too (protocol 13, `decision-handler-random.md`): a kept CALL
+reproduces every value the handlers drew, and is as sensitive as they are.
 
 ## The reference
 

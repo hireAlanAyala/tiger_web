@@ -213,6 +213,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
 
             const frame_len = sd.build_worker_completion_frame(slot_buf, request_id, &.{
                 .now_ms = slot.now_ms,
+                .seed = slot.random.seed,
                 .operation = @intFromEnum(msg.operation),
                 .id = msg.id,
                 .outcome = outcome,
@@ -518,8 +519,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 // A new operation, with its own time: not its dispatch's.
                 assert(slot.now_ms == 0);
                 slot.now_ms = server.state_machine.now_ms;
-                assert(slot.reference == 0);
-                slot.reference = Server.Failures.reference_take(server);
+                Server.Failures.slot_reference_take(server, slot);
                 slot.sidecar.worker_completes_op = dispatch_id.op;
                 slot.sidecar.worker_completes_index = dispatch_id.index;
                 slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
@@ -602,8 +602,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             slot.pending_since = server.tick_count;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
-            assert(slot.reference == 0);
-            slot.reference = Server.Failures.reference_take(server);
+            Server.Failures.slot_reference_take(server, slot);
             cron_run_send(server, slot, operation);
         }
 

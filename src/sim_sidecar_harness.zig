@@ -123,6 +123,8 @@ const CompletionSeen = struct {
 pub const CronSeen = struct {
     operation: App.Operation,
     now_ms: i64,
+    /// The run's seed: an operation of its own.
+    seed: [32]u8,
     slot: u8,
     id: u128,
     /// Whether the CALL carried a route section, and the bytes of its
@@ -369,6 +371,8 @@ const SimSidecar = struct {
         now_ms: i64,
         visitor: u128,
         user: u128,
+        /// The operation's seed (`handler_random.zig`).
+        seed: [32]u8,
     };
 
     pub const Function = enum { handle_render, route_prefetch, worker_completion };
@@ -586,6 +590,9 @@ const SimSidecar = struct {
         // its context: its time, and who is asking.
         const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
         const now_ms = context.now_ms;
+        // Pair: the server takes a seed with every operation's slot;
+        // the reader refuses a seed of zeros.
+        assert(!std.mem.allEqual(u8, &context.seed, 0));
         const call_args = payload[11 + name_len + protocol.operation_context_size ..];
         const cron = if (function == .handle_render) cron: {
             const operation: App.Operation =
@@ -604,7 +611,7 @@ const SimSidecar = struct {
         assert((context.visitor != 0) == request);
         if (!request) assert(context.user == 0);
         if (cron) {
-            self.process_cron_call(request_id, call_args, now_ms, shm_slot, slot_idx);
+            self.process_cron_call(request_id, call_args, &context, shm_slot, slot_idx);
             return;
         }
         if (self.call_times_count < call_times_max) {
@@ -614,6 +621,7 @@ const SimSidecar = struct {
                 .now_ms = now_ms,
                 .visitor = context.visitor,
                 .user = context.user,
+                .seed = context.seed,
             };
         }
         self.call_times_count += 1;
@@ -830,14 +838,15 @@ const SimSidecar = struct {
         self: *SimSidecar,
         request_id: u64,
         args: []const u8,
-        now_ms: i64,
+        context: *const protocol.OperationContext,
         shm_slot: *ShmBus.SlotPair,
         slot_idx: u8,
     ) void {
         const rows = handle_render_rows(args);
         var seen: CronSeen = .{
             .operation = @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big)),
-            .now_ms = now_ms,
+            .now_ms = context.now_ms,
+            .seed = context.seed,
             .slot = slot_idx,
             .id = std.mem.readInt(u128, args[2..18], .little),
             .routed = route_len_read(args) > 0,

@@ -67,7 +67,9 @@ tiger-web failures app.db 3f9a0c51
 You get every field the server knows, what your handler threw, and,
 when the record kept them, the request your handler was given (its
 operation, id, time, visitor, user, body, and the rows of each query)
-and the size of what came back.
+and the size of what came back. The kept request holds the operation's
+random seed too, so it gives back every value `ctx.random` drew: keep
+these files as you would those values.
 
 `--raw` writes the exact bytes of the request and its answer to the
 standard output, for a tool of your own:

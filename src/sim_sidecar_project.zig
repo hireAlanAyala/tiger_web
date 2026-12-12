@@ -131,6 +131,11 @@ pub const native_script = struct {
     pub var session: tiger_web.message.SessionAction = .none;
     /// Who the last run of the handle was told is asking.
     pub var identity_seen: ?tiger_web.message.Identity = null;
+    /// The seed of the last run's `ctx.fw.random`, and the id it gave
+    /// for "native" in the handle and in the render.
+    pub var random_seed_seen: ?[32]u8 = null;
+    pub var random_id_handle: u128 = 0;
+    pub var random_id_render: u128 = 0;
     /// When set, the handle is a read-modify-write of one account, for
     /// the mutation turn's fuzzer (`mutation_turn_fuzz.zig`): the
     /// prefetch reads a row of `products`, the handle writes its
@@ -148,6 +153,9 @@ pub const native_script = struct {
         write_row = true;
         session = .none;
         identity_seen = null;
+        random_seed_seen = null;
+        random_id_handle = 0;
+        random_id_render = 0;
         read_modify_write = false;
     }
 };
@@ -284,6 +292,8 @@ const native_handler = struct {
             }
         }
         native_script.identity_seen = ctx.fw.identity;
+        native_script.random_seed_seen = ctx.fw.random.seed;
+        native_script.random_id_handle = ctx.fw.random.id("native");
         if (!native_script.write_row) {
             assert(native_script.update_text_lens.len == 0);
             return .{ .session = native_script.session };
@@ -300,6 +310,7 @@ const native_handler = struct {
 
     pub fn render(ctx: Context) []const u8 {
         if (native_script.read_modify_write) return render_read_modify_write(ctx);
+        native_script.random_id_render = ctx.fw.random.id("native");
         if (native_script.render_page) |page| {
             assert(page.len <= ctx.render_buf.len);
             stdx.copy_disjoint(.exact, u8, ctx.render_buf[0..page.len], page);

@@ -290,7 +290,7 @@ test "assemble_query_params: msg.now is the operation's time, an integer as the 
         Message,
         &params,
         &msg,
-        &.{ .now_ms = now_ms, .visitor = 1, .user = 0 },
+        &.{ .now_ms = now_ms, .visitor = 1, .user = 0, .seed = @splat(0x5e) },
         &.{},
         "",
         &param_buf,
@@ -323,6 +323,7 @@ test "assemble_query_params: msg.visitor and msg.user are the context's ids; no 
         .now_ms = 1,
         .visitor = 0xab,
         .user = 0x0102030405060708090a0b0c0d0e0f10,
+        .seed = @splat(0x5e),
     }, &.{}, "", &param_buf).?;
     try std.testing.expectEqual(@as(u8, 2), signed_in.count);
     try std.testing.expectEqual(@as(usize, 2 * (3 + 32)), signed_in.len);
@@ -335,6 +336,7 @@ test "assemble_query_params: msg.visitor and msg.user are the context's ids; no 
         .now_ms = 1,
         .visitor = 0xab,
         .user = 0,
+        .seed = @splat(0x5e),
     }, &.{}, "", &param_buf).?;
     try std.testing.expectEqual(@as(u8, 2), signed_out.count);
     try std.testing.expectEqual(@as(usize, 3 + 32 + 1), signed_out.len);

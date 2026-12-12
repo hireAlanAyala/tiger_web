@@ -11,7 +11,7 @@ import { matchRoute } from "./routing.ts";
 import { writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
 import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
-import { assert } from "./types.ts";
+import { assert, type Random } from "./types.ts";
 
 export interface RouteEntry {
   method: string;
@@ -35,14 +35,17 @@ export type RouteFunction = (request: {
   now: number;
   visitor: string | null;
   user: string | null;
+  random: Random;
 }) => RouteOutcome | null | undefined;
 
 /** The operation's context a CALL carries (answer.ts,
- *  operationContextRead): its time, and who is asking. */
+ *  operationContextRead): its time, who is asking, and its randomness,
+ *  bound to the CALL's seed (random.ts). */
 export interface RequestContext {
   now: number;
   visitor: string | null;
   user: string | null;
+  random: Random;
 }
 
 /** Method names by wire value. Order is http.Method's (method_vectors.json). */
@@ -55,9 +58,9 @@ export const methodNames = ["get", "put", "post", "delete"] as const;
  * read as one that accepts with no id and no body (synchronous.ts).
  *
  * `path` is the request target, query string included. `context` is
- * the operation's (answer.ts, operationContextRead): its time and who
- * is asking, given to `route` as `req.now`, `req.visitor` and
- * `req.user`.
+ * the operation's (answer.ts, operationContextRead): its time, who is
+ * asking and its randomness, given to `route` as `req.now`,
+ * `req.visitor`, `req.user` and `req.random`.
  */
 export function runRoute(
   entry: RouteEntry,
@@ -88,6 +91,7 @@ export function runRoute(
   try {
     outcome = routeFn({
       method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
+      random: context.random,
     });
   } catch (e: any) {
     const error = new Error(`[route] .${entry.operation}: ${e?.message ?? e}`);

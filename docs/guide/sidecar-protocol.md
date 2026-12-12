@@ -43,7 +43,7 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
 ```
 
-- `version` is `protocol_version` (11, "who is asking").
+- `version` is `protocol_version` (13, the handlers' randomness).
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -267,16 +267,17 @@ text in the next, so every value carries its own tag.
 
 ## Function-Specific Payloads
 
-### The operation's context: its time, and who is asking
+### The operation's context: its time, who is asking, its seed
 
 The args of every CALL of an operation (`route_prefetch`,
-`handle_render`, `worker_completion`) begin with its context, 40 bytes
+`handle_render`, `worker_completion`) begin with its context, 72 bytes
 (`operation_context_size`):
 
 ```
 [now_ms: u64 BE]              — milliseconds since the Unix epoch, never 0
 [visitor: 16 bytes LE]        — the browser's id; 0 for a completion or a cron's run
 [user: 16 bytes LE]           — the user signed in; 0 for nobody (always 0 when visitor is)
+[seed: 32 bytes]              — the operation's randomness; never all zeros
 ```
 
 The server reads its clock once a tick and an operation takes that
@@ -312,10 +313,23 @@ Prefetch parameters `{ "source": "visitor" }` and
 `{ "source": "user" }` are these ids as text (the user's as NULL when
 0), written by the server into the params of a 1-RT `handle_render`.
 
+`seed` is the operation's randomness: 32 bytes, the HMAC of the
+operation's reference under the server's secret key, taken when the
+operation starts. Every CALL of the operation carries the same seed; a
+completion and a cron's run have their own. The adapter gives every
+function of the operation `random` (`req.random`, `msg.random`,
+`ctx.random`), which draws values from the seed by name: `id(name)`,
+`int(name, n)`, `bytes(name, n)`. The derivation is fixed, and an
+adapter must implement it exactly and pass
+`packages/vectors/random_vectors.json`
+(`src/framework/handler_random.zig`,
+`docs/internal/decision-handler-random.md`). A seed of all zeros is
+refused as a failure. Worker CALLs carry none.
+
 ### handle_render CALL args
 
 ```
-[now_ms: u64 BE]              — the operation's time (above)
+[context: 72 bytes]           — the operation's context (above)
 [operation: u16 BE]           — Operation enum value
 [id: 16 bytes LE]             — entity UUID (u128)
 [route_len: u16 BE]           — 0 = no route section
@@ -440,7 +454,7 @@ own operation. This is not a request, so there is no route, no
 prefetched rows, and nobody to render for.
 
 ```
-[now_ms: u64 BE]              — this completion's time (above), not its dispatch's
+[context: 72 bytes]           — this completion's context (above): its own time and seed, not its dispatch's
 [operation: u16 BE]           — the worker's operation
 [id: 16 bytes LE]             — the id the worker was dispatched with
 [outcome: u8]                 — 0=returned, 1=failed, 2=no_answer
@@ -482,7 +496,7 @@ html is ignored.
 ### route_prefetch CALL args (2-RT first half)
 
 ```
-[now_ms: u64 BE]              — the operation's time (above): the second CALL carries it too
+[context: 72 bytes]           — the operation's context (above): the second CALL carries the same
 [method: u8]                  — 0=GET, 1=PUT, 2=POST, 3=DELETE
 [path_len: u16 BE]
 [path: path_len bytes]
@@ -661,8 +675,8 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 11 | Sent in READY; the server refuses any other |
-| `operation_context_size` | 40 | The operation's time, visitor and user that begin the args of route_prefetch, handle_render and worker_completion |
+| `protocol_version` | 13 | Sent in READY; the server refuses any other |
+| `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and worker_completion |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |

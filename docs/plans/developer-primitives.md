@@ -76,7 +76,13 @@ reproduces. Neither replaces the other.
   2026-12-10; on the wire since protocol version 10).
 - [x] The handler's context carries the identity (visitor and user)
   from the framework, in every CALL (`decision-sessions.md`).
-- [ ] The handler's context carries a random source seeded per request.
+- [x] The handler's context carries a random source seeded per
+  operation: `random.id(name)`, `random.int(name, n)`,
+  `random.bytes(name, n)` in every phase, drawn by name from a 32-byte
+  seed (the HMAC of the operation's reference under the server's key)
+  that every CALL carries (protocol 13; `handler_random.zig`,
+  `decision-handler-random.md`). Native Zig handlers have it as
+  `ctx.fw.random`.
 - [x] The build refuses an `async` route, prefetch, handle or render
   (dbdae02, 2026-12-10).
 - [ ] The build refuses `await`, promises, `Date.now`, `new Date()`

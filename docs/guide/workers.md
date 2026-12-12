@@ -80,8 +80,8 @@ payment because the handler's writes are saved; make that page
 | | |
 |---|---|
 | `worker.<name>(id, body)` | `id`: the 32 hex characters of the thing the work is about (the order). `body`: an object, sent as JSON. Optional |
-| The worker's `ctx` | `ctx.id` and `ctx.body`: what the call passed. No `now`: a worker runs outside any operation, and may read the clock |
-| The handler's `ctx` | `ctx.id`: the same id, whatever happened to the worker. `ctx.outcome`: how the worker ended, `"returned"`, `"failed"` or `"no_answer"` (next section). `ctx.body`: what the worker returned; only when `ctx.outcome` is `"returned"`. `ctx.now`: the time of this completion, in milliseconds, taken when it runs; not the time of the request that asked for the worker ([`now`](prefetch.md#the-time-now)) |
+| The worker's `ctx` | `ctx.id` and `ctx.body`: what the call passed. No `now` and no `random`: a worker runs outside any operation, and may read the clock and use the platform's randomness |
+| The handler's `ctx` | `ctx.id`: the same id, whatever happened to the worker. `ctx.outcome`: how the worker ended, `"returned"`, `"failed"` or `"no_answer"` (next section). `ctx.body`: what the worker returned; only when `ctx.outcome` is `"returned"`. `ctx.now`: the time of this completion, in milliseconds, taken when it runs; not the time of the request that asked for the worker ([`now`](prefetch.md#the-time-now)). `ctx.random`: this completion's own ([`random`](prefetch.md#randomness-random)) |
 
 ## A worker can fail, and the handler must say what happens then
 

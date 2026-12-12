@@ -1,6 +1,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const parse = @import("parse.zig");
+const handler_random = @import("handler_random.zig");
 
 /// Handler interface types — comptime-generated per operation.
 ///
@@ -11,7 +12,7 @@ const parse = @import("parse.zig");
 /// through the entire request lifecycle. Available in all handler phases
 /// (prefetch, handle, render).
 ///
-/// Two fields, deliberately small:
+/// Three fields, deliberately small:
 /// - identity: who is asking: the visitor and user of the request's cookie,
 ///   resolved once per request (`docs/internal/decision-sessions.md`)
 /// - now: the operation's time, in seconds since the epoch: the server's
@@ -19,6 +20,12 @@ const parse = @import("parse.zig");
 ///   every phase (`PipelineSlot.now_ms`, in milliseconds, which a
 ///   sidecar's handlers are given). Stable within an operation, not an
 ///   ordering between operations: the wall clock may step back.
+/// - random: the operation's randomness, `random.id(name)`,
+///   `random.int(name, n)` and `random.bytes(name, buffer)`: values
+///   drawn by name from the operation's seed, the one its CALLs carry
+///   to a sidecar, by the derivation every SDK implements
+///   (`handler_random.zig`). The same call gives the same value in
+///   handle and render.
 ///
 /// Everything else the handler needs is either in the message body (user
 /// input) or in the prefetch data (storage results). The framework context
@@ -31,6 +38,7 @@ pub fn FrameworkCtxType(comptime Identity: type) type {
     return struct {
         identity: Identity,
         now: i64,
+        random: handler_random.HandlerRandom,
     };
 }
 
@@ -244,7 +252,7 @@ test "HandlerContextType void body" {
     const ctx = Ctx{
         .prefetched = .{ .product = 42 },
         .body = {},
-        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0 },
+        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0, .random = .{ .seed = @splat(0x5e) } },
         .render_buf = &render_buf,
     };
 
@@ -266,7 +274,7 @@ test "HandlerContextType typed body" {
     const ctx = Ctx{
         .prefetched = .{ .existing = null },
         .body = &body,
-        .fw = .{ .identity = .{ .user_id = 2 }, .now = 0 },
+        .fw = .{ .identity = .{ .user_id = 2 }, .now = 0, .random = .{ .seed = @splat(0x5e) } },
         .render_buf = &render_buf,
     };
 
@@ -283,7 +291,7 @@ test "HandlerContextType status field" {
     const ctx = Ctx{
         .prefetched = .{ .product = null },
         .body = {},
-        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0 },
+        .fw = .{ .identity = .{ .user_id = 1 }, .now = 0, .random = .{ .seed = @splat(0x5e) } },
         .render_buf = &render_buf,
         .status = .not_found,
     };

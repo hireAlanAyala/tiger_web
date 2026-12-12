@@ -499,7 +499,12 @@ test "failures command: a CALL is decoded, and one cut short is said" {
     var frame: [protocol.frame_max]u8 = undefined;
     const body = "{\"name\":\"a thing\"}";
     const len = sd.build_frame(&frame, 9, &.{
-        .context = .{ .now_ms = 1_765_524_587_123, .visitor = 0xabc, .user = 0 },
+        .context = .{
+            .now_ms = 1_765_524_587_123,
+            .visitor = 0xabc,
+            .user = 0,
+            .seed = @splat(0x5e),
+        },
         .operation = 7,
         .id = 0xfeed,
         .route = null,

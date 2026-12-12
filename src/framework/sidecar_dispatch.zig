@@ -53,7 +53,7 @@ const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
 pub fn HandleRenderType(comptime body_max: u32) type {
     return struct {
         /// Everything in handle_render args except the row sets, at its
-        /// largest: [context:40][operation:2][id:16][route_len:2][method:1]
+        /// largest: [context:72][operation:2][id:16][route_len:2][method:1]
         /// [path][params_len:2][params][body_len:2][body][row_set_count:1].
         const args_fixed_max = protocol.operation_context_size + 2 + 16 + 2 + 1 +
             http.max_header_size + 2 + handle_render_params_max + 2 + body_max + 1;
@@ -66,14 +66,14 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// always fits the SHM slot.
         /// Why this number: what is left of a frame (`protocol.frame_max`,
         /// 262,144) after the CALL's header (24) and the rest of its args at
-        /// their largest (9,282 bytes and the body limit: the operation's
+        /// their largest (9,314 bytes and the body limit: the operation's
         /// context, a path of a whole header, a body of `body_max`, the
         /// parameters the 1-RT check carries). At the default body limit
-        /// (`http.body_max`, 4,096) that is 248,742 bytes: three values of
+        /// (`http.body_max`, 4,096) that is 248,710 bytes: three values of
         /// `protocol.cell_value_max` fit, with their tags and lengths; four
         /// do not. Each byte a project adds to its body limit is a byte
         /// less here: at the highest limit (`http.body_max_ceiling`,
-        /// 65,535) the room is 187,303 bytes, and two such values fit, not
+        /// 65,535) the room is 187,271 bytes, and two such values fit, not
         /// three.
         /// What rows over it get: the query whose rows reach past it fails,
         /// and the request with it, with nothing applied; never a row set cut
@@ -109,7 +109,8 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// are integers a caller could swap: named, not positional.
         pub const Args = struct {
             /// The operation's context (`protocol.operation_context_size`):
-            /// its time, and who is asking (zeros for a cron's run).
+            /// its time, who is asking (zeros for a cron's run) and its
+            /// seed.
             context: protocol.OperationContext,
             operation: protocol.OperationValue,
             id: u128,
@@ -122,7 +123,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// Build handle_render args. Single definition of the layout, shared
         /// by the 1-RT direct write and the 2-RT second CALL:
         ///
-        ///   [now_ms:8 BE][visitor:16 LE][user:16 LE][operation:2 BE][id:16 LE]
+        ///   [now_ms:8 BE][visitor:16 LE][user:16 LE][seed:32][operation:2 BE][id:16 LE]
         ///   [route_len:2 BE][method:1][path: route_len - 1]
         ///   [params_len:2 BE][params]
         ///   [body_len:2 BE][body]
@@ -224,14 +225,14 @@ comptime {
     // the highest.
     assert(handle_render_header_size == 24);
     const default = HandleRenderType(http.body_max);
-    assert(default.args_fixed_max == 13_378);
-    assert(default.args_fixed_max - http.body_max == 9_282);
-    assert(default.rows_max == 248_742);
+    assert(default.args_fixed_max == 13_410);
+    assert(default.args_fixed_max - http.body_max == 9_314);
+    assert(default.rows_max == 248_710);
     const value_max_encoded = 1 + 2 + protocol.cell_value_max;
     assert(3 * value_max_encoded < default.rows_max);
     assert(4 * value_max_encoded > default.rows_max);
     const highest = HandleRenderType(http.body_max_ceiling);
-    assert(highest.rows_max == 187_303);
+    assert(highest.rows_max == 187_271);
     assert(2 * value_max_encoded < highest.rows_max);
     assert(3 * value_max_encoded > highest.rows_max);
 }
@@ -241,9 +242,11 @@ const worker_completion_name = "worker_completion";
 /// What a worker_completion CALL carries: named, as two of its fields
 /// are integers a caller could swap.
 pub const WorkerCompletion = struct {
-    /// The completion's own time (`protocol.operation_context_size`): a
-    /// completion is an operation of its own, not its dispatch's.
+    /// The completion's own time and seed
+    /// (`protocol.operation_context_size`): a completion is an
+    /// operation of its own, not its dispatch's.
     now_ms: i64,
+    seed: @import("handler_random.zig").Seed,
     operation: protocol.OperationValue,
     id: u128,
     outcome: protocol.WorkerOutcome,
@@ -255,7 +258,7 @@ pub const WorkerCompletion = struct {
 /// `render` once its worker has ended. Its RESULT is a handle_render
 /// RESULT. Returns the total frame length.
 ///
-///   [now_ms:8 BE][visitor:16][user:16][operation:2 BE][id:16 LE][outcome:1]
+///   [now_ms:8 BE][visitor:16][user:16][seed:32][operation:2 BE][id:16 LE][outcome:1]
 ///   [body_len:2 BE][body]
 ///
 /// A completion has no browser: the operation's context names no
@@ -282,6 +285,7 @@ pub fn build_worker_completion_frame(
         .now_ms = completion.now_ms,
         .visitor = 0,
         .user = 0,
+        .seed = completion.seed,
     });
     std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], completion.operation, .big);
     pos += 2;

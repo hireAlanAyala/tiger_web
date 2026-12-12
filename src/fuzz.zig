@@ -14,6 +14,7 @@ const message = @import("project").message;
 const state_machine = @import("state_machine.zig");
 const App = @import("app.zig");
 const tiger_worker = @import("framework/worker.zig");
+const handler_random = @import("framework/handler_random.zig");
 const auth = @import("framework/auth.zig");
 const fuzz_lib = @import("fuzz_lib.zig");
 const fuzz_messages = @import("project").fuzz_messages;
@@ -38,6 +39,9 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) ?message.Status {
     const fw = Handlers.FwCtx{
         .identity = identity,
         .now = @divFloor(sm.now_ms, std.time.ms_per_s),
+        // The server takes a reference per operation; this path, which
+        // does not go through it, takes one of its own.
+        .random = .{ .seed = handler_random.seed_derive(sm.secret_key, sm.prng.int(u128) | 1) },
     };
     // What the handle dispatches is committed by the server, which this
     // path does not go through.

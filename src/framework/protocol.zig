@@ -30,6 +30,7 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
+const handler_random = @import("handler_random.zig");
 
 // =====================================================================
 // Constants
@@ -497,7 +498,10 @@ pub const CallTag = enum(u8) {
 /// Version 12 is revocation: session bytes 3 (revoke a user) and 4
 /// (revoke a user and sign this browser in as that user), each
 /// followed by the user id.
-pub const protocol_version: u16 = 12;
+/// Version 13 is the handlers' randomness: the operation's context
+/// ends with its 32-byte seed (`operation_context_size`, 72 bytes in
+/// all; `handler_random.zig`).
+pub const protocol_version: u16 = 13;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8).
 pub const ready_frame_size = 15;
@@ -919,17 +923,28 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// zero, and the SDK gives null for each. A visitor of zero with a user
 /// is never written, and the SDK refuses it.
 ///
-/// Why 40 bytes and fixed: every CALL of an operation carries the same
-/// three values, so one writer and one reader serve them all, and the
+/// `seed`, the operation's randomness: 32 bytes, from which every
+/// random value its handlers draw is derived by name
+/// (`handler_random.zig`, `docs/internal/decision-handler-random.md`).
+/// Taken with the operation's reference (`server_failures.zig`,
+/// `slot_reference_take`), the same in every CALL of the operation; a
+/// completion and a cron's run have their own, as they have their own
+/// time. Never all zeros: a CALL with one is refused, as a time of zero
+/// is. A recorded CALL holds it, so a kept input reproduces the values
+/// drawn from it.
+///
+/// Why 72 bytes and fixed: every CALL of an operation carries the same
+/// four values, so one writer and one reader serve them all, and the
 /// rest of each CALL's args starts at the same offset. The ids are
 /// sent whole and not as the cookie: the sidecar never sees the
-/// cookie's bytes or its signature, only who it names. 32 bytes more
+/// cookie's bytes or its signature, only who it names. 64 bytes more
 /// in a frame of `frame_max` (262,144) is what handle_render's room
 /// for rows gives up (`sidecar_dispatch.zig`, `rows_max`).
 ///
 /// A worker's own CALL (the worker region) does not carry it: a worker
-/// function is not a phase of an operation, and reads the real clock.
-pub const operation_context_size = 8 + 16 + 16;
+/// function is not a phase of an operation, and reads the real clock
+/// and the platform's randomness.
+pub const operation_context_size = 8 + 16 + 16 + handler_random.seed_size;
 
 /// What the operation's context says. Named fields: the two ids are
 /// integers a caller could swap.
@@ -937,10 +952,11 @@ pub const OperationContext = struct {
     now_ms: i64,
     visitor: u128,
     user: u128,
+    seed: handler_random.Seed,
 };
 
 comptime {
-    assert(operation_context_size == 40);
+    assert(operation_context_size == 72);
 }
 
 /// Write the operation's context at the start of a CALL's args.
@@ -953,13 +969,14 @@ pub fn operation_context_write(buf: []u8, context: *const OperationContext) usiz
     std.mem.writeInt(u64, buf[0..8], @intCast(context.now_ms), .big);
     std.mem.writeInt(u128, buf[8..24], context.visitor, .little);
     std.mem.writeInt(u128, buf[24..40], context.user, .little);
+    buf[40..72].* = context.seed;
     return operation_context_size;
 }
 
 /// The operation's context at the start of a CALL's args, or null when
 /// the args are too short to hold one or it is not one
 /// `operation_context_write` writes: a time of zero or past
-/// `maxInt(i64)`, or a user with no visitor.
+/// `maxInt(i64)`, a user with no visitor, or a seed of zeros.
 pub fn operation_context_read(args: []const u8) ?OperationContext {
     if (args.len < operation_context_size) return null;
     const now_ms = std.mem.readInt(u64, args[0..8], .big);
@@ -969,35 +986,54 @@ pub fn operation_context_read(args: []const u8) ?OperationContext {
         .now_ms = @intCast(now_ms),
         .visitor = std.mem.readInt(u128, args[8..24], .little),
         .user = std.mem.readInt(u128, args[24..40], .little),
+        .seed = args[40..72].*,
     };
     if (context.visitor == 0 and context.user != 0) return null;
+    if (std.mem.allEqual(u8, &context.seed, 0)) return null;
     return context;
 }
 
 test "operation context: written and read back; what is not one is refused" {
     var buf: [operation_context_size]u8 = undefined;
+    const seed: handler_random.Seed = .{0x5e} ** handler_random.seed_size;
     for ([_]i64{ 1, 1_765_000_000_123, std.math.maxInt(i64) }) |now_ms| {
-        const context: OperationContext = .{ .now_ms = now_ms, .visitor = 9, .user = 0 };
-        try std.testing.expectEqual(@as(usize, 40), operation_context_write(&buf, &context));
+        const context: OperationContext = .{
+            .now_ms = now_ms,
+            .visitor = 9,
+            .user = 0,
+            .seed = seed,
+        };
+        try std.testing.expectEqual(@as(usize, 72), operation_context_write(&buf, &context));
         try std.testing.expectEqual(@as(?OperationContext, context), operation_context_read(&buf));
     }
-    // A worker's completion or a cron's run: no visitor, no user.
-    const none: OperationContext = .{ .now_ms = 5, .visitor = 0, .user = 0 };
+    // A worker's completion or a cron's run: no visitor, no user, and
+    // a seed of its own.
+    const none: OperationContext = .{ .now_ms = 5, .visitor = 0, .user = 0, .seed = seed };
     _ = operation_context_write(&buf, &none);
     try std.testing.expectEqual(@as(?OperationContext, none), operation_context_read(&buf));
 
     // The time big-endian, as every length of a frame; the ids
-    // little-endian, as every id of a CALL.
+    // little-endian, as every id of a CALL; the seed as it is.
+    var seed_counting: handler_random.Seed = undefined;
+    for (&seed_counting, 0..) |*byte, index| byte.* = @intCast(index + 0x40);
     _ = operation_context_write(&buf, &.{
         .now_ms = 0x0102_0304_0506_0708,
         .visitor = 0x11,
         .user = 0x22,
+        .seed = seed_counting,
     });
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, buf[0..8]);
     try std.testing.expectEqualSlices(u8, &(.{0x11} ++ .{0} ** 15), buf[8..24]);
     try std.testing.expectEqualSlices(u8, &(.{0x22} ++ .{0} ** 15), buf[24..40]);
+    try std.testing.expectEqualSlices(u8, &seed_counting, buf[40..72]);
 
-    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(buf[0..39]));
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(buf[0..71]));
+    // A seed of zeros: no operation's.
+    var unseeded = buf;
+    @memset(unseeded[40..72], 0);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&unseeded));
+    unseeded[71] = 1;
+    try std.testing.expect(operation_context_read(&unseeded) != null);
     // A user with no visitor.
     @memset(buf[8..24], 0);
     try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&buf));
@@ -1427,8 +1463,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // the SDK checks the larger of the two budgets; the server
         // refuses a Datastar page in the 16 bytes between them.
         "\"page_max\":{d}," ++
-        // The bytes of the operation's context (time, visitor, user)
-        // that start the args of an operation's CALLs.
+        // The bytes of the operation's context (time, visitor, user,
+        // seed) that start the args of an operation's CALLs.
         "\"operation_context_size\":{d}", .{
         frame_max,
         columns_max,
@@ -1624,8 +1660,9 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     // Frame 3: QUERY_RESULT — request_id=1, query_id=7,
     //          row_set=[1 col "id" integer, 1 row, value=42]
     // Frame 4: CALL — handle_render as the server builds it after two
-    //          trips: request_id=2, now_ms=1_765_000_000_123, op=0x0114,
-    //          id=0x01..0x10, no route section, body="{}", no row sets
+    //          trips: request_id=2, now_ms=1_765_000_000_123, seed
+    //          0x41..0x60, op=0x0114, id=0x01..0x10, no route section,
+    //          body="{}", no row sets
 
     var file_buf: [4096]u8 = undefined;
     var fpos: usize = 0;
@@ -1739,8 +1776,16 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         var user: u128 = 0;
         for (0..16) |i| visitor |= @as(u128, i + 0x21) << @intCast(8 * i);
         for (0..16) |i| user |= @as(u128, i + 0x31) << @intCast(8 * i);
+        // The seed: bytes 0x41..0x60.
+        var seed: handler_random.Seed = undefined;
+        for (&seed, 0..) |*byte, i| byte.* = @intCast(i + 0x41);
         const len = HandleRender.build_frame(buf, 2, &.{
-            .context = .{ .now_ms = 1_765_000_000_123, .visitor = visitor, .user = user },
+            .context = .{
+                .now_ms = 1_765_000_000_123,
+                .visitor = visitor,
+                .user = user,
+                .seed = seed,
+            },
             .operation = 0x0114,
             .id = id,
             .route = null,

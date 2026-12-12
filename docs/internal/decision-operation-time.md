@@ -41,7 +41,8 @@ On the wire: `route_prefetch`, both `handle_render` CALLs and
 `worker_completion` begin their args with `[now_ms: u64 BE]`, protocol
 version 10. Since version 11 the visitor and user follow it, 40 bytes
 in all (`protocol.operation_context_size`;
-`docs/internal/decision-sessions.md`).
+`docs/internal/decision-sessions.md`); since version 13 the
+operation's random seed, 72 (`decision-handler-random.md`).
 `docs/guide/sidecar-protocol.md` has the layouts.
 
 A prefetch may pass `msg.now` to a query. The scanner maps exactly

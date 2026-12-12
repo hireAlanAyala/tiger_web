@@ -15,7 +15,7 @@
 // Run: npx tsx packages/ts/test/sidecar_limits_test.ts
 
 import net from "node:net";
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +54,8 @@ const timeSeen: Record<string, unknown> = {};
 const timeQuery = "SELECT ?1 AS now";
 // What each phase was given as `visitor` and `user`, by phase.
 const whoSeen: Record<string, unknown> = {};
+// What each phase drew from its `random`: `id("order")`, by phase.
+const randomSeen: Record<string, unknown> = {};
 // What `session_answer`'s handle returns.
 let sessionReturned: unknown = "ok";
 // What `outcome_*`'s handles were given: the outcome, and what reading
@@ -196,21 +198,25 @@ const modules: Record<string, any> = {
     route: (req: any) => {
       timeSeen.route = req.now;
       whoSeen.route = [req.visitor, req.user];
+      randomSeen.route = req.random.id("order");
       return { id, body: {} };
     },
     prefetch: (msg: any, db: any) => {
       timeSeen.prefetch = msg.now;
       whoSeen.prefetch = [msg.visitor, msg.user];
+      randomSeen.prefetch = msg.random.id("order");
       return { clock: db.query(timeQuery, msg.now) };
     },
     handle: (ctx: any) => {
       timeSeen.handle = ctx.now;
       whoSeen.handle = [ctx.visitor, ctx.user];
+      randomSeen.handle = ctx.random.id("order");
       return "ok";
     },
     render: (ctx: any) => {
       timeSeen.render = ctx.now;
       whoSeen.render = [ctx.visitor, ctx.user];
+      randomSeen.render = ctx.random.id("order");
       return "t";
     },
   },
@@ -218,6 +224,7 @@ const modules: Record<string, any> = {
     handle: (ctx: any) => {
       timeSeen.completion = ctx.now;
       whoSeen.completion = [ctx.visitor, ctx.user];
+      randomSeen.completion = ctx.random.id("order");
       return "ok";
     },
   },
@@ -263,6 +270,7 @@ const modules: Record<string, any> = {
   cron_sweep: {
     prefetch: (msg: any, db: any) => ({ due: db.query(timeQuery, msg.now) }),
     handle: (ctx: any) => {
+      randomSeen.cron = ctx.random.id("order");
       cronSaw = { ...ctx, prefetched: { ...ctx.prefetched } };
       return cronSession === null ? "ok" : { status: "ok", session: cronSession };
     },
@@ -372,15 +380,25 @@ const requestUserHex = "00000000000000000000000000000007";
 /** A worker's completion's and a cron's run's: nobody. */
 const noBrowser: Who = { visitor: 0n, user: 0n };
 
+/** The seed `call` gives every CALL: the vectors' (random_vectors.json),
+ *  so that what a phase draws can be read there. */
+const randomVectors = JSON.parse(readFileSync(
+  new URL("../../vectors/random_vectors.json", import.meta.url), "utf-8"));
+const callSeed: Uint8Array = Buffer.from(randomVectors.seed, "hex");
+const orderId: string = randomVectors.id.find((v: any) => v.name === "order").id;
+
 /** The context a CALL's args begin with:
- *  [now_ms: u64 BE][visitor: 16 LE][user: 16 LE]. */
-function timed(nowMs: bigint, args: Uint8Array, who: Who = requestWho): Uint8Array {
+ *  [now_ms: u64 BE][visitor: 16 LE][user: 16 LE][seed: 32]. */
+function timed(
+  nowMs: bigint, args: Uint8Array, who: Who = requestWho, seed: Uint8Array = callSeed,
+): Uint8Array {
   const out = Buffer.alloc(operation_context_size + args.length);
   out.writeBigUInt64BE(nowMs, 0);
   for (let i = 0; i < 16; i++) {
     out[8 + i] = Number((who.visitor >> BigInt(8 * i)) & 0xffn);
     out[24 + i] = Number((who.user >> BigInt(8 * i)) & 0xffn);
   }
+  out.set(seed, 40);
   out.set(args, operation_context_size);
   return out;
 }
@@ -766,6 +784,65 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const short = failure(await callRaw("handle_render", new Uint8Array(39)));
   check("args too short for a context fail the CALL", short.includes("has no context"), short);
   check("and no phase ran", Object.keys(timeSeen).length === 0, JSON.stringify(timeSeen));
+}
+
+// --- The operation's randomness: every phase draws from the seed its
+// CALL carries, the same values on one trip or two, and the values the
+// framework's vectors give for that seed.
+{
+  const clear = () => { for (const key of Object.keys(randomSeen)) delete randomSeen[key]; };
+  const otherSeed = Buffer.from(callSeed);
+  otherSeed[31] ^= 0xff;
+
+  // Two trips: route and prefetch in one CALL, handle and render in the next.
+  clear();
+  const routed = await call("route_prefetch", routePrefetchArgs("/time"));
+  check("random, two trips: route_prefetch answered", routed.flag === ResultFlag.success,
+    failure(routed));
+  const handled = await call("handle_render",
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]));
+  check("random, two trips: handle_render answered", handled.flag === ResultFlag.success,
+    failure(handled));
+  for (const phase of ["route", "prefetch", "handle", "render"]) {
+    check(`random: ${phase} draws the vectors' id("order") for the CALL's seed`,
+      randomSeen[phase] === orderId, `${randomSeen[phase]} not ${orderId}`);
+  }
+
+  // One trip, another seed: route, handle and render agree, on another value.
+  clear();
+  const params = Buffer.concat([Uint8Array.of(1, 1), integerParam(callNowMs)]);
+  const one = await callRaw("handle_render", timed(BigInt(callNowMs),
+    handleRenderRoutedWith("time_phases", "/time", params, [rowSetInteger("now", callNowMs)]),
+    requestWho, otherSeed));
+  check("random, one trip: handled", one.flag === ResultFlag.success, failure(one));
+  check("random, one trip: route, handle and render draw one value",
+    randomSeen.route === randomSeen.handle && randomSeen.handle === randomSeen.render,
+    JSON.stringify(randomSeen));
+  check("random: another seed, another value",
+    typeof randomSeen.handle === "string" && randomSeen.handle !== orderId,
+    JSON.stringify(randomSeen));
+
+  // A completion and a cron's run draw from their own CALL's seed.
+  const otherId = randomSeen.handle;
+  clear();
+  const completed = await call("worker_completion", completionArgs("time_completion", "{}"));
+  check("random: a completion draws from its CALL's seed", randomSeen.completion === orderId,
+    `flag ${completed.flag} ${failure(completed)} ${randomSeen.completion}`);
+  const cron = await callRaw("handle_render", timed(BigInt(callNowMs),
+    handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser, otherSeed));
+  check("random: a cron's run draws from its CALL's seed",
+    cron.flag === ResultFlag.success && randomSeen.cron === otherId,
+    `flag ${cron.flag} ${failure(cron)} ${randomSeen.cron}`);
+
+  // A seed of zeros is no operation's: the CALL fails, and no phase runs.
+  clear();
+  const unseeded = failure(await callRaw("handle_render", timed(BigInt(callNowMs),
+    handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]), requestWho,
+    new Uint8Array(32))));
+  check("random: a seed of zeros fails the CALL", unseeded.includes("seed is all zeros"),
+    unseeded);
+  check("random: and no phase ran", Object.keys(randomSeen).length === 0,
+    JSON.stringify(randomSeen));
 }
 
 // --- route, prefetch, handle and render are synchronous. A promise one

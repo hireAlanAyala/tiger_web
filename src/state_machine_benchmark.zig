@@ -54,6 +54,9 @@ fn pipeline_execute(sm: *StateMachine, msg: message.Message) message.Status {
     const fw = App.HandlersType(App.Storage).FwCtx{
         .identity = identity,
         .now = @divFloor(sm.now_ms, std.time.ms_per_s),
+        // No server, no reference: a fixed seed. The shop's handlers
+        // draw nothing from it.
+        .random = .{ .seed = @splat(0x5e) },
     };
     // What the handle dispatches is committed by the server, which this
     // path does not go through.

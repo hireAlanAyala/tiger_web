@@ -33,7 +33,9 @@ visitor.
   user 0, and the response sets its cookie.
 - **Every CALL says who is asking.** Its args begin with the operation
   context, 40 bytes: `[now_ms u64 BE][visitor 16 LE][user 16 LE]`
-  (`protocol.operation_context_size`, protocol 11). A worker's
+  (`protocol.operation_context_size`, protocol 11; since protocol 13
+  the operation's random seed follows, 72 bytes,
+  `decision-handler-random.md`). A worker's
   completion and a cron's run have no browser: both ids are 0, and the
   TypeScript SDK gives null for both. The SDK refuses a request CALL
   with no visitor, a completion or cron that names one, and a user with

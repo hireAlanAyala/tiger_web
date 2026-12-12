@@ -25,7 +25,7 @@ import { createRequire } from "node:module";
 import { ShmClient, idle_after_ms } from "./shm_client.ts";
 import {
   methodNames, routedBodyJson, routedId, runRoute,
-  type RouteEntry, type RouteOutcome,
+  type RequestContext, type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
 } from "./route_request.ts";
 import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.ts";
@@ -35,9 +35,10 @@ import {
 import { readRowSet, writeParams } from "./serde.ts";
 import {
   handleAnswerEncode, operationContextRead, prefetchedRead, routeAnswerEncode, routeBodyCheck,
-  route_body_max, sessionRead, statementRefusal, writeRecord, type OperationContext,
+  route_body_max, sessionRead, statementRefusal, writeRecord,
   type SessionAnswer, type Write,
 } from "./answer.ts";
+import { HandlerRandom } from "./random.ts";
 import { crcFrame } from "./shm_layout.ts";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, ResultFlag,
@@ -226,8 +227,12 @@ function dbExecute(sql: string, ...params: unknown[]): void {
 }
 const _emptyRows: any[] = [];
 const _emptyParams: Record<string, string> = {};
+// The operation's randomness, every phase's `random`: one object, given
+// each CALL's seed before any phase runs (random.ts).
+const _random = new HandlerRandom();
 const _handleCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, body: {}, params: _emptyParams,
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, body: {},
+  params: _emptyParams,
   rows: _emptyRows, prefetched: {},
   write: ctxWrite,
 };
@@ -243,7 +248,7 @@ const workerIdSize = 16;
 // value. Enumerable, so a spread or `JSON.stringify` of the context
 // reads it too.
 const _completionCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, params: _emptyParams,
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, params: _emptyParams,
   rows: _emptyRows, prefetched: {}, outcome: "returned",
   write: ctxWrite,
 };
@@ -263,7 +268,7 @@ Object.defineProperty(_completionCtx, "body", {
 });
 
 const _renderCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, status: "", body: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", body: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
 };
@@ -346,15 +351,19 @@ if (socketPath) {
 //
 // Each of them is a CALL of an operation, and its args begin with the
 // operation's context (answer.ts, operationContextRead): the `now`,
-// `visitor` and `user` every phase of that operation is given. The rest
-// of the args follow it.
+// `visitor`, `user` and `random` (from its seed) every phase of that
+// operation is given. The rest of the args follow it.
 
 client.setDispatchHandler((_slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer): Uint8Array => {
   try {
     if (funcIndex < 4 || funcIndex > 6) {
       return failureResult(requestId, `unknown function index ${funcIndex}`);
     }
-    const context = operationContextRead(args);
+    const read = operationContextRead(args);
+    _random.seedSet(read.seed);
+    const context: RequestContext = {
+      now: read.now, visitor: read.visitor, user: read.user, random: _random,
+    };
     const rest = args.subarray(operation_context_size);
     switch (funcIndex) {
       case 4: return dispatchHandleRender(requestId, context, rest);
@@ -440,7 +449,7 @@ function buildResult(requestId: bigint, flag: number, data: Uint8Array): Uint8Ar
 // rows back in the handle_render CALL (second half).
 
 function dispatchRoutePrefetch(
-  requestId: bigint, context: OperationContext, args: Uint8Array,
+  requestId: bigint, context: RequestContext, args: Uint8Array,
 ): Uint8Array {
   // A request: it has a visitor (answer.ts, operationContextRead).
   if (context.visitor === null) return failureResult(requestId, "route_prefetch: no visitor");
@@ -463,7 +472,7 @@ function dispatchRoutePrefetch(
 // under `acceptedFlag`. `skipOperation` names an operation whose routes
 // the caller already ran (and which declined), or is "".
 function routePrefetch(
-  requestId: bigint, context: OperationContext, methodStr: string, path: string, body: string,
+  requestId: bigint, context: RequestContext, methodStr: string, path: string, body: string,
   skipOperation: string, acceptedFlag: number,
 ): Uint8Array {
   // --- Route phase ---
@@ -485,7 +494,7 @@ function routePrefetch(
 // id and body it returned, and the queries its `prefetch` declares for
 // them. The server runs the queries and sends the rows in a second CALL.
 function prefetchResult(
-  requestId: bigint, context: OperationContext, matchedOp: string, routeResult: RouteOutcome,
+  requestId: bigint, context: RequestContext, matchedOp: string, routeResult: RouteOutcome,
   body: string, acceptedFlag: number,
 ): Uint8Array {
   // What `prefetch` declares for this id and body. A prefetch that
@@ -504,6 +513,7 @@ function prefetchResult(
     now: context.now,
     visitor: context.visitor,
     user: context.user,
+    random: context.random,
   };
   let captured: PrefetchCapture = { queries: [], keys: [] };
   if (mod?.prefetch) {
@@ -583,7 +593,7 @@ function _budgetReport() {
 }
 
 function dispatchHandleRender(
-  requestId: bigint, context: OperationContext, args: Uint8Array,
+  requestId: bigint, context: RequestContext, args: Uint8Array,
 ): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;
@@ -703,7 +713,7 @@ const workerOutcomes = ["returned", "failed", "no_answer"] as const;
 /// (`workerModulesCheck`). The answer has the layout of a handle_render
 /// RESULT, with no page: the server refuses one.
 function dispatchWorkerCompletion(
-  requestId: bigint, context: OperationContext, args: Uint8Array,
+  requestId: bigint, context: RequestContext, args: Uint8Array,
 ): Uint8Array {
   const startTime = _handlerTimingEnabled ? performance.now() : 0;
   const t0 = _budgetProfileEnabled ? performance.now() : 0;

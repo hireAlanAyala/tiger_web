@@ -14,6 +14,7 @@ import {
   type RouteEntry, type RouteFunction, type RouteOutcome,
   expectedParams, prefetchParamsMatch, type PrefetchQuerySpec,
 } from "../src/route_request.ts";
+import { HandlerRandom } from "../src/random.ts";
 
 // Routes shaped like the example app's (examples/ecommerce-ts/handlers),
 // one per way a route can depart from "id is the path's :id, body is
@@ -95,7 +96,9 @@ const now = 1_765_000_000_123;
  *  user signed in. */
 const visitor = "f123456789abcdef0123456789abcdef";
 const user = "00000000000000000000000000000007";
-const context = { now, visitor, user };
+const random = new HandlerRandom();
+random.seedSet(new Uint8Array(32).fill(0x5e));
+const context = { now, visitor, user, random };
 const uuid_a = "aabbccdd11223344aabbccdd11223344";
 const uuid_b = "0123456789abcdef0123456789abcdef";
 
@@ -124,6 +127,7 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
   assertEq(seen.now, now, "route sees the operation's time, a number of milliseconds");
   assertEq(seen.visitor, visitor, "route sees the visitor");
   assertEq(seen.user, user, "route sees the user");
+  assert(seen.random === random, "route sees the operation's randomness");
 
   assert(runRoute(entry, () => null, "get", "/things/7", "", context) === null, "declined → null");
   assert(runRoute(entry, () => undefined, "get", "/things/7", "", context) === null, "undefined → null");

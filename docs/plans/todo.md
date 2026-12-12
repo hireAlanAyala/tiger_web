@@ -1523,11 +1523,10 @@ test would have to exclude it, or would correctly report it.
     prefetch; the SDK sends a JS string as text). Read, not run: no
     database of the TypeScript shop was inspected.
   - Login: Zig's `request_login_code` and `verify_login_code` write
-    nothing (TODOs); TypeScript's write and delete `login_codes`, with
-    `Math.random()` in the handle (its time is `ctx.now` since
-    2026-12-10). That must become the framework's PRNG
-    (`docs/plans/developer-primitives.md` phase 1) before login can be
-    in the core: the test would have to exclude it until then.
+    nothing (TODOs); TypeScript's write and delete `login_codes`, the
+    code drawn from `ctx.random` since 2026-12-12 (its time is
+    `ctx.now` since 2026-12-10;
+    `docs/internal/decision-handler-random.md`).
   - Pages: see "pages" below; nearly every success page differs.
 - *The framework's own differences*, which the test would correctly
   report as defects, or must avoid until they are fixed:
