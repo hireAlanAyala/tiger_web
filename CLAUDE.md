@@ -78,10 +78,10 @@ When choosing between options:
 
 ```bash
 sh zig/download.sh          # one-time: download Zig 0.14.1
-npm install                 # one-time: install TS dependencies
+npm ci                      # one-time: install TS dependencies (exact, from the committed lockfile)
 
 # --- Sidecar development (TypeScript handlers) ---
-cd examples/ecommerce-ts && npm install  # one-time: install example dependencies
+cd examples/ecommerce-ts && npm ci  # one-time: install example dependencies
 npm run build               # tiger-web build: scan, generate dispatch, compile the project's server
 npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 
@@ -144,7 +144,7 @@ tiger-web replay --all tiger_web.db
 # scan + freshness of generated/),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
 # test-integration, test-project. What CI runs beyond them (npm
-# install, the example's own build, the seeded fuzz run): the top of
+# ci, the example's own build, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
 bash src/scripts/gates.sh --docs

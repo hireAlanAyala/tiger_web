@@ -46,6 +46,9 @@ jobs:
       - run: sh zig/download.sh
       - uses: actions/setup-node@v5
         with: { node-version: '22' }
+      # The adapter tests run on the tsx this lockfile pins; they never
+      # fetch one (build_adapter_tests in build.zig).
+      - run: npm ci
       - run: ./zig/zig build ci -- test
 
   clients:

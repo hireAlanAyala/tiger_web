@@ -23,9 +23,11 @@
 #   build test-integration
 #   build test-project    the end of CI's clients job
 # What CI runs and the gates do not: the clients job's example script
-# (src/scripts/ci.zig: npm install, the example's build and the
+# (src/scripts/ci.zig: npm ci, the example's build and the
 # freshness of its tigerweb/, the native addon for every platform, a
-# new project scaffolded with npm install), the fuzz job's seeded run,
+# new project scaffolded with npm ci), the test job's npm ci at the
+# root (the gates use the root's node_modules as installed; the
+# adapter tests refuse to fetch a tsx), the fuzz job's seeded run,
 # shellcheck of zig/download.sh, and a shallow clone (tidy needs the
 # whole history; a developer's clone always has it).
 #

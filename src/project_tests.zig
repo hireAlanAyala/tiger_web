@@ -3434,7 +3434,15 @@ pub fn project_scaffold(shell: *Shell) ![]const u8 {
     try shell.pushd(project);
     defer shell.popd();
 
-    try shell.exec("npm install --no-audit --no-fund", .{});
+    // `npm ci`, not `npm install`: the template's lockfile installs
+    // the versions the gates last passed with, every package down to
+    // esbuild, or the install fails when the template's package.json
+    // and its lockfile disagree. `install` resolved the ranges again
+    // and once fetched a tsx published two minutes earlier, not yet
+    // served (404). `--prefer-offline`: a package in npm's cache is
+    // taken without asking the registry; the lockfile's integrity
+    // hashes check it either way.
+    try shell.exec("npm ci --prefer-offline --no-audit --no-fund", .{});
     return project;
 }
 

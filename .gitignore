@@ -22,8 +22,6 @@ node_modules/
 **/node_modules/
 __pycache__/
 **/__pycache__/
-package-lock.json
-**/package-lock.json
 addons/shm/build/
 # Left in old checkouts by the tooling of April 2026; nothing writes them now.
 .focus/

@@ -27,6 +27,7 @@ tiger-web dev src/
 | `.tigerweb` | Four settings: the `build` hook, the `start` hook that launches the sidecar, `db` (the database file, `tiger_web.db` if absent), and `body_max`: the most bytes of a request's body, and of the body a `route` returns, from 1,024 to 65,535 (4,096 if absent). A longer request body closes the connection unanswered; a longer route body fails the request at the `route` that returned it. Each byte more costs memory per connection and per request in flight; it takes effect when the server is next built (`build`, or `dev` started again). A value that is not a number in the range stops the build. So does any other key, a key given twice, or a line that is neither `key = value`, blank, nor a `#` comment, with the line it is on |
 | `Dockerfile`, `.dockerignore` | A container image for the built project (see Deploy) |
 | `package.json`, `tsconfig.json`, `.gitignore` | The usual |
+| `package-lock.json` | The exact packages the project runs on (tsx 4.21.0, TypeScript 5.9.3, and what they need, down to esbuild), the ones the framework's own tests passed with. `npm install` installs those and no newer ones; it writes your project's name into the file the first time. Commit it. To move to newer packages, change the versions in `package.json` and run `npm install` |
 
 ## Develop: `tiger-web dev`
 

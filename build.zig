@@ -1293,8 +1293,13 @@ fn build_integration_tests(
     steps.test_integration.dependOn(&run_integration_tests.step);
 }
 
-/// Cross-language adapter tests (requires `npx tsx`). Protocol vectors
-/// + round-trip tests validate TS serde against committed binary vectors.
+/// Cross-language adapter tests. Protocol vectors + round-trip tests
+/// validate TS serde against committed binary vectors.
+///
+/// They run on the tsx the repository's lockfile installed (`npm ci` at
+/// the root; CI's test job does it first). `npx --no` never fetches a
+/// package: without that install it fails, saying tsx is missing,
+/// where `npx -y` would run whatever tsx the registry served that day.
 fn build_adapter_tests(
     b: *std.Build,
     steps: struct { test_adapter: *std.Build.Step, native_addon: *std.Build.Step },
@@ -1315,20 +1320,22 @@ fn build_adapter_tests(
         "packages/ts/test/replay_test.ts",
         "packages/ts/test/fingerprint_test.ts",
     }) |test_file| {
-        const cmd = b.addSystemCommand(&.{ "npx", "-y", "tsx", test_file });
+        const cmd = b.addSystemCommand(&.{ "npx", "--no", "--", "tsx", test_file });
         steps.test_adapter.dependOn(&cmd.step);
     }
 
     // The native poll, built from its source by this build: a prebuilt
     // one would be testing whatever was compiled last.
-    const poll = b.addSystemCommand(&.{ "npx", "-y", "tsx", "packages/ts/test/shm_poll_test.ts" });
+    const poll = b.addSystemCommand(&.{
+        "npx", "--no", "--", "tsx", "packages/ts/test/shm_poll_test.ts",
+    });
     poll.step.dependOn(steps.native_addon);
     steps.test_adapter.dependOn(&poll.step);
 
     // The sidecar itself, on a region this test makes: the limits a
     // handler can meet. It loads the same native poll.
     const limits = b.addSystemCommand(&.{
-        "npx", "-y", "tsx", "packages/ts/test/sidecar_limits_test.ts",
+        "npx", "--no", "--", "tsx", "packages/ts/test/sidecar_limits_test.ts",
     });
     limits.step.dependOn(steps.native_addon);
     steps.test_adapter.dependOn(&limits.step);

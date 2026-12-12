@@ -17,7 +17,7 @@ const std = @import("std");
 const Shell = @import("../shell.zig");
 
 // Example projects — our equivalent of TB's LanguageCI.
-// Each must provide: npm install, npm run build, npm test.
+// Each must provide: a committed lockfile (npm ci), npm run build.
 // When adding a new example, add it here and CI picks it up automatically.
 //
 // When we have 2+ examples, add an `--example=X` filter to CLIArgs
@@ -75,7 +75,9 @@ fn run_tests(shell: *Shell) !void {
             try shell.pushd(example_dir);
             defer shell.popd();
 
-            try shell.exec("npm install", .{});
+            // `ci`, not `install`: the committed lockfile, exactly, and
+            // a failure when package.json and the lockfile disagree.
+            try shell.exec("npm ci", .{});
             // Scan, generate, and compile the example's own server.
             try shell.exec("npm run build", .{});
             try shell.exec("test -x tigerweb/bin/tiger-web", .{});
@@ -121,7 +123,9 @@ fn run_tests(shell: *Shell) !void {
         try shell.pushd(project);
         defer shell.popd();
 
-        try shell.exec("npm install", .{});
+        // The template's lockfile, exactly (see project_scaffold in
+        // src/project_tests.zig).
+        try shell.exec("npm ci", .{});
         // Build: scanner + codegen (tests OperationValues generation,
         // route table for TS-only projects, operations.ts output),
         // then the project's server.

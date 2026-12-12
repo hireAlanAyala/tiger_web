@@ -291,6 +291,13 @@ fn cmd_new(args: NewArgs) !void {
         .{ "Dockerfile", @embedFile("templates/ts/Dockerfile") },
         .{ ".dockerignore", @embedFile("templates/ts/dot-dockerignore") },
         .{ "package.json", @embedFile("templates/ts/package.json") },
+        // The lockfile, so that a new project's first `npm install`
+        // installs the packages this repository's gates passed with,
+        // down to esbuild, which tsx asks for as a range: exact
+        // versions in package.json pin only the packages it names.
+        // It names no project: npm writes the project's name into it
+        // on the first install, and changes nothing else.
+        .{ "package-lock.json", @embedFile("templates/ts/package-lock.json") },
         .{ "tsconfig.json", @embedFile("templates/ts/tsconfig.json") },
         .{ "src/list_items.ts", @embedFile("templates/ts/src/list_items.ts") },
         .{ "src/create_item.ts", @embedFile("templates/ts/src/create_item.ts") },
