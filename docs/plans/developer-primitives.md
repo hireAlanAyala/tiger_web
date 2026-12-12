@@ -249,6 +249,62 @@ largest.
 - [ ] Lean on SQLite's own `CHECK` and `UNIQUE` in a project's schema,
   and make a refused constraint say which one in the failure record.
 
+### The two that change what a developer writes: second round
+
+The owner asked whether these two are in the direction of the syntax
+design (the architecture chat) and sound by TigerBeetle's principles
+(a review that read the code). Both say yes to each, with changes.
+Still proposals.
+
+**A render returns Html.** The chat: the recorded goal is an ordinary
+function that produces the current HTML, with the HTML a region that
+tooling in any language can recognise; `html` templates are a step
+toward it, and no final spelling was ever decided. Nothing earlier
+needs revisiting. The changes asked for:
+
+- The rule is stated across languages first: a render builds HTML from
+  parts that distinguish markup from data. `html` is TypeScript's
+  spelling. `html.zig` does not meet the rule today: `raw` takes any
+  bytes and `escaped` leaves `'`; markup would have to be a
+  compile-time literal.
+- The tag allows by name and refuses the rest: text, and quoted values
+  of ordinary attributes, are escaped; a value in a tag or attribute
+  name, an unquoted value, a script, a style, an `on*` or `data-*`
+  attribute, or a URL is refused. An unknown context then fails closed.
+  No general `js()` or `url()` encoders.
+- An id or a number is safe in every context and is accepted where a
+  string is refused. Without this the example's own live page is
+  refused: `data-init="@get('/orders/${id}')"`.
+- `esc` leaves the developer's API; `trusted()` is the one exception a
+  reader can search for. `null`, `undefined` and objects are refused,
+  not printed (today the sidecar prints `[object Object]`).
+- The build also refuses an untagged template in a render: the refusal
+  at run time fires only on branches that ran.
+- A fuzzer of its own, checked against an HTML parser: hostile values
+  never add an element or an attribute.
+- It reverses a recorded decision: `decision-handler-owns-response.md`
+  ("render returns a string, zero framework API"), and the signature in
+  `decision-multi-language-sidecar.md`. It needs a decision that
+  replaces them.
+
+**A completion says how the worker ended.** Both: three values,
+`"returned" | "failed" | "no_answer"` ("failed" also covers a result
+that did not fit), one vocabulary on the wire and in the SDK. Changes:
+
+- `ctx.body` cannot be read unless the outcome is `returned`. Today a
+  failed completion has `body = {}`, so `ctx.body.charge_id` writes
+  NULL without a word.
+- The build's check: all three values named, or a `switch` with no
+  `default`; mentioning `ctx.outcome` proves nothing. The type checker
+  replaces it later.
+- The guide says what the context does not promise: a worker may run
+  more than once; after `no_answer` it may still be running and its
+  effect may land; a second completion can follow a machine failure;
+  neither `failed` nor `no_answer` means nothing happened outside.
+- Open: two dispatches for one id share `ctx.id`; whether the context
+  should name which dispatch a completion is for.
+- It changes `decision-worker-api.md` (sections 6 and 7).
+
 ### Deferred or refused, with why
 
 - **A declared body shape on the route** (the reviews differ). The
