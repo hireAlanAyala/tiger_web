@@ -143,6 +143,82 @@ language's adapter is expected to expose them its own way.
 - [ ] The scanner gaps in `todo.md`: statuses returned through a
   variable, a mistyped phase word, the 16-status assertion.
 
+## The failure record: decided 2026-12-12
+
+The teapot page tells a user nothing, and a worker's completion no
+longer sees why its worker did not return; both are sound only if the
+why is kept. The architecture chat and a review from TigerBeetle's
+principles that read the code advised; the owner agreed to what
+follows, with the rule: "we view storage as cheap. Cheaper than
+failure and debugging time."
+
+- **Where.** A file of its own beside the database (`<db>.failures`),
+  of fixed size, allocated at start, the oldest record overwritten;
+  and one line in the server's log per failure. Not a table in the
+  project's database (it may be what failed, and a failed transaction
+  is rolled back before anything can be written). Not the write-ahead
+  log (failures would become permanent history and keep bodies for
+  ever). TigerBeetle has no counterpart: its inputs are durable before
+  they run, so it never keeps one that did not commit.
+- **What.** A header (reference, protocol version and registry
+  checksum, operation, phase, kind, what the user was told, what was
+  applied) and, when inputs are kept, the exact CALL frame the server
+  sent and the answer or failure text that came back. The frame holds
+  everything a handler is given (time, visitor, user, id, body, every
+  query's rows), so it is the record that makes replay true, with no
+  format of its own.
+- **The reference.** A random 128-bit value taken when the slot is
+  taken, as its time is. On the failure page, in every log line about
+  the request, in the record. It says nothing about the application
+  and does not open the record to whoever holds it.
+- **Production keeps diagnostics by default; exact inputs are an
+  opt-in.** Keeping bodies and rows makes a failure replayable and puts
+  users' data in a file. This is about whose data it is, not about
+  disk. Development keeps everything, of every call, not only failures,
+  in the same file and format.
+- **Size.** Each slot holds the largest record whole (a CALL and its
+  answer, 256 KiB each), so nothing is ever cut and a developer has
+  nothing to declare. One setting, for whoever runs the server: how
+  many slots, zero for none. The default is generous, set from
+  measured record sizes.
+- **Writing.** One write per failure, no sync, and it can never keep
+  a request from being answered. A slot carries a checksum and a
+  sequence; a torn write spoils only its own slot. Records lost or
+  not written are counted.
+- **Workers.** One record per run that did not return, named by its
+  dispatch (log entry and index) and the attempt. A worker is never
+  replayed: it talks to the outside. Its record explains.
+- **First step** (not redone by replay): the reference on the slot,
+  the file, the reference on the page and in the log, and a two-trip
+  failure named by its operation. Then the inspection command, then
+  replay as the sidecar's own dispatch fed a stored frame.
+
+What replay will and will not be, to be said in the guide as plainly:
+it reproduces route, prefetch, handle and render when they depend only
+on what they were given. A module-level variable, a read of the
+environment, or a helper the build's check does not read breaks it
+without a word. A record run against newer code is a regression test,
+not a reproduction. Zig handlers have no frame, so no replay.
+
+Deferred, with why:
+
+- **An annotation for a developer to bound what is stored**: not
+  needed; every size is already the framework's limit, a smaller bound
+  would cut records that then cannot be replayed, and disk is the
+  operator's concern.
+- **"Never keep this operation's inputs"** (a password form). A real
+  annotation, but it matters only where production is set to keep
+  inputs. Starts when someone turns that on, or if the opt-in proves
+  rarely used and full capture should become the default.
+- **A hash of the finished record beside the reference** (the chat,
+  for the owner's "replay it by a hash"). The reference finds the
+  record; a hash adds a second name. Starts with replay, if a record
+  must be named apart from the request.
+- **Keeping the first failures of a storm** apart from the ring.
+  Starts if a storm is seen to overwrite its own cause.
+- **Refusing module-level state in a handler at build.** Would close
+  the largest hole in replay; reads source, per language.
+
 ## What the example's bugs ask of the framework (2026-12-12)
 
 A review of the example's handlers found eleven bugs of the shop's own
