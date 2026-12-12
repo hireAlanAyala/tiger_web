@@ -56,6 +56,9 @@ const timeQuery = "SELECT ?1 AS now";
 const whoSeen: Record<string, unknown> = {};
 // What `session_answer`'s handle returns.
 let sessionReturned: unknown = "ok";
+// What `outcome_*`'s handles were given: the outcome, and what reading
+// `ctx.body` gave or threw.
+let outcomeSaw: { outcome: unknown; body: string } | null = null;
 // What the cron's handle was given, and the session it answers.
 let cronSaw: any = null;
 let cronSession: unknown = null;
@@ -215,6 +218,35 @@ const modules: Record<string, any> = {
     handle: (ctx: any) => {
       timeSeen.completion = ctx.now;
       whoSeen.completion = [ctx.visitor, ctx.user];
+      return "ok";
+    },
+  },
+  // A completion that switches on its outcome, as the guide's do, and
+  // writes the worker's body only when it returned. Its context is
+  // passed to a helper whatever the outcome: that is not a read.
+  outcome_switch: {
+    handle: (ctx: any, db: any) => {
+      const helper = (c: any) => c.id;
+      helper(ctx);
+      switch (ctx.outcome) {
+        case "returned":
+          outcomeSaw = { outcome: ctx.outcome, body: JSON.stringify(ctx.body) };
+          db.execute("UPDATE t SET a = ?1", ctx.body.a);
+          return "ok";
+        case "failed":
+        case "no_answer":
+          outcomeSaw = { outcome: ctx.outcome, body: "(not read)" };
+          return "ok";
+      }
+      throw new Error(`outcome ${ctx.outcome}`);
+    },
+  },
+  // A completion that reads the body whatever the outcome.
+  outcome_body: {
+    handle: (ctx: any, db: any) => {
+      outcomeSaw = { outcome: ctx.outcome, body: "(reading)" };
+      db.execute("UPDATE t SET a = ?1", ctx.body.a);
+      outcomeSaw.body = JSON.stringify(ctx.body);
       return "ok";
     },
   },
@@ -467,13 +499,19 @@ function handleRenderRoutedWith(
   return args;
 }
 
+/** The outcome byte of a worker_completion CALL (`WorkerOutcome`,
+ *  src/framework/protocol.zig). */
+const outcomeByte = { returned: 0, failed: 1, no_answer: 2 } as const;
+
 /** worker_completion args: [operation:2][id:16][outcome:1][body_len:2][body]. */
-function completionArgs(operation: string, body: string): Uint8Array {
+function completionArgs(
+  operation: string, body: string, outcome: number = outcomeByte.returned,
+): Uint8Array {
   const bodyBytes = encoder.encode(body);
   const args = Buffer.alloc(2 + 16 + 1 + 2 + bodyBytes.length);
   let pos = args.writeUInt16BE(OperationValues[operation], 0);
   pos += 16; // id: zero
-  args[pos] = 0; pos += 1; // success
+  args[pos] = outcome; pos += 1;
   pos = args.writeUInt16BE(bodyBytes.length, pos);
   args.set(bodyBytes, pos);
   return args;
@@ -833,6 +871,42 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const visited = failure(await call("worker_completion",
     completionArgs("time_completion", "{}"), requestWho));
   check("a completion that names a visitor fails", visited.includes("names a visitor"), visited);
+}
+
+// --- A completion's outcome: the CALL's byte as `ctx.outcome`, and a
+// body only when the worker returned. Read after any other outcome,
+// `ctx.body` throws, and the completion fails with nothing written.
+{
+  outcomeSaw = null;
+  const returned = await call("worker_completion", completionArgs("outcome_switch", "{\"a\":5}"));
+  check("returned: answered, its write sent", writeCount(returned) === 1, failure(returned));
+  check("returned: ctx.outcome and the body",
+    outcomeSaw?.outcome === "returned" && outcomeSaw?.body === "{\"a\":5}",
+    JSON.stringify(outcomeSaw));
+  for (const outcome of ["failed", "no_answer"] as const) {
+    outcomeSaw = null;
+    const switched = await call("worker_completion",
+      completionArgs("outcome_switch", "", outcomeByte[outcome]));
+    check(`${outcome}: a handle that does not read the body is answered`,
+      writeCount(switched) === 0, failure(switched));
+    check(`${outcome}: ctx.outcome`, outcomeSaw?.outcome === outcome, JSON.stringify(outcomeSaw));
+
+    outcomeSaw = null;
+    const read = failure(await call("worker_completion",
+      completionArgs("outcome_body", "", outcomeByte[outcome])));
+    check(`${outcome}: reading ctx.body fails the completion, naming the operation and outcome`,
+      read.startsWith(`[handle] .outcome_body: ctx.body of .outcome_body read when ` +
+        `ctx.outcome is "${outcome}"`), read);
+    check(`${outcome}: and the handle stopped at the read`,
+      outcomeSaw?.body === "(reading)", JSON.stringify(outcomeSaw));
+  }
+  const unknown = failure(await call("worker_completion",
+    completionArgs("outcome_switch", "", 3)));
+  check("an outcome byte past no_answer fails", unknown.includes("unknown outcome 3"), unknown);
+  const bodied = failure(await call("worker_completion",
+    completionArgs("outcome_switch", "{}", outcomeByte.failed)));
+  check("a body with an outcome other than returned fails",
+    bodied.includes(`a body of 2 bytes with "failed"`), bodied);
 }
 
 // --- A handle's session change: the byte after the status, and the

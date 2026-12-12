@@ -16,10 +16,13 @@ export async function send_order_email(ctx: WorkerContext<{ email: string }>, db
 
 // [handle] .send_order_email
 export function handle(ctx: CompletionContext, db: WriteDb): string {
-  if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET email_status = 'failed' WHERE id = ?1 AND email_status != 'failed'", ctx.id);
-    return "failed";
+  switch (ctx.outcome) {
+    case "returned":
+      db.execute("UPDATE orders SET email_status = 'sent' WHERE id = ?1 AND email_status != 'sent'", ctx.id);
+      return "ok";
+    case "failed":
+    case "no_answer":
+      db.execute("UPDATE orders SET email_status = 'failed' WHERE id = ?1 AND email_status != 'failed'", ctx.id);
+      return "failed";
   }
-  db.execute("UPDATE orders SET email_status = 'sent' WHERE id = ?1 AND email_status != 'sent'", ctx.id);
-  return "ok";
 }

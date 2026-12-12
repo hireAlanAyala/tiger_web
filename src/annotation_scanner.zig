@@ -1709,8 +1709,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // --- Worker handler validation ---
     //
     // Worker operations have two phases: [worker] + [handle].
-    // The [handle] must read ctx.worker_failed: a completion handler
-    // that never looks at the flag treats a failed worker as a success.
+    // The [handle] must name each way a worker can end, as the string
+    // `ctx.outcome` holds (`worker_outcome_check`): a completion handler
+    // that never names one treats it as another.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
 
@@ -1727,12 +1728,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         const line_comment = comment_prefix(handle_ann.file) orelse continue;
         const body = SqlStringIterator.init(handle_content, handle_ann.line, '`').body;
-        if (!body_uses_identifier(body, "worker_failed", line_comment)) {
-            try stderr.print("error: {s}:{d}: [handle] .{s} must check ctx.worker_failed\n", .{
-                handle_ann.file, handle_ann.line, ann.operation,
-            });
-            errors += 1;
-        }
+        errors += try worker_outcome_check(stderr, handle_ann, body, line_comment);
     }
 
     // --- Dispatch validation ---
@@ -2102,6 +2098,71 @@ pub const SqlStringIterator = struct {
     }
 };
 
+/// The values of `ctx.outcome`, as a completion handler is given them:
+/// `protocol.WorkerOutcome`'s names, the same on the wire and in the
+/// SDK.
+pub const worker_outcomes = std.meta.fieldNames(protocol.WorkerOutcome);
+
+/// A worker's `[handle]` (`handle`, its `body`) against the ways its
+/// worker can end: it names each value of `ctx.outcome` as a string
+/// literal of its code, and does not read `worker_failed`, the flag the
+/// outcome replaced. Returns the errors found, each reported to
+/// `writer`.
+///
+/// Like `body_uses_identifier`, this proves the handler names every
+/// outcome, not that it does the right thing for each: a `switch` with
+/// a `case` for each is what it accepts, and what the guide shows.
+pub fn worker_outcome_check(
+    writer: anytype,
+    handle: Annotation,
+    body: []const u8,
+    line_comment: []const u8,
+) !u32 {
+    assert(handle.phase == .execute);
+    assert(line_comment.len > 0);
+    var errors: u32 = 0;
+    if (body_uses_identifier(body, "worker_failed", line_comment)) {
+        try writer.print("error: {s}:{d}: [handle] .{s} reads ctx.worker_failed, which is " ++
+            "gone: switch on ctx.outcome, with a case for \"returned\", \"failed\" and " ++
+            "\"no_answer\"\n", .{ handle.file, handle.line, handle.operation });
+        errors += 1;
+    }
+    inline for (worker_outcomes) |outcome| {
+        if (!body_names_string(body, outcome, line_comment)) {
+            try writer.print("error: {s}:{d}: [handle] .{s} does not handle the outcome " ++
+                "\"" ++ outcome ++ "\": a worker's [handle] names each value of " ++
+                "ctx.outcome (\"returned\", \"failed\", \"no_answer\")\n", .{
+                handle.file, handle.line, handle.operation,
+            });
+            errors += 1;
+        }
+    }
+    return errors;
+}
+
+/// True when `body` holds a string literal of code, in single or
+/// double quotes, whose text is `value` exactly: not in a comment, not
+/// a part of a longer string, and not in a template literal (which
+/// can hold `${...}`, and so is not one value).
+pub fn body_names_string(
+    body: []const u8,
+    value: []const u8,
+    line_comment: []const u8,
+) bool {
+    assert(value.len > 0);
+    for (value) |char| assert(char != '"' and char != '\'' and char != '\\');
+
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment, .strings = true };
+    while (tokens.next()) |token| {
+        const quote = body[token.start];
+        if (quote != '"' and quote != '\'') continue;
+        // An unclosed string runs to the end of its line: no value.
+        if (token.end - token.start < 2 or body[token.end - 1] != quote) continue;
+        if (std.mem.eql(u8, body[token.start + 1 .. token.end - 1], value)) return true;
+    }
+    return false;
+}
+
 /// True when `identifier` appears in `body` as a whole token of code:
 /// not in a comment, not in a string literal, and not as part of a
 /// longer identifier (`worker_failed_count`).
@@ -2141,6 +2202,10 @@ const CodeTokenIterator = struct {
     /// set: then it is returned whole, quotes included, for the one
     /// check that has to look inside (`worker_uses_check`).
     templates: bool = false,
+    /// A string literal in single or double quotes is skipped, unless
+    /// this is set: then it is returned whole, quotes included, for the
+    /// check that reads its text (`body_names_string`).
+    strings: bool = false,
 
     const Token = struct { start: usize, end: usize };
 
@@ -2168,6 +2233,9 @@ const CodeTokenIterator = struct {
             } else if (body[self.pos] == '"' or body[self.pos] == '\'' or body[self.pos] == '`') {
                 self.pos = skip_string_literal(body, self.pos);
                 if (self.templates and body[pos_before] == '`') {
+                    return .{ .start = pos_before, .end = self.pos };
+                }
+                if (self.strings and body[pos_before] != '`') {
                     return .{ .start = pos_before, .end = self.pos };
                 }
             } else if (is_identifier_char(body[self.pos])) {

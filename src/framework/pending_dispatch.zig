@@ -50,7 +50,7 @@ pub const PendingDispatch = struct {
         pending = 0, // dispatch recorded, no completion
         in_flight = 1, // CALL sent to sidecar, awaiting RESULT
         completed = 2, // completion entry committed
-        failed = 3, // completion entry committed (worker_failed)
+        failed = 3, // completion entry committed (a worker that did not return)
         dead = 4, // dead-dispatch entry committed
     };
 

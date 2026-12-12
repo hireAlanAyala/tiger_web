@@ -467,8 +467,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 // A failed worker's data is its error text: for the
                 // log, never for the handler to read as a result.
                 const result = w_entry.result_data[0..w_entry.result_len];
-                if (outcome == .dead) assert(result.len == 0);
-                if (outcome == .failure and w_entry.deliveries == 0) {
+                if (outcome == .no_answer) assert(result.len == 0);
+                if (outcome == .failed and w_entry.deliveries == 0) {
                     log.mark.warn("worker failed: .{s} (dispatch op={d} index={d}): {s}", .{
                         @tagName(completion_op),
                         dispatch_id.op,
@@ -476,7 +476,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                         result,
                     });
                 }
-                const body = if (outcome == .success) result else "";
+                const body = if (outcome == .returned) result else "";
                 server.worker_dispatch.deliver(w_entry);
 
                 // Worker completion: no HTTP connection. Tag the slot
@@ -620,13 +620,13 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
 
         /// A worker that has not answered within its timeout will not
         /// be waited for: its completion handler runs, told the outcome
-        /// is `dead`, as it would for a worker that answered. The
+        /// is `no_answer`, as it would for a worker that answered. The
         /// dispatch is resolved when that handler commits.
         pub fn check_worker_deadlines(server: *Server) void {
             assert(server.sidecar_bus_wired);
             while (server.worker_dispatch.expire_past_deadline(server.tick_count)) |entry| {
                 assert(entry.state == .completed);
-                assert(entry.outcome == .dead);
+                assert(entry.outcome == .no_answer);
                 // Pair: a worker is sent from its pending entry, which
                 // stays until its completion commits.
                 const pending = server.pending_index.find(entry.dispatch_id()).?;

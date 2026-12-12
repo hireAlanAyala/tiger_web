@@ -21,6 +21,7 @@ const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
 const run_server_ticks = sidecar_harness.run_server_ticks;
 const fill_pending_index = sidecar_harness.fill_pending_index;
+const worker_query = sidecar_harness.worker_query;
 
 test "worker: a dispatch that names no worker is refused with the whole request" {
     // A handler dispatches by name. A name that is not one of the
@@ -848,7 +849,7 @@ test "worker: the completion handler is given the id that was dispatched and the
     const seen = &h.sidecar.completion_last.?;
     try std.testing.expectEqual(worker_operation, seen.operation);
     try std.testing.expectEqual(worker_dispatch_id, seen.id);
-    try std.testing.expectEqual(protocol.WorkerOutcome.success, seen.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.returned, seen.outcome);
     try std.testing.expectEqualStrings(result, seen.body());
 }
 
@@ -886,7 +887,7 @@ test "worker: a failed worker's error text is logged, not given to the handler" 
 
     const seen = &h.sidecar.completion_last.?;
     try std.testing.expectEqual(worker_dispatch_id, seen.id);
-    try std.testing.expectEqual(protocol.WorkerOutcome.failure, seen.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.failed, seen.outcome);
     try std.testing.expectEqualStrings("", seen.body());
 }
 
@@ -917,7 +918,7 @@ test "worker: one that misses its deadline completes as dead, and a late answer 
     const seen = &h.sidecar.completion_last.?;
     try std.testing.expectEqual(worker_operation, seen.operation);
     try std.testing.expectEqual(worker_dispatch_id, seen.id);
-    try std.testing.expectEqual(protocol.WorkerOutcome.dead, seen.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.no_answer, seen.outcome);
     try std.testing.expectEqualStrings("", seen.body());
     // Its end is the completion's entry: the handler's writes and the
     // dispatch's resolution are one entry.
@@ -949,7 +950,37 @@ test "worker: a result over the size limit is a failure, not a cut body" {
     try std.testing.expect(h.worker_lifecycle_settles());
 
     const seen = &h.sidecar.completion_last.?;
-    try std.testing.expectEqual(protocol.WorkerOutcome.failure, seen.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.failed, seen.outcome);
+    try std.testing.expectEqualStrings("", seen.body());
+}
+
+test "worker: one that asks one query more than it has is a failure, given no body" {
+    // The outcomes a completion is told, by what the server saw: a
+    // result is `returned`; a throw, a result over the size limit and
+    // a query over the limit are `failed`; a deadline and a process
+    // that ended its last run are `no_answer` (the tests above and
+    // below). This is the query limit's.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+
+    for (0..constants.worker_queries_max) |query_id| {
+        try std.testing.expect(worker_query(&h, @intCast(query_id), "SELECT 1"));
+        try std.testing.expect(h.worker_in_flight());
+    }
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.completion_calls_processed);
+    // One more: not run, and the worker has failed.
+    try std.testing.expect(!worker_query(&h, constants.worker_queries_max, "SELECT 1"));
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    const seen = &h.sidecar.completion_last.?;
+    try std.testing.expectEqual(worker_dispatch_id, seen.id);
+    try std.testing.expectEqual(protocol.WorkerOutcome.failed, seen.outcome);
     try std.testing.expectEqualStrings("", seen.body());
 }
 
@@ -967,7 +998,7 @@ test "worker: a result of exactly the size limit is given whole" {
     try std.testing.expect(h.worker_lifecycle_settles());
 
     const seen = &h.sidecar.completion_last.?;
-    try std.testing.expectEqual(protocol.WorkerOutcome.success, seen.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.returned, seen.outcome);
     try std.testing.expectEqualStrings(result, seen.body());
 }
 
@@ -1041,7 +1072,7 @@ test "worker: one past its deadline is withdrawn too" {
     try std.testing.expect(h.worker_lifecycle_settles());
     try std.testing.expect(h.worker_slots_unowned());
     try std.testing.expectEqual(
-        protocol.WorkerOutcome.dead,
+        protocol.WorkerOutcome.no_answer,
         h.sidecar.completion_last.?.outcome,
     );
 }
@@ -1092,14 +1123,14 @@ fn expect_ended_at_timeout(h: *TestHarness, index: u8, operation: App.Operation)
     try std.testing.expectEqual(deadline, h.server.tick_count);
     try mark.expect_hit();
     try std.testing.expect(entry.state != .in_flight);
-    try std.testing.expectEqual(protocol.WorkerOutcome.dead, entry.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.no_answer, entry.outcome);
 
     const completions = h.sidecar.completion_calls_processed;
     try std.testing.expect(h.worker_lifecycle_settles());
     try std.testing.expectEqual(completions + 1, h.sidecar.completion_calls_processed);
     const seen = &h.sidecar.completion_last.?;
     try std.testing.expectEqual(operation, seen.operation);
-    try std.testing.expectEqual(protocol.WorkerOutcome.dead, seen.outcome);
+    try std.testing.expectEqual(protocol.WorkerOutcome.no_answer, seen.outcome);
 }
 
 test "worker: each is ended at its own timeout: 30 s by default, 2 minutes if it says so" {
@@ -1198,7 +1229,7 @@ test "worker: its sidecar process ends while it runs; the server runs it again, 
     h.run_until(TestHarness.worker_lifecycle_settled);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
     try std.testing.expectEqual(
-        protocol.WorkerOutcome.success,
+        protocol.WorkerOutcome.returned,
         h.sidecar.completion_last.?.outcome,
     );
 }
@@ -1235,7 +1266,10 @@ test "worker: one whose process ends every time it runs is given up, and its han
     h.connect_sidecar();
     h.run_until(TestHarness.worker_lifecycle_settled);
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
-    try std.testing.expectEqual(protocol.WorkerOutcome.dead, h.sidecar.completion_last.?.outcome);
+    try std.testing.expectEqual(
+        protocol.WorkerOutcome.no_answer,
+        h.sidecar.completion_last.?.outcome,
+    );
 }
 
 test "request: with two sidecar processes, a CALL is run by one of them" {

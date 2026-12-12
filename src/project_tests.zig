@@ -376,19 +376,31 @@ const stamp_item_source =
     \\
     \\// [handle] .stamp_item
     \\export function handle(ctx: CompletionContext, db: WriteDb): string {
-    \\  const seen = `${typeof ctx.worker_failed}:${JSON.stringify(ctx.body)}`;
-    \\  if (ctx.worker_failed) {
-    \\    db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `failed:${seen}`, ctx.id);
-    \\    return "failed";
+    \\  switch (ctx.outcome) {
+    \\    case "returned": {
+    \\      if (ctx.body.types) {
+    \\        const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
+    \\        const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
+    \\        db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
+    \\        return "ok";
+    \\      }
+    \\      const seen = `${ctx.outcome}:${JSON.stringify(ctx.body)}`;
+    \\      db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `done:${seen}`, ctx.id);
+    \\      return "ok";
+    \\    }
+    \\    case "failed":
+    \\    case "no_answer": {
+    \\      let body = "body-read";
+    \\      try {
+    \\        JSON.stringify(ctx.body);
+    \\      } catch {
+    \\        body = "body-threw";
+    \\      }
+    \\      const name = `failed:${ctx.outcome}:${body}`;
+    \\      db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
+    \\      return "failed";
+    \\    }
     \\  }
-    \\  if (ctx.body.types) {
-    \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
-    \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
-    \\    db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
-    \\    return "ok";
-    \\  }
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `done:${seen}`, ctx.id);
-    \\  return "ok";
     \\}
     \\
 ;
@@ -426,7 +438,7 @@ const late_request_source =
 
 /// A worker with a timeout of its own, 2 seconds, whose function takes
 /// longer (6 seconds). Its completion handler writes into the item
-/// whether it was told the worker failed: at its timeout, 2 seconds
+/// the outcome it was told, `no_answer`: at its timeout, 2 seconds
 /// after the dispatch, not at the default's 30.
 const stamp_late_source =
     \\import type { CompletionContext, WriteDb, WorkerContext } from "tigerweb-node";
@@ -440,9 +452,13 @@ const stamp_late_source =
     \\
     \\// [handle] .stamp_late
     \\export function handle(ctx: CompletionContext, db: WriteDb): string {
-    \\  const name = ctx.worker_failed ? "late:failed" : "late:answered";
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
-    \\  return "ok";
+    \\  switch (ctx.outcome) {
+    \\    case "returned":
+    \\    case "failed":
+    \\    case "no_answer":
+    \\      db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${ctx.outcome}`, ctx.id);
+    \\      return "ok";
+    \\  }
     \\}
     \\
 ;
@@ -739,7 +755,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     try dev.wait_until_body(
         .GET,
         "/",
-        "done:boolean:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+        "done:returned:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
     );
 
     // What a worker and a handler pass to SQL arrives as it was given
@@ -750,18 +766,19 @@ test "scaffolded project: its own operations are executed and recorded" {
     try typed.expect_ok();
     try dev.wait_until_body(.GET, "/", "types:2.5:1:query-threw:1:1.5:limit");
 
-    // A worker that throws: its handler is told so, with no body.
+    // A worker that throws: its handler is told so, and has no body to
+    // read: reading it throws.
     const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}";
     const refused = try dev.request(.POST, "/stamp", stamp_fail);
     try refused.expect_ok();
-    try dev.wait_until_body(.GET, "/", "failed:boolean:{}");
+    try dev.wait_until_body(.GET, "/", "failed:failed:body-threw");
 
     // A worker past its own timeout (2 s; its function takes 6): its
-    // handler is told it failed when the 2 seconds are up, not 30.
+    // handler is told no answer came when the 2 seconds are up, not 30.
     const late_start_ms = std.time.milliTimestamp();
     const late = try dev.request(.POST, "/late", "{\"id\":\"" ++ item_id ++ "\"}");
     try late.expect_ok();
-    try dev.wait_until_body(.GET, "/", "late:failed");
+    try dev.wait_until_body(.GET, "/", "late:no_answer");
     const late_ms = std.time.milliTimestamp() - late_start_ms;
     if (late_ms < 2_000 or late_ms > 5_000) {
         std.debug.print("the late worker's handler ran after {d} ms\n", .{late_ms});

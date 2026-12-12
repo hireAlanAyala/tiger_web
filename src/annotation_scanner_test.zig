@@ -32,6 +32,8 @@ const extract_statuses_from_handle = scanner.extract_statuses_from_handle;
 const scan_file_content = scanner.scan_file_content;
 const SqlStringIterator = scanner.SqlStringIterator;
 const body_uses_identifier = scanner.body_uses_identifier;
+const body_names_string = scanner.body_names_string;
+const worker_outcome_check = scanner.worker_outcome_check;
 const worker_declared = scanner.worker_declared;
 const WorkerCallIterator = scanner.WorkerCallIterator;
 const worker_uses_check = scanner.worker_uses_check;
@@ -460,7 +462,7 @@ test "scan: route with match at EOF does not leak" {
     try std.testing.expectEqual(@as(usize, 0), result.annotations.items.len);
 }
 
-// --- worker_failed check ---
+// --- worker_failed: the old name, refused where it is code ---
 
 /// The body of the first function at or after line 1, as the worker
 /// validation extracts it.
@@ -543,6 +545,118 @@ test "worker_failed: an unclosed quote does not hide the rest of the body" {
     ));
 }
 
+// --- worker outcomes: a worker's [handle] names each ---
+
+/// What `worker_outcome_check` reports for the handle in `content` (the
+/// body of its first function), into `buffer`.
+fn test_worker_outcomes(content: []const u8, buffer: []u8) ![]const u8 {
+    const body = SqlStringIterator.init(content, 1, '`').body;
+    assert(body.len > 0);
+    var stream = std.io.fixedBufferStream(buffer);
+    var handle = test_annotation(.execute, "charge_payment");
+    handle.line = 7;
+    const errors = try worker_outcome_check(stream.writer(), handle, body, "//");
+    const written = stream.getWritten();
+    try std.testing.expectEqual(errors, @as(u32, @intCast(std.mem.count(u8, written, "\n"))));
+    return written;
+}
+
+const outcomes_switch =
+    \\export function handle(ctx: CompletionContext, db: WriteDb): string {
+    \\  switch (ctx.outcome) {
+    \\    case "returned":
+    \\      db.execute("UPDATE orders SET charge_id = ?2 WHERE id = ?1", ctx.id, ctx.body.id);
+    \\      return "ok";
+    \\    case 'failed':
+    \\    case "no_answer":
+    \\      return "unknown";
+    \\  }
+    \\}
+;
+
+test "worker outcomes: a switch with a case for each is accepted" {
+    var buffer: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings("", try test_worker_outcomes(outcomes_switch, &buffer));
+    // Compared, not switched on: the names are what is read.
+    try std.testing.expectEqualStrings("", try test_worker_outcomes(
+        "function handle(ctx) { if (ctx.outcome === \"returned\") return \"ok\";" ++
+            " return ctx.outcome == 'no_answer' ? \"failed\" : \"failed\"; }",
+        &buffer,
+    ));
+    // The three are the protocol's names.
+    try std.testing.expectEqual(@as(usize, 3), scanner.worker_outcomes.len);
+    try std.testing.expectEqualStrings("returned", scanner.worker_outcomes[0]);
+    try std.testing.expectEqualStrings("failed", scanner.worker_outcomes[1]);
+    try std.testing.expectEqualStrings("no_answer", scanner.worker_outcomes[2]);
+}
+
+test "worker outcomes: each one missing is named, with the file and operation" {
+    var buffer: [1024]u8 = undefined;
+    for (scanner.worker_outcomes) |outcome| {
+        // The switch with this one's case taken out.
+        var content_buffer: [outcomes_switch.len]u8 = undefined;
+        var quoted_buffer: [16]u8 = undefined;
+        const quote: u8 = if (std.mem.eql(u8, outcome, "failed")) '\'' else '"';
+        const quoted =
+            try std.fmt.bufPrint(&quoted_buffer, "{c}{s}{c}", .{ quote, outcome, quote });
+        const replaced = std.mem.replace(u8, outcomes_switch, quoted, "\"other\"", &content_buffer);
+        try std.testing.expectEqual(@as(usize, 1), replaced);
+        const content = content_buffer[0 .. outcomes_switch.len - quoted.len + "\"other\"".len];
+
+        const said = try test_worker_outcomes(content, &buffer);
+        var expected_buffer: [256]u8 = undefined;
+        const expected = try std.fmt.bufPrint(
+            &expected_buffer,
+            "error: t.ts:7: [handle] .charge_payment does not handle the outcome \"{s}\": " ++
+                "a worker's [handle] names each value of ctx.outcome " ++
+                "(\"returned\", \"failed\", \"no_answer\")\n",
+            .{outcome},
+        );
+        try std.testing.expectEqualStrings(expected, said);
+    }
+    // None of them: three errors.
+    const none = try test_worker_outcomes("function handle(ctx) { return \"ok\"; }", &buffer);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, none, "does not handle"));
+}
+
+test "worker outcomes: the old flag is refused, with what replaced it" {
+    var buffer: [1024]u8 = undefined;
+    // Even beside the three names: the flag is gone from the context.
+    const said = try test_worker_outcomes(
+        "function handle(ctx) { if (ctx.worker_failed) return \"failed\";" ++
+            " const all = [\"returned\", \"failed\", \"no_answer\"]; return \"ok\"; }",
+        &buffer,
+    );
+    try std.testing.expectEqualStrings("error: t.ts:7: [handle] .charge_payment reads " ++
+        "ctx.worker_failed, which is gone: switch on ctx.outcome, with a case for " ++
+        "\"returned\", \"failed\" and \"no_answer\"\n", said);
+    // In a comment it is not read.
+    try std.testing.expectEqualStrings("", try test_worker_outcomes(
+        "function handle(ctx) {\n  // was: ctx.worker_failed\n" ++
+            "  switch (ctx.outcome) { case \"returned\": case \"failed\": " ++
+            "case \"no_answer\": return \"ok\"; }\n}",
+        &buffer,
+    ));
+}
+
+test "worker outcomes: a name only in a comment, a template or a longer string is not one" {
+    try std.testing.expect(body_names_string("f() { x = \"no_answer\"; }", "no_answer", "//"));
+    try std.testing.expect(body_names_string("f() { x = 'no_answer'; }", "no_answer", "//"));
+    try std.testing.expect(!body_names_string("f() { // \"no_answer\"\n }", "no_answer", "//"));
+    try std.testing.expect(!body_names_string("f() { /* 'no_answer' */ }", "no_answer", "//"));
+    try std.testing.expect(!body_names_string("f() { x = `no_answer`; }", "no_answer", "//"));
+    try std.testing.expect(!body_names_string("f() { x = \"no_answer \"; }", "no_answer", "//"));
+    try std.testing.expect(!body_names_string("f() { x = \"is no_answer\"; }", "no_answer", "//"));
+    try std.testing.expect(!body_names_string("f() { x = no_answer; }", "no_answer", "//"));
+    // Quotes do not pair across kinds, and an unclosed one ends at its line.
+    try std.testing.expect(!body_names_string("f() { x = \"no_answer'; }", "no_answer", "//"));
+    try std.testing.expect(body_names_string(
+        "f() {\n  const re = /\"/;\n  x = \"no_answer\";\n}",
+        "no_answer",
+        "//",
+    ));
+}
+
 // --- function body ---
 
 fn test_body(content: []const u8) []const u8 {
@@ -555,11 +669,13 @@ test "function body: braces in the signature are not the body" {
     const parameter = test_body(
         \\// [handle] .charge_payment
         \\export function handle(ctx: Completion<{ charge_id: string }>, db: WriteDb): string {
-        \\  if (ctx.worker_failed) return "failed";
+        \\  if (ctx.outcome !== "returned") return "failed";
         \\  return "ok";
         \\}
     );
-    try std.testing.expect(std.mem.startsWith(u8, parameter, "\n  if (ctx.worker_failed)"));
+    try std.testing.expect(
+        std.mem.startsWith(u8, parameter, "\n  if (ctx.outcome !== \"returned\")"),
+    );
     try std.testing.expect(std.mem.indexOf(u8, parameter, "charge_id") == null);
 
     // A destructured parameter, and an object as the return type.
@@ -771,7 +887,7 @@ test "worker uses: the import and a call in a handle are what is allowed" {
         \\// [handle] .create_order
         \\export function handle(ctx: HandleContext, db: WriteDb): string {
         \\  // worker is not code here, and "worker" is not either.
-        \\  if (ctx.worker_failed) return "failed";
+        \\  if (ctx.outcome !== "returned") return "failed";
         \\  worker.charge_payment(ctx.id, { amount: 5 });
         \\  worker.send_order_email (ctx.id);
         \\  return `<p>the worker.charge_payment is on its way</p>`;
@@ -1134,7 +1250,7 @@ test "status: a brace in the signature is not the body" {
     const content =
         \\// [handle] .charge_payment
         \\export function handle(ctx: CompletionContext<{ charge: string }>, db: WriteDb): string {
-        \\  if (ctx.worker_failed) {
+        \\  if (ctx.outcome !== "returned") {
         \\    return "failed";
         \\  }
         \\  return "ok";
@@ -1151,7 +1267,7 @@ test "status: a brace in the signature is not the body" {
         \\export function handle(
         \\  ctx: CompletionContext<{ thumbnail_url: string; full_url: string }>, db: WriteDb,
         \\): string {
-        \\  if (ctx.worker_failed) return "failed";
+        \\  if (ctx.outcome !== "returned") return "failed";
         \\  return "ok";
         \\}
     ;
@@ -1735,7 +1851,7 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
         .{ .path = "list.ts", .content = "function handle(_ctx) { return \"ok\"; }" },
         .{ .path = "create.ts", .content = "function handle(ctx, db) { db.execute(\"X\"); }" },
         // A worker completion that happens not to write.
-        .{ .path = "email.ts", .content = "function handle(ctx) { return ctx.worker_failed; }" },
+        .{ .path = "email.ts", .content = "function handle(ctx) { return ctx.outcome; }" },
     };
     var annotations = [_]Annotation{
         test_annotation(.execute, "list_items"),
@@ -1861,7 +1977,7 @@ test "emit_is_worker: one arm per answer, and no empty arm" {
 test "ts handle: a status returned as a bare string is extracted" {
     const content =
         \\export function handle(ctx: HandleContext, db: WriteDb): string {
-        \\  if (ctx.worker_failed) return "failed";
+        \\  if (ctx.outcome !== "returned") return "failed";
         \\  if (!ctx.prefetched.item) return { status: "not_found" };
         \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.id);
         \\  return "archived";

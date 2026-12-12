@@ -634,12 +634,18 @@ pub const ResultFlag = enum(u8) {
 };
 
 /// How a worker dispatch ended, as its completion handler is told
-/// (the `worker_completion` CALL). `dead`: the worker never answered,
-/// or its completion could not be delivered.
+/// (the `worker_completion` CALL; the SDK's `ctx.outcome` uses the same
+/// names). `returned`: the worker returned a result the framework took,
+/// and the CALL carries it. `failed`: the worker threw, or returned
+/// something the framework could not take (a result over
+/// `worker_result_max`, more than `worker_queries_max` queries).
+/// `no_answer`: no answer came, by the worker's timeout or before its
+/// process ended the last of its `worker_runs_max` runs. Only
+/// `returned` carries a body.
 pub const WorkerOutcome = enum(u8) {
-    success = 0x00,
-    failure = 0x01,
-    dead = 0x02,
+    returned = 0x00,
+    failed = 0x01,
+    no_answer = 0x02,
 };
 
 /// Query mode — single row or array.

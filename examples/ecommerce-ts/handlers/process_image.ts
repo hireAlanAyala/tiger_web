@@ -23,12 +23,15 @@ export async function process_image(ctx: WorkerContext<{ url: string }>, db: Rea
 export function handle(
   ctx: CompletionContext<{ thumbnail_url: string; full_url: string }>, db: WriteDb,
 ): string {
-  if (ctx.worker_failed) {
-    db.execute("UPDATE products SET image_status = 'failed' WHERE id = ?1 AND image_status != 'failed'", ctx.id);
-    return "failed";
+  switch (ctx.outcome) {
+    case "returned":
+      db.execute(
+        "UPDATE products SET thumbnail_url = ?2, image_url = ?3, image_status = 'ready' WHERE id = ?1",
+        ctx.id, ctx.body.thumbnail_url, ctx.body.full_url);
+      return "ok";
+    case "failed":
+    case "no_answer":
+      db.execute("UPDATE products SET image_status = 'failed' WHERE id = ?1 AND image_status != 'failed'", ctx.id);
+      return "failed";
   }
-  db.execute(
-    "UPDATE products SET thumbnail_url = ?2, image_url = ?3, image_status = 'ready' WHERE id = ?1",
-    ctx.id, ctx.body.thumbnail_url, ctx.body.full_url);
-  return "ok";
 }

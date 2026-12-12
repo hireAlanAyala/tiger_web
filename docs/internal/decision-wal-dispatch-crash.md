@@ -576,11 +576,11 @@ mutations, like the marker.
    the dispatch resolves: success, failure or dead.
 2. The pending index is rebuilt from the WAL at startup.
 3. A completion handler runs for every resolved dispatch.
-4. The scanner checks at build time that a completion handler reads
-   `ctx.worker_failed`.
+4. The scanner checks at build time that a completion handler names
+   each value of `ctx.outcome` (`"returned"`, `"failed"`, `"no_answer"`).
 
 Guarantee 3 has one limit. The handler runs for a worker that answered,
-one that failed, and one that missed its deadline (`outcome = dead`).
+one that failed, and one that missed its deadline (`no_answer`).
 What ends a dispatch without its handler's writes is that handler
 itself: one whose answer or write is refused (at once: running it
 again would fail the same way), or one cut off before it answered in

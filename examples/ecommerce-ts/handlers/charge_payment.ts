@@ -28,18 +28,17 @@ export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db:
 }
 
 // The handler: runs when the worker has ended, however it ended.
-// `ctx.id` is the order id that was dispatched. `ctx.worker_failed` is
-// true when the worker threw or did not answer in time, and then there
-// is no result to read.
+// `ctx.id` is the order id that was dispatched. `ctx.outcome` says how
+// the worker ended: "returned" (and `ctx.body` is what it returned),
+// "failed" (it threw), or "no_answer" (it did not answer in time).
 //
-// A failed worker does not mean the card was not charged. One that ran
-// out of time keeps running and its charge may still go through, and
-// one that threw may have thrown after the provider took the money;
-// `ctx.worker_failed` does not say which happened. So the order is
-// marked `unknown`, not `failed`: a real shop asks the provider about
-// it by its idempotency key (the order id), for example from a cron
-// that looks for orders left `unknown`, and only then marks it paid or
-// failed.
+// Neither "failed" nor "no_answer" means the card was not charged. One
+// that ran out of time may still be running, and its charge may still
+// go through; one that threw may have thrown after the provider took
+// the money. So the order is marked `unknown`, not `failed`: a real
+// shop asks the provider about it by its idempotency key (the order
+// id), for example from a cron that looks for orders left `unknown`,
+// and only then marks it paid or failed.
 //
 // Only an order still `charging` is marked: the worker can run again
 // after its charge was recorded (a machine failure that lost the log's
@@ -48,14 +47,17 @@ export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db:
 
 // [handle] .charge_payment
 export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteDb): string {
-  if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
-    return "failed";
+  switch (ctx.outcome) {
+    case "returned":
+      db.execute(
+        "UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1 AND payment_status != 'paid'",
+        ctx.id, ctx.body.charge_id);
+      return "ok";
+    case "failed":
+    case "no_answer":
+      db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
+      return "failed";
   }
-  db.execute(
-    "UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1 AND payment_status != 'paid'",
-    ctx.id, ctx.body.charge_id);
-  return "ok";
 }
 
 // No render: a completion answers no browser. A page that shows the

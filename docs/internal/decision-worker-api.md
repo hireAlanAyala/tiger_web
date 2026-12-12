@@ -37,13 +37,16 @@ export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
 
 // [handle] .charge_payment
 export function handle(ctx: CompletionContext, db: WriteDb): string {
-  if (ctx.worker_failed) {
-    db.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?", ctx.id);
-    return "failed";
+  switch (ctx.outcome) {
+    case "returned":
+      db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ? WHERE id = ?",
+        ctx.body.charge_id, ctx.id);
+      return "ok";
+    case "failed":
+    case "no_answer":
+      db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?", ctx.id);
+      return "failed";
   }
-  db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ? WHERE id = ?",
-    ctx.body.charge_id, ctx.id);
-  return "ok";
 }
 ```
 
@@ -172,7 +175,7 @@ directive on `[worker]` is deleted.
   dispatch record. Asking the worker to hand it back is a round trip for
   data we already have.
 
-## 6. Failure reaches the handler as an explicit outcome
+## 6. The handler is told how the worker ended: `ctx.outcome`
 
 Completions get their own CALL function instead of reusing
 `handle_render` with a flag:
@@ -181,7 +184,7 @@ Completions get their own CALL function instead of reusing
 worker_completion args := [now_ms: u64 BE][visitor: 16 = 0][user: 16 = 0]
                           [operation: u16 BE][id: 16 bytes LE]
                           [outcome: u8][body_len: u16 BE][body]
-outcome := 0 success | 1 failure | 2 dead
+outcome := 0 returned | 1 failed | 2 no_answer
 ```
 
 `now_ms` is the completion's own operation time, which begins every
@@ -193,41 +196,95 @@ which no browser asked for (`protocol.operation_context_size`,
 The RESULT is identical to the `handle_render` RESULT, so the server
 parses both with the same code.
 
-The SDK sets `ctx.worker_failed = outcome != success`, always, as a real
-boolean. On failure or dead, `ctx.body` is `{}`. The worker's error
-text goes to the server log, not to the handler.
+The SDK gives the byte to the handler as `ctx.outcome`, a string with
+the names of `protocol.WorkerOutcome`:
 
-A worker's return value longer than `worker_result_max` is a failure,
-not a shortened success: half a JSON value is not a result.
+| `ctx.outcome` | What the server saw |
+|---|---|
+| `"returned"` | The worker returned, and the result fit (`worker_result_max`). `ctx.body` is the result |
+| `"failed"` | The worker threw (its RESULT's failure flag); or returned more than `worker_result_max`; or asked one query more than `worker_queries_max` (`worker_dispatch.zig`, `handle_result`, `handle_query`) |
+| `"no_answer"` | No answer by the worker's timeout (`expire_past_deadline`), or its process ended during the last of its `worker_runs_max` runs (`end_dead`, from `server_workers.zig`). A RESULT the server cannot read is ignored, so it too ends here, at the timeout |
+
+`ctx.body` is a getter. It returns the result when the outcome is
+`"returned"`, and throws otherwise, naming the operation and the
+outcome: the handler fails, its completion is refused with nothing
+written, and the dispatch is dead (a completion handler that answered
+and was refused is not delivered again: "What does not change"). The CALL carries
+no body for the other two, and the SDK refuses one that does. The
+worker's error text goes to the server log, not to the handler.
+
+The build checks that a worker's `[handle]` names all three values as
+string literals of its code (`worker_outcome_check` in
+`annotation_scanner.zig`): a `switch (ctx.outcome)` with a `case` for
+each is what it accepts. It refuses a handler that reads
+`worker_failed`, the boolean this replaced, and says what replaced it.
+It checks names, not branches: a status written `"failed"` also names
+the outcome `"failed"`.
+
+The names are the same in the Zig enum, on the wire and in the SDK.
+Renaming the enum's values (from `success`, `failure`, `dead`) did not
+change the bytes, so the protocol version did not change.
+
+Until 2026-12-12 the handler was given `ctx.worker_failed`, a boolean,
+and `ctx.body` was `{}` when it was true. Two things were wrong with
+that:
+
+- **It hid whether the worker ran out of time.** A worker that threw
+  has given its answer. One that did not answer may still be running,
+  and what it does (a charge, an email) may land after its handler has
+  run. A handler that must not assume the work is undone has to know
+  which happened; the boolean made both one value.
+- **An empty body let a handler write an empty value.** A handler that
+  forgot the flag, or read `ctx.body.charge_id` on the wrong branch,
+  wrote `undefined` into a row and committed. Now that read throws, and
+  nothing is written.
 
 - **Explicit.** A completion is not a request: it has an outcome and no
   prefetched rows. Giving it its own function means neither side can
   mistake one for the other, and the hot request path's frame does not
-  change.
-- **Safety.** Today a failed worker's error text is sent as the body and
-  the SDK tries to parse it as JSON. With a separate outcome byte there
-  is nothing to misparse.
+  change. Three names for three cases, not a flag for two of them.
+- **Safety.** A failed worker's error text is not sent as the body, so
+  there is nothing to misparse; and a body that does not exist cannot
+  be read as if it did.
 
-## 7. Dead dispatches run the completion handler
+## 7. Every outcome runs the completion handler; neither failure means nothing happened
 
-A worker that misses its deadline resolves with `outcome = dead`, and
-its completion handler runs with `worker_failed = true`.
+A worker that throws, that misses its deadline, and one whose process
+ended on every run, all run the completion handler, with `"failed"` or
+`"no_answer"`. `decision-wal-dispatch-crash.md` promises that a
+completion handler runs for every resolved dispatch; before this
+decision the deadline path wrote a log entry and stopped, so an order
+stayed `processing` for ever.
 
-A worker given up on at its time limit is not stopped: it keeps
-running in its process, because JavaScript cannot interrupt a function
-that is running (`expire_past_deadline` in `worker_dispatch.zig` only
-ends the server's wait; the SDK refuses what the worker sends
-afterwards, `sidecar.ts`). So `outcome = dead`, which the handler
-sees as `worker_failed = true` with `ctx.body` `{}`, means "no result
-arrived in time", not "the work did not happen": its effect (a charge,
-an email) may still occur, after the handler has run. The guide says
-so (`docs/guide/workers.md`, "How long a worker may run").
+What the handler may conclude from each:
 
-- **Safety.** "All errors must be handled." The scanner already forces
-  every completion handler to check `worker_failed`;
-  `decision-wal-dispatch-crash.md` already promises "completion handlers
-  always run for resolved dispatches". Today the deadline path writes a
-  WAL entry and stops, so the order stays `processing` forever.
+- **Neither `"failed"` nor `"no_answer"` means nothing happened
+  outside.** A worker that threw may have thrown after the provider
+  took the money.
+- **After `"no_answer"` the worker may still be running.** It is not
+  stopped: JavaScript cannot interrupt a function that is running
+  (`expire_past_deadline` in `worker_dispatch.zig` only ends the
+  server's wait; the SDK refuses what the worker sends afterwards,
+  `sidecar.ts`).
+  Its effect may land after the handler has run.
+- **A worker can run more than once,** and so can its handler: a
+  dispatch in flight when the server restarts runs again, a worker
+  whose process ended is run on the next one, and a completion cut off
+  before it committed is delivered again (`What does not change`,
+  below).
+- **A second completion can follow a machine failure.** The log is not
+  synced: a machine failure can lose a completion's log entry whose
+  writes the database kept, and the worker then runs again and its
+  handler is told again (`decision-wal-dispatch-crash.md`, "A lost
+  completion entry means a finished worker runs again").
+
+The guide says each of these (`docs/guide/workers.md`). The example's
+`charge_payment` marks an order it cannot know about `unknown`, and
+only one still `charging`.
+
+- **Safety.** "All errors must be handled." The build forces every
+  completion handler to name each outcome, and the SDK makes the body
+  of a worker that did not return unreadable.
 
 ## 8. A dispatch is identified by (WAL op, index)
 
@@ -352,13 +409,14 @@ dispatch comes from the sidecar.
   separate IO, CPU or memory pools: nothing in the workload asks for
   them, and each pool is another bound to size and another state space
   to fuzz.
-- Success, failure, or dead. Two kinds of failure are tried again,
+- Returned, failed, or no answer. Two kinds of failure are tried again,
   both machinery's, never the application's: a worker whose sidecar
   process ends before it answers is run again on another process, up
-  to `worker_runs_max` (3) runs in all, then dead; a completion cut off
+  to `worker_runs_max` (3) runs in all, then `no_answer`; a completion cut off
   before its commit (its process gone, no answer in time, no room) is
   delivered again, up to `worker_completion_deliveries_max` (3), then
-  dead (`src/framework/constants.zig`). A worker that answered (threw,
-  returned too much, ran past its deadline) is not run again, and a
+  dead (`src/framework/constants.zig`). A worker that answered or ran
+  out of time (threw, returned too much, ran past its deadline) is not
+  run again, and a
   completion handler that answered and was refused is dead at once
   (2026-12-10, e12220b). Changed from "no retries".

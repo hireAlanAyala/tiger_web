@@ -292,7 +292,7 @@ fn fuzz_deadline(
     assert(wd.entry_index(expired) == expected.?);
     // It waits for its completion handler like an answered one.
     assert(expired.state == .completed);
-    assert(expired.outcome == .dead);
+    assert(expired.outcome == .no_answer);
     assert(expired.result_len == 0);
     wd.release(&wd.entries[wd.entry_index(expired)]);
     dispatched_count.* -%= 1;

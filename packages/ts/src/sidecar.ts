@@ -236,13 +236,31 @@ const _writeDb = { execute: dbExecute };
 const workerIdSize = 16;
 
 // The context of a handler that completes a worker. Its own object: a
-// request's context has no `worker_failed`, and a completion's always
-// has one, a boolean.
+// request's context has no `outcome`, and a completion's always has
+// one. Its `body` is a getter: only a worker that returned has one, and
+// a handler that reads it after any other outcome throws, so the
+// completion fails with nothing written, rather than writing an empty
+// value. Enumerable, so a spread or `JSON.stringify` of the context
+// reads it too.
 const _completionCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, body: {}, params: _emptyParams,
-  rows: _emptyRows, prefetched: {}, worker_failed: false,
+  operation: "", id: "", now: 0, visitor: null, user: null, params: _emptyParams,
+  rows: _emptyRows, prefetched: {}, outcome: "returned",
   write: ctxWrite,
 };
+let _completionBody: unknown = {};
+Object.defineProperty(_completionCtx, "body", {
+  enumerable: true,
+  get(): unknown {
+    const outcome = _completionCtx.outcome;
+    if (outcome !== "returned") {
+      throw new Error(
+        `ctx.body of .${_completionCtx.operation} read when ctx.outcome is "${outcome}": ` +
+        `a worker has a body only when it returned (ctx.outcome === "returned")`,
+      );
+    }
+    return _completionBody;
+  },
+});
 
 const _renderCtx: any = {
   operation: "", id: "", now: 0, visitor: null, user: null, status: "", body: {},
@@ -676,8 +694,9 @@ function dispatchHandleRender(
   return handleRender(requestId, opName, ctx, !cron, startTime, t0);
 }
 
-const WORKER_OUTCOME_SUCCESS = 0;
-const WORKER_OUTCOME_DEAD = 2;
+/// `ctx.outcome` by the outcome byte of a worker_completion CALL:
+/// `WorkerOutcome` in src/framework/protocol.zig, the same names.
+const workerOutcomes = ["returned", "failed", "no_answer"] as const;
 
 /// A worker finished, failed or was given up on: run the handler that
 /// completes it. Not a request: no route, no prefetched rows, no render
@@ -700,9 +719,10 @@ function dispatchWorkerCompletion(
   let id = "";
   for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
   pos += 16;
-  const outcome = args[pos]; pos += 1;
-  if (outcome > WORKER_OUTCOME_DEAD) {
-    return failureResult(requestId, `worker completion of ${opName}: unknown outcome ${outcome}`);
+  const outcomeByte = args[pos]; pos += 1;
+  const outcome = workerOutcomes[outcomeByte];
+  if (outcome === undefined) {
+    return failureResult(requestId, `worker completion of ${opName}: unknown outcome ${outcomeByte}`);
   }
   const bodyLen = dv.getUint16(pos, false); pos += 2;
   if (pos + bodyLen !== args.length) {
@@ -712,10 +732,15 @@ function dispatchWorkerCompletion(
     );
   }
 
-  // The worker's return value, only when it returned one. A failure
-  // carries no body: what went wrong is in the server's log, and a
-  // handler must not mistake an error text for a result.
-  const succeeded = outcome === WORKER_OUTCOME_SUCCESS;
+  // The worker's return value, only when it returned one. Any other
+  // outcome carries no body: what went wrong is in the server's log,
+  // and a handler must not mistake an error text for a result.
+  const returned = outcome === "returned";
+  if (!returned && bodyLen !== 0) {
+    return failureResult(
+      requestId, `worker completion of ${opName}: a body of ${bodyLen} bytes with "${outcome}"`,
+    );
+  }
   // The completion's own time: a new operation, not its dispatch's.
   const ctx = _completionCtx;
   // A completion has no browser (src/framework/sidecar_dispatch.zig).
@@ -723,10 +748,10 @@ function dispatchWorkerCompletion(
     return failureResult(requestId, `worker completion of ${opName} names a visitor`);
   }
   ctx.operation = opName; ctx.id = id; ctx.now = context.now;
-  ctx.body = succeeded && bodyLen > 0
+  ctx.outcome = outcome;
+  _completionBody = returned && bodyLen > 0
     ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
   ctx.prefetched = {}; ctx.rows = _emptyRows;
-  ctx.worker_failed = !succeeded;
   return handleRender(requestId, opName, ctx, false, startTime, t0);
 }
 
@@ -745,7 +770,9 @@ function handleRender(
   startTime: number, t0: number,
 ): Uint8Array {
   const id: string = ctx.id;
-  const body = ctx.body;
+  // A request's, for its render. Not a completion's: its `body` throws
+  // when the worker did not return, and a completion has no render.
+  const body = render ? ctx.body : undefined;
   const prefetched = ctx.prefetched;
   const mod = modules[opName];
   const t1 = _budgetProfileEnabled ? performance.now() : 0;

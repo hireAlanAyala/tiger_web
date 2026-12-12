@@ -151,8 +151,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// by the server with the CALL (`dispatch`). The run is
             /// ended when it passes (`expire_past_deadline`).
             timeout_ticks: u32 = 0,
-            /// How it ended. `dead`: no answer by the deadline.
-            outcome: protocol.WorkerOutcome = .success,
+            /// How it ended. `no_answer`: no answer by the deadline,
+            /// or before its process ended its last run.
+            outcome: protocol.WorkerOutcome = .returned,
             result_data: [constants.worker_result_max]u8 = undefined,
             result_len: usize = 0,
             /// How many times the result was handed to the completion
@@ -433,12 +434,12 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         /// The worker's process ended and the worker is not run again:
         /// it ends as one past its deadline does, with the outcome
-        /// `dead` and no result.
+        /// `no_answer` and no result.
         pub fn end_dead(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state == .in_flight);
             assert(entry.deliveries == 0);
             withdraw(&self.region.?.slots[self.entry_index(entry)]);
-            entry.outcome = .dead;
+            entry.outcome = .no_answer;
             entry.result_len = 0;
             entry.state = .completed;
         }
@@ -468,14 +469,14 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     result.data.len,
                     constants.worker_result_max,
                 });
-                entry.outcome = .failure;
+                entry.outcome = .failed;
                 entry.result_len = 0;
                 entry.state = .completed;
                 return;
             }
             entry.outcome = switch (flag) {
-                .success => .success,
-                .failure => .failure,
+                .success => .returned,
+                .failure => .failed,
             };
             stdx.copy_disjoint(
                 .exact,
@@ -547,7 +548,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             if (over_limit) {
-                entry.outcome = .failure;
+                entry.outcome = .failed;
                 entry.result_len = 0;
                 entry.state = .completed;
             } else {
@@ -616,8 +617,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         /// End the first in-flight entry whose run is past its own
         /// timeout (its deadline), and return it, or null. It ends as
-        /// an answered one does, with the outcome `dead` and no result:
-        /// its completion handler runs, and an answer that comes later
+        /// an answered one does, with the outcome `no_answer` and no
+        /// result: its completion handler runs, and an answer that comes later
         /// finds nobody waiting. `current_tick` is the server's
         /// monotonic tick count.
         pub fn expire_past_deadline(self: *WorkerDispatch, current_tick: u32) ?*const Entry {
@@ -813,7 +814,7 @@ test "WorkerDispatch: poll detects completion" {
     wd.poll_completions(&DummyStorage{});
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
-    try testing.expectEqual(protocol.WorkerOutcome.success, wd.entries[0].outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.returned, wd.entries[0].outcome);
     try testing.expectEqualSlices(
         u8,
         "result_data_123",
@@ -858,7 +859,7 @@ test "WorkerDispatch: failure result" {
     simulate_result(&wd, 0, 1, .failure, "error: timeout");
     wd.poll_completions(&DummyStorage{});
 
-    try testing.expectEqual(protocol.WorkerOutcome.failure, wd.entries[0].outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
     try testing.expectEqualSlices(
         u8,
         "error: timeout",
@@ -890,7 +891,7 @@ test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answ
     // Past deadline: it ends as an answered one does.
     const expired = wd.expire_past_deadline(3100).?;
     try testing.expectEqual(@as(u64, 20), expired.dispatch_op);
-    try testing.expectEqual(protocol.WorkerOutcome.dead, expired.outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.no_answer, expired.outcome);
     try testing.expectEqual(@as(usize, 0), expired.result_len);
     try testing.expect(wd.take_completed().? == expired);
     // Once.
@@ -899,7 +900,7 @@ test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answ
     // The worker answers after all.
     simulate_result(&wd, 0, 1, .success, "late");
     wd.poll_completions(&DummyStorage{});
-    try testing.expectEqual(protocol.WorkerOutcome.dead, wd.entries[0].outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.no_answer, wd.entries[0].outcome);
     try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
     wd.invariants();
 }
@@ -929,7 +930,7 @@ test "WorkerDispatch: each dispatch is ended at its own timeout" {
     try testing.expect(wd.expire_past_deadline(200 + timeout_short_ticks - 1) == null);
     const short = wd.expire_past_deadline(200 + timeout_short_ticks).?;
     try testing.expectEqual(@as(u64, 41), short.dispatch_op);
-    try testing.expectEqual(protocol.WorkerOutcome.dead, short.outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.no_answer, short.outcome);
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
 
     // Past the default and everything short of its own: still running.
@@ -938,7 +939,7 @@ test "WorkerDispatch: each dispatch is ended at its own timeout" {
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
     const long = wd.expire_past_deadline(100 + timeout_long_ticks).?;
     try testing.expectEqual(@as(u64, 40), long.dispatch_op);
-    try testing.expectEqual(protocol.WorkerOutcome.dead, long.outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.no_answer, long.outcome);
     try testing.expect(wd.expire_past_deadline(100 + 2 * timeout_long_ticks) == null);
     wd.invariants();
 }
@@ -1027,7 +1028,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     wd.poll_completions(&storage);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
-    try testing.expectEqual(protocol.WorkerOutcome.failure, wd.entries[0].outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
     try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
     try testing.expectEqual(@as(u32, 1 + 8 + 2), slot.header.request_len);
     try testing.expectEqual(
@@ -1038,7 +1039,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     // Whatever it then returns is not its result.
     simulate_result(&wd, 0, request_id, .success, "{}");
     wd.poll_completions(&storage);
-    try testing.expectEqual(protocol.WorkerOutcome.failure, wd.entries[0].outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     wd.invariants();
 }

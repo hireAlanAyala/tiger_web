@@ -443,18 +443,22 @@ prefetched rows, and nobody to render for.
 [now_ms: u64 BE]              — this completion's time (above), not its dispatch's
 [operation: u16 BE]           — the worker's operation
 [id: 16 bytes LE]             — the id the worker was dispatched with
-[outcome: u8]                 — 0=success, 1=failure, 2=dead
+[outcome: u8]                 — 0=returned, 1=failed, 2=no_answer
 [body_len: u16 BE]
-[body: body_len bytes]        — the worker's return value (JSON); empty unless success
+[body: body_len bytes]        — the worker's return value (JSON); empty unless returned
 ```
 
-The adapter gives `handle` a context with `id`, with `now`, with `body` (the
-worker's return value, `{}` unless the outcome is success), and with
-`worker_failed`: a boolean, true unless the outcome is success. What a
-failed worker threw is in the server's log and is not passed on.
+The adapter gives `handle` a context with `id`, with `now`, with
+`outcome` (the byte's name: `"returned"`, `"failed"` or `"no_answer"`),
+and with `body`, the worker's return value, which may be read only when
+the outcome is `returned`: read after any other, it throws, and the
+completion fails. A body with another outcome, or an outcome past 2,
+fails the CALL. What a failed worker threw is in the server's log and
+is not passed on.
 
-`dead` is a worker that did not answer within its timeout, or whose
-process ended under it once too often. A worker's timeout is 30
+`failed` is a worker that threw, returned more than fits, or asked too
+many queries. `no_answer` is a worker that did not answer within its
+timeout, or whose process ended under it once too often. A worker's timeout is 30
 seconds unless its annotation is followed by a `// timeout` line (a
 whole number of seconds or minutes, `// timeout 2m`, from 1 second to
 10 minutes; the build refuses any other and writes each worker's into

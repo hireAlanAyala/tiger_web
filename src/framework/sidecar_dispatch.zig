@@ -275,7 +275,7 @@ pub fn build_worker_completion_frame(
     assert(completion.operation != 0); // root (0 in every project) is never dispatched.
     const body = completion.body;
     assert(body.len <= std.math.maxInt(u16));
-    if (completion.outcome != .success) assert(body.len == 0);
+    if (completion.outcome != .returned) assert(body.len == 0);
 
     var pos = protocol.write_call_header(buffer, request_id, worker_completion_name);
     pos += protocol.operation_context_write(buffer[pos..], &.{

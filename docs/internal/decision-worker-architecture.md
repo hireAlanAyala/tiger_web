@@ -21,7 +21,7 @@ hidden state and hide failures. Every dispatch ends once: the worker
 returned, it threw, or it ran past its timeout (its own `// timeout`,
 or 30 seconds: `protocol.worker_timeout_default_ms`), and in each
 case its completion handler runs and is told which
-(`ctx.worker_failed`). What is tried again is the delivery of a result
+(`ctx.outcome`: `"returned"`, `"failed"`, `"no_answer"`). What is tried again is the delivery of a result
 the server already holds: a completion handler cut off before it
 committed (its process gone, no answer in time) is given it again, up
 to `worker_completion_deliveries_max` times, and then the dispatch is
@@ -101,7 +101,8 @@ that commit.
 `[worker]` and `[handle]`, and no `[route]`, `[prefetch]` or
 `[render]`: nothing requests it from outside, it is given the
 worker's result, not rows, and no browser waits for it. The scanner refuses a completion handler
-that never reads `ctx.worker_failed`.
+that does not name each value of `ctx.outcome`
+(`decision-worker-api.md`, section 6).
 
 **Backpressure is comptime.** `in_flight_workers_max` (16) is a
 comptime constant: the pending index and the worker region are sized

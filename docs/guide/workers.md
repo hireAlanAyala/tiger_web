@@ -38,15 +38,18 @@ export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db:
 
 // [handle] .charge_payment
 export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteDb): string {
-  if (ctx.worker_failed) {
-    // Not "failed": the charge may have gone through all the same
-    // ("How long a worker may run", below).
-    db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
-    return "failed";
+  switch (ctx.outcome) {
+    case "returned":
+      db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",
+        ctx.id, ctx.body.charge_id);
+      return "ok";
+    case "failed":
+    case "no_answer":
+      // Not "failed": the charge may have gone through all the same
+      // ("What a failure does not tell you", below).
+      db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
+      return "failed";
   }
-  db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",
-    ctx.id, ctx.body.charge_id);
-  return "ok";
 }
 ```
 
@@ -78,19 +81,55 @@ payment because the handler's writes are saved; make that page
 |---|---|
 | `worker.<name>(id, body)` | `id`: the 32 hex characters of the thing the work is about (the order). `body`: an object, sent as JSON. Optional |
 | The worker's `ctx` | `ctx.id` and `ctx.body`: what the call passed. No `now`: a worker runs outside any operation, and may read the clock |
-| The handler's `ctx` | `ctx.id`: the same id, whatever happened to the worker. `ctx.worker_failed`: a boolean. `ctx.body`: what the worker returned, or `{}` when it failed. `ctx.now`: the time of this completion, in milliseconds, taken when it runs; not the time of the request that asked for the worker ([`now`](prefetch.md#the-time-now)) |
+| The handler's `ctx` | `ctx.id`: the same id, whatever happened to the worker. `ctx.outcome`: how the worker ended, `"returned"`, `"failed"` or `"no_answer"` (next section). `ctx.body`: what the worker returned; only when `ctx.outcome` is `"returned"`. `ctx.now`: the time of this completion, in milliseconds, taken when it runs; not the time of the request that asked for the worker ([`now`](prefetch.md#the-time-now)) |
 
 ## A worker can fail, and the handler must say what happens then
 
-`ctx.worker_failed` is true when the worker threw, when it returned
-more than fits, and when it did not answer within its time limit (next
-section). The build
-refuses a worker's handler that never reads `ctx.worker_failed`: an
+`ctx.outcome` is one of three strings:
+
+- `"returned"`: the worker returned, and `ctx.body` is what it
+  returned.
+- `"failed"`: the worker threw, or returned something the framework
+  could not take: more than 4096 bytes, or after asking more than 64
+  queries.
+- `"no_answer"`: the worker did not answer within its time limit (next
+  section), or the process running it stopped on each of its three
+  runs (Rules, below).
+
+The build refuses a worker's handler that does not name all three. A
+`switch` with a `case` for each, as above, is the way to write it: an
 order whose charge failed must not be left looking as if nothing
-happened.
+happened. The build also refuses `ctx.worker_failed`, the boolean that
+`ctx.outcome` replaced.
+
+`ctx.body` exists only for `"returned"`. Reading it after any other
+outcome throws: the handler fails and writes nothing ("A handler that
+cannot finish ends the work", below), instead of writing an empty value
+into your row.
 
 What the worker threw is written to the server's log. It is not passed
 to the handler.
+
+### What a failure does not tell you
+
+- **Neither `"failed"` nor `"no_answer"` means nothing happened
+  outside.** A worker that threw may have thrown after the payment
+  service took the money.
+- **After `"no_answer"` the worker may still be running**, and its
+  effect may land after its handler has run (next section).
+- **A worker can run more than once** (Rules, below), so its effect can
+  happen more than once unless the service it calls can tell a repeat
+  ("Naming what the worker does").
+- **A second completion can follow a machine failure.** If the machine
+  fails (power, kernel) after a worker's handler ran, the server's
+  record of it can be lost while its writes are kept. The worker then
+  runs again at the next start, and its handler is told how that run
+  ended, a second time.
+
+So write the handler of a failure to leave the row in a state you can
+check later against the service, as `unknown` above, and make every
+handler safe to run twice: `AND payment_status = 'charging'` keeps a
+second, failed run from overwriting `paid`.
 
 ## How long a worker may run
 
@@ -113,14 +152,14 @@ belongs in a worker.
 
 The clock starts when the server hands the worker to your process, and
 each run starts it again. When the time is up, the server stops
-waiting: the worker's handler runs with `ctx.worker_failed`, and the
-worker is not run again. Your worker function is not stopped:
+waiting: the worker's handler runs with `ctx.outcome` `"no_answer"`,
+and the worker is not run again. Your worker function is not stopped:
 JavaScript cannot interrupt a function that is running. It carries on
 in its process, and anything it sends afterwards (a query, its result)
 is refused.
 
-So when the time is up, `ctx.worker_failed` means "no result arrived
-in time", not "the work did not happen". A charge that was slow to
+So `"no_answer"` means "no result arrived in time", not "the work did
+not happen". A charge that was slow to
 answer may still go through after the handler has marked the order
 failed. Write that handler so it does not assume the work is undone:
 leave the row in a state you can check later against the service
@@ -142,15 +181,16 @@ needs, not to the most it might ever need.
   code stops while a worker is running (a crash, a kill after a
   handler of yours never returned, or `tiger-web dev` reloading your
   change), the server gives that worker to the new
-  process: up to three runs in all, then it counts as failed. A worker
+  process: up to three runs in all, then its handler is told
+  `"no_answer"`. A worker
   that was interrupted may already have done what it does: the charge
   may have gone through before the process died. So make the call it
   makes safe to repeat (next section). A worker that had finished is
   never run again because that process restarted.
 - **Your code failing is not retried; the machinery failing is.** A
   worker that throws, returns too much or runs past its time has
-  given its answer: its handler is told `ctx.worker_failed`, once, and
-  the worker is not run again. Only a worker that never got to answer,
+  given its answer: its handler is told `"failed"` or `"no_answer"`,
+  and the worker is not run again. Only a worker that never got to answer,
   because its process ended under it, is given another run. If you
   want a failed charge tried again, say so: its handler can dispatch
   the worker again.

@@ -249,7 +249,7 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
     // waits for its completion handler like an answered one.
     const expired = worker_dispatch.expire_past_deadline(100 + timeout_ticks + 1).?;
     try testing.expect(dispatch_id.eql(expired.dispatch_id()));
-    try testing.expectEqual(protocol.WorkerOutcome.dead, expired.outcome);
+    try testing.expectEqual(protocol.WorkerOutcome.no_answer, expired.outcome);
     const entry = worker_dispatch.take_completed().?;
     try testing.expect(entry == expired);
 

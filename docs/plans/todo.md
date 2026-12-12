@@ -54,8 +54,10 @@
      worker (`workerRoutesCheck`, as `cronModulesCheck` for a cron).
      Held by a simulation test (`sim_sidecar_round_trips.zig`), the
      SDK's limits test and the sidecar answer fuzzer's oracle.
-   - **The scanner proves a completion handler reads
-     `ctx.worker_failed`,** not that it branches on it.
+   - **The scanner proves a completion handler names each value of
+     `ctx.outcome`** (`"returned"`, `"failed"`, `"no_answer"`), not
+     that it branches on them; a status written `"failed"` names the
+     outcome `"failed"` too.
    - [ ] **A worker past its timeout is not told** (found 2026-12-10,
      when a worker got its own timeout, `// timeout 2m`). The server
      stops waiting and runs the completion handler, but the sidecar is
@@ -66,18 +68,19 @@
      pile up exactly when things are already going wrong. Needs a way
      to tell the process (an abort signal handed to the worker, e.g.
      `ctx.signal`), in the protocol and the SDK.
-   - [ ] **A completion handler cannot tell a worker that threw from
+   - [x] **A completion handler cannot tell a worker that threw from
      one that ran out of time** (found 2026-12-11, in the example's
-     `charge_payment.ts`). The CALL carries the outcome (`1` failure,
-     `2` dead: `decision-worker-api.md`, section 6), but the SDK folds
-     both into `ctx.worker_failed`. They mean different things: a throw
-     is the worker's own answer, while a dead worker (out of time, or
-     its runs ended by its process) may still have done its work, or
-     may yet (the charge goes through after the handler ran). So
-     a handler that writes "failed" can be wrong, and the example
-     writes `'unknown'` for both, which a real shop then checks against
-     its provider. Exposing the outcome (e.g. `ctx.worker_outcome:
-     "failed" | "timed_out"`) is an SDK and scanner change, not built.
+     `charge_payment.ts`). Done (2026-12-12): `ctx.worker_failed` is
+     replaced by `ctx.outcome` (`"returned"`, `"failed"`,
+     `"no_answer"`), the build requires a worker's handler to name all
+     three, and `ctx.body` throws unless the worker returned
+     (`decision-worker-api.md`, sections 6 and 7).
+   - [ ] **A completion cannot tell which dispatch it is for when two
+     were sent for one id** (recorded 2026-12-12). A handle can
+     dispatch the same worker twice for one id (or two handles can),
+     and each completion is given only the id, the outcome and the
+     body: its handler cannot tell which of the two dispatches it
+     completes, nor whether the other has completed. Not designed.
    - [ ] **One worker can take every place** (found 2026-12-10). The 16
      places for workers (`in_flight_workers_max`) are shared, and a
      worker with a long timeout calling a service that has gone down

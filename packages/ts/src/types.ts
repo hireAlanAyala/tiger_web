@@ -154,9 +154,14 @@ export interface HandleContext<P = any> {
 //
 //   // [handle] .charge_payment — runs when the worker has ended
 //   export function handle(ctx: CompletionContext, db: WriteDb): string {
-//     if (ctx.worker_failed) { ...; return "failed"; }
-//     db.execute("UPDATE orders SET charge_id = ?1 WHERE id = ?2", ctx.body.charge_id, ctx.id);
-//     return "ok";
+//     switch (ctx.outcome) {
+//       case "returned":
+//         db.execute("UPDATE orders SET charge_id = ?1 WHERE id = ?2", ctx.body.charge_id, ctx.id);
+//         return "ok";
+//       case "failed":
+//       case "no_answer":
+//         ...; return "failed";
+//     }
 //   }
 //
 // A worker's operation is these two, and no `render`: its completion
@@ -206,12 +211,19 @@ export interface CompletionContext<R = Record<string, any>> {
   /** A completion has no browser: null (see "Who is asking" above). */
   visitor: null;
   user: null;
-  /** True when the worker threw, returned more than fits, or did not
-   *  answer in time. `body` is then `{}`. The scanner requires this
-   *  handler to read it. */
-  worker_failed: boolean;
-  /** What the worker returned. */
-  body: R;
+  /** How the worker ended. `"returned"`: it returned, and `body` is
+   *  what it returned. `"failed"`: it threw, or returned something the
+   *  framework could not take (a result too large, too many queries).
+   *  `"no_answer"`: it did not answer within its timeout, or its process
+   *  died on every run the server gave it. Neither of the last two says
+   *  that nothing happened outside: a worker that ran out of time may
+   *  still be running. The build requires this handler to name all
+   *  three. */
+  outcome: "returned" | "failed" | "no_answer";
+  /** What the worker returned. Only when `outcome` is `"returned"`:
+   *  read otherwise, it throws, and the completion fails with nothing
+   *  written. */
+  readonly body: R;
   prefetched: Record<string, never>;
 }
 

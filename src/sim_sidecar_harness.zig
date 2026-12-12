@@ -1880,6 +1880,42 @@ pub fn one_slot_handle_pending(h: *TestHarness) bool {
     return slots_in_stage(h, .handle_pending) == 1;
 }
 
+/// Play the running worker asking the database `sql`, with no
+/// parameters: write its QUERY, run the server until it answers, and
+/// return whether the answer holds a row set (a query that ran).
+pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
+    const index = h.worker_unanswered_index().?;
+    const dispatch = &h.server.worker_dispatch;
+    const shm_slot = &dispatch.region.?.slots[index];
+    const server_seq = dispatch.server_seqs[index];
+
+    // QUERY: [tag][request_id: u64 BE][query_id: u16 BE][sql_len: u16 BE]
+    //   [sql][mode][param_count]
+    const frame = &shm_slot.response;
+    frame[0] = @intFromEnum(protocol.CallTag.query);
+    std.mem.writeInt(u64, frame[1..9], dispatch.entries[index].request_id, .big);
+    std.mem.writeInt(u16, frame[9..11], query_id, .big);
+    std.mem.writeInt(u16, frame[11..13], @intCast(sql.len), .big);
+    stdx.copy_disjoint(.exact, u8, frame[13..][0..sql.len], sql);
+    frame[13 + sql.len] = 0x01; // mode = query_all
+    frame[14 + sql.len] = 0; // param_count
+    const response_len: u32 = @intCast(15 + sql.len);
+    shm_slot.header.response_len = response_len;
+    shm_slot.header.response_crc = shm_layout.crc_frame(response_len, frame);
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
+
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (dispatch.server_seqs[index] != server_seq) break;
+    } else @panic("worker_query: the server did not answer");
+
+    // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
+    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
+    assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
+    return answer.len > 1 + 8 + 2;
+}
+
 /// Tick the server alone: the sidecar answers nothing meanwhile.
 pub fn run_server_ticks(h: *TestHarness, ticks: u32) void {
     for (0..ticks) |_| h.tick_server();

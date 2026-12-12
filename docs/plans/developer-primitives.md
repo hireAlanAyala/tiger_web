@@ -169,11 +169,12 @@ change to what a render returns waits.
 - **`esc` escapes the single quote**, in TypeScript and in `html.zig`.
 - **A render that returns anything but a string is refused**, not
   printed as `[object Object]`.
-- **A completion says how its worker ended** (owner: "Yes"):
+- [x] **A completion says how its worker ended** (owner: "Yes"):
   `ctx.outcome` is `"returned"`, `"failed"` or `"no_answer"`;
   `worker_failed` is removed; `ctx.body` cannot be read unless the
   worker returned; the build requires the handle to name all three.
-  Replaces sections 6 and 7 of `decision-worker-api.md`.
+  Replaces sections 6 and 7 of `decision-worker-api.md`. Done
+  2026-12-12.
 
 **Deferred: each with why, and what would start it**
 
@@ -306,10 +307,12 @@ change to what a render returns waits.
   (`id_must_not_be_zero`). No new syntax. Open: what a refused id
   gets (the route does not match, or the failure page), and whether a
   project may use `:id` for something that is not a 128-bit id.
-- [ ] **How a worker ended.** The completion's context says
+- [x] **How a worker ended.** The completion's context says
   `returned`, `threw` or `no answer`, with the result only when it
   returned. The server already sends the outcome on the wire
   (`sidecar_dispatch.zig`); the SDK folds it into `worker_failed`.
+  Built 2026-12-12 as `ctx.outcome`: `"returned"`, `"failed"`,
+  `"no_answer"` ("Where each suggestion stands").
   Replaces `worker_failed`, so it is a change to what a developer
   writes. Both reviews: no outcome but `returned` says the outside
   effect did not happen, and the guide must say so.
