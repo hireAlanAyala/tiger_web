@@ -101,9 +101,14 @@ recorded.
 | `--failures-inputs` | Keep, with each failure, the request your handler was given and what it answered. Off by default in production: it puts your users' data (bodies, rows) in the file |
 | `--failures-calls` | Keep every request your handlers were given and what they answered, not only failures, in the same file. Implies `--failures-inputs`. For development: `dev` passes it |
 
-The file is sparse: a failure without inputs takes 4 KiB of disk, one
-with inputs at most 516 KiB, and a server that never fails takes almost
-nothing. When the file is full, the oldest failure is written over.
+The server reserves the file's whole size on the disk when it starts
+(132 MiB for 256 records), so a disk too full for it shows then, not
+when a failure needs recording. If the room is not there, the server
+says so in one warning and runs on; records may then be lost when the
+disk fills. With `--failures-calls` (`dev`) the file is not reserved:
+it takes disk only as records are written, a failure without inputs 4
+KiB, one with inputs at most 516 KiB. When the file is full, the
+oldest record is written over.
 
 A file that is not of this server's shape (another version, or another
 `--failures`) is moved aside to `app.db.failures.aside-...`, never

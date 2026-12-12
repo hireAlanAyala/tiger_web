@@ -87,20 +87,51 @@ no file. The slot count is part of the file's shape: a file of another
 shape, version or magic is moved aside (`<db>.failures.aside-<size>-<checksum>`),
 never deleted, and a new one begun.
 
-## Size and sparseness
+## Size, and the disk reserved
 
 Each slot holds the largest record whole, so nothing is cut and a
 developer has nothing to declare. The file is made at its full logical
-size with `ftruncate` and never preallocated: a slot costs disk only
-once written, and only the bytes written.
+size with `ftruncate`.
 
 - 256 slots are 132 MiB of logical size.
 - A record without inputs is one 4 KiB write: 1 MiB when all 256 are
   written.
 - With inputs a record is 4 KiB plus its frames, at most 516 KiB: 129
   MiB when every slot holds the largest.
-- A server that never fails keeps the file header and nothing more.
 
+**Production reserves the whole file (decided 2026-12-12).** Without
+`--failures-calls`, `open` then reserves the file's whole size on the
+disk with `fallocate` (mode 0), for a new file and for one of before:
+mode 0 allocates blocks only where the file has none and keeps what it
+holds, so a sparse file left by an older server is reserved with its
+records whole. Before, the file was left sparse, and a full disk showed
+when a failure was being recorded, the moment a record is most wanted.
+TigerBeetle reserves its data file the same way when it formats it, so
+that a full disk shows at start (`fs_allocate` in
+`tigerbeetle/src/io/linux.zig`; ours is a copy of it,
+`space_reserve`, with a spent quota added).
+
+- **Development stays sparse.** With `--failures-calls` (`dev`: 4,096
+  slots, 2.0 GiB logical, about 144 MiB written in a session) the file
+  is not reserved: a development database may sit on a scarce disk, and
+  whether a record is lost to a full disk there is the developer's
+  trade on their own machine, not a production server's.
+- **A reservation that cannot be made does not stop the start**, as a
+  full disk never has: no room, a spent quota, or a file system without
+  `fallocate` (or not Linux) is said in one warning, that records may
+  be lost when the disk fills, and the server runs with the file as it
+  is. Any other error (an I/O error, a file the server may not change)
+  stops the start as a file that cannot be opened does.
+- **Not TigerBeetle's fallback.** On a file system without `fallocate`
+  TigerBeetle writes the file's last sector, which sets its size and
+  reserves nothing more; the size is set here already. Writing the
+  whole length to force the room would cost a write of up to 8.1 GiB at
+  every start on such a file system, for room the warning names.
+- **The cost.** 132 MiB of disk at the default, 8.1 GiB at the most
+  slots, held while the server never fails. Storage is cheap; a record
+  lost at the moment it is wanted is not.
+
+## Writing, and its bound
 ## Writing, and its bound
 
 One positioned, blocking write per record (`pwritev` of header and
@@ -137,6 +168,8 @@ with one line per tick that dropped any.
   not stop the start. The server runs without a record, as it does when
   a later write fails, and says so. The next start moves the unfinished
   file aside.
+- Without `--failures-calls` the file's whole size is reserved (above):
+  a reservation that cannot be made is said and the server runs on.
 
 ## Kinds and causes
 

@@ -23,12 +23,16 @@
 //! nothing otherwise. Each slot holds the largest record whole, so
 //! nothing is ever cut.
 //!
-//! Sparse on purpose. The file is made with its full logical size
-//! (`ftruncate`), never preallocated: a slot costs disk only once it is
-//! written, and only the bytes written. A record without inputs is one
-//! write of 4 KiB, so it costs 4 KiB of disk; a server that never fails
-//! costs the file header and nothing more. The owner's rule: "storage is
-//! cheap. Cheaper than failure and debugging time."
+//! Reserved in production, sparse in development. The file is made with
+//! its full logical size (`ftruncate`). Without call records (a server
+//! in production) its whole size is then reserved on the disk
+//! (`fallocate`, as TigerBeetle reserves its data file), so that a disk
+//! too full to hold it shows when the server starts, not when a failure
+//! is being recorded, the moment a record is most wanted. With call
+//! records (`tiger-web dev`) it stays sparse: a slot costs disk only
+//! once it is written. The owner's rule: "storage is cheap. Cheaper than
+//! failure and debugging time." A reservation that cannot be made is
+//! said once and the server runs on (`Writer.open`).
 //!
 //! Writing is one positioned, blocking write per record, with no sync,
 //! and nothing that can fail it stops the server or keeps a request from
@@ -50,6 +54,7 @@
 //! and the record names the registry it belongs to.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const protocol = @import("protocol.zig");
@@ -82,11 +87,11 @@ pub const frames_size = 2 * protocol.frame_max;
 /// A slot: its header, then the frames.
 pub const slot_size = header_size + frames_size;
 
-/// The slots when `--failures` is not given. 256 slots are 132 MiB of
-/// logical size; diagnostics alone take 4 KiB of disk per record
-/// written, at most 1 MiB, and with inputs a record takes 4 KiB plus
-/// its frames, at most 516 KiB, so 129 MiB when every slot holds the
-/// largest. The newest 256 failures: a storm of one cause fills the
+/// The slots when `--failures` is not given. 256 slots are 132 MiB,
+/// reserved on the disk when the server starts (`Writer.open`), so that
+/// every record has its room: the largest record with inputs is 516
+/// KiB, 129 MiB when every slot holds one; diagnostics alone write 4 KiB
+/// a record. The newest 256 failures: a storm of one cause fills the
 /// ring with it in under a second at the per-tick bound (8 per 10 ms
 /// tick), which is the case the deferred "first failures of a storm" is
 /// for.
@@ -101,7 +106,8 @@ pub const slots_default = 256;
 /// at 1 a second over an hour. A load test against `dev` goes round the
 /// ring in seconds, which is what the ring is for: the newest.
 ///
-/// Disk, the file being sparse: the logical size is 2.0 GiB (4,096 *
+/// Disk, the file being sparse (not reserved: `Writer.open`): the
+/// logical size is 2.0 GiB (4,096 *
 /// 516 KiB). A slot costs its 4 KiB header and the frames written: a
 /// request with a CALL of 2 KiB and a page of 30 KiB is 36 KiB, 144 MiB
 /// when every slot holds one; every slot holding the largest (two
@@ -112,7 +118,8 @@ pub const slots_development = 4_096;
 
 /// The most slots a server is given. Bounds the scan at start, which
 /// reads every slot's header (16,384 * 4 KiB = 64 MiB, most of it holes
-/// read as zeros), and the file's logical size (8.1 GiB).
+/// read as zeros), and the file's logical size (8.1 GiB), which is the
+/// disk a server without call records reserves at most.
 pub const slots_max = 16_384;
 
 /// The most records written in one tick; past it a failure is still
@@ -424,6 +431,10 @@ pub const Writer = struct {
     inputs: bool,
     calls: bool,
     registry_checksum: u32,
+    /// The file's whole size is reserved on the disk (`open`): a record
+    /// cannot fail for want of room. False with call records kept, in
+    /// memory, and when the reservation could not be made.
+    reserved: bool,
     /// The next record's number: one past the highest found at start.
     sequence_next: u64,
     /// Records written or tried in this tick, and dropped in it.
@@ -449,9 +460,27 @@ pub const Writer = struct {
     /// written: the caller starts without a record (as a write that
     /// fails later is counted and the server keeps running), and the
     /// next start moves the unfinished file aside.
+    ///
+    /// Without call records (production), the file's whole size is then
+    /// reserved on the disk (`space_reserve`), a file of before included
+    /// (the reservation keeps what it holds). A disk without the room, or
+    /// a file system that cannot reserve, is said in one warning and the
+    /// server runs with the file as it is, sparse: the rule above, a full
+    /// disk does not stop a start. The file is not written through its
+    /// length to force the room: that is a write of up to 8.1 GiB at
+    /// every start on such a file system, for room the warning names.
     pub fn open(
         path: [:0]const u8,
         options: Options,
+    ) error{ FailuresUnusable, FailuresNoSpace }!Writer {
+        return open_reserving(path, options, space_reserve);
+    }
+
+    /// `open`, with the reservation given: tests give one that fails.
+    fn open_reserving(
+        path: [:0]const u8,
+        options: Options,
+        comptime reserve: fn (std.posix.fd_t, u64) ReserveError!void,
     ) error{ FailuresUnusable, FailuresNoSpace }!Writer {
         assert(path.len > 0);
         assert(options.slot_count > 0);
@@ -468,20 +497,53 @@ pub const Writer = struct {
                 return error.FailuresUnusable;
             },
         };
+        // Development (call records, `tiger-web dev`): left sparse. Its
+        // ring is 4,096 slots, 2.0 GiB of logical size, against about 144
+        // MiB a session writes (`slots_development`), on a developer's
+        // machine whose disk may be scarce. Whether a failure's record
+        // is lost to a full disk there is the developer's trade on their
+        // own machine, not a production server's.
+        const reserved = if (options.calls) false else reserved: {
+            reserve(fd, file_size(options.slot_count)) catch |err| switch (err) {
+                error.NoSpaceLeft,
+                error.DiskQuota,
+                error.OperationNotSupported,
+                error.SystemOutdated,
+                => {
+                    log.mark.warn("{s}: the failure record's {d} bytes could not be " ++
+                        "reserved on the disk ({}): the server runs with the file as it " ++
+                        "is, and records may be lost when the disk fills", .{
+                        path,
+                        file_size(options.slot_count),
+                        err,
+                    });
+                    break :reserved false;
+                },
+                else => {
+                    std.posix.close(fd);
+                    log.err("{s}: the failure record cannot be reserved ({})", .{ path, err });
+                    return error.FailuresUnusable;
+                },
+            };
+            break :reserved true;
+        };
+        if (options.calls) assert(!reserved);
         var writer = Writer{
             .target = .{ .file = fd },
             .slot_count = options.slot_count,
             .inputs = options.inputs,
             .calls = options.calls,
             .registry_checksum = options.registry_checksum,
+            .reserved = reserved,
             .sequence_next = 0,
         };
         writer.sequence_next = sequence_scan(writer.target, writer.slot_count);
-        log.info("{s}: {d} slots, inputs {s}, calls {s}, next record {d}", .{
+        log.info("{s}: {d} slots, inputs {s}, calls {s}, {s}, next record {d}", .{
             path,
             writer.slot_count,
             if (writer.inputs) "kept" else "not kept",
             if (writer.calls) "kept" else "not kept",
+            if (writer.reserved) "reserved" else "sparse",
             writer.sequence_next,
         });
         return writer;
@@ -501,6 +563,7 @@ pub const Writer = struct {
             .inputs = options.inputs,
             .calls = options.calls,
             .registry_checksum = options.registry_checksum,
+            .reserved = false,
             .sequence_next = 0,
         };
     }
@@ -712,6 +775,69 @@ fn file_init(fd: std.posix.fd_t, slot_count: u32) !void {
     };
     try pwritev_all(fd, &parts, 0);
     try std.posix.ftruncate(fd, file_size(slot_count));
+}
+
+const ReserveError = error{
+    FileDescriptorInvalid,
+    FileTooBig,
+    ArgumentsInvalid,
+    InputOutput,
+    NoDevice,
+    NoSpaceLeft,
+    DiskQuota,
+    SystemOutdated,
+    OperationNotSupported,
+    PermissionDenied,
+    Unseekable,
+    FileBusy,
+    Unexpected,
+};
+
+/// Reserve `size` bytes of disk for the file from its start. TigerBeetle's
+/// `fs_allocate` (`src/io/linux.zig`), which it calls when it formats its
+/// data file; copied, as it is private to TigerBeetle's IO there (and in
+/// our copy of it, `io/linux.zig`). Mode 0: blocks are allocated where
+/// the file has none, read as zeros, and what the file holds is kept, so
+/// a sparse file of before is reserved with its records whole; the size
+/// does not change, `file_init` having set it.
+///
+/// Ours, not TigerBeetle's: `DQUOT`, a spent quota, which TigerBeetle's
+/// leaves to `unexpected_errno`: a server under a quota is told what it
+/// is told for a full disk. Not TigerBeetle's fallback either: on a file
+/// system without `fallocate` TigerBeetle writes the last sector, which
+/// sets the size (done here already) and reserves nothing else; the
+/// caller says the file is not reserved instead (`Writer.open`). Linux
+/// only: macOS is not worked on (owner, 2026-12-10), and is told it has
+/// no reservation (`io/darwin.zig`'s `F_PREALLOCATE` is the way there).
+fn space_reserve(fd: std.posix.fd_t, size: u64) ReserveError!void {
+    assert(fd >= 0);
+    assert(size > header_size);
+    if (builtin.os.tag != .linux) return error.OperationNotSupported;
+
+    const mode: i32 = 0;
+    const offset: i64 = 0;
+    const length: i64 = @intCast(size);
+
+    while (true) {
+        const rc = std.os.linux.fallocate(fd, mode, offset, length);
+        switch (std.os.linux.E.init(rc)) {
+            .SUCCESS => return,
+            .BADF => return error.FileDescriptorInvalid,
+            .FBIG => return error.FileTooBig,
+            .INTR => continue,
+            .INVAL => return error.ArgumentsInvalid,
+            .IO => return error.InputOutput,
+            .NODEV => return error.NoDevice,
+            .NOSPC => return error.NoSpaceLeft,
+            .DQUOT => return error.DiskQuota,
+            .NOSYS => return error.SystemOutdated,
+            .OPNOTSUPP => return error.OperationNotSupported,
+            .PERM => return error.PermissionDenied,
+            .SPIPE => return error.Unseekable,
+            .TXTBSY => return error.FileBusy,
+            else => |errno| return stdx.unexpected_errno("space_reserve", errno),
+        }
+    }
 }
 
 /// Move a file that is not this format with these slots out of the way.
@@ -1310,6 +1436,124 @@ test "failure record: a file of other slots is moved aside, a new one begun" {
     }
     // The old file is beside it, whole.
     try testing.expectEqual(@as(u32, 1), aside_count(path));
+}
+
+/// The bytes of disk the file holds (`st_blocks` counts 512-byte units).
+fn test_disk_bytes(fd: std.posix.fd_t) !u64 {
+    const stat = try std.posix.fstat(fd);
+    return @as(u64, @intCast(stat.blocks)) * 512;
+}
+
+test "failure record: reserved on the disk in production, sparse in development" {
+    const path = "/tmp/tiger_failure_record_test_reserve.failures";
+    remove_test_files(path);
+    defer remove_test_files(path);
+
+    const slot_count = 4;
+    for ([_]bool{ false, true }) |calls| {
+        remove_test_files(path);
+        var writer = try Writer.open(path, .{
+            .slot_count = slot_count,
+            .inputs = calls,
+            .calls = calls,
+            .registry_checksum = test_registry,
+        });
+        defer writer.deinit();
+
+        const disk = try test_disk_bytes(writer.target.file);
+        if (calls) {
+            // The file header and nothing more.
+            try testing.expect(!writer.reserved);
+            try testing.expect(disk < file_size(slot_count) / 4);
+        } else {
+            try testing.expect(writer.reserved);
+            try testing.expect(disk >= file_size(slot_count));
+        }
+        const stat = try std.posix.fstat(writer.target.file);
+        try testing.expectEqual(file_size(slot_count), @as(u64, @intCast(stat.size)));
+    }
+}
+
+test "failure record: a sparse file of before is reserved on open, its records kept" {
+    const path = "/tmp/tiger_failure_record_test_reserve_before.failures";
+    remove_test_files(path);
+    defer remove_test_files(path);
+
+    const slot_count = 4;
+    {
+        // As a server before the reservation, or `dev`, left it.
+        var writer = try Writer.open(path, .{
+            .slot_count = slot_count,
+            .inputs = true,
+            .calls = true,
+            .registry_checksum = test_registry,
+        });
+        defer writer.deinit();
+
+        try testing.expectEqual(Written.written, writer.write(&test_record(0x77)));
+        try testing.expect(try test_disk_bytes(writer.target.file) < file_size(slot_count) / 4);
+    }
+    var writer = try Writer.open(path, .{
+        .slot_count = slot_count,
+        .inputs = true,
+        .calls = false,
+        .registry_checksum = test_registry,
+    });
+    defer writer.deinit();
+
+    try testing.expect(writer.reserved);
+    try testing.expect(try test_disk_bytes(writer.target.file) >= file_size(slot_count));
+    try testing.expectEqual(@as(u32, 0), aside_count(path));
+    try testing.expectEqual(@as(u64, 1), writer.sequence_next);
+    var header: SlotHeader = undefined;
+    const index = find(writer.target, slot_count, 0x77, &header).?;
+    const frames = try testing.allocator.create([frames_size]u8);
+    defer testing.allocator.destroy(frames);
+
+    try testing.expect(slot_frames_read(writer.target, slot_count, index, &header, frames));
+    const record = test_record(0x77);
+    try testing.expectEqualStrings(record.call, frames[0..header.call_len]);
+}
+
+fn test_reserve_no_space(fd: std.posix.fd_t, size: u64) ReserveError!void {
+    assert(fd >= 0);
+    assert(size > 0);
+    return error.NoSpaceLeft;
+}
+
+fn test_reserve_unsupported(fd: std.posix.fd_t, size: u64) ReserveError!void {
+    assert(fd >= 0);
+    assert(size > 0);
+    return error.OperationNotSupported;
+}
+
+test "failure record: a reservation that cannot be made is said, and the server runs on" {
+    const path = "/tmp/tiger_failure_record_test_reserve_fails.failures";
+    remove_test_files(path);
+    defer remove_test_files(path);
+
+    const slot_count = 4;
+    const options: Options = .{
+        .slot_count = slot_count,
+        .inputs = false,
+        .calls = false,
+        .registry_checksum = test_registry,
+    };
+    inline for (.{ test_reserve_no_space, test_reserve_unsupported }) |reserve| {
+        const mark = marks.check("records may be lost when the disk fills");
+        var writer = try Writer.open_reserving(path, options, reserve);
+        defer writer.deinit();
+
+        try mark.expect_hit();
+        try testing.expect(!writer.reserved);
+        try testing.expect(try test_disk_bytes(writer.target.file) < file_size(slot_count) / 4);
+        // The file is the one it was: records are written and found.
+        const reference = writer.sequence_next + 0x100;
+        try testing.expectEqual(Written.written, writer.write(&test_record(reference)));
+        var header: SlotHeader = undefined;
+        try testing.expect(find(writer.target, slot_count, reference, &header) != null);
+    }
+    try testing.expectEqual(@as(u32, 0), aside_count(path));
 }
 
 fn aside_count(path: [:0]const u8) u32 {

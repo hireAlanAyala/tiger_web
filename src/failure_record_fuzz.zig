@@ -24,7 +24,9 @@
 //! - `open` takes the number after the newest record not damaged, or,
 //!   with the file's header damaged, moves the file aside (where the
 //!   readers still find every record not damaged) and begins a new one.
-//!   A record written after it is the newest.
+//!   A record written after it is the newest. Without call records
+//!   `open` reserves the file's size on the disk, and the readers after
+//!   it still find every record: the reservation keeps the file's bytes.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -42,7 +44,8 @@ const header_size = failure_record.header_size;
 const slot_size = failure_record.slot_size;
 
 /// Few slots, so that records go round them, and the file stays small:
-/// a slot is 516 KiB, written only where it holds something.
+/// a slot is 516 KiB, so a file reserved on the disk (no call records)
+/// is at most 6.1 MiB, made again each run.
 const slots_most = 12;
 
 const registry: u32 = 0x5eed_f00d;
@@ -58,6 +61,9 @@ const Stats = struct {
     file_header_damaged: u64 = 0,
     truncated: u64 = 0,
     wrapped: u64 = 0,
+    /// Opens that reserved the file's size on the disk (`Writer.open`
+    /// without call records, on a file system that can).
+    reserved: u64 = 0,
 };
 
 /// What the writer put in each slot, as the reader must give it back.
@@ -135,11 +141,11 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     }
     log.info("failure record fuzz: runs={d} records={d} dropped={d} returned={d} " ++
         "calls_returned={d} damaged={d} frames_damaged={d} file_header_damaged={d} " ++
-        "truncated={d} wrapped={d}", .{
+        "truncated={d} wrapped={d} reserved={d}", .{
         stats.runs,           stats.records,             stats.dropped,
         stats.returned,       stats.calls_returned,      stats.damaged,
         stats.frames_damaged, stats.file_header_damaged, stats.truncated,
-        stats.wrapped,
+        stats.wrapped,        stats.reserved,
     });
     if (events_max >= 200) {
         // The runs reached what they are for.
@@ -601,6 +607,15 @@ fn open_check(allocator: std.mem.Allocator, run: *Run, damage: Damage, stats: *S
     defer writer.deinit();
 
     const fd = writer.target.file;
+    // Reserved only without call records; when reserved, every byte of
+    // the file has its block, and the readers below find what the damage
+    // left: the reservation kept the file's bytes.
+    if (run.calls) assert(!writer.reserved);
+    if (writer.reserved) {
+        stats.reserved += 1;
+        const stat = try std.posix.fstat(fd);
+        assert(@as(u64, @intCast(stat.blocks)) * 512 >= failure_record.file_size(run.slot_count));
+    }
     if (damage.file_header) {
         assert(writer.sequence_next == 0);
         assert(failure_record.count_valid(writer.target, run.slot_count) == 0);
