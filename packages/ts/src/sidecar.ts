@@ -798,7 +798,14 @@ function handleRender(
       settleIgnored(page);
       throw phaseError("render", opName, `render returned a promise; ${notAsync}`);
     }
-    html = (page as string) || "";
+    // A page is text. Anything else would be made into some: an object
+    // as "[object Object]", undefined as an empty page. Refused as a
+    // promise is: the request fails, nothing it wrote is sent.
+    if (typeof page !== "string") {
+      throw phaseError("render", opName,
+        `render returned ${page === null ? "null" : typeof page}; a render returns the page, a string`);
+    }
+    html = page;
   }
   const t3 = _budgetProfileEnabled ? performance.now() : 0;
 
@@ -813,7 +820,7 @@ function handleRender(
   _resultBuf[9] = 0x00; // success flag
   const rpos = handleAnswerEncode(
     _resultBuf, _resultDv, 10, opName, status, session, _writes, scope.dispatches,
-    typeof html === "string" ? html : String(html),
+    html,
   );
 
   // Handler timing warning — alerts developer to slow handlers that

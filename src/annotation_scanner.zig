@@ -2768,7 +2768,8 @@ pub const RouteTrace = struct {
 /// same thing in terms of `route`'s result; this is in terms of the
 /// request, which is all the server has.
 const ServerParam = union(enum) {
-    /// The path's `:id`, as 32 hex digits (zero when absent or not one).
+    /// The path's `:id`, as 32 hex digits. A path whose `:id` is not an
+    /// id matches no route (`parse.route_params_id`): never zero.
     path_id,
     path_param: []const u8,
     body_field: struct { field: []const u8, absent: Absent },

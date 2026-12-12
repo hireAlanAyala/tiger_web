@@ -1329,7 +1329,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         };
 
         /// Match HTTP method + path → operation using the compiled route
-        /// table. Pure pattern matching — no handler logic.
+        /// table. Pure pattern matching — no handler logic. A path whose
+        /// `:id` is not an id (`parse.route_params_id`) does not match
+        /// its pattern: the client's id names nothing, and is never
+        /// read as another id, so the request is unmapped unless a
+        /// later route matches it. A pattern with no `:id` gives the
+        /// zero id.
         fn native_route(method: http.Method, path: []const u8) ?RouteMatch {
             assert(path.len > 0);
             assert(path[0] == '/');
@@ -1340,20 +1345,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             inline for (App.routes) |route| {
                 if (method == route.method) {
                     if (parse.match_route(clean_path, route.pattern)) |path_params| {
-                        var matched_id: u128 = 0;
-                        for (
-                            path_params.keys[0..path_params.len],
-                            path_params.values[0..path_params.len],
-                        ) |k, v| {
-                            if (std.mem.eql(u8, k, "id")) {
-                                matched_id = stdx.parse_uuid(v) orelse 0;
-                            }
+                        if (parse.route_params_id(&path_params)) |matched_id| {
+                            return .{
+                                .operation = route.operation,
+                                .id = matched_id,
+                                .path_params = path_params,
+                            };
                         }
-                        return .{
-                            .operation = route.operation,
-                            .id = matched_id,
-                            .path_params = path_params,
-                        };
                     }
                 }
             }

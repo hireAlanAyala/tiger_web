@@ -275,7 +275,7 @@ pub const OrderSummaryList = extern struct {
 
     comptime {
         assert(stdx.no_padding(OrderSummaryList));
-        assert(@sizeOf(OrderSummaryList) == 2032);
+        assert(@sizeOf(OrderSummaryList) == 1696);
     }
 };
 
@@ -475,13 +475,16 @@ comptime {
 
 /// Maximum number of items returned in a single list response.
 /// Constrained by send_buf_max — the rendered HTML for list_max items
-/// must fit in one response. See comptime assertion below.
-pub const list_max = 18;
+/// must fit in one response. See comptime assertion below. 15: the
+/// most product cards of the escape's real growth (6, `"` → `&quot;`)
+/// that fit; 18 assumed a growth of 5, and a page of 18 products whose
+/// names and descriptions were quotes did not fit its buffer.
+pub const list_max = 15;
 
 /// Maximum rendered HTML size per row type. HTML escaping expands
-/// special characters up to 5x (& → &amp;). These are worst-case
+/// special characters up to 6x (" → &quot;). These are worst-case
 /// upper bounds used to prove list responses fit in send_buf_max.
-const html_escape_factor = 5;
+const html_escape_factor = tiger_web.html.escaped_growth_max;
 /// product card: tags(~200) + escaped_name + escaped_desc + uuid(32) + numbers(40)
 const product_card_rendered_max = 200 +
     product_name_max * html_escape_factor +
@@ -520,7 +523,7 @@ pub const ProductList = extern struct {
 
     comptime {
         assert(stdx.no_padding(ProductList));
-        assert(@sizeOf(ProductList) == 12112);
+        assert(@sizeOf(ProductList) == 10096);
     }
 };
 
@@ -531,7 +534,7 @@ pub const CollectionWithProducts = extern struct {
 
     comptime {
         assert(stdx.no_padding(CollectionWithProducts));
-        assert(@sizeOf(CollectionWithProducts) == 12272);
+        assert(@sizeOf(CollectionWithProducts) == 10256);
     }
 };
 
@@ -542,7 +545,7 @@ pub const CollectionList = extern struct {
 
     comptime {
         assert(stdx.no_padding(CollectionList));
-        assert(@sizeOf(CollectionList) == 2896);
+        assert(@sizeOf(CollectionList) == 2416);
     }
 };
 
@@ -567,7 +570,7 @@ pub const PageLoadDashboardResult = extern struct {
 
     comptime {
         assert(stdx.no_padding(PageLoadDashboardResult));
-        assert(@sizeOf(PageLoadDashboardResult) == 17040);
+        assert(@sizeOf(PageLoadDashboardResult) == 14208);
         // The state machine must cap lists before constructing this result.
         // render.zig derives its buffer math from dashboard_list_max, not list_max.
         // If this assert is wrong, fix the state machine — not the buffer.

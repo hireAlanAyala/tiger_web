@@ -4,7 +4,8 @@
 
 Each connection embeds a send buffer for the HTTP response. The
 original size was 256KB — sized to fit 50 product cards at worst-case
-HTML escaping (5x expansion on every byte of name + description).
+HTML escaping (taken then as 5x expansion on every byte of name +
+description; it is 6x, see "What changed").
 
 At 128 connections, that's 34MB of send buffers alone. We investigated
 whether reducing this via cursor pagination would improve throughput
@@ -130,6 +131,13 @@ real traffic data exists.
 
 - `send_buf_max`: 256KB → 64KB (in `framework/http.zig`)
 - `list_max`: 50 → 18 (in `message.zig`)
+- `list_max`: 18 → 15 (2026-12-12). The cards' budgets assumed escaping
+  grows text at most 5 times; `"` becomes `&quot;`, 6 bytes, so a page
+  of 18 products whose names and descriptions were quotes did not fit
+  the buffer (4,112 bytes a card, not 3,472). The factor is now
+  `html.escaped_growth_max` (6), which the escape's own test holds it
+  to, and 15 cards fit. Escaping `'` (`&#39;`, 5 bytes) did not change
+  it.
 - `query_all`: comptime check requires LIMIT in SQL (in `storage.zig`)
 - `encode_response`: runtime panic with actionable message on buffer
   overflow (in `app.zig`)

@@ -14,6 +14,14 @@ pub fn raw(buf: []u8, s: []const u8) usize {
     return s.len;
 }
 
+/// The most bytes one byte of text becomes once escaped (`"` is
+/// `&quot;`). A buffer for escaped text holds this many times its
+/// length.
+pub const escaped_growth_max = 6;
+
+/// Escape text for HTML: for an element's text and for an attribute's
+/// value in either quote. The same five characters as the SDK's `esc`
+/// (`packages/ts/src/types.ts`).
 pub fn escaped(buf: []u8, s: []const u8) usize {
     var pos: usize = 0;
     for (s) |c| {
@@ -22,6 +30,7 @@ pub fn escaped(buf: []u8, s: []const u8) usize {
             '>' => pos += raw(buf[pos..], "&gt;"),
             '&' => pos += raw(buf[pos..], "&amp;"),
             '"' => pos += raw(buf[pos..], "&quot;"),
+            '\'' => pos += raw(buf[pos..], "&#39;"),
             else => {
                 buf[pos] = c;
                 pos += 1;
@@ -109,6 +118,23 @@ test "escaped" {
     var buf: [64]u8 = undefined;
     const n = escaped(&buf, "<b>\"a&b\"</b>");
     try std.testing.expect(std.mem.eql(u8, "&lt;b&gt;&quot;a&amp;b&quot;&lt;/b&gt;", buf[0..n]));
+}
+
+test "escaped: the single quote, for an attribute in single quotes" {
+    var buf: [64]u8 = undefined;
+    const n = escaped(&buf, "x');alert('1");
+    try std.testing.expectEqualStrings("x&#39;);alert(&#39;1", buf[0..n]);
+}
+
+test "escaped: no byte grows past escaped_growth_max" {
+    var buf: [escaped_growth_max]u8 = undefined;
+    var grown_most: usize = 0;
+    for (0..256) |byte| {
+        const n = escaped(&buf, &[_]u8{@intCast(byte)});
+        try std.testing.expect(n <= escaped_growth_max);
+        grown_most = @max(grown_most, n);
+    }
+    try std.testing.expectEqual(@as(usize, escaped_growth_max), grown_most);
 }
 
 test "escaped no special chars" {

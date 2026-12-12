@@ -344,6 +344,80 @@ test "1-RT: a request the handler's route declines is answered as unmapped" {
     try std.testing.expect(std.mem.indexOf(u8, resp_next.body, "<div>sim</div>") != null);
 }
 
+test "ids: a path whose :id is not an id is unmapped, and the sidecar is not asked" {
+    // Never read as another id: not as zero, not padded, not cut. The
+    // sidecar is not punished for it either: it is never called.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const paths = [_][]const u8{
+        "/products/ff",
+        "/products/" ++ "a" ** 31,
+        "/products/" ++ "a" ** 33,
+        "/products/AABBCCDD11223344AABBCCDD11223344",
+        "/products/aabbccdd11223344aabbccdd1122334g",
+        "/products/x')%3Balert(1)%3B('",
+    };
+    const failures_before = sidecar_harness.failures_counted(&h);
+    for (paths, 0..) |path, index| {
+        if (index > 0) h.prepare_next_request();
+        const mark = marks.check("unmapped request");
+        h.io.inject_get(TestHarness.http_slot, path);
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+        try resp.expect_ok();
+        try std.testing.expectEqualStrings("invalid request\n", resp.body);
+    }
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+    try sidecar_harness.expect_no_failures_counted(&h, failures_before);
+}
+
+test "ids: an id with dashes names the id of its digits" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    h.io.inject_get(TestHarness.http_slot, "/products/aabbccdd-1122-3344-aabb-ccdd11223344");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    const seen = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u128, 0xaabbccdd11223344aabbccdd11223344), seen.id);
+}
+
+test "ids: a request with no id in its path carries the zero id" {
+    // The present behaviour, which the owner decides on
+    // (docs/plans/developer-primitives.md, "Strict ids"): an absent id
+    // is the zero id, here as the CALL carries it to the sidecar, whose
+    // `route` gives the handler its own id or none.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    var params_buf: [256]u8 = undefined;
+    _ = try test_params_seen(&h, "/products", "{\"name\":\"Widget\"}", &params_buf);
+    const created = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u128, 0), created.id);
+
+    h.prepare_next_request();
+    h.io.inject_get(TestHarness.http_slot, "/products");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    const listed = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/products", listed.path());
+    try std.testing.expectEqual(@as(u128, 0), listed.id);
+}
+
 test "2-RT: a request no handler's route accepts is answered as unmapped" {
     var h: TestHarness = undefined;
     try h.init();

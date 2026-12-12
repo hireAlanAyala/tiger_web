@@ -1140,6 +1140,28 @@ test "scaffolded project: a value of 60,000 bytes is written and read back whole
     if (read.status != .ok or read.failure() != null) dev.log_print();
     try read.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, read.body, "length=60000 whole=true<") != null);
+
+    // An id `route` returns that is not 32 lowercase hex digits names
+    // nothing, though `store_long`'s own route takes any: the route
+    // does not match. It is not padded with zeros and stored.
+    for ([_][]const u8{ "ff", "0123456789ABCDEF0123456789ABC0DE" }) |id_refused| {
+        const refused = try dev.request(.POST, "/long", try shell.fmt(
+            "{{\"id\":\"{s}\",\"size\":1}}",
+            .{id_refused},
+        ));
+        try std.testing.expectEqualStrings("invalid request\n", refused.body);
+    }
+    const padded = try dev.request(.GET, "/long/" ++ "0" ** 30 ++ "ff", null);
+    try std.testing.expect(std.mem.indexOf(u8, padded.body, "length=none whole=false<") != null);
+    // Nor is a path's: the server refuses it before the sidecar is
+    // asked.
+    const path_refused = try dev.request(.GET, "/long/ff", null);
+    try std.testing.expectEqualStrings("invalid request\n", path_refused.body);
+
+    // The template's create_item refuses an item without an id: it
+    // is not given the zero id.
+    const nameless = try dev.request(.POST, "/", "{\"name\":\"no id\"}");
+    try std.testing.expectEqualStrings("invalid request\n", nameless.body);
 }
 
 test "scaffolded project: body_max in .tigerweb sets the body limits" {

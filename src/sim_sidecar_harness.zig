@@ -382,6 +382,9 @@ const SimSidecar = struct {
     };
 
     const RouteSeen = struct {
+        /// The id the CALL carried: the one the server read from the
+        /// path (`native_route`).
+        id: u128,
         method: http.Method,
         path_buf: [path_max]u8,
         path_len: u16,
@@ -911,6 +914,7 @@ const SimSidecar = struct {
         assert(path[0] == '/');
         const params = handle_render_params(args);
         var seen: RouteSeen = .{
+            .id = std.mem.readInt(u128, args[2..][0..16], .little),
             .method = @enumFromInt(args[route_at]),
             .path_buf = undefined,
             .path_len = @intCast(path.len),

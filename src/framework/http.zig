@@ -29,7 +29,8 @@ pub fn recv_buf_size(comptime request_body_max: u32) u32 {
 }
 
 /// Maximum send buffer: HTTP response headers + body.
-/// Sized for paginated list responses (list_max=18 worst-case product cards).
+/// Sized for paginated list responses (the shop's list_max=15 worst-case
+/// product cards; 18 before escaping's growth was counted as 6, not 5).
 /// Benchmarked: 256KB→64KB = +38% throughput, -60% memory at 128 connections.
 /// 32KB was 9% faster but halves list_max to 9 — not worth the tradeoff.
 /// See docs/internal/decision-send-buffer-size.md.

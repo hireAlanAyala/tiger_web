@@ -10,7 +10,7 @@
 // Run: npx tsx packages/ts/test/route_request_test.ts
 
 import {
-  methodNames, routedBody, routedBodyJson, routedId, runRoute,
+  idParse, methodNames, routedBody, routedBodyJson, routedId, runRoute,
   type RouteEntry, type RouteFunction, type RouteOutcome,
   expectedParams, prefetchParamsMatch, type PrefetchQuerySpec,
 } from "../src/route_request.ts";
@@ -115,10 +115,10 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
   assert(runRoute(entry, accept, "get", "/other/1", "", context) === null, "pattern mismatch → null");
   assert(seen === null, "route not called on pattern mismatch");
 
-  const outcome = runRoute(entry, accept, "get", "/things/7?tab=stock&ignored=x", "{}", context);
-  assertEq(outcome, { id: "7" }, "route result returned");
-  assertEq(seen.params, { id: "7", tab: "stock" }, "path param + declared query param only");
-  assertEq(seen.path, "/things/7?tab=stock&ignored=x", "route sees the full request target");
+  const outcome = runRoute(entry, accept, "get", `/things/${uuid_a}?tab=stock&ignored=x`, "{}", context);
+  assertEq(outcome, { id: uuid_a }, "route result returned");
+  assertEq(seen.params, { id: uuid_a, tab: "stock" }, "path param + declared query param only");
+  assertEq(seen.path, `/things/${uuid_a}?tab=stock&ignored=x`, "route sees the full request target");
   assertEq(seen.method, "get", "route sees the method");
   assertEq(seen.body, "{}", "route sees the raw body");
   assertEq(seen.now, now, "route sees the operation's time, a number of milliseconds");
@@ -129,14 +129,48 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
   assert(runRoute(entry, () => undefined, "get", "/things/7", "", context) === null, "undefined → null");
 }
 
-// --- routedId -----------------------------------------------------------
-assertEq(routedId({}), "0".repeat(32), "no id → zero");
-assertEq(routedId({ id: "" }), "0".repeat(32), "empty id → zero");
-assertEq(routedId({ id: uuid_a }), uuid_a, "32 hex kept");
-assertEq(
-  routedId({ id: "aabbccdd-1122-3344-aabb-ccdd11223344" }), uuid_a, "dashes stripped",
-);
-assertEq(routedId({ id: "ff" }), "0".repeat(30) + "ff", "short id left-padded");
+// --- Ids: an id `route` returns that is not one is a route that does
+// not match. Never read as another id: not padded, not cut, no digit
+// read as zero. The same rule as the server's for a path's `:id`
+// (`id_parse`, src/framework/parse.zig).
+{
+  const entry: RouteEntry = {
+    method: "get", pattern: "/things/:id", operation: "get_thing", query_params: [],
+  };
+  const pathId: RouteFunction = (request) => ({ id: request.params.id });
+  const refused: unknown[] = [
+    "-", "7", "ff", "a".repeat(31), "a".repeat(33), "a".repeat(64),
+    uuid_a.toUpperCase(), uuid_a.slice(0, 31) + "g", uuid_a + " ", "x');alert(1);('",
+    7, true, {}, [uuid_a],
+  ];
+  for (const id of refused) {
+    assert(idParse(id) === null, `idParse refuses ${JSON.stringify(id)}`);
+    const returned: RouteFunction = () => ({ id: id as string, body: { kept: 1 } });
+    assert(runRoute(entry, returned, "get", "/things/x", "", context) === null,
+      `route returning id ${JSON.stringify(id)} does not match`);
+  }
+  for (const path of ["/things/ff", `/things/${uuid_a.toUpperCase()}`, `/things/${uuid_a}0`]) {
+    assert(runRoute(entry, pathId, "get", path, "", context) === null, `${path} does not match`);
+  }
+  // An absent id is the zero id, as it was (the owner's to decide:
+  // docs/plans/developer-primitives.md, "Strict ids").
+  const absent: RouteFunction = () => ({ body: {} });
+  const none = runRoute(entry, absent, "get", "/things/x", "", context);
+  assert(none !== null, "no id: the route matches");
+  assertEq(routedId(none!), "0".repeat(32), "no id → zero");
+  assertEq(routedId({ id: null as unknown as string }), "0".repeat(32), "null id → zero");
+  const empty = runRoute(entry, () => ({ id: "" }), "get", "/things/x", "", context);
+  assert(empty !== null, "an empty id is no id: the route matches");
+  assertEq(routedId(empty!), "0".repeat(32), "empty id → zero");
+  assertEq(routedId({ id: uuid_a }), uuid_a, "32 hex kept");
+  assertEq(idParse("0".repeat(32)), "0".repeat(32), "the zero id written out is an id");
+  const dashed = runRoute(entry, pathId, "get", "/things/aabbccdd-1122-3344-aabb-ccdd11223344", "", context);
+  assert(dashed !== null, "an id with dashes matches");
+  assertEq(routedId(dashed!), uuid_a, "dashes removed");
+  let threw = false;
+  try { routedId({ id: "ff" }); } catch { threw = true; }
+  assert(threw, "routedId asserts: an outcome runRoute refused never reaches it");
+}
 
 // --- routedBody ---------------------------------------------------------
 assertEq(routedBody({}, ""), {}, "no route body, no request body → {}");

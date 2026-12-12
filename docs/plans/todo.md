@@ -665,12 +665,21 @@ fixed in the example. These were seen on the way and are open:
 
 - [ ] **A request with no id still becomes the id of all zeros in the
   server and the SDK.** The example now refuses such an id in its own
-  routes, so no test covers the framework's path any more. Whether the
-  framework should refuse it is proposed in `developer-primitives.md`
-  ("What the example's bugs ask of the framework"); until then a unit
-  test of the present behaviour is owed.
-- [ ] **`templates/ts/src/create_item.ts` has the same pattern**: a
-  project made with `tiger-web new` starts with it.
+  routes. Whether the framework should refuse it is proposed in
+  `developer-primitives.md` ("What the example's bugs ask of the
+  framework"). The present behaviour is tested (2026-12-12): the
+  sidecar simulation's "ids: a request with no id in its path carries
+  the zero id", and `route_request_test.ts`. A *malformed* id is no
+  longer read as another (2026-12-12): a path's `:id` that is not 32
+  lowercase hex digits once its dashes are removed matches no route
+  (`parse.route_params_id`), and an id `route` returns that is not one
+  is a route that does not match (`runRoute`); both are answered as
+  unmapped. An empty string `route` returns is still no id (the zero
+  id): the scaffold's own test routes return `id: ""` for that.
+- [x] **`templates/ts/src/create_item.ts` has the same pattern**: a
+  project made with `tiger-web new` starts with it. Fixed 2026-12-12
+  as the example's create_order was: an id that is not 32 lowercase
+  hex digits is refused, and the row's key is `ctx.id`.
 - [ ] **A comment inside a prefetch's return object drops the request
   to two round trips, silently.** The scanner can no longer read the
   queries. The build should say which operations take two trips and

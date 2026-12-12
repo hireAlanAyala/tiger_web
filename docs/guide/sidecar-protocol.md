@@ -364,6 +364,16 @@ The route section says whether the handler's `route` still has to run.
   `route_prefetch` result, and the server runs that operation's
   queries and sends a second `handle_render` with no route section.
   If none accepts, answer `route_declined`.
+
+  An id is 32 lowercase hex digits once its dashes are removed. The
+  server matches a route whose path's `:id` is anything else as not
+  matching, and does not ask the sidecar. A `route` that returns
+  anything else as its id (a string of other characters or another
+  length, uppercase, a value that is not a string) has not matched:
+  go on as if it had returned null. Never pad, cut or read such an id
+  as another: it is most often the client's, and names nothing. A
+  `route` that returns no id (undefined, null or the empty string)
+  gives the zero id.
 - **Absent.** `route` already ran in a `route_prefetch` CALL (2-RT).
   `id` and `body` are final.
 
@@ -380,6 +390,11 @@ The route section says whether the handler's `route` still has to run.
 [dispatches: ...]             — dispatch_count × { u8 name_len, name, u16 args_len, args }
 [html: remaining bytes]       — rendered HTML
 ```
+
+`html` is the page `render` returned. A `render` that returns
+anything but a string (an object, undefined, null, a number) fails its
+request, as a promise does: answer `failure`. Never make a page of it
+(`[object Object]`, an empty page).
 
 `dispatch_count` is required, 0 when there are none. The server reads
 the answer whole and refuses it whole, nothing applied, when it is cut
@@ -682,6 +697,8 @@ An adapter must:
      `render`; first run `route` when the CALL carries a route section.
    - `route_prefetch` (name = "route_prefetch") — 2-RT first half: try
      each route in the table, answer `route_declined` if none accepts.
+     A route whose id is not one has not accepted (see
+     [handle_render CALL args](#handle_render-call-args)).
 4. **Optionally poll worker slots**: same protocol, different region.
    Worker CALLs name the worker function. QUERY sub-protocol for
    database reads during worker execution.

@@ -235,6 +235,18 @@ const modules: Record<string, any> = {
       return cronSession === null ? "ok" : { status: "ok", session: cronSession };
     },
   },
+  // A route whose id is the path's, whatever the client wrote there.
+  route_id: {
+    route: (req: any) => ({ id: req.params.id, body: {} }),
+    handle: () => "ok",
+    render: () => "routed",
+  },
+  // Renders that return something that is not a page.
+  render_object: { handle: () => "ok", render: () => ({ page: "x" }) },
+  render_undefined: { handle: () => "ok", render: () => undefined },
+  render_null: { handle: () => "ok", render: () => null },
+  render_number: { handle: () => "ok", render: () => 7 },
+  render_empty: { handle: () => "ok", render: () => "" },
 };
 
 const OperationValues: Record<string, number> = {};
@@ -257,6 +269,7 @@ const registry: SidecarRegistry = {
     { method: "post", pattern: "/queries", operation: "prefetch_queries_over", query_params: [] },
     { method: "post", pattern: "/promise", operation: "route_promise", query_params: [] },
     { method: "post", pattern: "/time", operation: "time_phases", query_params: [] },
+    { method: "post", pattern: "/ids/:id", operation: "route_id", query_params: [] },
   ],
   prefetchKeyMap: {
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
@@ -269,10 +282,12 @@ const registry: SidecarRegistry = {
     time_phases: [{ key: "clock", mode: "query" }],
     cron_sweep: [{ key: "due", mode: "queryAll" }],
   },
-  // `route_body` takes one trip when the server sends its route: it
-  // has no queries for the server to run first. `time_phases`' one
+  // `route_body` and `route_id` take one trip when the server sends
+  // their route: they have no queries for the server to run first. `time_phases`' one
   // query has one parameter, the operation's time.
-  prefetchParams: { route_body: [], time_phases: [{ params: [{ source: "now" }] }] },
+  prefetchParams: {
+    route_body: [], route_id: [], time_phases: [{ params: [{ source: "now" }] }],
+  },
   OperationValues,
   // A project's own body limit (`body_max` in .tigerweb), not the default.
   bodyMax: 5_000,
@@ -743,6 +758,41 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const after = await handle("db_writes_at_limit");
   check("a late write is not sent with the next request", writeCount(after) === writes_max,
     `count ${writeCount(after)}`);
+}
+
+// --- An id `route` returns that is not one: the route does not match,
+// on either trip, and the request is answered as one no route matches.
+// Not a failure: the client wrote it.
+{
+  const valid = "aabbccdd-1122-3344-aabb-ccdd11223344";
+  const twoValid = await call("route_prefetch", routePrefetchArgs(`/ids/${valid}`));
+  check("two trips: a route's id is read", twoValid.flag === ResultFlag.success,
+    failure(twoValid));
+  const oneValid = await call("handle_render", handleRenderRoutedArgs("route_id", `/ids/${valid}`));
+  check("one trip: a route's id is read", oneValid.flag === ResultFlag.success, failure(oneValid));
+  for (const bad of ["ff", "a".repeat(31), "a".repeat(33), "AABBCCDD11223344AABBCCDD11223344"]) {
+    const two = await call("route_prefetch", routePrefetchArgs(`/ids/${bad}`));
+    check(`two trips: id ${bad} is a route that does not match`,
+      two.flag === ResultFlag.route_declined, failure(two));
+    const one = await call("handle_render", handleRenderRoutedArgs("route_id", `/ids/${bad}`));
+    check(`one trip: id ${bad} is a route that does not match`,
+      one.flag === ResultFlag.route_declined, failure(one));
+  }
+}
+
+// --- A render returns the page, a string. Anything else fails the
+// request, as a promise does: nothing is made into text.
+{
+  for (const [name, said] of [
+    ["render_object", "object"], ["render_undefined", "undefined"],
+    ["render_null", "null"], ["render_number", "number"],
+  ]) {
+    const refused = failure(await handle(name));
+    check(`a render that returns ${said} fails the request`, refused.includes(
+      `[render] .${name}: render returned ${said}; a render returns the page, a string`), refused);
+  }
+  const empty = await handle("render_empty");
+  check("an empty page is a page", empty.flag === ResultFlag.success, failure(empty));
 }
 
 // --- Who is asking: every phase of a request is given the CALL's

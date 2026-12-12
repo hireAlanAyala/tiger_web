@@ -249,9 +249,12 @@ export function assert(condition: unknown, msg: string): asserts condition {
   if (!condition) throw new Error("assertion failed: " + msg);
 }
 
-/** HTML-escape a string. Use in render() for user-provided text. */
+/** HTML-escape a string, for text and for an attribute's value in
+ *  either quote. Use in render() for user-provided text. The same five
+ *  characters as the framework's `html.escaped` (src/framework/html.zig). */
 export function esc(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 /** Exhaustiveness check — call in switch default to get a compile error if a case is missing. */

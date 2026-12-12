@@ -56,6 +56,38 @@ fn native_row_committed(h: *TestHarness) bool {
     return false;
 }
 
+test "native ids: a path whose :id is not an id is unmapped, and nothing runs" {
+    // The server's route table refuses the path before the Zig handler's
+    // route is asked: the id is never read as zero, padded or cut.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const paths = [_][]const u8{
+        "/orders/ff/cancel",
+        "/orders/" ++ "a" ** 31 ++ "/cancel",
+        "/orders/" ++ "a" ** 33 ++ "/cancel",
+        "/orders/AABBCCDD11223344AABBCCDD11223344/cancel",
+    };
+    const op_before = h.wal.?.op;
+    for (paths, 0..) |path, index| {
+        if (index > 0) h.prepare_next_request();
+        const mark = marks.check("unmapped request");
+        h.io.inject_post(TestHarness.http_slot, path, "");
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+        try resp.expect_ok();
+        try std.testing.expectEqualStrings("invalid request\n", resp.body);
+    }
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+}
+
 test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes" {
     // The whole lifecycle: logged with the handle's write, run by the
     // sidecar, read back from the log by a restart in the middle, and

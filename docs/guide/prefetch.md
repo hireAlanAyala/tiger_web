@@ -22,6 +22,15 @@ the request was answered, its writes lost. So the build refuses an
 promise anyway fails its request. Work that waits, such as a call to
 another service, belongs in a [worker](workers.md).
 
+The id `route` returns is 32 lowercase hex digits (dashes are allowed
+and removed), or none at all (nothing, null or the empty string),
+which is the id of all zeros. Anything
+else, such as a client's id that is too short or in capitals, is not
+read as some other id: the route does not match, and the request is
+answered as one no route matches. A path's `:id` is held to the same
+rule before your `route` runs. `render` returns the page as a string;
+anything else fails the request.
+
 ```ts
 // [prefetch] .transfer_inventory
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {

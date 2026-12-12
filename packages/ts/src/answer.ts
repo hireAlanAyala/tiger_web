@@ -273,6 +273,8 @@ function pageOverLimit(operation: string, bytes: number): Error {
     `carries is ${page_max}. Paginate, or render less`);
 }
 
+const routeIdPattern = /^[0-9a-f]{32}$/;
+
 /// Write a two-trip route result in `buf` from its start:
 ///   [operation:2 BE][id:16 LE][body_len:2 BE][body_json]
 ///   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
@@ -293,6 +295,9 @@ export function routeAnswerEncode(
   // Checked when they were declared (prefetch_capture.ts).
   assert(queries.length === keys.length, "every query is returned under a name");
   assert(queries.length <= queries_max, "the queries of a prefetch are counted where declared");
+  // The id `route` returned, read when it ran (`routedId`): a client's
+  // id that is not one never reaches an encoder.
+  assert(routeIdPattern.test(idHex), "the id is 32 lowercase hex digits");
   routeBodyCheck(operation, bodyJson.length, bodyMax);
   // The route result's own part always fits: the longest body is far
   // short of the buffer, and the declarations' limit fits after it.

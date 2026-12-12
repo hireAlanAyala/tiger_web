@@ -122,6 +122,9 @@ reproduces. Neither replaces the other.
 
 ### 5. Types and checks at build time
 
+Parked (owner, 2026-12-12): types are not to be solved now; each
+language's adapter is expected to expose them its own way.
+
 - [ ] Types for rows, prefetched keys, bodies and statuses, generated
   from the schema and the annotations.
 - [ ] The build runs the TypeScript type checker.
@@ -138,9 +141,9 @@ A review of the example's handlers found eleven bugs of the shop's own
 framework could have provided so that each was impossible or caught.
 Two reviews answered: the architecture chat, and a review from
 TigerBeetle's principles that read the code. This is what both agree
-on, where they differ, and what is proposed. **Nothing here is built
-or decided: every item that changes what a developer writes is the
-owner's call.**
+on, where they differ, and what the owner decided. The sections after
+the next one are the reviews as they were given; where they say
+"proposed", the next section says what became of it.
 
 The division both reviews reached: the build prevents mistakes of
 structure, the boundary enforces what comes in, SQLite refuses invalid
@@ -149,6 +152,129 @@ bugs (a product named twice, a timeout written as a failed payment, a
 late failure over a paid order, anyone reading an order by its id) are
 business rules. No annotation prevents them; only the simulator finds
 them.
+
+### Where each suggestion stands (owner, 2026-12-12)
+
+The owner's rule for this round: correctness fixes are welcome; types
+are not to be solved now ("that's a hard problem and each adapter will
+probably be in charge of exposing types to its own language"); the
+change to what a render returns waits.
+
+**Being built**
+
+- **A malformed id is never turned into another id.** A defect of the
+  framework's: no padding, no zeros for bad digits. A request whose id
+  is malformed is a request no route matches. A request with no id at
+  all still gives a handler the zero id (see deferred).
+- **`esc` escapes the single quote**, in TypeScript and in `html.zig`.
+- **A render that returns anything but a string is refused**, not
+  printed as `[object Object]`.
+- **A completion says how its worker ended** (owner: "Yes"):
+  `ctx.outcome` is `"returned"`, `"failed"` or `"no_answer"`;
+  `worker_failed` is removed; `ctx.body` cannot be read unless the
+  worker returned; the build requires the handle to name all three.
+  Replaces sections 6 and 7 of `decision-worker-api.md`.
+
+**Deferred: each with why, and what would start it**
+
+- **A render returns Html, not a string** (an `html` template that
+  escapes its values). Why: the thing to solve is one mistake, a
+  forgotten escape, and the change is the largest on the list: it
+  reverses `decision-handler-owns-response.md` ("render returns a
+  string, zero framework API"), puts a tag on every render, and needs a
+  context-aware tag, a fuzzer and a change to Zig's helpers. The owner:
+  "We need to hang on with the HTML change." Starts if the build check
+  below cannot give a real guarantee at a reasonable size.
+- **A build check on renders** (every value put into a page is
+  `esc(...)`, an id or a number, or an explicit `raw(...)`; a render
+  still returns a string). Both reviews prefer it to the Html type: it
+  checks that HTML is built safely without owning how it is built, and
+  it checks branches that never ran. Why deferred: by text matching it
+  is unreliable around helpers, joined arrays and concatenation, so it
+  needs the scanner to read TypeScript as syntax, which is the parser
+  question below. Not yet tried against the example's renders. Starts
+  with that trial, and the owner's word.
+- **The scanner reading TypeScript with a real parser.** Why: the
+  reviews differ (the chat: TypeScript's own parser, first; the
+  TigerBeetle review: no parser written in Zig, and it is not needed
+  yet), and TypeScript's parser means the build runs Node, which it
+  does not today. Starts when a check that needs it is wanted (the
+  render check is the first).
+- **Types** (the type checker in the build, generated types for each
+  operation, rows typed from the schema). Why: the owner, above; each
+  language's adapter is expected to expose types its own way, so it is
+  not the framework's to solve first. Phase 5 above is parked with it.
+- **A request with no id gives the handler the zero id.** Left as it
+  is. Why: an operation with no id (a list page) is legitimate, and
+  changing what `ctx.id` holds then changes what every handler sees.
+  The example refuses the zero id in its own routes. Starts with a
+  decision on what a handler should see when there is none.
+- **The build says, per operation, how many round trips it takes and
+  why; a prefetch the scanner cannot read fails the build unless its
+  SQL is visibly built at run time.** No syntax. Why deferred: not a
+  correctness fix; a comment costs a round trip, not a wrong answer.
+  Listed in `todo.md`. Starts when the scanner is next worked on.
+- **The simulator for a developer's handlers** (phase 4 above), with
+  the checks that need nothing from the developer (no request reaches
+  the failure page; a marker string never appears raw; unordered rows
+  reversed; two identities; completions twice and late). Both reviews:
+  the piece that matters most, and the only one that finds the four
+  business-rule bugs. Why deferred: the largest piece of work in this
+  plan, after phases 1 to 3 that it rests on.
+- **A declared body shape on the route.** The reviews differ: the chat
+  would build a narrow validator called in route; the TigerBeetle
+  review would defer, as a second source of truth beside route's own
+  parsing. The check it was meant to give (writes per item against the
+  write limit) does not hold: the scanner gives up at a loop. Why
+  deferred: without types it has little to give; the example checks
+  its body by hand. Starts with types, or with a second project that
+  repeats the example's mistakes.
+- **A write that must change exactly one row**
+  (`db.execute(...).expectRows(1)`). From the chat. Why deferred: new
+  API, and no bug found needs it: the example's guarded update is
+  right once written. Starts if guarded status changes keep going
+  wrong.
+- **Naming, in a completion, which dispatch it is for** when two were
+  sent for one id. From the TigerBeetle review. Why deferred: new API,
+  and no bug found needs it.
+- **Write ownership (`// writes:`)**: after the MVP, as the owner
+  placed it (`todo.md`). It would have prevented none of the eleven.
+  When built, the columns come from SQLite's authorizer at prepare,
+  not from text.
+- **Row ownership as a declared rule** (a table marked as belonging to
+  a visitor or user, every query on it bound to who asks). Deferred by
+  both reviews. Why: a bound parameter does not prove the query is
+  restricted, and organisations, staff and public pages need
+  exceptions; authorization stays the application's. The simulator's
+  two identities instead.
+- **A build warning for `LIMIT` with ties.** Why: the simulator's
+  reversed order finds it without reading SQL as text.
+
+**Not done, plainly**
+
+- **The build rewriting plain templates to escape by itself** (as JSX
+  and Svelte do). The code would no longer do what it says when run
+  outside the build, which a test or a replay of one lifecycle
+  function must be able to do.
+- **`js()` and `url()` encoders** for values inside scripts, Datastar
+  expressions and addresses. They promise a safety they cannot give
+  (a JSON literal is not safe in an attribute; an encoded address can
+  still be a dangerous scheme). An id or a number is safe there; a
+  string is the developer's to keep out.
+- **A schema language** beside TypeScript and SQLite.
+- **Declared status transitions, or any state-machine language.** A
+  trigger in the schema is the database's own tool for it.
+- **A ban on two writes to one row in a handle**, at build or at run
+  time. Rows are values the build cannot see, and `SET x = x - ?`
+  twice is legitimate.
+- **A warning when a live page's query ignores who is asking.** Public
+  live pages are legitimate, and the build has errors, not warnings.
+- **Proving a handle's write count from a list's bound.**
+- **Authorization inferred from the text of a query.**
+- **Generated types that fall back to `any`**, if types are ever
+  generated: what is not known is `unknown`.
+- **Calling simulation proof.**
+- **A TypeScript parser written in Zig.**
 
 ### The bugs and what would have caught each
 
@@ -305,7 +431,9 @@ that did not fit), one vocabulary on the wire and in the SDK. Changes:
   should name which dispatch a completion is for.
 - It changes `decision-worker-api.md` (sections 6 and 7).
 
-### Deferred or refused, with why
+### Deferred or refused, as the reviews gave it
+
+What became of each: "Where each suggestion stands", above.
 
 - **A declared body shape on the route** (the reviews differ). The
   chat: build narrowly, as a validator called in route, not a
@@ -329,10 +457,11 @@ that did not fit), one vocabulary on the wire and in the SDK. Changes:
 
 ## The owner's calls
 
-- From the example's bugs (above): whether strict ids, the worker's
-  outcome and escaping HTML are built, and when (before or after the
-  MVP); what replaces `worker_failed`; whether the build may run Node
-  for TypeScript's parser.
+- From the example's bugs (above, "Where each suggestion stands"):
+  decided 2026-12-12 for the correctness fixes and the worker's
+  outcome. Open: whether the build check on renders is tried; whether
+  the build may run Node for TypeScript's parser; what a handler sees
+  when a request has no id.
 - Whether production keeps failure records, how many, for how long, and
   what of a request's data may be kept.
 - Whether `writes:` is still the design.

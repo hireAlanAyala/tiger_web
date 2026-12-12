@@ -153,6 +153,50 @@ pub const RouteParams = struct {
     }
 };
 
+// =====================================================================
+// Route ids
+// =====================================================================
+
+/// The digits of an id: 128 bits, four to a digit.
+const id_digits = 32;
+
+/// An id a request names: 32 lowercase hex digits once its dashes are
+/// removed (a UUID as written, or the same digits without them).
+/// Lowercase only, as `stdx.parse_uuid`. Null for anything else: an id
+/// that names nothing is never read as another (no padding, no digits
+/// dropped, no digit read as zero). The SDK reads an id `route` returns
+/// by the same rule (`idParse`, `packages/ts/src/route_request.ts`).
+pub fn id_parse(text: []const u8) ?u128 {
+    var id: u128 = 0;
+    var digits: u32 = 0;
+    for (text) |char| {
+        if (char == '-') continue;
+        const digit: u8 = switch (char) {
+            '0'...'9' => char - '0',
+            'a'...'f' => char - 'a' + 10,
+            else => return null,
+        };
+        if (digits == id_digits) return null;
+        id = (id << 4) | digit;
+        digits += 1;
+    }
+    assert(digits <= id_digits);
+    if (digits < id_digits) return null;
+    return id;
+}
+
+/// The id a matched route's path names: its `:id`, read by `id_parse`.
+/// Zero when the pattern has none, as for a list page: an absent id is
+/// the zero id. Null when its `:id` is not an id: the route does not
+/// match that path.
+pub fn route_params_id(params: *const RouteParams) ?u128 {
+    assert(params.len <= max_route_params);
+    const text = params.get("id") orelse return 0;
+    // `match_route` gives no empty segment.
+    assert(text.len > 0);
+    return id_parse(text);
+}
+
 /// Count :param segments in a route pattern at comptime.
 pub fn count_params(comptime pattern: []const u8) comptime_int {
     var count: comptime_int = 0;
@@ -338,4 +382,45 @@ test "match_route: login code" {
 test "match_route: inventory sub-resource" {
     const r = match_route("/products/abc123/inventory", "/products/:id/inventory").?;
     try std.testing.expectEqualSlices(u8, r.get("id").?, "abc123");
+}
+
+test "id_parse: 32 lowercase hex digits, dashes ignored" {
+    const id: u128 = 0xaabbccdd11223344aabbccdd11223344;
+    try std.testing.expectEqual(id, id_parse("aabbccdd11223344aabbccdd11223344").?);
+    try std.testing.expectEqual(id, id_parse("aabbccdd-1122-3344-aabb-ccdd11223344").?);
+    try std.testing.expectEqual(id, id_parse("-aabbccdd11223344aabbccdd11223344--").?);
+    try std.testing.expectEqual(@as(u128, 0), id_parse("0" ** 32).?);
+    try std.testing.expectEqual(std.math.maxInt(u128), id_parse("f" ** 32).?);
+}
+
+test "id_parse: anything else is no id, never another one" {
+    const refused = [_][]const u8{
+        "",
+        "-",
+        "ff",
+        "a" ** 31,
+        "a" ** 33,
+        "a" ** 64,
+        "AABBCCDD11223344AABBCCDD11223344",
+        "aabbccdd11223344aabbccdd1122334g",
+        "aabbccdd11223344aabbccdd1122334 ",
+        "aabbccdd11223344aabbccdd11223344/",
+        "x')%3Balert(1)%3B('",
+    };
+    for (refused) |text| try std.testing.expectEqual(@as(?u128, null), id_parse(text));
+}
+
+test "route_params_id: no :id is the zero id; a :id that is no id matches nothing" {
+    const list = match_route("/products", "/products").?;
+    try std.testing.expectEqual(@as(?u128, 0), route_params_id(&list));
+    const one = match_route("/products/" ++ "0" ** 31 ++ "7", "/products/:id").?;
+    try std.testing.expectEqual(@as(?u128, 7), route_params_id(&one));
+    const bad = match_route("/products/abc123", "/products/:id").?;
+    try std.testing.expectEqual(@as(?u128, null), route_params_id(&bad));
+    // Another parameter is not the id.
+    const sub = match_route(
+        "/collections/" ++ "0" ** 31 ++ "1" ++ "/products/x",
+        "/collections/:id/products/:sub_id",
+    ).?;
+    try std.testing.expectEqual(@as(?u128, 1), route_params_id(&sub));
 }

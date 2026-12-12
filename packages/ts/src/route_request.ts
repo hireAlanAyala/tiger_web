@@ -11,6 +11,7 @@ import { matchRoute } from "./routing.ts";
 import { writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
 import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
+import { assert } from "./types.ts";
 
 export interface RouteEntry {
   method: string;
@@ -86,19 +87,50 @@ export function runRoute(
     settleIgnored(outcome);
     throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);
   }
-  return outcome || null;
+  if (!outcome) return null;
+  // An id that is not one names nothing: the client's, most likely (a
+  // path or body it wrote). The route does not match, as if `route`
+  // had declined, and the request is answered as one no route matches.
+  // Never read as another id, and not the sidecar's failure.
+  if (idPresent(outcome) && idParse(outcome.id) === null) return null;
+  return outcome;
 }
 
 const idZero = "0".repeat(32);
+const idPattern = /^[0-9a-f]{32}$/;
+
+/** Whether `route` returned an id. One that is falsy (undefined, null,
+ *  the empty string) is none, which is the zero id: as it always was,
+ *  and the owner's to change (docs/plans/developer-primitives.md,
+ *  "Strict ids"). */
+function idPresent(outcome: RouteOutcome): boolean {
+  return Boolean(outcome.id);
+}
 
 /**
- * The id a handler sees: 32 hex digits, no dashes, zero when `route`
- * returned none. The same string the id's 16 wire bytes decode to.
+ * An id as `route` returns it, as a handler sees it: 32 lowercase hex
+ * digits once its dashes are removed. Lowercase only, as the server
+ * reads a path's `:id` (`id_parse`, src/framework/parse.zig). Null for
+ * anything else, a value that is not a string included: no padding, no
+ * digits dropped.
+ */
+export function idParse(id: unknown): string | null {
+  if (typeof id !== "string") return null;
+  const digits = id.replace(/-/g, "");
+  return idPattern.test(digits) ? digits : null;
+}
+
+/**
+ * The id a handler sees: 32 lowercase hex digits, no dashes, zero when
+ * `route` returned none. The same string the id's 16 wire bytes decode
+ * to. Only for an outcome `runRoute` accepted, which refused any other
+ * id.
  */
 export function routedId(outcome: RouteOutcome): string {
-  if (!outcome.id) return idZero;
-  const id = outcome.id.replace(/-/g, "");
-  return id.length >= 32 ? id : id.padStart(32, "0");
+  if (!idPresent(outcome)) return idZero;
+  const id = idParse(outcome.id);
+  assert(id !== null, "an id runRoute accepted");
+  return id;
 }
 
 /**
