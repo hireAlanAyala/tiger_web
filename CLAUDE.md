@@ -104,6 +104,16 @@ npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 ./zig/zig build run -- failures tiger_web.db                # every failure, newest first
 ./zig/zig build run -- failures tiger_web.db 3f9a0c51       # its records in full, by its reference
 ./zig/zig build run -- failures --calls tiger_web.db
+./zig/zig build run -- failures --export=bug.failures tiger_web.db 3f9a0c51  # a reference's records, a file of their own
+#
+# replay — a record's CALLs given to the project's handlers as they are
+# now, from the project's directory, through the CLI (which gives the
+# SDK's command as --handlers); compared byte for byte with the recorded
+# answers. Exit 0 same, 1 different, 2 refused. Debugger:
+# NODE_OPTIONS=--inspect-brk tiger-web replay ...
+tiger-web replay tiger_web.db 3f9a0c51
+tiger-web replay --call=2 tiger_web.db 3f9a0c51
+tiger-web replay bug.failures
 
 # --- Development commands (zig build targets) ---
 #
@@ -316,7 +326,10 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
   failed it (`dev` passes it, with `--failures=4096`). A file of another
   shape is moved aside, never deleted; a path that cannot be opened
   stops the start, a full disk does not. `tiger-web failures <db>
-  [<reference>] [--calls] [--call=<n>] [--raw]` reads it.
+  [<reference>] [--calls] [--call=<n>] [--raw | --export=<file>]`
+  reads it; `tiger-web replay [--call=<n>] <db or file> [<reference>]`
+  gives its CALLs to the handlers again and compares the answers
+  (`decision-failure-record.md`, "Replay").
 - Shared memory is named by port: `/dev/shm/tiger-<port>` and
   `tiger-<port>-workers`. One pair per port; the next server on the
   port replaces it.
@@ -335,8 +348,11 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
 | `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor, user and random seed: `operation_context_size`, 72 bytes, protocol 13), the session byte of a handle answer (`SessionByte`: none, sign in, sign out, revoke, revoke and sign in), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions |
-| `packages/ts/src/sidecar.ts` | SHM sidecar runtime — 1-RT/2-RT dispatch, worker proxy, worker SHM client |
+| `packages/ts/src/sidecar.ts` | SHM sidecar runtime — the transport (SHM client, READY, polling), worker proxy, worker SHM client; answers each CALL with `dispatch.ts` |
+| `packages/ts/src/dispatch.ts` | The function that turns a CALL into a RESULT (`sidecarDispatch`): 1-RT/2-RT, route, prefetch, handle, render, completions, under the run-time guard. The live sidecar and replay both answer with it; a failure goes to the report each gives |
+| `packages/ts/src/replay.ts` | Replay's side in node: a CALL frame read, the READY, the loop that answers frames from a pipe (`[len: u32 LE][frame]`, answers on `TIGER_WEB_REPLAY_FD`), a failure's whole stack printed |
 | `packages/ts/src/bin/tigerweb-sidecar.ts` | Sidecar entry point — invoked by `.tigerweb` start hook |
+| `packages/ts/src/bin/tigerweb-replay.ts` | Replay's entry: installs the guard, loads the project's handlers, answers the CALLs the server's `replay` sends. Run by `node --import tsx`, so `NODE_OPTIONS` reaches it |
 | `packages/ts/src/prefetch_capture.ts` | What a `prefetch` declares, learned by running it (two round trips): queries matched to their names by identity; promises and anything that is not a query refused |
 | `packages/ts/src/synchronous.ts` | route, prefetch, handle and render are synchronous: the checks the sidecar makes at load (`async`) and at the call (a returned promise) |
 | `packages/ts/src/ambient.ts` | What a phase is not given: wrappers (`Proxy`) over the clock, randomness (`Math`, Web Crypto, `node:crypto`), `fetch` and the timers, installed before the handler modules load (`ambientInstall`), that throw in the build's words while a phase runs (`phaseRun`), from a helper or a reference taken at load too; `docs/internal/decision-handler-determinism.md` |
@@ -405,7 +421,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 
 | File | Role |
 |---|---|
-| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema/failures), RunState event loop, admin socket, runtime log level filtering |
+| `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema/failures/replay), RunState event loop, admin socket, runtime log level filtering |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
 | `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table, the workers' timeouts (`worker_timeout_ticks`), the crons (`crons`, `cron_intervals_ticks`, `is_cron`), the live operations (`is_live`; one with a Zig handler is refused at compile time) and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
 | `examples/ecommerce-zig/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
@@ -481,7 +497,8 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | `src/live_fuzz.zig` | Live streams fuzzer — `live.zig`'s bookkeeping against a model of its rules in absolute 64-bit time, starting near the tick counter's wrap. Each step opens, closes, commits, renders, sends or ends streams, and the machine's state must equal the model's after it |
 | `src/worker_dispatch_fuzz.zig` | Worker dispatch boundary fuzzer — malformed RESULTs, bad CRC, wrong request_ids |
 | `src/replay.zig` | WAL replay tool — verify, inspect, query, replay operations |
-| `src/failures_command.zig` | `tiger-web failures <db> [<reference>] [--calls] [--call=<n>] [--raw]` — the failures listed newest first (`--calls`: the call records too), or every record of a reference in full by it or a prefix of 8 or more digits, its CALL decoded; `--raw` writes one record's frames (`--call` picks it when there are several). Only reads; needs no project (an operation's name when the registry is the binary's) |
+| `src/failures_command.zig` | `tiger-web failures <db> [<reference>] [--calls] [--call=<n>] [--raw]` — the failures listed newest first (`--calls`: the call records too), or every record of a reference in full by it or a prefix of 8 or more digits, its CALL and answer decoded; `--raw` writes one record's frames (`--call` picks it when there are several); `--export=<file>` copies a reference's records to a new file of the same format (`export_records`). The answers' decoding and comparison replay uses (`answer_decode`, `answers_compare`). Only reads; needs no project (an operation's name when the registry is the binary's) |
+| `src/replay_command.zig` | `tiger-web replay [--call=<n>] <db or file> [<reference>]` — checks each record (refusals: worker run, protocol, registry, native Zig, no frames, damaged), starts the handlers' command (`--handlers`, `sh -c`) with two pipes, checks its READY, sends each CALL, and compares the answer with the recorded one: same, or the difference decoded. Exit 0 same, 1 different, 2 refused. Opens no database |
 | `src/sidecar_answer_fuzz.zig` | A sidecar's answers, any bytes, through the whole server (in `tiger-fuzz-sidecar`): each is refused whole, changing nothing, or applied exactly; each request sends a valid, forged or no cookie, and the CALLs' visitor and user and the response's cookie are checked |
 | `src/mutation_turn_fuzz.zig` | The mutation turn (in `tiger-fuzz-sidecar`): many read-modify-write mutations in flight on one trip, two trips and the native path, beside reads, answered in random order, with faults; the log's entries replayed in order into a serial model and compared with the database after each commit; exactly once for requests told they applied, never for those told nothing changed. Watchers keep streams open on one account each, with a visitor of their own: every event is that account's page in a state the model had, for that visitor, never older than the last nor equal to it, and when nothing more commits each watcher's last event is the last state's page |
 | `src/replay_fuzz.zig` | Replay round-trip fuzzer — WAL serialization boundary verification |
@@ -505,7 +522,7 @@ The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, ha
 | File | Role |
 |---|---|
 | `src/shell.zig` | In-process sh+coreutils combo — exec, exec_stdout, spawn_server_read_port |
-| `cli.zig` | The `tiger-web` CLI, the program that is handed out (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `tigerweb/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own: `start`, `trace`, `schema`, `failures`, `benchmark` are passed on (`exec`) to the server the project built. Installed as `zig-out/dist/tiger-web`; `zig-out/bin/tiger-web` is the reference app's server |
+| `cli.zig` | The `tiger-web` CLI, the program that is handed out (repository root, because it embeds packages/ and templates/): `new`, `build` (scan, generate, compile the project's server to `tigerweb/bin/tiger-web`), `dev` (Debug server as a child process, sidecar, watch, reload). Holds no server of its own: `start`, `trace`, `schema`, `failures`, `replay`, `benchmark` are passed on (`exec`) to the server the project built (`replay` with the SDK's command as `--handlers`). Installed as `zig-out/dist/tiger-web`; `zig-out/bin/tiger-web` is the reference app's server |
 | `build_project.zig` | Builds one project's server. Imported by `build.zig` for every server build, and run as the build file on a user's machine by the CLI |
 | `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |

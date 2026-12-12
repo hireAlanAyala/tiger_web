@@ -21,6 +21,40 @@ the architecture chat):
 - "I can run each lifecycle function with a cli repl either using my
   own data or generated data."
 
+The owner's own notes of March 2026 (read 2026-12-12) say how the
+tools are meant to be used, and they shape the replay command:
+
+- "In dev mode record inputs and outputs and show them to the user for
+  them to debug easily." Recorded since `--failures-calls`; shown by
+  the `failures` command, not yet on the page.
+- "Use a sandbox to verify purity of functions." The sidecar withholds
+  the clock, randomness, the outside and timers while a phase runs
+  (`decision-handler-determinism.md`); replay's comparison checks the
+  rest.
+- "Id all operations", and "the ability to stop at an operation by id
+  and replay from there. It's a better debug than debug stop." The
+  reference is the id.
+- "How Tiger beetle really debugs: find seed; replay which causes
+  structured logs; they attach a debugger or use breakpoints; they add
+  assertions and logs and use the seed to drive. We should stick to
+  this as long as possible." So replay runs the project's code as it is
+  now, edited or not, on the recorded input, with its output shown and
+  a debugger attachable. It is a debugging tool first; that the answer
+  equals the recorded one is its second use.
+- "Giving tools for debugging prod will be risky because the db can be
+  out of sync with the wal", and "capture prefetch returned data". A
+  record holds the rows its queries returned, so replay never reads
+  the database.
+- Not met: "ensure http requests are logged ... to satisfy e2e
+  debugging including the http layer" (a record holds the CALL, not the
+  request's bytes), and "use the tick to track: failures, time the
+  function took" (a record has no duration; counts are deferred).
+- For the simulator, later: "Seed: you can replay all messages in the
+  seed. Message id: stop at a specific message", and recorded worker
+  answers played back in simulation ("90% there with 10% effort").
+  "Replay it by a hash" is this, a failing sequence found by a seed; a
+  single call is replayed by its reference.
+
 These exist today only for the framework's own tests and the Zig
 reference shop. What a TypeScript developer has (taken stock on
 2026-12-07, from the code):
@@ -153,12 +187,18 @@ reproduces. Neither replaces the other.
   same file and format (`--failures-calls`, which `dev` passes; a record
   per CALL, both trips of a request; `decision-failure-record.md`,
   "Every call, in development").
-- [ ] `tiger-web replay <reference>` runs the same lifecycle function on
-  the recorded inputs, locally, releasing no effects.
+- [x] `tiger-web replay <reference>` runs the same lifecycle function on
+  the recorded inputs, locally, releasing no effects: the sidecar's own
+  dispatch, given the recorded CALLs; the handlers' output, a throw's
+  stack, a debugger through `NODE_OPTIONS`; the answer compared byte
+  for byte and a difference decoded; `failures --export` keeps a
+  record in a file of its own (`decision-failure-record.md`, "Replay").
 - [ ] The SDK runs any lifecycle function on a record or on supplied or
   generated inputs, and a test can assert on its status, writes,
-  dispatches and page (the owner's command line).
-- [ ] The replay tool works for a TypeScript project.
+  dispatches and page (the owner's command line). Replay gives a whole
+  CALL; one phase, or edited inputs, is this item, deferred there.
+- [x] The replay tool works for a TypeScript project (`tiger-web new`'s
+  and examples/ecommerce-ts: the CLI installs the SDK's replay entry).
 
 ### 4. Simulating the application
 

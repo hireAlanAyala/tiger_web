@@ -60,8 +60,11 @@ const CLIArgs = union(enum) {
         \\
         \\  In a project that has been built, the commands of its server
         \\  (tigerweb/bin/tiger-web), which this program passes on to it:
-        \\  tiger-web start | trace | schema | failures | benchmark   [their own arguments]
-        \\  `failures` only reads: with no build, it goes to the server `dev` runs.
+        \\  tiger-web start | trace | schema | failures | replay | benchmark
+        \\                                                 [their own arguments]
+        \\  `failures` and `replay` only read: with no build, they go to the server
+        \\  `dev` runs. `replay` runs the handlers with the TypeScript SDK's command
+        \\  unless given --handlers=<command>.
         \\
     ;
 };
@@ -139,17 +142,32 @@ pub fn main() !void {
 }
 
 // =============================================================
-// tiger-web start | trace | schema | failures | benchmark
+// tiger-web start | trace | schema | failures | replay | benchmark
 // =============================================================
 
 /// The commands of a project's server (`src/main.zig`, `CLIArgs`).
-const server_commands = [_][]const u8{ "start", "trace", "schema", "failures", "benchmark" };
+const server_commands = [_][]const u8{
+    "start",
+    "trace",
+    "schema",
+    "failures",
+    "replay",
+    "benchmark",
+};
 
 /// The commands that only read a file the server left, and so are the
 /// same from either of the project's servers: a project that has only
 /// been run with `dev` has only the Debug one. The others run, write or
 /// measure as the server that ships, and take only that one.
-const server_commands_reading = [_][]const u8{"failures"};
+const server_commands_reading = [_][]const u8{ "failures", "replay" };
+
+/// How `replay` runs a TypeScript project's handlers, from the
+/// project's directory (`packages/ts/src/bin/tigerweb-replay.ts`): by
+/// `node` itself, not `npx`, so that NODE_OPTIONS (`--inspect-brk`)
+/// reaches the one process that runs them. The server's `replay` takes
+/// any command (`--handlers`); this is the SDK this program installs.
+const replay_handlers_typescript =
+    "node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-replay.ts";
 
 comptime {
     for (server_commands_reading) |reading| {
@@ -204,11 +222,25 @@ fn server_forward(gpa: std.mem.Allocator) !void {
         std.process.exit(1);
     };
 
-    const server_argv = try gpa.alloc([]const u8, argv.len);
+    // `replay` runs the project's handlers: the SDK this program
+    // installs, written again so that its replay entry is the one this
+    // program carries, unless the command was given.
+    const replay = std.mem.eql(u8, argv[1], "replay");
+    const handlers_given = for (argv[2..]) |argument| {
+        if (std.mem.startsWith(u8, argument, "--handlers")) break true;
+    } else false;
+    const handlers_add = replay and !handlers_given;
+    if (handlers_add) ensure_package();
+
+    const server_argv = try gpa.alloc([]const u8, argv.len + @intFromBool(handlers_add));
     defer gpa.free(server_argv);
 
     server_argv[0] = server_path;
-    for (argv[1..], server_argv[1..]) |argument, *target| target.* = argument;
+    server_argv[1] = argv[1];
+    // A flag before the positional arguments, where the server reads it.
+    if (handlers_add) server_argv[2] = "--handlers=" ++ replay_handlers_typescript;
+    const rest_at = 2 + @as(usize, @intFromBool(handlers_add));
+    for (argv[2..], server_argv[rest_at..]) |argument, *target| target.* = argument;
 
     const err = std.process.execv(gpa, server_argv);
     stderr.print("error: could not run {s}: {}\n", .{ server_path, err }) catch {};
@@ -1043,6 +1075,8 @@ const package_files = .{
     .{ "node_modules/tigerweb-node/src/random.ts", @embedFile("packages/ts/src/random.ts") },
     .{ "node_modules/tigerweb-node/src/ambient.ts", @embedFile("packages/ts/src/ambient.ts") },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
+    .{ "node_modules/tigerweb-node/src/dispatch.ts", @embedFile("packages/ts/src/dispatch.ts") },
+    .{ "node_modules/tigerweb-node/src/replay.ts", @embedFile("packages/ts/src/replay.ts") },
     .{
         "node_modules/tigerweb-node/src/shm_client.ts",
         @embedFile("packages/ts/src/shm_client.ts"),
@@ -1059,6 +1093,10 @@ const package_files = .{
     .{
         "node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts",
         @embedFile("packages/ts/src/bin/tigerweb-sidecar.ts"),
+    },
+    .{
+        "node_modules/tigerweb-node/src/bin/tigerweb-replay.ts",
+        @embedFile("packages/ts/src/bin/tigerweb-replay.ts"),
     },
     .{
         "node_modules/tigerweb-node/src/bin/tigerweb-codegen.ts",

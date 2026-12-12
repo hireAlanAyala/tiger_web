@@ -1042,6 +1042,345 @@ fn expect_call_recorded(shell: *Shell, project: []const u8, operation: u16) !voi
     try std.testing.expect(std.mem.indexOf(u8, shown, "call function     handle_render") != null);
 }
 
+/// A handler that keeps state at the top of its module, which no input
+/// names: the second request sees the first's count. Replayed alone, in
+/// a fresh process, its second request answers what the first did: what
+/// replay's comparison exists to catch. Its handle prints, as a
+/// developer's log line does.
+const count_seen_source =
+    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
+    \\
+    \\let seen = 0;
+    \\
+    \\// [route] .count_seen
+    \\// match GET /seen
+    \\export function route(_req: RouteRequest): RouteResult | null {
+    \\  return { id: "0".repeat(32), body: {} };
+    \\}
+    \\
+    \\// [prefetch] .count_seen
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .count_seen
+    \\export function handle(_ctx: HandleContext): string {
+    \\  seen += 1;
+    \\  console.log(`count_seen handle: seen=${seen}`);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .count_seen
+    \\export function render(_ctx: RenderContext): string {
+    \\  return `<p>seen=${seen}</p>`;
+    \\}
+    \\
+;
+
+test "scaffolded project: a recorded call is replayed, compared, and applies nothing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.writeFile(.{ .sub_path = "src/count_seen.ts", .data = count_seen_source });
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    // One trip, a write; two trips; a dispatch whose worker runs; a
+    // handle that throws; a worker that throws; the counter, twice.
+    const created = try dev.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
+    );
+    try created.expect_ok();
+    const found = try dev.request(.GET, "/find?q=test-it", null);
+    try found.expect_ok();
+    try std.testing.expect(std.mem.indexOf(u8, found.body, "found=" ++ item_name) != null);
+    const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
+    try stamped.expect_ok();
+    try worker_runs_wait(shell, dir, "stamp", 1);
+    const thrown = try dev.request(
+        .POST,
+        "/stamp",
+        "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}",
+    );
+    try thrown.expect_failure(.failed);
+    const thrown_reference = failure_page.reference_of(thrown.body) orelse
+        return error.TestUnexpectedResult;
+    const failed = try dev.request(
+        .POST,
+        "/stamp",
+        "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}",
+    );
+    try failed.expect_ok();
+    try dev.wait_until_body(.GET, "/", "failed:failed:body-threw");
+    const seen_first = try dev.request(.GET, "/seen", null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_first.body, "<p>seen=1</p>") != null);
+    const seen_second = try dev.request(.GET, "/seen", null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_second.body, "<p>seen=2</p>") != null);
+
+    dev.stop();
+
+    const create_item = try registry_value(shell, project, "create_item");
+    const find_item = try registry_value(shell, project, "find_item");
+    const request_stamp = try registry_value(shell, project, "request_stamp");
+    const count_seen = try registry_value(shell, project, "count_seen");
+    const create_reference = (try record_newest(shell, project, create_item, .request, true))
+        .reference;
+    const find_reference = (try record_newest(shell, project, find_item, .request, true))
+        .reference;
+    const stamp_reference = (try record_newest(shell, project, request_stamp, .request, true))
+        .reference;
+    const seen_reference = (try record_newest(shell, project, count_seen, .request, true))
+        .reference;
+    const worker_run_reference = (try record_newest(shell, project, null, .worker_run, false))
+        .reference;
+    const stamp_runs = try worker_runs_count(shell, dir, "stamp");
+    const files_before = try project_files_digest(shell, project);
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    try shell.pushd(project);
+    defer shell.popd();
+
+    // A success: the same answer, exit 0.
+    {
+        const hex = try shell.fmt("{x:0>32}", .{create_reference});
+        const replay = try shell.exec_raw("{cli} replay tiger_web.db {prefix}", .{
+            .cli = cli_exe,
+            .prefix = hex[0..12],
+        });
+        try replay_expect(replay, 0, &.{
+            try shell.fmt("replay {s} CALL 1\n", .{hex}),
+            "operation         .create_item(",
+            "call function     handle_render",
+            "same: the answer is the recorded one, byte for byte (",
+        }, &.{});
+    }
+    // A dispatch: the same answer, and its worker is not run.
+    {
+        const replay = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = try shell.fmt("{x:0>32}", .{stamp_reference}),
+        });
+        try replay_expect(replay, 0, &.{"same: the answer is the recorded one"}, &.{});
+    }
+    // Two trips: both CALLs, in their order; `--call` takes one.
+    {
+        const hex = try shell.fmt("{x:0>32}", .{find_reference});
+        const replay = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = hex,
+        });
+        try replay_expect(replay, 0, &.{
+            try shell.fmt("replay {s} CALL 1\n", .{hex}),
+            "call function     route_prefetch",
+            try shell.fmt("replay {s} CALL 2\n", .{hex}),
+            "call function     handle_render",
+        }, &.{});
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, replay.stdout, "same: "));
+        const second = try shell.exec_raw("{cli} replay --call=2 tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = hex,
+        });
+        try replay_expect(second, 0, &.{try shell.fmt("replay {s} CALL 2\n", .{hex})}, &.{
+            "CALL 1",
+        });
+    }
+    // A throw: the failure as recorded, and its error with its stack,
+    // pointing into the handler's source.
+    {
+        const replay = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = try shell.fmt("{x:0>32}", .{thrown_reference}),
+        });
+        try replay_expect(replay, 0, &.{
+            "failed at handle_pending: sidecar_failed (application)",
+            "failure text      [handle] .request_stamp: handle failed after its dispatch",
+            "same: it fails as it did when recorded, with the same text.",
+            "handle failed after its dispatch\n    at handle (",
+            // The `throw` of the fixture's handle.
+            "src/request_stamp.ts:24:",
+        }, &.{});
+    }
+    // State kept at the top of a module: the second request's answer is
+    // not what a fresh process gives, and the difference is decoded. The
+    // handler's print is shown.
+    {
+        const replay = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = try shell.fmt("{x:0>32}", .{seen_reference}),
+        });
+        try replay_expect(replay, 1, &.{
+            "count_seen handle: seen=1",
+            "different: the answer is not the recorded one.\n",
+            "  page differs from line 1, column 9\n",
+            "    recorded      <p>seen=2</p>\n",
+            "    now           <p>seen=1</p>\n",
+            "state kept at the top of a module",
+        }, &.{"same: "});
+    }
+
+    // Refusals, each with exit 2 and its reason.
+    {
+        const unknown = try shell.exec_raw("{cli} replay tiger_web.db 00000000deadbeef", .{
+            .cli = cli_exe,
+        });
+        try std.testing.expectEqual(@as(u8, 2), unknown.term.Exited);
+        try std.testing.expect(std.mem.indexOf(
+            u8,
+            unknown.stderr,
+            "no record has this reference",
+        ) != null);
+
+        const hex = try shell.fmt("{x:0>32}", .{create_reference});
+        const call_absent = try shell.exec_raw("{cli} replay --call=3 tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = hex,
+        });
+        try replay_expect(call_absent, 2, &.{"no record of CALL 3"}, &.{});
+
+        const worker_run = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = try shell.fmt("{x:0>32}", .{worker_run_reference}),
+        });
+        try replay_expect(worker_run, 2, &.{"a worker's run is never replayed"}, &.{});
+    }
+
+    // Exported, the record replays from its own file, and gives the
+    // same verdict. Damaged, it is refused.
+    {
+        const hex = try shell.fmt("{x:0>32}", .{seen_reference});
+        try shell.exec("{cli} failures --export=seen.record tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = hex,
+        });
+        const replay = try shell.exec_raw("{cli} replay seen.record", .{ .cli = cli_exe });
+        try replay_expect(replay, 1, &.{
+            try shell.fmt("replay {s} CALL 1\n", .{hex}),
+            "    recorded      <p>seen=2</p>\n",
+        }, &.{});
+
+        const exported = try dir.readFileAlloc(shell.arena.allocator(), "seen.record", 1 << 20);
+        try std.testing.expectEqual(failure_record.file_size(1), exported.len);
+        // A byte of the CALL, in the first slot's frames.
+        exported[failure_record.header_size + failure_record.header_size + 20] ^= 0xff;
+        try dir.writeFile(.{ .sub_path = "damaged.record", .data = exported });
+        const damaged = try shell.exec_raw("{cli} replay damaged.record", .{ .cli = cli_exe });
+        try replay_expect(damaged, 2, &.{"its frames do not match their checksum"}, &.{
+            "--- the handlers' output ---",
+        });
+    }
+
+    // Nothing was applied: the database, its log and the worker's runs
+    // are as the server left them.
+    try std.testing.expectEqual(stamp_runs, try worker_runs_count(shell, dir, "stamp"));
+    try std.testing.expectEqual(files_before, try project_files_digest(shell, project));
+
+    // The project gains an operation and is built again: its registry
+    // is another, and the record, of the old one, is refused.
+    {
+        try dir.writeFile(.{ .sub_path = "src/ping.ts", .data = ping_source });
+        try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+        const replay = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = try shell.fmt("{x:0>32}", .{create_reference}),
+        });
+        try replay_expect(replay, 2, &.{"recorded with another registry of operations"}, &.{});
+    }
+}
+
+/// The newest record of `operation` (any, when null) of `slot_kind` in
+/// the project's failure record, answered or not.
+fn record_newest(
+    shell: *Shell,
+    project: []const u8,
+    operation: ?u16,
+    slot_kind: failure_record.SlotKind,
+    answered: bool,
+) !failure_record.SlotHeader {
+    const path = try shell.fmt("{s}/tiger_web.db.failures", .{project});
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+
+    const source: failure_record.Target = .{ .file = file.handle };
+    const slot_count = failure_record.file_header_read(source).?.slot_count;
+    var newest: ?failure_record.SlotHeader = null;
+    var header: failure_record.SlotHeader = undefined;
+    for (0..slot_count) |index| {
+        const read = failure_record.slot_header_read(source, slot_count, @intCast(index), &header);
+        if (read != .valid) continue;
+        if (header.slot_kind != @intFromEnum(slot_kind)) continue;
+        if (header.answered() != answered) continue;
+        if (operation) |value| if (header.operation != value) continue;
+        if (newest) |kept| if (kept.sequence > header.sequence) continue;
+        newest = header;
+    }
+    return newest orelse error.TestUnexpectedResult;
+}
+
+/// A digest of what a replay must not change: the database, SQLite's
+/// own log beside it, the server's log, and the worker's runs.
+fn project_files_digest(shell: *Shell, project: []const u8) !u64 {
+    var hash = std.hash.Wyhash.init(0);
+    const names = [_][]const u8{
+        "tiger_web.db",
+        "tiger_web.db-wal",
+        "tiger_web.db.wal",
+        "worker-runs.log",
+    };
+    for (names) |name| {
+        const path = try shell.fmt("{s}/{s}", .{ project, name });
+        const arena = shell.arena.allocator();
+        const bytes = std.fs.cwd().readFileAlloc(arena, path, 64 << 20) catch |err|
+            switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            };
+        hash.update(name);
+        hash.update(std.mem.asBytes(&bytes.len));
+        hash.update(bytes);
+    }
+    return hash.final();
+}
+
+/// A replay exited with `code`, its output holding every one of `holds`
+/// and none of `lacks` (the handlers' output and stack are on its
+/// standard error and output both: either is searched).
+fn replay_expect(
+    replay: std.process.Child.RunResult,
+    code: u8,
+    holds: []const []const u8,
+    lacks: []const []const u8,
+) !void {
+    const exited = replay.term == .Exited and replay.term.Exited == code;
+    const holds_all = for (holds) |text| {
+        if (std.mem.indexOf(u8, replay.stdout, text) == null and
+            std.mem.indexOf(u8, replay.stderr, text) == null) break false;
+    } else true;
+    const lacks_all = for (lacks) |text| {
+        if (std.mem.indexOf(u8, replay.stdout, text) != null) break false;
+    } else true;
+    if (exited and holds_all and lacks_all) return;
+    std.debug.print("\nreplay: {}, expected exit {d}\n" ++
+        "--- stdout ---\n{s}\n--- stderr ---\n{s}\n", .{
+        replay.term,
+        code,
+        replay.stdout,
+        replay.stderr,
+    });
+    return error.TestUnexpectedResult;
+}
+
 test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -1794,6 +2133,29 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try std.testing.expectEqualStrings("0" ** 32, cookie_user(out_cookie));
     const after = try dev.request_with_cookie(.GET, "/login", null, out_cookie);
     try std.testing.expect(std.mem.indexOf(u8, after.response.body, "<div>Login</div>") != null);
+
+    // The code's request, replayed while `dev` runs: it draws the code
+    // from `ctx.random`, and the record's seed draws the same one again.
+    // The example's handlers replay as a scaffolded project's do.
+    const request_login_code = try registry_value(shell, project, "request_login_code");
+    const code_reference = (try record_newest(
+        shell,
+        project,
+        request_login_code,
+        .request,
+        true,
+    )).reference;
+    try shell.pushd(project);
+    defer shell.popd();
+
+    const replay = try shell.exec_raw("{cli} replay tiger_web.db {reference}", .{
+        .cli = cli_exe,
+        .reference = try shell.fmt("{x:0>32}", .{code_reference}),
+    });
+    try replay_expect(replay, 0, &.{
+        "operation         .request_login_code(",
+        "same: the answer is the recorded one, byte for byte (",
+    }, &.{});
 }
 
 test "example shop: signed in on two browsers, one signs out the other and stays" {

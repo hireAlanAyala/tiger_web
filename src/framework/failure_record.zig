@@ -901,6 +901,61 @@ pub fn find_all(source: Target, slot_count: u32, reference: u128, found: []Found
     return found[0..count];
 }
 
+// =====================================================================
+// Copying: a record kept apart from the ring (`tiger-web failures
+// --export`), in a file of the same format.
+// =====================================================================
+
+/// Make a new file of `slot_count` slots at `path` for records copied
+/// from another (`record_copy`). A file already there is refused, never
+/// replaced: it may be the ring itself, or a copy kept on purpose. Mode
+/// 0600, as the server's: a copy holds what its records hold.
+pub fn file_create_new(path: [:0]const u8, slot_count: u32) !std.posix.fd_t {
+    assert(path.len > 0);
+    assert(slot_count > 0);
+    assert(slot_count <= slots_max);
+    return file_create(path, slot_count);
+}
+
+/// Write a record read from another file into slot `index` of
+/// `target`, as record number `index`. Its header is copied as it was,
+/// the protocol version and registry it was recorded in included (a
+/// writer would stamp its own); only its number changes, and the
+/// header's checksum with it. Its frames are copied as they were, so
+/// their checksum still holds.
+pub fn record_copy(
+    target: Target,
+    slot_count: u32,
+    index: u32,
+    header: *const SlotHeader,
+    frames: []const u8,
+) !void {
+    assert(index < slot_count);
+    assert(header.checksum == header.checksum_compute());
+    assert(frames.len == header.call_len + header.answer_len);
+    assert(frames.len <= frames_size);
+    if (frames.len > 0) assert(checksum(frames) == header.checksum_frames);
+    var copy = header.*;
+    copy.sequence = index;
+    copy.checksum = copy.checksum_compute();
+    assert(copy.checksum != 0);
+    const offset = slot_offset(slot_count, index);
+    switch (target) {
+        .memory => |memory| {
+            const slot = memory[offset..][0 .. header_size + frames.len];
+            stdx.copy_disjoint(.inexact, u8, slot, std.mem.asBytes(&copy));
+            stdx.copy_disjoint(.exact, u8, slot[header_size..], frames);
+        },
+        .file => |fd| {
+            const parts = [_]std.posix.iovec_const{
+                .{ .base = std.mem.asBytes(&copy), .len = header_size },
+                .{ .base = frames.ptr, .len = frames.len },
+            };
+            try pwritev_all(fd, &parts, offset);
+        },
+    }
+}
+
 /// How many slots hold a record that checks.
 pub fn count_valid(source: Target, slot_count: u32) u32 {
     var header: SlotHeader = undefined;
@@ -1037,6 +1092,82 @@ test "failure record: call records, a CALL each, found together under their refe
     try testing.expectEqual(@as(usize, 1), find_all(writer.target, 4, 0xdef, &found_buffer).len);
     // The newest of the reference is its last CALL.
     try testing.expectEqual(found[1].index, find(writer.target, 4, 0xabc, &header).?);
+}
+
+test "failure record: records copied to a file of their own read back as they were" {
+    const ring = try test_memory(4);
+    defer testing.allocator.free(ring);
+
+    var writer = Writer.init_memory(ring, .{
+        .slot_count = 4,
+        .inputs = true,
+        .calls = true,
+        .registry_checksum = test_registry,
+    });
+    // Round the ring, so the reference's records are numbered 5 and 6:
+    // both odd, so in a copy of two slots they would share one by their
+    // numbers.
+    for (0..5) |index| _ = writer.write(&test_record(0x100 + index));
+    _ = writer.tick();
+    var route_trip = test_record(0xabc);
+    route_trip.stage = .route_prefetch_pending;
+    route_trip.cause = null;
+    route_trip.outcome = .answered;
+    route_trip.call_number = 1;
+    route_trip.failure_text = "";
+    var handle_trip = test_record(0xabc);
+    handle_trip.call_number = 2;
+    handle_trip.call = "CALL-2";
+    _ = writer.write(&route_trip);
+    _ = writer.write(&handle_trip);
+
+    var found_buffer: [4]Found = undefined;
+    const found = find_all(writer.target, 4, 0xabc, &found_buffer);
+    try testing.expectEqual(@as(usize, 2), found.len);
+    var originals: [2]SlotHeader = undefined;
+    for (found, &originals) |record, *original| {
+        const read = slot_header_read(writer.target, 4, record.index, original);
+        try testing.expectEqual(SlotRead.valid, read);
+    }
+    // A record of another protocol version keeps it in the copy.
+    originals[1].protocol_version = protocol.protocol_version - 1;
+    originals[1].checksum = originals[1].checksum_compute();
+
+    const copy = try test_memory(2);
+    defer testing.allocator.free(copy);
+
+    const file_header_bytes = file_header(2);
+    stdx.copy_disjoint(.inexact, u8, copy, std.mem.asBytes(&file_header_bytes));
+    const frames = try testing.allocator.create([frames_size]u8);
+    defer testing.allocator.destroy(frames);
+
+    for (found, &originals, 0..) |record, *original, index| {
+        try testing.expect(slot_frames_read(writer.target, 4, record.index, original, frames));
+        const len = original.call_len + original.answer_len;
+        try record_copy(.{ .memory = copy }, 2, @intCast(index), original, frames[0..len]);
+    }
+
+    const source: Target = .{ .memory = copy };
+    try testing.expectEqual(@as(u32, 2), file_header_read(source).?.slot_count);
+    const copied = find_all(source, 2, 0xabc, &found_buffer);
+    try testing.expectEqual(@as(usize, 2), copied.len);
+    var header: SlotHeader = undefined;
+    for (copied, &originals, 0..) |record, *original, index| {
+        try testing.expectEqual(SlotRead.valid, slot_header_read(source, 2, record.index, &header));
+        try testing.expectEqual(@as(u64, index), header.sequence);
+        try testing.expectEqual(original.call_number, header.call_number);
+        try testing.expectEqual(original.protocol_version, header.protocol_version);
+        try testing.expectEqual(original.registry_checksum, header.registry_checksum);
+        try testing.expectEqual(original.checksum_frames, header.checksum_frames);
+        // Every field but the number and the checksum, as it was.
+        var expected = original.*;
+        expected.sequence = header.sequence;
+        expected.checksum = header.checksum;
+        try testing.expect(stdx.equal_bytes(SlotHeader, &expected, &header));
+        try testing.expect(slot_frames_read(source, 2, record.index, &header, frames));
+    }
+    try testing.expectEqual(protocol.protocol_version - 1, header.protocol_version);
+    try testing.expectEqualStrings("CALL-2", frames[0..header.call_len]);
 }
 
 test "failure record: a torn slot is skipped, and the scan finds the newest" {

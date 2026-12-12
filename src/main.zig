@@ -62,6 +62,7 @@ pub fn main() !void {
         .trace => |cli| cmd_trace(cli),
         .schema => |cli| cmd_schema(cli),
         .failures => |cli| cmd_failures(cli),
+        .replay => |cli| cmd_replay(cli),
         .benchmark => |cli| cmd_benchmark(cli),
     }
 }
@@ -384,16 +385,26 @@ fn operation_name(operation: u16) ?[]const u8 {
     return @tagName(value);
 }
 
+/// The failure record a command reads: the path as given when it names
+/// a record itself (`.failures` in its name, as one moved aside has, or
+/// a file whose first page is a record's: an export), else the record
+/// beside the database it names, `<db>.failures`.
+fn record_path(allocator: std.mem.Allocator, given: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, given, failures_suffix) != null) return given;
+    if (std.fs.cwd().openFile(given, .{})) |file| {
+        defer file.close();
+
+        const record = failure_record.file_header_read(.{ .file = file.handle }) != null;
+        if (record) return given;
+    } else |_| {}
+    return std.fmt.allocPrint(allocator, "{s}" ++ failures_suffix, .{given});
+}
+
 fn failures_run(allocator: std.mem.Allocator, cli: FailuresArgs) !void {
     const command = @import("failures_command.zig");
     const stdout = std.io.getStdOut().writer();
     const stderr = std.io.getStdErr().writer();
-    // A path that names the record itself (`.failures`, or one moved
-    // aside) is read as given; any other is a database's.
-    const path = if (std.mem.indexOf(u8, cli.db, failures_suffix) != null)
-        cli.db
-    else
-        try std.fmt.allocPrint(allocator, "{s}" ++ failures_suffix, .{cli.db});
+    const path = try record_path(allocator, cli.db);
     const file = std.fs.cwd().openFile(path, .{}) catch |err| {
         try stderr.print("error: {s}: {}\n", .{ path, err });
         std.process.exit(1);
@@ -407,8 +418,9 @@ fn failures_run(allocator: std.mem.Allocator, cli: FailuresArgs) !void {
         .name_of = &operation_name,
     };
     const prefix = cli.reference orelse {
-        if (cli.raw or cli.call != null) {
-            try stderr.print("error: --raw and --call name a record: give its reference\n", .{});
+        if (cli.raw or cli.call != null or cli.@"export" != null) {
+            try stderr.print("error: --raw, --call and --export name a record: " ++
+                "give its reference\n", .{});
             std.process.exit(1);
         }
         const count = try command.list(allocator, source, slot_count, names, cli.calls, stdout);
@@ -440,6 +452,42 @@ fn failures_reference_run(
     const command = @import("failures_command.zig");
     const stdout = std.io.getStdOut().writer();
     const stderr = std.io.getStdErr().writer();
+    if (cli.@"export") |export_path| {
+        if (cli.raw) {
+            try stderr.print("error: --raw writes the frames to stdout, --export a file: " ++
+                "one or the other\n", .{});
+            std.process.exit(1);
+        }
+        const target = try allocator.dupeZ(u8, export_path);
+        const count = command.export_records(
+            allocator,
+            source,
+            slot_count,
+            reference,
+            cli.call,
+            target,
+        ) catch |err| {
+            const reason = switch (err) {
+                error.NotFound => "no record of that CALL",
+                error.FramesDamaged => "a record's frames do not match their checksum: " ++
+                    "damaged, or written over by a running server; nothing exported",
+                error.PathAlreadyExists => "a file is there already: give a new path",
+                else => @errorName(err),
+            };
+            try stderr.print("error: {s}: {x:0>32}: {s}\n", .{ export_path, reference, reason });
+            std.process.exit(1);
+        };
+        try stdout.print("{s}: {d} record{s} of {x:0>32}. Read with: tiger-web failures " ++
+            "{s}; replay with: tiger-web replay {s}\n", .{
+            export_path,
+            count,
+            if (count == 1) "" else "s",
+            reference,
+            export_path,
+            export_path,
+        });
+        return;
+    }
     if (!cli.raw) {
         const shown = try command.show_reference(
             allocator,
@@ -480,7 +528,7 @@ fn failures_reference_run(
     defer allocator.destroy(frames);
 
     const frames_checked = command.frames_checked(source, slot_count, index, &header, frames);
-    try command.show(stderr, &header, names, frames_checked);
+    try command.show(allocator, stderr, &header, names, frames_checked);
     if (frames_checked) |bytes| try stdout.writeAll(bytes);
 }
 
@@ -503,6 +551,65 @@ fn failures_slot_count(
         "size holds\n", .{ path, slot_count });
     if (slot_count == 0) std.process.exit(1);
     return slot_count;
+}
+
+fn cmd_replay(cli: ReplayArgs) void {
+    const exit = replay_run(gpa.allocator(), cli) catch |err| {
+        std.io.getStdErr().writer().print("error: {}\n", .{err}) catch {};
+        std.process.exit(@intFromEnum(@import("replay_command.zig").Exit.refused));
+    };
+    std.process.exit(@intFromEnum(exit));
+}
+
+/// The operation's handler is native Zig: the server calls it with no
+/// CALL, so a record of it holds nothing to replay.
+fn operation_native(operation: u16) bool {
+    const value = std.meta.intToEnum(App.Operation, operation) catch return false;
+    switch (value) {
+        inline else => |comptime_value| {
+            return !App.handler_dispatch.is_sidecar_operation(comptime_value);
+        },
+    }
+}
+
+fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_command.zig").Exit {
+    const command = @import("failures_command.zig");
+    const replay = @import("replay_command.zig");
+    const stdout = std.io.getStdOut().writer();
+    const stderr = std.io.getStdErr().writer();
+    const handlers = cli.handlers orelse {
+        try stderr.print("error: --handlers: the command that runs the project's handlers. " ++
+            "tiger-web replay gives the TypeScript SDK's\n", .{});
+        return .refused;
+    };
+    const path = try record_path(allocator, cli.path);
+    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+        try stderr.print("error: {s}: {}\n", .{ path, err });
+        return .refused;
+    };
+    defer file.close();
+
+    const source: failure_record.Target = .{ .file = file.handle };
+    const slot_count = try failures_slot_count(file, source, stderr, path);
+    const reference = if (cli.reference) |prefix| reference: {
+        var header: failure_record.SlotHeader = undefined;
+        _ = command.lookup(source, slot_count, prefix, &header) catch |err| {
+            try stderr.print("error: {s}: '{s}': {s}\n", .{ path, prefix, switch (err) {
+                error.PrefixInvalid => "a reference is 8 to 32 hex digits",
+                error.NotFound => "no record has this reference",
+                error.Ambiguous => "more than one record's reference begins so: give more digits",
+            } });
+            return .refused;
+        };
+        break :reference header.reference;
+    } else try replay.sole_reference(source, slot_count, stderr) orelse return .refused;
+    return replay.run(allocator, stdout, source, slot_count, reference, cli.call, handlers, .{
+        .names = .{
+            .registry_checksum = comptime protocol.registry_checksum(App.Operation),
+            .name_of = &operation_name,
+        },
+        .native = &operation_native,
+    });
 }
 
 pub fn cmd_schema(cli: SchemaArgs) void {
@@ -1115,6 +1222,7 @@ const Command = union(enum) {
     trace: TraceArgs,
     schema: SchemaArgs,
     failures: FailuresArgs,
+    replay: ReplayArgs,
     benchmark: BenchmarkArgs,
 
     pub const help =
@@ -1122,7 +1230,10 @@ const Command = union(enum) {
         \\  tiger-web start     [options] [-- sidecar-command...]
         \\  tiger-web trace     --max=<size> :<port>
         \\  tiger-web schema    [--db=<path>] apply <file.sql>
-        \\  tiger-web failures  [--calls] [--call=<n>] [--raw] <db> [<reference>]
+        \\  tiger-web failures  [--calls] [--call=<n>] [--raw | --export=<file>]
+        \\                      <db> [<reference>]
+        \\  tiger-web replay    --handlers=<command> [--call=<n>]
+        \\                      <db or record file> [<reference>]
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:
@@ -1136,8 +1247,17 @@ const Command = union(enum) {
         \\             of its hex digits), its records in full, one per CALL
         \\             (--call=<n>: CALL n's only); --raw writes one record's
         \\             CALL then its answer to stdout (--call=<n> picks it when
-        \\             there are several). Only reads: safe beside a running
-        \\             server
+        \\             there are several); --export=<file> copies its records to
+        \\             a new file of the same format, which failures and replay
+        \\             read as given. Only reads: safe beside a running server
+        \\  replay     The project's handlers, as they are now, given a record's
+        \\             CALLs again (every CALL of the reference, or --call=<n>):
+        \\             what they print, then whether they answer as recorded,
+        \\             and what differs. Opens no database, applies nothing,
+        \\             runs no worker. --handlers is the shell command that runs
+        \\             them (tiger-web replay gives the TypeScript SDK's). Exit
+        \\             0: every answer the recorded one; 1: one differs; 2:
+        \\             refused, or the handlers could not answer
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
         \\
         \\Development commands (via zig build):
@@ -1219,10 +1339,30 @@ pub const FailuresArgs = struct {
     calls: bool = false,
     /// The record of this CALL of the reference's operation, from 1.
     call: ?u8 = null,
+    /// Copy the reference's records (or CALL `call`'s) to a new file of
+    /// the record's format, to keep past the ring and replay later.
+    @"export": ?[]const u8 = null,
     @"--": void,
     /// The database the record is beside, or the record's own file.
     db: []const u8,
     /// A record's reference, or at least 8 of its first hex digits.
+    reference: ?[]const u8 = null,
+};
+
+/// `tiger-web replay`: a record's CALLs given to the project's handlers
+/// again (`replay_command.zig`).
+pub const ReplayArgs = struct {
+    /// The shell command that runs the project's handlers for replay,
+    /// from the project's directory. The CLI gives the TypeScript SDK's.
+    handlers: ?[]const u8 = null,
+    /// Replay only this CALL of the reference's operation, from 1.
+    call: ?u8 = null,
+    @"--": void,
+    /// The database the record is beside, or a record's own file (one
+    /// `failures --export` made).
+    path: []const u8,
+    /// A record's reference, or at least 8 of its first hex digits. Not
+    /// needed for a file that holds one reference's records.
     reference: ?[]const u8 = null,
 };
 

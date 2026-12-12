@@ -143,7 +143,7 @@ pub fn show_reference(
         if (call_number) |number| if (header.call_number != number) continue;
         if (shown > 0) try out.writeAll("\n");
         const bytes = frames_checked(source, slot_count, record.index, &header, frames);
-        try show(out, &header, names, bytes);
+        try show(allocator, out, &header, names, bytes);
         shown += 1;
     }
     return shown;
@@ -202,6 +202,70 @@ pub fn raw_pick(
     return index;
 }
 
+pub const ExportError = error{ NotFound, FramesDamaged };
+
+/// Copy the records of `reference`, or of its CALL `call_number`,
+/// oldest first, into a new file at `path` with as many slots
+/// (`failure_record.record_copy`): the failure record's own format, so
+/// `failures` and `replay` read it as they read `<db>.failures`, and
+/// it outlives the ring. A record whose frames do not check is not
+/// copied: the export is refused whole. Returns how many were copied.
+pub fn export_records(
+    allocator: std.mem.Allocator,
+    source: Target,
+    slot_count: u32,
+    reference: u128,
+    call_number: ?u8,
+    path: [:0]const u8,
+) !u32 {
+    assert(reference != 0);
+    const found_buffer = try allocator.alloc(Found, slot_count);
+    defer allocator.free(found_buffer);
+
+    var headers = std.ArrayList(SlotHeader).init(allocator);
+    defer headers.deinit();
+
+    var indexes = std.ArrayList(u32).init(allocator);
+    defer indexes.deinit();
+
+    var header: SlotHeader = undefined;
+    for (failure_record.find_all(source, slot_count, reference, found_buffer)) |record| {
+        const read = failure_record.slot_header_read(source, slot_count, record.index, &header);
+        // Written over since it was found: the server is running.
+        if (read != .valid or header.sequence != record.sequence) continue;
+        if (call_number) |number| if (header.call_number != number) continue;
+        try headers.append(header);
+        try indexes.append(record.index);
+    }
+    if (headers.items.len == 0) return error.NotFound;
+    const count: u32 = @intCast(headers.items.len);
+    assert(count <= slot_count);
+
+    const frames = try allocator.alloc([failure_record.frames_size]u8, count);
+    defer allocator.free(frames);
+
+    for (headers.items, indexes.items, frames) |*kept, index, *bytes| {
+        if (kept.call_len + kept.answer_len == 0) continue;
+        _ = frames_checked(source, slot_count, index, kept, bytes) orelse
+            return error.FramesDamaged;
+    }
+    const fd = try failure_record.file_create_new(path, count);
+    defer std.posix.close(fd);
+    errdefer std.fs.cwd().deleteFileZ(path) catch {};
+
+    for (headers.items, frames, 0..) |*kept, *bytes, index| {
+        const len = kept.call_len + kept.answer_len;
+        try failure_record.record_copy(
+            .{ .file = fd },
+            count,
+            @intCast(index),
+            kept,
+            bytes[0..len],
+        );
+    }
+    return count;
+}
+
 pub const LookupError = error{ PrefixInvalid, NotFound, Ambiguous };
 
 /// The slot of the newest record whose reference begins with `prefix`
@@ -248,6 +312,7 @@ fn reference_begins(reference: u128, prefix: []const u8) bool {
 /// One record in full: its header's fields by name, then, when it kept
 /// them, its frames (`frames` holds them, read and checked).
 pub fn show(
+    allocator: std.mem.Allocator,
     out: anytype,
     header: *const SlotHeader,
     names: Names,
@@ -297,20 +362,344 @@ pub fn show(
     };
     assert(bytes.len == header.call_len + header.answer_len);
     try call_write(out, bytes[0..header.call_len], names, header.registry_checksum);
-    try answer_write(out, bytes[header.call_len..]);
+    try answer_write(allocator, out, bytes[0..header.call_len], bytes[header.call_len..]);
 }
 
-fn answer_write(out: anytype, answer: []const u8) !void {
-    try out.print("answer frame      {d} bytes", .{answer.len});
-    if (answer.len >= protocol.result_prefix_size) {
-        try out.print(", flag {d}", .{answer[protocol.result_prefix_size - 1]});
+/// The answer, decoded field by field (`answer_decode`).
+fn answer_write(
+    allocator: std.mem.Allocator,
+    out: anytype,
+    call: []const u8,
+    answer: []const u8,
+) !void {
+    try out.print("answer frame      {d} bytes\n", .{answer.len});
+    var arena_instance = std.heap.ArenaAllocator.init(allocator);
+    defer arena_instance.deinit();
+
+    const decoded = try answer_decode(arena_instance.allocator(), call_function(call), answer);
+    for (decoded.fields) |field| try out.print("answer {s: <11}{s}\n", .{
+        field.label,
+        field.value,
+    });
+}
+
+// =====================================================================
+// Answers, decoded: what `show` prints, and what replay compares.
+// =====================================================================
+
+/// One part of an answer, decoded: its name and its value as text.
+pub const Field = struct {
+    label: []const u8,
+    value: []const u8,
+};
+
+/// An answer decoded: its fields in the order the frame holds them
+/// (each label once: `write 2`, not `write`), and its page, when it has
+/// one, for a comparison line by line.
+pub const Decoded = struct {
+    fields: []const Field,
+    page: ?[]const u8,
+
+    fn field(decoded: *const Decoded, label: []const u8) ?[]const u8 {
+        for (decoded.fields) |candidate| {
+            if (std.mem.eql(u8, candidate.label, label)) return candidate.value;
+        }
+        return null;
     }
-    try out.writeAll("\n");
+};
+
+/// The function a CALL frame names, or "" when the bytes are not a CALL.
+pub fn call_function(call: []const u8) []const u8 {
+    if (call.len < 11 or call[0] != @intFromEnum(protocol.CallTag.call)) return "";
+    const name_len = std.mem.readInt(u16, call[9..11], .big);
+    if (11 + name_len > call.len) return "";
+    return call[11..][0..name_len];
+}
+
+/// An answer to a CALL of `function`, decoded: its flag, and by the
+/// flag, the failure's text, the handle's answer (status, session,
+/// writes, dispatches, page) or the route's (operation, id, body,
+/// queries, the names they are read under). Anything cut short is said
+/// as a field, not trusted. Allocates from `arena`.
+pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []const u8) !Decoded {
+    var fields = std.ArrayList(Field).init(arena);
+    if (answer.len < protocol.result_prefix_size or
+        answer[0] != @intFromEnum(protocol.CallTag.result))
+    {
+        try fields.append(.{ .label = "frame", .value = try std.fmt.allocPrint(
+            arena,
+            "not a RESULT ({d} bytes)",
+            .{answer.len},
+        ) });
+        return .{ .fields = fields.items, .page = null };
+    }
+    const flag = answer[protocol.result_prefix_size - 1];
+    var reader = Reader{ .bytes = answer[protocol.result_prefix_size..], .pos = 0 };
+    try fields.append(.{ .label = "flag", .value = enum_name(protocol.ResultFlag, flag) });
+    var page: ?[]const u8 = null;
+    const route = std.mem.eql(u8, function, "route_prefetch");
+    const decoded = switch (std.meta.intToEnum(protocol.ResultFlag, flag) catch {
+        try fields.append(.{ .label = "data", .value = try bytes_text(arena, reader.bytes) });
+        return .{ .fields = fields.items, .page = null };
+    }) {
+        .failure => fields.append(.{ .label = "text", .value = try quoted(arena, reader.bytes) }),
+        .route_declined => {},
+        .rerouted => route_answer_decode(arena, &fields, &reader),
+        .success => if (route)
+            route_answer_decode(arena, &fields, &reader)
+        else
+            handle_answer_decode(arena, &fields, &reader, &page),
+    };
+    decoded catch |err| switch (err) {
+        error.CutShort => {
+            try fields.append(.{
+                .label = "cut short",
+                .value = try std.fmt.allocPrint(arena, "at byte {d} of its data", .{reader.pos}),
+            });
+            return .{ .fields = fields.items, .page = null };
+        },
+        else => |e| return e,
+    };
+    const failure = flag == @intFromEnum(protocol.ResultFlag.failure);
+    if (reader.pos < reader.bytes.len and page == null and !failure) {
+        try fields.append(.{ .label = "trailing", .value = try std.fmt.allocPrint(
+            arena,
+            "{d} bytes after the answer",
+            .{reader.bytes.len - reader.pos},
+        ) });
+    }
+    return .{ .fields = fields.items, .page = page };
+}
+
+/// `[status_len][status][session][user, when it names one][write_count]
+/// [writes][dispatch_count][dispatches][page]` (`answer.ts`,
+/// `handleAnswerEncode`).
+fn handle_answer_decode(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    reader: *Reader,
+    page: *?[]const u8,
+) !void {
+    const status = try reader.take(try reader.int(u16, .big));
+    try fields.append(.{ .label = "status", .value = try quoted(arena, status) });
+    const session_byte = (try reader.take(1))[0];
+    const session = std.meta.intToEnum(protocol.SessionByte, session_byte) catch {
+        try fields.append(.{ .label = "session", .value = "(unknown)" });
+        return error.CutShort;
+    };
+    try fields.append(.{ .label = "session", .value = if (session.names_user())
+        try std.fmt.allocPrint(arena, "{s} {x:0>32}", .{
+            @tagName(session),
+            try reader.int(u128, .little),
+        })
+    else
+        @tagName(session) });
+    const write_count = (try reader.take(1))[0];
+    try fields.append(.{
+        .label = "writes",
+        .value = try std.fmt.allocPrint(arena, "{d}", .{write_count}),
+    });
+    for (0..write_count) |index| {
+        try fields.append(.{
+            .label = try std.fmt.allocPrint(arena, "write {d}", .{index + 1}),
+            .value = try statement_decode(arena, reader),
+        });
+    }
+    const dispatch_count = (try reader.take(1))[0];
+    try fields.append(.{
+        .label = "dispatches",
+        .value = try std.fmt.allocPrint(arena, "{d}", .{dispatch_count}),
+    });
+    for (0..dispatch_count) |index| {
+        const name = try reader.take((try reader.take(1))[0]);
+        const args = try reader.take(try reader.int(u16, .big));
+        if (args.len < 16) return error.CutShort;
+        try fields.append(.{
+            .label = try std.fmt.allocPrint(arena, "dispatch {d}", .{index + 1}),
+            .value = try std.fmt.allocPrint(arena, "{s} {x:0>32} {s}", .{
+                name,
+                std.mem.readInt(u128, args[0..16], .little),
+                try bytes_text(arena, args[16..]),
+            }),
+        });
+    }
+    const html = reader.bytes[reader.pos..];
+    reader.pos = reader.bytes.len;
+    page.* = html;
+    try fields.append(.{
+        .label = "page",
+        .value = try std.fmt.allocPrint(arena, "{d} bytes", .{html.len}),
+    });
+}
+
+/// `[operation][id][body_len][body][query_count][queries][key_count]
+/// [keys]` (`answer.ts`, `routeAnswerEncode`).
+fn route_answer_decode(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    reader: *Reader,
+) !void {
+    const operation = try reader.int(protocol.OperationValue, .big);
+    try fields.append(.{
+        .label = "operation",
+        .value = try std.fmt.allocPrint(arena, "{d}", .{operation}),
+    });
+    try fields.append(.{ .label = "id", .value = try std.fmt.allocPrint(arena, "{x:0>32}", .{
+        try reader.int(u128, .little),
+    }) });
+    const body = try reader.take(try reader.int(u16, .big));
+    try fields.append(.{ .label = "body", .value = try bytes_text(arena, body) });
+    const query_count = (try reader.take(1))[0];
+    try fields.append(.{
+        .label = "queries",
+        .value = try std.fmt.allocPrint(arena, "{d}", .{query_count}),
+    });
+    for (0..query_count) |index| {
+        const mode = (try reader.take(1))[0];
+        try fields.append(.{
+            .label = try std.fmt.allocPrint(arena, "query {d}", .{index + 1}),
+            .value = try std.fmt.allocPrint(arena, "{s} {s}", .{
+                mode_name(mode),
+                try statement_decode(arena, reader),
+            }),
+        });
+    }
+    const key_count = (try reader.take(1))[0];
+    for (0..key_count) |index| {
+        const key = try reader.take((try reader.take(1))[0]);
+        const mode = (try reader.take(1))[0];
+        try fields.append(.{
+            .label = try std.fmt.allocPrint(arena, "key {d}", .{index + 1}),
+            .value = try std.fmt.allocPrint(arena, "{s} {s}", .{
+                try bytes_text(arena, key),
+                mode_name(mode),
+            }),
+        });
+    }
+}
+
+fn mode_name(mode: u8) []const u8 {
+    const value = std.meta.intToEnum(protocol.QueryMode, mode) catch return "(mode?)";
+    return switch (value) {
+        .query => "query",
+        .query_all => "queryAll",
+    };
+}
+
+/// `[sql_len][sql][param_count][params]`: the SQL quoted, then its
+/// parameters as SQL would write them.
+fn statement_decode(arena: std.mem.Allocator, reader: *Reader) ![]const u8 {
+    const sql = try reader.take(try reader.int(u16, .big));
+    const param_count = (try reader.take(1))[0];
+    var text = std.ArrayList(u8).init(arena);
+    try text.writer().print("{s} (", .{try quoted(arena, sql)});
+    for (0..param_count) |index| {
+        const value = protocol.read_value(reader.bytes, reader.pos) orelse return error.CutShort;
+        reader.pos = value.pos;
+        if (index > 0) try text.appendSlice(", ");
+        switch (value.value) {
+            .integer => |integer| try text.writer().print("{d}", .{integer}),
+            .float => |float| try text.writer().print("{d}", .{float}),
+            .text => |bytes| try text.writer().print("{s}", .{try quoted(arena, bytes)}),
+            .blob => |bytes| try text.writer().print("x'{x}'", .{bytes}),
+            .null => try text.appendSlice("NULL"),
+        }
+    }
+    try text.append(')');
+    return text.items;
+}
+
+/// Text as text, anything else by its size.
+fn bytes_text(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    if (bytes.len == 0) return "empty";
+    if (text_is(bytes)) return bytes;
+    return std.fmt.allocPrint(arena, "{d} bytes, not text", .{bytes.len});
+}
+
+/// In double quotes, with what is not printable escaped.
+fn quoted(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "\"{}\"", .{std.zig.fmtEscapes(bytes)});
+}
+
+/// How `now` differs from `recorded`, field by field: each field whose
+/// value is not the same, with both values, and, when the pages differ,
+/// the first line of each that does. Returns how many parts differ: 0
+/// when every decoded part is the same.
+pub fn answers_compare(out: anytype, recorded: *const Decoded, now: *const Decoded) !u32 {
+    var differ: u32 = 0;
+    for (recorded.fields) |field| {
+        const value = now.field(field.label) orelse "(none)";
+        if (std.mem.eql(u8, value, field.value)) continue;
+        try difference_write(out, field.label, field.value, value);
+        differ += 1;
+    }
+    for (now.fields) |field| {
+        if (recorded.field(field.label) != null) continue;
+        try difference_write(out, field.label, "(none)", field.value);
+        differ += 1;
+    }
+    const recorded_page = recorded.page orelse return differ;
+    const now_page = now.page orelse return differ;
+    if (std.mem.eql(u8, recorded_page, now_page)) return differ;
+    try page_difference_write(out, recorded_page, now_page);
+    return differ + 1;
+}
+
+fn difference_write(out: anytype, label: []const u8, recorded: []const u8, now: []const u8) !void {
+    try out.print("  {s}\n    recorded      {s}\n    now           {s}\n", .{
+        label,
+        recorded,
+        now,
+    });
+}
+
+/// The most of a page's line shown: a page is often one long line.
+const page_line_shown_max = 160;
+
+fn page_difference_write(out: anytype, recorded: []const u8, now: []const u8) !void {
+    assert(!std.mem.eql(u8, recorded, now));
+    const at = std.mem.indexOfDiff(u8, recorded, now).?;
+    const line_number = std.mem.count(u8, recorded[0..@min(at, recorded.len)], "\n") + 1;
+    const before = recorded[0..@min(at, recorded.len)];
+    const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |newline|
+        newline + 1
+    else
+        0;
+    try out.print("  page differs from line {d}, column {d}\n", .{
+        line_number,
+        at - line_start + 1,
+    });
+    try page_line_write(out, "recorded", recorded, line_start, at);
+    try page_line_write(out, "now", now, line_start, at);
+}
+
+/// The line of `page` that starts at `line_start`, from a little before
+/// `at`, cut at `page_line_shown_max` bytes.
+fn page_line_write(
+    out: anytype,
+    label: []const u8,
+    page: []const u8,
+    line_start: usize,
+    at: usize,
+) !void {
+    assert(line_start <= at);
+    if (line_start >= page.len) {
+        return out.print("    {s: <14}(the page ends before it)\n", .{label});
+    }
+    const line_end = std.mem.indexOfScalarPos(u8, page, line_start, '\n') orelse page.len;
+    const start = @max(line_start, at -| 40);
+    const end = @min(line_end, start + page_line_shown_max);
+    try out.print("    {s: <14}{s}{}{s}\n", .{
+        label,
+        if (start > line_start) "..." else "",
+        std.zig.fmtEscapes(page[@min(start, end)..end]),
+        if (end < line_end) "..." else "",
+    });
 }
 
 /// A CALL, decoded: its function, the operation's context and, by the
 /// function, what it carries. Anything cut short is said, not trusted.
-fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !void {
+pub fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !void {
     if (call.len < 11 or call[0] != @intFromEnum(protocol.CallTag.call)) {
         return out.print("call frame        not a CALL ({d} bytes)\n", .{call.len});
     }
@@ -445,19 +834,19 @@ fn method_name(value: u8) []const u8 {
     };
 }
 
-fn operation_write(out: anytype, names: Names, header: *const SlotHeader) !void {
+pub fn operation_write(out: anytype, names: Names, header: *const SlotHeader) !void {
     if (names.of(header)) |name| return out.print(".{s}({d})", .{ name, header.operation });
     try out.print("({d})", .{header.operation});
 }
 
 /// An enum's name, or its number when the file holds one this binary
 /// does not know (a later format's, or damage the checksum let by).
-fn enum_name(comptime E: type, value: anytype) []const u8 {
+pub fn enum_name(comptime E: type, value: anytype) []const u8 {
     const e = std.meta.intToEnum(E, value) catch return "(unknown)";
     return @tagName(e);
 }
 
-fn stage_name(value: u8) []const u8 {
+pub fn stage_name(value: u8) []const u8 {
     if (value == 0) return "(none: a worker's run)";
     return enum_name(failure_record.Stage, value);
 }
@@ -466,7 +855,7 @@ fn stage_name(value: u8) []const u8 {
 /// A time outside the years 1970 to 9999 is printed as its number: the
 /// file is read whatever its bytes, and the calendar's arithmetic holds
 /// only within its years (`failure_record_fuzz.zig` found it).
-fn time_write(out: anytype, time_ms: i64) !void {
+pub fn time_write(out: anytype, time_ms: i64) !void {
     const year_10000_ms: i64 = 253_402_300_800_000;
     if (time_ms < 0 or time_ms >= year_10000_ms) return out.print("({d} ms)", .{time_ms});
     const ms: u64 = @intCast(time_ms);
@@ -597,7 +986,7 @@ test "failures command: a reference is found by its prefix, and only when it nam
     var output = std.ArrayList(u8).init(testing.allocator);
     defer output.deinit();
 
-    try show(output.writer(), &header, test_names, null);
+    try show(testing.allocator, output.writer(), &header, test_names, null);
     try expect_has(output.items, "cause             sidecar_failed");
     try expect_has(output.items, "operation         .create_thing(7)");
     try expect_has(output.items, "[handle] .create_thing: boom");
@@ -723,4 +1112,99 @@ test "failures command: call records are listed with --calls, and shown by their
     }
     _ = try raw_pick(testing.allocator, source, 4, 0xbbbb, null, &header);
     try testing.expectEqual(@as(u128, 0xbbbb), header.reference);
+}
+
+/// A handle's answer frame, as `answer.ts` (`handleAnswerEncode`)
+/// builds one: a status, no session, one write of two parameters, no
+/// dispatch, and a page.
+fn test_handle_answer(buffer: []u8, status: []const u8, page: []const u8) []const u8 {
+    var stream = std.io.fixedBufferStream(buffer);
+    const writer = stream.writer();
+    writer.writeByte(@intFromEnum(protocol.CallTag.result)) catch unreachable;
+    writer.writeInt(u64, 9, .big) catch unreachable;
+    writer.writeByte(@intFromEnum(protocol.ResultFlag.success)) catch unreachable;
+    writer.writeInt(u16, @intCast(status.len), .big) catch unreachable;
+    writer.writeAll(status) catch unreachable;
+    writer.writeByte(@intFromEnum(protocol.SessionByte.none)) catch unreachable;
+    writer.writeByte(1) catch unreachable;
+    const sql = "INSERT INTO things (id, n) VALUES (?1, ?2)";
+    writer.writeInt(u16, sql.len, .big) catch unreachable;
+    writer.writeAll(sql) catch unreachable;
+    writer.writeByte(2) catch unreachable;
+    writer.writeByte(@intFromEnum(protocol.TypeTag.text)) catch unreachable;
+    writer.writeInt(u16, 4, .big) catch unreachable;
+    writer.writeAll("pear") catch unreachable;
+    writer.writeByte(@intFromEnum(protocol.TypeTag.integer)) catch unreachable;
+    writer.writeInt(i64, -3, .little) catch unreachable;
+    writer.writeByte(0) catch unreachable;
+    writer.writeAll(page) catch unreachable;
+    return stream.getWritten();
+}
+
+test "failures command: an answer is decoded, and two are compared by what they say" {
+    var arena_instance = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+    var recorded_buffer: [256]u8 = undefined;
+    var now_buffer: [256]u8 = undefined;
+    const recorded_bytes = test_handle_answer(&recorded_buffer, "ok", "<p>a</p>\n<p>seen=1</p>");
+    const recorded = try answer_decode(arena, "handle_render", recorded_bytes);
+    var output = std.ArrayList(u8).init(testing.allocator);
+    defer output.deinit();
+
+    for (recorded.fields) |field| try output.writer().print("{s}={s}\n", .{
+        field.label,
+        field.value,
+    });
+    try expect_has(output.items, "flag=success\n");
+    try expect_has(output.items, "status=\"ok\"\n");
+    try expect_has(output.items, "session=none\n");
+    try expect_has(output.items, "write 1=\"INSERT INTO things (id, n) VALUES (?1, ?2)\" " ++
+        "(\"pear\", -3)\n");
+    try expect_has(output.items, "dispatches=0\n");
+    try expect_has(output.items, "page=22 bytes\n");
+
+    // The same answer: nothing differs.
+    output.clearRetainingCapacity();
+    try testing.expectEqual(@as(u32, 0), try answers_compare(
+        output.writer(),
+        &recorded,
+        &recorded,
+    ));
+    try testing.expectEqualStrings("", output.items);
+
+    // Another status and another page of the same size: both said, the
+    // page by its first line that differs.
+    const now = try answer_decode(
+        arena,
+        "handle_render",
+        test_handle_answer(&now_buffer, "sold_out", "<p>a</p>\n<p>seen=2</p>"),
+    );
+    try testing.expectEqual(@as(u32, 2), try answers_compare(output.writer(), &recorded, &now));
+    try expect_has(
+        output.items,
+        "  status\n    recorded      \"ok\"\n    now           \"sold_out\"\n",
+    );
+    try expect_has(output.items, "  page differs from line 2, column 9\n");
+    try expect_has(
+        output.items,
+        "    recorded      <p>seen=1</p>\n    now           <p>seen=2</p>\n",
+    );
+
+    // A failure where an answer was: the flag and what each held.
+    output.clearRetainingCapacity();
+    var failure_buffer: [64]u8 = undefined;
+    const failure_len = protocol.build_result(&failure_buffer, 9, .failure, "[handle] .x: boom").?;
+    const failed = try answer_decode(arena, "handle_render", failure_buffer[0..failure_len]);
+    _ = try answers_compare(output.writer(), &recorded, &failed);
+    try expect_has(output.items, "  flag\n    recorded      success\n    now           failure\n");
+    try expect_has(
+        output.items,
+        "  text\n    recorded      (none)\n    now           \"[handle] .x: boom\"\n",
+    );
+
+    // Cut short: said, not trusted.
+    const cut = try answer_decode(arena, "handle_render", recorded_bytes[0..20]);
+    try testing.expectEqualStrings("cut short", cut.fields[cut.fields.len - 1].label);
 }

@@ -1312,6 +1312,7 @@ fn build_adapter_tests(
         "packages/ts/test/serde_params_test.ts",
         "packages/ts/test/round_trip_test.ts",
         "packages/ts/test/fuzz_test.ts",
+        "packages/ts/test/replay_test.ts",
     }) |test_file| {
         const cmd = b.addSystemCommand(&.{ "npx", "-y", "tsx", test_file });
         steps.test_adapter.dependOn(&cmd.step);

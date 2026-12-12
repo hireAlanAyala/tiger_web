@@ -252,20 +252,114 @@ successes recorded too, not only failures.
   `--raw` writes one record's frames: the reference's one, or, when it
   has several, the one `--call=<n>` names (it refuses to guess).
 
-## What replay will and will not be
+## Replay (built 2026-12-12)
 
-Replay is not built. When it is, it reproduces route, prefetch, handle
-and render when they depend only on what they were given: the CALL
-holds all of it. A module-level variable, a read of the environment, or
-a helper the build's check does not read breaks it without a word. A
-record run against newer code is a regression test, not a
-reproduction. Zig handlers are given no frame, so they have no replay.
+`tiger-web replay [--call=<n>] <db or record file> [<reference>]` gives
+a record's CALLs to the project's handlers as they are now, shows what
+they print, and compares each answer with the recorded one, byte for
+byte. A debugging tool first (the owner's notes: find the input, add a
+log line or a breakpoint, run it again); a determinism check second.
+The guide (`docs/guide/failures.md`, "Replay") says what it is and is
+not as a user reads it.
+
+- **It reproduces** route, prefetch, handle and render when they depend
+  only on what they were given: the CALL holds all of it, the rows
+  included, so replay opens no database. A module-level variable, the
+  environment or a file a handler reads makes it differ; the clock,
+  randomness, the outside and timers are refused in replay as live,
+  by the same guard (`ambient.ts`). A record run against newer code is
+  a regression check, not a reproduction. The verdict of a difference
+  says both reasons: replay cannot tell them apart (below, the
+  fingerprint).
+- **One dispatch, two callers.** The function that turns a CALL into a
+  RESULT (`sidecarDispatch` in `packages/ts/src/dispatch.ts`) was moved
+  out of `sidecar.ts`; the live sidecar gives it the frames shared
+  memory holds, replay those the record holds. So replay runs the path
+  that answered, not a model of it. A failure's text and stack go to a
+  report function: the live sidecar logs a line, replay prints the
+  whole stack.
+- **Where it lives.** A command of the project's server
+  (`src/replay_command.zig`), and a small entry of the SDK
+  (`packages/ts/src/bin/tigerweb-replay.ts`, `replay.ts`). The server
+  already reads the record (`failures`), decodes the CALL, knows the
+  project's registry and which operations are native, and is what the
+  CLI passes `failures` to; replay reuses all of it, and the answers'
+  decoding and comparison are written once, in Zig, where `failures`
+  uses them too (it now shows an answer decoded). The SDK's part only
+  loads the handlers and answers frames. The other shapes cost more:
+  replay in TypeScript alone would read the record's format a second
+  time, in a second language, with its checksum; replay through a
+  running server would need shared memory, a slot and a sidecar, and
+  could not run beside `dev`.
+- **How the record reaches node.** Two pipes. The server starts the
+  handlers' command (`--handlers`, run by `sh -c` from the current
+  directory; the CLI gives the TypeScript SDK's) with the CALLs on its
+  standard input and the answers on a descriptor of their own, named by
+  `TIGER_WEB_REPLAY_FD`, each frame `[len: u32 LE][frame]`, a READY
+  first. Its standard output and error are the terminal's, so what a
+  handler prints appears between replay's own lines, and a debugger's
+  prompt is not swallowed. No shared memory, no socket, no file:
+  pipes are what a parent and its child already have. The process is
+  started by `node`, not `npx`, so `NODE_OPTIONS=--inspect-brk` reaches
+  it and nothing else; nothing bounds how long a handler takes, as a
+  debugger may hold it.
+- **What is checked before anything runs**, each refused with its
+  reason and exit code 2: no record of the reference (or of
+  `--call`); a worker's run (never replayed); a record of another
+  protocol version or registry checksum; an operation whose handler
+  is native Zig (it sends no CALL); a record without frames (inputs not
+  kept, or no CALL sent); frames that do not match their checksum; a
+  CALL no sidecar answers. The READY is then checked: the handlers'
+  protocol version, and the registry they were loaded with, which must
+  be the record's (a project edited and not built again).
+- **The verdict.** `same` for an identical answer; for a record of a
+  failure, whether it fails again with the same text, or answers as it
+  did with the failure in the server after it (a write SQLite refused:
+  replay runs no SQL). On a difference the two answers are decoded and
+  compared by part: status, session, each write (its SQL and
+  parameters), each dispatch, the page from its first differing line
+  and column, or the byte where they differ when no decoded part does.
+  A record of a CALL that failed holds no answer: what the handlers
+  answer now is shown, and the exit is 1.
+- **Exit code.** 0 when every CALL gave its recorded answer, 1 when one
+  did not or had none to compare with, 2 when refused or the handlers'
+  process could not answer. Tests and scripts rely on it.
+- **Export.** `tiger-web failures --export=<file> <db> <reference>`
+  copies the reference's records (or `--call`'s one) to a new file in
+  the record's own format: a file header and a slot per record, each
+  copied verbatim with its checksums but for its sequence, which is
+  renumbered so no two land in one slot. `replay` and `failures` read
+  it as the database's file, and a file of one reference needs no
+  reference given. No new format: what the refusals need (protocol
+  version, registry, operation, call number, kind) and a checksum are
+  the slot header's already, and the record's fuzzer and readers cover
+  it; a round-trip unit test covers the copy. The file is sparse: 520
+  KiB logical, a few KiB of disk. `--raw` stays what it was, one
+  trip's bare bytes for a tool of one's own: nothing to check them by,
+  nothing to say what they were recorded with, so replay does not read
+  it.
+- **Tests.** `packages/ts/test/replay_test.ts` (the shared dispatch
+  gives the same bytes from either caller; a module counter differs; a
+  throw's stack; the bin over its pipes) and the end-to-end test in
+  `src/project_tests.zig` ("a recorded call is replayed, compared, and
+  applies nothing"): a success, a dispatch, both trips of a two-trip
+  request, a throw with its stack, a module counter replayed as
+  `different` with its page decoded (it fails when the comparison is
+  skipped: checked by planting that), the refusals a project can make
+  (unknown reference, absent call, a worker's run, a damaged export,
+  a registry changed by a new operation), an export replayed, and the
+  database, its log and the worker's runs unchanged. Native Zig and
+  protocol refusals are unit tests of `replay_command.zig`: no
+  TypeScript project has a Zig handler, and no server records another
+  protocol.
 
 ## Reading it: `tiger-web failures`
 
 `tiger-web failures <db> [<reference>] [--raw]` lists the records newest
 first, or shows one in full by its reference or a prefix of at least 8
-of its digits, with the CALL decoded. `--raw` writes the frames' bytes.
+of its digits, with the CALL and its answer decoded. `--raw` writes the
+frames' bytes; `--export` copies the records to a file of their own
+(above, "Replay").
 It only reads, so it runs beside a server, and on a file moved aside
 (read with as many slots as its size holds when its header does not
 check). It needs no project: an operation is its wire value, with its
@@ -286,8 +380,34 @@ returned exactly, and the newest undamaged record is found.
   the log's format is the logger's, apart from this.
 - **Requests counted per operation and outcome.** Separate from the
   record; the tracer counts records written, dropped and unwritten.
-- **Replay** (`tiger-web replay <reference>`). The record is shaped for
-  it.
+- **A fingerprint of the handlers' code in the record**, so that a
+  `different` verdict could say which of its two reasons holds. Cheap
+  for a built server and no wire change: the scanner hashes every
+  handler file it reads into `project.generated.zig`, the server
+  writes it into the slot header (format version 3), and replay
+  compares it with the hash of the files now. Wrong under `dev`,
+  where replay is used most: `dev` reloads an edited handler without
+  compiling the server again, so the server's hash goes stale. Exact
+  there only if the sidecar hashes what it loaded and says so in its
+  READY, a wire change in both languages. Deferred: the developer
+  knows whether they edited, and the verdict names both reasons.
+- **Replaying one phase, or with edited inputs** (the owner's "cli
+  repl", developer-primitives phase 3). Replay gives a whole CALL, as
+  the server does; a phase alone needs an entry per phase and inputs
+  the server never built, a second dispatch beside the one shared.
+  Starts as that phase item, on the same dispatch.
+- **Replaying a sequence by seed** (the simulator, phase 4). One
+  record is one call; a sequence needs the application's handlers
+  under the framework's simulation, which is its own design.
+- **The request's raw HTTP bytes.** The record holds the CALL, what
+  the handlers were given; the HTTP layer is the framework's and
+  tested by its own fuzzers. Keeping the bytes is a second copy of up
+  to the receive buffer per record, and replaying them needs a
+  server. Starts if a bug is found that the CALL does not show.
+- **A duration in the record.** Replay's timing is not the server's
+  (another process, cold JIT, a debugger), and the record's is wanted
+  for counts and slowness, which are deferred above with the per
+  operation counts. A slot header field when they start.
 - **A worker run's frames.** The run's CALL and RESULT are in the
   workers' shared memory, not a slot's; keeping them is a copy of up to
   two frames per failed run. Starts with replay of workers, which is
@@ -299,8 +419,8 @@ returned exactly, and the newest undamaged record is found.
   only where production keeps inputs. Starts when someone turns that
   on.
 - **A hash of the finished record beside the reference**: the reference
-  finds the record. Starts with replay, if a record must be named apart
-  from its request.
+  finds the record, and replay and an export name it so. Starts if a
+  record must be named apart from its request.
 - **Keeping the first failures of a storm** apart from the ring. Starts
   if a storm is seen to overwrite its own cause.
 - **Refusing module-level state in a handler at build**: the largest

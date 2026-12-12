@@ -6,6 +6,7 @@
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
+import { registryFrom } from "../dispatch.ts";
 import { ambientInstall } from "../ambient.ts";
 
 const shmName = process.argv[2];
@@ -26,16 +27,7 @@ ambientInstall();
 
 try {
   const gen = await import(genPath);
-  createSidecar(shmName, sockPath, {
-    modules: gen.modules,
-    routeTable: gen.routeTable,
-    prefetchKeyMap: gen.prefetchKeyMap,
-    prefetchParams: gen.prefetchParams,
-    OperationValues: gen.OperationValues,
-    workerFunctions: gen.workerFunctions,
-    crons: gen.crons,
-    bodyMax: gen.bodyMax,
-  });
+  createSidecar(shmName, sockPath, registryFrom(gen));
 } catch (e: any) {
   if (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND") {
     console.error(`error: ${genPath} not found — run 'tiger-web build' first`);

@@ -1,0 +1,816 @@
+// What the sidecar answers a CALL with: the one path from a CALL's
+// bytes to its RESULT's, through the project's route, prefetch, handle
+// and render.
+//
+// The live sidecar (sidecar.ts) gives it the CALLs it reads from shared
+// memory; replay (replay.ts) gives it a recorded CALL read from a pipe.
+// Neither has a second way to run a handler: what replay runs is what
+// the server's requests ran. It holds no transport, no database and no
+// worker: a handle's writes and dispatches are data in the answer, and
+// nothing here applies or runs them.
+//
+// 1-RT: the server routes and runs the prefetch's queries itself and
+// sends one handle_render CALL; handle and render run here. 2-RT: the
+// server sends a route_prefetch CALL, the answer declares the queries,
+// the server runs them and sends a handle_render CALL.
+
+import {
+  methodNames, routedBodyJson, routedId, runRoute,
+  type RequestContext, type RouteEntry, type RouteOutcome,
+  prefetchParamsMatch, type PrefetchQuerySpec,
+} from "./route_request.ts";
+import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.ts";
+import {
+  isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
+} from "./synchronous.ts";
+import {
+  handleAnswerEncode, operationContextRead, prefetchedRead, routeAnswerEncode, routeBodyCheck,
+  route_body_max, sessionRead, writeRecord,
+  type SessionAnswer, type Write,
+} from "./answer.ts";
+import { HandlerRandom } from "./random.ts";
+import {
+  ResultFlag, failure_text_max, frame_max, body_max_default, operation_context_size,
+} from "./protocol_generated.ts";
+import { DispatchScope, runHandle } from "./worker.ts";
+import { ambientInstall, phaseRun } from "./ambient.ts";
+
+/** Registry of generated handler modules — injected by the bin entry point. */
+export interface SidecarRegistry {
+  modules: Record<string, any>;
+  routeTable: Array<{ method: string; pattern: string; operation: string; query_params: string[] }>;
+  prefetchKeyMap: Record<string, Array<{ key: string; mode: "query" | "queryAll" }>>;
+  /** Per operation, the queries the server runs itself (one round trip). */
+  prefetchParams: Record<string, PrefetchQuerySpec[]>;
+  OperationValues: Record<string, number>;
+  workerFunctions?: Record<string, { fn: (...args: any[]) => Promise<any>; returns: string }>;
+  /** The project's body limit, `body_max` in `.tigerweb` (codegen.ts
+   *  writes it when it is set): the most bytes of JSON a `route` may
+   *  return. Absent: the framework's default, `body_max_default`. */
+  bodyMax?: number;
+  /** The crons, by operation: each one's interval in milliseconds
+   *  (codegen.ts). The server runs them on its schedule; a cron's CALL
+   *  is a handle_render with no route, and nothing is rendered for it. */
+  crons?: Record<string, number>;
+}
+
+/** Refuse a cron module that is not a prefetch and a handle, or that a
+ *  route names: the build's checks, for modules from any other road. */
+export function cronModulesCheck(
+  crons: Record<string, number>,
+  modules: Record<string, any>,
+  routeTable: Array<{ operation: string }>,
+): void {
+  for (const operation of Object.keys(crons)) {
+    const mod = modules[operation];
+    for (const phase of ["prefetch", "handle"]) {
+      if (typeof mod?.[phase] !== "function") {
+        throw new Error(
+          `${operation}: a cron has a prefetch and a handle, and this one has no ${phase}`);
+      }
+    }
+    for (const phase of ["route", "render"]) {
+      if (mod[phase] !== undefined) {
+        throw new Error(
+          `${operation}: a cron cannot have a ${phase}. A cron has no request and no page`);
+      }
+    }
+    if (routeTable.some(entry => entry.operation === operation)) {
+      throw new Error(`${operation}: a route names it, and a cron has no request`);
+    }
+  }
+}
+
+/** Refuse a worker module that has no handle, or that has a route, a
+ *  prefetch or a render: the build's checks, for modules from any other
+ *  road. A worker's handle completes it, given its result; no request
+ *  runs it, and no browser is answered: a page that shows what the
+ *  worker did updates because the completion's writes committed. */
+export function workerModulesCheck(
+  workers: Record<string, unknown>,
+  modules: Record<string, any>,
+): void {
+  for (const operation of Object.keys(workers)) {
+    const mod = modules[operation];
+    if (typeof mod?.handle !== "function") {
+      throw new Error(`${operation}: a worker's handle commits what the worker returned, ` +
+        "and this one has no handle");
+    }
+    for (const phase of ["route", "prefetch", "render"]) {
+      if (mod[phase] === undefined) continue;
+      const why = phase === "render"
+        ? "Its completion has no browser to answer: pages update because its writes committed"
+        : "Its handle completes the worker, given its result, and no request runs it";
+      throw new Error(`${operation}: a worker cannot have a ${phase}. ${why}`);
+    }
+  }
+}
+
+/** Refuse a route that names a worker: a worker's handle completes the
+ *  worker, given its result, and no request runs it. The build refuses
+ *  a [route] on a worker; this is its check for a route table from any
+ *  other road. The server refuses a route result that names one as a
+ *  protocol violation (`parse_route_result`, sidecar_answer.zig). */
+export function workerRoutesCheck(
+  workers: Record<string, unknown>,
+  routeTable: Array<{ operation: string }>,
+): void {
+  for (const entry of routeTable) {
+    if (Object.hasOwn(workers, entry.operation)) {
+      throw new Error(`${entry.operation}: a route names it, and a worker's handle runs ` +
+        "only when its worker has ended, never for a request");
+    }
+  }
+}
+
+/** The registry from the module `tiger-web build` generates
+ *  (`tigerweb/handlers.generated.ts`): what both entry points load, the
+ *  live sidecar's and replay's. */
+export function registryFrom(generated: any): SidecarRegistry {
+  return {
+    modules: generated.modules,
+    routeTable: generated.routeTable,
+    prefetchKeyMap: generated.prefetchKeyMap,
+    prefetchParams: generated.prefetchParams,
+    OperationValues: generated.OperationValues,
+    workerFunctions: generated.workerFunctions,
+    crons: generated.crons,
+    bodyMax: generated.bodyMax,
+  };
+}
+
+/** The functions a CALL names, by the index the native poll gives
+ *  them (`func_name_index`, native/shm.c): the three a sidecar answers. */
+export const callFunctions: Record<string, number> = {
+  handle_render: 4,
+  route_prefetch: 5,
+  worker_completion: 6,
+};
+
+/** Answer one CALL: its function's index, its request id and its args
+ *  (the operation's context first). The RESULT frame, in a buffer the
+ *  next call writes over: copy it or send it before the next. */
+export type AnswerCall = (funcIndex: number, requestId: bigint, args: Uint8Array) => Uint8Array;
+
+/** Told why a CALL could not be answered, before the failure is sent:
+ *  the reason as the RESULT carries it (cut to `failure_text_max`), and
+ *  what was thrown, when something was. The live sidecar prints the
+ *  reason; replay prints the whole stack. */
+export type FailureReport = (reason: string, error: unknown) => void;
+
+/** The checks a sidecar makes at load, then the function that answers
+ *  its CALLs. Throws, before any CALL, on handlers the build would have
+ *  refused. */
+export function sidecarDispatch(registry: SidecarRegistry, report: FailureReport): AnswerCall {
+
+const { modules, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
+
+// Every phase is called with the machine's clock, randomness, the
+// outside and waiting withheld (ambient.ts). The bin installs the
+// wrappers before it loads the handler modules; this covers a sidecar
+// handed its handlers by any other road. A second install does nothing.
+ambientInstall();
+
+// The most bytes of JSON a `route` may return: what the server holds
+// of a route body (`App.body_max`), checked where `route` returned it.
+const bodyMax = registry.bodyMax ?? body_max_default;
+if (!Number.isInteger(bodyMax) || bodyMax < 1 || bodyMax > route_body_max) {
+  throw new Error(`bodyMax ${bodyMax}: it is a number of bytes from 1 to ${route_body_max}`);
+}
+
+// route, prefetch, handle and render are synchronous (synchronous.ts).
+// The build refuses an `async` one; a sidecar handed handlers by any
+// other road refuses it here, before it serves a request.
+const asyncRefusals: Record<(typeof synchronousPhases)[number], string> = {
+  route: "It reads the request and returns the id and body at once.",
+  prefetch: "It declares what to read and returns it by name " +
+    "(`return { order: db.query(...) }`); the server reads it.",
+  handle: "Its writes and status are taken when it returns: what it does after an " +
+    "`await` is lost. Work that waits belongs in a worker.",
+  render: "The page is what it returns, when it returns.",
+};
+for (const [operation, mod] of Object.entries(modules)) {
+  for (const phase of synchronousPhases) {
+    if (isAsyncFunction(mod?.[phase])) {
+      throw new Error(`${operation}: ${phase} must not be async. ${asyncRefusals[phase]}`);
+    }
+  }
+}
+
+// A cron is a prefetch and a handle, and a worker's operation a worker
+// and a handle: the server runs neither for a request, so there is
+// nothing to route and nobody to render for. The build refuses any
+// other shape; a sidecar handed modules by another road refuses it
+// here, before it serves a request.
+const crons: Record<string, number> = registry.crons ?? {};
+cronModulesCheck(crons, modules, routeTable);
+workerModulesCheck(registry.workerFunctions ?? {}, modules);
+workerRoutesCheck(registry.workerFunctions ?? {}, routeTable);
+
+const _decoder = new TextDecoder();
+const _encoder = new TextEncoder();
+
+// Every answer is built in a buffer of this size: a slot's, as the
+// server sets up the region (sidecar.ts checks it when it opens one).
+const FRAME_MAX = frame_max;
+
+// Pre-computed hex lookup — avoids toString(16) + padStart per byte.
+const _hexTable: string[] = new Array(256);
+for (let i = 0; i < 256; i++) _hexTable[i] = i.toString(16).padStart(2, "0");
+
+// Pre-allocated objects for handle_render hot path — reduces GC pressure.
+// The writes of the handle that is running. Both ways of writing check
+// the limits at the call (answer.ts, writeRecord).
+const _writes: Write[] = [];
+function ctxWrite(decl: [string, ...unknown[]]): void {
+  writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
+}
+function dbExecute(sql: string, ...params: unknown[]): void {
+  writeRecord(_writes, "db.execute", dbExecute, sql, params);
+}
+const _emptyRows: any[] = [];
+const _emptyParams: Record<string, string> = {};
+// The operation's randomness, every phase's `random`: one object, given
+// each CALL's seed before any phase runs (random.ts).
+const _random = new HandlerRandom();
+const _handleCtx: any = {
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, body: {},
+  params: _emptyParams,
+  rows: _emptyRows, prefetched: {},
+  write: ctxWrite,
+};
+const _writeDb = { execute: dbExecute };
+
+// The context of a handler that completes a worker. Its own object: a
+// request's context has no `outcome`, and a completion's always has
+// one. Its `body` is a getter: only a worker that returned has one, and
+// a handler that reads it after any other outcome throws, so the
+// completion fails with nothing written, rather than writing an empty
+// value. Enumerable, so a spread or `JSON.stringify` of the context
+// reads it too.
+const _completionCtx: any = {
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, params: _emptyParams,
+  rows: _emptyRows, prefetched: {}, outcome: "returned",
+  write: ctxWrite,
+};
+let _completionBody: unknown = {};
+Object.defineProperty(_completionCtx, "body", {
+  enumerable: true,
+  get(): unknown {
+    const outcome = _completionCtx.outcome;
+    if (outcome !== "returned") {
+      throw new Error(
+        `ctx.body of .${_completionCtx.operation} read when ctx.outcome is "${outcome}": ` +
+        `a worker has a body only when it returned (ctx.outcome === "returned")`,
+      );
+    }
+    return _completionBody;
+  },
+});
+
+const _renderCtx: any = {
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", body: {},
+  params: _emptyParams,
+  rows: _emptyRows, prefetched: {},
+};
+
+// Reverse map: operation int value → operation name.
+const reverseOpMap: Record<number, string> = {};
+for (const [name, val] of Object.entries(OperationValues)) {
+  reverseOpMap[val as number] = name;
+}
+
+
+// Each CALL is of an operation, and its args begin with the operation's
+// context (answer.ts, operationContextRead): the `now`, `visitor`,
+// `user` and `random` (from its seed) every phase of that operation is
+// given. The rest of the args follow it.
+// funcIndex: 4=handle_render (1-RT), 5=route_prefetch (2-RT first half),
+// 6=worker_completion (a worker's outcome, for the handler that completes it)
+function answerCall(funcIndex: number, requestId: bigint, args: Uint8Array): Uint8Array {
+  try {
+    if (funcIndex < 4 || funcIndex > 6) {
+      return failureResult(requestId, `unknown function index ${funcIndex}`, null);
+    }
+    const read = operationContextRead(args);
+    _random.seedSet(read.seed);
+    const context: RequestContext = {
+      now: read.now, visitor: read.visitor, user: read.user, random: _random,
+    };
+    const rest = args.subarray(operation_context_size);
+    switch (funcIndex) {
+      case 4: return dispatchHandleRender(requestId, context, rest);
+      case 5: return dispatchRoutePrefetch(requestId, context, rest);
+      case 6: return dispatchWorkerCompletion(requestId, context, rest);
+      default: throw new Error(`unreachable: function index ${funcIndex}`);
+    }
+  } catch (e: any) {
+    // Where it was thrown, for whoever reads the server's log: the
+    // first line of the stack that is the project's.
+    const at = String(e?.stack || "").split("\n")[1]?.trim() || "";
+    return failureResult(requestId, `${e?.message ?? e}${at ? ` (${at})` : ""}`, e);
+  }
+}
+
+// --- Result builder ---
+
+// Why a CALL could not be answered. The reason goes to the server with
+// the failure, cut to what a RESULT carries of it: the server's log is
+// where it is read, and the client is told only that the request
+// failed. It is told to `report` too, for someone watching this
+// process, with what was thrown when something was.
+function failureResult(requestId: bigint, reason: string, error: unknown = null): Uint8Array {
+  report(reason, error);
+  const text = _encoder.encode(reason);
+  return buildResult(requestId, FLAG_FAILURE, text.subarray(0, failure_text_max));
+}
+
+// Pre-allocated response buffer — reused across calls (single-threaded).
+// Layout: [tag:1][request_id:8 BE][flag:1][payload...]
+const _resultBuf = new Uint8Array(FRAME_MAX);
+const _resultDv = new DataView(_resultBuf.buffer);
+
+// Pre-allocated 2-RT route_prefetch payload buffer — reused across calls.
+// `dispatchRoutePrefetch` writes the route+queries+keys payload into this
+// buffer, then calls `buildResult` which copies it into `_resultBuf` at
+// offset 10 and returns a slice. Earlier shape allocated `new Uint8Array(
+// FRAME_MAX)` on EVERY 2-RT request — a 256KB heap allocation per call,
+// the largest single per-request cost in the TS sidecar. Reusing matches
+// the 1-RT path's discipline (`_resultBuf` line above).
+const _routePayloadBuf = new Uint8Array(FRAME_MAX - 10);
+const _routePayloadDv = new DataView(_routePayloadBuf.buffer);
+
+// RESULT flags, generated from protocol.zig's ResultFlag.
+const FLAG_SUCCESS = ResultFlag.success;
+const FLAG_FAILURE = ResultFlag.failure;
+// No handler's `route` accepted the request: it is not one the app
+// accepts. The server answers it as it answers an unknown URL.
+const FLAG_ROUTE_DECLINED = ResultFlag.route_declined;
+// Answer to a handle_render CALL that carried the request: the named
+// operation's `route` declined and another's accepted. The data is
+// that operation's route_prefetch result.
+const FLAG_REROUTED = ResultFlag.rerouted;
+
+// Routes by operation, for a handle_render CALL that carries the
+// request: the server matched the pattern and named the operation, and
+// only that operation's routes are run.
+const routesByOperation: Record<string, RouteEntry[]> = {};
+for (const entry of routeTable) {
+  (routesByOperation[entry.operation] ||= []).push(entry);
+}
+
+function buildResult(requestId: bigint, flag: number, data: Uint8Array): Uint8Array {
+  _resultBuf[0] = 0x11; // RESULT tag
+  _resultDv.setBigUint64(1, requestId, false);
+  _resultBuf[9] = flag;
+  if (data.length > 0) _resultBuf.set(data, 10);
+  return _resultBuf.subarray(0, 10 + data.length);
+}
+
+// --- Route+Prefetch (2-RT, first half) ---
+// Runs route() + prefetch() in one call. Returns route result +
+// all SQL declarations. The server executes the SQL and sends
+// rows back in the handle_render CALL (second half).
+
+function dispatchRoutePrefetch(
+  requestId: bigint, context: RequestContext, args: Uint8Array,
+): Uint8Array {
+  // A request: it has a visitor (answer.ts, operationContextRead).
+  if (context.visitor === null) return failureResult(requestId, "route_prefetch: no visitor");
+  // After the context: [method:1][path_len:2 BE][path][body_len:2 BE][body]
+  const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
+  let pos = 0;
+  const method = args[pos]; pos += 1;
+  const pathLen = dv.getUint16(pos, false); pos += 2;
+  const path = _decoder.decode(args.subarray(pos, pos + pathLen)); pos += pathLen;
+  const bodyLen = dv.getUint16(pos, false); pos += 2;
+  const body = _decoder.decode(args.subarray(pos, pos + bodyLen));
+
+  const methodStr = methodNames[method];
+  if (!methodStr) return failureResult(requestId, `route_prefetch: unknown method ${method}`);
+  return routePrefetch(requestId, context, methodStr, path, body, "", FLAG_SUCCESS);
+}
+
+// Try every route in the table on a request; for the first whose
+// `route` accepts, run its prefetch and answer with the route result
+// under `acceptedFlag`. `skipOperation` names an operation whose routes
+// the caller already ran (and which declined), or is "".
+function routePrefetch(
+  requestId: bigint, context: RequestContext, methodStr: string, path: string, body: string,
+  skipOperation: string, acceptedFlag: number,
+): Uint8Array {
+  // --- Route phase ---
+  let routeResult: RouteOutcome | null = null;
+  let matchedOp = "";
+  for (const entry of routeTable) {
+    if (entry.operation === skipOperation) continue;
+    const routeFn = modules[entry.operation]?.route;
+    if (!routeFn) continue;
+    routeResult = runRoute(entry, routeFn, methodStr, path, body, context);
+    if (routeResult) { matchedOp = entry.operation; break; }
+  }
+
+  if (!routeResult) return buildResult(requestId, FLAG_ROUTE_DECLINED, new Uint8Array(0));
+  return prefetchResult(requestId, context, matchedOp, routeResult, body, acceptedFlag);
+}
+
+// Answer with a route result: the operation whose `route` accepted, the
+// id and body it returned, and the queries its `prefetch` declares for
+// them. The server runs the queries and sends the rows in a second CALL.
+function prefetchResult(
+  requestId: bigint, context: RequestContext, matchedOp: string, routeResult: RouteOutcome,
+  body: string, acceptedFlag: number,
+): Uint8Array {
+  // What `prefetch` declares for this id and body. A prefetch that
+  // breaks its contract throws, and the request fails with the reason
+  // in this process's log.
+  const mod = modules[matchedOp];
+  const idHex = routedId(routeResult);
+  const bodyJsonText = routedBodyJson(routeResult, body);
+  const msg = {
+    operation: matchedOp,
+    id: idHex,
+    body: JSON.parse(bodyJsonText),
+    ...(routeResult.params || {}),
+    // The operation's, whatever `route` returned: the server runs the
+    // queries declared here with them, and gives `handle` the same.
+    now: context.now,
+    visitor: context.visitor,
+    user: context.user,
+    random: context.random,
+  };
+  let captured: PrefetchCapture = { queries: [], keys: [] };
+  if (mod?.prefetch) {
+    try {
+      captured = capturePrefetch(mod.prefetch, msg, prefetchKeyMap[matchedOp] || []);
+    } catch (e: any) {
+      throw phaseError("prefetch", matchedOp, e);
+    }
+  }
+
+  // Reuse the module-level payload buffer instead of allocating
+  // `new Uint8Array(FRAME_MAX)` per request. See `_routePayloadBuf`
+  // declaration for rationale (the largest single per-request cost
+  // in the TS sidecar before this change).
+  const length = routeAnswerEncode(
+    _routePayloadBuf, _routePayloadDv, matchedOp, (OperationValues as any)[matchedOp], idHex,
+    _encoder.encode(bodyJsonText), bodyMax, captured.queries, captured.keys,
+  );
+  return buildResult(requestId, acceptedFlag, _routePayloadBuf.subarray(0, length));
+}
+
+// --- Combined Handle+Render (1-RT) ---
+
+// Scratch for the parameters `route`'s result calls for. The server
+// sends at most this many bytes of its own (handle_render_params_max).
+const _paramsScratch = new Uint8Array(1024);
+
+// Once per operation: the fallback is correct, but it costs a round
+// trip on every request, and the developer should know why.
+const _prefetchRefused = new Set<string>();
+function warnPrefetchRefused(opName: string): void {
+  if (_prefetchRefused.has(opName)) return;
+  _prefetchRefused.add(opName);
+  console.warn(
+    `[sidecar] ${opName}: route() returned an id or body the server could not ` +
+    `predict from the request, so its prefetch queries are run a second time ` +
+    `(two round trips for this operation).`,
+  );
+}
+
+// Handler timeout warning: if handle+render exceeds this, log a warning.
+// Not a hard kill (can't abort synchronous JS), but alerts the developer.
+const HANDLER_WARN_MS = 100;
+
+// Gate `performance.now()` calls behind a debug flag — two clock reads
+// per request is a syscall-class cost that always fires for a warning
+// that almost never triggers. Match the cheap-by-default discipline:
+// production stays fast; debug builds keep the warning.
+const _handlerTimingEnabled = process.env.TIGER_HANDLER_TIMING === "1";
+
+// Per-stage budget profiling — env-gated. Aggregates per-stage timing
+// across requests and dumps a breakdown periodically. Off by default
+// because each stage marker is a `performance.now()` syscall.
+const _budgetProfileEnabled = process.env.TIGER_BUDGET_PROFILE === "1";
+const _budgetSampleEvery = 10000; // dump every N requests
+const _budget = {
+  count: 0,
+  parseCallNs: 0,
+  handleNs: 0,
+  renderNs: 0,
+  buildResultNs: 0,
+  totalNs: 0,
+};
+
+function _budgetReport() {
+  const n = _budget.count;
+  if (n === 0) return;
+  const us = (ns: number) => (ns / n / 1000).toFixed(2);
+  process.stderr.write(
+    `[budget] ${n} reqs avg µs:` +
+      ` parseCall=${us(_budget.parseCallNs)}` +
+      ` handle=${us(_budget.handleNs)}` +
+      ` render=${us(_budget.renderNs)}` +
+      ` buildResult=${us(_budget.buildResultNs)}` +
+      ` total=${us(_budget.totalNs)}\n`,
+  );
+}
+
+function dispatchHandleRender(
+  requestId: bigint, context: RequestContext, args: Uint8Array,
+): Uint8Array {
+  const startTime = _handlerTimingEnabled ? performance.now() : 0;
+  const t0 = _budgetProfileEnabled ? performance.now() : 0;
+  const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
+  let pos = 0;
+
+  // Parse, after the context: [operation:2 BE][id:16 LE][route_len:2 BE]
+  //   [method:1][path][params_len:2 BE][params][body_len:2 BE][body]
+  //   [row_set_count:1][row_sets...]
+  const opValue = dv.getUint16(pos, false); pos += 2;
+  const opName = reverseOpMap[opValue];
+  if (!opName) {
+    return failureResult(
+      requestId, `handle_render: unknown operation number ${opValue} (${args.length} bytes)`,
+    );
+  }
+
+  // Decode id (16 bytes LE → hex string, no dashes).
+  let id = "";
+  for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
+  pos += 16;
+
+  // Route section. Present when the server matched the pattern itself
+  // and the handler's `route` has not run: run it here, on the request
+  // it would have been given on 2-RT. Absent (route_len 0) when `route`
+  // already ran: id and body are final.
+  const routeLen = dv.getUint16(pos, false); pos += 2;
+  // A cron's run has no request: the server sends no route section.
+  const cron = Object.hasOwn(crons, opName);
+  if (cron && routeLen > 0) {
+    return failureResult(requestId, `${opName} is a cron, and the server sent it a request`);
+  }
+  // A request has a visitor; a cron's run has no browser.
+  if (cron !== (context.visitor === null)) {
+    return failureResult(
+      requestId, `${opName}: ${cron ? "a cron's run names a visitor" : "a request has no visitor"}`);
+  }
+  const routeMethod = routeLen > 0 ? methodNames[args[pos]] : undefined;
+  const routePath = routeLen > 0
+    ? _decoder.decode(args.subarray(pos + 1, pos + routeLen)) : "";
+  pos += routeLen;
+
+  // What the server gave its own prefetch queries, having run them
+  // before `route` could say what the id and body are. Empty when
+  // there is no route section.
+  const paramsLen = dv.getUint16(pos, false); pos += 2;
+  const serverParams = args.subarray(pos, pos + paramsLen);
+  pos += paramsLen;
+
+  const bodyLen = dv.getUint16(pos, false); pos += 2;
+  const bodyStr = bodyLen > 0 ? _decoder.decode(args.subarray(pos, pos + bodyLen)) : "";
+  pos += bodyLen;
+
+  let body: any = {};
+  if (routeLen > 0) {
+    if (!routeMethod) return failureResult(requestId, `${opName}: unknown method in route`);
+    let outcome: RouteOutcome | null = null;
+    const routeFn = modules[opName]?.route;
+    const entries = routesByOperation[opName];
+    if (routeFn && entries) {
+      for (const entry of entries) {
+        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr, context);
+        if (outcome) break;
+      }
+    }
+    // The server named this operation from the pattern alone. Another
+    // route may share the pattern (list and search on one URL): try the
+    // rest of the table, and tell the server which operation it is.
+    if (!outcome) {
+      return routePrefetch(
+        requestId, context, routeMethod, routePath, bodyStr, opName, FLAG_REROUTED);
+    }
+    id = routedId(outcome);
+    // The same limit as on two trips (`routeAnswerEncode`), though this
+    // body never reaches the server.
+    const bodyJsonText = routedBodyJson(outcome, bodyStr);
+    routeBodyCheck(opName, Buffer.byteLength(bodyJsonText, "utf8"), bodyMax);
+    body = JSON.parse(bodyJsonText);
+    // The rows that follow are for the server's parameters. If `route`
+    // calls for others (it took the id from the body, renamed a field)
+    // they are the wrong rows: have the server run the queries again,
+    // as declared for this id and body. Two round trips, right answer.
+    const queries = prefetchParams[opName];
+    if (!queries ||
+      !prefetchParamsMatch(queries, { id, body, ...context }, serverParams, _paramsScratch)) {
+      warnPrefetchRefused(opName);
+      return prefetchResult(requestId, context, opName, outcome, bodyStr, FLAG_REROUTED);
+    }
+  } else if (bodyLen > 0) {
+    try {
+      body = JSON.parse(bodyStr);
+    } catch (e: any) {
+      console.error(`[1rt] JSON parse fail: bodyLen=${bodyLen} str=${JSON.stringify(bodyStr.slice(0, 80))} pos=${pos} argsLen=${args.length}`);
+      throw e;
+    }
+  }
+
+  // The rows, one row set for each of the prefetch's queries. Rows that
+  // cannot be read fail the request: the handler must not run without
+  // them (answer.ts, prefetchedRead).
+  const prefetched = prefetchedRead(args, pos, opName, prefetchKeyMap[opName] || []);
+
+  const ctx = _handleCtx;
+  ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.body = body;
+  ctx.visitor = context.visitor; ctx.user = context.user;
+  ctx.prefetched = prefetched; ctx.rows = _emptyRows;
+  // A cron's run is a handle_render with no route: there is no page.
+  return handleRender(requestId, opName, ctx, !cron, startTime, t0);
+}
+
+/// `ctx.outcome` by the outcome byte of a worker_completion CALL:
+/// `WorkerOutcome` in src/framework/protocol.zig, the same names.
+const workerOutcomes = ["returned", "failed", "no_answer"] as const;
+
+/// A worker finished, failed or was given up on: run the handler that
+/// completes it. Not a request: no route, no prefetched rows, no render
+/// (`workerModulesCheck`). The answer has the layout of a handle_render
+/// RESULT, with no page: the server refuses one.
+function dispatchWorkerCompletion(
+  requestId: bigint, context: RequestContext, args: Uint8Array,
+): Uint8Array {
+  const startTime = _handlerTimingEnabled ? performance.now() : 0;
+  const t0 = _budgetProfileEnabled ? performance.now() : 0;
+  const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
+  let pos = 0;
+
+  // Parse, after the context: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
+  const opValue = dv.getUint16(pos, false); pos += 2;
+  const opName = reverseOpMap[opValue];
+  if (!opName) {
+    return failureResult(requestId, `worker completion: unknown operation number ${opValue}`);
+  }
+  let id = "";
+  for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
+  pos += 16;
+  const outcomeByte = args[pos]; pos += 1;
+  const outcome = workerOutcomes[outcomeByte];
+  if (outcome === undefined) {
+    return failureResult(requestId, `worker completion of ${opName}: unknown outcome ${outcomeByte}`);
+  }
+  const bodyLen = dv.getUint16(pos, false); pos += 2;
+  if (pos + bodyLen !== args.length) {
+    return failureResult(
+      requestId,
+      `worker completion of ${opName}: body of ${bodyLen} bytes in ${args.length} bytes of args`,
+    );
+  }
+
+  // The worker's return value, only when it returned one. Any other
+  // outcome carries no body: what went wrong is in the server's log,
+  // and a handler must not mistake an error text for a result.
+  const returned = outcome === "returned";
+  if (!returned && bodyLen !== 0) {
+    return failureResult(
+      requestId, `worker completion of ${opName}: a body of ${bodyLen} bytes with "${outcome}"`,
+    );
+  }
+  // The completion's own time: a new operation, not its dispatch's.
+  const ctx = _completionCtx;
+  // A completion has no browser (src/framework/sidecar_dispatch.zig).
+  if (context.visitor !== null) {
+    return failureResult(requestId, `worker completion of ${opName} names a visitor`);
+  }
+  ctx.operation = opName; ctx.id = id; ctx.now = context.now;
+  ctx.outcome = outcome;
+  _completionBody = returned && bodyLen > 0
+    ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
+  ctx.prefetched = {}; ctx.rows = _emptyRows;
+  return handleRender(requestId, opName, ctx, false, startTime, t0);
+}
+
+/// What a handler's function threw, named as the annotation names the
+/// function, with the stack of the original.
+function phaseError(phase: string, operation: string, e: any): Error {
+  const error = new Error(`[${phase}] .${operation}: ${e?.message ?? e}`);
+  if (e?.stack) error.stack = `${error.message}\n${String(e.stack).split("\n").slice(1).join("\n")}`;
+  return error;
+}
+
+/// Run `handle` (and `render`, for a request) and build the RESULT. A
+/// completion's and a cron's carry no page: the server refuses one.
+function handleRender(
+  requestId: bigint, opName: string, ctx: any, render: boolean,
+  startTime: number, t0: number,
+): Uint8Array {
+  const id: string = ctx.id;
+  // A request's, for its render. Not a completion's: its `body` throws
+  // when the worker did not return, and a completion has no render.
+  const body = render ? ctx.body : undefined;
+  const prefetched = ctx.prefetched;
+  const mod = modules[opName];
+  const t1 = _budgetProfileEnabled ? performance.now() : 0;
+
+  // Handle phase — reuse write array. What the handle dispatches
+  // (`worker.<name>(...)`, from the SDK) lands in a scope that is this
+  // run's alone: see worker.ts.
+  _writes.length = 0;
+  const scope = new DispatchScope(opName);
+
+  let status = "ok";
+  let session: SessionAnswer = { kind: "none" };
+  if (mod?.handle) {
+    let r: unknown;
+    try {
+      // With the clock, randomness, the outside and waiting withheld
+      // (ambient.ts), as every phase is.
+      r = phaseRun("handle", runHandle, scope, mod.handle, ctx, _writeDb);
+    } catch (e: any) {
+      throw phaseError("handle", opName, e);
+    }
+    // Not "ok": the request fails as if handle had thrown, and nothing
+    // it wrote is sent.
+    if (thenable(r)) {
+      settleIgnored(r);
+      throw phaseError("handle", opName, `handle returned a promise; ${notAsync}`);
+    }
+    if (typeof r === "string") status = r || "ok";
+    else if (r && typeof r === "object") {
+      status = (r as any).status || "ok";
+      // Only a request has a browser to sign in or out: `render` is
+      // true for a request alone.
+      session = sessionRead(opName, r as Record<string, unknown>, render);
+    }
+  }
+  const t2 = _budgetProfileEnabled ? performance.now() : 0;
+
+  // Render phase — reuse pre-allocated ctx.
+  let html = "";
+  if (render && mod?.render) {
+    const rc = _renderCtx;
+    rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
+    rc.visitor = ctx.visitor; rc.user = ctx.user;
+    rc.body = body; rc.prefetched = prefetched;
+    let page: unknown;
+    try {
+      page = phaseRun("render", mod.render, rc);
+    } catch (e: any) {
+      throw phaseError("render", opName, e);
+    }
+    if (thenable(page)) {
+      settleIgnored(page);
+      throw phaseError("render", opName, `render returned a promise; ${notAsync}`);
+    }
+    // A page is text. Anything else would be made into some: an object
+    // as "[object Object]", undefined as an empty page. Refused as a
+    // promise is: the request fails, nothing it wrote is sent.
+    if (typeof page !== "string") {
+      throw phaseError("render", opName,
+        `render returned ${page === null ? "null" : typeof page}; a render returns the page, a string`);
+    }
+    html = page;
+  }
+  const t3 = _budgetProfileEnabled ? performance.now() : 0;
+
+  // Build RESULT directly into pre-allocated buffer.
+  // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1]
+  //   [user:16, sign in only][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+  // Dispatch: [name_len:1][name][args_len:2 BE][args], args := [id:16 LE][body JSON]
+  // A page that does not fit what the writes and dispatches leave
+  // throws: the request fails, and none of its writes is applied.
+  _resultBuf[0] = 0x11;
+  _resultDv.setBigUint64(1, requestId, false);
+  _resultBuf[9] = 0x00; // success flag
+  const rpos = handleAnswerEncode(
+    _resultBuf, _resultDv, 10, opName, status, session, _writes, scope.dispatches,
+    html,
+  );
+
+  // Handler timing warning — alerts developer to slow handlers that
+  // could cause server-side timeouts and abandoned slots. Only when
+  // TIGER_HANDLER_TIMING=1; production sidecar skips both clock reads.
+  if (_handlerTimingEnabled) {
+    const elapsed = performance.now() - startTime;
+    if (elapsed > HANDLER_WARN_MS) {
+      console.warn(`[shm] slow handler: ${opName} took ${elapsed.toFixed(1)}ms (warn threshold: ${HANDLER_WARN_MS}ms)`);
+    }
+  }
+
+  if (_budgetProfileEnabled) {
+    const t4 = performance.now();
+    // Convert ms (performance.now) to ns for accumulation precision.
+    _budget.parseCallNs += (t1 - t0) * 1e6;
+    _budget.handleNs += (t2 - t1) * 1e6;
+    _budget.renderNs += (t3 - t2) * 1e6;
+    _budget.buildResultNs += (t4 - t3) * 1e6;
+    _budget.totalNs += (t4 - t0) * 1e6;
+    _budget.count++;
+    if (_budget.count % _budgetSampleEvery === 0) _budgetReport();
+  }
+
+  return _resultBuf.subarray(0, rpos);
+}
+
+return answerCall;
+
+} // end sidecarDispatch

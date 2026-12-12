@@ -117,6 +117,8 @@ whether it failed or not. A record that did not fail says `answered`
 where a failure says what the user was told, and has no cause. Its
 file is beside the development database, `tiger_web.db.failures`.
 
+These are what `tiger-web replay`, below, runs again.
+
 The listing shows failures only, as in production. Add `--calls` to
 list the rest too, each marked `call 1` or `call 2` (which trip):
 
@@ -137,8 +139,130 @@ the server `dev` built, so this works as it is:
 tiger-web failures tiger_web.db
 ```
 
-## What it does not do yet
+## Replay: run your handlers again on a recorded request
 
-Replaying a record, running your handlers again on the recorded
-request and comparing what they answer, is not built. The record keeps
-what replay will need, for both trips of a request.
+`tiger-web replay` gives a recorded request to your handlers as they
+are now, shows what they print, and says whether they answer what they
+answered then:
+
+```
+tiger-web replay tiger_web.db 3f9a0c51
+```
+
+It runs your handlers in a node process of their own, through the same
+code the sidecar answers with, with the same guard against the clock,
+randomness and the outside. It opens no database: what your queries
+returned is in the record. It applies nothing, runs no worker and sends
+nothing. You can run it while `dev` runs.
+
+What it prints, for each trip of the request (a request that took two
+trips has two, replayed in order; `--call=2` replays only the second):
+
+- what is replayed: the reference and trip, when it was recorded,
+  whether it failed and why, and the request your handler was given;
+- between two marker lines, what your handlers print;
+- when a handler throws, what it threw, with its whole stack, pointing
+  at your source;
+- the verdict.
+
+The verdict is one of these:
+
+```
+same: the answer is the recorded one, byte for byte (131 bytes).
+```
+
+```
+same: it fails as it did when recorded, with the same text.
+```
+
+```
+different: the answer is not the recorded one.
+  page differs from line 1, column 9
+    recorded      <p>seen=2</p>
+    now           <p>seen=1</p>
+Either the handlers have changed since this was recorded, or one of them depends on
+something it was not given: state kept at the top of a module, the environment,
+a file it reads. Replay runs the handlers as they are now.
+```
+
+A difference is shown by what it is: the status, each write, each
+worker dispatched, the session (sign in, sign out), and the page from
+where it first differs. When a request failed after your handlers
+answered (a write SQLite refused, say), replay says the handlers
+answer as they did and that the failure came after, in the server:
+replay runs no SQL, so that part is not run again.
+
+The exit code is 0 when every trip gave its recorded answer, 1 when
+one did not, and 2 when the replay was refused or your handlers'
+process could not start or answer. A script or a test can rely on it.
+
+### Debugging a failure, step by step
+
+1. The page shows a reference. Find it: `tiger-web failures tiger_web.db`
+   lists the failures, newest first.
+2. Read it: `tiger-web failures tiger_web.db 3f9a0c51` shows what your
+   handler was given and what it threw.
+3. Replay it: `tiger-web replay tiger_web.db 3f9a0c51`. It fails again,
+   with its stack.
+4. Add a `console.log` or an assertion to the handler, and replay again.
+   No request, no browser, no restart: the same input every time.
+5. Attach a debugger. Replay runs your handlers with `node`, which reads
+   `NODE_OPTIONS`:
+
+   ```
+   NODE_OPTIONS=--inspect-brk tiger-web replay tiger_web.db 3f9a0c51
+   ```
+
+   Node waits for a debugger before it runs anything: open
+   `chrome://inspect`, or attach your editor's, and set a breakpoint in
+   the handler. Replay waits as long as the debugger holds it.
+6. Fix the handler and replay: the verdict is now `different`, which is
+   what you want. The new page or status is shown beside the old.
+
+### Keeping a record: `--export`
+
+The ring is written over as new requests come. To keep a record, for
+a bug report or a test, copy it to a file of its own:
+
+```
+tiger-web failures --export=bug.failures tiger_web.db 3f9a0c51
+tiger-web replay bug.failures
+```
+
+The file is the failure record's own format, holding only that
+reference's records (`--call=<n>` takes one trip), each with its
+checksum, so it is read and replayed as the database's file is, and a
+damaged copy is refused. A file of one reference needs no reference
+on the command line. It holds the request's data, its users' data in
+production: keep it as you would that. `--raw` is different: it writes
+the bare bytes of one trip, for a tool of your own, with nothing to
+check them by or to say what they were recorded with, so replay does
+not read them.
+
+### What replay refuses
+
+| Message | Why |
+|---|---|
+| `no record has this reference` | The reference is not in the file, or has been written over |
+| `its inputs were not kept` | A production record without `--failures-inputs`: the request is not in it |
+| `no CALL was sent for it` | It failed before your handlers were asked anything |
+| `a worker's run is never replayed` | A worker reaches outside the server. Its record says why it did not return; its completion handler is replayed |
+| `recorded in another protocol version` | Recorded by another version of the framework |
+| `recorded with another registry of operations` | The project has gained or lost an operation since: its numbers name other operations now |
+| `its handler is native Zig` | A Zig handler is called with no request to record |
+| `its frames do not match their checksum` | The record is damaged, or a running server wrote over it while it was read |
+
+### What replay is, and is not
+
+Replay runs your handlers as they are now on the input they were given
+then. When nothing in your handlers changed, a `same` verdict says
+they depend only on what they were given, and `different` that they
+read something else: state kept at the top of a module, the
+environment, a file. When you changed them, the verdict says whether
+the change changed this answer: a regression check, not a
+reproduction.
+
+It does not replay a worker's run, a sequence of requests, or the
+request's HTTP bytes (the record holds what your handlers were given,
+not the request as the browser sent it). It replays one trip whole: it
+does not run one phase alone, or with an input you edit.
