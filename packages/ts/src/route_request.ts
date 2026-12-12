@@ -80,9 +80,20 @@ export function runRoute(
       }
     }
   }
-  const outcome = routeFn({
-    method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
-  });
+  // A `route` that throws fails the request as any phase does, its
+  // message naming the operation (`[phase] .operation: why`, as
+  // sidecar.ts's phaseError): on two round trips it is the only place
+  // the server learns which operation failed.
+  let outcome: RouteOutcome | null | undefined;
+  try {
+    outcome = routeFn({
+      method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
+    });
+  } catch (e: any) {
+    const error = new Error(`[route] .${entry.operation}: ${e?.message ?? e}`);
+    if (e?.stack) error.stack = `${error.message}\n${String(e.stack).split("\n").slice(1).join("\n")}`;
+    throw error;
+  }
   if (thenable(outcome)) {
     settleIgnored(outcome);
     throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);

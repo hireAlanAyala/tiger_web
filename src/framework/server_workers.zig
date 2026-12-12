@@ -39,6 +39,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// `dispatches_have_room`).
         pub fn native_dispatches_refused(
             server: *const Server,
+            reference: u128,
             operation: App.Operation,
             dispatches: *const fw_worker.DispatchScope,
         ) ?CancelOutcome {
@@ -46,14 +47,16 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             if (dispatches.refused) |refusal| {
                 assert(dispatches.refused_name.len > 0);
                 switch (refusal) {
-                    .too_many => log.mark.warn("handle refused: .{s}: worker.{s}: " ++
-                        "a handle dispatches at most {d} workers", .{
+                    .too_many => log.mark.warn("ref={x:0>32}: handle refused: .{s}: " ++
+                        "worker.{s}: a handle dispatches at most {d} workers", .{
+                        reference,
                         @tagName(operation),
                         dispatches.refused_name,
                         constants.dispatches_per_handle_max,
                     }),
-                    .body_too_large => log.mark.warn("handle refused: .{s}: worker.{s}: " ++
-                        "the body is more than {d} bytes of JSON", .{
+                    .body_too_large => log.mark.warn("ref={x:0>32}: handle refused: .{s}: " ++
+                        "worker.{s}: the body is more than {d} bytes of JSON", .{
+                        reference,
                         @tagName(operation),
                         dispatches.refused_name,
                         fw_worker.body_max,
@@ -65,14 +68,21 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             if (!operation.is_mutation()) {
                 // The build marks a handle that dispatches as one that
                 // writes; this one it did not see dispatch.
-                log.mark.warn("handle refused: .{s} dispatches {d} workers and is not " ++
-                    "marked as a mutation", .{ @tagName(operation), dispatches.count });
+                log.mark.warn("ref={x:0>32}: handle refused: .{s} dispatches {d} workers " ++
+                    "and is not marked as a mutation", .{
+                    reference,
+                    @tagName(operation),
+                    dispatches.count,
+                });
                 return .failed;
             }
-            if (!dispatches_have_log(server, operation, dispatches.count)) return .no_log;
+            if (!dispatches_have_log(server, reference, operation, dispatches.count)) {
+                return .no_log;
+            }
             if (pending_has_room(server, dispatches.count, 0)) return null;
-            log.mark.warn("handle refused: no room: .{s} dispatches {d} workers " ++
-                "and {d} are waiting already. The limit is {d}", .{
+            log.mark.warn("ref={x:0>32}: handle refused: no room: .{s} dispatches {d} " ++
+                "workers and {d} are waiting already. The limit is {d}", .{
+                reference,
                 @tagName(operation),
                 dispatches.count,
                 server.pending_index.len,
@@ -98,8 +108,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             // before its own are added, as recovery does.
             const completes: u8 = @intFromBool(slot.sidecar.worker_completes_op != 0);
             if (pending_has_room(server, count, completes)) return true;
-            log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers " ++
-                "and {d} are waiting already. The limit is {d}", .{
+            log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} dispatches " ++
+                "{d} workers and {d} are waiting already. The limit is {d}", .{
+                slot.reference,
                 @tagName(slot.sidecar.operation),
                 count,
                 server.pending_index.len - completes,
@@ -133,17 +144,21 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// its dispatches run unrecorded (`log_off_dispatches`).
         pub fn dispatches_have_log(
             server: *const Server,
+            reference: u128,
             operation: App.Operation,
             count: u8,
         ) bool {
+            assert(reference != 0);
             assert(count <= constants.dispatches_per_handle_max);
             if (count == 0) return true;
             assert(operation.is_mutation());
             if (server.wal) |wal| {
                 if (!wal.disabled) return true;
             }
-            log.mark.warn("handle refused: no log: .{s} dispatches {d} workers, and the " ++
-                "server {s}: the dispatch would not be recorded. Nothing applied", .{
+            log.mark.warn("ref={x:0>32}: handle refused: no log: .{s} dispatches {d} " ++
+                "workers, and the server {s}: the dispatch would not be recorded. " ++
+                "Nothing applied", .{
+                reference,
                 @tagName(operation),
                 count,
                 if (server.wal == null)
@@ -490,14 +505,16 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 // A new operation, with its own time: not its dispatch's.
                 assert(slot.now_ms == 0);
                 slot.now_ms = server.state_machine.now_ms;
+                assert(slot.reference == 0);
+                slot.reference = Server.Failures.reference_take(server);
                 slot.sidecar.worker_completes_op = dispatch_id.op;
                 slot.sidecar.worker_completes_index = dispatch_id.index;
                 slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
 
                 if (!send_worker_completion_for_slot(server, slot, msg, outcome, body)) {
                     log.warn(
-                        "worker completion: send failed for op={d}, slot reset",
-                        .{dispatch_id.op},
+                        "ref={x:0>32}: worker completion: send failed for op={d}, slot reset",
+                        .{ slot.reference, dispatch_id.op },
                     );
                     server.pipeline_reset(slot);
                 }
@@ -532,6 +549,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             slot.pending_since = server.tick_count;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
+            assert(slot.reference == 0);
+            slot.reference = Server.Failures.reference_take(server);
             cron_run_send(server, slot, operation);
         }
 
@@ -561,6 +580,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 "",
                 &rows_buf,
                 &params_buf,
+                slot.reference,
             );
             const sent = if (prefetched) |rows| server.send_combined_for_slot(
                 slot,
@@ -607,11 +627,13 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     @tagName(slot.sidecar.handle_status),
                     finished.duration_ticks,
                 }),
-                .failed => log.mark.warn("cron .{s}: failed, {d} in a row; it runs " ++
-                    "again in {d} ms", .{ name, finished.failures, wait_ms }),
-                .no_room => log.mark.warn("cron .{s}: its answer was refused for what the " ++
-                    "server lacks now (a place for its workers or a buffer, or a log to " ++
-                    "record its workers in), nothing applied; it runs again in {d} ms", .{
+                .failed => log.mark.warn("ref={x:0>32}: cron .{s}: failed, {d} in a row; it " ++
+                    "runs again in {d} ms", .{ slot.reference, name, finished.failures, wait_ms }),
+                .no_room => log.mark.warn("ref={x:0>32}: cron .{s}: its answer was refused " ++
+                    "for what the server lacks now (a place for its workers or a buffer, or " ++
+                    "a log to record its workers in), nothing applied; it runs again in {d} " ++
+                    "ms", .{
+                    slot.reference,
                     name,
                     wait_ms,
                 }),
@@ -647,28 +669,43 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// died, or its answer never came (a refused answer is dead at
         /// once, `cancel_slot`). Delivered again, a bounded number of
         /// times.
-        pub fn worker_completion_abandoned(server: *Server, entry: *WorkerDispatch.Entry) void {
+        pub fn worker_completion_abandoned(
+            server: *Server,
+            entry: *WorkerDispatch.Entry,
+            reference: u128,
+        ) void {
             assert(entry.state == .delivering);
             assert(entry.dispatch_op > 0);
+            assert(reference != 0);
             if (entry.deliveries < constants.worker_completion_deliveries_max) {
-                log.mark.warn("worker completion: op={d} did not commit, delivery {d} of {d}. " ++
-                    "Delivering the result again", .{
+                log.mark.warn("ref={x:0>32}: worker completion: op={d} did not commit, " ++
+                    "delivery {d} of {d}. Delivering the result again", .{
+                    reference,
                     entry.dispatch_op,
                     entry.deliveries,
                     constants.worker_completion_deliveries_max,
                 });
                 server.worker_dispatch.redeliver(entry);
             } else {
-                worker_resolve_dead(server, entry, "its completion handler never committed");
+                worker_resolve_dead(
+                    server,
+                    entry,
+                    reference,
+                    "its completion handler never committed",
+                );
             }
         }
 
         /// The end of a dispatch that will not complete: recorded in the
         /// log, so that a restart does not run the worker again, and
         /// forgotten.
+        /// `reference` is the operation's that ended it: a completion's
+        /// slot, which can be zero only where the dispatch ends with no
+        /// operation of its own (stop 2: the worker's run).
         pub fn worker_resolve_dead(
             server: *Server,
             entry: *WorkerDispatch.Entry,
+            reference: u128,
             comptime reason: []const u8,
         ) void {
             assert(entry.state != .free);
@@ -694,7 +731,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             server.pending_index.resolve(dispatch_id, .dead);
             server.worker_dispatch.release(entry);
             // The reason is in the format, where a mark can find it.
-            log.mark.warn("worker dispatch dead: .{s} op={d} index={d}: " ++ reason, .{
+            log.mark.warn("ref={x:0>32}: worker dispatch dead: .{s} op={d} index={d}: " ++
+                reason, .{
+                reference,
                 if (completion) |operation| @tagName(operation) else "(not pending)",
                 dispatch_id.op,
                 dispatch_id.index,

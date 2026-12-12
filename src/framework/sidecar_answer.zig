@@ -213,22 +213,31 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// number, and answers false: the RESULT is refused whole.
         /// What passes is trusted when it runs
         /// (`commit_execute_route_prefetch`).
-        fn declarations_check(op: App.Operation, data: []const u8) bool {
+        fn declarations_check(op: App.Operation, data: []const u8, reference: u128) bool {
             const proto = @import("protocol.zig");
             if (data.len > proto.declarations_max) {
-                log.mark.warn("route_prefetch: declarations of .{s} are {d} bytes, limit {d}", .{
-                    @tagName(op), data.len, proto.declarations_max,
+                log.mark.warn("ref={x:0>32}: " ++
+                    "route_prefetch: declarations of .{s} are {d} bytes, limit {d}", .{
+                    reference,
+                    @tagName(op),
+                    data.len,
+                    proto.declarations_max,
                 });
                 return false;
             }
             if (data.len == 0) {
-                log.mark.warn("route_prefetch: .{s} has no query count", .{@tagName(op)});
+                log.mark.warn("ref={x:0>32}: " ++
+                    "route_prefetch: .{s} has no query count", .{ reference, @tagName(op) });
                 return false;
             }
             const query_count = data[0];
             if (query_count > proto.queries_max) {
-                log.mark.warn("route_prefetch: .{s} declares {d} queries, limit {d}", .{
-                    @tagName(op), query_count, proto.queries_max,
+                log.mark.warn("ref={x:0>32}: " ++
+                    "route_prefetch: .{s} declares {d} queries, limit {d}", .{
+                    reference,
+                    @tagName(op),
+                    query_count,
+                    proto.queries_max,
                 });
                 return false;
             }
@@ -238,15 +247,23 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 const at = pos;
                 const declaration = parse_prefetch_declaration(data, &pos) catch |err| {
                     switch (err) {
-                        error.Malformed => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                        error.Malformed => log.mark.warn("ref={x:0>32}: " ++
+                            "route_prefetch: .{s} query {d}: " ++
                             "declaration malformed at byte {d} of {d}", .{
-                            @tagName(op), index + 1, at, data.len,
+                            reference,
+                            @tagName(op),
+                            index + 1,
+                            at,
+                            data.len,
                         }),
-                        error.SqlEmpty => log.mark.warn("route_prefetch: .{s} query {d}: " ++
-                            "has no SQL", .{ @tagName(op), index + 1 }),
+                        error.SqlEmpty => log.mark.warn("ref={x:0>32}: " ++
+                            "route_prefetch: .{s} query {d}: " ++
+                            "has no SQL", .{ reference, @tagName(op), index + 1 }),
                         // A declaration's SQL length is after its mode.
-                        error.SqlTooLong => log.mark.warn("route_prefetch: .{s} query {d}: " ++
+                        error.SqlTooLong => log.mark.warn("ref={x:0>32}: " ++
+                            "route_prefetch: .{s} query {d}: " ++
                             "SQL of {d} bytes, limit {d}", .{
+                            reference,
                             @tagName(op),
                             index + 1,
                             std.mem.readInt(u16, data[at + 1 ..][0..2], .big),
@@ -258,7 +275,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 mode.* = declaration.mode;
             }
             assert(pos <= data.len);
-            return declarations_keys_check(op, data, pos, modes[0..query_count]);
+            return declarations_keys_check(op, data, pos, modes[0..query_count], reference);
         }
 
         /// The keys of a two-trip prefetch's declarations, from `start`:
@@ -275,12 +292,17 @@ pub fn SidecarAnswerType(comptime App: type) type {
             data: []const u8,
             start: usize,
             modes: []const @import("protocol.zig").QueryMode,
+            reference: u128,
         ) bool {
             assert(start <= data.len);
             assert(modes.len <= @import("protocol.zig").queries_max);
             if (start == data.len or data[start] != modes.len) {
-                log.mark.warn("route_prefetch: .{s} names {d} keys for {d} queries", .{
-                    @tagName(op), if (start == data.len) 0 else data[start], modes.len,
+                log.mark.warn("ref={x:0>32}: " ++
+                    "route_prefetch: .{s} names {d} keys for {d} queries", .{
+                    reference,
+                    @tagName(op),
+                    if (start == data.len) 0 else data[start],
+                    modes.len,
                 });
                 return false;
             }
@@ -288,14 +310,20 @@ pub fn SidecarAnswerType(comptime App: type) type {
             for (modes, 0..) |mode, index| {
                 const key_len: usize = if (pos < data.len) data[pos] else 0;
                 if (pos + 1 + key_len + 1 > data.len) {
-                    log.mark.warn("route_prefetch: .{s} key {d}: keys cut short at byte " ++
-                        "{d} of {d}", .{ @tagName(op), index + 1, pos, data.len });
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "route_prefetch: .{s} key {d}: keys cut short at byte " ++
+                        "{d} of {d}", .{ reference, @tagName(op), index + 1, pos, data.len });
                     return false;
                 }
                 pos += 1 + key_len;
                 if (data[pos] != @intFromEnum(mode)) {
-                    log.mark.warn("route_prefetch: .{s} key {d}: mode {d}, its query's {d}", .{
-                        @tagName(op), index + 1, data[pos], @intFromEnum(mode),
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "route_prefetch: .{s} key {d}: mode {d}, its query's {d}", .{
+                        reference,
+                        @tagName(op),
+                        index + 1,
+                        data[pos],
+                        @intFromEnum(mode),
                     });
                     return false;
                 }
@@ -303,8 +331,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             assert(pos <= data.len);
             if (pos != data.len) {
-                log.mark.warn("route_prefetch: .{s}: {d} bytes after the keys", .{
-                    @tagName(op), data.len - pos,
+                log.mark.warn("ref={x:0>32}: route_prefetch: .{s}: {d} bytes after the keys", .{
+                    reference,
+                    @tagName(op),
+                    data.len - pos,
                 });
                 return false;
             }
@@ -315,7 +345,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// `handle_buf`, then its header, writes, dispatches and page.
         /// Null when it is read; otherwise, with a warning, why it is
         /// refused. Nothing of a refused answer is applied.
-        pub fn parse_handle_answer(slot: *Slot, data: []const u8) ?Refusal {
+        /// `reference` is the operation's, for the log (`failure_record.zig`).
+        pub fn parse_handle_answer(slot: *Slot, data: []const u8, reference: u128) ?Refusal {
+            assert(reference != 0);
             // Pair: a bus delivers at most `frame_max` bytes of RESULT
             // (`handle_answer_max` asserts it at comptime).
             assert(data.len <= handle_answer_max);
@@ -326,18 +358,26 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot.handle_len = @intCast(data.len);
             const answer = slot.handle_buf[0..data.len];
 
-            const header_end = parse_combined_header_into_slot(slot, answer) catch |err| {
+            const header = parse_combined_header_into_slot(slot, answer, reference);
+            const header_end = header catch |err| {
                 switch (err) {
-                    error.Short => log.mark.warn("sidecar: handle RESULT refused: {d} bytes " ++
-                        "do not hold a status, session and write count", .{data.len}),
+                    error.Short => log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: handle RESULT refused: {d} bytes " ++
+                        "do not hold a status, session and write count", .{ reference, data.len }),
                     // Logged where it was read.
                     error.Session => {},
                 }
                 return .violation;
             };
-            const writes_end = parse_writes_section_into_slot(slot, answer, header_end) orelse
+            const writes = parse_writes_section_into_slot(slot, answer, header_end, reference);
+            const writes_end = writes orelse
                 return .violation;
-            const dispatches = parse_dispatches_section_into_slot(slot, answer, writes_end);
+            const dispatches = parse_dispatches_section_into_slot(
+                slot,
+                answer,
+                writes_end,
+                reference,
+            );
             const dispatches_end = dispatches catch |err| return switch (err) {
                 error.Violation => .violation,
                 error.NoSuchWorker => .failed,
@@ -356,9 +396,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 const dispatch_count = slot.handle_dispatch_count;
                 const revokes = slot.handle_session.revokes() != null;
                 if (write_count > 0 or dispatch_count > 0 or revokes) {
-                    log.mark.warn("sidecar: read operation .{s} returned {d} writes, " ++
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: read operation .{s} returned {d} writes, " ++
                         "{d} dispatches and {s}. Refused: the operation is not marked as " ++
                         "a write. Rebuild the project.", .{
+                        reference,
                         @tagName(slot.operation),
                         write_count,
                         dispatch_count,
@@ -378,6 +420,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
         fn parse_combined_header_into_slot(
             slot: *Slot,
             data: []const u8,
+            reference: u128,
         ) error{ Short, Session }!u32 {
             const protocol = @import("protocol.zig");
             if (data.len < protocol.handle_result_min_size) return error.Short;
@@ -392,14 +435,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
             const status_slice = data[pos..][0..status_len];
             slot.handle_status = App.Status.from_string(status_slice) orelse blk: {
                 log.warn(
-                    "sidecar: unknown status '{s}' — treating as storage_error",
-                    .{status_slice},
+                    "ref={x:0>32}: sidecar: unknown status '{s}' — treating as storage_error",
+                    .{ reference, status_slice },
                 );
                 break :blk .storage_error;
             };
             pos += status_len;
 
-            pos = try parse_session_into_slot(slot, data, pos);
+            pos = try parse_session_into_slot(slot, data, pos, reference);
 
             // The write count, then (read by the dispatches section)
             // the dispatch count.
@@ -421,13 +464,15 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot: *Slot,
             data: []const u8,
             start: u32,
+            reference: u128,
         ) error{ Short, Session }!u32 {
             const protocol = @import("protocol.zig");
             assert(start < data.len);
             var pos = start;
             const session_byte = std.meta.intToEnum(protocol.SessionByte, data[pos]) catch {
-                log.mark.warn("sidecar: handle RESULT refused: .{s} answered session " ++
-                    "byte {d}", .{ @tagName(slot.operation), data[pos] });
+                log.mark.warn("ref={x:0>32}: " ++
+                    "sidecar: handle RESULT refused: .{s} answered session " ++
+                    "byte {d}", .{ reference, @tagName(slot.operation), data[pos] });
                 return error.Session;
             };
             pos += 1;
@@ -437,8 +482,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 user = std.mem.readInt(u128, data[pos..][0..protocol.session_user_size], .little);
                 pos += protocol.session_user_size;
                 if (user == 0) {
-                    log.mark.warn("sidecar: handle RESULT refused: .{s} names user zero " ++
-                        "in its session change", .{@tagName(slot.operation)});
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: handle RESULT refused: .{s} names user zero " ++
+                        "in its session change", .{ reference, @tagName(slot.operation) });
                     return error.Session;
                 }
             }
@@ -452,8 +498,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             if (slot.handle_session.changes_browser()) {
                 const no_browser = slot.worker_completes_op != 0 or App.is_cron(slot.operation);
                 if (no_browser) {
-                    log.mark.warn("sidecar: handle RESULT refused: .{s} changes a " ++
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} changes a " ++
                         "session, and has no browser (a worker's completion or a cron)", .{
+                        reference,
                         @tagName(slot.operation),
                     });
                     return error.Session;
@@ -472,14 +519,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot: *Slot,
             answer: []const u8,
             start: u32,
+            reference: u128,
         ) ?u32 {
             const protocol = @import("protocol.zig");
             assert(start <= answer.len);
             const count = slot.handle_write_count;
             const operation = slot.operation;
             if (count > protocol.writes_max) {
-                log.mark.warn("sidecar: handle RESULT refused: .{s} returned {d} writes, " ++
-                    "the limit is {d}", .{ @tagName(operation), count, protocol.writes_max });
+                log.mark.warn("ref={x:0>32}: " ++
+                    "sidecar: handle RESULT refused: .{s} returned {d} writes, " ++
+                    "the limit is {d}", .{
+                    reference,
+                    @tagName(operation),
+                    count,
+                    protocol.writes_max,
+                });
                 return null;
             }
 
@@ -487,16 +541,26 @@ pub fn SidecarAnswerType(comptime App: type) type {
             for (0..count) |index| {
                 pos = write_end(answer, pos) catch |err| {
                     switch (err) {
-                        error.CutShort => log.mark.warn("sidecar: handle RESULT refused: " ++
+                        error.CutShort => log.mark.warn("ref={x:0>32}: " ++
+                            "sidecar: handle RESULT refused: " ++
                             "write {d} of {d} from .{s} is cut short", .{
-                            index + 1, count, @tagName(operation),
+                            reference,
+                            index + 1,
+                            count,
+                            @tagName(operation),
                         }),
-                        error.SqlEmpty => log.mark.warn("sidecar: handle RESULT refused: " ++
+                        error.SqlEmpty => log.mark.warn("ref={x:0>32}: " ++
+                            "sidecar: handle RESULT refused: " ++
                             "write {d} of {d} from .{s} has no SQL", .{
-                            index + 1, count, @tagName(operation),
+                            reference,
+                            index + 1,
+                            count,
+                            @tagName(operation),
                         }),
-                        error.SqlTooLong => log.mark.warn("sidecar: handle RESULT refused: " ++
+                        error.SqlTooLong => log.mark.warn("ref={x:0>32}: " ++
+                            "sidecar: handle RESULT refused: " ++
                             "write {d} of {d} from .{s} has SQL of {d} bytes, the limit is {d}", .{
+                            reference,
                             index + 1,
                             count,
                             @tagName(operation),
@@ -551,12 +615,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot: *Slot,
             answer: []const u8,
             start: u32,
+            reference: u128,
         ) error{ Violation, NoSuchWorker }!u32 {
             assert(start <= answer.len);
             const operation = slot.operation;
             if (start == answer.len) {
-                log.mark.warn("sidecar: handle RESULT refused: the answer of .{s} ends " ++
-                    "before its dispatch count", .{@tagName(operation)});
+                log.mark.warn("ref={x:0>32}: " ++
+                    "sidecar: handle RESULT refused: the answer of .{s} ends " ++
+                    "before its dispatch count", .{ reference, @tagName(operation) });
                 return error.Violation;
             }
             const count = answer[start];
@@ -566,8 +632,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             if (count == 0) return start + 1;
 
             if (count > constants.dispatches_per_handle_max) {
-                log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches {d} workers, " ++
+                log.mark.warn("ref={x:0>32}: " ++
+                    "sidecar: handle RESULT refused: .{s} dispatches {d} workers, " ++
                     "the limit is {d}", .{
+                    reference,
                     @tagName(operation),
                     count,
                     constants.dispatches_per_handle_max,
@@ -580,8 +648,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             var dpos: usize = 0;
             for (0..count) |index| {
                 const parsed = pd.parse_one_dispatch(body, &dpos) orelse {
-                    log.mark.warn("sidecar: handle RESULT refused: dispatch {d} of {d} " ++
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: handle RESULT refused: dispatch {d} of {d} " ++
                         "from .{s} is cut short or over the size limits", .{
+                        reference,
                         index + 1,
                         count,
                         @tagName(operation),
@@ -589,8 +659,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return error.Violation;
                 };
                 if (pd.completion_operation(App.Operation, parsed.name) == null) {
-                    log.mark.warn("sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++
                         "which names no worker of this project", .{
+                        reference,
                         @tagName(operation),
                         parsed.name,
                     });
@@ -614,7 +686,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot: *Slot,
             data: []const u8,
             message: *App.Message,
+            reference: u128,
         ) ?Refusal {
+            assert(reference != 0);
             const protocol = @import("protocol.zig");
             // Operation, id, body length, query count.
             if (data.len < 2 + 16 + 2 + 1) return .violation;
@@ -629,7 +703,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // A cron has no request: no route of the SDK's names one
             // (`cronModulesCheck` in sidecar.ts).
             if (App.is_cron(op)) {
-                log.mark.warn("route_prefetch: route result names .{s}, a cron", .{
+                log.mark.warn("ref={x:0>32}: route_prefetch: route result names .{s}, a cron", .{
+                    reference,
                     @tagName(op),
                 });
                 return .violation;
@@ -639,7 +714,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // the SDK a route table that names one (`workerRoutesCheck`
             // in sidecar.ts).
             if (op.is_worker()) {
-                log.mark.warn("route_prefetch: route result names .{s}, a worker's operation", .{
+                log.mark.warn("ref={x:0>32}: " ++
+                    "route_prefetch: route result names .{s}, a worker's operation", .{
+                    reference,
                     @tagName(op),
                 });
                 return .violation;
@@ -664,9 +741,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // check is this one: not a violation.
             if (body_len > App.body_max) {
                 log.mark.warn(
-                    "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
+                    "ref={x:0>32}: " ++
+                        "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
                         "(body_max)",
-                    .{ @tagName(op), body_len, App.body_max },
+                    .{ reference, @tagName(op), body_len, App.body_max },
                 );
                 return .failed;
             }
@@ -687,7 +765,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // refused, not cut, when they are over a limit or are not
             // declarations.
             const declarations = data[pos..];
-            if (!declarations_check(op, declarations)) return .violation;
+            if (!declarations_check(op, declarations, reference)) return .violation;
             const declarations_buf = &slot.declarations_buf;
             assert(declarations.len <= declarations_buf.len);
             stdx.copy_disjoint(

@@ -12,8 +12,12 @@
 //!
 //! The page says only what the server knows about the outcome
 //! (`Outcome`), never the detail of the failure: that is for the log.
-//! A reference the developer can look the failure up by belongs to
-//! `docs/plans/developer-primitives.md`, and is not here yet.
+//! A failure of an operation that held a slot carries its reference
+//! (`PipelineSlot.reference`, 32 lowercase hex digits): the same is in
+//! every log line about it and in its record (`failure_record.zig`), so
+//! a user's report leads to the record. It says nothing about the
+//! application. A request answered before it held a slot (no sidecar
+//! ready, every slot stuck) has none, and its page none.
 //!
 //! Every page carries its outcome in the attribute
 //! `data-tiger-web-failure` (on `<body>` for a navigation, on the
@@ -82,10 +86,20 @@ fn wording(comptime outcome: Outcome) Wording {
 
 const marker_attribute = "data-tiger-web-failure=\"";
 
+/// Before the reference's digits, on both pages.
+const reference_label = "Reference: ";
+/// Where the digits go: patched at the write (`reference_write`).
+const reference_placeholder = "0" ** reference_digits;
+const reference_digits = 32;
+
 /// The whole response to a navigation: a complete small document,
 /// never cached (it describes one request, not the URL).
-fn navigation_response(comptime outcome: Outcome) []const u8 {
+fn navigation_response(comptime outcome: Outcome, comptime with_reference: bool) []const u8 {
     const words = comptime wording(outcome);
+    const reference = if (with_reference)
+        "<p>" ++ reference_label ++ reference_placeholder ++ "</p>\n"
+    else
+        "";
     const body = "<!DOCTYPE html>\n" ++
         "<html lang=\"en\">\n" ++
         "<head>\n" ++
@@ -98,6 +112,7 @@ fn navigation_response(comptime outcome: Outcome) []const u8 {
         "<body " ++ marker_attribute ++ words.marker ++ "\">\n" ++
         "<h1>" ++ words.heading ++ "</h1>\n" ++
         "<p>" ++ words.paragraph ++ "</p>\n" ++
+        reference ++
         "</body>\n" ++
         "</html>\n";
     return "HTTP/1.1 200 OK\r\n" ++
@@ -118,14 +133,18 @@ fn navigation_response(comptime outcome: Outcome) []const u8 {
 /// The notice has no id: a second failure appends a second notice,
 /// and ids must not repeat. It sits fixed at the top of the viewport
 /// and is removed by a click.
-fn datastar_response(comptime outcome: Outcome) []const u8 {
+fn datastar_response(comptime outcome: Outcome, comptime with_reference: bool) []const u8 {
     const words = comptime wording(outcome);
+    const reference = if (with_reference)
+        " <span>" ++ reference_label ++ reference_placeholder ++ "</span>"
+    else
+        "";
     const element = "<div class=\"tiger-web-failure\" role=\"alert\" " ++
         marker_attribute ++ words.marker ++ "\" onclick=\"this.remove()\" " ++
         "style=\"position:fixed;top:0;left:0;right:0;z-index:2147483647;" ++
         "padding:0.75rem 1rem;background:#fff4f4;color:#222;" ++
         "border-bottom:1px solid #d99;font-family:system-ui,sans-serif;cursor:pointer\">" ++
-        "<strong>" ++ words.heading ++ "</strong> " ++ words.paragraph ++ "</div>";
+        "<strong>" ++ words.heading ++ "</strong> " ++ words.paragraph ++ reference ++ "</div>";
     // One data line: the element holds no line break, LF or CR, each
     // of which would end the line and leave the rest out of the event
     // (`sse.zig`).
@@ -142,27 +161,44 @@ fn datastar_response(comptime outcome: Outcome) []const u8 {
         "\n";
 }
 
-fn response(comptime outcome: Outcome, comptime is_datastar_request: bool) []const u8 {
+fn response(
+    comptime outcome: Outcome,
+    comptime is_datastar_request: bool,
+    comptime with_reference: bool,
+) []const u8 {
     return if (is_datastar_request)
-        datastar_response(outcome)
+        datastar_response(outcome, with_reference)
     else
-        navigation_response(outcome);
+        navigation_response(outcome, with_reference);
 }
 
 /// The bytes of a response before the blank line that ends its
 /// headers: where a cookie's header goes.
-fn response_head_len(comptime outcome: Outcome, comptime is_datastar_request: bool) usize {
-    const bytes = response(outcome, is_datastar_request);
+fn response_head_len(comptime bytes: []const u8) usize {
     return (std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse unreachable) + "\r\n".len;
+}
+
+/// Where the reference's digits are in a response, after its head.
+fn reference_offset(comptime bytes: []const u8) usize {
+    @setEvalBranchQuota(16 * bytes.len);
+    const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
+    // One reference in a page, and after the head.
+    assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
+    assert(label > response_head_len(bytes));
+    return label + reference_label.len;
 }
 
 /// The longest of the responses, with the longest cookie: what a
 /// buffer handed to `write` must hold.
 pub const response_size_max: u32 = size_max: {
+    @setEvalBranchQuota(100_000);
     var size: usize = 0;
     for (std.enums.values(Outcome)) |outcome| {
-        size = @max(size, response(outcome, false).len);
-        size = @max(size, response(outcome, true).len);
+        for ([_]bool{ false, true }) |is_datastar_request| {
+            for ([_]bool{ false, true }) |with_reference| {
+                size = @max(size, response(outcome, is_datastar_request, with_reference).len);
+            }
+        }
     }
     break :size_max size + auth.set_cookie_header_max;
 };
@@ -177,13 +213,14 @@ comptime {
 /// Copy the failure page for `outcome` into `buffer`, with the
 /// `set_cookie` header line when there is one (the server's: a new
 /// visitor's cookie, or the session change of writes saved and not
-/// shown); returns its length. The caller sends it and closes the
-/// connection.
+/// shown), and the operation's `reference` when it held a slot; returns
+/// its length. The caller sends it and closes the connection.
 pub fn write(
     buffer: []u8,
     outcome: Outcome,
     is_datastar_request: bool,
     set_cookie: ?[]const u8,
+    reference: ?u128,
 ) u32 {
     assert(buffer.len >= response_size_max);
     if (set_cookie) |cookie_header| {
@@ -191,31 +228,48 @@ pub fn write(
         assert(std.mem.startsWith(u8, cookie_header, "Set-Cookie: "));
         assert(std.mem.endsWith(u8, cookie_header, "\r\n"));
     }
+    if (reference) |value| assert(value != 0);
     switch (outcome) {
         inline else => |outcome_comptime| switch (is_datastar_request) {
-            inline else => |datastar_comptime| {
-                const bytes = comptime response(outcome_comptime, datastar_comptime);
-                const head_len = comptime response_head_len(outcome_comptime, datastar_comptime);
-                comptime assert(bytes.len + auth.set_cookie_header_max <= response_size_max);
-                var pos: usize = 0;
-                stdx.copy_disjoint(.exact, u8, buffer[0..head_len], bytes[0..head_len]);
-                pos += head_len;
-                if (set_cookie) |cookie_header| {
-                    stdx.copy_disjoint(
-                        .exact,
-                        u8,
-                        buffer[pos..][0..cookie_header.len],
-                        cookie_header,
-                    );
-                    pos += cookie_header.len;
-                }
-                const rest = bytes[head_len..];
-                stdx.copy_disjoint(.exact, u8, buffer[pos..][0..rest.len], rest);
-                pos += rest.len;
-                assert(pos <= response_size_max);
-                return @intCast(pos);
+            inline else => |datastar_comptime| if (reference) |value| {
+                const bytes = comptime response(outcome_comptime, datastar_comptime, true);
+                const len = write_bytes(buffer, bytes, set_cookie);
+                const offset = comptime reference_offset(bytes);
+                const cookie_len = if (set_cookie) |cookie_header| cookie_header.len else 0;
+                reference_write(buffer[offset + cookie_len ..][0..reference_digits], value);
+                return len;
+            } else {
+                const bytes = comptime response(outcome_comptime, datastar_comptime, false);
+                return write_bytes(buffer, bytes, set_cookie);
             },
         },
+    }
+}
+
+fn write_bytes(buffer: []u8, comptime bytes: []const u8, set_cookie: ?[]const u8) u32 {
+    const head_len = comptime response_head_len(bytes);
+    comptime assert(bytes.len + auth.set_cookie_header_max <= response_size_max);
+    var pos: usize = 0;
+    stdx.copy_disjoint(.exact, u8, buffer[0..head_len], bytes[0..head_len]);
+    pos += head_len;
+    if (set_cookie) |cookie_header| {
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..cookie_header.len], cookie_header);
+        pos += cookie_header.len;
+    }
+    const rest = bytes[head_len..];
+    stdx.copy_disjoint(.exact, u8, buffer[pos..][0..rest.len], rest);
+    pos += rest.len;
+    assert(pos <= response_size_max);
+    return @intCast(pos);
+}
+
+/// The reference as 32 lowercase hex digits, most significant first.
+fn reference_write(target: *[reference_digits]u8, reference: u128) void {
+    assert(reference != 0);
+    const digits = "0123456789abcdef";
+    for (target, 0..) |*digit, index| {
+        const shift: u7 = @intCast(4 * (reference_digits - 1 - index));
+        digit.* = digits[@as(u4, @truncate(reference >> shift))];
     }
 }
 
@@ -231,6 +285,23 @@ pub fn outcome_of(body: []const u8) ?Outcome {
         if (std.mem.eql(u8, value, comptime wording(outcome).marker)) return outcome;
     }
     return null;
+}
+
+/// The reference a failure page carries, or null for a page that is not
+/// one or that has none: for tests and tools, as `outcome_of`.
+pub fn reference_of(body: []const u8) ?u128 {
+    if (outcome_of(body) == null) return null;
+    const start = std.mem.indexOf(u8, body, reference_label) orelse return null;
+    const value_start = start + reference_label.len;
+    if (body.len < value_start + reference_digits) return null;
+    const digits = body[value_start..][0..reference_digits];
+    for (digits) |digit| {
+        // Lowercase only, as `reference_write` writes.
+        if (std.ascii.isUpper(digit)) return null;
+    }
+    const value = std.fmt.parseInt(u128, digits, 16) catch return null;
+    if (value == 0) return null;
+    return value;
 }
 
 // =====================================================================
@@ -261,7 +332,7 @@ fn header(head: []const u8, comptime name: []const u8) ?[]const u8 {
 test "failure page: navigation is a complete response with its Content-Length" {
     var buffer: [http.send_buf_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
-        const len = write(&buffer, outcome, false, null);
+        const len = write(&buffer, outcome, false, null, null);
         try testing.expect(len <= response_size_max);
         const parsed = try parse(buffer[0..len]);
         const content_length_text = header(parsed.head, "Content-Length").?;
@@ -290,7 +361,7 @@ test "failure page: navigation is a complete response with its Content-Length" {
 test "failure page: Datastar is one append event with the SSE headers" {
     var buffer: [http.send_buf_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
-        const len = write(&buffer, outcome, true, null);
+        const len = write(&buffer, outcome, true, null, null);
         try testing.expect(len <= response_size_max);
         const bytes = buffer[0..len];
         try testing.expect(std.mem.startsWith(u8, bytes, sse.status_and_headers ++ "\r\n"));
@@ -310,10 +381,12 @@ test "failure page: Datastar is one append event with the SSE headers" {
 test "failure page: every response fits the smallest send buffer" {
     for (std.enums.values(Outcome)) |outcome| {
         for ([_]bool{ false, true }) |is_datastar_request| {
-            var buffer: [response_size_max]u8 = undefined;
-            const len = write(&buffer, outcome, is_datastar_request, null);
-            try testing.expect(len <= http.send_buf_max);
-            try testing.expect(len > 0);
+            for ([_]?u128{ null, std.math.maxInt(u128) }) |reference| {
+                var buffer: [response_size_max]u8 = undefined;
+                const len = write(&buffer, outcome, is_datastar_request, null, reference);
+                try testing.expect(len <= http.send_buf_max);
+                try testing.expect(len > 0);
+            }
         }
     }
 }
@@ -332,14 +405,43 @@ test "failure page: a cookie's header sits among the headers, the body unchanged
     var with_cookie: [response_size_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
         for ([_]bool{ false, true }) |is_datastar_request| {
-            const plain_len = write(&plain, outcome, is_datastar_request, null);
-            const len = write(&with_cookie, outcome, is_datastar_request, cookie);
+            const plain_len = write(&plain, outcome, is_datastar_request, null, 0x1234);
+            const len = write(&with_cookie, outcome, is_datastar_request, cookie, 0x1234);
             try testing.expectEqual(plain_len + cookie.len, len);
             const parsed = try parse(with_cookie[0..len]);
             const parsed_plain = try parse(plain[0..plain_len]);
             try testing.expectEqualStrings(parsed_plain.body, parsed.body);
             try testing.expect(std.mem.endsWith(u8, parsed.head, cookie));
             try testing.expectEqual(@as(?Outcome, outcome), outcome_of(parsed.body));
+            try testing.expectEqual(@as(?u128, 0x1234), reference_of(parsed.body));
         }
     }
+}
+
+test "failure page: the reference is on both pages, and read back; none without it" {
+    const reference: u128 = 0x0123456789abcdef_fedcba9876543210;
+    const hex = "0123456789abcdeffedcba9876543210";
+    var buffer: [response_size_max]u8 = undefined;
+    for (std.enums.values(Outcome)) |outcome| {
+        for ([_]bool{ false, true }) |is_datastar_request| {
+            const len = write(&buffer, outcome, is_datastar_request, null, reference);
+            const parsed = try parse(buffer[0..len]);
+            try testing.expect(std.mem.indexOf(u8, parsed.body, reference_label ++ hex) != null);
+            try testing.expectEqual(@as(?u128, reference), reference_of(parsed.body));
+            try testing.expectEqual(@as(?Outcome, outcome), outcome_of(parsed.body));
+            if (!is_datastar_request) {
+                const length_text = header(parsed.head, "Content-Length").?;
+                const length = try std.fmt.parseInt(usize, length_text, 10);
+                try testing.expectEqual(parsed.body.len, length);
+            }
+
+            const plain_len = write(&buffer, outcome, is_datastar_request, null, null);
+            const plain = try parse(buffer[0..plain_len]);
+            try testing.expect(std.mem.indexOf(u8, plain.body, reference_label) == null);
+            try testing.expectEqual(@as(?u128, null), reference_of(plain.body));
+            try testing.expectEqual(@as(?Outcome, outcome), outcome_of(plain.body));
+        }
+    }
+    // A handler's page that says "Reference: " is not a failure page.
+    try testing.expectEqual(@as(?u128, null), reference_of("<p>" ++ reference_label ++ hex));
 }

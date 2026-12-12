@@ -18,6 +18,8 @@ const Trace = @import("trace.zig");
 const TraceWriter = @import("framework/trace_writer.zig").TraceWriter;
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
+const failure_record = @import("framework/failure_record.zig");
+const protocol = @import("framework/protocol.zig");
 
 const Server = ServerType(App, IO, App.Storage);
 const supervisor = @import("framework/supervisor.zig");
@@ -83,6 +85,8 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
         .log_quiet = cli.log_quiet,
         .trace = cli.trace,
         .trace_max = cli.@"trace-max",
+        .failures = cli.failures,
+        .failures_inputs = cli.failures_inputs,
     }) catch |err| {
         log.err("server failed: {}", .{err});
         std.process.exit(1);
@@ -102,6 +106,10 @@ pub const ServerOptions = struct {
     log_quiet: bool = false,
     trace: bool = false,
     trace_max: ?[]const u8 = null,
+    /// Slots of the failure record (`<db>.failures`); 0 keeps none.
+    failures: u32 = failure_record.slots_default,
+    /// The failure record keeps each failure's CALL and answer.
+    failures_inputs: bool = false,
 };
 
 /// Run the server. Returns errors instead of calling process.exit.
@@ -151,6 +159,25 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     var wal = wal_opened;
     defer wal.deinit();
 
+    // The failure record, beside the log (`failure_record.zig`).
+    var failures_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const failures_path = std.fmt.bufPrintZ(
+        &failures_path_buf,
+        "{s}" ++ failures_suffix,
+        .{opts.db},
+    ) catch {
+        log.err("--db: the path is too long", .{});
+        return error.InvalidConfig;
+    };
+    var failures: ?failure_record.Writer = if (opts.failures == 0) null else blk: {
+        break :blk failure_record.Writer.open(failures_path, .{
+            .slot_count = opts.failures,
+            .inputs = opts.failures_inputs,
+            .registry_checksum = comptime protocol.registry_checksum(App.Operation),
+        }) catch return error.InvalidConfig;
+    };
+    defer if (failures) |*writer| writer.deinit();
+
     var time_real = TimeOS{};
 
     var tracer = try Trace.Tracer.init(allocator, time_real.time(), .{
@@ -168,6 +195,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         pending_index,
     );
     server.wire_connections();
+    if (failures) |*writer| server.failures = writer;
 
     // Sidecar machinery is compiled in unconditionally, but pairing a
     // sidecar process is opt-in at runtime: only when the user passes
@@ -498,6 +526,7 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     log.info("release_client_min={}", .{constants.config.process.release_client_min});
     log.info("git_commit={?s}", .{constants.config.process.git_commit});
     log.info("storage=sqlite db={s} wal={s}" ++ wal_suffix, .{ opts.db, opts.db });
+    if (opts.failures == 0) log.info("failure record: none (--failures=0)", .{});
     log.info("tick_interval={d}ms connections={d}", .{
         tick_ns / std.time.ns_per_ms,
         Server.connections_max,
@@ -522,6 +551,9 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
 /// The write-ahead log's file is the database's path with this added.
 /// SQLite's own files beside a database are `-wal` and `-shm`.
 const wal_suffix = ".wal";
+
+/// The failure record's file, as the log's (`failure_record.zig`).
+const failures_suffix = ".failures";
 
 /// The lineage for a database that has never had a log: random, so
 /// that no two deployments share one.
@@ -600,6 +632,18 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
             );
             return error.InvalidConfig;
         }
+    }
+    if (opts.failures > failure_record.slots_max) {
+        log.err("--failures: at most {d} slots, given {d}", .{
+            failure_record.slots_max,
+            opts.failures,
+        });
+        return error.InvalidConfig;
+    }
+    if (opts.failures_inputs and opts.failures == 0) {
+        log.err("--failures-inputs keeps inputs in the failure record, and --failures=0 " ++
+            "keeps none", .{});
+        return error.InvalidConfig;
     }
     if (opts.log_trace and !opts.log_debug) {
         log.err("--log-debug must be provided when using --log-trace", .{});
@@ -953,6 +997,12 @@ pub const StartArgs = struct {
     @"trace-max": ?[]const u8 = null,
     sidecar: ?[]const u8 = null,
     db: [:0]const u8 = "tiger_web.db",
+    /// Slots of the failure record, `<db>.failures`: each keeps one
+    /// failed request (`failure_record.zig`). 0 keeps none.
+    failures: u32 = failure_record.slots_default,
+    /// Keep each failure's CALL and answer, the user's input with
+    /// them. `tiger-web dev` passes it.
+    failures_inputs: bool = false,
     /// Extended args after `--` are the sidecar command argv.
     @"--": void,
 };

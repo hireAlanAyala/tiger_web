@@ -552,6 +552,9 @@ const ServerChild = struct {
             std.fmt.bufPrint(&db_buf, "--db={s}", .{db_name}) catch return error.DbNameTooLong,
             std.fmt.bufPrint(&sidecar_buf, "--sidecar={s}", .{sock}) catch unreachable,
             "--log-quiet",
+            // On the developer's machine, a failure keeps what was sent
+            // and answered (`failure_record.zig`).
+            "--failures-inputs",
         };
         server.child = std.process.Child.init(&argv, gpa);
         server.child.stdin_behavior = .Ignore;

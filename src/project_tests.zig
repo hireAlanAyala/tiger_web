@@ -31,6 +31,7 @@ const stdx = @import("stdx");
 const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
 const failure_page = @import("framework/failure_page.zig");
+const failure_record = @import("framework/failure_record.zig");
 
 const cli_exe: []const u8 = @import("test_options").cli_exe;
 const zig_exe: []const u8 = @import("test_options").zig_exe;
@@ -798,11 +799,14 @@ test "scaffolded project: its own operations are executed and recorded" {
     // the operation that threw.
     try thrown.expect_failure(.failed);
     try std.testing.expect(std.mem.indexOf(u8, thrown.body, "handle failed") == null);
-    try dev.wait_until_log_count(
-        "sidecar failed: .request_stamp (handle_pending): " ++
+    // The page gives the reference the line and the record carry.
+    const thrown_reference = failure_page.reference_of(thrown.body) orelse
+        return error.TestUnexpectedResult;
+    try dev.wait_until_log_count(try shell.fmt(
+        "ref={x:0>32}: sidecar failed: .request_stamp (handle_pending): " ++
             "[handle] .request_stamp: handle failed after its dispatch",
-        1,
-    );
+        .{thrown_reference},
+    ), 1);
 
     // A page of 100 KB, over a connection's own send buffer: sent from
     // a buffer the server lends, and received whole.
@@ -870,6 +874,52 @@ test "scaffolded project: its own operations are executed and recorded" {
     // Of the two pages, the one sent: its request's write.
     const big_page = try registry_value(shell, project, "big_page");
     try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, big_page, 1));
+
+    try expect_failure_recorded(shell, project, thrown_reference, request_stamp);
+}
+
+/// The failure record beside the project's database holds the thrown
+/// request's record, under the reference its page gave: the handler's
+/// failure, with the CALL and answer `tiger-web dev` keeps.
+fn expect_failure_recorded(
+    shell: *Shell,
+    project: []const u8,
+    reference: u128,
+    operation: u16,
+) !void {
+    const path = try shell.fmt("{s}/tiger_web.db.failures", .{project});
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+
+    const source: failure_record.Target = .{ .file = file.handle };
+    const file_header = failure_record.file_header_read(source) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(failure_record.slots_default, file_header.slot_count);
+
+    var header: failure_record.SlotHeader = undefined;
+    const index = failure_record.find(source, file_header.slot_count, reference, &header) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(reference, header.reference);
+    try std.testing.expectEqual(operation, header.operation);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Cause.sidecar_failed), header.cause);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Kind.application), header.kind);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Outcome.failed), header.outcome);
+    // The SDK's text, with where the handler threw after it.
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        header.text(),
+        "[handle] .request_stamp: handle failed after its dispatch",
+    ));
+    try std.testing.expect(header.call_len > 0);
+    try std.testing.expect(header.answer_len > 0);
+    const frames = try shell.arena.allocator().create([failure_record.frames_size]u8);
+    try std.testing.expect(failure_record.slot_frames_read(
+        source,
+        file_header.slot_count,
+        index,
+        &header,
+        frames,
+    ));
 }
 
 test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {

@@ -14,6 +14,9 @@ const cron = @import("cron.zig");
 const revocations = @import("revocations.zig");
 const ServerStreamsType = @import("server_streams.zig").ServerStreamsType;
 const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
+const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
+const FailureWriter = @import("failure_record.zig").Writer;
+const FailureCause = @import("failure_record.zig").Cause;
 const TableSet = @import("storage.zig").TableSet;
 const checksum = @import("checksum.zig").checksum;
 const log = marks.wrap_log(std.log.scoped(.server));
@@ -238,6 +241,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         const Server = @This();
         /// Its workers and crons (`server_workers.zig`).
         const Workers = ServerWorkersType(App, Server);
+        /// Its failures' references, lines and records (`server_failures.zig`).
+        pub const Failures = ServerFailuresType(App, Server);
 
         pub const connections_max = constants.connections_max;
 
@@ -322,6 +327,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// operations, as the wall clock may step back. Zero when
             /// the slot is idle.
             now_ms: i64 = 0,
+            /// The operation's reference, taken with its time and as
+            /// fixed: on its failure page, in every log line about it,
+            /// and in its record (`server_failures.zig`). Random,
+            /// never zero; zero when the slot is idle.
+            reference: u128 = 0,
+            /// The sidecar did not answer this slot's CALL in time: its
+            /// connection is being closed for it, and the close cancels
+            /// the slot as a time limit, not a death.
+            time_limit_passed: bool = false,
             /// Tick the CALL the slot waits on was sent. The response
             /// timeout closes the connection of a sidecar that takes
             /// longer than that to answer it (`timeout_sidecar_response`):
@@ -422,6 +436,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         suspended_tail: ?*Connection = null,
 
         wal: ?*Wal,
+        /// The failure record (`failure_record.zig`), when the server
+        /// keeps one: set after `init` by whoever opened it, as
+        /// `wire_sidecar` is called after it (main.zig, `--failures`).
+        failures: ?*FailureWriter = null,
         /// Since the log stopped taking writes (`Wal.disabled`): the
         /// dispatches made, which exist in memory only, and the
         /// dispatches of before that ended, which the log still holds
@@ -901,6 +919,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.identity = conn.identity.?;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
+            assert(slot.reference == 0);
+            slot.reference = Failures.reference_take(server);
             server.commit_dispatch(slot);
         }
 
@@ -957,7 +977,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                     1,
                 );
-                server.request_failure_respond(conn, .nothing_applied, .none);
+                server.request_failure_respond(conn, .nothing_applied, .none, null);
                 return;
             }
 
@@ -967,7 +987,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                         1,
                     );
-                    server.request_failure_respond(conn, .nothing_applied, .none);
+                    server.request_failure_respond(conn, .nothing_applied, .none, null);
                     return;
                 }
                 if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
@@ -1002,6 +1022,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // phase yet, and takes the time when it is dispatched again.
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
+            assert(slot.reference == 0);
+            slot.reference = Failures.reference_take(server);
 
             switch (server.dispatch_sidecar_slot(slot, route, &parsed)) {
                 .sent => server.stream_render_start(slot, conn),
@@ -1147,6 +1169,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 body,
                 &rows_buf,
                 &params_buf,
+                slot.reference,
             );
             server.slot_reads_end(slot);
             const prefetch_result = prefetched orelse {
@@ -1405,7 +1428,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             body: []const u8,
             rows_buf: *[HandleRender.rows_max]u8,
             params_buf: *[@import("sidecar_dispatch.zig").handle_render_params_max]u8,
+            reference: u128,
         ) ?struct { rows_len: usize, row_set_count: u8, params_len: usize } {
+            assert(reference != 0);
             assert(spec.queries.len <= std.math.maxInt(u8));
             var rows_pos: usize = 0;
             const row_set_count: u8 = @intCast(spec.queries.len);
@@ -1443,9 +1468,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 );
 
                 const rows = result orelse {
-                    log.mark.warn("1-RT: prefetch query failed: .{s}: \"{s}\" (params={d}), " ++
-                        "its rows given {d} of the CALL's {d} bytes. A request takes two " ++
-                        "round trips; a cron's run fails.", .{
+                    log.mark.warn("ref={x:0>32}: 1-RT: prefetch query failed: .{s}: " ++
+                        "\"{s}\" (params={d}), its rows given {d} of the CALL's {d} bytes. " ++
+                        "A request takes two round trips; a cron's run fails.", .{
+                        reference,
                         @tagName(msg.operation),
                         query.sql,
                         params.count,
@@ -1480,6 +1506,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Params are already in wire format (matches storage.bind_raw_params).
         fn execute_prefetch_query(
             server: *Server,
+            reference: u128,
             operation: App.Operation,
             data: []const u8,
             pos: *usize,
@@ -1501,9 +1528,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 rows_buf[rows_pos.*..],
             );
             const rows = result orelse {
-                log.mark.warn("prefetch query failed: .{s}: \"{s}\" (params={d}), its rows " ++
-                    "given {d} of the CALL's {d} bytes. The request fails; the warning " ++
-                    "before this one says why.", .{
+                log.mark.warn("ref={x:0>32}: prefetch query failed: .{s}: \"{s}\" " ++
+                    "(params={d}), its rows given {d} of the CALL's {d} bytes. The request " ++
+                    "fails; the warning before this one says why.", .{
+                    reference,
                     @tagName(operation),
                     declaration.sql,
                     declaration.param_count,
@@ -1526,7 +1554,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             write_view: *Storage.WriteView,
             data: []const u8,
             write_count: u8,
+            reference: u128,
         ) bool {
+            assert(reference != 0);
             const proto = @import("protocol.zig");
             // Pair: `parse_writes_section_into_slot` refused an answer
             // over these limits or with a write cut short.
@@ -1547,9 +1577,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 dpos = proto.skip_params(data, dpos, param_count).?;
                 const params = data[params_start..dpos];
                 if (!write_view.execute_raw(sql, params, param_count)) {
-                    log.mark.warn("handler write failed: \"{s}\" (params={d}). The request " ++
-                        "is rolled back. Check table names, column types and " ++
-                        "constraints.", .{ sql, param_count });
+                    log.mark.warn("ref={x:0>32}: handler write failed: \"{s}\" " ++
+                        "(params={d}). The request is rolled back. Check table names, " ++
+                        "column types and constraints.", .{ reference, sql, param_count });
                     return false;
                 }
             }
@@ -1610,7 +1640,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (result.flag) {
                 .success => server.shm_on_success(slot, result.data),
                 .failure => {
-                    shm_failure_log(slot, result.data);
+                    const text = result.data[0..@min(
+                        result.data.len,
+                        proto.failure_text_max,
+                    )];
+                    Failures.sidecar_failed_log(slot, text);
                     // A sidecar that sends this is alive, read the CALL,
                     // ran it and refused: a handler threw, the SDK
                     // refused a limit at the call, or the CALL made no
@@ -1618,28 +1652,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // The failures asking again can mend (no sidecar,
                     // one that died, no answer in time) never come as
                     // a flag: the server sees them itself.
-                    server.cancel_slot(slot, .out_of_dispatch, .failed);
+                    server.cancel_slot(slot, .out_of_dispatch, .failed, .{
+                        .cause = .sidecar_failed,
+                        .text = text,
+                    });
                 },
                 .route_declined => server.shm_on_route_declined(slot),
                 .rerouted => server.shm_on_rerouted(slot, result.data),
             }
-        }
-
-        /// Why a sidecar could not answer, as it said. The client is
-        /// told only that it failed (`failure_page.zig`); the reason is
-        /// for whoever runs the server, and this log is where the reasons
-        /// of every process are read together. A sidecar's own output
-        /// may go nowhere.
-        fn shm_failure_log(slot: *const PipelineSlot, data: []const u8) void {
-            const protocol = @import("protocol.zig");
-            const text = data[0..@min(data.len, protocol.failure_text_max)];
-            // In a route_prefetch CALL the sidecar names the operation,
-            // and it has not: the slot's is still the root.
-            log.mark.warn("sidecar failed: .{s} ({s}): {}", .{
-                @tagName(slot.sidecar.operation),
-                @tagName(slot.stage),
-                std.zig.fmtEscapes(if (text.len > 0) text else "no reason given"),
-            });
         }
 
         /// A successful RESULT: the next stage for the slot.
@@ -1653,7 +1673,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
                     if (server.parse_combined_result_into_slot(slot, data)) |refused| {
-                        server.cancel_slot(slot, .out_of_dispatch, refused);
+                        server.cancel_slot(slot, .out_of_dispatch, refused, .{
+                            .cause = Failures.refused_cause(refused),
+                        });
                         return;
                     }
                     slot.stage = .execute_writes;
@@ -1684,7 +1706,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!slot.sidecar.is_mutation);
             assert(!slot.sidecar.route_requested);
             if (server.parse_route_prefetch_result_into_slot(slot, data)) |refused| {
-                server.cancel_slot(slot, .out_of_dispatch, refused);
+                server.cancel_slot(slot, .out_of_dispatch, refused, .{
+                    .cause = Failures.refused_cause(refused),
+                });
                 return;
             }
             slot.stage = .execute_route_prefetch;
@@ -1711,12 +1735,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
             if (!route_requested) {
                 log.warn(
-                    "sidecar: rerouted a CALL that carried no route, slot={d} stage={s}",
-                    .{ server.slot_index(slot), @tagName(slot.stage) },
+                    "ref={x:0>32}: sidecar: rerouted a CALL that carried no route, " ++
+                        "slot={d} stage={s}",
+                    .{ slot.reference, server.slot_index(slot), @tagName(slot.stage) },
                 );
                 // An answer the CALL did not allow: the SDK sends one
                 // only for a CALL that carried a route.
-                server.cancel_slot(slot, .out_of_dispatch, .violation);
+                server.cancel_slot(slot, .out_of_dispatch, .violation, .{
+                    .cause = .answer_violation,
+                });
                 return;
             }
             assert(slot.connection != null);
@@ -1759,10 +1786,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
             if (!route_requested) {
                 log.warn(
-                    "sidecar: declined a route it was not given, .{s}",
-                    .{@tagName(slot.sidecar.operation)},
+                    "ref={x:0>32}: sidecar: declined a route it was not given, .{s}",
+                    .{ slot.reference, @tagName(slot.sidecar.operation) },
                 );
-                server.cancel_slot(slot, .out_of_dispatch, .violation);
+                server.cancel_slot(slot, .out_of_dispatch, .violation, .{
+                    .cause = .answer_violation,
+                });
                 return;
             }
             // A worker completion is never routed.
@@ -1771,7 +1800,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 "sidecar: route declined, slot={d} stage={s}",
                 .{ server.slot_index(slot), @tagName(slot.stage) },
             );
-            server.cancel_slot(slot, .out_of_dispatch, .unmapped);
+            // Not a failure: no cause, no line, no record.
+            server.cancel_slot(slot, .out_of_dispatch, .unmapped, null);
         }
 
         fn suspend_connection(server: *Server, conn: *Connection) void {
@@ -2018,10 +2048,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             conn: *Connection,
             outcome: failure_page.Outcome,
             session: App.SessionAction,
+            reference: ?u128,
         ) void {
             assert(conn.state == .ready);
             switch (server.live.place_of(server.connections, conn)) {
-                .none => server.failure_respond(conn, outcome, session),
+                .none => server.failure_respond(conn, outcome, session, reference),
                 .held, .ended => {
                     assert(outcome != .saved_not_shown);
                     assert(session == .none);
@@ -2098,7 +2129,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     rendered,
                 )) {
                     .failed => {
-                        log.mark.debug("stream: re-render failed stream={d}", .{stream});
+                        log.mark.debug("ref={x:0>32}: stream: re-render failed stream={d}", .{
+                            slot.reference,
+                            stream,
+                        });
                         server.tracer.count(.stream_rerenders_failed, 1);
                     },
                     .ended => {
@@ -2267,6 +2301,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.channel = channel;
             slot.pending_since = server.tick_count;
             slot.now_ms = server.state_machine.now_ms;
+            assert(slot.reference == 0);
+            slot.reference = Failures.reference_take(server);
             switch (server.dispatch_sidecar_slot(slot, &route, &parsed)) {
                 .sent => server.stream_render_start(slot, conn),
                 .mutation_turn_taken => unreachable,
@@ -2317,14 +2353,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stream != null);
             const operation = @tagName(slot.sidecar.operation);
             if (slot.sidecar.handle_session != .none) {
-                log.mark.warn("sidecar: handle RESULT refused: .{s} opened a stream and " ++
-                    "answered a session change", .{operation});
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} opened a " ++
+                    "stream and answered a session change", .{ slot.reference, operation });
                 return .violation;
             }
             const html = slot.sidecar.html();
             if (http_response.stream_page_fits(html)) return null;
-            log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
-                "a stream's limit is {d} (each line break takes more)", .{
+            log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
+                "is {d} bytes, a stream's limit is {d} (each line break takes more)", .{
+                slot.reference,
                 operation,
                 html.len,
                 http_response.stream_page_max,
@@ -2512,6 +2549,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             const send_overdue = server.live.periodic(server.connections, server.tick_count);
             if (send_overdue > 0) server.tracer.count(.streams_ended_send_overdue, send_overdue);
+            Failures.tick(server);
             server.log_metrics();
         }
 
@@ -3035,11 +3073,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const revoke = sm.revoke_cutoff(handle_result.session, slot.now_ms);
             if (revoke != null) assert(is_mutation);
             var refused = server.native_handle_refused(
+                slot.reference,
                 msg.operation,
                 &write_view,
                 &dispatches,
                 revoke != null,
             );
+            // A refusal is the handle's; past it, a failure is the commit's.
+            const cause = if (refused) |outcome| Failures.native_cause(outcome) else .commit_failed;
             if (refused == null and is_mutation) {
                 const now_s = operation_time_s(slot);
                 if (revoke) |cutoff| {
@@ -3060,7 +3101,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     sm.rollback_batch();
                     server.handle_lock = null;
                 }
-                server.cancel_slot(slot, .in_dispatch, outcome);
+                server.cancel_slot(slot, .in_dispatch, outcome, .{ .cause = cause });
                 return false;
             }
             if (is_mutation) {
@@ -3136,6 +3177,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// logged.
         fn native_handle_refused(
             server: *const Server,
+            reference: u128,
             operation: App.Operation,
             write_view: *const Storage.WriteView,
             dispatches: *const fw_worker.DispatchScope,
@@ -3145,7 +3187,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(write_view.record_count <= proto_limits.writes_max);
             assert(write_view.record_pos <= Storage.WriteView.writes_size_max);
             if (write_view.refused) |refusal| {
-                native_write_refused_log(operation, write_view, refusal);
+                native_write_refused_log(reference, operation, write_view, refusal);
                 return .failed;
             }
             // A refused dispatch is told as itself: the length below
@@ -3153,9 +3195,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const record_size: u32 = if (revokes) revocations.record_size else 0;
             const body_size = write_view.record_pos + dispatches.len + record_size;
             if (dispatches.refused == null and body_size > wal_body_max) {
-                log.mark.warn("handle refused: .{s}: its {d} writes ({d} bytes), {d} " ++
-                    "dispatches ({d} bytes) and a revoke ({d} bytes) come to {d} bytes, " ++
-                    "the limit is {d}", .{
+                log.mark.warn("ref={x:0>32}: handle refused: .{s}: its {d} writes ({d} " ++
+                    "bytes), {d} dispatches ({d} bytes) and a revoke ({d} bytes) come to {d} " ++
+                    "bytes, the limit is {d}", .{
+                    reference,
                     @tagName(operation),
                     write_view.record_count,
                     write_view.record_pos,
@@ -3167,10 +3210,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 });
                 return .failed;
             }
-            return Workers.native_dispatches_refused(server, operation, dispatches);
+            return Workers.native_dispatches_refused(server, reference, operation, dispatches);
         }
 
         fn native_write_refused_log(
+            reference: u128,
             operation: App.Operation,
             write_view: *const Storage.WriteView,
             refusal: Storage.WriteView.Refusal,
@@ -3178,21 +3222,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(write_view.refused_write >= 1);
             assert(write_view.refused_size > 0);
             switch (refusal) {
-                .writes_too_many => log.mark.warn("handle refused: .{s}: write {d}: " ++
-                    "a handle makes at most {d} writes", .{
+                .writes_too_many => log.mark.warn("ref={x:0>32}: handle refused: .{s}: " ++
+                    "write {d}: a handle makes at most {d} writes", .{
+                    reference,
                     @tagName(operation),
                     write_view.refused_write,
                     proto_limits.writes_max,
                 }),
-                .value_too_large => log.mark.warn("handle refused: .{s}: write {d}: " ++
-                    "a text or blob parameter of {d} bytes, the limit is {d}", .{
+                .value_too_large => log.mark.warn("ref={x:0>32}: handle refused: .{s}: " ++
+                    "write {d}: a text or blob parameter of {d} bytes, the limit is {d}", .{
+                    reference,
                     @tagName(operation),
                     write_view.refused_write,
                     write_view.refused_size,
                     proto_limits.cell_value_max,
                 }),
-                .writes_too_large => log.mark.warn("handle refused: .{s}: write {d}: " ++
-                    "the writes come to {d} bytes, the limit is {d}", .{
+                .writes_too_large => log.mark.warn("ref={x:0>32}: handle refused: .{s}: " ++
+                    "write {d}: the writes come to {d} bytes, the limit is {d}", .{
+                    reference,
                     @tagName(operation),
                     write_view.refused_write,
                     write_view.refused_size,
@@ -3310,7 +3357,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // handle wrote nothing), nothing was changed, and the same
             // request makes the same page.
             if (!App.response_page_fits(.connection, conn.is_datastar_request, html)) {
-                log.mark.warn("render: the page of .{s} is {d} bytes, the limit is {d}{s}", .{
+                log.mark.warn("ref={x:0>32}: render: the page of .{s} is {d} bytes, the " ++
+                    "limit is {d}{s}", .{
+                    slot.reference,
                     @tagName(msg.operation),
                     html.len,
                     App.response_body_max(.connection, conn.is_datastar_request),
@@ -3322,7 +3371,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (slot.native_applied) assert(msg.operation.is_mutation());
                 const outcome: CancelOutcome =
                     if (slot.native_applied) .saved_not_shown else .failed;
-                server.cancel_slot(slot, .in_dispatch, outcome);
+                server.cancel_slot(slot, .in_dispatch, outcome, .{ .cause = .page_too_large });
                 return false;
             }
 
@@ -3387,7 +3436,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             data: []const u8,
         ) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
-            if (SidecarAnswer.parse_handle_answer(&slot.sidecar, data)) |refusal| {
+            if (SidecarAnswer.parse_handle_answer(&slot.sidecar, data, slot.reference)) |refusal| {
                 return switch (refusal) {
                     .violation => .violation,
                     .failed => .failed,
@@ -3396,6 +3445,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (page_refused(slot)) |refused| return refused;
             if (!Workers.dispatches_have_log(
                 server,
+                slot.reference,
                 slot.sidecar.operation,
                 slot.sidecar.handle_dispatch_count,
             )) return .no_log;
@@ -3429,17 +3479,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(slot.kind == .worker_completion or slot.kind == .cron);
                 assert(slot.stream == null);
                 if (html_len == 0) return null;
-                log.mark.warn("sidecar: handle RESULT refused: .{s} answered a page of {d} " ++
-                    "bytes, and has no browser (a worker's completion or a cron)", .{
-                    @tagName(slot.sidecar.operation), html_len,
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered a " ++
+                    "page of {d} bytes, and has no browser (a worker's completion or a cron)", .{
+                    slot.reference, @tagName(slot.sidecar.operation), html_len,
                 });
                 return .violation;
             };
             if (slot.stream != null) return stream_page_refused(slot);
             const datastar = conn.is_datastar_request;
             if (App.response_page_fits(.large, datastar, slot.sidecar.html())) return null;
-            log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
-                "the limit is {d}{s}", .{
+            log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
+                "is {d} bytes, the limit is {d}{s}", .{
+                slot.reference,
                 @tagName(slot.sidecar.operation),
                 html_len,
                 App.response_body_max(.large, datastar),
@@ -3475,8 +3526,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (constants.verify) assert(App.response_page_fits(.large, datastar, html));
             if (App.response_page_fits(.connection, datastar, html)) return true;
             slot.response_large = server.response_pool.acquire() orelse {
-                log.mark.warn("sidecar: handle RESULT refused: the page of .{s} is {d} bytes, " ++
-                    "over a connection's {d}, and all {d} large response buffers are in use", .{
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
+                    "is {d} bytes, over a connection's {d}, and all {d} large response " ++
+                    "buffers are in use", .{
+                    slot.reference,
                     @tagName(slot.sidecar.operation),
                     html_len,
                     App.response_body_max(.connection, conn.is_datastar_request),
@@ -3500,7 +3553,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .route_prefetch_pending);
 
             var msg: App.Message = undefined;
-            if (SidecarAnswer.parse_route_result(&slot.sidecar, data, &msg)) |refusal| {
+            if (SidecarAnswer.parse_route_result(
+                &slot.sidecar,
+                data,
+                &msg,
+                slot.reference,
+            )) |refusal| {
                 return switch (refusal) {
                     .violation => .violation,
                     .failed => .failed,
@@ -3574,7 +3632,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.is_mutation) sm.begin_batch();
 
             const wal_op_before = if (server.wal) |wal| wal.op else 0;
-            if (!slot_execute_sql_and_wal(server, slot)) {
+            if (slot_execute_sql_and_wal(server, slot)) |cause| {
                 // Nothing of the request may remain, and the page the
                 // handler rendered describes writes that did not happen.
                 assert(slot.sidecar.is_mutation);
@@ -3589,10 +3647,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     Workers.worker_resolve_dead(
                         server,
                         &server.worker_dispatch.entries[index],
+                        slot.reference,
                         "a write of its completion handler failed",
                     );
                 }
-                server.cancel_slot(slot, .in_dispatch, .failed);
+                server.cancel_slot(slot, .in_dispatch, .failed, .{ .cause = cause });
                 return false;
             }
 
@@ -3651,10 +3710,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Execute SQL writes + append WAL for a slot. Standalone helper
         /// to keep commit_execute_writes under the 70-line limit.
         ///
-        /// False when a write failed, the handler's or the marker's
-        /// (`Wal.commit_prepared`): no WAL entry was appended and the
-        /// caller must roll the transaction back.
-        fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) bool {
+        /// The cause when a write failed, the handler's (`.write_failed`)
+        /// or the revoke's or marker's (`Wal.commit_prepared`,
+        /// `.commit_failed`): no WAL entry was appended and the caller
+        /// must roll the transaction back. Null when all were made.
+        fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) ?FailureCause {
             assert(server.handle_lock != null);
             // Pair: writes from a read operation were refused when its
             // RESULT was parsed, so these run inside a transaction.
@@ -3674,11 +3734,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     &write_view,
                     slot.sidecar.handle_writes(),
                     slot.sidecar.handle_write_count,
-                )) return false;
+                    slot.reference,
+                )) return .write_failed;
                 // The revocation after the handle's own writes, in its
                 // transaction and before its log entry.
                 if (revoke) |cutoff| {
-                    if (!sm.revoke_write(cutoff, operation_time_s(slot))) return false;
+                    if (!sm.revoke_write(cutoff, operation_time_s(slot))) return .commit_failed;
                 }
 
                 if (use_recording) {
@@ -3686,20 +3747,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         buf[0..write_view.record_pos]
                     else
                         "";
-                    return slot_append_wal(server, slot, recorded, write_view.record_count, revoke);
+                    if (!slot_append_wal(server, slot, recorded, write_view.record_count, revoke))
+                        return .commit_failed;
                 }
-                return true;
+                return null;
             }
             if (revoke) |cutoff| {
-                if (!sm.revoke_write(cutoff, operation_time_s(slot))) return false;
+                if (!sm.revoke_write(cutoff, operation_time_s(slot))) return .commit_failed;
             }
-            if (!slot.sidecar.is_mutation) return true;
+            if (!slot.sidecar.is_mutation) return null;
             if (slot.sidecar.worker_completes_op != 0 or
                 slot.sidecar.handle_dispatch_count > 0 or revoke != null)
             {
-                return slot_append_wal(server, slot, "", 0, revoke);
+                if (!slot_append_wal(server, slot, "", 0, revoke)) return .commit_failed;
             }
-            return true;
+            return null;
         }
 
         /// Append a WAL entry for a slot. Handles normal writes vs
@@ -3809,10 +3871,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const operation = slot.msg.?.operation;
             server.slot_reads_begin(slot);
             for (0..query_count) |_| {
-                if (!server.execute_prefetch_query(operation, data, &pos, &rows_buf, &rows_pos)) {
+                if (!server.execute_prefetch_query(
+                    slot.reference,
+                    operation,
+                    data,
+                    &pos,
+                    &rows_buf,
+                    &rows_pos,
+                )) {
                     // The handler is not called with rows that
                     // are not its queries' answers.
-                    server.cancel_slot(slot, .in_dispatch, .failed);
+                    server.cancel_slot(slot, .in_dispatch, .failed, .{ .cause = .query_failed });
                     return false;
                 }
             }
@@ -3860,7 +3929,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const slot_idx = server.slot_index(slot);
 
             if (!server.shm_bus.ready) {
-                server.cancel_slot(slot, .in_dispatch, .nothing_applied);
+                server.cancel_slot(slot, .in_dispatch, .nothing_applied, .{
+                    .cause = .send_failed,
+                });
                 return false;
             }
             const bus = &server.shm_bus;
@@ -3873,7 +3944,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 args_buf[0..pos],
                 request_id,
             )) {
-                server.cancel_slot(slot, .in_dispatch, .nothing_applied);
+                server.cancel_slot(slot, .in_dispatch, .nothing_applied, .{
+                    .cause = .send_failed,
+                });
                 return false;
             }
             slot.sidecar.request_id = request_id;
@@ -3959,6 +4032,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     Workers.worker_resolve_dead(
                         server,
                         &server.worker_dispatch.entries[index],
+                        slot.reference,
                         "its completion's answer was refused, not delivered again",
                     );
                 },
@@ -3972,6 +4046,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     Workers.worker_resolve_dead(
                         server,
                         &server.worker_dispatch.entries[index],
+                        slot.reference,
                         "its completion handler dispatches a worker, and the server has " ++
                             "no log to record it in",
                     );
@@ -4001,6 +4076,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot: *PipelineSlot,
             ctx: CancelContext,
             outcome: CancelOutcome,
+            failure: ?Failures.Failure,
         ) void {
             // Pair-assert: caller's declared context must match the
             // actual dispatch state. If a future caller picks the
@@ -4022,9 +4098,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (outcome == .violation) server.channel_index(slot.channel.?) else null;
             if (violated != null) {
                 assert(ctx == .out_of_dispatch);
-                log.mark.warn("sidecar: protocol violation by .{s}: closing the connection of " ++
-                    "its process", .{@tagName(slot.sidecar.operation)});
+                log.mark.warn("ref={x:0>32}: sidecar: protocol violation by .{s}: closing the " ++
+                    "connection of its process", .{
+                    slot.reference,
+                    @tagName(slot.sidecar.operation),
+                });
             }
+            // The line and the record, while the slot and its frames are
+            // as the failure left them.
+            Failures.slot_failed(server, slot, outcome, failure);
             server.failure_count(slot, outcome);
             server.cancel_slot_work_end(slot, outcome);
             // A stream's render the sidecar answered, and the answer
@@ -4041,12 +4123,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         },
                         // A stream's request is told to ask again
                         // (`request_failure_respond`).
-                        .nothing_applied, .no_room => {
-                            server.request_failure_respond(conn, .nothing_applied, .none);
-                        },
-                        .failed, .violation, .no_log => {
-                            server.request_failure_respond(conn, .failed, .none);
-                        },
+                        .nothing_applied, .no_room => server.request_failure_respond(
+                            conn,
+                            .nothing_applied,
+                            .none,
+                            slot.reference,
+                        ),
+                        .failed, .violation, .no_log => server.request_failure_respond(
+                            conn,
+                            .failed,
+                            .none,
+                            slot.reference,
+                        ),
                         // The writes committed, and the session change
                         // with them: the cookie says so. Only a native
                         // handle's (`commit_render`), and a live
@@ -4057,6 +4145,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                                 conn,
                                 .saved_not_shown,
                                 slot_session(slot),
+                                slot.reference,
                             );
                         },
                     }
@@ -4193,7 +4282,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // still the only copy.
             if (slot.sidecar.worker_entry) |index| {
                 assert(slot.sidecar.worker_completes_op != 0);
-                Workers.worker_completion_abandoned(server, &server.worker_dispatch.entries[index]);
+                Workers.worker_completion_abandoned(
+                    server,
+                    &server.worker_dispatch.entries[index],
+                    slot.reference,
+                );
             }
             server.handlers[idx].reset_handler_state();
             // A request that ends before its render (refused, failed,
@@ -4215,6 +4308,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Post: the slot is idle and available to acquire_idle_slot.
             assert(slot.stage == .idle);
             assert(slot.channel == null);
+            assert(slot.reference == 0);
             // Eager suspended-drain runs from `commit_dispatch`'s
             // defer (per Decision A — server-level guard cleared
             // there).
@@ -4402,7 +4496,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .render,
                     => unreachable,
                 }
-                server.cancel_slot(slot, .out_of_dispatch_caller_drains, .nothing_applied);
+                server.cancel_slot(slot, .out_of_dispatch_caller_drains, .nothing_applied, .{
+                    .cause = if (slot.time_limit_passed) .time_limit else .sidecar_closed,
+                });
                 cancelled += 1;
             }
             // As many drains as slots freed, as when each cancel
@@ -4478,9 +4574,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
                 const elapsed = server.tick_count -% slot.pending_since;
                 if (elapsed >= sidecar_response_timeout_ticks) {
-                    const fmt = "sidecar: response timeout " ++
+                    const fmt = "ref={x:0>32}: sidecar: response timeout " ++
                         "({d} ticks, stage={s}, op={s}), terminating";
                     log.warn(fmt, .{
+                        slot.reference,
                         elapsed,
                         @tagName(slot.stage),
                         @tagName(slot.sidecar.operation),
@@ -4489,6 +4586,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // now, before the close lets another channel take a
                     // render of it (`Streams.render_time_limit`).
                     if (slot.stream) |stream| server.stream_time_limit(stream);
+                    slot.time_limit_passed = true;
                     server.terminate_sidecar_connection(server.channel_index(slot.channel.?));
                     return;
                 }
@@ -4552,11 +4650,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// that failed changes no session. A new visitor gets its
         /// cookie on any of them, as on a handler's page: its identity
         /// was resolved before anything could fail (`try_dispatch`).
+        /// The page carries the request's `reference` when it held a
+        /// slot; one answered before it did has none.
         fn failure_respond(
             server: *const Server,
             conn: *Connection,
             outcome: failure_page.Outcome,
             session: App.SessionAction,
+            reference: ?u128,
         ) void {
             assert(conn.state == .ready);
             if (session != .none) assert(outcome == .saved_not_shown);
@@ -4575,6 +4676,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 outcome,
                 conn.is_datastar_request,
                 if (cookie_header.len > 0) cookie_header.slice() else null,
+                reference,
             );
             assert(len > 0);
             // Before set_response, which may send at once and reads it.
@@ -4656,10 +4758,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     active_slots += 1;
                     // Pair: set where the operation took the slot.
                     assert(slot.now_ms > 0);
+                    assert(slot.reference != 0);
                     server.invariants_slot_kind(slot);
                     if (slot.kind == .cron) cron_slots += 1;
                 } else {
                     assert(slot.kind == .none);
+                    assert(slot.reference == 0);
+                    assert(!slot.time_limit_passed);
                     assert(slot.cron_index == null);
                     assert(slot.connection == null);
                     assert(slot.msg == null);

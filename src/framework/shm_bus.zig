@@ -158,6 +158,12 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// the RESULT's request_id on response — catches sidecar bugs that
         /// respond to the wrong request (silent data corruption).
         sent_request_ids: [slot_count]u64 = [_]u64{0} ** slot_count,
+        /// The length of the CALL last written in each slot, as the
+        /// server wrote it, and of the RESULT delivered for that CALL (0
+        /// until one is): kept out of shared memory, where a sidecar can
+        /// write the header's lengths, for the failure record (`frames`).
+        sent_request_lens: [slot_count]u32 = [_]u32{0} ** slot_count,
+        delivered_response_lens: [slot_count]u32 = [_]u32{0} ** slot_count,
 
         // Message pool — heap-allocated to avoid 4MB inline in Server struct.
         message_pool: ?[*]Message = null,
@@ -389,7 +395,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Extract request_id from CALL frame (offset 1, u64 BE) for
             // verification when the RESULT comes back.
             assert(payload_len >= 9); // tag + request_id minimum
+            assert(payload_len <= slot_data_size);
             self.sent_request_ids[slot_index] = std.mem.readInt(u64, slot.request[1..9], .big);
+            self.sent_request_lens[slot_index] = payload_len;
+            self.delivered_response_lens[slot_index] = 0;
 
             slot.header.request_len = payload_len;
             slot.header.request_crc = shm_layout.crc_frame(payload_len, &slot.request);
@@ -432,7 +441,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
             // Extract request_id from CALL frame for response verification.
             assert(payload_len >= 9);
+            assert(payload_len <= slot_data_size);
             self.sent_request_ids[slot_index] = std.mem.readInt(u64, slot.request[1..9], .big);
+            self.sent_request_lens[slot_index] = payload_len;
+            self.delivered_response_lens[slot_index] = 0;
 
             // Update header (non-atomic — only seq needs ordering).
             // CRC convention (len ++ payload) is defined in shm_layout.
@@ -466,6 +478,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // unfinished work — acceptable because a callback panic means
             // the server is crashing anyway (assert failure).
             self.slot_free(slot, slot_index);
+            self.delivered_response_lens[slot_index] = response_len;
 
             if (self.on_frame_fn) |cb| {
                 cb(self.context.?, slot_index, slot.response[0..response_len]);
@@ -588,6 +601,33 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             if (!self.call_outstanding[slot_index]) return;
             self.slot_free(&region.slots[slot_index], slot_index);
         }
+
+        /// A request's CALL and the RESULT delivered for it, where they
+        /// are: for the failure record (`server_failures.zig`), when the
+        /// request fails. Both are empty unless the slot's last CALL is
+        /// `request_id`'s, and the answer is empty until one was
+        /// delivered. They are read from shared memory, which a sidecar
+        /// can write: a record holds them as the sidecar left them.
+        pub fn frames(self: *const SharedMemoryBus, slot_index: u8, request_id: u64) Frames {
+            assert(slot_index < slot_count);
+            const region = self.region orelse return .{};
+            if (request_id == 0) return .{};
+            if (self.sent_request_ids[slot_index] != request_id) return .{};
+            const slot = &region.slots[slot_index];
+            const call_len = self.sent_request_lens[slot_index];
+            const answer_len = self.delivered_response_lens[slot_index];
+            assert(call_len >= 9);
+            assert(call_len <= slot_data_size);
+            assert(answer_len <= slot_data_size);
+            // Not this request's CALL any more, written over by a sidecar.
+            if (std.mem.readInt(u64, slot.request[1..9], .big) != request_id) return .{};
+            return .{ .call = slot.request[0..call_len], .answer = slot.response[0..answer_len] };
+        }
+
+        pub const Frames = struct {
+            call: []const u8 = "",
+            answer: []const u8 = "",
+        };
 
         /// Poll all slots for new responses. Called from the server
         /// tick loop. Cost: slot_count atomic loads per tick.

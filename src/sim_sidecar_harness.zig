@@ -27,6 +27,8 @@ const sse = @import("framework/sse.zig");
 const wal_framework = @import("framework/wal.zig");
 const EntryHeader = wal_framework.EntryHeader;
 const revocations = @import("framework/revocations.zig");
+const failure_record = @import("framework/failure_record.zig");
+const checksum = @import("framework/checksum.zig").checksum;
 
 /// The example's tables. A project without Zig code gives the server
 /// no schema: `tiger-web schema apply` creates its tables in the
@@ -259,6 +261,17 @@ const SimSidecar = struct {
     /// none of that with a failure; the server must not read it.
     handle_fails: bool,
 
+    /// When set, a failure flag (`handle_fails`, `route_prefetch_fails`)
+    /// carries this text, as the SDK's (`[phase] .operation: why`).
+    fail_text: ?[]const u8,
+
+    /// The last CALL this sidecar read and the RESULT it wrote for it,
+    /// by checksum and length: what a failure record keeps of them.
+    call_last_checksum: u128,
+    call_last_len: u32,
+    answer_last_checksum: u128,
+    answer_last_len: u32,
+
     /// As `handle_fails`, for a worker_completion RESULT.
     completion_fails: bool,
 
@@ -435,6 +448,11 @@ const SimSidecar = struct {
             .handle_fails = false,
             .completion_fails = false,
             .route_prefetch_fails = false,
+            .fail_text = null,
+            .call_last_checksum = 0,
+            .call_last_len = 0,
+            .answer_last_checksum = 0,
+            .answer_last_len = 0,
             .process = process_first + slot,
             .dispatch_args_override = null,
             .completion_calls_processed = 0,
@@ -543,6 +561,8 @@ const SimSidecar = struct {
 
             // Parse and respond.
             const payload = shm_slot.request[0..request_len];
+            self.call_last_checksum = checksum(payload);
+            self.call_last_len = request_len;
             self.process_call(payload, shm_slot, @intCast(slot_idx));
         }
     }
@@ -772,16 +792,24 @@ const SimSidecar = struct {
         }
 
         // Build RESULT frame using protocol helper, write to SHM.
+        const data: []const u8 = if (flag == .route_declined)
+            ""
+        else if (flag == .failure and self.fail_text != null)
+            self.fail_text.?
+        else
+            data_buf[0..data_pos];
         const pos = protocol.build_result(
             &shm_slot.response,
             request_id,
             flag,
-            if (flag == .route_declined) "" else data_buf[0..data_pos],
+            data,
         ) orelse return;
 
         // Set response metadata + CRC + state.
         const response_len: u32 = @intCast(pos);
         shm_slot.header.response_len = response_len;
+        self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
+        self.answer_last_len = response_len;
 
         var crc = Crc32.init();
         crc.update(std.mem.asBytes(&response_len));
@@ -1177,6 +1205,10 @@ pub const TestHarness = struct {
     /// main.zig takes them. The simulation has no processes to kill.
     killed: [killed_max]std.posix.pid_t,
     killed_count: u8,
+    /// The failure record, in memory, for the tests that ask for it
+    /// (`failures_record`): no file is made.
+    failures: ?failure_record.Writer,
+    failures_memory: ?[]u8,
 
     const killed_max = 8;
 
@@ -1206,6 +1238,8 @@ pub const TestHarness = struct {
         h.post_count = 0;
         h.wal = null;
         h.killed_count = 0;
+        h.failures = null;
+        h.failures_memory = null;
         // A stale file from a crashed run would be recovered as state.
         if (options.wal) std.posix.unlink(wal_path) catch {};
         try h.server_start(options.wal);
@@ -1240,6 +1274,7 @@ pub const TestHarness = struct {
             pending_index,
         );
         h.server.wire_connections();
+        if (h.failures) |*writer| h.server.failures = writer;
         try h.server.wire_sidecar_test(h.allocator);
         h.server.sidecar_bus.listen_fd = sidecar_listen_fd;
 
@@ -1280,8 +1315,42 @@ pub const TestHarness = struct {
         const wal = h.wal != null;
         h.server_stop();
         h.storage.deinit();
+        if (h.failures_memory) |memory| h.allocator.free(memory);
         if (wal) std.posix.unlink(wal_path) catch {};
     }
+
+    /// Keep a failure record of `slot_count` slots in memory, with
+    /// the frames when `inputs` (`--failures-inputs`).
+    pub fn failures_record(h: *TestHarness, slot_count: u32, inputs: bool) !void {
+        assert(h.failures == null);
+        const memory = try h.allocator.alloc(u8, failure_record.file_size(slot_count));
+        @memset(memory, 0);
+        h.failures_memory = memory;
+        h.failures = failure_record.Writer.init_memory(memory, .{
+            .slot_count = slot_count,
+            .inputs = inputs,
+            .registry_checksum = registry_checksum_compiled,
+        });
+        h.server.failures = &h.failures.?;
+    }
+
+    /// The record of `reference` in the failure record, or null.
+    pub fn failure_find(h: *TestHarness, reference: u128) ?FailureFound {
+        const writer = &h.failures.?;
+        var found: FailureFound = undefined;
+        found.index = failure_record.find(
+            writer.target,
+            writer.slot_count,
+            reference,
+            &found.header,
+        ) orelse return null;
+        return found;
+    }
+
+    pub const FailureFound = struct {
+        index: u32,
+        header: failure_record.SlotHeader,
+    };
 
     pub fn all_bus_connections_closed(h: *TestHarness) bool {
         for (&h.server.sidecar_bus.connections) |*conn| {

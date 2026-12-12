@@ -399,6 +399,13 @@ pub const EventMetric = union(enum) {
     streams_ended_failing,
     streams_ended_send_overdue,
 
+    // Ours: the failure record (`framework/failure_record.zig`). The
+    // records written, those dropped past the bound of a tick
+    // (`failure_records_per_tick_max`), and those whose write failed.
+    failure_records_written,
+    failure_records_dropped,
+    failure_records_unwritten,
+
     pub const slot_limits = std.enums.EnumArray(Tag, u32).init(.{
         .connections_active = 1,
         .connections_receiving = 1,
@@ -420,6 +427,9 @@ pub const EventMetric = union(enum) {
         .stream_pauses = 1,
         .streams_ended_failing = 1,
         .streams_ended_send_overdue = 1,
+        .failure_records_written = 1,
+        .failure_records_dropped = 1,
+        .failure_records_unwritten = 1,
     });
 
     pub const slot_bases = array: {

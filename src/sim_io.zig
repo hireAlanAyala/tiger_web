@@ -451,6 +451,12 @@ pub const SimIO = struct {
             return failure_page.outcome_of(self.body);
         }
 
+        /// The reference a failure page gives (`failure_page.reference_of`),
+        /// null for any other page and for a failure answered without a slot.
+        pub fn reference(self: HttpResponse) ?u128 {
+            return failure_page.reference_of(self.body);
+        }
+
         /// Whether the operation succeeded — works for both HTTP and SSE.
         /// Status 200 is every answer: a handler's page, not the
         /// framework's failure page, and no error fragment.
