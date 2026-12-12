@@ -88,6 +88,7 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
         .trace_max = cli.@"trace-max",
         .failures = cli.failures,
         .failures_inputs = cli.failures_inputs,
+        .failures_calls = cli.failures_calls,
     }) catch |err| {
         log.err("server failed: {}", .{err});
         std.process.exit(1);
@@ -111,6 +112,9 @@ pub const ServerOptions = struct {
     failures: u32 = failure_record.slots_default,
     /// The failure record keeps each failure's CALL and answer.
     failures_inputs: bool = false,
+    /// The failure record keeps every CALL answered, with its answer,
+    /// not only failures; its inputs too (`failure_record.Options.calls`).
+    failures_calls: bool = false,
 };
 
 /// Run the server. Returns errors instead of calling process.exit.
@@ -173,7 +177,9 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     var failures: ?failure_record.Writer = if (opts.failures == 0) null else blk: {
         break :blk failure_record.Writer.open(failures_path, .{
             .slot_count = opts.failures,
-            .inputs = opts.failures_inputs,
+            // A call record is its frames: calls keep inputs.
+            .inputs = opts.failures_inputs or opts.failures_calls,
+            .calls = opts.failures_calls,
             .registry_checksum = comptime protocol.registry_checksum(App.Operation),
         }) catch |err| switch (err) {
             // Said by `open`; the server runs without a record.
@@ -401,12 +407,16 @@ fn failures_run(allocator: std.mem.Allocator, cli: FailuresArgs) !void {
         .name_of = &operation_name,
     };
     const prefix = cli.reference orelse {
-        const count = try command.list(allocator, source, slot_count, names, stdout);
+        if (cli.raw or cli.call != null) {
+            try stderr.print("error: --raw and --call name a record: give its reference\n", .{});
+            std.process.exit(1);
+        }
+        const count = try command.list(allocator, source, slot_count, names, cli.calls, stdout);
         if (count == 0) try stderr.print("{s}: no records\n", .{path});
         return;
     };
     var header: failure_record.SlotHeader = undefined;
-    const index = command.lookup(source, slot_count, prefix, &header) catch |err| {
+    _ = command.lookup(source, slot_count, prefix, &header) catch |err| {
         try stderr.print("error: {s}: '{s}': {s}\n", .{ path, prefix, switch (err) {
             error.PrefixInvalid => "a reference is 8 to 32 hex digits",
             error.NotFound => "no record has this reference",
@@ -414,17 +424,64 @@ fn failures_run(allocator: std.mem.Allocator, cli: FailuresArgs) !void {
         } });
         std.process.exit(1);
     };
+    try failures_reference_run(allocator, cli, source, slot_count, names, path, header.reference);
+}
+
+/// One reference's records: every one in full, or one's frames (`--raw`).
+fn failures_reference_run(
+    allocator: std.mem.Allocator,
+    cli: FailuresArgs,
+    source: failure_record.Target,
+    slot_count: u32,
+    names: @import("failures_command.zig").Names,
+    path: []const u8,
+    reference: u128,
+) !void {
+    const command = @import("failures_command.zig");
+    const stdout = std.io.getStdOut().writer();
+    const stderr = std.io.getStdErr().writer();
+    if (!cli.raw) {
+        const shown = try command.show_reference(
+            allocator,
+            stdout,
+            source,
+            slot_count,
+            reference,
+            cli.call,
+            names,
+        );
+        if (shown == 0) {
+            try stderr.print("error: {s}: {x:0>32}: no record of CALL {?d}\n", .{
+                path,
+                reference,
+                cli.call,
+            });
+            std.process.exit(1);
+        }
+        return;
+    }
+    var header: failure_record.SlotHeader = undefined;
+    const index = command.raw_pick(
+        allocator,
+        source,
+        slot_count,
+        reference,
+        cli.call,
+        &header,
+    ) catch |err| {
+        try stderr.print("error: {s}: {x:0>32}: {s}\n", .{ path, reference, switch (err) {
+            error.NotFound => "no record of that CALL",
+            error.CallNeeded => "it has a record per CALL: name one with --call=<n>",
+            else => |e| return e,
+        } });
+        std.process.exit(1);
+    };
     const frames = try allocator.create([failure_record.frames_size]u8);
     defer allocator.destroy(frames);
 
-    const len = header.call_len + header.answer_len;
-    const checked = len > 0 and
-        failure_record.slot_frames_read(source, slot_count, index, &header, frames);
-    const frames_checked: ?[]const u8 = if (checked) frames[0..len] else null;
-    try command.show(if (cli.raw) stderr else stdout, &header, names, frames_checked);
-    if (cli.raw) {
-        if (frames_checked) |bytes| try stdout.writeAll(bytes);
-    }
+    const frames_checked = command.frames_checked(source, slot_count, index, &header, frames);
+    try command.show(stderr, &header, names, frames_checked);
+    if (frames_checked) |bytes| try stdout.writeAll(bytes);
 }
 
 /// The slots of the file: its header's, or, when the header does not
@@ -730,6 +787,11 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
     }
     if (opts.failures_inputs and opts.failures == 0) {
         log.err("--failures-inputs keeps inputs in the failure record, and --failures=0 " ++
+            "keeps none", .{});
+        return error.InvalidConfig;
+    }
+    if (opts.failures_calls and opts.failures == 0) {
+        log.err("--failures-calls keeps every call in the failure record, and --failures=0 " ++
             "keeps none", .{});
         return error.InvalidConfig;
     }
@@ -1060,7 +1122,7 @@ const Command = union(enum) {
         \\  tiger-web start     [options] [-- sidecar-command...]
         \\  tiger-web trace     --max=<size> :<port>
         \\  tiger-web schema    [--db=<path>] apply <file.sql>
-        \\  tiger-web failures  [--raw] <db> [<reference>]
+        \\  tiger-web failures  [--calls] [--call=<n>] [--raw] <db> [<reference>]
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:
@@ -1069,10 +1131,13 @@ const Command = union(enum) {
         \\  schema     Apply SQL schema to the database
         \\  failures   The failure record beside <db> (<db>.failures; a path with
         \\             .failures in it, one moved aside too, is read as given):
-        \\             every record, newest first; with a reference (8 to 32 of
-        \\             its hex digits), that record in full; --raw writes its
-        \\             CALL then its answer to stdout. Only reads: safe beside a
-        \\             running server
+        \\             every failure, newest first, and with --calls every call
+        \\             recorded too (--failures-calls); with a reference (8 to 32
+        \\             of its hex digits), its records in full, one per CALL
+        \\             (--call=<n>: CALL n's only); --raw writes one record's
+        \\             CALL then its answer to stdout (--call=<n> picks it when
+        \\             there are several). Only reads: safe beside a running
+        \\             server
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
         \\
         \\Development commands (via zig build):
@@ -1099,8 +1164,13 @@ pub const StartArgs = struct {
     /// failure (`failure_record.zig`). 0 keeps none.
     failures: u32 = failure_record.slots_default,
     /// Keep each failure's CALL and answer, the user's input with
-    /// them. `tiger-web dev` passes it.
+    /// them.
     failures_inputs: bool = false,
+    /// Keep every CALL the sidecar answered, with its answer, not only
+    /// failures: what replay gives the sidecar again. Implies
+    /// `--failures-inputs`. `tiger-web dev` passes it, with
+    /// `--failures=4096` (`failure_record.slots_development`).
+    failures_calls: bool = false,
     /// Extended args after `--` are the sidecar command argv.
     @"--": void,
 };
@@ -1145,6 +1215,10 @@ pub const BenchmarkArgs = struct {
 pub const FailuresArgs = struct {
     /// Write the record's CALL and answer, as bytes, to stdout.
     raw: bool = false,
+    /// List the call records too, not only failures.
+    calls: bool = false,
+    /// The record of this CALL of the reference's operation, from 1.
+    call: ?u8 = null,
     @"--": void,
     /// The database the record is beside, or the record's own file.
     db: []const u8,

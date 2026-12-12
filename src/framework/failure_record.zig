@@ -38,6 +38,14 @@
 //! does not check is skipped. At most `failure_records_per_tick_max`
 //! records are written per tick; the rest are counted as dropped.
 //!
+//! With `Options.calls` (`--failures-calls`, which `tiger-web dev`
+//! passes) the ring keeps a record of every CALL the sidecar answered
+//! and the server took, not only of failures: a call record
+//! (`Outcome.answered`, no cause), in the same slots and format, its
+//! CALL and answer kept, for replay to give the CALL again and compare
+//! the answers. A CALL has one record at most: a call record, or the
+//! failure record of the operation that failed holding it.
+//!
 //! Domain-free: an operation is its wire value (`protocol.OperationValue`)
 //! and the record names the registry it belongs to.
 
@@ -53,8 +61,10 @@ const checksum = checksum_module.checksum;
 const ChecksumStream = checksum_module.ChecksumStream;
 
 /// The format a server reads and writes. A file of another version is
-/// moved aside, never read as this one (`open`).
-pub const format_version: u32 = 1;
+/// moved aside, never read as this one (`open`). Version 2: call
+/// records (`Outcome.answered`, cause 0) and the CALL's number in its
+/// operation (`SlotHeader.call_number`).
+pub const format_version: u32 = 2;
 
 /// "tigerfai" in ASCII, as a little-endian u64: what tells a failure
 /// file from anything else at the path.
@@ -82,6 +92,24 @@ pub const slot_size = header_size + frames_size;
 /// for.
 pub const slots_default = 256;
 
+/// The slots `tiger-web dev` asks for, with call records kept
+/// (`Options.calls`). Successes share the ring with failures there, so
+/// the ring is larger, so that a failure is still there when the
+/// developer turns to it. A developer clicking through a page makes a
+/// few calls a second (one or two a request, more with live pages
+/// re-rendered); at 10 a second 4,096 slots hold the last 7 minutes,
+/// at 1 a second over an hour. A load test against `dev` goes round the
+/// ring in seconds, which is what the ring is for: the newest.
+///
+/// Disk, the file being sparse: the logical size is 2.0 GiB (4,096 *
+/// 516 KiB). A slot costs its 4 KiB header and the frames written: a
+/// request with a CALL of 2 KiB and a page of 30 KiB is 36 KiB, 144 MiB
+/// when every slot holds one; every slot holding the largest (two
+/// frames of 256 KiB) is the 2.0 GiB of the logical size. The scan at
+/// start reads 16 MiB of headers. Storage is cheap
+/// (`docs/internal/decision-failure-record.md`).
+pub const slots_development = 4_096;
+
 /// The most slots a server is given. Bounds the scan at start, which
 /// reads every slot's header (16,384 * 4 KiB = 64 MiB, most of it holes
 /// read as zeros), and the file's logical size (8.1 GiB).
@@ -106,6 +134,8 @@ comptime {
     assert(slot_size % header_size == 0);
     assert(protocol.failure_text_max < header_size);
     assert(slots_default <= slots_max);
+    assert(slots_development <= slots_max);
+    assert(slots_default < slots_development);
     assert(failure_records_per_tick_max > 0);
     assert(@as(u64, slots_max) * slot_size + header_size <= std.math.maxInt(i64));
 }
@@ -220,11 +250,16 @@ pub const Stage = enum(u8) {
 };
 
 /// What the user was told (`failure_page.Outcome`), numbered for the
-/// file.
+/// file; or, for a call record, that the CALL was answered.
 pub const Outcome = enum(u8) {
     nothing_applied = 1,
     failed = 2,
     saved_not_shown = 3,
+    /// Not a failure: a call record (`Options.calls`). The sidecar
+    /// answered the CALL, the server took the answer and went on with
+    /// it: to the operation's next CALL, or to its commit. A record
+    /// with this outcome has no cause (0 in the file) and no kind.
+    answered = 4,
 };
 
 /// The file's first page.
@@ -289,9 +324,14 @@ pub const SlotHeader = extern struct {
     slot_kind: u8 = 0,
     stage: u8 = 0,
     kind: u8 = 0,
+    /// 0 for a call record (`Outcome.answered`).
     cause: u8 = 0,
     outcome: u8 = 0,
-    reserved: [1]u8 = @splat(0),
+    /// The CALL the frames are, by its number in its operation, from 1:
+    /// a request of two round trips, or one rerouted, has two. With the
+    /// reference it names one CALL. 0 when no CALL was sent (a native
+    /// handler's, a cron's whose CALL never went out, a worker's run).
+    call_number: u8 = 0,
     /// The sidecar's text with the failure flag: why, in its words.
     failure_text: [protocol.failure_text_max]u8 = @splat(0),
     padding: [2944]u8 = @splat(0),
@@ -311,18 +351,27 @@ pub const SlotHeader = extern struct {
         assert(header.failure_text_len <= protocol.failure_text_max);
         return header.failure_text[0..header.failure_text_len];
     }
+
+    /// A call record, not a failure's.
+    pub fn answered(header: *const SlotHeader) bool {
+        return header.outcome == @intFromEnum(Outcome.answered);
+    }
 };
 
-/// One failure, as the server gives it.
+/// One failure, or one CALL answered, as the server gives it.
 pub const Record = struct {
     reference: u128,
     time_ms: i64,
     slot_kind: SlotKind,
     operation: protocol.OperationValue,
-    /// Null for a worker's run.
+    /// Null for a worker's run. For a call record, the stage its CALL
+    /// waited in: `route_prefetch_pending` or `handle_pending`.
     stage: ?Stage,
-    cause: Cause,
+    /// Null for a call record, and only for one (`Outcome.answered`).
+    cause: ?Cause,
     outcome: Outcome,
+    /// `SlotHeader.call_number`.
+    call_number: u8 = 0,
     applied_op: u64 = 0,
     applied_checksum: u128 = 0,
     dispatch_op: u64 = 0,
@@ -345,6 +394,10 @@ pub const Options = struct {
     slot_count: u32,
     /// Keep the CALL and answer frames (`--failures-inputs`).
     inputs: bool,
+    /// Keep a record of every CALL answered, not only of failures
+    /// (`--failures-calls`). Needs `inputs`: a call record is its
+    /// frames.
+    calls: bool,
     /// The registry of the operations the server records
     /// (`protocol.registry_checksum`).
     registry_checksum: u32,
@@ -369,6 +422,7 @@ pub const Writer = struct {
     target: Target,
     slot_count: u32,
     inputs: bool,
+    calls: bool,
     registry_checksum: u32,
     /// The next record's number: one past the highest found at start.
     sequence_next: u64,
@@ -402,6 +456,7 @@ pub const Writer = struct {
         assert(path.len > 0);
         assert(options.slot_count > 0);
         assert(options.slot_count <= slots_max);
+        if (options.calls) assert(options.inputs);
         const fd = file_open(path, options) catch |err| switch (err) {
             error.NoSpaceLeft, error.DiskQuota => {
                 log.warn("{s}: no room on the disk for the failure record's header " ++
@@ -417,14 +472,16 @@ pub const Writer = struct {
             .target = .{ .file = fd },
             .slot_count = options.slot_count,
             .inputs = options.inputs,
+            .calls = options.calls,
             .registry_checksum = options.registry_checksum,
             .sequence_next = 0,
         };
         writer.sequence_next = sequence_scan(writer.target, writer.slot_count);
-        log.info("{s}: {d} slots, inputs {s}, next record {d}", .{
+        log.info("{s}: {d} slots, inputs {s}, calls {s}, next record {d}", .{
             path,
             writer.slot_count,
             if (writer.inputs) "kept" else "not kept",
+            if (writer.calls) "kept" else "not kept",
             writer.sequence_next,
         });
         return writer;
@@ -435,12 +492,14 @@ pub const Writer = struct {
     pub fn init_memory(memory: []u8, options: Options) Writer {
         assert(memory.len == file_size(options.slot_count));
         assert(stdx.zeroed(memory));
+        if (options.calls) assert(options.inputs);
         const header = file_header(options.slot_count);
         stdx.copy_disjoint(.exact, u8, memory[0..header_size], std.mem.asBytes(&header));
         return .{
             .target = .{ .memory = memory },
             .slot_count = options.slot_count,
             .inputs = options.inputs,
+            .calls = options.calls,
             .registry_checksum = options.registry_checksum,
             .sequence_next = 0,
         };
@@ -462,10 +521,22 @@ pub const Writer = struct {
         assert(record.failure_text.len <= protocol.failure_text_max);
         assert(record.call.len <= protocol.frame_max);
         assert(record.answer.len <= protocol.frame_max);
-        if (record.outcome != .saved_not_shown) assert(record.applied_op == 0);
+        if (record.outcome != .saved_not_shown and record.outcome != .answered) {
+            assert(record.applied_op == 0);
+        }
+        // Pair: a call record, and only one, has no cause; it is kept
+        // only when asked for, has its CALL, and no failure text.
+        assert((record.cause == null) == (record.outcome == .answered));
+        if (record.outcome == .answered) {
+            assert(writer.calls);
+            assert(record.call_number > 0);
+            assert(record.failure_text.len == 0);
+            assert(record.stage == .handle_pending or record.stage == .route_prefetch_pending);
+        }
         // Pair: only a worker's run is outside the pipeline's stages,
         // and only a run or a completion names a dispatch.
         assert((record.stage == null) == (record.slot_kind == .worker_run));
+        if (record.slot_kind == .worker_run) assert(record.call_number == 0);
         if (record.slot_kind == .worker_run) assert(record.dispatch_op > 0);
         if (record.dispatch_op == 0) assert(record.attempt == 0);
         assert(writer.tick_records <= failure_records_per_tick_max);
@@ -538,9 +609,10 @@ pub const Writer = struct {
             .failure_text_len = @intCast(record.failure_text.len),
             .slot_kind = @intFromEnum(record.slot_kind),
             .stage = if (record.stage) |stage| @intFromEnum(stage) else 0,
-            .kind = @intFromEnum(kind_of(record.cause)),
-            .cause = @intFromEnum(record.cause),
+            .kind = if (record.cause) |cause| @intFromEnum(kind_of(cause)) else 0,
+            .cause = if (record.cause) |cause| @intFromEnum(cause) else 0,
             .outcome = @intFromEnum(record.outcome),
+            .call_number = record.call_number,
         };
         stdx.copy_disjoint(
             .inexact,
@@ -800,6 +872,35 @@ pub fn find(source: Target, slot_count: u32, reference: u128, header: *SlotHeade
     return index;
 }
 
+/// A record found in the file: its slot and its number.
+pub const Found = struct {
+    index: u32,
+    sequence: u64,
+
+    fn older(_: void, a: Found, b: Found) bool {
+        return a.sequence < b.sequence;
+    }
+};
+
+/// The records of this reference, oldest first, in `found`: a request
+/// of two round trips has a record per CALL. Its headers are read
+/// once: a reader beside a running server reads each again and checks
+/// its number before trusting it.
+pub fn find_all(source: Target, slot_count: u32, reference: u128, found: []Found) []Found {
+    assert(reference != 0);
+    assert(found.len >= slot_count);
+    var header: SlotHeader = undefined;
+    var count: u32 = 0;
+    for (0..slot_count) |index| {
+        if (slot_header_read(source, slot_count, @intCast(index), &header) != .valid) continue;
+        if (header.reference != reference) continue;
+        found[count] = .{ .index = @intCast(index), .sequence = header.sequence };
+        count += 1;
+    }
+    std.mem.sort(Found, found[0..count], {}, Found.older);
+    return found[0..count];
+}
+
 /// How many slots hold a record that checks.
 pub fn count_valid(source: Target, slot_count: u32) u32 {
     var header: SlotHeader = undefined;
@@ -850,6 +951,7 @@ test "failure record: a record round-trips, with its frames and without" {
         var writer = Writer.init_memory(memory, .{
             .slot_count = 4,
             .inputs = inputs,
+            .calls = false,
             .registry_checksum = test_registry,
         });
         const record = test_record(0xabc);
@@ -890,6 +992,53 @@ test "failure record: a record round-trips, with its frames and without" {
     }
 }
 
+test "failure record: call records, a CALL each, found together under their reference" {
+    const memory = try test_memory(4);
+    defer testing.allocator.free(memory);
+
+    var writer = Writer.init_memory(memory, .{
+        .slot_count = 4,
+        .inputs = true,
+        .calls = true,
+        .registry_checksum = test_registry,
+    });
+    // A request of two round trips: its route trip answered, then its
+    // handle trip, committed in log entry 9.
+    var route_trip = test_record(0xabc);
+    route_trip.stage = .route_prefetch_pending;
+    route_trip.cause = null;
+    route_trip.outcome = .answered;
+    route_trip.call_number = 1;
+    route_trip.failure_text = "";
+    var handle_trip = route_trip;
+    handle_trip.stage = .handle_pending;
+    handle_trip.call_number = 2;
+    handle_trip.applied_op = 9;
+    handle_trip.call = "CALL-2";
+    try testing.expectEqual(Written.written, writer.write(&test_record(0xdef)));
+    try testing.expectEqual(Written.written, writer.write(&route_trip));
+    try testing.expectEqual(Written.written, writer.write(&handle_trip));
+
+    var found_buffer: [4]Found = undefined;
+    const found = find_all(writer.target, 4, 0xabc, &found_buffer);
+    try testing.expectEqual(@as(usize, 2), found.len);
+    var header: SlotHeader = undefined;
+    for (found, [_]u8{ 1, 2 }) |record, call_number| {
+        try testing.expectEqual(
+            SlotRead.valid,
+            slot_header_read(writer.target, 4, record.index, &header),
+        );
+        try testing.expect(header.answered());
+        try testing.expectEqual(call_number, header.call_number);
+        try testing.expectEqual(@as(u8, 0), header.cause);
+        try testing.expectEqual(@as(u8, 0), header.kind);
+        try testing.expectEqual(@as(u64, if (call_number == 2) 9 else 0), header.applied_op);
+    }
+    try testing.expectEqual(@as(usize, 1), find_all(writer.target, 4, 0xdef, &found_buffer).len);
+    // The newest of the reference is its last CALL.
+    try testing.expectEqual(found[1].index, find(writer.target, 4, 0xabc, &header).?);
+}
+
 test "failure record: a torn slot is skipped, and the scan finds the newest" {
     const memory = try test_memory(4);
     defer testing.allocator.free(memory);
@@ -897,6 +1046,7 @@ test "failure record: a torn slot is skipped, and the scan finds the newest" {
     var writer = Writer.init_memory(memory, .{
         .slot_count = 4,
         .inputs = true,
+        .calls = false,
         .registry_checksum = test_registry,
     });
     for (1..4) |reference| {
@@ -930,6 +1080,7 @@ test "failure record: wrap-around overwrites the oldest" {
     var writer = Writer.init_memory(memory, .{
         .slot_count = 3,
         .inputs = false,
+        .calls = false,
         .registry_checksum = test_registry,
     });
     for (1..6) |reference| {
@@ -955,6 +1106,7 @@ test "failure record: at most failure_records_per_tick_max a tick, the rest drop
     var writer = Writer.init_memory(memory, .{
         .slot_count = 64,
         .inputs = false,
+        .calls = false,
         .registry_checksum = test_registry,
     });
     for (1..failure_records_per_tick_max + 4) |reference| {
@@ -984,6 +1136,7 @@ test "failure record: a file of other slots is moved aside, a new one begun" {
         var writer = try Writer.open(path, .{
             .slot_count = 4,
             .inputs = false,
+            .calls = false,
             .registry_checksum = test_registry,
         });
         defer writer.deinit();
@@ -997,6 +1150,7 @@ test "failure record: a file of other slots is moved aside, a new one begun" {
         var writer = try Writer.open(path, .{
             .slot_count = 4,
             .inputs = false,
+            .calls = false,
             .registry_checksum = test_registry,
         });
         defer writer.deinit();
@@ -1012,6 +1166,7 @@ test "failure record: a file of other slots is moved aside, a new one begun" {
         var writer = try Writer.open(path, .{
             .slot_count = 8,
             .inputs = false,
+            .calls = false,
             .registry_checksum = test_registry,
         });
         defer writer.deinit();

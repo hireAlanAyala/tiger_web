@@ -394,6 +394,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// sidecar was killed or its connection closed
             /// (`cancel_slot`, `stream_release`).
             stream_answered: bool = false,
+            /// The CALLs sent for its operation so far, and the stage the
+            /// last waits in (`Failures.call_sent`): which CALL a record
+            /// holds.
+            call_number: u8 = 0,
+            call_stage: CommitStage = .idle,
 
             /// Reset pipeline state to idle. Uses struct default init —
             /// total by construction, can't miss a field when new ones are added.
@@ -1270,6 +1275,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.msg = msg;
             slot.sidecar.route_requested = route != null;
             slot.sidecar.request_id = request_id;
+            Failures.call_sent(slot, .handle_pending);
             slot.sidecar.operation = msg.operation;
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;
@@ -1342,6 +1348,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
             slot.sidecar.request_id = request_id;
+            Failures.call_sent(slot, .route_prefetch_pending);
             return true;
         }
 
@@ -2383,6 +2390,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (server.pipeline_slots, 0..) |*slot, si| {
                 if (slot.connection == conn and slot.stage != .idle) {
                     server.tracer.cancel_slot(@intCast(si));
+                    Failures.call_abandoned(server, slot);
                     server.pipeline_reset(slot);
                     break;
                 }
@@ -3696,6 +3704,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 );
             }
             server.handle_lock = null;
+            // Nothing fails the operation past its commit.
+            Failures.call_done(server, slot, wal_op_before);
 
             // Transition .execute_writes → .render.
             server.tracer.stop(.{ .pipeline_stage = .{
@@ -3940,6 +3950,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
             const bus = &server.shm_bus;
+            // The first CALL's frames, before this one is written over
+            // them. The send below fails only when the bus is not ready,
+            // checked above; were it to fail, its failure record would
+            // hold the first CALL again.
+            Failures.call_done(server, slot, null);
             if (!sd.send_call(
                 @TypeOf(bus.*),
                 bus,
@@ -3955,6 +3970,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return false;
             }
             slot.sidecar.request_id = request_id;
+            Failures.call_sent(slot, .handle_pending);
             // The clock restarts with this CALL: time spent on the
             // route round trip or waiting for the mutation turn was not
             // this sidecar's.

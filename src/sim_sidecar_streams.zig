@@ -39,10 +39,10 @@ const Answer = sidecar_harness.Answer;
 
 const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
 
-const order_path = "/orders/aabbccdd11223344aabbccdd11220001";
+pub const order_path = "/orders/aabbccdd11223344aabbccdd11220001";
 const collection_path = "/collections/aabbccdd11223344aabbccdd11220002";
 const sim_page = "<div>sim</div>";
-const client_first = SimIO.client_small_first;
+pub const client_first = SimIO.client_small_first;
 const ticks_max = TestHarness.max_wait_ticks;
 
 comptime {
@@ -88,7 +88,7 @@ fn stream_settled(h: *TestHarness, client: usize) bool {
 
 /// Connect `client` and ask for a stream of `path`: it is open and its
 /// first event sent.
-fn stream_open(h: *TestHarness, client: usize, path: []const u8) !void {
+pub fn stream_open(h: *TestHarness, client: usize, path: []const u8) !void {
     try client_connect(h, client);
     h.io.inject_get_datastar(client, path);
     for (0..ticks_max) |_| {
@@ -800,7 +800,7 @@ test "streams: a revoke ends every stream of its user, of any visitor, and no ot
 
 /// Commit a write of `sql` (a mutation's answer carries it; a stream's
 /// re-render, a read, carries none), on the harness's HTTP client.
-fn table_write(h: *TestHarness, sql: []const u8) void {
+pub fn table_write(h: *TestHarness, sql: []const u8) void {
     const commits = &h.server.state_machine.storage.commits;
     const counter = commits.counter;
     h.prepare_next_request();
@@ -873,7 +873,7 @@ fn expect_pages_beats(h: *TestHarness, client: usize, pages: []const []const u8)
 }
 
 /// Tick everything until `event` has counted `count`.
-fn run_until_counted(h: *TestHarness, event: Trace.EventMetric, count: u64) !u32 {
+pub fn run_until_counted(h: *TestHarness, event: Trace.EventMetric, count: u64) !u32 {
     var ticks: u32 = 0;
     while (metric(h, event) < count) : (ticks += 1) {
         if (ticks > ticks_max) return error.TestUnexpectedResult;

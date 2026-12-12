@@ -1,13 +1,18 @@
-//! `tiger-web failures <db> [<reference>] [--raw]`: reads the failure
-//! record (`framework/failure_record.zig`) and prints it.
+//! `tiger-web failures <db> [<reference>] [--calls] [--call=<n>] [--raw]`:
+//! reads the failure record (`framework/failure_record.zig`) and prints
+//! it.
 //!
-//! With no reference: every record, newest first, one line each. With a
-//! reference (all 32 digits, or a prefix of at least 8 that only one
-//! record's reference begins with): that record in full, every field of
-//! its header by name, its failure text and, when its frames were kept,
-//! the CALL decoded and the answer's size. `--raw` writes the CALL's
-//! bytes and then the answer's to stdout, for a later replay tool, and
-//! the description to stderr.
+//! With no reference: every failure, newest first, one line each; with
+//! `--calls`, the call records too (`--failures-calls`), each marked
+//! `call <n>`. With a reference (all 32 digits, or a prefix of at least
+//! 8 that only one reference begins with): every record of it, oldest
+//! first, each in full, every field of its header by name, its failure
+//! text and, when its frames were kept, the CALL decoded and the
+//! answer's size. A request of two round trips has a record per CALL;
+//! `--call=<n>` shows only its CALL `n`'s. `--raw` writes one record's
+//! CALL bytes and then its answer's to stdout, for a later replay tool,
+//! and the description to stderr: the reference's one record, or the
+//! one `--call` names (`raw_pick`).
 //!
 //! Only reads. A slot the server is writing is skipped by its checksum,
 //! so the command runs beside a running server, and on a file that was
@@ -39,15 +44,11 @@ pub const Names = struct {
     }
 };
 
-/// A record found in the file: its slot and its number.
-const Found = struct {
-    index: u32,
-    sequence: u64,
+const Found = failure_record.Found;
 
-    fn newer(_: void, a: Found, b: Found) bool {
-        return a.sequence > b.sequence;
-    }
-};
+fn newer(_: void, a: Found, b: Found) bool {
+    return a.sequence > b.sequence;
+}
 
 /// The slots whose header checks, newest first, in `found`.
 fn records_find(source: Target, slot_count: u32, found: []Found) []Found {
@@ -60,17 +61,21 @@ fn records_find(source: Target, slot_count: u32, found: []Found) []Found {
         found[count] = .{ .index = @intCast(index), .sequence = header.sequence };
         count += 1;
     }
-    std.mem.sort(Found, found[0..count], {}, Found.newer);
+    std.mem.sort(Found, found[0..count], {}, newer);
     return found[0..count];
 }
 
-/// Every record, newest first, one line each: when, its reference, its
-/// kind and cause, the operation, and what its user was told.
+/// Every failure, newest first, one line each: when, its reference, its
+/// kind and cause, the operation, and what its user was told. With
+/// `calls`, the call records too, marked `call <n>` and the stage its
+/// CALL waited in where a failure has its kind and cause. Returns how
+/// many lines.
 pub fn list(
     allocator: std.mem.Allocator,
     source: Target,
     slot_count: u32,
     names: Names,
+    calls: bool,
     out: anytype,
 ) !u32 {
     assert(slot_count > 0);
@@ -80,23 +85,121 @@ pub fn list(
 
     const found = records_find(source, slot_count, found_buffer);
     var header: SlotHeader = undefined;
+    var listed: u32 = 0;
     for (found) |record| {
         const read = failure_record.slot_header_read(source, slot_count, record.index, &header);
         // Written over since it was found: the server is running.
         if (read != .valid or header.sequence != record.sequence) continue;
+        if (header.answered() and !calls) continue;
         try time_write(out, header.time_ms);
-        try out.print("  {x:0>32}  {s}  {s}  ", .{
-            header.reference,
-            enum_name(failure_record.Kind, header.kind),
-            enum_name(failure_record.Cause, header.cause),
-        });
+        if (header.answered()) {
+            try out.print("  {x:0>32}  call {d}  {s}  ", .{
+                header.reference,
+                header.call_number,
+                stage_name(header.stage),
+            });
+        } else {
+            try out.print("  {x:0>32}  {s}  {s}  ", .{
+                header.reference,
+                enum_name(failure_record.Kind, header.kind),
+                enum_name(failure_record.Cause, header.cause),
+            });
+        }
         try operation_write(out, names, &header);
         try out.print("  {s}  {s}\n", .{
             enum_name(failure_record.SlotKind, header.slot_kind),
             enum_name(failure_record.Outcome, header.outcome),
         });
+        listed += 1;
     }
-    return @intCast(found.len);
+    return listed;
+}
+
+/// Every record of `reference`, oldest first, each in full with its
+/// frames when they check; with `call_number`, only that CALL's.
+/// Returns how many were shown.
+pub fn show_reference(
+    allocator: std.mem.Allocator,
+    out: anytype,
+    source: Target,
+    slot_count: u32,
+    reference: u128,
+    call_number: ?u8,
+    names: Names,
+) !u32 {
+    assert(reference != 0);
+    const found_buffer = try allocator.alloc(Found, slot_count);
+    defer allocator.free(found_buffer);
+
+    const frames = try allocator.create([failure_record.frames_size]u8);
+    defer allocator.destroy(frames);
+
+    var header: SlotHeader = undefined;
+    var shown: u32 = 0;
+    for (failure_record.find_all(source, slot_count, reference, found_buffer)) |record| {
+        const read = failure_record.slot_header_read(source, slot_count, record.index, &header);
+        // Written over since it was found: the server is running.
+        if (read != .valid or header.sequence != record.sequence) continue;
+        if (call_number) |number| if (header.call_number != number) continue;
+        if (shown > 0) try out.writeAll("\n");
+        const bytes = frames_checked(source, slot_count, record.index, &header, frames);
+        try show(out, &header, names, bytes);
+        shown += 1;
+    }
+    return shown;
+}
+
+/// A record's frames when they check, read into `frames`.
+pub fn frames_checked(
+    source: Target,
+    slot_count: u32,
+    index: u32,
+    header: *const SlotHeader,
+    frames: *[failure_record.frames_size]u8,
+) ?[]const u8 {
+    const len = header.call_len + header.answer_len;
+    if (len == 0) return null;
+    if (!failure_record.slot_frames_read(source, slot_count, index, header, frames)) return null;
+    return frames[0..len];
+}
+
+pub const PickError = error{ NotFound, CallNeeded };
+
+/// The one record `--raw` writes: the reference's record, or, when it
+/// has more than one (a CALL each), the one of CALL `call_number`. Its
+/// slot, with its header read into `header`. `CallNeeded` when the
+/// reference has several and no CALL was named.
+pub fn raw_pick(
+    allocator: std.mem.Allocator,
+    source: Target,
+    slot_count: u32,
+    reference: u128,
+    call_number: ?u8,
+    header: *SlotHeader,
+) !u32 {
+    assert(reference != 0);
+    const found_buffer = try allocator.alloc(Found, slot_count);
+    defer allocator.free(found_buffer);
+
+    const found = failure_record.find_all(source, slot_count, reference, found_buffer);
+    var picked: ?u32 = null;
+    for (found) |record| {
+        const read = failure_record.slot_header_read(source, slot_count, record.index, header);
+        if (read != .valid or header.sequence != record.sequence) continue;
+        if (call_number) |number| {
+            if (header.call_number != number) continue;
+        } else if (found.len > 1) {
+            return error.CallNeeded;
+        }
+        // A reference has one record per CALL: a call record, or the
+        // failure of the operation that held it.
+        assert(picked == null);
+        picked = record.index;
+    }
+    const index = picked orelse return error.NotFound;
+    const read = failure_record.slot_header_read(source, slot_count, index, header);
+    if (read != .valid or header.reference != reference) return error.NotFound;
+    return index;
 }
 
 pub const LookupError = error{ PrefixInvalid, NotFound, Ambiguous };
@@ -160,8 +263,14 @@ pub fn show(
     try out.writeAll("operation         ");
     try operation_write(out, names, header);
     try out.print("\nstage             {s}\n", .{stage_name(header.stage)});
-    try out.print("kind              {s}\n", .{enum_name(failure_record.Kind, header.kind)});
-    try out.print("cause             {s}\n", .{enum_name(failure_record.Cause, header.cause)});
+    try out.print("call number       {d}\n", .{header.call_number});
+    if (header.answered() and header.cause == 0) {
+        try out.writeAll("kind              none: a call answered, not a failure\n");
+        try out.writeAll("cause             none\n");
+    } else {
+        try out.print("kind              {s}\n", .{enum_name(failure_record.Kind, header.kind)});
+        try out.print("cause             {s}\n", .{enum_name(failure_record.Cause, header.cause)});
+    }
     try out.print("outcome           {s}\n", .{enum_name(failure_record.Outcome, header.outcome)});
     try out.print("applied op        {d}\n", .{header.applied_op});
     try out.print("applied checksum  {x:0>32}\n", .{header.applied_checksum});
@@ -408,7 +517,8 @@ fn test_record(reference: u128, time_ms: i64) failure_record.Record {
 fn test_writer(memory: []u8) failure_record.Writer {
     return failure_record.Writer.init_memory(memory, .{
         .slot_count = 4,
-        .inputs = false,
+        .inputs = true,
+        .calls = true,
         .registry_checksum = test_registry,
     });
 }
@@ -435,7 +545,7 @@ test "failures command: the listing is newest first, one line each" {
     var output = std.ArrayList(u8).init(testing.allocator);
     defer output.deinit();
 
-    const count = try list(testing.allocator, writer.target, 4, test_names, output.writer());
+    const count = try list(testing.allocator, writer.target, 4, test_names, false, output.writer());
     try testing.expectEqual(@as(u32, 4), count);
     var lines = std.mem.splitScalar(u8, output.items, '\n');
     for ([_]u128{ 0xeeee, 0xdddd, 0xcccc, 0xbbbb }) |reference| {
@@ -453,7 +563,7 @@ test "failures command: the listing is newest first, one line each" {
     // Another registry's records name their operation by number only.
     const other = Names{ .registry_checksum = test_registry + 1, .name_of = &test_name_of };
     output.clearRetainingCapacity();
-    _ = try list(testing.allocator, writer.target, 4, other, output.writer());
+    _ = try list(testing.allocator, writer.target, 4, other, false, output.writer());
     try testing.expect(std.mem.indexOf(u8, output.items, "create_thing") == null);
     try expect_has(output.items, "  (7)  request");
 }
@@ -524,4 +634,93 @@ test "failures command: a CALL is decoded, and one cut short is said" {
     output.clearRetainingCapacity();
     try call_write(output.writer(), frame[0 .. len - 3], test_names, test_registry);
     try expect_has(output.items, "cut short");
+}
+
+test "failures command: call records are listed with --calls, and shown by their reference" {
+    const memory = try testing.allocator.alloc(u8, failure_record.file_size(4));
+    defer testing.allocator.free(memory);
+
+    @memset(memory, 0);
+    var writer = test_writer(memory);
+    const reference: u128 = 0xc0ff_ee00_0000_0000_0000_0000_0000_0001;
+    // A request of two round trips: its route trip answered, its handle
+    // trip failed. And a failure of another request.
+    var route_trip = test_record(reference, 1_765_524_587_000);
+    route_trip.stage = .route_prefetch_pending;
+    route_trip.cause = null;
+    route_trip.outcome = .answered;
+    route_trip.call_number = 1;
+    route_trip.failure_text = "";
+    route_trip.call = "route-call";
+    var handle_trip = test_record(reference, 1_765_524_587_000);
+    handle_trip.call_number = 2;
+    handle_trip.call = "handle-call";
+    _ = writer.write(&route_trip);
+    _ = writer.write(&handle_trip);
+    _ = writer.write(&test_record(0xbbbb, 1_765_524_588_000));
+
+    var output = std.ArrayList(u8).init(testing.allocator);
+    defer output.deinit();
+
+    const source = writer.target;
+    try testing.expectEqual(@as(u32, 2), try list(
+        testing.allocator,
+        source,
+        4,
+        test_names,
+        false,
+        output.writer(),
+    ));
+    try testing.expect(std.mem.indexOf(u8, output.items, "call 1") == null);
+    output.clearRetainingCapacity();
+    try testing.expectEqual(@as(u32, 3), try list(
+        testing.allocator,
+        source,
+        4,
+        test_names,
+        true,
+        output.writer(),
+    ));
+    try expect_has(
+        output.items,
+        "call 1  route_prefetch_pending  .create_thing(7)  request  answered",
+    );
+
+    output.clearRetainingCapacity();
+    try testing.expectEqual(@as(u32, 2), try show_reference(
+        testing.allocator,
+        output.writer(),
+        source,
+        4,
+        reference,
+        null,
+        test_names,
+    ));
+    // Oldest first: the route trip, then the failure.
+    const route_at = std.mem.indexOf(u8, output.items, "call number       1").?;
+    const handle_at = std.mem.indexOf(u8, output.items, "call number       2").?;
+    try testing.expect(route_at < handle_at);
+    try expect_has(output.items, "kind              none: a call answered, not a failure");
+    try expect_has(output.items, "cause             sidecar_failed");
+
+    var header: SlotHeader = undefined;
+    try testing.expectError(
+        error.CallNeeded,
+        raw_pick(testing.allocator, source, 4, reference, null, &header),
+    );
+    try testing.expectError(
+        error.NotFound,
+        raw_pick(testing.allocator, source, 4, reference, 3, &header),
+    );
+    const frames = try testing.allocator.create([failure_record.frames_size]u8);
+    defer testing.allocator.destroy(frames);
+
+    for ([_]u8{ 1, 2 }, [_][]const u8{ "route-call", "handle-call" }) |number, call| {
+        const index = try raw_pick(testing.allocator, source, 4, reference, number, &header);
+        try testing.expectEqual(number, header.call_number);
+        const bytes = frames_checked(source, 4, index, &header, frames).?;
+        try testing.expect(std.mem.startsWith(u8, bytes, call));
+    }
+    _ = try raw_pick(testing.allocator, source, 4, 0xbbbb, null, &header);
+    try testing.expectEqual(@as(u128, 0xbbbb), header.reference);
 }

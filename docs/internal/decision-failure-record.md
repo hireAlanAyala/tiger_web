@@ -39,7 +39,9 @@ its wire value and the registry checksum it belongs to, the protocol
 version, the kind of operation (request, worker completion, cron,
 stream, worker run), the stage it was given up in, the cause and its
 kind, what the user was told (nothing applied, failed, saved but not
-shown) and, when saved, the log entry that holds what was applied. A
+shown) and, when saved, the log entry that holds what was applied,
+and which of its operation's CALLs the frames are (`call_number`, from
+1; 0 when none was sent). A
 worker's run or completion adds its dispatch (log entry and index) and
 attempt. The sidecar's failure text follows, at most 1,024 bytes. Two
 checksums: one of the header (which covers the second), one of the
@@ -197,6 +199,59 @@ passed its deadline or lost its process leaves one record, with its
 dispatch, its attempt (the runs started so far), the cause, and, when
 it threw, its text. A run's record keeps no frames: deferred below.
 
+## Every call, in development (decided 2026-12-12)
+
+Replay gives a recorded CALL to the sidecar again and compares its
+answer with the recorded one, byte for byte: the check for what the
+build and the sidecar's guard cannot catch, such as state kept at the
+top of a module (`decision-handler-determinism.md`). That needs
+successes recorded too, not only failures.
+
+- **The flag.** `--failures-calls` keeps a record of every CALL of a
+  slot that the sidecar answered and the server took; it implies
+  `--failures-inputs`, as a call record is its frames. Off by default:
+  production is unchanged. `tiger-web dev` passes it with
+  `--failures=4096` (`failure_record.slots_development`, its reasoning
+  beside it: 2.0 GiB logical, about 144 MiB of disk for 4,096 records of
+  a 2 KiB CALL and a 30 KiB page, 16 MiB of headers scanned at start).
+- **One record per CALL, the same file and format.** A call record has
+  outcome `answered`, no cause and no kind (0 in the file), and the
+  stage its CALL waited in (`route_prefetch_pending` or
+  `handle_pending`). A request of two round trips, or one whose route
+  was rerouted, has two CALLs: each gets a record, under the one
+  reference, numbered 1 and 2, so the route and prefetch trip can be
+  replayed as well as the handle and render trip. Only the slot's last
+  CALL survives in shared memory, so the first is recorded before the
+  second is written over it. Completions, crons' runs and streams'
+  re-renders are recorded the same way. A worker's run is not: it is
+  never replayed. Format version 2; a file of version 1 is moved aside.
+- **When.** Not when the answer is taken: the operation can still fail
+  after it (its writes, its queries, the mutation turn's wait), and its
+  failure record holds that same CALL. A CALL is recorded when the
+  server is done with it and nothing failed it: just before the
+  operation's next CALL is written over it, or at its commit, the last
+  step that can fail. So a CALL has one record, a call record or the
+  failure of the operation that held it, never both, and the last
+  trip's record names the log entry its writes went into
+  (`applied_op`, `applied_checksum`). A request whose client goes while
+  its answered route trip waits for the mutation turn is recorded as
+  answered there.
+- **Successes share the ring.** In development a success can push an
+  old failure out. The larger ring bounds that: at ten calls a second
+  4,096 slots hold seven minutes; a load test against `dev` goes round
+  it in seconds.
+- **The per-tick bound is shared.** At most 8 records a tick, calls
+  and failures together; past it a record is dropped and counted, as
+  before. A developer's clicking makes a few calls a second, far under
+  800 a second; a load test against `dev` drops some, and its
+  failures may be among them, which is said in the tick's line. Not
+  changed: nothing measured asks for it.
+- **Reading.** `tiger-web failures <db>` lists failures only, as
+  before; `--calls` lists the call records too, marked `call <n>` with
+  their stage. A reference shows every record of it, oldest first.
+  `--raw` writes one record's frames: the reference's one, or, when it
+  has several, the one `--call=<n>` names (it refuses to guess).
+
 ## What replay will and will not be
 
 Replay is not built. When it is, it reproduces route, prefetch, handle
@@ -231,8 +286,6 @@ returned exactly, and the newest undamaged record is found.
   the log's format is the logger's, apart from this.
 - **Requests counted per operation and outcome.** Separate from the
   record; the tracer counts records written, dropped and unwritten.
-- **Every call recorded in development**, not only failures. The same
-  file and format; starts with replay, which is what it is for.
 - **Replay** (`tiger-web replay <reference>`). The record is shaped for
   it.
 - **A worker run's frames.** The run's CALL and RESULT are in the

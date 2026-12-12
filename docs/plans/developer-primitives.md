@@ -149,8 +149,10 @@ reproduces. Neither replaces the other.
 
 - [x] Failures are kept, in a fixed space allocated at startup, under
   the rules the owner set (`decision-failure-record.md`).
-- [ ] Every invocation kept in development, not only failures, in the
-  same file and format.
+- [x] Every invocation kept in development, not only failures, in the
+  same file and format (`--failures-calls`, which `dev` passes; a record
+  per CALL, both trips of a request; `decision-failure-record.md`,
+  "Every call, in development").
 - [ ] `tiger-web replay <reference>` runs the same lifecycle function on
   the recorded inputs, locally, releasing no effects.
 - [ ] The SDK runs any lifecycle function on a record or on supplied or

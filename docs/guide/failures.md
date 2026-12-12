@@ -57,8 +57,8 @@ Each line is the time (UTC), the reference, the cause's kind and cause,
 the operation, what kind of work it was (a request, a worker's run or
 completion, a cron, a live page's update) and what the user was told.
 
-Show one record in full by its reference, or by its first 8 or more
-digits:
+Show a reference's records in full, by the reference or its first 8 or
+more digits:
 
 ```
 tiger-web failures app.db 3f9a0c51
@@ -78,6 +78,12 @@ standard output, for a tool of your own:
 tiger-web failures --raw app.db 3f9a0c51 > failure.bin
 ```
 
+A request that took two trips to your sidecar (its `route` and
+`prefetch` first, then `handle` and `render`) has a request per trip,
+numbered 1 and 2. When a reference has more than one record, `--raw`
+asks which: `--call=2` picks the second trip's. `--call` also narrows
+what is shown.
+
 The command only reads. Run it while the server runs, or on a copy.
 
 What is recorded: a request answered with the failure page, a live
@@ -87,12 +93,13 @@ when that failed, and a cron's run that failed. A worker or cron put
 off because the server had no room is not a failure, and is not
 recorded.
 
-## The two flags
+## The flags
 
 | Flag | What it does |
 |---|---|
-| `--failures=<N>` | Keep the newest N failures, 256 by default, at most 16,384. `--failures=0` keeps no file |
+| `--failures=<N>` | Keep the newest N records, 256 by default, at most 16,384. `--failures=0` keeps no file |
 | `--failures-inputs` | Keep, with each failure, the request your handler was given and what it answered. Off by default in production: it puts your users' data (bodies, rows) in the file |
+| `--failures-calls` | Keep every request your handlers were given and what they answered, not only failures, in the same file. Implies `--failures-inputs`. For development: `dev` passes it |
 
 The file is sparse: a failure without inputs takes 4 KiB of disk, one
 with inputs at most 516 KiB, and a server that never fails takes almost
@@ -104,9 +111,23 @@ deleted. `tiger-web failures app.db.failures.aside-...` reads it.
 
 ## What `tiger-web dev` keeps
 
-`dev` passes `--failures-inputs`: on your machine, every failure keeps
-the request your handler was given and what it answered. Its file is
-beside the development database, `tiger_web.db.failures`.
+`dev` passes `--failures-calls` and `--failures=4096`: on your machine,
+every request your handlers were given and what they answered is kept,
+whether it failed or not. A record that did not fail says `answered`
+where a failure says what the user was told, and has no cause. Its
+file is beside the development database, `tiger_web.db.failures`.
+
+The listing shows failures only, as in production. Add `--calls` to
+list the rest too, each marked `call 1` or `call 2` (which trip):
+
+```
+tiger-web failures --calls tiger_web.db
+```
+
+Successes share the file with failures, so a busy session writes over
+an old failure sooner: 4,096 records are minutes to hours of clicking,
+seconds of a load test. The file stays small on disk all the same:
+each record takes 4 KiB and the size of its request and answer.
 
 `tiger-web failures` is a command of your project's server. It needs
 no `tiger-web build`: in a project only run with `dev`, it reads with
@@ -118,5 +139,6 @@ tiger-web failures tiger_web.db
 
 ## What it does not do yet
 
-Replaying a failure, running your handler again on the recorded
-request, is not built. The record keeps what replay will need.
+Replaying a record, running your handlers again on the recorded
+request and comparing what they answer, is not built. The record keeps
+what replay will need, for both trips of a request.

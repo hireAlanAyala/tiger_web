@@ -111,7 +111,8 @@ check("route: `req.now`", refusedIn("route", () => Date.now())?.message ===
   "uses `Date.now()`, which reads the machine's clock: use `req.now`, the operation's time");
 check("prefetch: `msg.random`", refusedIn("prefetch", () => Math.random())?.message ===
   "uses `Math.random()`, which is not the operation's randomness: use `msg.random`");
-check("render: `ctx.now`", refusedIn("render", () => new Date())?.message?.includes("`ctx.now`"));
+check("render: `ctx.now`",
+  refusedIn("render", () => new Date())?.message?.includes("`ctx.now`") === true);
 
 // --- Through a helper, and through a reference taken before the phase ------
 function helperThatReadsTheClock(): number {

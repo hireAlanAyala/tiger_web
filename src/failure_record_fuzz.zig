@@ -2,14 +2,16 @@
 //! damaged, then opened and read.
 //!
 //! Each run writes random records into a file of a few slots (with and
-//! without frames, past the end of the slots and round again, from a
-//! random first number, now and then past a tick's most), then damages
+//! without frames, call records among failures when the writer keeps
+//! them, past the end of the slots and round again, from a random first
+//! number, now and then past a tick's most), then damages
 //! the file: torn writes at any offset, slot headers zeroed, filled at
 //! random or copied from another slot, the file cut short, its header
 //! damaged. The bytes written are kept apart (`pristine`), so what the
 //! damage changed is known exactly. Then the readers run on the damaged
-//! file (`slot_header_read`, `slot_frames_read`, `find`, `count_valid`,
-//! and the command's `list` and `lookup`), and `Writer.open` opens it.
+//! file (`slot_header_read`, `slot_frames_read`, `find`, `find_all`,
+//! `count_valid`, and the command's `list`, with and without call
+//! records, `lookup` and `raw_pick`), and `Writer.open` opens it.
 //!
 //! What must hold:
 //! - Nothing crashes, whatever the bytes.
@@ -50,6 +52,7 @@ const Stats = struct {
     records: u64 = 0,
     dropped: u64 = 0,
     returned: u64 = 0,
+    calls_returned: u64 = 0,
     damaged: u64 = 0,
     frames_damaged: u64 = 0,
     file_header_damaged: u64 = 0,
@@ -74,6 +77,8 @@ const Run = struct {
     path: [:0]const u8,
     slot_count: u32,
     inputs: bool,
+    /// Call records kept (`Options.calls`): implies `inputs`.
+    calls: bool,
     /// The file's bytes as written, before any damage.
     pristine: []u8,
     /// The newest record in each slot, null for a slot never written.
@@ -107,12 +112,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     var stats: Stats = .{};
     for (0..events_max) |_| {
+        const calls = prng.chance(PRNG.ratio(1, 3));
         var run: Run = .{
             .prng = &prng,
             .dir = dir,
             .path = path,
             .slot_count = prng.range_inclusive(u32, 1, slots_most),
-            .inputs = prng.chance(PRNG.ratio(2, 3)),
+            .inputs = calls or prng.chance(PRNG.ratio(1, 2)),
+            .calls = calls,
             .pristine = undefined,
             .expected = @splat(null),
             .frames = undefined,
@@ -127,14 +134,17 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         try run_once(allocator, &run, &stats);
     }
     log.info("failure record fuzz: runs={d} records={d} dropped={d} returned={d} " ++
-        "damaged={d} frames_damaged={d} file_header_damaged={d} truncated={d} wrapped={d}", .{
-        stats.runs,                stats.records,   stats.dropped,
-        stats.returned,            stats.damaged,   stats.frames_damaged,
-        stats.file_header_damaged, stats.truncated, stats.wrapped,
+        "calls_returned={d} damaged={d} frames_damaged={d} file_header_damaged={d} " ++
+        "truncated={d} wrapped={d}", .{
+        stats.runs,           stats.records,             stats.dropped,
+        stats.returned,       stats.calls_returned,      stats.damaged,
+        stats.frames_damaged, stats.file_header_damaged, stats.truncated,
+        stats.wrapped,
     });
     if (events_max >= 200) {
         // The runs reached what they are for.
         assert(stats.returned > 0);
+        assert(stats.calls_returned > 0);
         assert(stats.damaged > 0);
         assert(stats.frames_damaged > 0);
         assert(stats.file_header_damaged > 0);
@@ -166,6 +176,7 @@ fn records_write(run: *Run, stats: *Stats) void {
     var writer = failure_record.Writer.init_memory(run.pristine, .{
         .slot_count = run.slot_count,
         .inputs = run.inputs,
+        .calls = run.calls,
         .registry_checksum = registry,
     });
     // From a random first number now and then, as a file written by many
@@ -216,13 +227,38 @@ fn records_write(run: *Run, stats: *Stats) void {
 /// frames in slot `index`'s buffers (the slot it is written to).
 fn record_random(run: *Run, index: u32) failure_record.Record {
     const prng = run.prng;
-    const slot_kind = prng.enum_uniform(failure_record.SlotKind);
-    const outcome = prng.enum_uniform(failure_record.Outcome);
+    // A call record only from a writer that keeps them, and never of a
+    // worker's run.
+    const answered = run.calls and prng.boolean();
+    const slot_kinds_answered = [_]failure_record.SlotKind{
+        .request,
+        .worker_completion,
+        .cron,
+        .stream,
+    };
+    const outcomes_failed = [_]failure_record.Outcome{
+        .nothing_applied,
+        .failed,
+        .saved_not_shown,
+    };
+    const slot_kind = if (answered)
+        slot_kinds_answered[prng.index(&slot_kinds_answered)]
+    else
+        prng.enum_uniform(failure_record.SlotKind);
+    const outcome: failure_record.Outcome =
+        if (answered) .answered else outcomes_failed[prng.index(&outcomes_failed)];
+    const stage: ?failure_record.Stage = if (answered)
+        (if (prng.boolean()) .route_prefetch_pending else .handle_pending)
+    else if (slot_kind == .worker_run)
+        null
+    else
+        prng.enum_uniform(failure_record.Stage);
     const names_dispatch = slot_kind == .worker_run or
         (slot_kind == .worker_completion and prng.boolean());
     const dispatch_op: u64 = if (names_dispatch) prng.range_inclusive(u64, 1, 1 << 40) else 0;
 
-    const text = run.texts[index][0..prng.int_inclusive(usize, protocol.failure_text_max)];
+    const text_len = if (answered) 0 else prng.int_inclusive(usize, protocol.failure_text_max);
+    const text = run.texts[index][0..text_len];
     prng.fill(text);
     const call_len = frame_len_random(prng);
     const answer_len = frame_len_random(prng);
@@ -233,10 +269,13 @@ fn record_random(run: *Run, index: u32) failure_record.Record {
         .time_ms = @intCast(prng.range_inclusive(u64, 1, std.math.maxInt(i64))),
         .slot_kind = slot_kind,
         .operation = prng.int(u16),
-        .stage = if (slot_kind == .worker_run) null else prng.enum_uniform(failure_record.Stage),
-        .cause = prng.enum_uniform(failure_record.Cause),
+        .stage = stage,
+        .cause = if (answered) null else prng.enum_uniform(failure_record.Cause),
         .outcome = outcome,
-        .applied_op = if (outcome == .saved_not_shown) prng.int(u64) else 0,
+        .call_number = if (answered)
+            prng.range_inclusive(u8, 1, 2)
+        else if (slot_kind == .worker_run) 0 else prng.int_inclusive(u8, 2),
+        .applied_op = if (outcome == .saved_not_shown or answered) prng.int(u64) else 0,
         .applied_checksum = prng.int(u128),
         .dispatch_op = dispatch_op,
         .dispatch_index = prng.int(u32),
@@ -366,6 +405,7 @@ fn readers_check(
 ) !?u64 {
     const source: failure_record.Target = .{ .file = fd };
     var whole_count: u32 = 0;
+    var whole_answered: u32 = 0;
     var newest: ?u64 = null;
     var header: SlotHeader = undefined;
     for (0..run.slot_count) |slot| {
@@ -393,13 +433,17 @@ fn readers_check(
         assert(read == .valid);
         stats.returned += 1;
         whole_count += 1;
+        if (expected.record.outcome == .answered) {
+            stats.calls_returned += 1;
+            whole_answered += 1;
+        }
         newest = @max(newest orelse 0, expected.sequence);
         header_check(&header, &expected);
         try frames_check(run, source, index, &header, fd, offset + header_size, stats);
-        try lookup_check(run, source, index, header.reference);
+        try lookup_check(allocator, run, source, index, header.reference);
     }
     assert(failure_record.count_valid(source, run.slot_count) == whole_count);
-    try list_check(allocator, run, source, whole_count);
+    try list_check(allocator, run, source, whole_count, whole_answered);
     return newest;
 }
 
@@ -411,9 +455,17 @@ fn header_check(header: *const SlotHeader, expected: *const Expected) void {
     assert(header.operation == record.operation);
     assert(header.slot_kind == @intFromEnum(record.slot_kind));
     assert(header.stage == if (record.stage) |stage| @intFromEnum(stage) else 0);
-    assert(header.cause == @intFromEnum(record.cause));
-    assert(header.kind == @intFromEnum(failure_record.kind_of(record.cause)));
+    if (record.cause) |cause| {
+        assert(header.cause == @intFromEnum(cause));
+        assert(header.kind == @intFromEnum(failure_record.kind_of(cause)));
+        assert(!header.answered());
+    } else {
+        assert(header.cause == 0);
+        assert(header.kind == 0);
+        assert(header.answered());
+    }
     assert(header.outcome == @intFromEnum(record.outcome));
+    assert(header.call_number == record.call_number);
     assert(header.applied_op == record.applied_op);
     assert(header.applied_checksum == record.applied_checksum);
     assert(header.dispatch_op == record.dispatch_op);
@@ -449,6 +501,7 @@ fn frames_check(
 /// command takes; a random prefix finds a record that begins with it,
 /// or none.
 fn lookup_check(
+    allocator: std.mem.Allocator,
     run: *const Run,
     source: failure_record.Target,
     index: u32,
@@ -456,6 +509,21 @@ fn lookup_check(
 ) !void {
     var header: SlotHeader = undefined;
     assert(failure_record.find(source, run.slot_count, reference, &header) == index);
+    // The one record of its reference: every reference is random here.
+    var found_buffer: [slots_most]failure_record.Found = undefined;
+    const records = failure_record.find_all(source, run.slot_count, reference, &found_buffer);
+    assert(records.len == 1);
+    assert(records[0].index == index);
+    const call_number: ?u8 = if (run.prng.boolean()) null else header.call_number;
+    const picked = try failures_command.raw_pick(
+        allocator,
+        source,
+        run.slot_count,
+        reference,
+        call_number,
+        &header,
+    );
+    assert(picked == index);
     var digits: [32]u8 = undefined;
     _ = std.fmt.bufPrint(&digits, "{x:0>32}", .{reference}) catch unreachable;
     // Another record's reference may begin with the same short prefix
@@ -489,15 +557,30 @@ fn list_check(
     run: *const Run,
     source: failure_record.Target,
     whole_count: u32,
+    whole_answered: u32,
 ) !void {
+    assert(whole_answered <= whole_count);
+    if (!run.calls) assert(whole_answered == 0);
     var output = std.ArrayList(u8).init(allocator);
     defer output.deinit();
 
     const names = failures_command.Names{ .registry_checksum = registry, .name_of = &name_none };
     const writer = output.writer();
-    const count = try failures_command.list(allocator, source, run.slot_count, names, writer);
-    assert(count == whole_count);
-    assert(std.mem.count(u8, output.items, "\n") == whole_count);
+    // Failures only, then the call records too.
+    for ([_]bool{ false, true }) |calls| {
+        output.clearRetainingCapacity();
+        const count = try failures_command.list(
+            allocator,
+            source,
+            run.slot_count,
+            names,
+            calls,
+            writer,
+        );
+        const listed = if (calls) whole_count else whole_count - whole_answered;
+        assert(count == listed);
+        assert(std.mem.count(u8, output.items, "\n") == listed);
+    }
 }
 
 fn name_none(operation: u16) ?[]const u8 {
@@ -512,6 +595,7 @@ fn open_check(allocator: std.mem.Allocator, run: *Run, damage: Damage, stats: *S
     var writer = failure_record.Writer.open(run.path, .{
         .slot_count = run.slot_count,
         .inputs = run.inputs,
+        .calls = run.calls,
         .registry_checksum = registry,
     }) catch unreachable;
     defer writer.deinit();

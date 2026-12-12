@@ -273,6 +273,11 @@ const SimSidecar = struct {
     call_last_len: u32,
     answer_last_checksum: u128,
     answer_last_len: u32,
+    /// Every CALL run, in order, with the answer written for it (a
+    /// length of zero when none was): the frames a call record keeps,
+    /// by checksum and length.
+    frames_seen: [frames_seen_max]FramesSeen,
+    frames_seen_count: u32,
 
     /// As `handle_fails`, for a worker_completion RESULT.
     completion_fails: bool,
@@ -457,6 +462,8 @@ const SimSidecar = struct {
             .call_last_len = 0,
             .answer_last_checksum = 0,
             .answer_last_len = 0,
+            .frames_seen = undefined,
+            .frames_seen_count = 0,
             .process = process_first + slot,
             .dispatch_args_override = null,
             .completion_calls_processed = 0,
@@ -567,9 +574,30 @@ const SimSidecar = struct {
             const payload = shm_slot.request[0..request_len];
             self.call_last_checksum = checksum(payload);
             self.call_last_len = request_len;
+            const answers = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
             self.process_call(payload, shm_slot, @intCast(slot_idx));
+            const answered = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic) != answers;
+            const answer_len: u32 = if (answered) shm_slot.header.response_len else 0;
+            if (self.frames_seen_count < frames_seen_max) {
+                self.frames_seen[self.frames_seen_count] = .{
+                    .call_checksum = self.call_last_checksum,
+                    .call_len = request_len,
+                    .answer_checksum = checksum(shm_slot.response[0..answer_len]),
+                    .answer_len = answer_len,
+                };
+            }
+            self.frames_seen_count += 1;
         }
     }
+
+    pub const frames_seen_max = 32;
+
+    pub const FramesSeen = struct {
+        call_checksum: u128,
+        call_len: u32,
+        answer_checksum: u128,
+        answer_len: u32,
+    };
 
     fn process_call(
         self: *SimSidecar,
@@ -1331,15 +1359,31 @@ pub const TestHarness = struct {
     /// Keep a failure record of `slot_count` slots in memory, with
     /// the frames when `inputs` (`--failures-inputs`).
     pub fn failures_record(h: *TestHarness, slot_count: u32, inputs: bool) !void {
-        assert(h.failures == null);
-        const memory = try h.allocator.alloc(u8, failure_record.file_size(slot_count));
-        @memset(memory, 0);
-        h.failures_memory = memory;
-        h.failures = failure_record.Writer.init_memory(memory, .{
+        try h.failures_record_options(.{
             .slot_count = slot_count,
             .inputs = inputs,
+            .calls = false,
             .registry_checksum = registry_checksum_compiled,
         });
+    }
+
+    /// Keep a failure record of `slot_count` slots in memory, with a
+    /// record of every CALL answered (`--failures-calls`).
+    pub fn failures_record_calls(h: *TestHarness, slot_count: u32) !void {
+        try h.failures_record_options(.{
+            .slot_count = slot_count,
+            .inputs = true,
+            .calls = true,
+            .registry_checksum = registry_checksum_compiled,
+        });
+    }
+
+    fn failures_record_options(h: *TestHarness, options: failure_record.Options) !void {
+        assert(h.failures == null);
+        const memory = try h.allocator.alloc(u8, failure_record.file_size(options.slot_count));
+        @memset(memory, 0);
+        h.failures_memory = memory;
+        h.failures = failure_record.Writer.init_memory(memory, options);
         h.server.failures = &h.failures.?;
     }
 

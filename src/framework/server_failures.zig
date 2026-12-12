@@ -18,6 +18,15 @@
 //! run holds no slot: it takes a reference of its own when its CALL is
 //! sent (`WorkerDispatch.Entry.reference`), and its record names its
 //! dispatch and its attempt.
+//!
+//! With call records kept (`--failures-calls`, `tiger-web dev`), every
+//! CALL of a slot that the sidecar answered and the server took is
+//! recorded too, when the server is done with it and nothing failed it
+//! (`call_done`): a request's (both of two round trips, or of one
+//! rerouted, a record each under its one reference), a completion's, a
+//! cron's run's, a stream's re-render's. A CALL whose operation fails
+//! is in that failure's record and in no other. A worker's run is not:
+//! it is never replayed.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -53,6 +62,10 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 std.enums.values(CommitStage).len - 1);
             assert(@sizeOf(App.Operation) <= @sizeOf(protocol.OperationValue));
         }
+
+        /// The most CALLs one operation sends: two round trips, or one
+        /// whose route was rerouted (its second CALL is the handle's).
+        const calls_max = 2;
 
         /// A new reference, for a slot being taken: from the server's
         /// random source (the state machine's, seeded at start and by
@@ -161,6 +174,109 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             record_write(server, &record);
         }
 
+        /// A CALL was sent for the slot: its number in the operation,
+        /// and the stage it waits in, for the record that will hold it.
+        pub fn call_sent(slot: *PipelineSlot, stage: CommitStage) void {
+            assert(slot.channel != null);
+            assert(slot.reference != 0);
+            assert(stage == .handle_pending or stage == .route_prefetch_pending);
+            assert(slot.call_number < calls_max);
+            // Pair: a route trip is only ever an operation's first CALL.
+            if (stage == .route_prefetch_pending) assert(slot.call_number == 0);
+            slot.call_number += 1;
+            slot.call_stage = stage;
+        }
+
+        /// The server is done with the slot's CALL, and nothing failed
+        /// it: the operation's next CALL is about to be written over its
+        /// frames (`wal_op_before` null), or the operation committed
+        /// (`wal_op_before`: the log's next entry before its writes, 0
+        /// with no log). With call records kept, the CALL and its answer
+        /// are recorded now.
+        ///
+        /// Not when the answer is taken: past that the operation can
+        /// still fail (its writes, its queries, the mutation turn's
+        /// wait), and its failure record holds the same CALL. A commit is
+        /// the last step that can fail, and the next CALL the last moment
+        /// the frames are there: recorded at either, a CALL has one
+        /// record, and the last one knows the log entry its writes went
+        /// into.
+        pub fn call_done(server: *Server, slot: *const PipelineSlot, wal_op_before: ?u64) void {
+            assert(slot.channel != null);
+            assert(slot.reference != 0);
+            assert(slot.call_number >= 1);
+            assert(slot.call_number <= calls_max);
+            switch (slot.stage) {
+                .execute_route_prefetch => assert(wal_op_before == null),
+                .execute_writes => assert(wal_op_before != null),
+                else => unreachable,
+            }
+            const writer = server.failures orelse return;
+            if (!writer.calls) return;
+            var record = call_record(server, slot);
+            if (wal_op_before) |op_before| {
+                if (server.wal) |wal| {
+                    // One entry at most, this operation's.
+                    assert(wal.op <= op_before + 1);
+                    if (wal.op == op_before + 1) {
+                        record.applied_op = op_before;
+                        if (!wal.disabled) record.applied_checksum = wal.parent;
+                    }
+                }
+            }
+            record_write(server, &record);
+        }
+
+        /// A slot let go because its client went (`on_connection_close`):
+        /// a CALL whose answer the server took and had not gone on from
+        /// (a two-trip request's route trip, its queries waiting for the
+        /// mutation turn) is a CALL answered; one still unanswered, or
+        /// one already recorded, is not recorded.
+        pub fn call_abandoned(server: *Server, slot: *const PipelineSlot) void {
+            assert(slot.stage != .idle);
+            if (slot.stage != .execute_route_prefetch) return;
+            call_done(server, slot, null);
+        }
+
+        fn call_record(server: *const Server, slot: *const PipelineSlot) failure_record.Record {
+            assert(slot.now_ms > 0);
+            assert(server.sidecar_bus_wired);
+            // Pair: the answer taken named the operation.
+            assert(slot.sidecar.operation != .root);
+            const frames = server.shm_bus.frames(server.slot_index(slot), slot.sidecar.request_id);
+            // Empty when a sidecar wrote over its CALL in shared memory.
+            @import("stdx").maybe(frames.call.len == 0);
+            var record = failure_record.Record{
+                .reference = slot.reference,
+                .time_ms = slot.now_ms,
+                .slot_kind = slot_kind_of(slot),
+                .operation = @intFromEnum(slot.sidecar.operation),
+                .stage = stage_of(slot.call_stage),
+                .cause = null,
+                .outcome = .answered,
+                .call_number = slot.call_number,
+                .call = frames.call,
+                .answer = frames.answer,
+            };
+            if (slot.kind == .worker_completion) {
+                record.dispatch_op = slot.sidecar.worker_completes_op;
+                record.dispatch_index = slot.sidecar.worker_completes_index;
+                assert(slot.sidecar.worker_delivery >= 1);
+                record.attempt = slot.sidecar.worker_delivery;
+            }
+            return record;
+        }
+
+        fn slot_kind_of(slot: *const PipelineSlot) failure_record.SlotKind {
+            return switch (slot.kind) {
+                .request => .request,
+                .stream => .stream,
+                .worker_completion => .worker_completion,
+                .cron => .cron,
+                .none => unreachable,
+            };
+        }
+
         fn record_write(server: *Server, record: *const failure_record.Record) void {
             const writer = server.failures orelse return;
             switch (writer.write(record)) {
@@ -265,13 +381,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             var record = failure_record.Record{
                 .reference = slot.reference,
                 .time_ms = slot.now_ms,
-                .slot_kind = switch (slot.kind) {
-                    .request => .request,
-                    .stream => .stream,
-                    .worker_completion => .worker_completion,
-                    .cron => .cron,
-                    .none => unreachable,
-                },
+                .slot_kind = slot_kind_of(slot),
                 .operation = @intFromEnum(operation),
                 .stage = stage_of(slot.stage),
                 .cause = failure.cause,
@@ -302,6 +412,8 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 const frames = server.shm_bus.frames(index, slot.sidecar.request_id);
                 record.call = frames.call;
                 record.answer = frames.answer;
+                // The frames are its last CALL's, when it sent one.
+                record.call_number = slot.call_number;
             }
             return record;
         }

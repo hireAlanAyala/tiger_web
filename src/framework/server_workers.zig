@@ -223,6 +223,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
 
             slot.msg = msg;
             slot.sidecar.request_id = request_id;
+            Server.Failures.call_sent(slot, .handle_pending);
             slot.sidecar.operation = msg.operation;
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;

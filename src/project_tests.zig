@@ -902,6 +902,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expectEqual(@as(u32, 1), try wal_entries_count(shell, project, big_page, 1));
 
     try expect_failure_recorded(shell, project, thrown_reference, request_stamp);
+    try expect_call_recorded(shell, project, create_item);
 }
 
 /// The failure record beside the project's database holds the thrown
@@ -920,7 +921,8 @@ fn expect_failure_recorded(
     const source: failure_record.Target = .{ .file = file.handle };
     const file_header = failure_record.file_header_read(source) orelse
         return error.TestUnexpectedResult;
-    try std.testing.expectEqual(failure_record.slots_default, file_header.slot_count);
+    // `dev` asks for the larger ring, with every call recorded.
+    try std.testing.expectEqual(failure_record.slots_development, file_header.slot_count);
 
     var header: failure_record.SlotHeader = undefined;
     const index = failure_record.find(source, file_header.slot_count, reference, &header) orelse
@@ -979,6 +981,65 @@ fn expect_failure_recorded(
     try std.testing.expect(raw.len + 1 >= frames_len);
     try std.testing.expect(raw.len <= frames_len);
     try std.testing.expect(std.mem.eql(u8, raw, frames[0..raw.len]));
+}
+
+/// `dev` records every call (`--failures-calls`): a successful request
+/// of `operation` has a call record, its CALL and answer kept, and its
+/// writes' log entry named. `tiger-web failures` lists it only with
+/// `--calls`, and shows it by its reference.
+fn expect_call_recorded(shell: *Shell, project: []const u8, operation: u16) !void {
+    const path = try shell.fmt("{s}/tiger_web.db.failures", .{project});
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+
+    const source: failure_record.Target = .{ .file = file.handle };
+    const slot_count = failure_record.file_header_read(source).?.slot_count;
+    var header: failure_record.SlotHeader = undefined;
+    const index = for (0..slot_count) |index| {
+        const read = failure_record.slot_header_read(source, slot_count, @intCast(index), &header);
+        if (read != .valid) continue;
+        if (header.answered() and header.operation == operation) break index;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 0), header.cause);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Stage.handle_pending), header.stage);
+    try std.testing.expect(header.call_number >= 1);
+    // Its one write went into a log entry.
+    try std.testing.expect(header.applied_op > 0);
+    try std.testing.expect(header.call_len > 0);
+    try std.testing.expect(header.answer_len > 0);
+    const frames = try shell.arena.allocator().create([failure_record.frames_size]u8);
+    try std.testing.expect(failure_record.slot_frames_read(
+        source,
+        slot_count,
+        @intCast(index),
+        &header,
+        frames,
+    ));
+
+    try shell.pushd(project);
+    defer shell.popd();
+
+    const reference_hex = try shell.fmt("{x:0>32}", .{header.reference});
+    const failures_only = try shell.exec_stdout("{cli} failures tiger_web.db", .{ .cli = cli_exe });
+    try std.testing.expect(std.mem.indexOf(u8, failures_only, reference_hex) == null);
+    try std.testing.expect(std.mem.indexOf(u8, failures_only, "  answered") == null);
+    const listing = try shell.exec_stdout(
+        "{cli} failures --calls tiger_web.db",
+        .{ .cli = cli_exe },
+    );
+    const line_start = std.mem.indexOf(u8, listing, reference_hex) orelse
+        return error.TestUnexpectedResult;
+    const line_end = std.mem.indexOfScalarPos(u8, listing, line_start, '\n').?;
+    const line = listing[line_start..line_end];
+    try std.testing.expect(std.mem.indexOf(u8, line, "  call ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, ".create_item") != null);
+    try std.testing.expect(std.mem.endsWith(u8, line, "  request  answered"));
+    const shown = try shell.exec_stdout(
+        "{cli} failures tiger_web.db {prefix}",
+        .{ .cli = cli_exe, .prefix = reference_hex[0..12] },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, shown, "outcome           answered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "call function     handle_render") != null);
 }
 
 test "scaffolded project: a prefetch's queries are read by name, one trip or two, at once" {

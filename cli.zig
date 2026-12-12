@@ -30,6 +30,7 @@ const assert = std.debug.assert;
 
 const scanner = @import("src/annotation_scanner.zig");
 const http = @import("src/framework/http.zig");
+const failure_record = @import("src/framework/failure_record.zig");
 const toolchain = @import("src/toolchain.zig");
 
 /// The source a project's server is built from, packed by
@@ -598,9 +599,12 @@ const ServerChild = struct {
             std.fmt.bufPrint(&db_buf, "--db={s}", .{db_name}) catch return error.DbNameTooLong,
             std.fmt.bufPrint(&sidecar_buf, "--sidecar={s}", .{sock}) catch unreachable,
             "--log-quiet",
-            // On the developer's machine, a failure keeps what was sent
-            // and answered (`failure_record.zig`).
-            "--failures-inputs",
+            // On the developer's machine, every CALL answered is kept
+            // with its answer, a failure's too, for replay; in a ring
+            // larger than a server's default, as successes share it
+            // (`failure_record.slots_development`).
+            "--failures-calls",
+            std.fmt.comptimePrint("--failures={d}", .{failure_record.slots_development}),
         };
         server.child = std.process.Child.init(&argv, gpa);
         server.child.stdin_behavior = .Ignore;
