@@ -74,9 +74,9 @@ reproduces. Neither replaces the other.
 - [x] The handler's context carries the time from the framework: `now`,
   the operation's time in milliseconds, in every phase (e6f3cb0,
   2026-12-10; on the wire since protocol version 10).
-- [ ] The handler's context carries a random source seeded per request,
-  and the identity, from the framework (Zig handlers get the identity
-  today; the CALL frames do not carry it, so this is a wire change).
+- [x] The handler's context carries the identity (visitor and user)
+  from the framework, in every CALL (`decision-sessions.md`).
+- [ ] The handler's context carries a random source seeded per request.
 - [x] The build refuses an `async` route, prefetch, handle or render
   (dbdae02, 2026-12-10).
 - [ ] The build refuses `await`, promises, `Date.now`, `new Date()`
@@ -131,8 +131,152 @@ reproduces. Neither replaces the other.
 - [ ] The scanner gaps in `todo.md`: statuses returned through a
   variable, a mistyped phase word, the 16-status assertion.
 
+## What the example's bugs ask of the framework (2026-12-12)
+
+A review of the example's handlers found eleven bugs of the shop's own
+(fixed in fec005a). None was found by a test. The owner asked what the
+framework could have provided so that each was impossible or caught.
+Two reviews answered: the architecture chat, and a review from
+TigerBeetle's principles that read the code. This is what both agree
+on, where they differ, and what is proposed. **Nothing here is built
+or decided: every item that changes what a developer writes is the
+owner's call.**
+
+The division both reviews reached: the build prevents mistakes of
+structure, the boundary enforces what comes in, SQLite refuses invalid
+state, and simulation finds wrong business rules. Four of the eleven
+bugs (a product named twice, a timeout written as a failed payment, a
+late failure over a paid order, anyone reading an order by its id) are
+business rules. No annotation prevents them; only the simulator finds
+them.
+
+### The bugs and what would have caught each
+
+| Bug | At build | At the boundary | Only by simulation |
+|---|---|---|---|
+| 1. Same product twice in one order | nothing | the unique key (failure page) | changed requests; no request may reach the failure page |
+| 2. A missing id became all zeros | the scanner refuses the zero id | strict ids | two requests collide |
+| 3. Body items not checked | types (`unknown` body) | a body check in route | changed requests and an invariant |
+| 4. Over 10 items hit the write limit | nothing sound | the write limit (failure page) | sizes at the limits |
+| 5. Values in HTML not escaped | types and escaping HTML | escaping HTML | a marker string that must never appear raw |
+| 6. A route id inside a Datastar expression | nothing | strict ids | the marker string |
+| 7. A timeout written as "failed" | nothing; the outcome removes the ambiguity | | the effect happens, then the timeout |
+| 8. A late failure overwrote "paid" | nothing | a trigger in the schema (the shop's) | completions twice and late |
+| 9. Any visitor could read an order | nothing sound | | two identities and an invariant |
+| 10. `LIMIT` with ties | a check on literal SQL | | results compared with the order of ties reversed |
+| 11. Everything `any` | generated types | | |
+| A comment in a prefetch cost a round trip | the scanner reads it or refuses | | |
+
+### Proposed, in order
+
+**First: three that ask nothing or little of the developer.**
+
+- [ ] **Strict ids.** A missing or malformed id is refused; nothing is
+  zero-filled or padded. Most of the bug is the framework's own code:
+  `routedId` in `packages/ts/src/route_request.ts` returns zeros and
+  pads, `answer.ts` writes a non-hex digit as zero, `server.zig` and
+  `prefetch_params.zig` read a bad id as zero, and the scanner treats
+  the zero as legitimate. TigerBeetle has the rule
+  (`id_must_not_be_zero`). No new syntax. Open: what a refused id
+  gets (the route does not match, or the failure page), and whether a
+  project may use `:id` for something that is not a 128-bit id.
+- [ ] **How a worker ended.** The completion's context says
+  `returned`, `threw` or `no answer`, with the result only when it
+  returned. The server already sends the outcome on the wire
+  (`sidecar_dispatch.zig`); the SDK folds it into `worker_failed`.
+  Replaces `worker_failed`, so it is a change to what a developer
+  writes. Both reviews: no outcome but `returned` says the outside
+  effect did not happen, and the guide must say so.
+- [ ] **HTML that escapes by default.** A render returns the result of
+  an `html` template, whose values are escaped unless marked trusted;
+  the sidecar refuses a plain string from a render, as it refuses a
+  promise, so no type checker is needed to enforce it. Limits, both
+  reviews: escaping HTML is not enough inside a script, a URL or a
+  Datastar expression (the browser undoes it before Datastar reads the
+  attribute), and today's `esc` does not escape `'`. The smallest
+  sound form escapes text and quoted attributes and refuses a value
+  placed in an expression. The only item here with no precedent in
+  TigerBeetle. A new thing to write on every render.
+
+**Second: the scanner reads it or refuses.** A prefetch the scanner
+cannot read takes two round trips only when its SQL is visibly built at
+run time; otherwise the build fails. The build prints, per operation,
+how many trips it takes and why. No syntax. This ends the silent
+fallback, which is the real danger of text matching.
+
+**Third: types (phase 5 above).** The build runs the type checker, and
+generates each operation's types: handle's statuses as render's union,
+a worker's arguments and result, rows from preparing the literal SQL
+in SQLite against the schema. What cannot be known is `unknown`, never
+`any`. The reviews differ on the parser:
+
+- The chat: replace text matching with the TypeScript compiler's own
+  parser before generating types; types from text matching compound
+  its weaknesses.
+- The TigerBeetle review: not a parser written in Zig (an unbounded
+  grammar), and types are sound without one if unknowns are `unknown`
+  and the checker then checks the scanner's reading of the statuses.
+
+Proposed: the checker first, generated types with `unknown`, and the
+scanner's parser decided when the generated types show what text
+matching gets wrong. Using TypeScript's own parser would mean the
+build runs Node, which it does not today: the owner's call.
+
+**Fourth: the simulator (phase 4 above), with checks that need nothing
+from the developer.** Beyond the invariants a developer states, the
+TigerBeetle review proposed checks the framework can make by itself:
+
+- No generated request may reach the failure page (bugs 1, 2, 4).
+- Generated strings carry a marker; a page holding it raw fails
+  (bugs 5, 6).
+- Each seed runs twice, with the order of unordered rows reversed
+  (SQLite's `reverse_unordered_selects`), and the pages must match
+  (bug 10; the effect on ties is likely, not verified).
+- The developer gives one example request per route; the simulator
+  changes it (duplicates, dropped fields, sizes at the limits).
+- Worker faults: a completion twice, a late failure, the effect before
+  a timeout (bugs 7, 8).
+- Two identities, each trying the other's rows (bug 9).
+
+Both reviews call this the piece that matters most; it is also the
+largest.
+
+**Smaller, from the chat, each a new thing to write:**
+
+- [ ] A write that must change exactly one row
+  (`db.execute(...).expectRows(1)`, checked by the server, the
+  transaction refused otherwise). Opt-in. For guarded status changes.
+- [ ] Lean on SQLite's own `CHECK` and `UNIQUE` in a project's schema,
+  and make a refused constraint say which one in the failure record.
+
+### Deferred or refused, with why
+
+- **A declared body shape on the route** (the reviews differ). The
+  chat: build narrowly, as a validator called in route, not a
+  directive. The TigerBeetle review: defer; it is a second source of
+  truth beside route's own parsing, and the build cannot count writes
+  per item because the scanner gives up at a loop. Proposed: defer
+  until types exist; the simulator's changed requests cover the bug.
+- **Write ownership (`// writes:`)**: after the MVP, as the owner
+  placed it. It prevents none of the eleven. When built, the columns
+  come from SQLite's authorizer at prepare, not from text. Declared
+  status transitions: refused by both; a trigger is the database's
+  tool.
+- **Row ownership as a declared rule**: deferred by both. A required
+  `visitor` or `user` parameter proves a parameter is bound, not that
+  the query is restricted, and organisations, staff and public pages
+  need exceptions. The simulator's two identities instead.
+- **Refused by both**: a schema language, a state-machine language, a
+  ban on two writes to one row, a warning on live pages whose query
+  ignores who asks (public live pages are legitimate), generated types
+  that fall back to `any`, and simulation described as proof.
+
 ## The owner's calls
 
+- From the example's bugs (above): whether strict ids, the worker's
+  outcome and escaping HTML are built, and when (before or after the
+  MVP); what replaces `worker_failed`; whether the build may run Node
+  for TypeScript's parser.
 - Whether production keeps failure records, how many, for how long, and
   what of a request's data may be kept.
 - Whether `writes:` is still the design.

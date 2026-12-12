@@ -658,6 +658,30 @@ rest is deferred, each with why and what would start it.
 - **A session table now** (the chat). Not for the MVP: live streams
   are in the one process's memory, so a sign-out closes them directly.
 
+## Found while fixing the example's bugs (2026-12-11)
+
+The review of the example's handlers found bugs of the shop's own, now
+fixed in the example. These were seen on the way and are open:
+
+- [ ] **A request with no id still becomes the id of all zeros in the
+  server and the SDK.** The example now refuses such an id in its own
+  routes, so no test covers the framework's path any more. Whether the
+  framework should refuse it is proposed in `developer-primitives.md`
+  ("What the example's bugs ask of the framework"); until then a unit
+  test of the present behaviour is owed.
+- [ ] **`templates/ts/src/create_item.ts` has the same pattern**: a
+  project made with `tiger-web new` starts with it.
+- [ ] **A comment inside a prefetch's return object drops the request
+  to two round trips, silently.** The scanner can no longer read the
+  queries. The build should say which operations take two trips and
+  why.
+- [ ] **`tiger-web build` writes a generated file that fails
+  `zig fmt --check`.** Harmless to a user; the generated file should be
+  clean.
+- [ ] **The example's complete and cancel act on any order whose id is
+  known.** Reading an order is tied to who placed it; these two
+  mutations are not yet. The shop's own, not the framework's.
+
 ## After the per-project compile (2026-12-05)
 
 What `project-compile.md` and `runtime-topology.md` left open when they
