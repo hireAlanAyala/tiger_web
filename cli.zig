@@ -1037,6 +1037,7 @@ const package_files = .{
     },
     .{ "node_modules/tigerweb-node/src/answer.ts", @embedFile("packages/ts/src/answer.ts") },
     .{ "node_modules/tigerweb-node/src/random.ts", @embedFile("packages/ts/src/random.ts") },
+    .{ "node_modules/tigerweb-node/src/ambient.ts", @embedFile("packages/ts/src/ambient.ts") },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{
         "node_modules/tigerweb-node/src/shm_client.ts",

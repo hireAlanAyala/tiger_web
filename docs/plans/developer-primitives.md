@@ -100,6 +100,18 @@ reproduces. Neither replaces the other.
 - [x] The sidecar refuses a promise returned by handle or render (which
   also ends the lost-writes defect): at load (an `async` function) and
   at the call (dbdae02, `packages/ts/src/synchronous.ts`).
+- [x] The sidecar withholds the clock, randomness, `fetch` and the
+  timers while it calls route, prefetch, handle or render (2026-12-12,
+  `packages/ts/src/ambient.ts`, `docs/internal/decision-handler-determinism.md`).
+  Wrappers installed before the handler modules load throw when a phase
+  is running: a helper in any file, a reference taken at load and a
+  global reached another way are refused at the line that reached
+  them, in the build's words, and a refusal the handler caught still
+  fails the request. Also `process.hrtime` and `node:crypto`'s random
+  functions. Still not caught: module-level state, synchronous file
+  reads, `process.env`, clocks reached another way (`Intl`,
+  `process.uptime`), `process.nextTick` (Node's streams call it from
+  `console.log`).
 
 ### 2. One reference, one failure record
 
@@ -222,9 +234,9 @@ failure and debugging time."
 
 What replay will and will not be, to be said in the guide as plainly:
 it reproduces route, prefetch, handle and render when they depend only
-on what they were given. A module-level variable, a read of the
-environment, or a helper the build's check does not read breaks it
-without a word. A record run against newer code is a regression test,
+on what they were given. A module-level variable or a read of the
+environment breaks it without a word (a helper that reads the clock or
+draws randomness no longer does: the sidecar refuses it, `ambient.ts`). A record run against newer code is a regression test,
 not a reproduction. Zig handlers have no frame, so no replay.
 
 Deferred, with why:
@@ -248,8 +260,10 @@ Deferred, with why:
 - **Reading the helpers a handler calls.** The build's refusals of
   time, randomness, the outside and waiting read the annotated
   function's own body; a helper in the same file or another module is
-  not read, so `Date.now()` there passes. Would need the call graph,
-  per language; starts with module-level state, which needs the same.
+  not read. The sidecar now refuses these at run time, helpers
+  included (`ambient.ts`), so the build's reading of helpers would only
+  move the error earlier. Would need the call graph, per language;
+  starts with module-level state, which needs the same.
 
 ## What the example's bugs ask of the framework (2026-12-12)
 

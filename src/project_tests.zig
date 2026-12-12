@@ -296,10 +296,18 @@ const clock_back_source =
 
 /// A handler that hands work to a worker: `worker` is the SDK's, and
 /// the call names the item the work is about. In the mode `throw` it
-/// fails after the call: the dispatch must go with it.
+/// fails after the call: the dispatch must go with it. In the mode
+/// `clock` a helper reads the machine's clock, through a reference taken
+/// when the module loaded: the build reads the handle's body and not
+/// the helper, and the sidecar refuses it when it is called.
 const stamp_request_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
+    \\
+    \\const clock = Date.now;
+    \\function stamped(): number {
+    \\  return clock();
+    \\}
     \\
     \\// [route] .request_stamp
     \\// match POST /stamp
@@ -317,6 +325,7 @@ const stamp_request_source =
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
     \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", mode: ctx.body.mode });
     \\  if (ctx.body.mode === "throw") throw new Error("handle failed after its dispatch");
+    \\  if (ctx.body.mode === "clock") stamped();
     \\  return "ok";
     \\}
     \\
@@ -808,6 +817,22 @@ test "scaffolded project: its own operations are executed and recorded" {
         .{thrown_reference},
     ), 1);
 
+    // A handle whose helper reads the machine's clock: refused at the
+    // call, in the sidecar, and the request fails as if the handle had
+    // thrown, its dispatch discarded (the log, read below, holds nothing
+    // for it).
+    const stamp_clock = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"clock\"}";
+    const clocked = try dev.request(.POST, "/stamp", stamp_clock);
+    try clocked.expect_failure(.failed);
+    const clocked_reference = failure_page.reference_of(clocked.body) orelse
+        return error.TestUnexpectedResult;
+    try dev.wait_until_log_count(try shell.fmt(
+        "ref={x:0>32}: sidecar failed: .request_stamp (handle_pending): " ++
+            "[handle] .request_stamp: uses `Date.now()`, which reads the machine's clock: " ++
+            "use `ctx.now`, the operation's time",
+        .{clocked_reference},
+    ), 1);
+
     // A page of 100 KB, over a connection's own send buffer: sent from
     // a buffer the server lends, and received whole.
     const large_id = "fedcba9876543210fedcba9876543211";
@@ -861,7 +886,8 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expectEqual(@as(u32, 1), archived_count);
 
     // Three requests dispatched and were answered; each has its entry
-    // and its worker's completion. The fourth threw: nothing.
+    // and its worker's completion. The fourth and the fifth threw (the
+    // fifth refused the clock): nothing.
     // (A request's entry holds its dispatch and no write; a completion
     // holds its handler's one write.)
     const request_stamp = try registry_value(shell, project, "request_stamp");

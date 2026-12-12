@@ -87,6 +87,12 @@ const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 
 // dispatch count (1 each).
 const answerNoWrites = 4 + 3;
 
+// A helper a handler calls, which reads the machine's clock: the build
+// reads the handler's body, not this; the sidecar refuses it at the call.
+function stampedAt(): number {
+  return Date.now();
+}
+
 const modules: Record<string, any> = {
   ctx_writes_over: {
     handle: (ctx: any) => {
@@ -187,6 +193,24 @@ const modules: Record<string, any> = {
     render: () => "page",
   },
   render_promise: { handle: () => "ok", render: () => Promise.resolve("page") },
+  // Phases that reach what they are not given (ambient.ts).
+  ambient_handle: { handle: () => (stampedAt() > 0 ? "ok" : "ok"), render: () => "page" },
+  ambient_caught: {
+    handle: (_ctx: any, db: any) => {
+      db.execute(insert, id, "caught");
+      try { Math.random(); } catch { /* goes on */ }
+      return "ok";
+    },
+    render: () => "page",
+  },
+  ambient_render: { handle: () => "ok", render: () => String(new Date()) },
+  ambient_route: { route: () => ({ id: crypto.randomUUID(), body: {} }), handle: () => "ok" },
+  ambient_prefetch: {
+    route: () => ({ id, body: {} }),
+    prefetch: () => { performance.now(); return {}; },
+    handle: () => "ok",
+    render: () => "page",
+  },
   route_promise: {
     route: () => Promise.resolve({ id, body: {} }),
     handle: () => "ok",
@@ -308,6 +332,11 @@ const registry: SidecarRegistry = {
     },
     { method: "post", pattern: "/queries", operation: "prefetch_queries_over", query_params: [] },
     { method: "post", pattern: "/promise", operation: "route_promise", query_params: [] },
+    { method: "post", pattern: "/ambient-route", operation: "ambient_route", query_params: [] },
+    {
+      method: "post", pattern: "/ambient-prefetch", operation: "ambient_prefetch",
+      query_params: [],
+    },
     { method: "post", pattern: "/time", operation: "time_phases", query_params: [] },
     { method: "post", pattern: "/ids/:id", operation: "route_id", query_params: [] },
   ],
@@ -872,6 +901,39 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   await new Promise((resolve) => setTimeout(resolve, 5));
   const after = await handle("db_writes_at_limit");
   check("a late write is not sent with the next request", writeCount(after) === writes_max,
+    `count ${writeCount(after)}`);
+}
+
+// --- route, prefetch, handle and render are given no clock, randomness,
+// outside or waiting of their own (ambient.ts): a handler, or a helper
+// it calls, that reaches one fails its request as if it had thrown,
+// with what to use instead, and from the line that reached it.
+{
+  const clock = "which reads the machine's clock: use";
+  const handled = failure(await handle("ambient_handle"));
+  check("a helper of a handle that reads the clock fails the request",
+    handled.startsWith(`[handle] .ambient_handle: uses \`Date.now()\`, ${clock} \`ctx.now\``),
+    handled);
+  check("from the helper's line", handled.includes("stampedAt") && handled.includes(thisFile),
+    handled);
+  const caught = failure(await handle("ambient_caught"));
+  check("a refusal the handle caught still fails the request, its write not sent",
+    caught.startsWith("[handle] .ambient_caught: uses `Math.random()`"), caught);
+  const rendered = failure(await handle("ambient_render"));
+  check("a render that reads the clock fails the request",
+    rendered.startsWith(`[render] .ambient_render: uses \`new Date()\`, ${clock} \`ctx.now\``),
+    rendered);
+  const routed = failure(await call("route_prefetch", routePrefetchArgs("/ambient-route")));
+  check("a route that draws its own randomness fails the request",
+    routed.startsWith("[route] .ambient_route: uses `crypto.randomUUID()`, which is not the " +
+      "operation's randomness: use `req.random`"), routed);
+  const prefetched = failure(await call("route_prefetch", routePrefetchArgs("/ambient-prefetch")));
+  check("a prefetch that reads the clock fails the request",
+    prefetched.startsWith(
+      `[prefetch] .ambient_prefetch: uses \`performance.now()\`, ${clock} \`msg.now\``),
+    prefetched);
+  const after = await handle("db_writes_at_limit");
+  check("the next request runs as before", writeCount(after) === writes_max,
     `count ${writeCount(after)}`);
 }
 

@@ -11,6 +11,7 @@ import { matchRoute } from "./routing.ts";
 import { writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
 import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
+import { phaseRun } from "./ambient.ts";
 import { assert, type Random } from "./types.ts";
 
 export interface RouteEntry {
@@ -89,7 +90,7 @@ export function runRoute(
   // the server learns which operation failed.
   let outcome: RouteOutcome | null | undefined;
   try {
-    outcome = routeFn({
+    outcome = phaseRun("route", routeFn, {
       method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
       random: context.random,
     });

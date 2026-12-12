@@ -776,7 +776,10 @@ and `docs/internal/decision-runtime-topology.md`.
   system clock in a handler. The first phase of
   `docs/plans/developer-primitives.md` is where it is refused. Done
   2026-12-12 for the annotated function's own body
-  (`nondeterminism_check`); a helper it calls is not read.
+  (`nondeterminism_check`), and at run time for any code a phase calls,
+  helpers included (`packages/ts/src/ambient.ts`,
+  `docs/internal/decision-handler-determinism.md`). Still open there:
+  module-level state, synchronous file reads, `process.env`.
 - **The build cache filled the disk (2026-12-11).** The repository's
   `.zig-cache` reached 99 GB in six days. 24 GB was the project test's
   cache for the CLI under test: every change to the framework source

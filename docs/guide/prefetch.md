@@ -42,10 +42,32 @@ reads the machine's clock: use `ctx.now`, the operation's time
 The build reads code: the words in a comment, a string, SQL or a
 template's text are not refused, and a template's `${...}` parts are
 code. A method of something else (`order.fetch(...)`) is not the
-global. What it does not read: the body of a helper your function
-calls, and state kept at the top of a module (a counter, a cache).
-Both break the same rule without a build error; keep them out of
-handlers. A worker is exempt: it is where the outside is reached.
+global. The build does not read the body of a helper your function
+calls.
+
+The sidecar enforces the same rule when the code runs, helpers
+included. While it calls route, prefetch, handle or render, the clock,
+randomness, `fetch` and the timers above are not there: whatever
+reaches one, your function or a helper it calls in any file, throws at
+that line, and the request fails as if your function had thrown:
+
+```
+[handle] .create_order: uses `Date.now()`, which reads the machine's
+clock: use `ctx.now`, the operation's time (at stampedAt (src/util.ts:4:10))
+```
+
+`node:crypto`'s `randomBytes`, `randomInt`, `randomUUID`,
+`randomFillSync` and `getRandomValues`, and `process.hrtime()`, are
+refused the same way. Catching the error does not help: the request
+still fails. `new Date(ctx.now)`, `Date.parse`, `instanceof Date` and
+`console.log` work as usual.
+
+Not caught, by the build or the sidecar: state kept at the top of a
+module (a counter, a cache), reading files or `process.env`, and other
+ways to the time (`Intl.DateTimeFormat().format()` with no date,
+`process.uptime()`). Each breaks the same rule without an error; keep
+them out of handlers. A worker is exempt: it is where the outside is
+reached.
 
 The id `route` returns is 32 lowercase hex digits (dashes are allowed
 and removed), or none at all (nothing, null or the empty string),

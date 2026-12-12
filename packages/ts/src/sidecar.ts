@@ -46,6 +46,7 @@ import {
   operation_context_size,
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
+import { ambientInstall, phaseRun } from "./ambient.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
 
 /// This process, to the server: a number no other sidecar process has
@@ -167,6 +168,12 @@ export function workerRoutesCheck(
 export function createSidecar(shmName: string, socketPath: string, registry: SidecarRegistry): void {
 
 const { modules, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
+
+// Every phase is called with the machine's clock, randomness, the
+// outside and waiting withheld (ambient.ts). The bin installs the
+// wrappers before it loads the handler modules; this covers a sidecar
+// handed its handlers by any other road. A second install does nothing.
+ambientInstall();
 
 // The most bytes of JSON a `route` may return: what the server holds
 // of a route body (`App.body_max`), checked where `route` returned it.
@@ -798,7 +805,9 @@ function handleRender(
   if (mod?.handle) {
     let r: unknown;
     try {
-      r = runHandle(scope, mod.handle, ctx, _writeDb);
+      // With the clock, randomness, the outside and waiting withheld
+      // (ambient.ts), as every phase is.
+      r = phaseRun("handle", runHandle, scope, mod.handle, ctx, _writeDb);
     } catch (e: any) {
       throw phaseError("handle", opName, e);
     }
@@ -827,7 +836,7 @@ function handleRender(
     rc.body = body; rc.prefetched = prefetched;
     let page: unknown;
     try {
-      page = mod.render(rc);
+      page = phaseRun("render", mod.render, rc);
     } catch (e: any) {
       throw phaseError("render", opName, e);
     }

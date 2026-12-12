@@ -17,6 +17,7 @@
 
 import { statementRefusal, thrownAt } from "./answer.ts";
 import { settleIgnored, thenable } from "./synchronous.ts";
+import { phaseRun } from "./ambient.ts";
 import { queries_max } from "./protocol_generated.ts";
 
 export interface CapturedQuery {
@@ -89,7 +90,10 @@ export function capturePrefetch(
 
   let returned: unknown;
   try {
-    returned = prefetch(msg, { query: record("query"), queryAll: record("queryAll") });
+    // With the clock, randomness, the outside and waiting withheld
+    // (ambient.ts): only the call, not the checks of what it returned.
+    returned = phaseRun(
+      "prefetch", prefetch, msg, { query: record("query"), queryAll: record("queryAll") });
   } finally {
     open = false;
   }

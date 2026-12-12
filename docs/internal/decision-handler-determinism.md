@@ -1,0 +1,115 @@
+# Decision: a phase is not given the clock, randomness, the outside or waiting
+
+2026-12-12. `packages/ts/src/ambient.ts`.
+
+## Why
+
+`route`, `prefetch`, `handle` and `render` must give the same answer
+when run again on the same operation: a live page is rendered again,
+and a recorded request is to be replayed
+(`decision-failure-record.md`, `docs/plans/developer-primitives.md`).
+The framework gives each phase what it needs for that: the operation's
+time (`now`, `decision-operation-time.md`) and its randomness
+(`random`, `decision-handler-random.md`). What was missing was a way to
+make sure a handler uses them and nothing else.
+
+TigerBeetle's state machine is never handed a clock or a source of
+randomness, so it cannot reach one. A TypeScript handler cannot be
+built that way: it runs in a shared runtime whose globals (`Date`,
+`Math.random`, `fetch`, timers) are in reach of every function. So the
+sidecar withholds them, for exactly as long as it is calling a phase.
+
+## What it does
+
+When the sidecar starts, before it loads any handler module, it replaces
+each source with a wrapper (a `Proxy` over the original, so properties,
+prototypes and `instanceof` are unchanged). A wrapper passes the call
+through, except while a phase is being called, when it throws:
+
+```
+[handle] .create_order: uses `Date.now()`, which reads the machine's
+clock: use `ctx.now`, the operation's time (at stampedAt (src/util.ts:4:10))
+```
+
+The words are the build's (`nondeterministic_message`), and the request
+fails the way it fails when a handler throws. Because the wrappers are
+in place before handler modules load, a reference a module takes at
+load (`const now = Date.now`) is a wrapper too, and so is an ESM named
+import of `node:crypto` (`syncBuiltinESMExports`). A helper is caught
+wherever it lives. A handler that catches the error and goes on still
+fails: the phase's first refusal is thrown again when the phase ends.
+
+Withheld: `Date.now()`, `new Date()` with no argument, `Date()`
+(`new Date(x)`, `Date.parse` and `Date.UTC` keep working),
+`performance.now()`, `process.hrtime()` and `.bigint()`, `Math.random()`,
+the Web Crypto's `randomUUID` and `getRandomValues`, `node:crypto`'s
+`randomBytes`, `randomInt`, `randomUUID`, `randomFillSync` and
+`getRandomValues` (the last calls the Web Crypto's), `fetch`,
+`setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask`.
+`createHmac` is not touched: `ctx.random` uses it.
+
+Only the handler's call is inside the window (`phaseRun`). The
+sidecar's own work, its timing included, runs outside it. A worker is
+never run inside it: workers are async and reach the outside by
+design. JavaScript runs one function to the end before any callback,
+timer or promise continuation runs, and the sidecar calls a phase
+synchronously from the native poll (`pollDispatch` in
+`packages/ts/native/shm.c` calls back into JavaScript with
+`napi_call_function`, from a JavaScript turn of `ShmClient.startPolling`).
+So no worker code can run while the flag is set.
+
+Cost (measured 2026-12-12, Node 22, in a loop): running a phase through
+`phaseRun` adds a few nanoseconds. A wrapped function costs about 11 ns
+more per call outside a phase (`performance.now()` 25 to 36 ns), and
+`new Date(x)` about 56 ns more (27 to 83 ns), because it goes through
+the `Proxy`. A request through the sidecar takes tens of microseconds.
+
+## The build's check stays
+
+`nondeterminism_check` (`src/annotation_scanner.zig`) refuses the same
+forms in the annotated function's own body when the project is built.
+That is the earlier error: it is shown before anything runs, with the
+file and line. The run-time refusal covers what the build cannot read:
+helpers, references taken at load, and globals reached another way.
+
+## Refused: running each phase twice
+
+Running every phase twice and comparing the answers was considered.
+It passes a handler that happens to give the same answer twice (the
+clock read twice in one millisecond, a cache filled by the first call),
+and it doubles the work of every request.
+Withholding the sources names the line that broke the rule, and costs
+almost nothing.
+
+## Each SDK does this its own way
+
+What is withheld, and the wording of the refusal, is the framework's.
+How it is withheld belongs to each language's runtime: another SDK may
+hand its handlers a restricted environment, or check imports, as fits
+the runtime. The TypeScript SDK wraps globals because that is what
+Node allows.
+
+## Not caught
+
+- State kept at the top of a module (a counter, a cache): a phase can
+  read what an earlier one left. The largest hole for replay.
+- Synchronous system calls: `fs.readFileSync`, `child_process.execSync`
+  and the like.
+- The environment: `process.env`, and the machine's time zone and
+  locale (`toLocaleString`).
+- Clocks reached another way: `Intl.DateTimeFormat().format()` with no
+  date, `performance.mark()`, `process.uptime()`, an event's
+  `timeStamp`.
+- `process.nextTick`: Node's own streams call it when a handler writes
+  to the console, so withholding it would break `console.log`. Like
+  every wait, what it schedules runs after the phase has answered.
+- `node:timers` and `timers/promises`: their callbacks also run after
+  the phase.
+- A handler that sets out to get around it: `node:vm`,
+  `process.binding`, a reference taken before the sidecar started
+  (only possible for a sidecar handed its handlers by a road other
+  than its own bin, `createSidecar` called directly).
+
+A later step compares a checksum of each phase's answer when a record
+is replayed: a phase that read one of these and gave another answer is
+found then, not when it ran.

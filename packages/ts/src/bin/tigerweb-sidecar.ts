@@ -6,6 +6,7 @@
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
+import { ambientInstall } from "../ambient.ts";
 
 const shmName = process.argv[2];
 const sockPath = process.argv[3];
@@ -17,6 +18,11 @@ if (!shmName) {
 
 // Load the user's generated handler registry.
 const genPath = resolve(process.cwd(), "tigerweb/handlers.generated.ts");
+
+// Before the handler modules load: a reference one takes at load
+// (`const now = Date.now`) is then the wrapper that refuses it in a
+// phase (ambient.ts).
+ambientInstall();
 
 try {
   const gen = await import(genPath);
