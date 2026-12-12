@@ -338,9 +338,10 @@ comptime {
 /// connections streams may hold, and the scans of it (which stream is
 /// re-rendered next, a session change). Why 64: half the connections
 /// (`connections_max`), so streams can never shut out the requests
-/// the pages themselves make; and at 2 ms a render, 64 streams each
-/// re-rendered every `live_render_gap_ms` cost a quarter of the
-/// sidecar's time. What a stream request past it gets: no place,
+/// the pages themselves make. What the sidecar's time spent on them
+/// is held to is `live_rerender_wait_factor`'s, not this number's
+/// (measured: 64 streams at 5 ms a render took 64% of the sidecar
+/// before that rule). What a stream request past it gets: no place,
 /// refused before any handler runs, told to retry later
 /// (`live_retry_*`). Who checks: `Streams.open`.
 pub const live_streams_max: u8 = 64;
@@ -353,12 +354,108 @@ pub const live_streams_max: u8 = 64;
 pub const live_streams_per_visitor_max: u8 = 4;
 
 /// The least time between the end of one render of a stream and the
-/// start of its next. What it bounds: the sidecar time one stream can
-/// take, whatever the rate of writes to the tables it reads. Why
-/// 500 ms: 64 streams at 2 ms a render cost 64 × 2 / 500, 25% of the
-/// sidecar. Counted from a render's end, so a slow render never brings
-/// its stream's next one forward. Who checks: `Streams.next`.
+/// start of its next. What it bounds: how often one stream's page is
+/// sent, whatever the rate of writes to the tables it reads: changes
+/// within it arrive as one event. Not what the streams cost the
+/// sidecar in all: 64 streams at 5 ms a render, each once a gap, took
+/// 64% of it (measured with the real sidecar); that is bounded by
+/// `live_rerender_wait_factor`. Why 500 ms: a change is seen within
+/// half a second, about as soon as a reader notices. Counted from a
+/// render's end, so a slow render never brings its stream's next one
+/// forward. Who checks: `Streams.next`.
 pub const live_render_gap_ms: u32 = 500;
+
+/// After a re-render that took T, from its dispatch to the sidecar's
+/// answer, no re-render starts for this many times T: re-renders take
+/// at most 1 / (1 + 3), a quarter, of the sidecar's time, whatever the
+/// number of streams and however slow their renders. What it bounds:
+/// the sidecar's time spent on pages nobody asked for, beside the
+/// requests that are asked for. Why a quarter: measured with the real
+/// sidecar, 64 streams at 5 ms a render took 64% of it, writes fell
+/// from 12,300 to 4,200 a second and reads' p99 rose from 0.16 to
+/// 5.2 ms; a quarter leaves three of every four moments to requests.
+/// What it costs: with slow renders, pages are sent less often than
+/// every gap (64 streams at 5 ms: each about every 1.3 s). Measured on
+/// the server's monotonic clock (`Time.monotonic`, the tracer's),
+/// which a simulation drives by the tick. A re-render with no answer
+/// (its sidecar killed or gone) sets no wait: the process that spent
+/// the time is gone, and a time limit has its own rule
+/// (`live_pause_min_ms`). Who checks: `Streams.next`.
+pub const live_rerender_wait_factor: u64 = 3;
+
+/// The re-renders of one stream in a row that may fail (not by the time
+/// limit, which `live_pause_min_ms` answers) before the server ends the
+/// stream, without the terminating chunk: the browser asks again, and
+/// that request's first render decides (a failure there is told to ask
+/// again later, holding no place). What it bounds: the sidecar's time
+/// spent on a page whose handler keeps failing, and how long a place
+/// is held by a stream that shows nothing new. Why 8: with the backoff
+/// of 1, 2, 4, 8, 16, 30 and 30 s between them, 8 failures take about
+/// a minute and a half, two minutes with the gaps: a passing cause (a
+/// sidecar restarting, a table being migrated) is waited out, a page
+/// that is broken is let go. Who checks: `Streams.render_end`.
+pub const live_rerender_failures_max: u32 = 8;
+
+/// The pause of a live operation after one of its stream renders (a
+/// first render or a re-render) ends by the request time limit
+/// (`sidecar_response_timeout_ms`), which kills its sidecar: no stream
+/// render of that operation starts for the pause, and a stream request
+/// for it is refused before any handler runs, told to retry after at
+/// least what is left of it (capped at `live_retry_max_ms`). The least,
+/// doubled for each further time limit of the operation, up to the
+/// most; a render of it that ends with a page ends the pause and the
+/// doubling. A navigation to it is answered as any request. Why: a
+/// render that hangs blocks the sidecar (one Node process runs handlers
+/// in turn) until it is killed; without a pause the next stream's
+/// re-render, or a browser opening the stream again, hangs it again,
+/// with no reader asking, and the sidecar is killed every 5 s for as
+/// long as the page is open somewhere. Why 30 s to 10 minutes: at
+/// 30 s, a hang costs at most a sixth of the time, and less with each
+/// doubling; 10 minutes is a stream's lifetime, the longest a reader
+/// is kept waiting for any change. Who checks: `Streams.next` and
+/// `Streams.open`.
+pub const live_pause_min_ms: u32 = 30_000;
+pub const live_pause_max_ms: u32 = 600_000;
+
+/// The longest a send on a stream may be in progress (an event, or a
+/// heartbeat) before the server ends the stream. What it bounds: how
+/// long a reader that takes bytes too slowly holds its place and its
+/// connection. Measured: 8 readers taking 300 bytes a second each held
+/// their places about 100 s, until the kernel gave up on them. Why
+/// 30 s: an event is at most 64 KiB (the send buffer), so a reader
+/// taking under about 2 KiB a second cannot take one in time; a slower
+/// reader is better served by a reload than by a page behind by
+/// minutes. Who checks: `Streams.send_overdue_next`.
+pub const live_send_max_ms: u32 = 30_000;
+
+/// After a session change (sign-in, sign-out) commits for a visitor,
+/// for this long a stream request from that visitor whose cookie names
+/// a user other than the one just set is refused before any handler
+/// runs, told to retry after `live_session_retry_ms`. Why: the commit
+/// ends the visitor's streams, but a stream request sent with the old
+/// cookie before the answer that set the new one reached the browser
+/// would open a stream for the old user. Why 5 s: a request in flight
+/// arrives within a round trip or two; 5 s is far past that, and short
+/// enough that the list stays small. Beyond it a copied cookie still
+/// opens a stream, as it can make any request
+/// (`decision-sessions.md`). Who checks: `Streams.open`.
+pub const live_session_window_ms: u32 = 5_000;
+
+/// The most session changes the list for `live_session_window_ms`
+/// keeps (`live.SessionChanges`): a ring, each entry a visitor, a user
+/// and its time left, scanned at each stream request. What happens
+/// when full: the newest takes the oldest's place, and a visitor whose
+/// change is dropped before its window ends loses the check (logged).
+/// Why 128: 25 session changes a second for 5 s before one is dropped,
+/// about 5 KiB, and a scan of 128 at a stream request.
+pub const live_session_changes_max: u8 = 128;
+
+/// The retry told a stream request refused for a session change it
+/// crossed. Why 1 s: the browser has the new cookie as soon as the
+/// answer that changed the session reaches it, a round trip; 1 s is
+/// Datastar's own first retry, so the page is live again as soon as it
+/// would be after any end.
+pub const live_session_retry_ms: u32 = 1_000;
 
 /// The wait after a re-render that failed: the least, doubled per
 /// failure in a row, up to the most. Why a backoff: a page whose
@@ -447,6 +544,32 @@ pub const live_lifetime_ticks: u32 = live_lifetime_ms / tick_ms;
 pub const live_heartbeat_ticks: u32 = live_heartbeat_ms / tick_ms;
 pub const live_refusal_bucket_ticks: u32 = live_refusal_bucket_ms / tick_ms;
 pub const live_refusal_hold_ticks: u32 = live_refusal_hold_ms / tick_ms;
+pub const live_pause_min_ticks: u32 = live_pause_min_ms / tick_ms;
+pub const live_pause_max_ticks: u32 = live_pause_max_ms / tick_ms;
+pub const live_send_max_ticks: u32 = live_send_max_ms / tick_ms;
+pub const live_session_window_ticks: u32 = live_session_window_ms / tick_ms;
+
+comptime {
+    assert(live_pause_min_ticks * tick_ms == live_pause_min_ms);
+    assert(live_pause_max_ticks * tick_ms == live_pause_max_ms);
+    assert(live_send_max_ticks * tick_ms == live_send_max_ms);
+    assert(live_session_window_ticks * tick_ms == live_session_window_ms);
+    assert(live_rerender_wait_factor >= 1);
+    assert(live_rerender_failures_max >= 2);
+    // A pause outlasts the time limit that began it.
+    assert(live_pause_min_ms > sidecar_response_timeout_ms);
+    assert(live_pause_min_ms <= live_pause_max_ms);
+    // The longest pause is far below half the range of the tick counter.
+    assert(live_pause_max_ticks < (1 << 31) / 100);
+    // A send overdue is past a heartbeat's period, so a heartbeat is
+    // never sent to a stream that is about to be ended for its send.
+    assert(live_send_max_ms >= live_heartbeat_ms);
+    assert(live_session_changes_max >= 1);
+    assert(live_session_window_ticks >= 1);
+    // A session refusal is held, as any refusal, for less than it tells.
+    assert(live_refusal_hold_ms * 5 <= live_session_retry_ms);
+    assert(live_session_retry_ms <= live_retry_min_ms);
+}
 
 comptime {
     assert(live_streams_max >= 1);

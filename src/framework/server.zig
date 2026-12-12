@@ -15,7 +15,6 @@ const ServerStreamsType = @import("server_streams.zig").ServerStreamsType;
 const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
 const TableSet = @import("storage.zig").TableSet;
 const checksum = @import("checksum.zig").checksum;
-const Streams = @import("live.zig").Streams;
 const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
 
@@ -180,7 +179,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
     }
 
     const Connection = ConnectionType(IO, App.request_body_max);
-    const ServerStreams = ServerStreamsType(Connection);
+    const ServerStreams = ServerStreamsType(Connection, App.live_operations.len);
+    const Streams = ServerStreams.Streams;
     const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(App.body_max);
     // Resolved Handlers — native or sidecar, selected at comptime.
     // Handlers are per-slot on the server. The SM doesn't see handlers.
@@ -369,6 +369,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// than it (`stream_page`), or a write its render missed
             /// would not make it due.
             reads_counter: ?u64 = null,
+            /// A stream's render cancelled after the sidecar answered it
+            /// (the answer was refused, or failed): `.failed` to the
+            /// streams, whose wait after a re-render counts its time.
+            /// False for one cut short with no answer (`.cut`): its
+            /// sidecar was killed or its connection closed
+            /// (`cancel_slot`, `stream_release`).
+            stream_answered: bool = false,
 
             /// Reset pipeline state to idle. Uses struct default init —
             /// total by construction, can't miss a field when new ones are added.
@@ -1915,10 +1922,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// At the first dispatch of a request routed to `operation`: a
         /// Datastar GET over HTTP/1.1 to a live operation takes a place
-        /// before any handler runs (`.stream`), or is refused for none
-        /// and answered (`.refused`). Any other request takes none
-        /// (`.none`) and is answered once, as any request is: HTTP/1.0
-        /// has no chunked response, and a navigation wants a document.
+        /// before any handler runs (`.stream`), or is refused and
+        /// answered (`.refused`): for no place, for its operation's
+        /// pause after a time limit, or for a session change its cookie
+        /// crossed. Any other request takes none (`.none`) and is
+        /// answered once, as any request is: HTTP/1.0 has no chunked
+        /// response, and a navigation wants a document.
         fn stream_open(
             server: *Server,
             conn: *Connection,
@@ -1930,14 +1939,30 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (!conn.is_datastar_request) return .none;
             if (http_1_0) return .none;
             const random = server.state_machine.prng.int(u64);
-            switch (server.live.open(server.connections, conn, server.tick_count, random)) {
+            const opened = server.live.open(
+                server.connections,
+                conn,
+                @intFromEnum(operation),
+                server.tick_count,
+                random,
+            );
+            const retry_ms = switch (opened) {
                 .stream => return .stream,
-                .refused => |retry_ms| {
+                .refused => |retry_ms| retry: {
                     server.tracer.count(.streams_refused, 1);
-                    server.stream_retry_respond(conn, retry_ms);
-                    return .refused;
+                    break :retry retry_ms;
                 },
-            }
+                .paused => |retry_ms| retry: {
+                    server.tracer.count(.streams_refused_paused, 1);
+                    break :retry retry_ms;
+                },
+                .session => |retry_ms| retry: {
+                    server.tracer.count(.streams_refused_session, 1);
+                    break :retry retry_ms;
+                },
+            };
+            server.stream_retry_respond(conn, retry_ms);
+            return .refused;
         }
 
         /// A stream request that took a place and is not given its first
@@ -2034,7 +2059,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.stream = stream;
             const commits = &server.state_machine.storage.commits;
             if (slot.reads_counter) |counter| assert(counter == commits.counter);
-            server.live.streams.render_start(stream, server.tick_count, commits);
+            server.live.streams.render_start(
+                stream,
+                server.tick_count,
+                server.monotonic_ns(),
+                commits,
+            );
         }
 
         /// The slot's render ends without a page. A first render's
@@ -2047,6 +2077,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.stream = null;
             const conn = slot.connection.?;
             const tick_now = server.tick_count;
+            const rendered: Streams.Rendered = if (slot.stream_answered) .failed else .cut;
             switch (slot.kind) {
                 .request => {
                     const ended = server.live.first_render_end(
@@ -2054,7 +2085,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         conn,
                         stream,
                         tick_now,
-                        .failed,
+                        server.monotonic_ns(),
+                        rendered,
                     );
                     assert(ended == .closed);
                 },
@@ -2063,11 +2095,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     conn,
                     stream,
                     tick_now,
-                    .failed,
+                    server.monotonic_ns(),
+                    rendered,
                 )) {
                     .failed => {
                         log.mark.debug("stream: re-render failed stream={d}", .{stream});
                         server.tracer.count(.stream_rerenders_failed, 1);
+                    },
+                    .ended => {
+                        server.tracer.count(.stream_rerenders_failed, 1);
+                        server.tracer.count(.streams_ended_failing, 1);
                     },
                     .closed => {},
                     .send, .unchanged => unreachable,
@@ -2130,6 +2167,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 conn,
                 stream,
                 server.tick_count,
+                server.monotonic_ns(),
                 page,
             )) {
                 .send => {
@@ -2148,7 +2186,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     );
                     server.stream_first_render_failed(conn);
                 },
-                .unchanged, .failed => unreachable,
+                .unchanged, .failed, .ended => unreachable,
             }
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
@@ -2169,6 +2207,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 conn,
                 stream,
                 server.tick_count,
+                server.monotonic_ns(),
                 page,
             )) {
                 .send => {
@@ -2177,7 +2216,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 },
                 .unchanged => server.tracer.count(.stream_rerenders_unchanged, 1),
                 .closed => {},
-                .failed => unreachable,
+                .failed, .ended => unreachable,
             }
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
@@ -2198,9 +2237,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(!server.commit_dispatch_entered);
             const commits = &server.state_machine.storage.commits;
             const waiting = server.suspended_head != null;
-            const stream = server.live.streams.next(server.tick_count, commits, waiting) orelse
-                return;
+            const stream = server.live.streams.next(
+                server.tick_count,
+                server.monotonic_ns(),
+                commits,
+                waiting,
+            ) orelse return;
             if (!server.sidecar_any_ready()) return;
+            // Pair: what a CALL's send needs besides `ready`.
+            assert(server.shm_bus.region != null);
             const slot = server.acquire_idle_slot() orelse return;
             const channel = server.ready_channel().?;
             const conn = server.live.stream_connection(server.connections, stream);
@@ -2225,8 +2270,40 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (server.dispatch_sidecar_slot(slot, &route, &parsed)) {
                 .sent => server.stream_render_start(slot, conn),
                 .mutation_turn_taken => unreachable,
-                .not_sent => slot.reset(),
+                // A CALL is not sent only when the shared memory is not
+                // ready (`send_combined_for_slot`, `send_call`), and
+                // `sidecar_any_ready` above found it ready: it is set
+                // once, after its region, and neither is taken back
+                // while the server runs (`shm_bus.zig`).
+                .not_sent => unreachable,
             }
+        }
+
+        /// The render of `stream` in flight passed the request time
+        /// limit: no stream render of its operation starts for its pause
+        /// (`constants.live_pause_min_ms`), and a stream request for it
+        /// is refused meanwhile. Its end, when the kill lets go of its
+        /// slot, is not counted against the stream.
+        fn stream_time_limit(server: *Server, stream: u8) void {
+            const entry = &server.live.streams.entries[stream];
+            assert(entry.rendering);
+            const operation: App.Operation = @enumFromInt(entry.operation);
+            assert(App.is_live(operation));
+            const pause_ticks = server.live.streams.render_time_limit(stream, server.tick_count);
+            assert(pause_ticks >= constants.live_pause_min_ticks);
+            log.mark.warn("stream: .{s} passed the time limit, its streams paused for {d} ms", .{
+                @tagName(operation),
+                pause_ticks * constants.tick_ms,
+            });
+            server.tracer.count(.stream_pauses, 1);
+        }
+
+        /// The server's monotonic time, the tracer's clock, in
+        /// nanoseconds: what a stream's re-render took is measured on it
+        /// (`constants.live_rerender_wait_factor`). A simulation's moves
+        /// by the tick.
+        fn monotonic_ns(server: *const Server) u64 {
+            return server.time.monotonic().ns;
         }
 
         /// Null when a stream's first page, answered with no session
@@ -2433,7 +2510,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.sidecar_bus_wired) {
                 Workers.check_worker_deadlines(server);
             }
-            server.live.periodic(server.connections, server.tick_count);
+            const send_overdue = server.live.periodic(server.connections, server.tick_count);
+            if (send_overdue > 0) server.tracer.count(.streams_ended_send_overdue, send_overdue);
             server.log_metrics();
         }
 
@@ -2994,7 +3072,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A native handler is trusted: a user id of zero is a bug.
             if (handle_result.session == .sign_in) assert(handle_result.session.sign_in != 0);
             if (handle_result.session != .none) {
-                server.live.visitor_end(server.connections, identity.visitor, server.tick_count);
+                server.live.visitor_end(
+                    server.connections,
+                    identity.visitor,
+                    session_user(handle_result.session),
+                    server.tick_count,
+                );
             }
             slot.pipeline_resp = .{
                 .status = handle_result.status,
@@ -3492,6 +3575,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.live.visitor_end(
                     server.connections,
                     slot.identity.?.visitor,
+                    session_user(slot.sidecar.handle_session),
                     server.tick_count,
                 );
             }
@@ -3901,6 +3985,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             server.failure_count(slot, outcome);
             server.cancel_slot_work_end(slot, outcome);
+            // A stream's render the sidecar answered, and the answer
+            // failed or was refused; nothing applied is a render it never
+            // answered (its process gone, its CALL not sent).
+            if (slot.stream != null) slot.stream_answered = outcome != .nothing_applied;
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     switch (outcome) {
@@ -4355,6 +4443,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         @tagName(slot.stage),
                         @tagName(slot.sidecar.operation),
                     });
+                    // A stream's render: its operation is paused from
+                    // now, before the close lets another channel take a
+                    // render of it (`Streams.render_time_limit`).
+                    if (slot.stream) |stream| server.stream_time_limit(stream);
                     server.terminate_sidecar_connection(server.channel_index(slot.channel.?));
                     return;
                 }
@@ -4456,6 +4548,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.pipeline_resp) |pipeline_resp| return pipeline_resp.session;
             if (slot.channel != null) return slot.sidecar.handle_session;
             return .none;
+        }
+
+        /// The user a visitor has after the session change `session`
+        /// commits: the one signed in, or none after a sign-out.
+        fn session_user(session: App.SessionAction) u128 {
+            return switch (session) {
+                .none => unreachable,
+                .sign_in => |user| user,
+                .sign_out => 0,
+            };
         }
 
         /// Cross-check structural invariants after every tick.

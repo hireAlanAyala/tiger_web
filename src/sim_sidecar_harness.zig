@@ -295,6 +295,14 @@ const SimSidecar = struct {
     call_times: [call_times_max]CallTime,
     call_times_count: u32,
 
+    /// When set, a request's CALL (not a completion's or a cron's) from
+    /// this visitor is taken and never answered, as a handler that
+    /// never returns: the server's time limit ends it. Counted in
+    /// `hang_calls`. Other CALLs are answered: the simulation's sidecar
+    /// is not blocked by one that hangs, as Node is.
+    hang_visitor: ?u128,
+    hang_calls: u32,
+
     /// Cron runs: handle_render CALLs for a cron's operation. Counted
     /// and recorded apart from a request's CALLs (none of the fields
     /// above sees them): the crons run once after every READY
@@ -428,6 +436,8 @@ const SimSidecar = struct {
             .route_seen = null,
             .call_times = undefined,
             .call_times_count = 0,
+            .hang_visitor = null,
+            .hang_calls = 0,
             .cron_calls_processed = 0,
             .cron_seen = undefined,
             .cron_operation = null,
@@ -577,6 +587,12 @@ const SimSidecar = struct {
             };
         }
         self.call_times_count += 1;
+        if (self.hang_visitor) |visitor| {
+            if (context.visitor == visitor) {
+                self.hang_calls += 1;
+                return;
+            }
+        }
         const args = call_args;
 
         // Build RESULT data based on function name. As large as a

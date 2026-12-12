@@ -90,12 +90,25 @@ delay requests. While a connection waits for a slot, only a stream due
 for more than 5 s goes first; a request waiting for the mutation turn
 does not hold re-renders back. Streams are taken round robin. A stream
 is not rendered within 500 ms of the end of its last render, so changes
-inside that time arrive as one event: 64 streams at 2 ms a render cost
-at most a quarter of the sidecar's time.
+inside that time arrive as one event.
+
+**The budget** (`constants.live_rerender_wait_factor`). After a
+re-render that took T, from its dispatch to the sidecar's answer, no
+re-render starts for 3T, a stream overdue for 5 s included: re-renders
+take at most a quarter of the sidecar's time, however many streams and
+however slow their pages. The 500 ms gap alone did not bound it:
+measured, 64 streams at 5 ms a render took 64% of the sidecar.
+T is measured on the server's monotonic clock, the tracer's, which the
+simulation moves by the tick. A re-render with no answer (its sidecar
+killed or gone) sets no wait: its time is the pause's to answer.
 
 **Failure.** A re-render that fails (the handler threw, the sidecar was
 killed, the time limit passed, the page does not fit) sends nothing.
-The stream stays due and is tried again after 1 s, doubling to 30 s. A
+The stream stays due and is tried again after 1 s, doubling to 30 s.
+After 8 failures in a row, not counting time limits, about a minute
+and a half, the stream is ended without the terminating chunk
+(`constants.live_rerender_failures_max`): the browser asks again, and
+that request's first render decides. A
 first render that fails (the same causes, or no sidecar ready) ends
 its stream, and the request is answered as a refusal is: the stream's
 headers, one `retry: N` chunk, the connection held and then ended
@@ -114,6 +127,20 @@ failure page as any request does. A stream's render whose handle
 answers a session change is refused as a violation. The failure page
 is never written into a stream request, and a stream never borrows a
 large response buffer.
+
+**A render that hangs** (`constants.live_pause_min_ms`). A stream
+render, first or re-render, that passes the request time limit has its
+sidecar killed, and pauses its operation: 30 s, doubling for each
+further time limit of the operation up to 10 minutes; a page of that
+operation ends the pause and the doubling. While paused, its streams
+are not rendered (they stay due), and a stream request for it is
+refused before any handler runs, told to retry after at least what is
+left of the pause (at most 60 s), and not counted as a refusal for no
+place. A navigation to it is answered as any request. Without the
+pause, the next re-render or the browser asking again hung the sidecar
+again, and it was killed every 5 s for as long as the page was open
+anywhere. The pauses are kept per operation, so another live page is
+not affected.
 
 **The page's size.** A page is sent in the connection's own 64 KiB send
 buffer: at most 65,095 bytes for a page of one line
@@ -149,6 +176,11 @@ measured edge. Each refusal holds one connection for it: the 64 beyond
 the streams' are used up past 320 refusals a second, and then accepts
 wait, as for any full server.
 
+**A send that does not end** (`constants.live_send_max_ms`). A stream
+whose send, an event or a heartbeat, has been in progress for 30 s is
+ended. Measured, 8 readers taking 300 bytes a second held their places
+about 100 s, until the kernel gave up on them.
+
 **Lifetime.** A stream ends after 10 minutes, moved up to 20% either
 way at random, without the terminating chunk, so the browser opens it
 again. Places rotate, and the cookie is read again.
@@ -157,7 +189,15 @@ again. Places rotate, and the cookie is read again.
 table. A session change (sign-in or sign-out) committed for a visitor
 ends that visitor's streams, a scan of at most 64 at that commit; a
 stream whose request was still waiting for its first render is told to
-ask again, as a first render that fails is.
+ask again, as a first render that fails is. The change is also kept for
+5 s in a list of 128 (`constants.live_session_window_ms`,
+`live_session_changes_max`): within that time a stream request from
+that visitor whose cookie names another user than the one just set (a
+request sent before the new cookie arrived) is refused before any
+handler runs and told to retry after 1 s. When the list is full the
+newest change takes the oldest's place, with a warning. **Beyond the
+5 s, a copied cookie still opens a stream**, as it can make any
+request: signing out does not revoke it.
 
 **On the wire** (`src/framework/sse.zig`). `Transfer-Encoding:
 chunked`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`; each
@@ -176,7 +216,9 @@ have come back (`.closing`). `SimIO` models this as io_uring behaves.
 **Counted** (`src/trace_event.zig`): `streams_open` (a gauge),
 `streams_refused`, `streams_first_render_failed`,
 `stream_rerenders_sent`, `stream_rerenders_unchanged`,
-`stream_rerenders_failed`.
+`stream_rerenders_failed`, `streams_refused_paused`,
+`streams_refused_session`, `stream_pauses`, `streams_ended_failing`,
+`streams_ended_send_overdue`.
 
 ## What the reviews changed
 
@@ -197,6 +239,13 @@ from TigerBeetle's principles, changed it before it was built:
   slot; before that, waiting requests go first.
 - The stream has a connection state of its own, not a flag on
   `.sending`.
+
+Two reviews of what was built, and a measurement run, added: the pause
+after a time limit, the budget of 3T, the end after 8 failures in a
+row, the end of a send in progress for 30 s, and the session window. A
+re-render whose CALL cannot be sent was to wait for the tick; it
+cannot happen (the shared memory is found ready just before, and is
+never taken back), so it is asserted instead.
 
 ## Considered and not done
 
@@ -235,17 +284,17 @@ from TigerBeetle's principles, changed it before it was built:
 
 ## What it does not cover
 
-- **A copied cookie after sign-out** can still open a stream, as it can
-  make any request: signing out does not revoke it
-  (`decision-sessions.md`).
+- **A copied cookie after sign-out**, more than 5 s after it, can still
+  open a stream, as it can make any request: signing out does not
+  revoke it (`decision-sessions.md`).
 - **A permission row the page did not read.** A stream is sent again
   only when a table its page read is written. If whether a visitor may
   see the page depends on a row the page's queries do not read,
   changing that row neither ends the stream nor sends it again.
-- **A reader that trickles.** Each event waits for the last to be
-  sent. The kernel closes a reader that takes nothing for 90 s
-  (`send-stall-findings.md`); one that keeps taking a few bytes holds
-  its connection, with no deadline for one event.
+- **A reader that trickles** under 30 s an event. Each event waits for
+  the last to be sent; a send is ended after 30 s, but a reader that
+  takes each event in just under that holds its place, seeing pages
+  late.
 - **A live operation with a Zig handler** is refused at compile time
   (`docs/plans/todo.md`, "Live updates: a live operation with a Zig
   handler").

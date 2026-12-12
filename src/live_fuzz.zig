@@ -10,25 +10,42 @@
 //! counters whether a stream is due, the model is told every commit and
 //! keeps, per stream, the tables written since the counter it holds.
 //!
+//! The monotonic clock a re-render's time is measured on is kept apart,
+//! in nanoseconds: it moves on by a little at most steps and by much
+//! now and then, independently of the ticks, as the two clocks of a
+//! server may.
+//!
 //! Each step moves time on (not at all, a tick, up to past a lifetime),
 //! then does one thing a server does: open a stream for one of a few
-//! visitors (so the caps are hit), close one, end a visitor's streams,
-//! commit to random tables, run a first render, ask which stream to
-//! re-render and start it, end a render (a page, the same page, or a
-//! failure), end a send, send a heartbeat, end a stream that has lived
-//! its time, and turn on or off a connection waiting for a slot. After
-//! every step the machine's state must be the model's. Checked besides:
+//! visitors of one of a few operations, with a cookie naming one of a
+//! few users (so the caps are hit, and a session change is crossed),
+//! close one, change a visitor's session (ending its streams), commit
+//! to random tables, run a first render, ask which stream to re-render
+//! and start it or fail to send it, pass the time limit of a render in
+//! flight, end a render (a page, the same page, a failure answered, or
+//! one cut short), end a send, send a heartbeat, end a stream that has
+//! lived its time or whose send is overdue, and turn on or off a
+//! connection waiting for a slot. After every step the machine's state
+//! must be the model's. Checked besides:
 //!
 //! - Places: a request is refused exactly when the caps are full, and
 //!   its retry is within what the refusals of the window allow. A
 //!   request whose first render ended without a page is told the retry
 //!   of one refusal more (`retry_now`), and no refusal is counted.
-//! - `next`: one re-render in flight at most; the stream named may be
-//!   re-rendered now (due, not sending, past its gap or backoff, and
-//!   overdue while a connection waits); one is named whenever one may
-//!   be; and round robin: while a stream may be re-rendered, no other
-//!   is started twice before it.
-//! - Heartbeats and expiry: named when due, never before.
+//! - A request for an operation paused is refused, told at least what
+//!   is left of the pause (up to the most a retry is), and not counted;
+//!   one whose cookie names a user other than the one a session change
+//!   of the last 5 s set is refused, and not counted. A pause starts at
+//!   a time limit, doubles with each, and ends at a page.
+//! - `next`: one re-render in flight at most; none within three times
+//!   the last answered re-render's time of its answer; the stream named
+//!   may be re-rendered now (due, not sending, past its gap or backoff,
+//!   its operation not paused, and overdue while a connection waits);
+//!   one is named whenever one may be; and round robin: while a stream
+//!   may be re-rendered, no other is started twice before it.
+//! - Failures: a re-render's failure (not a time limit) backs off; the
+//!   eighth in a row ends the stream.
+//! - Heartbeats, expiry, sends overdue: named when due, never before.
 //! - Quiet: with no more writes and renders that succeed, every stream
 //!   ends up holding a counter past the last write to each table it
 //!   read, within a bounded time.
@@ -43,9 +60,14 @@ const PRNG = @import("stdx").PRNG;
 
 const log = std.log.scoped(.fuzz);
 
-const Streams = live.Streams;
+/// A few operations: a pause is one operation's.
+const operations_count = 3;
+const Streams = live.StreamsType(operations_count);
 const TableSet = storage.TableSet;
 const streams_max = constants.live_streams_max;
+const tick_ns = constants.tick_ms * std.time.ns_per_ms;
+/// The users a request's cookie names, and a session change sets.
+const users_count = 3;
 
 /// The streams the machine could have, apart from it.
 const Model = struct {
@@ -57,12 +79,29 @@ const Model = struct {
     /// that changes the retry matter, and one more.
     refusals: [refusal_ring_size]u64,
     refusals_count: u64,
+    /// While a re-render is in flight: the monotonic time it started.
+    rerender_dispatched_ns: u64,
+    /// No re-render starts before this monotonic time.
+    rerender_after_ns: u64,
+    pauses: [operations_count]Pause,
+    /// Every session change, the newest `live_session_changes_max` in a
+    /// ring.
+    sessions: [constants.live_session_changes_max]Session,
+    sessions_count: u64,
+
+    const Pause = struct { time_limits: u32, end: u64 };
+    const Session = struct { visitor: u128, user: u128, at: u64 };
 
     const refusal_ring_size = constants.live_retry_max_ms / constants.live_retry_per_refusal_ms + 1;
 
     const Stream = struct {
         state: Streams.State,
         visitor: u128,
+        operation: u16,
+        /// Its render in flight passed the time limit.
+        time_limited: bool,
+        /// While `sending`: the tick the send began.
+        send_started: u64,
         opened_at: u64,
         /// The tick its lifetime ends, as the machine set it at open.
         life_end: u64,
@@ -92,6 +131,9 @@ const Model = struct {
     const stream_free: Stream = .{
         .state = .free,
         .visitor = 0,
+        .operation = 0,
+        .time_limited = false,
+        .send_started = 0,
         .opened_at = 0,
         .life_end = 0,
         .rendered = false,
@@ -114,22 +156,50 @@ const Model = struct {
         return stream.rendered and stream.dirty & stream.reads != 0;
     }
 
-    fn eligible(stream: *const Stream, now: u64, waiting: bool) bool {
+    fn eligible(model: *const Model, stream: *const Stream, now: u64, waiting: bool) bool {
         if (stream.state != .open) return false;
         if (!due(stream)) return false;
         if (stream.rendering or stream.sending) return false;
         if (now < stream.render_after) return false;
+        if (now < model.pauses[stream.operation].end) return false;
         if (waiting) return now - stream.due_since.? > constants.live_overdue_ticks;
         return true;
     }
 
-    /// The wait after the `failures`-th failure in a row: no loop.
+    /// The wait after the `count`-th in a row: no loop.
+    fn doubled(count: u32, min: u64, max: u64) u64 {
+        assert(count >= 1);
+        if (count > 20) return max;
+        return @min(max, min * std.math.pow(u64, 2, count - 1));
+    }
+
     fn backoff(failures: u32) u64 {
-        assert(failures >= 1);
-        const min: u64 = constants.live_backoff_min_ticks;
-        const max: u64 = constants.live_backoff_max_ticks;
-        if (failures > 10) return max;
-        return @min(max, min * std.math.pow(u64, 2, failures - 1));
+        return doubled(
+            failures,
+            constants.live_backoff_min_ticks,
+            constants.live_backoff_max_ticks,
+        );
+    }
+
+    /// The user `visitor` has since a session change of the window, if
+    /// any: the newest of those kept.
+    fn session_user(model: *const Model, visitor: u128, now: u64) ?u128 {
+        const kept = @min(model.sessions_count, model.sessions.len);
+        var user: ?u128 = null;
+        var newest_at: ?u64 = null;
+        // The ring's order is lost here; the times are not, and a later
+        // change in the same tick is the later in the ring.
+        for (0..kept) |age| {
+            // Oldest first.
+            const index = (model.sessions_count - kept + age) % model.sessions.len;
+            const session = &model.sessions[index];
+            if (session.visitor != visitor) continue;
+            if (now - session.at >= constants.live_session_window_ticks) continue;
+            if (newest_at) |at| assert(session.at >= at);
+            newest_at = session.at;
+            user = session.user;
+        }
+        return user;
     }
 
     /// The retry's bounds for the refusals in the window, as the model
@@ -149,6 +219,20 @@ const Model = struct {
             if (now - at < window + bucket) maybe += 1;
         }
         return .{ .min = retry_base(surely) * 4 / 5, .max = retry_base(maybe) * 6 / 5 };
+    }
+
+    /// The bounds of the retry told a request for an operation paused
+    /// `left` ticks more: what is left, spread up and capped at the most a
+    /// retry is, and never less than a refusal now would be told.
+    fn pause_retry_bounds(model: *const Model, now: u64, left: u64) struct { min: u32, max: u32 } {
+        const left_ms = left * constants.tick_ms;
+        const retry = model.retry_bounds(now, 1);
+        const later_min = @min(left_ms, constants.live_retry_max_ms);
+        const later_max = @min(left_ms * 6 / 5, constants.live_retry_max_ms);
+        return .{
+            .min = @intCast(@max(later_min, retry.min)),
+            .max = @intCast(@max(later_max, retry.max)),
+        };
     }
 
     fn retry_base(refusals: u32) u32 {
@@ -177,7 +261,17 @@ const Stats = struct {
     heartbeats: u64 = 0,
     expired: u64 = 0,
     sessions: u64 = 0,
+    sessions_dropped: u64 = 0,
     quiet: u64 = 0,
+    refused_paused: u64 = 0,
+    refused_session: u64 = 0,
+    time_limits: u64 = 0,
+    pause_capped: u64 = 0,
+    pauses_ended_by_page: u64 = 0,
+    ended_failing: u64 = 0,
+    send_overdue: u64 = 0,
+    budget_waits: u64 = 0,
+    cut: u64 = 0,
 };
 
 /// What a run is for, beside everything else it does.
@@ -187,8 +281,9 @@ const Mode = enum {
     /// Many visitors: every place is taken.
     visitors_many,
     /// Every re-render fails, for one visitor's streams, closed only by
-    /// their lifetime: the backoff reaches its most only after six
-    /// failures in a row, and the streams due take turns.
+    /// their lifetime and their failures: the backoff reaches its most
+    /// only after six failures in a row, the eighth ends the stream, and
+    /// the streams due take turns.
     failing,
 };
 
@@ -200,11 +295,14 @@ const Action = enum {
     render_first,
     rerender,
     render_end,
+    time_limit,
     send_end,
     heartbeat,
     expire,
+    send_overdue,
     waiting,
     flood,
+    session_flood,
 };
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
@@ -226,14 +324,20 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info("live fuzz: steps={d} opens={d} refused_visitor={d} refused_all={d} " ++
         "sent={d} unchanged={d} failed={d} capped={d} rerenders={d} overdue={d} " ++
         "fairness={d} closed_rendering={d} first_failed={d} first_retries={d} heartbeats={d} " ++
-        "expired={d} sessions={d} quiet={d} floods={d}", .{
-        stats.steps,             stats.opens,           stats.refused_visitor,
-        stats.refused_all,       stats.sent,            stats.unchanged,
-        stats.failed,            stats.backoff_capped,  stats.rerenders,
-        stats.rerenders_overdue, stats.fairness_checks, stats.closed_rendering,
-        stats.first_failed,      stats.first_retries,   stats.heartbeats,
-        stats.expired,           stats.sessions,        stats.quiet,
-        stats.floods,
+        "expired={d} sessions={d} quiet={d} floods={d} refused_paused={d} " ++
+        "refused_session={d} time_limits={d} pause_capped={d} pauses_ended={d} " ++
+        "ended_failing={d} send_overdue={d} budget_waits={d} cut={d} " ++
+        "sessions_dropped={d}", .{
+        stats.steps,             stats.opens,            stats.refused_visitor,
+        stats.refused_all,       stats.sent,             stats.unchanged,
+        stats.failed,            stats.backoff_capped,   stats.rerenders,
+        stats.rerenders_overdue, stats.fairness_checks,  stats.closed_rendering,
+        stats.first_failed,      stats.first_retries,    stats.heartbeats,
+        stats.expired,           stats.sessions,         stats.quiet,
+        stats.floods,            stats.refused_paused,   stats.refused_session,
+        stats.time_limits,       stats.pause_capped,     stats.pauses_ended_by_page,
+        stats.ended_failing,     stats.send_overdue,     stats.budget_waits,
+        stats.cut,               stats.sessions_dropped,
     });
     if (events_max >= 10_000) {
         // The steps reached what they are for.
@@ -253,6 +357,21 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.expired > 0);
         assert(stats.sessions > 0);
         assert(stats.quiet > 0);
+        assert(stats.refused_paused > 0);
+        assert(stats.refused_session > 0);
+        assert(stats.time_limits > 0);
+        assert(stats.send_overdue > 0);
+        assert(stats.budget_waits > 0);
+        assert(stats.cut > 0);
+    }
+    if (events_max >= 50_000) {
+        // Rarer: eight failures in a row take a minute and a half of
+        // backoff, a full list a flood of session changes, and a pause
+        // ended by a page a render of the operation already in flight
+        // when the pause began: a run of a smoke's size may not have them.
+        assert(stats.ended_failing > 0);
+        assert(stats.pauses_ended_by_page > 0);
+        assert(stats.sessions_dropped > 0);
     }
 }
 
@@ -263,6 +382,7 @@ const Harness = struct {
     model: Model,
     commits: storage.Commits,
     now: u64,
+    now_ns: u64,
     waiting: bool,
     visitors_count: u32,
     mode: Mode,
@@ -285,9 +405,15 @@ const Harness = struct {
                 .counter = 0,
                 .refusals = undefined,
                 .refusals_count = 0,
+                .rerender_dispatched_ns = 0,
+                .rerender_after_ns = 0,
+                .pauses = .{Model.Pause{ .time_limits = 0, .end = 0 }} ** operations_count,
+                .sessions = undefined,
+                .sessions_count = 0,
             },
             .commits = .{},
             .now = tick_first,
+            .now_ns = prng.int(u32),
             .waiting = false,
             .visitors_count = switch (mode) {
                 .visitors_few => prng.range_inclusive(u32, 1, 8),
@@ -303,11 +429,14 @@ const Harness = struct {
                 .render_first = prng.range_inclusive(u64, 1, 20),
                 .rerender = prng.range_inclusive(u64, 1, 30),
                 .render_end = prng.range_inclusive(u64, 1, 30),
+                .time_limit = prng.range_inclusive(u64, 1, 3),
                 .send_end = prng.range_inclusive(u64, 1, 30),
                 .heartbeat = prng.range_inclusive(u64, 1, 5),
                 .expire = prng.range_inclusive(u64, 1, 5),
+                .send_overdue = prng.range_inclusive(u64, 1, 5),
                 .waiting = prng.range_inclusive(u64, 1, 5),
                 .flood = 1,
+                .session_flood = prng.int_inclusive(u64, 1),
             },
         };
         harness.streams.init(tick_first);
@@ -335,13 +464,16 @@ const Harness = struct {
             .failing => {
                 harness.weights.close = 0;
                 harness.weights.session = 0;
+                harness.weights.session_flood = 0;
+                harness.weights.time_limit = 0;
+                harness.weights.send_overdue = 0;
                 harness.weights.rerender += 20;
                 harness.weights.render_end += 20;
             },
         }
         for (0..steps) |_| {
             harness.stats.steps += 1;
-            harness.now += harness.elapsed();
+            harness.time_move(harness.elapsed());
             harness.streams.advance(harness.tick());
             harness.agree();
             switch (harness.prng.enum_weighted(Action, harness.weights)) {
@@ -352,11 +484,14 @@ const Harness = struct {
                 .render_first => harness.step_render_first(),
                 .rerender => harness.step_next(true),
                 .render_end => harness.step_render_end(failure_ratio),
+                .time_limit => harness.step_time_limit(),
                 .send_end => harness.step_send_end(),
                 .heartbeat => harness.step_heartbeat(),
                 .expire => harness.step_expire(),
+                .send_overdue => harness.step_send_overdue(),
                 .waiting => harness.waiting = !harness.waiting,
                 .flood => harness.step_flood(),
+                .session_flood => harness.step_session_flood(),
             }
             // The server asks every tick: the stream named is not
             // always started.
@@ -365,6 +500,33 @@ const Harness = struct {
             if (harness.prng.chance(PRNG.ratio(1, 2_000))) harness.quiet();
         }
         harness.quiet();
+    }
+
+    /// Move both clocks on: the ticks by `ticks`, the monotonic clock by
+    /// a little, and by much now and then, apart from them.
+    fn time_move(harness: *Harness, ticks: u64) void {
+        harness.now += ticks;
+        const prng = harness.prng;
+        // A failing run's renders take no time, and no wait after one
+        // (a quiet's renders took some) stands between it and the
+        // backoff's most.
+        if (harness.mode == .failing) {
+            harness.now_ns = @max(harness.now_ns, harness.model.rerender_after_ns);
+            return;
+        }
+        // While a re-render is in flight the clock moves little, so that
+        // the wait after it (three times its time) is mostly short; else
+        // as much as the ticks, or less.
+        if (harness.model.rerender != null) {
+            harness.now_ns += prng.int_inclusive(u64, 2 * std.time.ns_per_ms);
+            return;
+        }
+        harness.now_ns += switch (prng.int_inclusive(u8, 3)) {
+            0 => 0,
+            1 => prng.int_inclusive(u64, 3 * std.time.ns_per_ms),
+            2, 3 => ticks * tick_ns,
+            else => unreachable,
+        };
     }
 
     fn elapsed(harness: *Harness) u64 {
@@ -408,18 +570,68 @@ const Harness = struct {
         const requests = harness.prng.range_inclusive(u32, 50, 1_500);
         const spacing_max = harness.prng.range_inclusive(u64, 0, 4);
         for (0..requests) |_| {
-            harness.now += harness.prng.int_inclusive(u64, spacing_max);
+            harness.time_move(harness.prng.int_inclusive(u64, spacing_max));
             harness.open(harness.prng.range_inclusive(u32, 1, harness.visitors_count));
         }
         harness.stats.floods += 1;
     }
 
-    fn open(harness: *Harness, visitor: u128) void {
-        const random: u64 = switch (harness.prng.int_inclusive(u8, 3)) {
+    fn random_spread(harness: *Harness) u64 {
+        return switch (harness.prng.int_inclusive(u8, 3)) {
             0 => 0,
             1 => std.math.maxInt(u64),
             else => harness.prng.int(u64),
         };
+    }
+
+    /// Session changes faster than the list keeps them for their window:
+    /// the oldest is dropped early, and its visitor's check with it.
+    fn step_session_flood(harness: *Harness) void {
+        const changes = harness.prng.range_inclusive(u32, 100, 400);
+        for (0..changes) |_| {
+            harness.time_move(harness.prng.int_inclusive(u64, 2));
+            // Mostly visitors with no streams: the list fills, and the
+            // streams open stay open.
+            if (harness.prng.chance(PRNG.ratio(1, 20))) {
+                harness.step_session();
+            } else {
+                harness.session(0x1_0000 + harness.prng.int_inclusive(u32, 1_000));
+            }
+            if (harness.prng.chance(PRNG.ratio(1, 4))) harness.step_open();
+        }
+    }
+
+    fn open(harness: *Harness, visitor: u128) void {
+        const random = harness.random_spread();
+        const operation = harness.prng.int_inclusive(u16, operations_count - 1);
+        const user: u128 = harness.prng.int_inclusive(u32, users_count - 1);
+        const model = &harness.model;
+        const pause = &model.pauses[operation];
+        if (harness.now < pause.end) {
+            const left = pause.end - harness.now;
+            const result = harness.streams.open(harness.tick(), visitor, user, operation, random);
+            const bounds = model.pause_retry_bounds(harness.now, left);
+            assert(result.paused >= bounds.min);
+            assert(result.paused <= bounds.max);
+            harness.stats.refused_paused += 1;
+            return;
+        }
+        if (model.session_user(visitor, harness.now)) |user_now| {
+            if (user_now != user) {
+                const result = harness.streams.open(
+                    harness.tick(),
+                    visitor,
+                    user,
+                    operation,
+                    random,
+                );
+                const retry = constants.live_session_retry_ms;
+                assert(result.session >= retry * 4 / 5);
+                assert(result.session <= retry * 6 / 5);
+                harness.stats.refused_session += 1;
+                return;
+            }
+        }
         var taken: u32 = 0;
         var taken_visitor: u32 = 0;
         var free: ?u8 = null;
@@ -431,12 +643,11 @@ const Harness = struct {
             taken += 1;
             if (stream.visitor == visitor) taken_visitor += 1;
         }
-        const result = harness.streams.open(harness.tick(), visitor, random);
+        const result = harness.streams.open(harness.tick(), visitor, user, operation, random);
         harness.stats.opens += 1;
         if (taken == streams_max or taken_visitor == constants.live_streams_per_visitor_max) {
             if (taken == streams_max) harness.stats.refused_all += 1;
             if (taken < streams_max) harness.stats.refused_visitor += 1;
-            const model = &harness.model;
             model.refusals[model.refusals_count % Model.refusal_ring_size] = harness.now;
             model.refusals_count += 1;
             const bounds = model.retry_bounds(harness.now, 0);
@@ -453,6 +664,7 @@ const Harness = struct {
         harness.model.streams[index] = Model.stream_free;
         harness.model.streams[index].state = .open;
         harness.model.streams[index].visitor = visitor;
+        harness.model.streams[index].operation = operation;
         harness.model.streams[index].opened_at = harness.now;
         harness.model.streams[index].life_end = harness.now + life;
     }
@@ -486,7 +698,26 @@ const Harness = struct {
     }
 
     fn step_session(harness: *Harness) void {
-        const visitor: u128 = harness.prng.range_inclusive(u32, 1, harness.visitors_count);
+        harness.session(harness.prng.range_inclusive(u32, 1, harness.visitors_count));
+    }
+
+    fn session(harness: *Harness, visitor: u128) void {
+        const user: u128 = harness.prng.int_inclusive(u32, users_count - 1);
+        const model = &harness.model;
+        // The one this change takes the place of, if the ring is full.
+        const ring = model.sessions.len;
+        const dropped_expected = model.sessions_count >= ring and
+            harness.now - model.sessions[model.sessions_count % ring].at <
+                constants.live_session_window_ticks;
+        const dropped = harness.streams.session_changed(harness.tick(), visitor, user);
+        assert(dropped == dropped_expected);
+        if (dropped) harness.stats.sessions_dropped += 1;
+        model.sessions[model.sessions_count % ring] = .{
+            .visitor = visitor,
+            .user = user,
+            .at = harness.now,
+        };
+        model.sessions_count += 1;
         var expected: u64 = 0;
         for (&harness.model.streams, 0..) |*stream, index| {
             if (stream.state == .open and stream.visitor == visitor) {
@@ -531,7 +762,7 @@ const Harness = struct {
 
     fn step_render_first(harness: *Harness) void {
         const index = harness.pick(is_unrendered) orelse return;
-        harness.streams.render_start(index, harness.tick(), &harness.commits);
+        harness.streams.render_start(index, harness.tick(), harness.now_ns, &harness.commits);
         harness.dispatched(index);
     }
 
@@ -553,13 +784,23 @@ const Harness = struct {
         }
         var eligible: u64 = 0;
         for (&model.streams, 0..) |*stream, index| {
-            if (Model.eligible(stream, harness.now, harness.waiting)) {
+            if (model.eligible(stream, harness.now, harness.waiting)) {
                 eligible |= @as(u64, 1) << @intCast(index);
             }
         }
-        const named = harness.streams.next(harness.tick(), &harness.commits, harness.waiting);
+        const named = harness.streams.next(
+            harness.tick(),
+            harness.now_ns,
+            &harness.commits,
+            harness.waiting,
+        );
         if (model.rerender != null) {
             assert(named == null);
+            return;
+        }
+        if (harness.now_ns < model.rerender_after_ns) {
+            assert(named == null);
+            if (eligible != 0) harness.stats.budget_waits += 1;
             return;
         }
         // One is named whenever one may be, and only one that may be.
@@ -568,9 +809,10 @@ const Harness = struct {
         assert(eligible & (@as(u64, 1) << @intCast(index)) != 0);
         if (!start) return;
         harness.fairness(index, eligible);
-        harness.streams.render_start(index, harness.tick(), &harness.commits);
+        harness.streams.render_start(index, harness.tick(), harness.now_ns, &harness.commits);
         harness.dispatched(index);
         model.rerender = index;
+        model.rerender_dispatched_ns = harness.now_ns;
         harness.stats.rerenders += 1;
         if (harness.waiting) harness.stats.rerenders_overdue += 1;
     }
@@ -602,14 +844,41 @@ const Harness = struct {
             failure_ratio
         else
             PRNG.ratio(1, 10);
-        const rendered: Streams.Rendered = if (harness.prng.chance(failure))
-            .failed
+        const rendered: Streams.Rendered = if (harness.model.streams[index].time_limited and
+            harness.prng.chance(PRNG.ratio(9, 10)))
+            .cut
+        else if (harness.prng.chance(failure))
+            (if (harness.prng.boolean()) .failed else .cut)
         else
             .{ .page = .{
                 .reads = harness.tables_random() & harness.tables_random(),
                 .checksum = harness.prng.int_inclusive(u128, 2),
             } };
         harness.render_end(index, rendered);
+    }
+
+    fn is_rendering_in_time(stream: *const Model.Stream) bool {
+        return stream.state != .free and stream.rendering and !stream.time_limited;
+    }
+
+    /// A render in flight passes the time limit: its operation is paused,
+    /// for twice as long as the last time, up to the most.
+    fn step_time_limit(harness: *Harness) void {
+        const index = harness.pick(is_rendering_in_time) orelse return;
+        const stream = &harness.model.streams[index];
+        const pause = &harness.model.pauses[stream.operation];
+        pause.time_limits += 1;
+        const wait = Model.doubled(
+            pause.time_limits,
+            constants.live_pause_min_ticks,
+            constants.live_pause_max_ticks,
+        );
+        pause.end = harness.now + wait;
+        stream.time_limited = true;
+        const ticks = harness.streams.render_time_limit(index, harness.tick());
+        assert(ticks == wait);
+        harness.stats.time_limits += 1;
+        if (wait == constants.live_pause_max_ticks) harness.stats.pause_capped += 1;
     }
 
     fn render_end(harness: *Harness, index: u8, rendered: Streams.Rendered) void {
@@ -619,10 +888,23 @@ const Harness = struct {
         if (rerender) {
             assert(model.rerender.? == index);
             model.rerender = null;
+            if (rendered != .cut) {
+                const took = harness.now_ns - model.rerender_dispatched_ns;
+                model.rerender_after_ns = harness.now_ns + 3 * took;
+            }
+            model.rerender_dispatched_ns = 0;
         }
-        const ended = harness.streams.render_end(index, harness.tick(), rendered);
+        if (rendered == .cut) harness.stats.cut += 1;
+        const time_limited = stream.time_limited;
+        stream.time_limited = false;
+        if (rendered == .page) {
+            const pause = &model.pauses[stream.operation];
+            if (harness.now < pause.end) harness.stats.pauses_ended_by_page += 1;
+            pause.* = .{ .time_limits = 0, .end = 0 };
+        }
+        const ended = harness.streams.render_end(index, harness.tick(), harness.now_ns, rendered);
         stream.rendering = false;
-        if (stream.state == .ending or (!rerender and rendered == .failed)) {
+        if (stream.state == .ending or (!rerender and rendered != .page)) {
             if (stream.state == .open) harness.stats.first_failed += 1;
             assert(ended == .closed);
             harness.release(index);
@@ -632,10 +914,21 @@ const Harness = struct {
             return;
         }
         switch (rendered) {
-            .failed => {
-                assert(ended == .failed);
+            .failed, .cut => {
                 harness.stats.failed += 1;
+                if (time_limited) {
+                    // Its operation's pause holds it back; not counted.
+                    assert(ended == .failed);
+                    return;
+                }
                 stream.failures += 1;
+                if (stream.failures == constants.live_rerender_failures_max) {
+                    assert(ended == .ended);
+                    harness.stats.ended_failing += 1;
+                    harness.release(index);
+                    return;
+                }
+                assert(ended == .failed);
                 const wait = Model.backoff(stream.failures);
                 if (wait == constants.live_backoff_max_ticks) harness.stats.backoff_capped += 1;
                 stream.render_after = harness.now + wait;
@@ -646,6 +939,7 @@ const Harness = struct {
                 if (unchanged) harness.stats.unchanged += 1 else harness.stats.sent += 1;
                 stream.rendered = true;
                 stream.sending = !unchanged;
+                stream.send_started = harness.now;
                 stream.reads = page.reads;
                 stream.checksum = page.checksum;
                 stream.counter_held = stream.counter_dispatch;
@@ -701,7 +995,23 @@ const Harness = struct {
         const index = named orelse return;
         harness.streams.heartbeat_start(index, harness.tick());
         harness.model.streams[index].sending = true;
+        harness.model.streams[index].send_started = harness.now;
         harness.stats.heartbeats += 1;
+    }
+
+    fn step_send_overdue(harness: *Harness) void {
+        var expected: ?u8 = null;
+        for (&harness.model.streams, 0..) |*stream, index| {
+            if (stream.state != .open or !stream.sending) continue;
+            if (harness.now - stream.send_started < constants.live_send_max_ticks) continue;
+            expected = @intCast(index);
+            break;
+        }
+        const named = harness.streams.send_overdue_next(harness.tick());
+        assert(named == expected);
+        const index = named orelse return;
+        harness.close(index);
+        harness.stats.send_overdue += 1;
     }
 
     fn step_expire(harness: *Harness) void {
@@ -734,10 +1044,18 @@ const Harness = struct {
     fn quiet(harness: *Harness) void {
         harness.waiting = false;
         harness.stats.quiet += 1;
-        // Every stream once, each after at most the longest backoff.
-        const iterations_max = 4 * @as(u32, streams_max) + 2 * constants.live_backoff_max_ticks;
+        // Every stream once, each after at most the longest backoff, or
+        // its operation's longest pause.
+        const iterations_max = 4 * @as(u32, streams_max) + 2 * constants.live_backoff_max_ticks +
+            constants.live_pause_max_ticks;
         for (0..iterations_max) |_| {
-            harness.now += 1;
+            // Nothing in flight: a pause, a backoff or a gap is waited
+            // out faster, by more ticks at a step.
+            harness.now += if (harness.quiet_idle()) 50 else 1;
+            // Re-renders here take a tick, so wait three: the monotonic
+            // clock moves as the ticks do, and never waits on a render
+            // that took long before the quiet began.
+            harness.now_ns = @max(harness.now_ns + tick_ns, harness.model.rerender_after_ns);
             for (0..streams_max) |index_usize| {
                 const index: u8 = @intCast(index_usize);
                 const stream = &harness.model.streams[index];
@@ -746,13 +1064,18 @@ const Harness = struct {
                     .reads = harness.tables_random(),
                     .checksum = harness.prng.int_inclusive(u128, 2),
                 } });
-                if (is_sending(stream)) {
+                if (stream.state == .open and stream.sending) {
                     harness.streams.send_end(index, harness.tick());
                     stream.sending = false;
                     stream.last_send_end = harness.now;
                 }
                 if (is_unrendered(stream)) {
-                    harness.streams.render_start(index, harness.tick(), &harness.commits);
+                    harness.streams.render_start(
+                        index,
+                        harness.tick(),
+                        harness.now_ns,
+                        &harness.commits,
+                    );
                     harness.dispatched(index);
                 }
             }
@@ -767,6 +1090,15 @@ const Harness = struct {
                 assert(harness.commits.written_at[@ctz(rest)] <= entry.counter);
             }
         }
+    }
+
+    fn quiet_idle(harness: *const Harness) bool {
+        if (harness.model.rerender != null) return false;
+        for (&harness.model.streams) |*stream| {
+            if (stream.state == .free) continue;
+            if (stream.rendering or stream.sending or !stream.rendered) return false;
+        }
+        return true;
     }
 
     fn quiet_done(harness: *const Harness) bool {
@@ -786,14 +1118,25 @@ const Harness = struct {
         const now = harness.now;
         streams.invariants();
         assert(streams.rerender == model.rerender);
+        assert(streams.rerender_dispatched_ns == model.rerender_dispatched_ns);
+        assert(streams.rerender_after_ns == model.rerender_after_ns);
+        for (&streams.pauses, &model.pauses) |*pause, *expected| {
+            assert(pause.time_limits == expected.time_limits);
+            assert(pause.ticks == expected.end -| now);
+        }
         for (&streams.entries, &model.streams) |*entry, *stream| {
             assert(entry.state == stream.state);
             if (stream.state == .free) continue;
             assert(entry.visitor == stream.visitor);
+            assert(entry.operation == stream.operation);
             assert(entry.rendering == stream.rendering);
+            assert(entry.time_limited == stream.time_limited);
             if (stream.state == .ending) continue;
             assert(entry.rendered == stream.rendered);
             assert(entry.sending == stream.sending);
+            if (stream.sending) {
+                assert(entry.send_ticks == @min(now - stream.send_started, std.math.maxInt(u32)));
+            }
             assert(entry.failures == stream.failures);
             assert(entry.counter == stream.counter_held);
             if (stream.rendering) assert(entry.counter_dispatched == stream.counter_dispatch);

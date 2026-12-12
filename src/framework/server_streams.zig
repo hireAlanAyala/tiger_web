@@ -15,7 +15,8 @@
 //! - `connection_closed`: a connection is free (`on_close_fn`).
 //! - `visitor_end`: a session change committed for a visitor.
 //! - `periodic`: every tick, heartbeats, the streams that have lived
-//!   their time, and the refusals held their time.
+//!   their time or whose send is overdue, and the refusals held their
+//!   time.
 //! - `refusal_sent`: a refused request's answer is sent; its hold
 //!   begins (`constants.live_refusal_hold_ms`).
 //! - `place_release_unrendered`: a request that took a place is
@@ -36,13 +37,15 @@ const live = @import("live.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.streams));
 
-const Streams = live.Streams;
 const streams_max = constants.live_streams_max;
 const connections_max = constants.connections_max;
 
-pub fn ServerStreamsType(comptime Connection: type) type {
+/// `operations_count`: the count of the project's operations, whose
+/// values are below it (`live.StreamsType`).
+pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u16) type {
     return struct {
         const ServerStreams = @This();
+        pub const Streams = live.StreamsType(operations_count);
 
         streams: Streams,
         /// What each connection holds, by its index in the server's
@@ -169,12 +172,13 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             server_streams.holds_count -= 1;
         }
 
-        /// A place for the ready stream request on `conn`, or the retry
-        /// its refusal is told.
+        /// A place for the ready stream request on `conn`, routed to
+        /// `operation`, or the retry its refusal is told.
         pub fn open(
             server_streams: *ServerStreams,
             connections: []Connection,
             conn: *Connection,
+            operation: u16,
             tick: u32,
             random: u64,
         ) Streams.Open {
@@ -182,8 +186,14 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             assert(conn.is_datastar_request);
             const place = &server_streams.places[index(connections, conn)];
             assert(place.* == .none);
-            const visitor = conn.identity.?.visitor;
-            const opened = server_streams.streams.open(tick, visitor, random);
+            const identity = conn.identity.?;
+            const opened = server_streams.streams.open(
+                tick,
+                identity.visitor,
+                identity.user,
+                operation,
+                random,
+            );
             switch (opened) {
                 .stream => |stream| {
                     place.* = .{ .held = stream };
@@ -191,6 +201,14 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                 },
                 .refused => |retry_ms| log.mark.debug(
                     "stream: refused for no place fd={d} retry={d}ms",
+                    .{ conn.fd, retry_ms },
+                ),
+                .paused => |retry_ms| log.mark.debug(
+                    "stream: refused, its operation is paused fd={d} retry={d}ms",
+                    .{ conn.fd, retry_ms },
+                ),
+                .session => |retry_ms| log.mark.debug(
+                    "stream: refused, its cookie crossed a session change fd={d} retry={d}ms",
                     .{ conn.fd, retry_ms },
                 ),
             }
@@ -232,6 +250,7 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             conn: *const Connection,
             stream: u8,
             tick: u32,
+            now_ns: u64,
             rendered: Streams.Rendered,
         ) Streams.RenderEnd {
             const place = &server_streams.places[index(connections, conn)];
@@ -241,7 +260,7 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                 .none => unreachable,
             }
             assert(!server_streams.streams.entries[stream].rendered);
-            const ended = server_streams.streams.render_end(stream, tick, rendered);
+            const ended = server_streams.streams.render_end(stream, tick, now_ns, rendered);
             if (place.* == .ended) assert(ended == .closed);
             switch (ended) {
                 .send => {
@@ -254,8 +273,9 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                     }
                     place.* = .none;
                 },
-                // A first render is never compared, and never backs off.
-                .unchanged, .failed => unreachable,
+                // A first render is never compared, never backs off,
+                // and is not counted as a re-render that failed.
+                .unchanged, .failed, .ended => unreachable,
             }
             return ended;
         }
@@ -264,13 +284,15 @@ pub fn ServerStreamsType(comptime Connection: type) type {
         /// client ended (its connection closes, or is closed) is over
         /// first, so nothing more is sent on it; one the server ended
         /// holds no place already (`end`). `.send`: send the page as
-        /// the stream's next event.
+        /// the stream's next event. `.ended`: its re-renders failed too
+        /// often; the stream is cut here, without the terminating chunk.
         pub fn rerender_end(
             server_streams: *ServerStreams,
-            connections: []const Connection,
-            conn: *const Connection,
+            connections: []Connection,
+            conn: *Connection,
             stream: u8,
             tick: u32,
+            now_ns: u64,
             rendered: Streams.Rendered,
         ) Streams.RenderEnd {
             const place = &server_streams.places[index(connections, conn)];
@@ -288,12 +310,19 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                 // Only a first render's request is answered later.
                 .ended => unreachable,
             }
-            const ended = server_streams.streams.render_end(stream, tick, rendered);
+            const ended = server_streams.streams.render_end(stream, tick, now_ns, rendered);
             if (place.* == .none) {
                 assert(ended == .closed);
             } else {
                 assert(ended != .closed);
                 assert(conn.state == .streaming);
+            }
+            if (ended == .ended) {
+                assert(rendered != .page);
+                log.mark.warn("stream: ended after {d} re-renders in a row failed stream={d} " ++
+                    "fd={d}", .{ constants.live_rerender_failures_max, stream, conn.fd });
+                place.* = .none;
+                conn.stream_end();
             }
             return ended;
         }
@@ -377,14 +406,25 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             }
         }
 
-        /// A session change committed for `visitor`: its streams end.
+        /// A session change committed for `visitor`, who has `user` now
+        /// (zero after a sign-out): its streams end, and for
+        /// `live_session_window_ms` a stream request of it whose cookie
+        /// names another user is refused (`Streams.open`).
         pub fn visitor_end(
             server_streams: *ServerStreams,
             connections: []Connection,
             visitor: u128,
+            user: u128,
             tick: u32,
         ) void {
             assert(visitor != 0);
+            if (server_streams.streams.session_changed(tick, visitor, user)) {
+                log.mark.warn("stream: session changes over {d} in {d} ms: the oldest is " ++
+                    "dropped before its window ends", .{
+                    constants.live_session_changes_max,
+                    constants.live_session_window_ms,
+                });
+            }
             var iterator = server_streams.streams.visitor_streams(visitor);
             while (iterator.next()) |stream| {
                 log.mark.debug("stream: ended by a session change stream={d}", .{stream});
@@ -392,19 +432,32 @@ pub fn ServerStreamsType(comptime Connection: type) type {
             }
         }
 
-        /// Every tick: the streams that lived their time end, and those
-        /// quiet for the heartbeat's period are sent one. Each loop
-        /// ends a stream or starts a send per pass, so it ends within
-        /// a pass per place.
+        /// Every tick: the streams that lived their time or whose send
+        /// is overdue end, and those quiet for the heartbeat's period
+        /// are sent one. Each loop ends a stream or starts a send per
+        /// pass, so it ends within a pass per place. Returns the streams
+        /// ended for a send overdue, for the server to count.
         pub fn periodic(
             server_streams: *ServerStreams,
             connections: []Connection,
             tick_now: u32,
-        ) void {
+        ) u32 {
+            var send_overdue: u32 = 0;
             for (0..streams_max + 1) |_| {
                 const stream = server_streams.streams.expired_next(tick_now) orelse break;
                 log.mark.debug("stream: lived its time stream={d}", .{stream});
                 server_streams.end(connections, stream, tick_now);
+            } else unreachable;
+            // Before the heartbeats: a heartbeat is never started on a
+            // stream whose send is in progress, overdue or not.
+            for (0..streams_max + 1) |_| {
+                const stream = server_streams.streams.send_overdue_next(tick_now) orelse break;
+                log.mark.warn("stream: its send took over {d} ms, ended stream={d}", .{
+                    constants.live_send_max_ms,
+                    stream,
+                });
+                server_streams.end(connections, stream, tick_now);
+                send_overdue += 1;
             } else unreachable;
             for (0..streams_max + 1) |_| {
                 const stream = server_streams.streams.heartbeat_next(tick_now) orelse break;
@@ -443,6 +496,7 @@ pub fn ServerStreamsType(comptime Connection: type) type {
                     .free, .receiving, .ready, .sending, .streaming => unreachable,
                 }
             } else unreachable;
+            return send_overdue;
         }
 
         /// The streams that hold a place, ending ones too.

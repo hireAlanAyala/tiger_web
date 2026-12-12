@@ -381,12 +381,23 @@ pub const EventMetric = union(enum) {
     // counted where each ends: a page sent, a page the same as the one
     // sent last (not sent), or none (failed: tried again after a
     // backoff). A re-render whose stream ended meanwhile is none of these.
+    // The stream requests refused because their operation was paused after
+    // a time limit, or because their cookie crossed a session change, not
+    // counted as refusals for no place; the time limits of a stream's
+    // render, each of which paused its operation; the streams ended
+    // because their re-renders failed too often in a row, or because a
+    // send of theirs was in progress too long.
     streams_open,
     streams_refused,
     streams_first_render_failed,
     stream_rerenders_sent,
     stream_rerenders_unchanged,
     stream_rerenders_failed,
+    streams_refused_paused,
+    streams_refused_session,
+    stream_pauses,
+    streams_ended_failing,
+    streams_ended_send_overdue,
 
     pub const slot_limits = std.enums.EnumArray(Tag, u32).init(.{
         .connections_active = 1,
@@ -404,6 +415,11 @@ pub const EventMetric = union(enum) {
         .stream_rerenders_sent = 1,
         .stream_rerenders_unchanged = 1,
         .stream_rerenders_failed = 1,
+        .streams_refused_paused = 1,
+        .streams_refused_session = 1,
+        .stream_pauses = 1,
+        .streams_ended_failing = 1,
+        .streams_ended_send_overdue = 1,
     });
 
     pub const slot_bases = array: {

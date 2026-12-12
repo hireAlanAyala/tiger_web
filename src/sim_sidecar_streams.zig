@@ -25,6 +25,7 @@ const constants = @import("framework/constants.zig");
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
 const marks = @import("framework/marks.zig");
+const stdx = @import("stdx");
 const storage = @import("framework/storage.zig");
 const Trace = @import("trace.zig");
 const SimIO = @import("sim_io.zig").SimIO;
@@ -599,6 +600,17 @@ test "streams: a first render that fails is told to ask again, and frees the pla
         };
         try std.testing.expectEqual(killed, h.kills().len);
 
+        // A first render past the time limit paused its operation: the
+        // browser's next attempts are refused until the pause is over.
+        if (failure == .time_limit) {
+            try std.testing.expectEqual(@as(u64, 1), metric(&h, .stream_pauses));
+            for (0..constants.live_pause_min_ticks + 1) |_| {
+                if (pause_ticks_of(&h, project.live_operation) == 0) break;
+                h.tick_server();
+            } else return error.TestUnexpectedResult;
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), metric(&h, .stream_pauses));
+        }
         // The browser asks again, and is given its stream.
         h.sidecar.handle_fails = false;
         h.sidecar.handle_result_data = null;
@@ -773,6 +785,34 @@ fn expect_pages(h: *TestHarness, client: usize, pages: []const []const u8) !void
         expected_len += sse.encode_patch_event(expected_buf[expected_len..], page);
     }
     try std.testing.expectEqualStrings(expected_buf[0..expected_len], data);
+}
+
+/// As `expect_pages`, with the heartbeats sent between them taken out:
+/// for a test that runs past a heartbeat's period.
+fn expect_pages_beats(h: *TestHarness, client: usize, pages: []const []const u8) !void {
+    var buf: [16 * 1024]u8 = undefined;
+    const data = stream_data(received(h, client), &buf) orelse return error.TestUnexpectedResult;
+    var events_buf: [16 * 1024]u8 = undefined;
+    var events_len: usize = 0;
+    var rest = data;
+    while (rest.len > 0) {
+        if (std.mem.startsWith(u8, rest, ":\n\n")) {
+            rest = rest[3..];
+            continue;
+        }
+        const event_end = std.mem.indexOf(u8, rest, "\n\n") orelse
+            return error.TestUnexpectedResult;
+        const end = event_end + 2;
+        stdx.copy_disjoint(.exact, u8, events_buf[events_len..][0..end], rest[0..end]);
+        events_len += end;
+        rest = rest[end..];
+    }
+    var expected_buf: [4 * 1024]u8 = undefined;
+    var expected_len: usize = 0;
+    for (pages) |page| {
+        expected_len += sse.encode_patch_event(expected_buf[expected_len..], page);
+    }
+    try std.testing.expectEqualStrings(expected_buf[0..expected_len], events_buf[0..events_len]);
 }
 
 /// Tick everything until `event` has counted `count`.
@@ -1162,4 +1202,282 @@ test "streams: a sign-out while the visitor's stream renders again ends it, and 
 
 fn run_server_and_sidecar(h: *TestHarness, ticks: u32) void {
     for (0..ticks) |_| h.tick_all();
+}
+
+// =====================================================================
+// What protects the sidecar: a render past the time limit pauses its
+// operation, re-renders take at most a quarter of the sidecar, a stream
+// that keeps failing or a reader too slow is ended, a re-render not sent
+// waits for the tick, and a request that crossed a session change is
+// refused.
+// =====================================================================
+
+fn pause_ticks_of(h: *const TestHarness, operation: project.Operation) u32 {
+    return h.server.live.streams.pause_ticks(@intFromEnum(operation));
+}
+
+/// Tick everything until the server has asked for `count` kills, the
+/// last by the time limit of a render of the hung visitor's.
+fn run_until_killed(h: *TestHarness, count: usize) !void {
+    for (0..constants.sidecar_response_timeout_ticks + ticks_max) |_| {
+        if (h.kills().len == count) return;
+        h.tick_all();
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "streams: a render past the time limit pauses its operation, doubling; a page ends it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.route_operation = project.live_operation_two_trips;
+    h.sidecar.route_query_sql = "SELECT id, name FROM collections";
+    // Stream a, of the one-trip live operation; stream b, of the other.
+    h.io.cookie = cookie_of(0xa);
+    try stream_open(&h, client_first, order_path);
+    h.io.cookie = cookie_of(0xb);
+    try stream_open(&h, client_first + 1, collection_path);
+    h.io.cookie = cookie_of(1);
+    run_server_and_sidecar(&h, constants.live_render_gap_ticks + 1);
+
+    // Its re-render hangs: the sidecar is killed once, and the
+    // operation is paused for 30 s.
+    h.sidecar.hang_visitor = 0xa;
+    const mark = marks.check("passed the time limit, its streams paused");
+    table_write(&h, "DELETE FROM orders");
+    try run_until_killed(&h, 1);
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.hang_calls);
+    try std.testing.expectEqual(@as(u64, 1), metric(&h, .stream_pauses));
+    const paused = pause_ticks_of(&h, project.live_operation);
+    try std.testing.expect(paused + 2 >= constants.live_pause_min_ticks);
+    try std.testing.expect(paused <= constants.live_pause_min_ticks);
+    try std.testing.expectEqual(@as(u32, 0), pause_ticks_of(&h, project.live_operation_two_trips));
+    h.sidecar_replace_closed();
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+
+    // A browser asking for the stream again is refused before any CALL,
+    // told at least what is left of the pause.
+    const calls = h.sidecar.call_times_count;
+    const refused = client_first + 2;
+    h.io.cookie = cookie_of(0xc);
+    try client_connect(&h, refused);
+    const mark_refused = marks.check("stream: refused, its operation is paused");
+    h.io.inject_get_datastar(refused, order_path);
+    try wait_closed(&h, refused, true);
+    try mark_refused.expect_hit();
+    const retry = try refusal_retry(&h, refused);
+    try std.testing.expect(retry >= pause_ticks_of(&h, project.live_operation) * constants.tick_ms);
+    try std.testing.expectEqual(calls, h.sidecar.call_times_count);
+    try std.testing.expectEqual(@as(u64, 1), metric(&h, .streams_refused_paused));
+    try std.testing.expectEqual(@as(u64, 0), streams_refused(&h));
+    // A navigation is answered as any request.
+    try client_connect(&h, refused + 1);
+    h.io.inject_get(refused + 1, order_path);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (h.io.read_response(refused + 1) != null) break;
+    } else return error.TestUnexpectedResult;
+    try h.io.read_response(refused + 1).?.expect_ok();
+    // The other live operation is not paused: its stream is sent again.
+    h.io.cookie = cookie_of(1);
+    h.sidecar.page = "<div>two</div>";
+    const sent = metric(&h, .stream_rerenders_sent);
+    table_write(&h, "DELETE FROM collections");
+    _ = try run_until_counted(&h, .stream_rerenders_sent, sent + 1);
+
+    // Stream a stays due, and no CALL of it is made until the pause ends.
+    try std.testing.expect(h.server.live.streams.entries[0].due);
+    while (pause_ticks_of(&h, project.live_operation) > 0) {
+        try std.testing.expectEqual(@as(u32, 1), h.sidecar.hang_calls);
+        h.tick_all();
+    }
+    // Then it is tried, hangs again: the pause doubles.
+    try run_until_killed(&h, 2);
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.hang_calls);
+    const doubled = pause_ticks_of(&h, project.live_operation);
+    try std.testing.expect(doubled + 2 >= 2 * constants.live_pause_min_ticks);
+    try std.testing.expect(doubled <= 2 * constants.live_pause_min_ticks);
+    h.sidecar_replace_closed();
+
+    // A page of it ends the pause, and the doubling. (The tracer's
+    // counters are emptied every 100 s: past here, they are not read.)
+    h.sidecar.hang_visitor = null;
+    h.sidecar.page = "<div>three</div>";
+    for (0..doubled + ticks_max) |_| {
+        const entry = &h.server.live.streams.entries[0];
+        if (!entry.due and stream_settled(&h, client_first)) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.hang_calls);
+    try std.testing.expectEqual(@as(u32, 0), h.server.live.streams.pauses[
+        @intFromEnum(project.live_operation)
+    ].time_limits);
+    try std.testing.expectEqual(@as(usize, 2), h.kills().len);
+    run_server_and_sidecar(&h, 4);
+    try expect_pages_beats(&h, client_first, &.{ sim_page, "<div>three</div>" });
+}
+
+test "streams: after a re-render that took T, none starts for three times T" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    for (0..2) |index| {
+        h.io.cookie = cookie_of(0xa + index);
+        try stream_open(&h, client_first + index, order_path);
+    }
+    h.io.cookie = cookie_of(1);
+    // Within the gap: no re-render starts while the write is made.
+    h.sidecar.page = "<div>two</div>";
+    table_write(&h, "DELETE FROM orders");
+    // The first re-render is answered after `held` ticks: on the
+    // simulation's clock, which moves by the tick, it took that long.
+    for (0..ticks_max) |_| {
+        if (rerender_running(&h)) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    const start = h.server.tick_count;
+    const slot = rerender_slot(&h).?;
+    const seq = call_hold(&h, slot);
+    const held = 30;
+    run_server_and_sidecar(&h, held);
+    call_release(&h, slot, seq);
+    for (0..ticks_max) |_| {
+        if (!rerender_running(&h)) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    const end = h.server.tick_count;
+    const took = end - start;
+    try std.testing.expect(took >= held);
+    // The other stream is due, and waits three times that.
+    for (0..ticks_max) |_| {
+        if (rerender_running(&h)) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    const next = h.server.tick_count;
+    try std.testing.expect(next - end + 1 >= 3 * took);
+    try std.testing.expect(next - end <= 3 * took + 2);
+    _ = try run_until_counted(&h, .stream_rerenders_sent, 2);
+}
+
+test "streams: a stream whose re-renders fail eight times in a row is ended" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try stream_open(&h, client_first, order_path);
+    table_write(&h, "DELETE FROM orders");
+    h.sidecar.handle_fails = true;
+    const calls = h.sidecar.call_times_count;
+    const mark = marks.check("re-renders in a row failed");
+    // The backoff between them, 1 s doubling to 30 s: about 91 s. The
+    // tracer's counters are emptied every 100 s, so the CALLs are
+    // counted here, each a re-render.
+    for (0..10_000 + ticks_max) |_| {
+        if (h.io.clients[client_first].server_closed) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try wait_closed(&h, client_first, true);
+    try std.testing.expectEqual(
+        calls + constants.live_rerender_failures_max,
+        h.sidecar.call_times_count,
+    );
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+    // Ended without the terminating chunk: the browser asks again, and
+    // its first render decides. Failing, it is told to ask again later,
+    // holding no place.
+    try expect_pages_beats(&h, client_first, &.{sim_page});
+    try client_connect(&h, client_first + 1);
+    h.io.inject_get_datastar(client_first + 1, order_path);
+    try wait_closed(&h, client_first + 1, true);
+    const retry = try refusal_retry(&h, client_first + 1);
+    try std.testing.expect(retry >= 4_000);
+    try std.testing.expect(retry <= 6_000);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        received(&h, client_first + 1),
+        "datastar-patch-elements",
+    ) == null);
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+    h.sidecar.handle_fails = false;
+    try stream_open(&h, client_first + 2, order_path);
+}
+
+test "streams: a send in progress for 30 s ends its stream" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try stream_open(&h, client_first, order_path);
+    h.io.stall_client(client_first, true);
+    h.sidecar.page = "<div>two</div>";
+    table_write(&h, "DELETE FROM orders");
+    _ = try run_until_counted(&h, .stream_rerenders_sent, 1);
+    try std.testing.expect(connection_of(&h, client_first).?.stream_sending());
+    const mark = marks.check("stream: its send took over");
+    var ticks: u32 = 0;
+    while (streams_open(&h) > 0) : (ticks += 1) {
+        if (ticks > constants.live_send_max_ticks + 2) return error.TestUnexpectedResult;
+        h.tick_all();
+    }
+    try mark.expect_hit();
+    try std.testing.expect(ticks + 2 >= constants.live_send_max_ticks);
+    try std.testing.expectEqual(@as(u64, 1), metric(&h, .streams_ended_send_overdue));
+    h.io.stall_client(client_first, false);
+    try wait_closed(&h, client_first, true);
+}
+
+test "streams: a stream request with the cookie a sign-out replaced is refused for a while" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Visitor 1, signed in as user 1, signs out.
+    h.prepare_next_request();
+    h.sidecar.session = .sign_out;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    h.sidecar.session = .none;
+
+    // A stream request sent before the answer's cookie arrived: refused
+    // before any CALL, told to ask again soon.
+    const calls = h.sidecar.call_times_count;
+    try client_connect(&h, client_first);
+    const mark = marks.check("stream: refused, its cookie crossed a session change");
+    h.io.inject_get_datastar(client_first, order_path);
+    try wait_closed(&h, client_first, true);
+    try mark.expect_hit();
+    const retry = try refusal_retry(&h, client_first);
+    try std.testing.expect(retry >= constants.live_session_retry_ms * 4 / 5);
+    try std.testing.expect(retry <= constants.live_session_retry_ms * 6 / 5);
+    try std.testing.expectEqual(calls, h.sidecar.call_times_count);
+    try std.testing.expectEqual(@as(u64, 1), metric(&h, .streams_refused_session));
+    try std.testing.expectEqual(@as(u64, 0), streams_refused(&h));
+    try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
+
+    // With the new cookie, it opens.
+    h.io.cookie = .{ .signed = .{ .visitor = 1, .user = 0 } };
+    try stream_open(&h, client_first + 1, order_path);
+    try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
+
+    // Past the window, a copied cookie of before opens a stream too
+    // (`decision-live-updates.md`, "What it does not cover").
+    run_server_and_sidecar(&h, constants.live_session_window_ticks);
+    h.io.cookie = cookie_of(1);
+    try stream_open(&h, client_first + 2, order_path);
+    try std.testing.expectEqual(@as(u32, 2), streams_open(&h));
 }
