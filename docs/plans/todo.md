@@ -686,16 +686,22 @@ fixed in the example. These were seen on the way and are open:
   project made with `tiger-web new` starts with it. Fixed 2026-12-12
   as the example's create_order was: an id that is not 32 lowercase
   hex digits is refused, and the row's key is `ctx.id`.
-- [ ] **A comment inside a prefetch's return object drops the request
-  to two round trips, silently.** The scanner can no longer read the
-  queries. The build should say which operations take two trips and
-  why.
-- [ ] **`tiger-web build` writes a generated file that fails
-  `zig fmt --check`.** Harmless to a user; the generated file should be
-  clean.
-- [ ] **The example's complete and cancel act on any order whose id is
-  known.** Reading an order is tied to who placed it; these two
-  mutations are not yet. The shop's own, not the framework's.
+- [x] **A comment inside a prefetch's return object drops the request
+  to two round trips, silently.** Fixed 2026-12-12: the prefetch is
+  read with its comments blanked (`comments_blank`), so a comment, and
+  the word "for" in one, no longer changes how a request runs. The
+  build prints a count of the operations of one trip and a line for
+  each of two with its reason (`TwoTrips`, `two_trips_report`).
+- [x] **`tiger-web build` writes a generated file that fails
+  `zig fmt --check`.** Fixed 2026-12-12: a query's parameter list of two
+  or more is written with spaces inside its braces, as `zig fmt` writes
+  a list (the routes' query params already were). A test renders the
+  whole project file with `std.zig.Ast` and compares.
+- [x] **The example's complete and cancel act on any order whose id is
+  known.** Fixed 2026-12-12: their prefetch reads the order only for
+  the visitor or user who placed it, as get_order's does, so anyone
+  else is told it was not found. The project test tries both from a
+  second browser.
 
 ## After the per-project compile (2026-12-05)
 

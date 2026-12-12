@@ -338,17 +338,17 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
         } }, // .list_orders
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1",
+                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
                 .mode = .query,
-                .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+                .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
                 .key = "order",
             },
         } }, // .complete_order
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1",
+                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
                 .mode = .query,
-                .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+                .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
                 .key = "order",
             },
         } }, // .cancel_order

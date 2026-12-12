@@ -146,7 +146,10 @@ pub const Annotation = struct {
     line: u32,
     has_body: bool,
     route_match: ?RouteMatch = null,
-    extraction_failed: bool = false, // SQL extraction attempted but failed
+    /// A prefetch the server cannot run ahead of the sidecar, and why:
+    /// its operation takes two round trips. Null: one, or not a
+    /// prefetch.
+    two_trips: ?TwoTrips = null,
     prefetch_queries: []const PrefetchQuery = &.{},
     /// The same queries' parameters as the server takes them from the
     /// request, one list per query. See "Following `route`".
@@ -1860,22 +1863,19 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
-                // No error, no annotation needed — automatic detection.
-                var plan = prefetch_plan(
+                // No error, no annotation needed — automatic detection;
+                // the build lists those of two, with why
+                // (`two_trips_report`).
+                var plan = try prefetch_plan(
                     allocator,
                     body,
                     arrow_returns_literal(function_header(content, ann.line)),
                     quote,
+                    adapter.comment_prefix,
                     found_sql,
                     ann.param_hints,
                     ann.param_hint_count,
                 );
-                if (plan == .two_trips) {
-                    try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch " ++
-                        "(SQL not statically extractable)\n", .{
-                        ann.file, ann.line, ann.operation,
-                    });
-                }
                 // The server runs the queries before `route`: it must
                 // be able to tell where `route` takes their parameters
                 // from.
@@ -1890,19 +1890,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     if (server_queries(allocator, plan.one_trip, &trace)) |predicted| {
                         for_server = predicted;
                     } else {
-                        plan = .two_trips;
-                        try stderr.print("note: {s}:{d}: [prefetch] .{s} uses 2-RT dispatch " ++
-                            "(a query parameter comes from the route function in a way " ++
-                            "the build does not follow)\n", .{
-                            ann.file, ann.line, ann.operation,
-                        });
+                        plan = .{ .two_trips = .route };
                     }
                 }
                 // The queries the server runs are named as the
                 // sidecar will name their rows, or the server does not
                 // run them.
                 if (plan == .one_trip and declared_ok) {
-                    if (!prefetch_keys_agree(plan.one_trip, declared_keys)) plan = .two_trips;
+                    if (!prefetch_keys_agree(plan.one_trip, declared_keys)) {
+                        plan = .{ .two_trips = .keys };
+                    }
                 }
                 for (annotations.items) |*a| {
                     const same_op = std.mem.eql(u8, a.operation, ann.operation);
@@ -1914,7 +1911,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                                 a.prefetch_server_queries = for_server;
                             },
                             // The emitter writes null for it (2-RT).
-                            .two_trips => a.extraction_failed = true,
+                            .two_trips => |two_trips| a.two_trips = two_trips,
                         }
                         break;
                     }
@@ -1978,6 +1975,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     }
 
     try stdout.print("OK: {d} annotations in {s}/\n", .{ annotations.items.len, scan_dir });
+    try two_trips_report(allocator, stdout, annotations.items);
 
     // The project's operations: the saved registry plus anything new in
     // this scan. Without a registry path the numbering is not saved, so
@@ -2044,6 +2042,54 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             opts.body_max,
         );
         try stdout.print("Manifest: {s}\n", .{out_path});
+    }
+}
+
+/// Says how the sidecar's operations run: a count of those of one
+/// round trip, and a line for each of two, with why (`TwoTrips`), by
+/// name. Nothing when no operation runs in a sidecar.
+pub fn two_trips_report(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    annotations: []const Annotation,
+) !void {
+    var two = std.ArrayList(Annotation).init(allocator);
+    defer two.deinit();
+
+    var one_count: u32 = 0;
+    var name_width: usize = 0;
+    for (annotations) |ann| {
+        if (ann.phase != .prefetch) continue;
+        // find_adapter null is unreachable, as in the SQL validation.
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        if (adapter.runtime != .sidecar) continue;
+        if (ann.two_trips == null) {
+            one_count += 1;
+            continue;
+        }
+        try two.append(ann);
+        name_width = @max(name_width, ann.operation.len);
+    }
+    if (one_count == 0 and two.items.len == 0) return;
+
+    const by_name = struct {
+        fn less(_: void, a: Annotation, b: Annotation) bool {
+            return std.mem.order(u8, a.operation, b.operation) == .lt;
+        }
+    }.less;
+    std.mem.sort(Annotation, two.items, {}, by_name);
+
+    try writer.print("One round trip: {d} operation(s).\n", .{one_count});
+    if (two.items.len == 0) return;
+    try writer.print("Two round trips: {d} operation(s), whose queries the server " ++
+        "cannot run ahead of the sidecar:\n", .{two.items.len});
+    for (two.items) |ann| {
+        assert(ann.operation.len <= name_width);
+        try writer.print("  .{s}", .{ann.operation});
+        try writer.writeByteNTimes(' ', name_width - ann.operation.len);
+        try writer.print("  {s} ({s}:{d})\n", .{
+            ann.two_trips.?.reason(), ann.file, ann.line,
+        });
     }
 }
 
@@ -2908,7 +2954,7 @@ pub const RouteTrace = struct {
 /// Where the server takes a query parameter from. `ParamSpec` says the
 /// same thing in terms of `route`'s result; this is in terms of the
 /// request, which is all the server has.
-const ServerParam = union(enum) {
+pub const ServerParam = union(enum) {
     /// The path's `:id`, as 32 hex digits. A path whose `:id` is not an
     /// id matches no route (`parse.route_params_id`): never zero.
     path_id,
@@ -3353,8 +3399,50 @@ const PrefetchPlan = union(enum) {
     /// sidecar. Empty for a prefetch that asks for nothing.
     one_trip: []const PrefetchQuery,
     /// The scanner cannot tell what the queries are; the sidecar
-    /// declares them at run time.
-    two_trips,
+    /// declares them at run time. Why, for the build to say.
+    two_trips: TwoTrips,
+};
+
+/// Why an operation takes two round trips: what the build could not
+/// read of its prefetch. The build prints each operation that takes
+/// two with its reason (`two_trips_report`), so the fallback is never
+/// silent.
+pub const TwoTrips = enum {
+    /// A `for` loop: how many queries it makes is known when it runs.
+    loop,
+    /// A query whose SQL is not one SELECT string literal, its first
+    /// argument: a template, or SQL built up in a variable.
+    sql_built,
+    /// More queries than the server runs ahead of a handler.
+    queries_many,
+    /// A parameter that is not one the server can take from the request
+    /// as it is.
+    parameter,
+    /// The object the prefetch returns, whose names the server's rows
+    /// are given under, could not be read.
+    returned_object,
+    /// A parameter comes from `route` in a way the build does not
+    /// follow (`server_queries`).
+    route,
+    /// The names the build read differ from the names the prefetch
+    /// declares its queries under (`prefetch_declared`).
+    keys,
+
+    pub fn reason(two_trips: TwoTrips) []const u8 {
+        return switch (two_trips) {
+            .loop => "a loop (`for`): how many queries it makes is known only when it runs",
+            .sql_built => "SQL built at run time: a query's SQL is not one SELECT string literal",
+            .queries_many => std.fmt.comptimePrint(
+                "more than {d} queries, the most the server runs ahead of a handler",
+                .{max_prefetch_queries},
+            ),
+            .parameter => "a parameter that is not msg.id, msg.body.<field>, msg.now, " ++
+                "msg.visitor, msg.user or a number, as it is",
+            .returned_object => "the object it returns could not be read",
+            .route => "a parameter comes from `route` in a way the build does not follow",
+            .keys => "the names it returns its queries under are not the ones the build read",
+        };
+    }
 };
 
 /// Decide between them from a prefetch function's body. `found_sql` is
@@ -3364,18 +3452,26 @@ const PrefetchPlan = union(enum) {
 /// template, or built up in a variable) is two trips. It used to be
 /// taken for a prefetch with no queries: the server ran none and the
 /// handler was given no rows.
+///
+/// Comments are not code: the body is read with each comment replaced
+/// by a space (`comments_blank`), so that a comment cannot change how a
+/// request runs. Before, the word "for" in a comment, or a comment in
+/// the object a prefetch returns, made it two trips.
 pub fn prefetch_plan(
     allocator: std.mem.Allocator,
-    body: []const u8,
+    body_source: []const u8,
     /// The body is an arrow's object literal (`arrow_returns_literal`).
     literal_body: bool,
     quote: u8,
+    line_comment: []const u8,
     found_sql: bool,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
-) PrefetchPlan {
+) !PrefetchPlan {
+    const body = try comments_blank(allocator, body_source, line_comment);
+    assert(body.len == body_source.len);
     if (found_sql) {
-        const queries = extract_prefetch_queries(
+        return extract_prefetch_queries(
             allocator,
             body,
             literal_body,
@@ -3383,16 +3479,54 @@ pub fn prefetch_plan(
             param_hints,
             hint_count,
         );
-        return if (queries) |extracted| .{ .one_trip = extracted } else .two_trips;
     }
-    if (find_db_query_call(body, 0) != null) return .two_trips;
+    if (find_db_query_call(body, 0) != null) return .{ .two_trips = .sql_built };
     return .{ .one_trip = &.{} };
 }
 
-/// Extract prefetch queries from a function body.
+/// A copy of `body` with every comment (`line_comment` to the end of
+/// its line, `/* */`) made spaces, and nothing else changed: string
+/// literals are kept whole, so a comment opener inside one is text. The
+/// copy is as long as the body, and a line comment's line break is
+/// kept, so every position means the same in both.
+fn comments_blank(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    line_comment: []const u8,
+) ![]const u8 {
+    assert(line_comment.len > 0);
+    const copy = try allocator.dupe(u8, body);
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const rest = body[pos..];
+        const comment_end: ?usize = if (std.mem.startsWith(u8, rest, line_comment))
+            std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse body.len
+        else if (std.mem.startsWith(u8, rest, "/*"))
+            if (std.mem.indexOfPos(u8, body, pos + 2, "*/")) |close| close + 2 else body.len
+        else
+            null;
+        if (comment_end) |end| {
+            assert(end > pos);
+            @memset(copy[pos..end], ' ');
+            pos = end;
+        } else if (std.mem.startsWith(u8, rest, "\\\\")) {
+            // A Zig multiline string line: text to the end of its line.
+            pos = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse body.len;
+        } else if (body[pos] == '"' or body[pos] == '\'' or body[pos] == '`') {
+            pos = skip_string_literal(body, pos);
+        } else {
+            pos += 1;
+        }
+    }
+    assert(copy.len == body.len);
+    return copy;
+}
+
+/// Extract prefetch queries from a function body, comments blanked.
 /// Scans for `db.query(` and `db.queryAll(` calls, extracts the SQL
-/// string and parameter expressions. Returns null if extraction fails
-/// (dynamic SQL, unrecognized param pattern, loop-based queries).
+/// string and parameter expressions. Two trips, with the reason, if
+/// extraction fails (dynamic SQL, unrecognized param pattern,
+/// loop-based queries).
 fn extract_prefetch_queries(
     allocator: std.mem.Allocator,
     body: []const u8,
@@ -3400,16 +3534,16 @@ fn extract_prefetch_queries(
     quote: u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
-) ?[]const PrefetchQuery {
+) !PrefetchPlan {
     var queries: [max_prefetch_queries]PrefetchQuery = undefined;
     var query_count: usize = 0;
 
-    // Detect loops — if the body contains `for ` or `while ` before a
-    // db.query call, the query count is dynamic. Bail out.
+    // Detect loops — if the body contains `for ` or `for(`, the query
+    // count is dynamic. Bail out.
     if (std.mem.indexOf(u8, body, "for ") != null or
         std.mem.indexOf(u8, body, "for(") != null)
     {
-        return null;
+        return .{ .two_trips = .loop };
     }
 
     // Scan for db.query( and db.queryAll( calls.
@@ -3419,10 +3553,11 @@ fn extract_prefetch_queries(
         const query_call = find_db_query_call(body, pos) orelse break;
         pos = query_call.after_paren;
 
-        if (query_count >= max_prefetch_queries) return null;
+        if (query_count >= max_prefetch_queries) return .{ .two_trips = .queries_many };
 
         // Extract SQL string — the first quoted argument.
-        const sql_start = std.mem.indexOfScalarPos(u8, body, pos, quote) orelse return null;
+        const sql_start = std.mem.indexOfScalarPos(u8, body, pos, quote) orelse
+            return .{ .two_trips = .sql_built };
         var sql_end = sql_start + 1;
         while (sql_end < body.len) : (sql_end += 1) {
             if (body[sql_end] == '\\') {
@@ -3431,23 +3566,23 @@ fn extract_prefetch_queries(
             }
             if (body[sql_end] == quote) break;
         }
-        if (sql_end >= body.len) return null;
+        if (sql_end >= body.len) return .{ .two_trips = .sql_built };
 
         const sql = body[sql_start + 1 .. sql_end];
-        if (!sql_starts_with_select(sql)) return null;
+        if (!sql_starts_with_select(sql)) return .{ .two_trips = .sql_built };
 
         pos = sql_end + 1;
 
         // Extract params — everything between the SQL closing quote and the
         // closing ) of the db.query() call. Skip the comma after the SQL string.
-        const params = extract_param_specs(
+        const params = try extract_param_specs(
             allocator,
             body,
             pos,
             quote,
             param_hints,
             hint_count,
-        ) orelse return null;
+        ) orelse return .{ .two_trips = .parameter };
         pos = params.end_pos;
 
         queries[query_count] = .{
@@ -3459,15 +3594,16 @@ fn extract_prefetch_queries(
         query_count += 1;
     }
 
-    if (query_count == 0) return &.{};
+    if (query_count == 0) return .{ .one_trip = &.{} };
 
     // Extract return keys from `return { key1: ..., key2: ... }`.
-    const keys = extract_return_keys(body, literal_body, query_count) orelse return null;
+    const keys = extract_return_keys(body, literal_body, query_count) orelse
+        return .{ .two_trips = .returned_object };
     for (0..query_count) |i| {
         queries[i].key = keys[i];
     }
 
-    return allocator.dupe(PrefetchQuery, queries[0..query_count]) catch return null;
+    return .{ .one_trip = try allocator.dupe(PrefetchQuery, queries[0..query_count]) };
 }
 
 const DbQueryCall = struct {
@@ -3505,7 +3641,7 @@ fn extract_param_specs(
     quote: u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
-) ?ExtractedParams {
+) !?ExtractedParams {
     var specs: [max_prefetch_params]ParamSpec = undefined;
     var count: usize = 0;
     const pos = start;
@@ -3582,7 +3718,7 @@ fn extract_param_specs(
     }
 
     return .{
-        .specs = allocator.dupe(ParamSpec, specs[0..count]) catch return null,
+        .specs = try allocator.dupe(ParamSpec, specs[0..count]),
         .end_pos = call_end + 1,
     };
 }
@@ -4343,7 +4479,7 @@ pub fn cron_prefetch_check(writer: anytype, annotations: []const Annotation) !u3
     for (annotations) |prefetch| {
         if (prefetch.phase != .prefetch) continue;
         if (!cron_declared(annotations, prefetch.operation)) continue;
-        const runnable = if (prefetch.extraction_failed) false else for (
+        const runnable = if (prefetch.two_trips != null) false else for (
             prefetch.prefetch_queries,
         ) |query| {
             const params_known = for (query.params) |param| {
@@ -4701,7 +4837,7 @@ fn emit_manifest(
         // works out from this list what `route`'s result calls for and
         // refuses the server's rows if the two differ. Absent when the
         // operation takes two round trips.
-        if (ann.phase == .prefetch and adapter.runtime == .sidecar and !ann.extraction_failed) {
+        if (ann.phase == .prefetch and adapter.runtime == .sidecar and ann.two_trips == null) {
             try emit_manifest_queries(w, ann.prefetch_queries);
         }
 
@@ -4992,14 +5128,35 @@ fn emit_project_zig(
     statuses: []const []const u8,
     body_max: ?u32,
 ) !void {
-    if (body_max) |limit| {
-        assert(limit >= http.body_max_floor);
-        assert(limit <= http.body_max_ceiling);
-    }
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
+    const out_dir = std.fs.path.dirname(out_path) orelse ".";
+    const text = try project_zig_text(arena, annotations, registry, statuses, body_max, out_dir);
+
+    const file = try std.fs.cwd().createFile(out_path, .{});
+    defer file.close();
+
+    try file.writeAll(text);
+}
+
+/// The project file's text, as `zig fmt` would write it: the file is
+/// committed, and `zig fmt --check` reads every file of a repository
+/// (a test renders it with `std.zig.Ast` and compares). `out_dir` is the
+/// directory it is written to, for the native handlers' imports.
+pub fn project_zig_text(
+    arena: std.mem.Allocator,
+    annotations: []const Annotation,
+    registry: []const OperationEntry,
+    statuses: []const []const u8,
+    body_max: ?u32,
+    out_dir: []const u8,
+) ![]const u8 {
+    if (body_max) |limit| {
+        assert(limit >= http.body_max_floor);
+        assert(limit <= http.body_max_ceiling);
+    }
     var buf = std.ArrayList(u8).init(arena);
     const w = buf.writer();
 
@@ -5040,16 +5197,11 @@ fn emit_project_zig(
     try w.writeAll("\n");
     try emit_live_section(w, annotations, registry);
     try w.writeAll("\n");
-    const out_dir = std.fs.path.dirname(out_path) orelse ".";
     try emit_handler_imports(
         w,
         try handler_imports_collect(arena, annotations, registry, out_dir),
     );
-
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-
-    try file.writeAll(buf.items);
+    return buf.items;
 }
 
 /// Each worker's timeout, in milliseconds: its directive's, or the
@@ -5248,7 +5400,7 @@ fn emit_prefetch_section(
         } else null;
 
         if (prefetch_ann) |ann| {
-            if (ann.extraction_failed) {
+            if (ann.two_trips != null) {
                 // Extraction failed — use 2-RT.
                 try w.print("        null, // .{s} — 2-RT\n", .{name});
                 continue;
@@ -5267,13 +5419,17 @@ fn emit_prefetch_section(
                 try w.print("                .sql = \"{s}\",\n", .{q.sql});
                 try w.print("                .mode = .{s},\n", .{@tagName(q.mode)});
 
-                // Params, as the server takes them from the request.
-                try w.print("                .params = &.{{", .{});
+                // Params, as the server takes them from the request. As
+                // `zig fmt` writes a list, as the routes' query params
+                // are: spaces inside the braces once there are two.
+                try w.writeAll("                .params = &.{");
+                if (server_params.len > 1) try w.writeAll(" ");
                 for (server_params, 0..) |p, pi| {
-                    if (pi > 0) try w.print(", ", .{});
+                    if (pi > 0) try w.writeAll(", ");
                     try emit_server_param(w, p);
                 }
-                try w.print("}},\n", .{});
+                if (server_params.len > 1) try w.writeAll(" ");
+                try w.writeAll("},\n");
 
                 try w.print("                .key = \"{s}\",\n", .{q.key});
                 try w.print("            }},\n", .{});

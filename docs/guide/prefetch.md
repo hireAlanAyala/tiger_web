@@ -109,12 +109,21 @@ When the build can read a query's SQL and tell where its parameters
 come from (the id, a field of the body, a number), the server runs it
 before your code is called at all: one exchange per request. When it
 cannot (SQL or a parameter built in the function), your `prefetch` is
-run to learn them: two exchanges. The build says which, per operation:
+run to learn them: two exchanges. The build counts the operations of
+one trip and lists each of two, with why:
 
 ```
-note: src/find_item.ts:14: [prefetch] .find_item uses 2-RT dispatch
-(SQL not statically extractable)
+One round trip: 12 operation(s).
+Two round trips: 1 operation(s), whose queries the server cannot run ahead of the sidecar:
+  .find_item  SQL built at run time: a query's SQL is not one SELECT string literal (src/find_item.ts:14)
 ```
+
+The reasons are: a `for` loop; SQL built at run time; more than four
+queries; a parameter that is not `msg.id`, `msg.body.<field>`,
+`msg.now`, `msg.visitor`, `msg.user` or a number, as it is; a returned
+object the build cannot read; a parameter `route` makes in a way the
+build does not follow. Comments are not read: a comment anywhere in a
+`prefetch` does not change how its operation runs.
 
 Both give the same rows under the same names. One trip is faster, so
 prefer a parameter that is `msg.id` or `msg.body.<field>` as it stands,

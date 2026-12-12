@@ -1389,14 +1389,45 @@ test "example shop: workers charge an order, send its email and make a product's
         "payment: paid (ch_" ++ order_id[0..12] ++ ")",
     );
 
+    // Another browser can neither complete nor cancel the order: to
+    // it the order does not exist, as an id no order has
+    // (complete_order.ts, cancel_order.ts). Had either applied, the
+    // owner's complete below would find the order no longer pending.
+    const strangers = [_]struct { path: []const u8, payload: ?[]const u8 }{
+        .{ .path = order_path ++ "/complete", .payload = "{\"result\":\"failed\"}" },
+        .{ .path = order_path ++ "/cancel", .payload = null },
+    };
+    for (strangers) |stranger| {
+        const refused = try dev.request_with_cookie(.POST, stranger.path, stranger.payload, null);
+        try refused.response.expect_ok();
+        try std.testing.expect(std.mem.indexOf(
+            u8,
+            refused.response.body,
+            "Order not found",
+        ) != null);
+        // A browser of its own, not the owner's.
+        const stranger_cookie = refused.set_cookie orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            cookie_visitor(stranger_cookie),
+            cookie_visitor(cookie),
+        ));
+    }
+
     // complete_order dispatches send_order_email when it is given an
-    // address.
-    const completed = try dev.request(
+    // address. The owner's browser: only it may act on the order.
+    const completed = try dev.request_with_cookie(
         .POST,
         order_path ++ "/complete",
         "{\"result\":\"confirmed\",\"email\":\"buyer@example.com\"}",
+        cookie,
     );
-    try completed.expect_ok();
+    try completed.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        completed.response.body,
+        "Order not found",
+    ) == null);
     try dev.wait_until_body_as(.GET, order_path, cookie, "email: sent");
 
     // update_product dispatches process_image when it is given an
@@ -1746,13 +1777,15 @@ test "example shop: an open order page is sent again when its order is written" 
     const stranger_first = try stranger_page.page_next();
     try std.testing.expect(std.mem.indexOf(u8, stranger_first, "Order not found") != null);
 
-    // A request's write.
-    const completed = try dev.request(
+    // A request's write, by the owner's browser: only it may complete
+    // the order (complete_order.ts).
+    const completed = try dev.request_with_cookie(
         .POST,
         order_path ++ "/complete",
         "{\"result\":\"confirmed\"}",
+        cookie,
     );
-    try completed.expect_ok();
+    try completed.response.expect_ok();
     const confirmed = try page.page_next();
     try std.testing.expect(std.mem.indexOf(u8, confirmed, "confirmed") != null);
     try std.testing.expect(std.mem.indexOf(u8, confirmed, paid) != null);
