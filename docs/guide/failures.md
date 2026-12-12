@@ -239,6 +239,82 @@ the bare bytes of one trip, for a tool of your own, with nothing to
 check them by or to say what they were recorded with, so replay does
 not read them.
 
+### Checking that your handlers are deterministic: `--all`
+
+Your handlers must give the same answer whenever they are given the
+same request: a live page is rendered again with them, and replay
+relies on it. The build and the sidecar refuse the clock, randomness
+and the outside in a handler. They cannot see a variable kept at the
+top of a module, a file a handler reads or the environment. Replaying
+every request your tests made finds those:
+
+```
+tiger-web replay --all test.db
+```
+
+It replays every record in the file, oldest first, each request in a
+fresh node process of its own, so a handler that reads what an earlier
+request left behind answers differently than it did. It prints nothing
+for a request that answers as recorded. It names each one that does
+not, with what differs, and then counts:
+
+```
+different: 9c1d0e4f2a7b48c6b3e5d1f0a2c4e6b8 CALL 1 .count_seen(5), recorded 2026-12-12T09:14:03.512Z
+  page differs from line 1, column 9
+    recorded      <p>seen=2</p>
+    now           <p>seen=1</p>
+replayed 13: 12 same, 1 different; skipped 1
+  skipped 1: a worker's run (never replayed)
+Either the handlers have changed since these were recorded, or one of them depends on
+something it was not given: state kept at the top of a module, the environment,
+a file it reads. Each CALL ran in a process of its own. Replay one alone to see
+its handlers' output: tiger-web replay test.db <reference>
+```
+
+What your handlers print is not shown: replay the one named, alone,
+to see it (`tiger-web replay test.db 9c1d0e4f`). A record that cannot
+be replayed (the table below) is skipped and counted, not an error.
+
+The exit code is 0 when every request replayed gave its recorded
+answer, 1 when one did not, and 2 when nothing could be replayed or
+your handlers' process could not start. To make it part of your tests:
+
+1. Build the server, and start it on a new database of its own for the
+   test run, keeping every request (`--failures-calls`) in a ring large
+   enough for the whole run (`--failures`, at most 16,384):
+
+   ```
+   tiger-web build src/
+   tiger-web schema --db=test.db apply schema.sql
+   tiger-web start --port=3000 --db=test.db --failures-calls --failures=4096 -- sh -c 'exec npx tigerweb-sidecar "$SHM" "$SOCK"'
+   ```
+
+2. Run your tests against it.
+3. Replay them all, from the project's directory, while the server
+   runs or after it stops:
+
+   ```
+   tiger-web replay --all test.db
+   ```
+
+4. Fail the test run when it exits with anything but 0.
+
+`tiger-web dev` keeps every request too, so `tiger-web replay --all
+tiger_web.db` checks a session of clicking. Its file holds earlier
+sessions' requests as well: a handler you edited since gives
+`different` for them, which is no fault. Start the check from a new
+database to see only what the handlers do now.
+
+What `--all` cannot tell you: it checks only the requests that were
+made, so a path your tests never take is not checked; a handler's
+first request after a start saw nothing left behind, so it passes
+whatever the handler keeps; and a file or variable a handler reads
+gives the same answer if it has not changed since.
+
+Each request starts a node process, a third of a second: four are
+started at once, so a few hundred requests take under a minute and a
+full ring of 4,096 about nine.
+
 ### What replay refuses
 
 | Message | Why |

@@ -1299,6 +1299,137 @@ test "scaffolded project: a recorded call is replayed, compared, and applies not
     }
 }
 
+test "scaffolded project: replay --all gives every recorded call again, each alone" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.writeFile(.{ .sub_path = "src/count_seen.ts", .data = count_seen_source });
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    // The requests before the server had a sidecar sent no CALL: their
+    // records are skipped.
+    try dev.wait_until_serving();
+
+    // A session: one trip, a write; two trips; a dispatch; a handle that
+    // throws; a worker that throws, whose run is skipped and whose
+    // completion is replayed; the counter, once.
+    const created = try dev.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
+    );
+    try created.expect_ok();
+    const found = try dev.request(.GET, "/find?q=test-it", null);
+    try found.expect_ok();
+    const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
+    try stamped.expect_ok();
+    try worker_runs_wait(shell, dir, "stamp", 1);
+    const thrown = try dev.request(
+        .POST,
+        "/stamp",
+        "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}",
+    );
+    try thrown.expect_failure(.failed);
+    const failed = try dev.request(
+        .POST,
+        "/stamp",
+        "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}",
+    );
+    try failed.expect_ok();
+    try dev.wait_until_body(.GET, "/", "failed:failed:body-threw");
+    const seen_first = try dev.request(.GET, "/seen", null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_first.body, "<p>seen=1</p>") != null);
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    try shell.pushd(project);
+    defer shell.popd();
+
+    // Every call so far gives its recorded answer, the counter's too:
+    // its one call saw the state of a module just loaded, as a fresh
+    // process does. Run beside the server. The handlers' output is held
+    // back.
+    {
+        const replay = try shell.exec_raw("{cli} replay --all tiger_web.db", .{ .cli = cli_exe });
+        try replay_expect(replay, 0, &.{
+            " same, 0 different; skipped ",
+            "  skipped 1: a worker's run (never replayed)\n",
+        }, &.{ "different: ", "count_seen handle: seen=" });
+        try std.testing.expect(std.mem.indexOf(u8, replay.stderr, "seen=") == null);
+        try std.testing.expect(try all_replayed_count(replay.stdout) >= 9);
+    }
+
+    // The counter's second call saw what the first left. Live, in one
+    // sidecar process, it answered seen=2; alone, seen=1.
+    const seen_second = try dev.request(.GET, "/seen", null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_second.body, "<p>seen=2</p>") != null);
+    dev.stop();
+
+    const count_seen = try registry_value(shell, project, "count_seen");
+    const seen_reference = (try record_newest(shell, project, count_seen, .request, true))
+        .reference;
+    const seen_hex = try shell.fmt("{x:0>32}", .{seen_reference});
+    {
+        const replay = try shell.exec_raw("{cli} replay --all tiger_web.db", .{ .cli = cli_exe });
+        try replay_expect(replay, 1, &.{
+            try shell.fmt("different: {s} CALL 1 .count_seen({d}), recorded ", .{
+                seen_hex,
+                count_seen,
+            }),
+            "  page differs from line 1, column 9\n",
+            "    recorded      <p>seen=2</p>\n",
+            "    now           <p>seen=1</p>\n",
+            " same, 1 different; skipped ",
+            "  skipped 1: a worker's run (never replayed)\n",
+            "Each CALL ran in a process of its own.",
+            "tiger-web replay tiger_web.db <reference>",
+        }, &.{"count_seen handle: seen="});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, replay.stdout, "different: "));
+    }
+
+    // An exported record is replayed the same way.
+    {
+        try shell.exec("{cli} failures --export=seen.record tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = seen_hex,
+        });
+        const replay = try shell.exec_raw("{cli} replay --all seen.record", .{ .cli = cli_exe });
+        try replay_expect(replay, 1, &.{
+            try shell.fmt("different: {s} CALL 1 .count_seen(", .{seen_hex}),
+            "replayed 1: 0 same, 1 different; skipped 0\n",
+        }, &.{});
+    }
+
+    // --all takes no reference.
+    {
+        const replay = try shell.exec_raw("{cli} replay --all tiger_web.db {reference}", .{
+            .cli = cli_exe,
+            .reference = seen_hex,
+        });
+        try replay_expect(replay, 2, &.{"--all replays every record"}, &.{});
+    }
+}
+
+/// The number before `replayed`'s colon in `--all`'s summary.
+fn all_replayed_count(stdout: []const u8) !u32 {
+    const label = "replayed ";
+    const start = (std.mem.lastIndexOf(u8, stdout, label) orelse
+        return error.TestUnexpectedResult) + label.len;
+    const end = std.mem.indexOfScalarPos(u8, stdout, start, ':') orelse
+        return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u32, stdout[start..end], 10);
+}
+
 /// The newest record of `operation` (any, when null) of `slot_kind` in
 /// the project's failure record, answered or not.
 fn record_newest(

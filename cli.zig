@@ -1124,17 +1124,28 @@ fn ensure_package() void {
     cwd.makePath("node_modules/tigerweb-node/src/bin") catch {};
     cwd.makePath("node_modules/tigerweb-node/native") catch {};
 
-    // Write all embedded files.
+    // Write all embedded files, each to a file of its own renamed over
+    // the old one: a running sidecar (`dev`'s, beside a `replay`) has
+    // the native addon mapped, and a file truncated and written in
+    // place under a mapping kills it (SIGBUS). A rename leaves the
+    // mapped file whole until its last user is gone.
     inline for (package_files) |entry| {
         const path = entry[0];
         const content = entry[1];
-        const file = cwd.createFile(path, .{}) catch |err| {
+        var atomic = cwd.atomicFile(path, .{}) catch |err| {
             stderr.print("error: failed to write {s}: {}\n", .{ path, err }) catch {};
             return;
         };
-        defer file.close();
+        defer atomic.deinit();
 
-        file.writeAll(content) catch {};
+        atomic.file.writeAll(content) catch |err| {
+            stderr.print("error: failed to write {s}: {}\n", .{ path, err }) catch {};
+            return;
+        };
+        atomic.finish() catch |err| {
+            stderr.print("error: failed to write {s}: {}\n", .{ path, err }) catch {};
+            return;
+        };
     }
 
     // Make bin entry points executable (npm does this on install, we extract manually).

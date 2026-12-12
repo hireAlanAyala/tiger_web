@@ -591,6 +591,21 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
 
     const source: failure_record.Target = .{ .file = file.handle };
     const slot_count = try failures_slot_count(file, source, stderr, path);
+    const project: replay.Project = .{
+        .names = .{
+            .registry_checksum = comptime protocol.registry_checksum(App.Operation),
+            .name_of = &operation_name,
+        },
+        .native = &operation_native,
+    };
+    if (cli.all) {
+        if (cli.reference != null or cli.call != null) {
+            try stderr.print("error: --all replays every record: give no reference and " ++
+                "no --call\n", .{});
+            return .refused;
+        }
+        return replay.run_all(allocator, stdout, source, slot_count, cli.path, handlers, project);
+    }
     const reference = if (cli.reference) |prefix| reference: {
         var header: failure_record.SlotHeader = undefined;
         _ = command.lookup(source, slot_count, prefix, &header) catch |err| {
@@ -603,13 +618,8 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
         };
         break :reference header.reference;
     } else try replay.sole_reference(source, slot_count, stderr) orelse return .refused;
-    return replay.run(allocator, stdout, source, slot_count, reference, cli.call, handlers, .{
-        .names = .{
-            .registry_checksum = comptime protocol.registry_checksum(App.Operation),
-            .name_of = &operation_name,
-        },
-        .native = &operation_native,
-    });
+    const call = cli.call;
+    return replay.run(allocator, stdout, source, slot_count, reference, call, handlers, project);
 }
 
 pub fn cmd_schema(cli: SchemaArgs) void {
@@ -1234,6 +1244,7 @@ const Command = union(enum) {
         \\                      <db> [<reference>]
         \\  tiger-web replay    --handlers=<command> [--call=<n>]
         \\                      <db or record file> [<reference>]
+        \\  tiger-web replay    --handlers=<command> --all <db or record file>
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:
@@ -1257,7 +1268,12 @@ const Command = union(enum) {
         \\             runs no worker. --handlers is the shell command that runs
         \\             them (tiger-web replay gives the TypeScript SDK's). Exit
         \\             0: every answer the recorded one; 1: one differs; 2:
-        \\             refused, or the handlers could not answer
+        \\             refused, or the handlers could not answer. --all: every
+        \\             record that can be replayed, oldest first, each CALL in
+        \\             a process of its own, the handlers' output held back;
+        \\             a line for each CALL that differs, then the counts
+        \\             (replayed, same, different, skipped and why). Exit 2
+        \\             also when nothing could be replayed
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
         \\
         \\Development commands (via zig build):
@@ -1357,6 +1373,10 @@ pub const ReplayArgs = struct {
     handlers: ?[]const u8 = null,
     /// Replay only this CALL of the reference's operation, from 1.
     call: ?u8 = null,
+    /// Replay every record that can be replayed, each CALL in a process
+    /// of its own (`replay_command.run_all`): the determinism check of a
+    /// whole session or test run.
+    all: bool = false,
     @"--": void,
     /// The database the record is beside, or a record's own file (one
     /// `failures --export` made).

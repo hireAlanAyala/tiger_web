@@ -110,6 +110,28 @@ Node allows.
   (only possible for a sidecar handed its handlers by a road other
   than its own bin, `createSidecar` called directly).
 
-A later step compares a checksum of each phase's answer when a record
-is replayed: a phase that read one of these and gave another answer is
-found then, not when it ran.
+## The check for what the guard cannot block: `replay --all`
+
+What is not caught above is found when a call is given again:
+`tiger-web replay --all` (`decision-failure-record.md`, "Replay of
+every record") gives every call `dev` or a test run recorded to the
+handlers as they are now, each in a fresh process, and fails if any
+answer is not the recorded one, byte for byte. A fresh process per call
+is what makes it catch module-level state: given the calls in their
+recorded order in one process, a counter would count as it did live and
+pass. It is a check after the fact, not a guard: it names the call
+whose answer differed, not the line that read what it was not given
+(the single replay of that call shows the handler's output and takes a
+debugger).
+
+What it still does not prove:
+
+- Only the calls that were recorded: a path the run never took is not
+  checked, and the counter's first call after a start, which saw the
+  state a fresh module has, passes.
+- Only against the same code: a handler edited since gives `different`
+  for a reason that is no fault.
+- Only what changed between the run and the replay: a file or a
+  variable of the environment read by a handler gives the same answer
+  if it holds the same value when replayed.
+

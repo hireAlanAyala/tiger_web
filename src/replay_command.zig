@@ -119,17 +119,17 @@ pub fn run(
     }
     var refused = false;
     for (records) |*record| {
-        const reason = refusal(record, project) orelse continue;
+        const unreplayable = refusal(record, project) orelse continue;
         try out.print("refused: {x:0>32} CALL {d}: {s}\n", .{
             reference,
             record.header.call_number,
-            reason,
+            unreplayable.reason(),
         });
         refused = true;
     }
     if (refused) return .refused;
 
-    var handlers_process = HandlersProcess.start(allocator, handlers) catch |err| {
+    var handlers_process = HandlersProcess.start(allocator, handlers, .shown) catch |err| {
         try out.print("error: the handlers' process could not be started ({}): {s}\n", .{
             err,
             handlers,
@@ -138,7 +138,9 @@ pub fn run(
     };
     defer handlers_process.stop(out);
 
-    if (!try ready_check(out, &handlers_process, &records[0].header)) return .refused;
+    if (!try ready_check(out, &handlers_process, &records[0].header, "its output is above")) {
+        return .refused;
+    }
 
     var exit: Exit = .same;
     for (records) |*record| {
@@ -147,6 +149,283 @@ pub fn run(
         if (outcome == .refused) break;
     }
     return exit;
+}
+
+/// How many handlers' processes `--all` starts at once. Each CALL is
+/// given to a process of its own (`run_all`), and starting one (node,
+/// the TypeScript loader, the handlers' modules) takes about 350 ms,
+/// against well under a millisecond to answer. Measured 2026-12-12, the
+/// example's 29 handlers, Node 22, 28 cores: one after another, 350 ms
+/// a CALL (a development ring of 4,096 calls in 24 minutes); 2 at once,
+/// 186 ms; 4, 132 ms (9 minutes); 8, 86 ms. Each process holds about
+/// 180 MB while it loads: 4 is 720 MB beside `dev` and an editor, 8
+/// would be 1.4 GB for a third less time. The processes of a batch
+/// start together and are then given their CALLs in recorded order, so
+/// the output does not depend on this number.
+const all_processes_max = 4;
+
+/// How many differing CALLs `--all` shows in full, each a line and its
+/// decoded difference (about four lines); the rest are counted. A
+/// handler that keeps state makes most CALLs of its operation differ,
+/// so past the first few the list repeats one cause: sixteen leave room
+/// for the first differences of several operations, and keep them and
+/// the summary within a screen or two. A CALL shown is replayed alone
+/// to see its handlers' output and stack (`tiger-web replay <db>
+/// <reference>`).
+const all_differences_shown_max = 16;
+
+/// What `--all` counts.
+const Tally = struct {
+    same: u32 = 0,
+    different: u32 = 0,
+    skipped: std.EnumArray(Unreplayable, u32) = std.EnumArray(Unreplayable, u32).initFill(0),
+
+    fn skipped_total(tally: *const Tally) u32 {
+        var total: u32 = 0;
+        for (tally.skipped.values) |count| total += count;
+        return total;
+    }
+};
+
+/// `--all`: every record that can be replayed, oldest first, each CALL
+/// in a handlers' process of its own, compared with its recorded
+/// answer. Quiet for the same ones; a line and the decoded difference
+/// for each that differs (the first `all_differences_shown_max`); then
+/// the counts. A record that cannot be replayed is skipped and counted
+/// by its reason, not refused: a file is written across builds (`dev`
+/// builds the server again for a new operation and keeps the file, so
+/// it holds records of two registries), and a worker's run or a record
+/// without frames is no fault of the handlers.
+///
+/// A process of its own for each CALL, not one for all: the check is
+/// that an answer depends only on its CALL. In one process, replayed in
+/// recorded order, a handler that keeps state at the top of a module
+/// sees the same history it saw live whenever the server ran one
+/// sidecar process (the default) and was not restarted, and gives the
+/// recorded answers: the check would pass the handler it exists to
+/// catch. A fresh process gives every CALL the state of a module just
+/// loaded, so any answer that read what an earlier CALL left differs.
+/// The handlers' output is held back: a fresh process per CALL makes
+/// every load line and every recorded throw's stack print again, once
+/// per CALL, burying the differences; replaying one CALL shows it.
+///
+/// Work and memory are bounded by the file: one pass over its slots, at
+/// most `all_processes_max` records' frames and processes at a time.
+pub fn run_all(
+    allocator: std.mem.Allocator,
+    out: anytype,
+    source: Target,
+    slot_count: u32,
+    path: []const u8,
+    handlers: []const u8,
+    project: Project,
+) !Exit {
+    assert(slot_count > 0);
+    assert(handlers.len > 0);
+    const found_buffer = try allocator.alloc(failure_record.Found, slot_count);
+    defer allocator.free(found_buffer);
+
+    const frames = try allocator.alloc([failure_record.frames_size]u8, all_processes_max);
+    defer allocator.free(frames);
+
+    var tally = Tally{};
+    var batch: [all_processes_max]Replayed = undefined;
+    var batch_count: u32 = 0;
+    for (records_oldest(source, slot_count, found_buffer)) |found| {
+        assert(batch_count < all_processes_max);
+        const record = record_read(source, slot_count, found, &frames[batch_count]) orelse {
+            tally.skipped.getPtr(.written_over).* += 1;
+            continue;
+        };
+        const unreplayable = refusal(&record, project) orelse
+            if (record.answer.len == 0) Unreplayable.answer_none else null;
+        if (unreplayable) |reason| {
+            tally.skipped.getPtr(reason).* += 1;
+            continue;
+        }
+        batch[batch_count] = record;
+        batch_count += 1;
+        if (batch_count < all_processes_max) continue;
+        const replayed = batch[0..batch_count];
+        if (!try batch_replay(allocator, out, replayed, &tally, path, handlers, project)) {
+            return .refused;
+        }
+        batch_count = 0;
+    }
+    if (batch_count > 0) {
+        const replayed = batch[0..batch_count];
+        if (!try batch_replay(allocator, out, replayed, &tally, path, handlers, project)) {
+            return .refused;
+        }
+    }
+    try summary_write(out, &tally, path);
+    if (tally.different > 0) return .different;
+    if (tally.same == 0) return .refused;
+    return .same;
+}
+
+/// Every record whose header checks, oldest first, in `found`.
+fn records_oldest(
+    source: Target,
+    slot_count: u32,
+    found: []failure_record.Found,
+) []failure_record.Found {
+    assert(found.len >= slot_count);
+    var header: SlotHeader = undefined;
+    var count: u32 = 0;
+    for (0..slot_count) |index| {
+        const read = failure_record.slot_header_read(source, slot_count, @intCast(index), &header);
+        if (read != .valid) continue;
+        found[count] = .{ .index = @intCast(index), .sequence = header.sequence };
+        count += 1;
+    }
+    std.mem.sort(failure_record.Found, found[0..count], {}, struct {
+        fn older(_: void, a: failure_record.Found, b: failure_record.Found) bool {
+            return a.sequence < b.sequence;
+        }
+    }.older);
+    return found[0..count];
+}
+
+/// Start a process for each record, then give each its CALL in order
+/// and compare. False when the run is refused: a process could not be
+/// started, or was not ready.
+fn batch_replay(
+    allocator: std.mem.Allocator,
+    out: anytype,
+    records: []const Replayed,
+    tally: *Tally,
+    path: []const u8,
+    handlers: []const u8,
+    project: Project,
+) !bool {
+    assert(records.len > 0);
+    assert(records.len <= all_processes_max);
+    var arena_instance = std.heap.ArenaAllocator.init(allocator);
+    defer arena_instance.deinit();
+
+    var processes: [all_processes_max]HandlersProcess = undefined;
+    var started: usize = 0;
+    var ended: usize = 0;
+    defer for (processes[ended..started]) |*process| {
+        _ = process.end() catch {};
+    };
+
+    for (records) |_| {
+        processes[started] = HandlersProcess.start(allocator, handlers, .held_back) catch |err| {
+            try out.print("error: the handlers' process could not be started ({}): {s}\n", .{
+                err,
+                handlers,
+            });
+            return false;
+        };
+        started += 1;
+    }
+    for (records, processes[0..records.len]) |*record, *process| {
+        const header = &record.header;
+        const where = try std.fmt.allocPrint(arena_instance.allocator(), "its output is held " ++
+            "back by --all: replay one record to see it (tiger-web replay {s} {x:0>32})", .{
+            path,
+            header.reference,
+        });
+        if (!try ready_check(out, process, header, where)) return false;
+
+        const shown = tally.different < all_differences_shown_max;
+        const outcome = try all_call_replay(
+            arena_instance.allocator(),
+            out,
+            process,
+            record,
+            project.names,
+            shown,
+        );
+        ended += 1;
+        const term = try process.end();
+        switch (outcome) {
+            .same => tally.same += 1,
+            .different => tally.different += 1,
+            .unanswered => {
+                tally.different += 1;
+                if (shown) {
+                    try difference_head_write(out, header, project.names);
+                    try out.print("  the handlers' process ended without answering: {}\n", .{
+                        term,
+                    });
+                }
+            },
+        }
+        _ = arena_instance.reset(.retain_capacity);
+    }
+    assert(ended == started);
+    return true;
+}
+
+/// One CALL of `--all`: given to its process, its answer compared with
+/// the recorded one, and, when it differs and is `shown`, said with its
+/// decoded difference.
+fn all_call_replay(
+    arena: std.mem.Allocator,
+    out: anytype,
+    process: *HandlersProcess,
+    record: *const Replayed,
+    names: command.Names,
+    shown: bool,
+) !enum { same, different, unanswered } {
+    assert(record.call.len > 0);
+    assert(record.answer.len > 0);
+    process.call_send(record.call) catch return .unanswered;
+    const now = try process.frame_receive() orelse return .unanswered;
+    if (std.mem.eql(u8, record.answer, now)) return .same;
+    if (!shown) return .different;
+
+    try difference_head_write(out, &record.header, names);
+    const function = command.call_function(record.call);
+    const recorded_decoded = try command.answer_decode(arena, function, record.answer);
+    const now_decoded = try command.answer_decode(arena, function, now);
+    const parts = try command.answers_compare(out, &recorded_decoded, &now_decoded);
+    if (parts == 0) {
+        const at = std.mem.indexOfDiff(u8, record.answer, now).?;
+        try out.print("  the bytes differ at byte {d}, in no part decoded\n", .{at});
+    }
+    return .different;
+}
+
+/// The line that names a CALL whose answer differs.
+fn difference_head_write(out: anytype, header: *const SlotHeader, names: command.Names) !void {
+    try out.print("different: {x:0>32} CALL {d} ", .{ header.reference, header.call_number });
+    try command.operation_write(out, names, header);
+    try out.writeAll(", recorded ");
+    try command.time_write(out, header.time_ms);
+    try out.writeAll("\n");
+}
+
+/// `--all`'s counts: what was replayed, what was skipped and why.
+fn summary_write(out: anytype, tally: *const Tally, path: []const u8) !void {
+    if (tally.different > all_differences_shown_max) {
+        try out.print("{d} more CALLs differ: counted, not shown\n", .{
+            tally.different - all_differences_shown_max,
+        });
+    }
+    try out.print("replayed {d}: {d} same, {d} different; skipped {d}\n", .{
+        tally.same + tally.different,
+        tally.same,
+        tally.different,
+        tally.skipped_total(),
+    });
+    for (tally.skipped.values, 0..) |count, index| {
+        if (count == 0) continue;
+        const reason = std.EnumArray(Unreplayable, u32).Indexer.keyForIndex(index);
+        try out.print("  skipped {d}: {s}\n", .{ count, reason.summary() });
+    }
+    if (tally.different > 0) {
+        try out.print("Either the handlers have changed since these were recorded, or one of " ++
+            "them depends on\nsomething it was not given: state kept at the top of a module, " ++
+            "the environment,\na file it reads. Each CALL ran in a process of its own. Replay " ++
+            "one alone to see\nits handlers' output: tiger-web replay {s} <reference>\n", .{path});
+    } else if (tally.same == 0) {
+        try out.writeAll("error: nothing was replayed: no record holds a CALL with its " ++
+            "answer (tiger-web dev keeps them;\na server keeps them with --failures-calls)\n");
+    }
 }
 
 /// The records of the reference, oldest first, each with its frames
@@ -160,57 +439,113 @@ fn records_read(
 ) ![]Replayed {
     const found_buffer = try arena.alloc(failure_record.Found, slot_count);
     var records = std.ArrayList(Replayed).init(arena);
-    var header: SlotHeader = undefined;
     for (failure_record.find_all(source, slot_count, reference, found_buffer)) |found| {
-        const read = failure_record.slot_header_read(source, slot_count, found.index, &header);
-        // Written over since it was found: the server is running.
-        if (read != .valid or header.sequence != found.sequence) continue;
-        if (call_number) |number| if (header.call_number != number) continue;
         const frames = try arena.create([failure_record.frames_size]u8);
-        const bytes = command.frames_checked(source, slot_count, found.index, &header, frames);
-        try records.append(.{
-            .header = header,
-            .call = if (bytes) |checked| checked[0..header.call_len] else "",
-            .answer = if (bytes) |checked| checked[header.call_len..] else "",
-        });
+        // Written over since it was found: the server is running.
+        const record = record_read(source, slot_count, found, frames) orelse continue;
+        if (call_number) |number| if (record.header.call_number != number) continue;
+        try records.append(record);
     }
     return records.items;
 }
 
+/// The record `found` names, its frames read into `frames` when they
+/// check (an empty CALL when they do not: `refusal` says so). Null when
+/// it was written over since it was found.
+fn record_read(
+    source: Target,
+    slot_count: u32,
+    found: failure_record.Found,
+    frames: *[failure_record.frames_size]u8,
+) ?Replayed {
+    var header: SlotHeader = undefined;
+    const read = failure_record.slot_header_read(source, slot_count, found.index, &header);
+    if (read != .valid or header.sequence != found.sequence) return null;
+    const bytes = command.frames_checked(source, slot_count, found.index, &header, frames);
+    return .{
+        .header = header,
+        .call = if (bytes) |checked| checked[0..header.call_len] else "",
+        .answer = if (bytes) |checked| checked[header.call_len..] else "",
+    };
+}
+
+/// Why a record cannot be replayed. One replay refuses it, saying why;
+/// `--all` skips it and counts it under its reason.
+pub const Unreplayable = enum {
+    worker_run,
+    protocol_other,
+    registry_other,
+    native,
+    no_call,
+    inputs_not_kept,
+    frames_damaged,
+    call_not_sidecar,
+    /// `--all` only: its CALL failed with no answer (a timeout, a
+    /// process that ended), so there is nothing to compare with. One
+    /// replay runs it and shows what the handlers answer now.
+    answer_none,
+    /// `--all` only: written over by a running server between its
+    /// header's two reads.
+    written_over,
+
+    /// Said when one replay refuses it.
+    pub fn reason(unreplayable: Unreplayable) []const u8 {
+        return switch (unreplayable) {
+            .worker_run => "a worker's run is never replayed: it reaches outside the server. " ++
+                "Its record says why it did not return",
+            .protocol_other => "recorded in another protocol version: replay it with a " ++
+                "server of the version that recorded it",
+            .registry_other => "recorded with another registry of operations: its operation " ++
+                "numbers name other operations in this build",
+            .native => "its handler is native Zig: the server calls it with no CALL, so " ++
+                "there is nothing to replay",
+            .no_call => "no CALL was sent for it: nothing to replay",
+            .inputs_not_kept => "its inputs were not kept: the server ran without " ++
+                "--failures-inputs (tiger-web dev keeps them)",
+            .frames_damaged => "its frames do not match their checksum: damaged, or written " ++
+                "over by a running server",
+            .call_not_sidecar => "its CALL is not one a sidecar answers",
+            .answer_none => "its CALL failed with no answer: nothing to compare with",
+            .written_over => "written over by a running server while it was read",
+        };
+    }
+
+    /// Said in `--all`'s summary, after the count.
+    fn summary(unreplayable: Unreplayable) []const u8 {
+        return switch (unreplayable) {
+            .worker_run => "a worker's run (never replayed)",
+            .protocol_other => "of another protocol version",
+            .registry_other => "of another registry of operations (the project gained " ++
+                "or lost one since)",
+            .native => "of a native Zig handler (no CALL)",
+            .no_call => "no CALL sent",
+            .inputs_not_kept => "inputs not kept",
+            .frames_damaged => "frames damaged",
+            .call_not_sidecar => "a CALL no sidecar answers",
+            .answer_none => "a CALL that failed with no answer to compare with",
+            .written_over => "written over while read",
+        };
+    }
+};
+
 /// Why a record cannot be replayed, or null when it can.
-fn refusal(record: *const Replayed, project: Project) ?[]const u8 {
+fn refusal(record: *const Replayed, project: Project) ?Unreplayable {
     const header = &record.header;
-    if (header.slot_kind == @intFromEnum(failure_record.SlotKind.worker_run)) {
-        return "a worker's run is never replayed: it reaches outside the server. " ++
-            "Its record says why it did not return";
-    }
-    if (header.protocol_version != protocol.protocol_version) {
-        return "recorded in another protocol version: replay it with a server of the " ++
-            "version that recorded it";
-    }
-    if (header.registry_checksum != project.names.registry_checksum) {
-        return "recorded with another registry of operations: its operation numbers name " ++
-            "other operations in this build";
-    }
-    if (project.native(header.operation)) {
-        return "its handler is native Zig: the server calls it with no CALL, so there is " ++
-            "nothing to replay";
-    }
+    if (header.slot_kind == @intFromEnum(failure_record.SlotKind.worker_run)) return .worker_run;
+    if (header.protocol_version != protocol.protocol_version) return .protocol_other;
+    if (header.registry_checksum != project.names.registry_checksum) return .registry_other;
+    if (project.native(header.operation)) return .native;
     if (header.call_len == 0) {
-        if (header.call_number == 0) return "no CALL was sent for it: nothing to replay";
-        return "its inputs were not kept: the server ran without --failures-inputs " ++
-            "(tiger-web dev keeps them)";
+        if (header.call_number == 0) return .no_call;
+        return .inputs_not_kept;
     }
-    if (record.call.len == 0) {
-        return "its frames do not match their checksum: damaged, or written over by a " ++
-            "running server";
-    }
+    if (record.call.len == 0) return .frames_damaged;
     const function = command.call_function(record.call);
     if (!std.mem.eql(u8, function, "handle_render") and
         !std.mem.eql(u8, function, "route_prefetch") and
         !std.mem.eql(u8, function, "worker_completion"))
     {
-        return "its CALL is not one a sidecar answers";
+        return .call_not_sidecar;
     }
     return null;
 }
@@ -224,7 +559,15 @@ const HandlersProcess = struct {
     /// One frame read at a time: the answer in hand.
     frame: *[protocol.frame_max]u8,
 
-    fn start(allocator: std.mem.Allocator, handlers: []const u8) !HandlersProcess {
+    /// What the handlers print: the terminal's (one replay), or held
+    /// back (`--all`: `run_all` says why).
+    const Output = enum { shown, held_back };
+
+    fn start(
+        allocator: std.mem.Allocator,
+        handlers: []const u8,
+        output: Output,
+    ) !HandlersProcess {
         // Both ends are closed on exec but the one the child writes to:
         // that one alone is inherited, and closed here once it is.
         const fds = try std.posix.pipe2(.{ .CLOEXEC = true });
@@ -245,8 +588,8 @@ const HandlersProcess = struct {
         var child = std.process.Child.init(&.{ "sh", "-c", handlers }, allocator);
         child.env_map = &environment;
         child.stdin_behavior = .Pipe;
-        child.stdout_behavior = .Inherit;
-        child.stderr_behavior = .Inherit;
+        child.stdout_behavior = if (output == .shown) .Inherit else .Ignore;
+        child.stderr_behavior = if (output == .shown) .Inherit else .Ignore;
         try child.spawn();
         return .{
             .allocator = allocator,
@@ -256,26 +599,26 @@ const HandlersProcess = struct {
         };
     }
 
-    /// Its input closed, it ends; its exit is said when it is not 0.
-    fn stop(process: *HandlersProcess, out: anytype) void {
+    /// Its input closed, it ends.
+    fn end(process: *HandlersProcess) !std.process.Child.Term {
         process.allocator.destroy(process.frame);
         if (process.child.stdin) |stdin| {
             stdin.close();
             process.child.stdin = null;
         }
         process.answers.close();
-        const term = process.child.wait() catch |err| {
+        return process.child.wait();
+    }
+
+    /// Ended, its exit said when it is not 0.
+    fn stop(process: *HandlersProcess, out: anytype) void {
+        const term = process.end() catch |err| {
             out.print("error: the handlers' process could not be waited for: {}\n", .{
                 err,
             }) catch {};
             return;
         };
-        switch (term) {
-            .Exited => |code| if (code != 0) {
-                out.print("the handlers' process exited with code {d}\n", .{code}) catch {};
-            },
-            else => out.print("the handlers' process ended: {}\n", .{term}) catch {},
-        }
+        term_write(out, term) catch {};
     }
 
     fn call_send(process: *HandlersProcess, call: []const u8) !void {
@@ -304,16 +647,29 @@ const HandlersProcess = struct {
     }
 };
 
+/// How a handlers' process ended, said when it is not an exit of 0.
+fn term_write(out: anytype, term: std.process.Child.Term) !void {
+    switch (term) {
+        .Exited => |code| if (code != 0) {
+            try out.print("the handlers' process exited with code {d}\n", .{code});
+        },
+        else => try out.print("the handlers' process ended: {}\n", .{term}),
+    }
+}
+
 /// The handlers' READY: the protocol version their SDK speaks and the
 /// registry they were loaded with, which must be the record's.
+/// `output_where` ends the line said when it never came.
 fn ready_check(
     out: anytype,
     process: *HandlersProcess,
     header: *const SlotHeader,
+    output_where: []const u8,
 ) !bool {
     const frame = try process.frame_receive() orelse {
-        try out.writeAll("error: the handlers' process ended before it was ready: " ++
-            "its output is above\n");
+        try out.print("error: the handlers' process ended before it was ready: {s}\n", .{
+            output_where,
+        });
         return false;
     };
     const ready = protocol.parse_ready_frame(frame) orelse {
@@ -477,7 +833,7 @@ test "replay: a record that cannot be replayed is refused, saying why" {
     var call: [24]u8 = undefined;
     _ = protocol.build_call(&call, 1, "handle_render", "").?;
     var record = Replayed{ .header = header, .call = &call, .answer = "" };
-    try testing.expectEqual(@as(?[]const u8, null), refusal(&record, test_project));
+    try testing.expectEqual(@as(?Unreplayable, null), refusal(&record, test_project));
 
     const cases = [_]struct { change: *const fn (*Replayed) void, says: []const u8 }{
         .{ .change = &struct {
@@ -526,7 +882,9 @@ test "replay: a record that cannot be replayed is refused, saying why" {
     for (cases) |case| {
         record = .{ .header = header, .call = &call, .answer = "" };
         case.change(&record);
-        const reason = refusal(&record, test_project) orelse return error.TestUnexpectedResult;
+        const unreplayable = refusal(&record, test_project) orelse
+            return error.TestUnexpectedResult;
+        const reason = unreplayable.reason();
         if (std.mem.indexOf(u8, reason, case.says) == null) {
             std.debug.print("refusal: {s}\nexpected: {s}\n", .{ reason, case.says });
             return error.TestUnexpectedResult;

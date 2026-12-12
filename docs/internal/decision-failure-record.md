@@ -353,6 +353,113 @@ not as a user reads it.
   TypeScript project has a Zig handler, and no server records another
   protocol.
 
+## Replay of every record (built 2026-12-12)
+
+`tiger-web replay --all <db or record file>` replays every record that
+can be replayed, oldest first, and fails if any answer differs from the
+recorded one. The determinism of handlers is otherwise enforced only
+where a source can be blocked: the build's check and the sidecar's
+guard (`decision-handler-determinism.md`). State kept at the top of a
+module, a file read and the environment are found only when a call is
+given again. TigerBeetle's simulator compares on every run; the closest
+we have is this, run at the end of a project's test run or a `dev`
+session, over every call `--failures-calls` kept.
+
+- **A process for each CALL, not one for all.** The question asked is
+  whether an answer depends only on its CALL. One process given the
+  calls in recorded order would replay the history the live sidecar
+  saw: `dev` runs one sidecar process, and unless it was restarted or
+  reloaded between them, a module-level counter is at 1 for the first
+  call and 2 for the second in replay as it was live, so the check
+  passes the handler it exists to catch. One process per operation has
+  the same flaw within the operation. A fresh process gives every CALL
+  the state of a module just loaded: any answer that read what an
+  earlier call left differs, and a handler that only fills a cache it
+  answers the same from passes, rightly. A record of two trips is two
+  CALLs, each alone: the second trip's CALL holds everything it needs
+  (the single replay's `--call=2` already relies on it).
+- **The cost, and the processes at once.** Starting the handlers'
+  process (node, the TypeScript loader, the modules) takes about 350 ms
+  against well under a millisecond to answer. Measured 2026-12-12 with
+  the example's 29 handlers, Node 22, 28 cores: 350 ms a CALL one
+  after another, 132 ms with 4 started at once, 86 ms with 8; each
+  holds about 180 MB while it loads. `all_processes_max` is 4: a full
+  development ring of 4,096 calls in about 9 minutes and 720 MB, beside
+  `dev` and an editor. A batch's processes start together and are then
+  given their CALLs in recorded order, so the output does not depend on
+  the number. A test run's few hundred calls take under a minute.
+- **The handlers' output is held back.** With a process per CALL, every
+  line a module prints at load, and the stack of every recorded throw
+  that throws again the same, would print once per CALL and bury the
+  differences. A difference names its reference; the single replay of
+  it shows the output, the stack and the debugger.
+- **Skipped, not refused.** A record that cannot be replayed is counted
+  under its reason (`Unreplayable` in `src/replay_command.zig`, the
+  single replay's refusals as an enum): a worker's run, a native Zig
+  handler's, no CALL sent (a request before the sidecar was ready),
+  inputs not kept, frames damaged, a CALL no sidecar answers, and two
+  of its own: a CALL that failed with no answer (a timeout, a process
+  that ended: nothing to compare with; the single replay shows what
+  the handlers answer now), and a record written over while read.
+  Records of another registry or protocol version are skipped too, not
+  refused: mixed files are possible. The file's header holds neither
+  (only the format and slot count), and `dev`, given a new operation,
+  builds the server again and keeps the file, so one file holds records
+  of two registries. The handlers' READY must still be of this
+  server's registry: a project edited and not built again refuses the
+  run.
+- **The output.** Quiet for the same ones. For each CALL that differs,
+  a line naming it (reference, CALL number, operation, when recorded)
+  and the decoded difference as the single replay prints it, or that
+  the handlers' process ended without answering, with how it ended.
+  The first 16 are shown (`all_differences_shown_max`, its reasoning
+  beside it: one stateful handler makes most of its operation's calls
+  differ, so past a few the list repeats one cause), the rest counted.
+  Then `replayed N: S same, D different; skipped K`, a line per reason
+  skipped, and, on a difference, the two explanations and how to see
+  one alone.
+- **Exit code**, as the single replay's: 0 when every replayed CALL
+  gave its recorded answer, 1 when one did not, 2 when refused (a
+  reference or `--call` given, the handlers' process could not start
+  or was not ready) or when nothing could be replayed: a check that
+  checked nothing is not a pass.
+- **Bounded.** One pass over the file's slots (the ring's size, at most
+  16,384), at most `all_processes_max` records' frames and processes in
+  memory at a time, an arena reset per CALL. Nothing bounds how long a
+  handler takes, as in the single replay: live, a handler that loops
+  was timed out and its record has no answer, so it is skipped; one
+  that loops only in replay hangs the run.
+- **What it does not prove.** Only the calls that were recorded, so
+  only the paths the test run or session took; a handler can depend on
+  module state on a path never recorded. Only against the same code:
+  a handler edited since gives `different` for a reason that is not a
+  fault, which the verdict says. And a CALL whose live answer happened
+  to be the one a fresh module gives (the first call after a start) is
+  not a witness: the counter's first call passes. The file and the
+  environment are those of the replay, not the live run: the check
+  finds a read of them only when they changed in between.
+- **Found while building it: replay beside `dev` killed its sidecar.**
+  The CLI writes the SDK's files into `node_modules` before every
+  `replay` (`ensure_package` in `cli.zig`), and wrote them in place:
+  the native addon, which the running sidecar has mapped, was truncated
+  and written again under the mapping, and the sidecar died; `dev`'s
+  next request found it gone (the counter's second call answered
+  `seen=1` live). Each file is now written to a file of its own and
+  renamed over the old one (`Dir.atomicFile`), which leaves the mapped
+  file whole. The single replay had the same fault; its test ran after
+  stopping `dev`.
+- **Tests.** `src/project_tests.zig`, "replay --all gives every
+  recorded call again, each alone": a session (a write, two trips, a
+  dispatch, a throw, a worker that throws, the counter once) replays
+  all the same, beside the running server, its worker's run skipped
+  and counted, the handlers' output held back (exit 0); the counter's
+  second call makes `--all` exit 1 naming that CALL with its page
+  decoded; an export replays the same way; a reference with `--all` is
+  refused. With the comparison forced to `same`, the test fails
+  (checked by planting it). The skip reasons a scaffolded project
+  cannot make (native Zig, protocol) are the single replay's unit
+  tests, on the same `refusal`.
+
 ## Reading it: `tiger-web failures`
 
 `tiger-web failures <db> [<reference>] [--raw]` lists the records newest
@@ -396,6 +503,10 @@ returned exactly, and the newest undamaged record is found.
   the server does; a phase alone needs an entry per phase and inputs
   the server never built, a second dispatch beside the one shared.
   Starts as that phase item, on the same dispatch.
+- **A time bound in `replay --all`.** A handler that loops only in
+  replay hangs the run, as the single replay waits for a debugger. A
+  bound needs a poll on the answers' pipe and a kill; it starts when
+  `--all` runs unattended in a project's CI and one is seen to hang.
 - **Replaying a sequence by seed** (the simulator, phase 4). One
   record is one call; a sequence needs the application's handlers
   under the framework's simulation, which is its own design.

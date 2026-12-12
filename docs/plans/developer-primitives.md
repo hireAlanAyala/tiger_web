@@ -199,6 +199,13 @@ reproduces. Neither replaces the other.
   CALL; one phase, or edited inputs, is this item, deferred there.
 - [x] The replay tool works for a TypeScript project (`tiger-web new`'s
   and examples/ecommerce-ts: the CLI installs the SDK's replay entry).
+- [x] `tiger-web replay --all` replays every recorded call, each in a
+  fresh process, and fails when any answer differs: the determinism
+  check for what the build and the sidecar's guard cannot block
+  (module-level state, files, the environment), run at the end of a
+  project's test run or a `dev` session. It checks only the calls
+  recorded, against the code as it is now
+  (`decision-failure-record.md`, "Replay of every record").
 
 ### 4. Simulating the application
 
@@ -298,7 +305,8 @@ Deferred, with why:
 - **Keeping the first failures of a storm** apart from the ring.
   Starts if a storm is seen to overwrite its own cause.
 - **Refusing module-level state in a handler at build.** Would close
-  the largest hole in replay; reads source, per language.
+  the largest hole in replay; reads source, per language. Found after
+  the fact, on the calls recorded, by `replay --all`.
 - **Reading the helpers a handler calls.** The build's refusals of
   time, randomness, the outside and waiting read the annotated
   function's own body; a helper in the same file or another module is
