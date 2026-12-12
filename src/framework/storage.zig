@@ -199,6 +199,27 @@ fn name_equal(name: [*c]const u8, expected: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.mem.span(name), expected);
 }
 
+/// Prepare one of the framework's statements that the connection keeps
+/// for its life (data_version, the log's marker, the revocations'),
+/// with `SQLITE_PREPARE_PERSISTENT`: SQLite then builds it outside its
+/// lookaside, the connection's small store (30 slots of 1200 bytes, 93
+/// of 128) that makes a statement's preparation cheap. Prepared without
+/// it, the three revocations' statements took enough of that store that
+/// a project statement SQLite prepares again at every run (`LIMIT ?1`:
+/// `Capture`) went to malloc for its parse: `list_products` in the
+/// pipeline benchmark cost 2.5% more. A project's own statements are
+/// not prepared this way: a statement prepared persistent is prepared
+/// again without lookaside too.
+fn prepare_persistent(
+    db: *c.sqlite3,
+    sql: [*:0]const u8,
+    stmt: *?*c.sqlite3_stmt,
+) c_int {
+    assert(framework_statement);
+    assert(stmt.* == null);
+    return c.sqlite3_prepare_v3(db, sql, -1, c.SQLITE_PREPARE_PERSISTENT, stmt, null);
+}
+
 // =====================================================================
 // The tables a statement reads and writes (`docs/internal/decision-live-updates.md`)
 // =====================================================================
@@ -864,7 +885,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             framework_statement_begin();
             var data_version_stmt: ?*c.sqlite3_stmt = null;
             const data_version_rc =
-                c.sqlite3_prepare_v2(real_db, "PRAGMA data_version;", -1, &data_version_stmt, null);
+                prepare_persistent(real_db, "PRAGMA data_version;", &data_version_stmt);
             framework_statement_end();
             if (data_version_rc != c.SQLITE_OK) @panic("storage: cannot prepare data_version");
 
@@ -1229,7 +1250,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             };
             for (statements) |statement| {
                 var stmt: ?*c.sqlite3_stmt = null;
-                const rc = c.sqlite3_prepare_v2(self.db, statement.sql, -1, &stmt, null);
+                const rc = prepare_persistent(self.db, statement.sql, &stmt);
                 if (rc != c.SQLITE_OK) {
                     @panic("storage: cannot prepare the revocations' statements");
                 }
@@ -1360,7 +1381,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(framework_statement);
             if (self.log_marker_stmt != null) return;
             var stmt: ?*c.sqlite3_stmt = null;
-            const rc = c.sqlite3_prepare_v2(self.db, log_marker_advance_sql, -1, &stmt, null);
+            const rc = prepare_persistent(self.db, log_marker_advance_sql, &stmt);
             if (rc != c.SQLITE_OK) @panic("storage: cannot prepare the log marker statement");
             self.log_marker_stmt = stmt.?;
         }
@@ -3310,6 +3331,24 @@ test "schema: a project with none gets an empty database" {
     try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM sqlite_master " ++
         "WHERE name = 'tiger_web_revoked'"));
     try std.testing.expectEqual(@as(i64, 0), test_count(&s, "PRAGMA user_version"));
+}
+
+test "lookaside: the framework's statements kept for the connection's life take none of it" {
+    // data_version and the revocations' statements are prepared at
+    // `init`, the log's marker when its row is made. Each prepared
+    // without `SQLITE_PREPARE_PERSISTENT` keeps slots of the
+    // connection's lookaside for its life (`prepare_persistent`).
+    var s = try SqliteStorageType(null).init(":memory:");
+    defer s.deinit();
+
+    s.log_identity_create(7);
+    try std.testing.expect(s.log_marker_stmt != null);
+
+    var used: c_int = -1;
+    var highwater: c_int = -1;
+    const rc = c.sqlite3_db_status(s.db, c.SQLITE_DBSTATUS_LOOKASIDE_USED, &used, &highwater, 0);
+    try std.testing.expectEqual(c.SQLITE_OK, rc);
+    try std.testing.expectEqual(@as(c_int, 0), used);
 }
 
 test "revoked: a cutoff only grows, older ones are pruned, the newest loaded with a floor" {
