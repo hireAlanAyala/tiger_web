@@ -18,6 +18,12 @@ sidecar since a sidecar was allowed to serve every slot at once.
 Zig handlers were never affected on their own: they read and write
 inside one dispatch.
 
+Since 2026-12-13 the example writes stock relative (`SET inventory =
+inventory - ?2`), so its transfers would no longer overwrite each
+other. The turn is still what makes a handler's decision hold: the
+check it makes on its rows (enough stock) is about the rows its write
+lands on (`decision-application-rules.md`).
+
 ## The rule
 
 At most one mutation is between reading its rows and committing its

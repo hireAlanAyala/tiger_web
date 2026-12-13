@@ -257,6 +257,11 @@ secret as those files. A value passed to a prefetch query makes the
 operation take two round trips. A `[worker]` function is not given
 `random`, and may use the platform's.
 
+## Rules of your own
+
+What a handler expects of its rows, and which of your application's
+rules go in the schema instead: [Where a rule goes](where-a-rule-goes.md).
+
 ## Work that waits
 
 Calling another service, or anything else that takes time, is not for

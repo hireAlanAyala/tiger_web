@@ -1580,9 +1580,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 dpos = proto.skip_params(data, dpos, param_count).?;
                 const params = data[params_start..dpos];
                 if (!write_view.execute_raw(sql, params, param_count)) {
-                    log.mark.warn("ref={x:0>32}: handler write failed: \"{s}\" " ++
+                    log.mark.warn("ref={x:0>32}: handler write failed: {s} " ++
                         "(params={d}). The request is rolled back. Check table names, " ++
-                        "column types and constraints.", .{ reference, sql, param_count });
+                        "column types and constraints.", .{
+                        reference,
+                        write_view.storage.write_failure(),
+                        param_count,
+                    });
                     return false;
                 }
             }
@@ -3660,7 +3664,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         "a write of its completion handler failed",
                     );
                 }
-                server.cancel_slot(slot, .in_dispatch, .failed, .{ .cause = cause });
+                server.cancel_slot(slot, .in_dispatch, .failed, .{
+                    .cause = cause,
+                    // What SQLite said of the write, which, and its SQL.
+                    .text = if (cause == .write_failed) sm.storage.write_failure() else "",
+                });
                 return false;
             }
 

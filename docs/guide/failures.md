@@ -104,6 +104,17 @@ The cause's word in brackets says whose problem it is:
 | `infrastructure` | The server or the machine: no sidecar, no answer in time, no room, a process that ended |
 | `protocol` | An answer no correct sidecar gives: a bug in the SDK, not in your code |
 
+A write the database refused (a `CHECK` or `UNIQUE` constraint, SQL it
+cannot run) is `write_failed`, the application's. Its record says what
+the database said, which write it was and its SQL:
+
+```
+CHECK constraint failed: product_inventory_not_negative, in write 1: UPDATE products SET inventory = inventory - ?2 WHERE id = ?1
+```
+
+Nothing of the request was saved. Which rules belong in your schema,
+and which in your handlers: [Where a rule goes](where-a-rule-goes.md).
+
 ## The failure record: `tiger-web failures`
 
 The server also keeps each failure in a file beside the database,

@@ -685,6 +685,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 assert(self.record_pos + size <= writes_size_max);
 
                 if (!self.storage.execute_raw(sql, params_buf, param_count)) {
+                    // Said in the failure's record and the server's log.
+                    self.storage.write_failure_set(self.record_count + 1, sql);
                     return false;
                 }
 
@@ -839,6 +841,23 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         revoke_upsert_stmt: *c.sqlite3_stmt = undefined,
         revoke_prune_stmt: *c.sqlite3_stmt = undefined,
         revoked_read_stmt: *c.sqlite3_stmt = undefined,
+
+        /// Why the last `execute_raw` that failed did not run: SQLite's
+        /// message, read before its statement is finalized ("CHECK
+        /// constraint failed: inventory_not_negative"), or the
+        /// framework's own reason. Cut to its buffer.
+        raw_error_buf: [raw_error_max]u8 = undefined,
+        raw_error_len: u16 = 0,
+        /// A handler's write that failed, as its failure record and the
+        /// server's log say it (`write_failure`): the reason above,
+        /// which write it was, and its SQL. Set by `WriteView.execute_raw`.
+        write_failure_buf: [proto.failure_text_max]u8 = undefined,
+        write_failure_len: u16 = 0,
+        /// A write that failed ended the transaction itself: its conflict
+        /// clause was ROLLBACK (`UPDATE OR ROLLBACK`, or `ON CONFLICT
+        /// ROLLBACK` in the schema), and SQLite rolled back every write
+        /// before it. `rollback` then has nothing left to roll back.
+        raw_rolled_back: bool = false,
 
         /// Test only: the next `commit` is where the process dies. The
         /// transaction is rolled back, as SQLite does for one that was
@@ -1043,6 +1062,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         }
 
         pub fn begin(self: *Storage) void {
+            // Pair: `rollback` clears it, and only a write in a
+            // transaction sets it.
+            assert(!self.raw_rolled_back);
             self.writes_outside_transaction_mark();
             exec(self.db, "BEGIN;");
         }
@@ -1399,8 +1421,16 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// Nothing of the transaction is in the database: no table it
         /// wrote is marked.
         pub fn rollback(self: *Storage) void {
-            assert(self.in_transaction());
-            exec(self.db, "ROLLBACK;");
+            if (self.raw_rolled_back) {
+                // A failed write's ROLLBACK conflict clause ended the
+                // transaction already: a ROLLBACK now would fail, as
+                // there is none to end. Nothing of it remains.
+                assert(!self.in_transaction());
+                self.raw_rolled_back = false;
+            } else {
+                assert(self.in_transaction());
+                exec(self.db, "ROLLBACK;");
+            }
             _ = self.tables_written_take();
         }
 
@@ -1777,21 +1807,88 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             params_buf: []const u8,
             params_count: u8,
         ) bool {
+            assert(!self.raw_rolled_back);
+            const in_transaction_before = self.in_transaction();
             var sets: TableSets = .{};
-            const real_stmt = self.prepare_raw(sql, &sets) orelse return false;
+            const real_stmt = self.prepare_raw(sql, &sets) orelse {
+                // SQL SQLite refuses has its message; text that holds
+                // no statement has none (`prepare_raw`).
+                const said = c.sqlite3_errcode(self.db) != c.SQLITE_OK;
+                return self.raw_failed(if (said)
+                    std.mem.sliceTo(c.sqlite3_errmsg(self.db), 0)
+                else
+                    "the SQL holds no statement");
+            };
             defer _ = c.sqlite3_finalize(real_stmt);
 
             // Belt-and-suspenders: scanner validates write-only at build time.
             if (c.sqlite3_stmt_readonly(real_stmt) != 0) {
                 log.mark.warn("execute_raw: statement is read-only", .{});
-                return false;
+                return self.raw_failed("the statement writes nothing");
             }
 
-            if (!bind_raw_params(real_stmt, params_buf, params_count)) return false;
+            if (!bind_raw_params(real_stmt, params_buf, params_count)) {
+                return self.raw_failed("its parameters do not fit its placeholders");
+            }
             self.run_begin(&sets);
             defer self.run_end();
 
-            return step_result(real_stmt) == .done;
+            switch (step_result(real_stmt)) {
+                .done => return true,
+                .row => return self.raw_failed("the statement returned rows"),
+                .busy, .err, .corruption => {
+                    // Read now: the message is the step's until the next
+                    // call on the connection.
+                    const message = std.mem.sliceTo(c.sqlite3_errmsg(self.db), 0);
+                    if (in_transaction_before and !self.in_transaction()) {
+                        self.raw_rolled_back = true;
+                    }
+                    return self.raw_failed(message);
+                },
+            }
+        }
+
+        /// The most bytes of SQLite's message kept for a write that
+        /// failed: a constraint's is its kind and name ("CHECK
+        /// constraint failed: " and the name, or the table and column
+        /// of a UNIQUE one), well under this. A longer one is cut.
+        const raw_error_max = 256;
+
+        /// Keep why `execute_raw` failed, for `WriteView` to say; false.
+        fn raw_failed(self: *Storage, reason: []const u8) bool {
+            assert(reason.len > 0);
+            const kept = reason[0..@min(reason.len, raw_error_max)];
+            stdx.copy_disjoint(.exact, u8, self.raw_error_buf[0..kept.len], kept);
+            self.raw_error_len = @intCast(kept.len);
+            return false;
+        }
+
+        /// The last handler write that failed, as `WriteView.execute_raw`
+        /// put it: what SQLite said, which write, and its SQL. At most
+        /// `protocol.failure_text_max` bytes, the failure text a record
+        /// keeps.
+        pub fn write_failure(self: *const Storage) []const u8 {
+            assert(self.write_failure_len > 0);
+            assert(self.write_failure_len <= proto.failure_text_max);
+            return self.write_failure_buf[0..self.write_failure_len];
+        }
+
+        /// Set `write_failure` for write `write_number` (from 1), whose
+        /// `execute_raw` just failed: the reason first, so that a cut
+        /// never loses it, then the write and its SQL. Its parameters
+        /// are left out: they are the request's data.
+        fn write_failure_set(self: *Storage, write_number: u32, sql: []const u8) void {
+            assert(write_number > 0);
+            assert(self.raw_error_len > 0);
+            var stream = std.io.fixedBufferStream(&self.write_failure_buf);
+            // A full buffer cuts the text: the rest is not written.
+            stream.writer().print("{s}, in write {d}: {s}", .{
+                self.raw_error_buf[0..self.raw_error_len],
+                write_number,
+                sql,
+            }) catch {};
+            self.write_failure_len = @intCast(stream.pos);
+            assert(self.write_failure_len > 0);
         }
 
         /// Prepare a runtime SQL statement. Returns null on failure:
@@ -3673,6 +3770,76 @@ fn test_storage(script: [*:0]const u8) !SqliteStorageType(null) {
     s.script_execute(script);
     s.changes_check();
     return s;
+}
+
+test "execute_raw: a refused write says what SQLite said, which write, and its SQL" {
+    var s = try test_storage(
+        \\CREATE TABLE stock (id INTEGER PRIMARY KEY,
+        \\    n INTEGER NOT NULL CONSTRAINT stock_not_negative CHECK (n >= 0));
+        \\INSERT INTO stock VALUES (1, 1);
+    );
+    defer s.deinit();
+
+    const WriteView = SqliteStorageType(null).WriteView;
+    const Stock = struct { n: i64 };
+    const stock_sql = "SELECT n FROM stock WHERE id = 1;";
+    const taken = "UPDATE stock SET n = n - 1 WHERE id = 1;";
+    const oversold = "UPDATE stock SET n = n - 5 WHERE id = 1;";
+
+    // The second write breaks the CHECK: the reason first, then which
+    // write and its SQL.
+    {
+        var view = WriteView.init(&s);
+        s.begin();
+        try std.testing.expect(view.execute_raw(taken, &.{}, 0));
+        try std.testing.expect(!view.execute_raw(oversold, &.{}, 0));
+        try std.testing.expectEqualStrings(
+            "CHECK constraint failed: stock_not_negative, in write 2: " ++ oversold,
+            s.write_failure(),
+        );
+        try std.testing.expect(s.in_transaction());
+        s.rollback();
+        try std.testing.expectEqual(@as(i64, 1), s.query(Stock, stock_sql, .{}).?.n);
+    }
+    // SQL SQLite cannot prepare says so too; text past the record's
+    // failure text is cut, never past it.
+    {
+        var view = WriteView.init(&s);
+        s.begin();
+        const unknown = "UPDATE stock SET missing = 1 WHERE id = 1 " ++ ("AND 1 = 1 " ** 200);
+        comptime assert(unknown.len <= proto.sql_max);
+        try std.testing.expect(!view.execute_raw(unknown, &.{}, 0));
+        const failure = s.write_failure();
+        try std.testing.expectEqual(@as(usize, proto.failure_text_max), failure.len);
+        try std.testing.expect(std.mem.startsWith(
+            u8,
+            failure,
+            "no such column: missing, in write 1: UPDATE stock SET missing = 1",
+        ));
+        s.rollback();
+    }
+    // A conflict clause of ROLLBACK ends the transaction in SQLite, with
+    // every write before it: the rollback that follows has none to end.
+    {
+        var view = WriteView.init(&s);
+        s.begin();
+        try std.testing.expect(view.execute_raw(taken, &.{}, 0));
+        const rolling_back = "UPDATE OR ROLLBACK stock SET n = n - 5 WHERE id = 1;";
+        try std.testing.expect(!view.execute_raw(rolling_back, &.{}, 0));
+        try std.testing.expect(!s.in_transaction());
+        try std.testing.expect(s.raw_rolled_back);
+        s.rollback();
+        try std.testing.expect(!s.raw_rolled_back);
+        try std.testing.expectEqual(@as(i64, 1), s.query(Stock, stock_sql, .{}).?.n);
+    }
+    // The next transaction runs as any other.
+    {
+        var view = WriteView.init(&s);
+        s.begin();
+        try std.testing.expect(view.execute_raw(taken, &.{}, 0));
+        s.commit();
+        try std.testing.expectEqual(@as(i64, 0), s.query(Stock, stock_sql, .{}).?.n);
+    }
 }
 
 test "tables: numbered by name as first seen, 63 names, then one bit shared" {

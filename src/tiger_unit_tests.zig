@@ -220,6 +220,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_fingerprint.zig",
     "src/project_tests_call_text.zig",
     "src/project_tests_failure_page.zig",
+    "src/project_tests_constraints.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

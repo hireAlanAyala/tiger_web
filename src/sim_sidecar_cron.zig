@@ -477,6 +477,52 @@ test "cron: a run whose write fails backs off, and a success resets it" {
     try std.testing.expectEqual(op_before, h.wal.?.op);
 }
 
+test "cron: a run whose write breaks a CHECK applies nothing, its record names the constraint" {
+    // The example's schema refuses stock below zero
+    // (`product_inventory_not_negative`). The run is rolled back whole,
+    // recorded as the application's failure with SQLite's message, and
+    // requests are served after it.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(8, true);
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.storage.execute(sidecar_harness.lamp_insert, .{}));
+    h.sidecar.cron_operation = purge;
+    h.sidecar.cron_write_sql = sidecar_harness.lamp_oversell;
+    const op_before = h.wal.?.op;
+
+    purge_due_within(&h, 1);
+    _ = try cron_run_next(&h, purge);
+    _ = try cron_run_ended(&h, purge_index);
+    try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
+
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+    const record = h.failure_newest().?;
+    try std.testing.expectEqual(@intFromEnum(failure_record.SlotKind.cron), record.slot_kind);
+    try std.testing.expectEqual(@intFromEnum(purge), record.operation);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Cause.write_failed), record.cause);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Kind.application), record.kind);
+    try std.testing.expectEqualStrings(
+        sidecar_harness.lamp_oversell_refused ++ ", in write 1: " ++ sidecar_harness.lamp_oversell,
+        record.text(),
+    );
+    // Nothing of the run: the lamp as it was, no log entry.
+    const lamp = sidecar_harness.lamp_read(&h);
+    try std.testing.expectEqual(@as(i64, 1), lamp.inventory);
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+
+    // A request is served, and its write committed.
+    h.sidecar.cron_write_sql = null;
+    h.sidecar.write_sql = sidecar_harness.lamp_version_bump;
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+    try std.testing.expectEqual(@as(i64, 2), sidecar_harness.lamp_read(&h).version);
+}
+
 test "cron: a run refused for room waits its interval, and is not counted a failure" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });

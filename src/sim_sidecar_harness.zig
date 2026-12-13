@@ -2398,6 +2398,23 @@ pub fn rows_count(h: *TestHarness) i64 {
         unreachable).n;
 }
 
+/// A product of one in stock, for the tests of the example's CHECK
+/// constraints (`examples/ecommerce-ts/schema.sql`): a write that sells
+/// more than it holds breaks `product_inventory_not_negative`.
+pub const lamp_insert = "INSERT INTO products (id, name, inventory) VALUES ('lamp', 'Lamp', 1);";
+/// A write the schema allows, made before the one it refuses.
+pub const lamp_version_bump = "UPDATE products SET version = version + 1 WHERE id = 'lamp';";
+pub const lamp_oversell = "UPDATE products SET inventory = inventory - 5 WHERE id = 'lamp';";
+/// SQLite's message for it, as a failure's record keeps it.
+pub const lamp_oversell_refused = "CHECK constraint failed: product_inventory_not_negative";
+
+pub const Lamp = struct { inventory: i64, version: i64 };
+
+pub fn lamp_read(h: *TestHarness) Lamp {
+    const sql = "SELECT inventory, version FROM products WHERE id = 'lamp';";
+    return h.storage.query(Lamp, sql, .{}) orelse unreachable;
+}
+
 /// `count` inserts of `login_codes`, row `index` with a code of
 /// `code_len(index)` bytes.
 pub fn answer_with_inserts(count: u8, code_lens: []const usize) !Answer {

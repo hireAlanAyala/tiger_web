@@ -4,8 +4,8 @@ import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleCont
 // match POST /products/:id/transfer-inventory/:sub_id
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
-  const quantity = Number(parsed.quantity ?? 0);
-  if (quantity <= 0) return null;
+  const quantity = parsed.quantity;
+  if (!Number.isSafeInteger(quantity) || quantity <= 0) return null;
   return {
     id: req.params.id,
     body: { target_id: req.params.sub_id, quantity },
@@ -27,14 +27,22 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (!source || !target) return "not_found";
   if (!source.active || !target.active) return "not_found";
   const qty = ctx.body.quantity as number;
+  // What a user can cause is answered here, from the row prefetched:
+  // the source has too little.
   if (source.inventory < qty) return "insufficient_inventory";
+  // The writes are relative: each says what changes, not the value
+  // computed from the row read. The row is current (one mutation runs
+  // at a time), so both give the same result here; written so, the
+  // write stays right if this handler's check is ever wrong, and the
+  // schema's `product_inventory_not_negative` refuses a source taken
+  // below zero, rolling the whole transfer back.
   db.execute(
-    "UPDATE products SET inventory = ?2, version = ?3 WHERE id = ?1",
-    ctx.id, source.inventory - qty, source.version + 1,
+    "UPDATE products SET inventory = inventory - ?2, version = version + 1 WHERE id = ?1",
+    ctx.id, qty,
   );
   db.execute(
-    "UPDATE products SET inventory = ?2, version = ?3 WHERE id = ?1",
-    ctx.body.target_id, target.inventory + qty, target.version + 1,
+    "UPDATE products SET inventory = inventory + ?2, version = version + 1 WHERE id = ?1",
+    ctx.body.target_id, qty,
   );
   return "ok";
 }

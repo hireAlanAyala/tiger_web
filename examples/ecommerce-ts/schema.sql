@@ -1,14 +1,31 @@
+-- The shop's rules about one row, and what must happen once, are stated
+-- here: SQLite refuses a write that breaks one, and the request it
+-- belongs to is rolled back whole and recorded with the constraint's
+-- name (docs/guide/where-a-rule-goes.md). Each handler still checks its
+-- rows and answers its own status for what a user can cause; these are
+-- the backstop for a handler that is wrong.
+--
+-- A database made from an earlier schema.sql is brought up to this one
+-- by migrations/2026-12-13-constraints.sql.
+
 CREATE TABLE products (
     id BLOB(16) PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
-    price_cents INTEGER NOT NULL DEFAULT 0,
-    inventory INTEGER NOT NULL DEFAULT 0,
-    version INTEGER NOT NULL DEFAULT 1,
-    active INTEGER NOT NULL DEFAULT 1,
-    weight_grams INTEGER NOT NULL DEFAULT 0,
+    price_cents INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT product_price_not_negative CHECK (price_cents >= 0),
+    inventory INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT product_inventory_not_negative CHECK (inventory >= 0),
+    version INTEGER NOT NULL DEFAULT 1
+        CONSTRAINT product_version_positive CHECK (version >= 1),
+    active INTEGER NOT NULL DEFAULT 1
+        CONSTRAINT product_active_boolean CHECK (active IN (0, 1)),
+    weight_grams INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT product_weight_not_negative CHECK (weight_grams >= 0),
     -- Written by the process_image worker's handler.
-    image_status TEXT NOT NULL DEFAULT '',
+    image_status TEXT NOT NULL DEFAULT ''
+        CONSTRAINT product_image_status_known
+        CHECK (image_status IN ('', 'processing', 'ready', 'failed')),
     thumbnail_url TEXT NOT NULL DEFAULT '',
     image_url TEXT NOT NULL DEFAULT ''
 );
@@ -17,40 +34,61 @@ CREATE TABLE collections (
     id BLOB(16) PRIMARY KEY,
     name TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1
+        CONSTRAINT collection_active_boolean CHECK (active IN (0, 1))
 );
 
 CREATE TABLE collection_members (
     collection_id BLOB(16) NOT NULL,
     product_id BLOB(16) NOT NULL,
-    removed INTEGER NOT NULL DEFAULT 0,
+    removed INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT member_removed_boolean CHECK (removed IN (0, 1)),
     PRIMARY KEY (collection_id, product_id)
 );
 
 CREATE TABLE orders (
     id BLOB(16) PRIMARY KEY,
-    total_cents INTEGER NOT NULL,
-    items_len INTEGER NOT NULL,
-    status INTEGER NOT NULL DEFAULT 1,
+    total_cents INTEGER NOT NULL
+        CONSTRAINT order_total_not_negative CHECK (total_cents >= 0),
+    items_len INTEGER NOT NULL
+        CONSTRAINT order_has_items CHECK (items_len >= 1),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CONSTRAINT order_status_known
+        CHECK (status IN ('pending', 'confirmed', 'failed', 'cancelled')),
     timeout_at INTEGER NOT NULL DEFAULT 0,
     payment_ref TEXT NOT NULL DEFAULT '',
     -- Written by the charge_payment and send_order_email workers' handlers.
-    payment_status TEXT NOT NULL DEFAULT '',
+    payment_status TEXT NOT NULL DEFAULT ''
+        CONSTRAINT order_payment_status_known
+        CHECK (payment_status IN ('', 'charging', 'paid', 'unknown')),
+    -- The provider's charge: an order is paid by one charge, and one
+    -- charge pays one order (the partial index below).
     charge_id TEXT NOT NULL DEFAULT '',
-    email_status TEXT NOT NULL DEFAULT '',
+    email_status TEXT NOT NULL DEFAULT ''
+        CONSTRAINT order_email_status_known CHECK (email_status IN ('', 'sent', 'failed')),
     -- Whose order it is: the browser that placed it, and the user
     -- signed in there, if any (create_order.ts). Only they see it.
     visitor TEXT NOT NULL DEFAULT '',
-    user_id TEXT
+    user_id TEXT,
+    -- A paid order names its charge.
+    CONSTRAINT order_paid_has_charge CHECK (payment_status != 'paid' OR charge_id != '')
 );
+
+-- One charge is recorded on one order at most: a charge recorded on a
+-- second order is refused.
+CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '';
 
 CREATE TABLE order_items (
     order_id BLOB(16) NOT NULL,
     product_id BLOB(16) NOT NULL,
     name TEXT NOT NULL,
-    quantity INTEGER NOT NULL,
-    price_cents INTEGER NOT NULL,
+    quantity INTEGER NOT NULL
+        CONSTRAINT item_quantity_positive CHECK (quantity >= 1),
+    price_cents INTEGER NOT NULL
+        CONSTRAINT item_price_not_negative CHECK (price_cents >= 0),
     line_total_cents INTEGER NOT NULL,
-    PRIMARY KEY (order_id, product_id)
+    -- One line per product of an order: the primary key.
+    PRIMARY KEY (order_id, product_id),
+    CONSTRAINT item_line_total CHECK (line_total_cents = quantity * price_cents)
 );
 
 CREATE TABLE login_codes (
@@ -59,6 +97,7 @@ CREATE TABLE login_codes (
     expires_at INTEGER NOT NULL
 );
 
+-- One account per email: UNIQUE.
 CREATE TABLE users (
     user_id BLOB(16) PRIMARY KEY,
     email TEXT NOT NULL UNIQUE

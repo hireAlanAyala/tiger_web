@@ -46,7 +46,10 @@ answered that CALL (`handlers_fingerprint`, below; format version 3),
 and how long the CALL took (`call_ticks` and `call_tick_ms`, below;
 format version 4). A
 worker's run or completion adds its dispatch (log entry and index) and
-attempt. The sidecar's failure text follows, at most 1,024 bytes. Two
+attempt. The failure text follows, at most 1,024 bytes: the sidecar's
+(what a handler threw), or, for `write_failed`, the database's
+(`Storage.write_failure`: SQLite's message, which write, its SQL, never
+its parameters; added 2026-12-13, `decision-application-rules.md`). Two
 checksums: one of the header (which covers the second), one of the
 frames.
 
@@ -186,7 +189,7 @@ gives up names a cause; `kind_of` maps each to its kind.
 |---|---|---|
 | `sidecar_failed` | application | the sidecar answered with the failure flag (a handler threw) |
 | `query_failed` | application | a prefetch query failed |
-| `write_failed` | application | a handler's write failed; rolled back |
+| `write_failed` | application | a handler's write failed (a constraint, SQL SQLite cannot run); rolled back; its text names the constraint |
 | `worker_failed` | application | a worker's run threw |
 | `answer_over_limit` | limit | an answer over a server limit a correct sidecar can reach |
 | `handle_refused` | limit | a Zig handle's writes or dispatches over a limit |

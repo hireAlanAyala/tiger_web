@@ -581,8 +581,9 @@ largest.
 - [ ] A write that must change exactly one row
   (`db.execute(...).expectRows(1)`, checked by the server, the
   transaction refused otherwise). Opt-in. For guarded status changes.
-- [ ] Lean on SQLite's own `CHECK` and `UNIQUE` in a project's schema,
+- [x] Lean on SQLite's own `CHECK` and `UNIQUE` in a project's schema,
   and make a refused constraint say which one in the failure record.
+  Done 2026-12-13: `docs/internal/decision-application-rules.md`.
 
 ### The two that change what a developer writes: second round
 
@@ -653,8 +654,8 @@ What became of each: "Where each suggestion stands", above.
 - **Write ownership (`// writes:`)**: after the MVP, as the owner
   placed it. It prevents none of the eleven. When built, the columns
   come from SQLite's authorizer at prepare, not from text. Declared
-  status transitions: refused by both; a trigger is the database's
-  tool.
+  status transitions: refused by both. Triggers are left out as
+  hidden control flow (`docs/internal/decision-application-rules.md`).
 - **Row ownership as a declared rule**: deferred by both. A required
   `visitor` or `user` parameter proves a parameter is bound, not that
   the query is restricted, and organisations, staff and public pages
@@ -663,6 +664,17 @@ What became of each: "Where each suggestion stands", above.
   ban on two writes to one row, a warning on live pages whose query
   ignores who asks (public live pages are legitimate), generated types
   that fall back to `any`, and simulation described as proof.
+
+## Application rules: explored, 2026-12-13
+
+How an application's own business rules are kept (constraints,
+assertions, an after-write check, commit-time invariants, invariants
+only in a simulator, triggers, write primitives, a developer's model,
+the application simulator), what each buys and costs, the verdict, and
+what would reopen each: `docs/internal/decision-application-rules.md`.
+In short: rules go in the data and a violation is refused as an
+ordinary result; nothing new is built until a real application shows
+the need. Phase 4 above (the simulator) stays as planned, not begun.
 
 ## The owner's calls
 

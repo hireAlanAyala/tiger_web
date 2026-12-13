@@ -58,7 +58,8 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         const PipelineSlot = Server.PipelineSlot;
 
         /// Why a slot is given up on: the cause, and the sidecar's own
-        /// text when it answered with the failure flag.
+        /// text when it answered with the failure flag, or the
+        /// database's when it refused a handler's write.
         pub const Failure = struct {
             cause: failure_record.Cause,
             text: []const u8 = "",
@@ -181,9 +182,18 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             // Pair: `unmapped` is the one outcome with no cause.
             assert((outcome == .unmapped) == (failure_maybe == null));
             const failure = failure_maybe orelse return;
-            if (failure.text.len > 0) assert(failure.cause == .sidecar_failed);
+            // The text is the sidecar's (what a handler threw) or the
+            // database's (why it refused a write: `Storage.write_failure`).
+            if (failure.text.len > 0) {
+                assert(failure.cause == .sidecar_failed or failure.cause == .write_failed);
+            }
+            if (failure.cause == .write_failed) assert(failure.text.len > 0);
             assert(failure.text.len <= protocol.failure_text_max);
-            const operation = operation_of(slot, failure.text);
+            // Only a sidecar's text names an operation (`operation_of`).
+            const operation = operation_of(
+                slot,
+                if (failure.cause == .sidecar_failed) failure.text else "",
+            );
             log.mark.warn("ref={x:0>32}: given up: {s} .{s} at {s}: {s} ({s}), {s}", .{
                 slot.reference,
                 @tagName(slot.kind),

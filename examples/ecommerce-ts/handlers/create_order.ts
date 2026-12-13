@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
-import { worker } from "tigerweb-node";
+import { assert, worker } from "tigerweb-node";
 
 // The most products one order holds. A handle makes at most 21 writes,
 // and an order makes two per product (its inventory, its line) and one
@@ -68,8 +68,16 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   // round-trips ids as 32-char hex strings. Phase 1 of the multi-language
   // sidecar plan adds a UUID type tag that formalises this — until then,
   // we rely on the implicit text round-trip.
+  // What this handler relies on in the rows it was given: `route` made
+  // one line per product, and a product's id is its key, so the query
+  // returns at most one row for each. Only a bug breaks this (in the
+  // query, the route, or the schema): it is asserted, and a failure
+  // throws, applying nothing. A user's mistake is answered with a
+  // status below, never with an assertion.
+  assert(products.length <= items.length, "at most one row per product asked for");
   const productById = new Map<string, any>();
   for (const p of products) productById.set(p.id, p);
+  assert(productById.size === products.length, "no product's row twice");
 
   // Validate: all items map to an active product with sufficient inventory.
   let total = 0;
@@ -80,12 +88,15 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     total += product.price_cents * item.quantity;
   }
 
-  // Deduct inventory.
+  // Take the stock, relative to what the product holds: the check above
+  // answers a user who asks for too much; the schema's
+  // `product_inventory_not_negative` refuses an order that would take
+  // stock below zero if that check were ever wrong, and nothing of the
+  // order is saved.
   for (const item of items) {
-    const product = productById.get(item.product_id)!;
     db.execute(
-      "UPDATE products SET inventory = ?2, version = ?3 WHERE id = ?1",
-      item.product_id, product.inventory - item.quantity, product.version + 1,
+      "UPDATE products SET inventory = inventory - ?2, version = version + 1 WHERE id = ?1",
+      item.product_id, item.quantity,
     );
   }
 

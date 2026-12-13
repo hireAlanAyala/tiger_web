@@ -9,13 +9,20 @@ export function route(req: RouteRequest): RouteResult | null {
   // The client names it: 32 lowercase hex digits (create_order.ts).
   const id = String(parsed.id || "");
   if (!/^[0-9a-f]{32}$/.test(id)) return null;
+  // A price and a stock are whole numbers, never below zero: one that is
+  // not is not a product, and is refused here. The schema refuses them
+  // too (`product_price_not_negative`), as the backstop.
+  const price_cents = parsed.price_cents ?? 0;
+  const inventory = parsed.inventory ?? 0;
+  if (!Number.isSafeInteger(price_cents) || price_cents < 0) return null;
+  if (!Number.isSafeInteger(inventory) || inventory < 0) return null;
   return {
     id,
     body: {
       id, name,
       description: String(parsed.description || ""),
-      price_cents: Number(parsed.price_cents ?? 0),
-      inventory: Number(parsed.inventory ?? 0),
+      price_cents,
+      inventory,
     },
   };
 }

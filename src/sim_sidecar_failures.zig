@@ -256,6 +256,8 @@ test "failures: a write that fails is recorded with the CALL the sidecar was sen
         .cause = .write_failed,
         .outcome = .failed,
         .stage = .execute_writes,
+        // What SQLite said, which write, and its SQL.
+        .text = "UNIQUE constraint failed: login_codes.email, in write 1: " ++ row,
     });
     try std.testing.expect(header.call_len > 0);
     try expect_frames(&h, &header);
@@ -394,6 +396,164 @@ test "failures: every failure takes a reference of its own" {
     try std.testing.expect(references[0] != references[2]);
     for (references) |reference| try std.testing.expect(h.failure_find(reference) != null);
     try std.testing.expectEqual(@as(u64, 3), h.failures.?.written);
+}
+
+// =====================================================================
+// A write the schema refuses: the example's CHECK constraints
+// (`examples/ecommerce-ts/schema.sql`). The whole operation is rolled
+// back, its record names the constraint, and the server serves on.
+// =====================================================================
+
+const lamp_insert = sidecar_harness.lamp_insert;
+const lamp_version_bump = sidecar_harness.lamp_version_bump;
+const lamp_oversell = sidecar_harness.lamp_oversell;
+const lamp_read = sidecar_harness.lamp_read;
+const CookieIdentity = @import("framework/auth.zig").CookieIdentity;
+
+/// The lamp as it was made: nothing of a refused operation remains.
+fn expect_lamp_untouched(h: *TestHarness) !void {
+    const lamp = lamp_read(h);
+    try std.testing.expectEqual(@as(i64, 1), lamp.inventory);
+    try std.testing.expectEqual(@as(i64, 1), lamp.version);
+}
+
+/// The server still serves: a mutation that writes is answered and
+/// committed.
+fn expect_serving(h: *TestHarness) !void {
+    const version_before = lamp_read(h).version;
+    h.sidecar.write_sql = lamp_version_bump;
+    h.sidecar.write_sql_second = null;
+    h.sidecar.dispatch_worker_name = null;
+    h.sidecar.session = .none;
+    h.prepare_next_request();
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+    try std.testing.expectEqual(version_before + 1, lamp_read(h).version);
+    try std.testing.expect(h.server.sidecar_any_ready());
+}
+
+test "failures: a request whose write breaks a CHECK: nothing applied, the constraint named" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(slot_count, true);
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.storage.execute(lamp_insert, .{}));
+    // A write the schema allows, then one it refuses, with a worker
+    // dispatched and a sign-in: none of it may remain.
+    h.sidecar.write_sql = lamp_version_bump;
+    h.sidecar.write_sql_second = lamp_oversell;
+    h.sidecar.dispatch_worker_name = sidecar_harness.worker_name;
+    h.sidecar.session = .{ .sign_in = 0x00112233445566778899aabbccddeeff };
+    const wal_op_before = h.wal.?.op;
+
+    const mark = marks.check("given up:");
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    var line_buffer: [1024]u8 = undefined;
+    const line = line_copy(mark, &line_buffer);
+    try mark.expect_hit();
+    // The browser is told nothing was applied, with the reference.
+    try response.expect_failure(.failed);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "<div>sim</div>") == null);
+    // No session was set: the sign-in was rolled back with the rest.
+    try std.testing.expectEqual(@as(?CookieIdentity, null), try response.cookie());
+
+    // The record: the application's, naming the constraint and the write.
+    comptime assert(failure_record.kind_of(.write_failed) == .application);
+    _ = try expect_recorded(&h, try page_reference(response), line, .{
+        .operation = .create_product,
+        .cause = .write_failed,
+        .outcome = .failed,
+        .stage = .execute_writes,
+        .text = sidecar_harness.lamp_oversell_refused ++ ", in write 2: " ++ lamp_oversell,
+    });
+
+    // Nothing applied: the first write, the log entry, the dispatch.
+    try expect_lamp_untouched(&h);
+    try std.testing.expectEqual(wal_op_before, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
+
+    try expect_serving(&h);
+    try std.testing.expectEqual(wal_op_before + 1, h.wal.?.op);
+}
+
+test "failures: a write whose conflict clause is ROLLBACK ends the transaction; nothing remains" {
+    // `UPDATE OR ROLLBACK` (or `ON CONFLICT ROLLBACK` in a schema): SQLite
+    // rolls the transaction back itself when the constraint fails. The
+    // server's own rollback then has none to end, and must not try.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(slot_count, true);
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.storage.execute(lamp_insert, .{}));
+    const oversell_rolling_back =
+        "UPDATE OR ROLLBACK products SET inventory = inventory - 5 WHERE id = 'lamp';";
+    h.sidecar.write_sql = lamp_version_bump;
+    h.sidecar.write_sql_second = oversell_rolling_back;
+    const wal_op_before = h.wal.?.op;
+
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_failure(.failed);
+    const header = h.failure_newest().?;
+    try std.testing.expectEqual(@intFromEnum(failure_record.Cause.write_failed), header.cause);
+    try std.testing.expectEqualStrings(
+        sidecar_harness.lamp_oversell_refused ++ ", in write 2: " ++ oversell_rolling_back,
+        header.text(),
+    );
+    try expect_lamp_untouched(&h);
+    try std.testing.expectEqual(wal_op_before, h.wal.?.op);
+    try std.testing.expect(!h.storage.in_transaction());
+
+    try expect_serving(&h);
+}
+
+test "failures: a completion whose write breaks a CHECK: nothing applied, the constraint named" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(slot_count, true);
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.storage.execute(lamp_insert, .{}));
+    const dispatch_op = try h.dispatch_worker() - 1;
+    const wal_op_before = h.wal.?.op;
+    h.sidecar.write_sql = lamp_version_bump;
+    h.sidecar.write_sql_second = lamp_oversell;
+
+    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+    const header = h.failure_newest().?;
+    const slot_kind: u8 = @intFromEnum(failure_record.SlotKind.worker_completion);
+    try std.testing.expectEqual(slot_kind, header.slot_kind);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Cause.write_failed), header.cause);
+    try std.testing.expectEqual(@intFromEnum(failure_record.Kind.application), header.kind);
+    try std.testing.expectEqual(dispatch_op, header.dispatch_op);
+    try std.testing.expectEqualStrings(
+        sidecar_harness.lamp_oversell_refused ++ ", in write 2: " ++ lamp_oversell,
+        header.text(),
+    );
+    // Nothing of the completion: its writes rolled back. The log holds
+    // only the dispatch's end, as dead, so it is not delivered again.
+    try expect_lamp_untouched(&h);
+    try std.testing.expectEqual(wal_op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+
+    try expect_serving(&h);
 }
 
 // =====================================================================

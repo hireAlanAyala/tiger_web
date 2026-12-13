@@ -21,7 +21,9 @@ export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db:
   // Stands in for the payment provider.
   const charge = await (async () => {
     await new Promise(resolve => setTimeout(resolve, 10));
-    return { id: `ch_${ctx.id.slice(0, 12)}`, status: "succeeded" };
+    // One charge per order: its id is the order's whole id, so no two
+    // orders are given the same one (schema.sql, `order_charge_once`).
+    return { id: `ch_${ctx.id}`, status: "succeeded" };
   })();
 
   return { charge_id: charge.id };

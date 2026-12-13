@@ -684,14 +684,16 @@ const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
 const item_id = "0123456789abcdef0123456789abcdef";
 const item_name = "project-test-item";
 
-// The handlers' fingerprint in records and replay, a CALL as text, and
-// the failure page in development: each in a file of its own, as this
-// one is near the size past which a file is split. Each shares this
-// file's helpers, so each is in this binary, not one of its own.
+// The handlers' fingerprint in records and replay, a CALL as text, the
+// failure page in development, and a write the schema refuses: each in
+// a file of its own, as this one is near the size past which a file is
+// split. Each shares this file's helpers, so each is in this binary,
+// not one of its own.
 comptime {
     _ = @import("project_tests_fingerprint.zig");
     _ = @import("project_tests_call_text.zig");
     _ = @import("project_tests_failure_page.zig");
+    _ = @import("project_tests_constraints.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -2172,7 +2174,7 @@ test "example shop: workers charge an order, send its email and make a product's
         .GET,
         order_path,
         cookie,
-        "payment: paid (ch_" ++ order_id[0..12] ++ ")",
+        "payment: paid (ch_" ++ order_id ++ ")",
     );
 
     // Another browser can neither complete nor cancel the order: to
@@ -2567,7 +2569,7 @@ test "example shop: an open order page is sent again when its order is written" 
         cookie,
     );
     try ordered.response.expect_ok();
-    const paid = "payment: paid (ch_" ++ order_id[0..12] ++ ")";
+    const paid = "payment: paid (ch_" ++ order_id ++ ")";
     for (0..3) |_| {
         const event = try page.page_next();
         if (std.mem.indexOf(u8, event, paid) != null) break;
@@ -3456,7 +3458,7 @@ pub fn project_scaffold(shell: *Shell) ![]const u8 {
 /// A scaffolded project whose handlers and schema are the example
 /// shop's (examples/ecommerce-ts), in place of the scaffold's own. The
 /// SDK it runs on is the one the CLI under test installs.
-fn project_scaffold_example(shell: *Shell) ![]const u8 {
+pub fn project_scaffold_example(shell: *Shell) ![]const u8 {
     const example = "examples/ecommerce-ts";
     const project = try project_scaffold(shell);
     errdefer std.fs.cwd().deleteTree(project) catch {};
