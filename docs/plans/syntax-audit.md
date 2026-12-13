@@ -478,7 +478,20 @@ based on the data." So the operation is chosen by the worker's code as
 it runs, not fixed by a declaration; the chat's `// outcome .name`
 gives that up.
 
-The session's reading of how the two fit, not ruled on: the worker
+**The owner, 2026-12-13, of the shape that follows: "Ok I like this."**
+Of the gap itself: "this seems like a major problem and a miss. If we
+do anything we should fix this next. But not yet."
+
+```ts
+// [worker] .charge_payment
+export async function charge_payment(ctx) {
+  const charge = await provider.charge(ctx.id, ctx.data.amount);
+  if (charge.status === "succeeded") operation.payment_charged(ctx.id, { charge_id: charge.id });
+  else operation.payment_declined(ctx.id, { reason: charge.reason });
+}
+```
+
+How the two fit: the worker
 writes the call (the owner's syntax) and the server treats it as it
 treats `worker.name(id, body)` and `db.execute` in a handle today, a
 record of what was asked, taken when the function ends and submitted

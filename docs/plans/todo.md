@@ -36,6 +36,19 @@ before anyone outside is handed the framework.
   primitive every language needs (`multi-language-adapters.md`): the
   Zig side already binds by the scanner's table.
 
+**A worker's result does not run an ordinary operation.** Owner,
+2026-12-13: "a major problem and a miss. If we do anything we should
+fix this next. But not yet." Today a worker owns a `[handle]` of its
+own name that is given the outcome and cannot prefetch. The shape the
+owner approved: a worker is one function, and it names the ordinary
+operation that takes its result (`operation.payment_charged(id,
+data)`), chosen by its code; the call is a record the server takes when
+the worker ends and submits once, as a handle's `worker.name(...)` is
+today. Open, the owner's to rule: what is submitted for a worker that
+threw, timed out or lost its process. It reverses parts of
+`decision-worker-api.md`. Detail and what was recovered of the original
+design: `syntax-audit.md`, piece 3, "Workers and crons".
+
 ## The plans
 
 1. **Simulation testing** — Phase 1 DONE, Phase 2-3 pending
