@@ -25,6 +25,7 @@ application.
 5. Statuses: plain strings, and the render that must cover each.
    **Reviewed 2026-12-13.**
 6. Render: a string, `esc` and the helpers, Datastar pages.
+   **Reviewed 2026-12-13.**
 7. Identity and sessions: visitor, user, sign in, sign out, revoke.
 8. Time and randomness: `now`, `random.id`, `.int`, `.bytes`.
 9. Assertions and helpers: `assert`, `unreachable`, `price`, `shortId`.
@@ -857,3 +858,76 @@ wire as its name, not a number.
   design, though no render is given it.
 - The guide does not say what a status is not (an HTTP status, a
   rollback as things stand).
+
+## 6. Render
+
+As written today:
+
+```ts
+// [render] .get_product
+export function render(ctx: RenderContext): string {
+  switch (ctx.status) {
+    case "ok": {
+      const p = ctx.prefetched.product;
+      return `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}</div>`;
+    }
+    case "not_found":
+      return '<div class="error">Product not found</div>';
+  }
+  throw new Error("unreachable: " + ctx.status);
+}
+```
+
+A render returns the page as a string, from the status, the prefetched
+rows and the operation's data; synchronous and deterministic. Escaping
+is by hand (`esc`), and nothing checks it. The framework does not look
+at the string: a navigation is sent it as the document, a Datastar
+request the same string as one event. No layouts, components, headers
+or redirects. In the TypeScript path handle and render run in one call
+to the sidecar, before the writes are applied, so a render's rows are
+those read before the writes (the session told the chat "after the
+commit", which is true only of the Zig path).
+
+### The owner's verdict, 2026-12-13
+
+- **Escaping belongs to the language adapter.** The owner: "Should we
+  let the language adapter handle the escaping so all languages can
+  handle their own string interop automatically?" Yes. The framework's
+  rule, the same in every language: what a render interpolates into
+  its page is escaped unless the developer marked it as trusted
+  markup. How that is met is the adapter's, in its language's own
+  string handling, and the aim is that it happens without the
+  developer writing it. For TypeScript the roads are: the build
+  refusing a `${...}` in a render that is not `esc(...)`, a known
+  helper or `raw(...)` (a check, possible with what exists); the build
+  inserting the escape itself (automatic; needs the source rewriting
+  the owner expects, piece 10's decision 3); a tagged template
+  (automatic at run time, but a fragment inside a fragment would be
+  escaped twice without a wrapper type, and the Html type is parked).
+  Which of these the TypeScript adapter takes is not chosen.
+- **No second read phase for render.** The chat proposed declared
+  reads after the commit (`// [render_reads]`). The owner: "I don't
+  think we need a secondary read phase. This is about as close to the
+  commit as you can get."
+- **Storage is not to be polished.** The owner: "Data storage needs to
+  be swapped out for our own custom client engine, so let's not focus
+  on this." So what a render may read, and that the Zig render reads
+  after the commit where the TypeScript one cannot, is left as it is
+  until then.
+- The render stays a plain function that returns a string (the chat
+  and the session agreed; the owner changed nothing in it).
+
+Not ruled on: **one document for a navigation and a Datastar
+request** (the chat: write one document with stable element ids, the
+framework delivers it either way, a render never branches on the
+transport). How a Datastar request that is not a live page is answered
+today was not checked by the session.
+
+### Owed
+
+- Nothing enforces escaping today.
+- The closing `throw` after the `switch` is written by hand; removing
+  it is for the source rewriting, later.
+- The guide says a render "runs after the commit"; for the TypeScript
+  path it runs before the writes are applied and its page is sent
+  after.
