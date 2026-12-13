@@ -356,6 +356,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     .dispatch_op = dispatch_id.op,
                     .dispatch_index = dispatch_id.index,
                     .attempt = pending.runs,
+                    // Cut off now, as the server learns its process ended.
+                    .call_ticks = server.tick_count -% entry.dispatched_tick,
                 }, .worker_process_ended, "");
                 if (pending.runs < constants.worker_runs_max) {
                     log.mark.warn("ref={x:0>32}: worker op={d} index={d}: its sidecar process " ++
@@ -572,6 +574,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 .dispatch_op = entry.dispatch_op,
                 .dispatch_index = entry.dispatch_index,
                 .attempt = runs,
+                // To its answer, not to now: the completion it is
+                // reported with may have waited for a slot.
+                .call_ticks = entry.answered_tick -% entry.dispatched_tick,
             }, cause, text);
         }
 
@@ -719,6 +724,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     .dispatch_op = entry.dispatch_op,
                     .dispatch_index = entry.dispatch_index,
                     .attempt = pending.runs,
+                    .call_ticks = server.tick_count -% entry.dispatched_tick,
                 }, .worker_deadline, "");
                 log.mark.warn("ref={x:0>32}: worker missed its deadline: .{s} ran past its " ++
                     "timeout of {d} s (dispatch op={d} index={d}). Its completion handler " ++

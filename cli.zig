@@ -644,6 +644,10 @@ const ServerChild = struct {
             // (`failure_record.slots_development`).
             "--failures-calls",
             std.fmt.comptimePrint("--failures={d}", .{failure_record.slots_development}),
+            // A failure's page shows its record: what the handler threw
+            // and the commands to read and replay it. Only here: a
+            // server started any other way says only the reference.
+            "--failures-on-page",
         };
         server.child = std.process.Child.init(&argv, gpa);
         server.child.stdin_behavior = .Ignore;

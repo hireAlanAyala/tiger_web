@@ -453,6 +453,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// keeps one: set after `init` by whoever opened it, as
         /// `wire_sidecar` is called after it (main.zig, `--failures`).
         failures: ?*FailureWriter = null,
+        /// Failure pages show their record (`--failures-on-page`).
+        failure_development: ?*failure_page.Development = null,
         /// Since the log stopped taking writes (`Wal.disabled`): the
         /// dispatches made, which exist in memory only, and the
         /// dispatches of before that ended, which the log still holds
@@ -1595,7 +1597,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn poll_shm(server: *Server) void {
             if (!server.sidecar_bus_wired) return;
             server.shm_bus.poll_responses();
-            server.worker_dispatch.poll_completions(server.state_machine.storage);
+            const storage = server.state_machine.storage;
+            server.worker_dispatch.poll_completions(storage, server.tick_count);
         }
 
         /// Shared memory frame callback — slot-based RESULT routing.
@@ -1637,6 +1640,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 );
                 return;
             };
+            Failures.call_answered(server, slot);
 
             switch (result.flag) {
                 .success => server.shm_on_success(slot, result.data),
@@ -4611,7 +4615,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // now, before the close lets another channel take a
                     // render of it (`Streams.render_time_limit`).
                     if (slot.stream) |stream| server.stream_time_limit(stream);
-                    slot.time_limit_passed = true;
+                    Failures.time_limit_pass(server, slot);
                     server.terminate_sidecar_connection(server.channel_index(slot.channel.?));
                     return;
                 }
@@ -4689,14 +4693,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: a stream's request is never given the failure page
             // (`request_failure_respond`).
             assert(server.live.place_of(server.connections, conn) == .none);
-            comptime assert(failure_page.response_size_max <= http.send_buf_max);
+            comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
             const identity = conn.identity.?;
             const cookie_header = http_response.format_cookie_header(
                 &identity,
                 session,
                 server.state_machine.secret_key,
             );
-            const len = failure_page.write(
+            const len = Failures.page_write(
+                server,
                 &conn.send_buf,
                 outcome,
                 conn.is_datastar_request,

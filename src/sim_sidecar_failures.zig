@@ -2,7 +2,10 @@
 //! reference on its failure page; the line the server logs for it, and
 //! the record it keeps (`framework/failure_record.zig`, held in memory
 //! here), carry the same reference. A request that succeeds is not
-//! recorded.
+//! recorded. Every record says how long its CALL took, in ticks; and
+//! with failure pages showing their record (`--failures-on-page`), the
+//! page shows it, while a page without is the production page, byte for
+//! byte.
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -11,6 +14,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const marks = @import("framework/marks.zig");
 const failure_record = @import("framework/failure_record.zig");
+const failure_page = @import("framework/failure_page.zig");
 const checksum = @import("framework/checksum.zig").checksum;
 const TestHarness = sidecar_harness.TestHarness;
 const Answer = sidecar_harness.Answer;
@@ -277,12 +281,21 @@ test "failures: a sidecar that does not answer in time" {
     const response = h.wait_response() orelse return error.TestUnexpectedResult;
     try response.expect_failure(.nothing_applied);
 
-    _ = try expect_recorded(&h, try page_reference(response), line_kept, .{
+    const header = try expect_recorded(&h, try page_reference(response), line_kept, .{
         .operation = .create_product,
         .cause = .time_limit,
         .outcome = .nothing_applied,
         .stage = .handle_pending,
     });
+    // The CALL took the time limit, to the tick: the close that gave
+    // it up came after it.
+    try std.testing.expectEqual(
+        @as(?failure_record.Duration, .{
+            .ticks = constants.sidecar_response_timeout_ticks,
+            .tick_ms = constants.tick_ms,
+        }),
+        header.duration(),
+    );
 }
 
 test "failures: a sidecar that dies mid-request" {
@@ -461,6 +474,16 @@ fn worker_run_fault(fault: RunFault) !void {
         .queries_too_many => .worker_queries_too_many,
         .deadline => .worker_deadline,
     }, if (fault == .threw) "card declined" else "", dispatch_op, 1);
+    // Timed from its CALL: a deadline to its timeout exactly, an answer
+    // to when it arrived, within the timeout.
+    const duration = h.failure_newest().?.duration().?;
+    try std.testing.expectEqual(constants.tick_ms, duration.tick_ms);
+    const timeout_ticks = App.worker_timeout_ticks(worker_operation);
+    if (fault == .deadline) {
+        try std.testing.expectEqual(timeout_ticks, duration.ticks);
+    } else {
+        try std.testing.expect(duration.ticks < timeout_ticks);
+    }
 }
 
 test "failures: a worker's run that did not return is recorded once, under its own reference" {
@@ -529,4 +552,188 @@ test "failures: a completion that does not commit is recorded with its dispatch"
     try std.testing.expectEqual(@as(u32, 1), header.attempt);
     // Inputs kept: the completion's CALL.
     try std.testing.expectEqual(h.sidecar.call_last_len, header.call_len);
+}
+
+// =====================================================================
+// How long a CALL took, and the development page.
+// =====================================================================
+
+test "failures: a CALL answered after N ticks records N, failure or call record" {
+    for ([_]u32{ 0, 1, 7, 120 }) |ticks| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record_calls(slot_count);
+
+        h.connect_sidecar();
+        h.connect_http();
+        for ([_]bool{ true, false }) |fails| {
+            h.sidecar.handle_fails = fails;
+            h.inject_post();
+            h.run_server_until(TestHarness.handler_pending);
+            // The server ticks on, the sidecar does not: then it answers,
+            // and the server takes the answer without a tick.
+            for (0..ticks) |_| h.tick_server();
+            h.sidecar.tick();
+            h.server.poll();
+            const response = h.wait_response() orelse return error.TestUnexpectedResult;
+            const header = h.failure_newest().?;
+            if (fails) {
+                try response.expect_failure(.failed);
+                try std.testing.expectEqual(try page_reference(response), header.reference);
+            } else {
+                try response.expect_ok();
+                try std.testing.expect(header.answered());
+            }
+            try std.testing.expectEqual(
+                @as(?failure_record.Duration, .{ .ticks = ticks, .tick_ms = constants.tick_ms }),
+                header.duration(),
+            );
+            h.connect_http();
+        }
+    }
+}
+
+/// A handler's error text that tries to leave its place on the page:
+/// HTML, quotes, and a Datastar event's end followed by an event of its
+/// own.
+const hostile_text = "[handle] .create_product: </pre></section></div>" ++
+    "<script>alert('x')</script>\"&\n\nevent: datastar-patch-elements\n" ++
+    "data: selector body\ndata: mode inner\r\ndata: elements <p>owned</p>\n\n";
+
+const hostile_escaped = "[handle] .create_product: &lt;/pre&gt;&lt;/section&gt;&lt;/div&gt;" ++
+    "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&quot;&amp;&#10;&#10;event: " ++
+    "datastar-patch-elements&#10;data: selector body&#10;data: mode inner&#13;&#10;" ++
+    "data: elements &lt;p&gt;owned&lt;/p&gt;&#10;&#10;";
+
+fn expect_contains(body: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, body, part) == null) {
+        std.debug.print("not found: {s}\nin: {s}\n", .{ part, body });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "failures: the development page shows the record, both forms, its error text escaped" {
+    for ([_]bool{ false, true }) |is_datastar_request| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record(slot_count, true);
+        h.failures_on_page("my shop/tiger_web.db");
+
+        h.connect_sidecar();
+        h.connect_http();
+        h.sidecar.handle_fails = true;
+        h.sidecar.fail_text = hostile_text;
+        if (is_datastar_request) h.inject_post_datastar() else h.inject_post();
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        if (is_datastar_request) {
+            try response.expect_failure_datastar(.failed);
+        } else {
+            try response.expect_failure(.failed);
+        }
+        const reference = try page_reference(response);
+        const header = h.failure_find(reference).?.header;
+        try std.testing.expectEqualStrings(hostile_text, header.text());
+
+        var hex_buffer: [32]u8 = undefined;
+        const hex = std.fmt.bufPrint(&hex_buffer, "{x:0>32}", .{reference}) catch unreachable;
+        var duration_buffer: [failure_record.Duration.text_max]u8 = undefined;
+        var duration_stream = std.io.fixedBufferStream(&duration_buffer);
+        try header.duration().?.write(duration_stream.writer());
+        var line_buffer: [256]u8 = undefined;
+        const body = response.body;
+        try expect_contains(body, "operation  .create_product&#10;stage      handle_pending" ++
+            "&#10;cause      sidecar_failed (application)&#10;applied    nothing&#10;");
+        try expect_contains(body, try std.fmt.bufPrint(&line_buffer, "call took  {s}&#10;", .{
+            duration_stream.getWritten(),
+        }));
+        try expect_contains(body, "error      " ++ hostile_escaped ++ "</pre>");
+        try expect_contains(body, try std.fmt.bufPrint(
+            &line_buffer,
+            "tiger-web failures &#39;my shop/tiger_web.db&#39; {s}</pre>",
+            .{hex},
+        ));
+        try expect_contains(body, try std.fmt.bufPrint(
+            &line_buffer,
+            "tiger-web replay &#39;my shop/tiger_web.db&#39; {s}</pre>",
+            .{hex},
+        ));
+        // Nothing of the text is markup, or a line of the event stream.
+        try std.testing.expect(std.mem.indexOf(u8, body, "<script") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "<p>owned") == null);
+        if (is_datastar_request) {
+            const event_head = "event: datastar-patch-elements\n";
+            try std.testing.expect(std.mem.startsWith(u8, body, event_head));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, body, "\nevent:"));
+            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "\ndata:"));
+            try std.testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
+            try std.testing.expect(std.mem.endsWith(u8, body, "</section></div>\n\n"));
+        } else {
+            try std.testing.expect(std.mem.endsWith(u8, body, "</section></body>\n</html>\n"));
+        }
+    }
+}
+
+test "failures: the development page of a request with no slot says it has no record" {
+    for ([_]bool{ false, true }) |is_datastar_request| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record(slot_count, true);
+        h.failures_on_page("tiger_web.db");
+
+        // No sidecar: answered at once, with no slot.
+        h.connect_http();
+        if (is_datastar_request) h.inject_post_datastar() else h.inject_post();
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        const outcome: ?failure_page.Outcome = .nothing_applied;
+        try std.testing.expectEqual(outcome, response.failure());
+        try std.testing.expectEqual(@as(?u128, null), response.reference());
+        try expect_contains(response.body, "No record: this request was answered before it " ++
+            "held a slot");
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "tiger-web failures") == null);
+        try std.testing.expectEqual(@as(u64, 0), h.failures.?.written);
+    }
+}
+
+test "failures: without --failures-on-page the page is the production page, byte for byte" {
+    const Case = struct { datastar: bool, sidecar: bool };
+    const cases = [_]Case{
+        .{ .datastar = false, .sidecar = true },
+        .{ .datastar = true, .sidecar = true },
+        .{ .datastar = false, .sidecar = false },
+        .{ .datastar = true, .sidecar = false },
+    };
+    for (cases) |case| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        // Every input kept, and every call: still nothing on the page.
+        try h.failures_record_calls(slot_count);
+
+        if (case.sidecar) h.connect_sidecar();
+        h.connect_http();
+        h.sidecar.handle_fails = true;
+        h.sidecar.fail_text = hostile_text;
+        if (case.datastar) h.inject_post_datastar() else h.inject_post();
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        const outcome: failure_page.Outcome = if (case.sidecar) .failed else .nothing_applied;
+        try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), response.failure());
+
+        var expected: [failure_page.response_size_max]u8 = undefined;
+        const reference = response.reference();
+        const len = failure_page.write(&expected, outcome, case.datastar, null, reference);
+        const head_end = std.mem.indexOf(u8, expected[0..len], "\r\n\r\n").? + 4;
+        const expected_body = expected[head_end..len];
+        try std.testing.expectEqualStrings(expected_body, response.body);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "boom") == null);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "create_product") == null);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "tiger-web failures") == null);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "data-tiger-web-record") == null);
+    }
 }

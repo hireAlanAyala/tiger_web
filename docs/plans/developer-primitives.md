@@ -26,7 +26,9 @@ tools are meant to be used, and they shape the replay command:
 
 - "In dev mode record inputs and outputs and show them to the user for
   them to debug easily." Recorded since `--failures-calls`; shown by
-  the `failures` command, not yet on the page.
+  the `failures` command, and on the failure page under `dev`
+  (`--failures-on-page`: the record, what the handler threw, and the
+  commands that read and replay it).
 - "Use a sandbox to verify purity of functions." The sidecar withholds
   the clock, randomness, the outside and timers while a phase runs
   (`decision-handler-determinism.md`); replay's comparison checks the
@@ -45,10 +47,13 @@ tools are meant to be used, and they shape the replay command:
   out of sync with the wal", and "capture prefetch returned data". A
   record holds the rows its queries returned, so replay never reads
   the database.
+- "Use the tick to track: failures, time the function took": every
+  record says how long its CALL took, in ticks, from the CALL sent to
+  its answer or the server giving up. Counts of failures per operation
+  are still deferred.
 - Not met: "ensure http requests are logged ... to satisfy e2e
   debugging including the http layer" (a record holds the CALL, not the
-  request's bytes), and "use the tick to track: failures, time the
-  function took" (a record has no duration; counts are deferred).
+  request's bytes).
 - For the simulator, later: "Seed: you can replay all messages in the
   seed. Message id: stop at a specific message", and recorded worker
   answers played back in simulation ("90% there with 10% effort").
@@ -173,8 +178,13 @@ reproduces. Neither replaces the other.
   record should also name the dispatch (its log entry and index) and
   how many times the worker was started.
 - [x] The teapot page shows the reference (668f863).
-- [ ] In `tiger-web dev` the page shows the record (still 200, framed
-  for Datastar when the request is).
+- [x] In `tiger-web dev` the page shows the record (still 200, framed
+  for Datastar when the request is): `--failures-on-page`, which `dev`
+  passes and nothing implies; production pages unchanged byte for byte
+  (`decision-failure-record.md`, "The record on the page, in
+  development").
+- [x] Every record says how long its CALL took, in the server's ticks
+  (`decision-failure-record.md`, "How long a CALL took").
 - [x] A two-trip failure names its operation (668f863).
 - [ ] Log lines carry timestamps.
 - [ ] Sidecar requests are counted per operation and outcome.
@@ -291,9 +301,9 @@ failure and debugging time."
   log lines, every kind of operation's record, the inspection command;
   `docs/internal/decision-failure-record.md`): the reference in the
   CALL frame and the sidecar's own lines; timestamps on log lines;
-  per-operation counts; every call recorded in development; the record
-  on the page in development; then replay, as the sidecar's own
-  dispatch fed a stored frame.
+  per-operation counts. Since built: every call recorded in
+  development, replay, the record on the page in development, and a
+  duration in every record.
 
 What replay will and will not be, to be said in the guide as plainly:
 it reproduces route, prefetch, handle and render when they depend only

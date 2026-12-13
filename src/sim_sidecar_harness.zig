@@ -28,6 +28,7 @@ const wal_framework = @import("framework/wal.zig");
 const EntryHeader = wal_framework.EntryHeader;
 const revocations = @import("framework/revocations.zig");
 const failure_record = @import("framework/failure_record.zig");
+const failure_page = @import("framework/failure_page.zig");
 const call_text = @import("call_text.zig");
 const CallText = call_text.CallTextType(call_text.ProjectType(App));
 const checksum = @import("framework/checksum.zig").checksum;
@@ -1259,6 +1260,8 @@ pub const TestHarness = struct {
     /// (`failures_record`): no file is made.
     failures: ?failure_record.Writer,
     failures_memory: ?[]u8,
+    /// Failure pages that show their record (`failures_on_page`).
+    failure_development: failure_page.Development,
 
     const killed_max = 8;
 
@@ -1439,6 +1442,14 @@ pub const TestHarness = struct {
         h.failures_memory = memory;
         h.failures = failure_record.Writer.init_memory(memory, options);
         h.server.failures = &h.failures.?;
+    }
+
+    /// Failure pages show their record, as with `--failures-on-page`
+    /// (`tiger-web dev`); the commands name `db_path`.
+    pub fn failures_on_page(h: *TestHarness, db_path: []const u8) void {
+        assert(h.server.failure_development == null);
+        h.failure_development = failure_page.Development.init(db_path);
+        h.server.failure_development = &h.failure_development;
     }
 
     /// The record of `reference` in the failure record, or null.

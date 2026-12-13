@@ -27,12 +27,24 @@
 //! cron's run's, a stream's re-render's. A CALL whose operation fails
 //! is in that failure's record and in no other. A worker's run is not:
 //! it is never replayed.
+//!
+//! Every record says how long its CALL took (`failure_record.Duration`),
+//! in ticks: from the tick its CALL was sent in (`pending_since`, kept
+//! for the response timeout already) to the tick its answer arrived in
+//! (`call_answered`), or the tick the server gave up on it.
+//!
+//! With failure pages showing their record (`--failures-on-page`,
+//! `tiger-web dev`), the record of a failed request is kept for its page
+//! (`failure_page.Development`), which the server writes right after
+//! (`page_write`).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const marks = @import("marks.zig");
 const failure_record = @import("failure_record.zig");
 const protocol = @import("protocol.zig");
+const constants = @import("constants.zig");
+const failure_page = @import("failure_page.zig");
 const handler_random = @import("handler_random.zig");
 const server_file = @import("server.zig");
 // The server's scope: these lines are the server's, wherever they are.
@@ -61,6 +73,17 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             assert(std.enums.values(failure_record.Stage).len ==
                 std.enums.values(CommitStage).len - 1);
             assert(@sizeOf(App.Operation) <= @sizeOf(protocol.OperationValue));
+            // The development page shows an operation's and a stage's
+            // name whole.
+            for (std.meta.fieldNames(App.Operation)) |name| {
+                assert(name.len <= failure_page.name_max);
+            }
+            for (std.meta.fieldNames(CommitStage)) |name| {
+                assert(name.len <= failure_page.name_max);
+            }
+            // A record states a tick's length in a u16.
+            assert(constants.tick_ms > 0);
+            assert(constants.tick_ms <= std.math.maxInt(u16));
         }
 
         /// The most CALLs one operation sends: two round trips, or one
@@ -159,6 +182,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             assert((outcome == .unmapped) == (failure_maybe == null));
             const failure = failure_maybe orelse return;
             if (failure.text.len > 0) assert(failure.cause == .sidecar_failed);
+            assert(failure.text.len <= protocol.failure_text_max);
             const operation = operation_of(slot, failure.text);
             log.mark.warn("ref={x:0>32}: given up: {s} .{s} at {s}: {s} ({s}), {s}", .{
                 slot.reference,
@@ -171,7 +195,54 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             });
             if (!record_wanted(slot, outcome)) return;
             const record = record_build(server, slot, operation, outcome, failure);
-            record_write(server, &record);
+            const written = record_write(server, &record);
+            // Only a request's client is given a page.
+            if (slot.kind != .request) return;
+            const development = server.failure_development orelse return;
+            development.shown_set(.{
+                .reference = record.reference,
+                .operation = @tagName(operation),
+                .stage = @tagName(slot.stage),
+                .cause = failure.cause,
+                .applied_op = record.applied_op,
+                .call_duration = record.call_duration,
+                .text = failure.text,
+                .written = written,
+                .frames_kept = written != null and server.failures.?.inputs and
+                    record.call.len > 0,
+            });
+        }
+
+        /// Write the failure page into `buffer` (`failure_page.zig`):
+        /// the production page, or, with failure pages showing their
+        /// record (`--failures-on-page`), the page with the record under
+        /// its message, kept by `slot_failed` just before (`cancel_slot`
+        /// records, then answers). `reference` null is a request
+        /// answered before it held a slot.
+        pub fn page_write(
+            server: *const Server,
+            buffer: []u8,
+            outcome: failure_page.Outcome,
+            is_datastar_request: bool,
+            set_cookie: ?[]const u8,
+            reference: ?u128,
+        ) u32 {
+            const development = server.failure_development orelse
+                return failure_page.write(
+                    buffer,
+                    outcome,
+                    is_datastar_request,
+                    set_cookie,
+                    reference,
+                );
+            return failure_page.write_development(
+                buffer,
+                outcome,
+                is_datastar_request,
+                set_cookie,
+                reference,
+                development,
+            );
         }
 
         /// A CALL was sent for the slot: its number in the operation,
@@ -183,8 +254,59 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             assert(slot.call_number < calls_max);
             // Pair: a route trip is only ever an operation's first CALL.
             if (stage == .route_prefetch_pending) assert(slot.call_number == 0);
+            // Pair: a CALL before it was answered (`call_answered`), or
+            // none before.
+            if (slot.call_number == 0) assert(slot.sidecar.call_ticks == null);
             slot.call_number += 1;
             slot.call_stage = stage;
+            slot.sidecar.call_ticks = null;
+        }
+
+        /// The slot's CALL was answered: its RESULT arrived
+        /// (`shm_on_frame`), whatever it says. How long the CALL took is
+        /// the ticks since it was sent. An answer that comes after the
+        /// time limit cut the CALL off (its connection being closed for
+        /// it) keeps the limit's.
+        pub fn call_answered(server: *const Server, slot: *PipelineSlot) void {
+            assert(slot.stage == .handle_pending or slot.stage == .route_prefetch_pending);
+            assert(slot.call_number >= 1);
+            if (slot.sidecar.call_ticks != null) {
+                assert(slot.time_limit_passed);
+                return;
+            }
+            slot.sidecar.call_ticks = server.tick_count -% slot.pending_since;
+        }
+
+        /// The time limit has passed for the slot's CALL
+        /// (`timeout_sidecar_response`): its sidecar's connection is
+        /// closed for it, and the close gives the slot up. The CALL took
+        /// the limit, whenever the close comes.
+        pub fn time_limit_pass(server: *const Server, slot: *PipelineSlot) void {
+            assert(slot.stage == .handle_pending or slot.stage == .route_prefetch_pending);
+            assert(!slot.time_limit_passed);
+            assert(slot.sidecar.call_ticks == null);
+            slot.time_limit_passed = true;
+            slot.sidecar.call_ticks = server.tick_count -% slot.pending_since;
+            assert(slot.sidecar.call_ticks.? >= constants.sidecar_response_timeout_ticks);
+        }
+
+        /// How long the slot's last CALL took, or null when it sent none:
+        /// to its answer (`call_answered`), or, unanswered, to now, as
+        /// the server gives it up.
+        fn call_duration(
+            server: *const Server,
+            slot: *const PipelineSlot,
+        ) ?failure_record.Duration {
+            if (slot.call_number == 0) {
+                assert(slot.sidecar.call_ticks == null);
+                return null;
+            }
+            const ticks = slot.sidecar.call_ticks orelse ticks: {
+                // Pair: a CALL that was not answered still waits for it.
+                assert(slot.stage == .handle_pending or slot.stage == .route_prefetch_pending);
+                break :ticks server.tick_count -% slot.pending_since;
+            };
+            return .{ .ticks = ticks, .tick_ms = constants.tick_ms };
         }
 
         /// The server is done with the slot's CALL, and nothing failed
@@ -224,7 +346,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                     }
                 }
             }
-            record_write(server, &record);
+            _ = record_write(server, &record);
         }
 
         /// A slot let go because its client went (`on_connection_close`):
@@ -256,6 +378,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .outcome = .answered,
                 .call_number = slot.call_number,
                 .handlers_fingerprint = slot.channel.?.handlers_fingerprint,
+                .call_duration = call_duration(server, slot),
                 .call = frames.call,
                 .answer = frames.answer,
             };
@@ -278,13 +401,19 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             };
         }
 
-        fn record_write(server: *Server, record: *const failure_record.Record) void {
-            const writer = server.failures orelse return;
-            switch (writer.write(record)) {
+        /// What became of the record, or null when the server keeps none.
+        fn record_write(
+            server: *Server,
+            record: *const failure_record.Record,
+        ) ?failure_record.Written {
+            const writer = server.failures orelse return null;
+            const written = writer.write(record);
+            switch (written) {
                 .written => server.tracer.count(.failure_records_written, 1),
                 .dropped => server.tracer.count(.failure_records_dropped, 1),
                 .unwritten => server.tracer.count(.failure_records_unwritten, 1),
             }
+            return written;
         }
 
         /// Whether a slot given up on is recorded. A request's always,
@@ -321,7 +450,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 @tagName(cause),
                 @tagName(failure_record.kind_of(cause)),
             });
-            record_write(server, &.{
+            _ = record_write(server, &.{
                 .reference = slot.reference,
                 .time_ms = slot.now_ms,
                 .slot_kind = .cron,
@@ -347,7 +476,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             assert(run.attempt >= 1);
             assert(text.len <= protocol.failure_text_max);
             if (text.len > 0) assert(cause == .worker_failed);
-            record_write(server, &.{
+            // Pair: the run's deadline is its timeout, checked each tick.
+            if (cause == .worker_deadline) assert(run.call_ticks > 0);
+            _ = record_write(server, &.{
                 .reference = run.reference,
                 .time_ms = server.state_machine.now_ms,
                 .slot_kind = .worker_run,
@@ -358,6 +489,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .dispatch_op = run.dispatch_op,
                 .dispatch_index = run.dispatch_index,
                 .attempt = run.attempt,
+                .call_duration = .{ .ticks = run.call_ticks, .tick_ms = constants.tick_ms },
                 .failure_text = text,
             });
         }
@@ -369,6 +501,10 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             dispatch_op: u64,
             dispatch_index: u8,
             attempt: u32,
+            /// From its CALL being sent (`Entry.dispatched_tick`) to its
+            /// answer arriving (`Entry.answered_tick`), or to the server
+            /// ending it: its deadline, or its process's end.
+            call_ticks: u32,
         };
 
         fn record_build(
@@ -416,6 +552,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 // The frames are its last CALL's, when it sent one, and
                 // the code that answered it is the channel's.
                 record.call_number = slot.call_number;
+                record.call_duration = call_duration(server, slot);
                 if (slot.call_number > 0) {
                     record.handlers_fingerprint = slot.channel.?.handlers_fingerprint;
                 }

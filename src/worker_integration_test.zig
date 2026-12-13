@@ -159,7 +159,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     );
 
     // Poll for completions.
-    worker_dispatch.poll_completions(&DummyStorage{});
+    worker_dispatch.poll_completions(&DummyStorage{}, 0);
     try testing.expectEqual(
         WorkerDispatch.Entry.State.completed,
         worker_dispatch.entries[slot].state,

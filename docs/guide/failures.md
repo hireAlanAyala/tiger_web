@@ -5,6 +5,11 @@ says only what is known: that nothing was changed, that it failed, or
 that it was saved and cannot be shown. It never shows why. The why is
 kept for you, under a reference the page shows.
 
+Under `tiger-web dev` the page shows you the why as well: what your
+handler threw, and the two commands that read and replay it (below,
+"In development, the page shows the record"). A server you deploy
+never does.
+
 ## The reference
 
 Every failure page ends with a line like this:
@@ -16,6 +21,61 @@ Reference: 3f9a0c51d27e4b8890a1c6d2e5f70b13
 It is 32 hex digits, random, and different for every request. It tells
 nothing about your application to whoever reads it, so a user can send
 it to you, and you look it up.
+
+## In development, the page shows the record
+
+Under `tiger-web dev`, the failure page shows the failure's record
+under its message. A handler that throws gives a page like this:
+
+```
+This could not be done
+
+Nothing was changed. Trying again will not help.
+
+Reference: 3f9a0c51d27e4b8890a1c6d2e5f70b13
+
+For the developer. This server was started with --failures-on-page
+(tiger-web dev starts it so): its failure pages show their record.
+Without it, a page ends above.
+
+operation  .create_order
+stage      handle_pending
+cause      sidecar_failed (application)
+applied    nothing
+call took  under 10 ms
+error      [handle] .create_order: card number missing
+
+Read it in full, then run it again, from the directory the server was
+started in:
+
+tiger-web failures tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13
+tiger-web replay tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13
+```
+
+Copy a command and run it in your project's directory: the first
+shows everything the record holds, the second runs your handlers again
+on the request (below, "Replay"). A page of a Datastar request shows
+the same in its notice at the top of the screen; a click in the record
+does not close the notice, so you can select the commands.
+
+What the page says beside the record:
+
+- A request that failed before it held a place in the server (no
+  sidecar was ready, or every place was busy) has no record and no
+  reference. The page says so.
+- A record that could not be kept says why: more than 8 failures in
+  one tick, a write that failed, or no room on the disk when the server
+  started.
+- A record replay cannot run says why: no request was sent to your
+  handlers, or its inputs were not kept.
+
+Your handler's error text is shown as text, whatever it holds: HTML in
+it is not markup, and a line break in it cannot end the Datastar event.
+
+Only a server started with `--failures-on-page` does this, and only
+`dev` passes it. A server you deploy with `tiger-web start` says only
+what is known and the reference: what your handler threw can hold
+anything your code put in it, and your users read that page.
 
 ## The server's log
 
@@ -55,7 +115,32 @@ tiger-web failures app.db
 
 Each line is the time (UTC), the reference, the cause's kind and cause,
 the operation, what kind of work it was (a request, a worker's run or
-completion, a cron, a live page's update) and what the user was told.
+completion, a cron, a live page's update), what the user was told, and
+how long its call to your handlers took:
+
+```
+2026-12-12T09:14:03.512Z  3f9a0c51d27e4b8890a1c6d2e5f70b13  application  sidecar_failed  .create_order(4)  request  failed  under 10 ms
+```
+
+### How long a call took
+
+Each record says how long the server waited for your handlers: from
+the moment it sent them the request to the moment their answer
+arrived, or the moment it gave up (5 seconds for a request, a worker's
+own timeout). It is counted in the server's ticks of 10 ms, so it reads
+`under 10 ms`, or `about 30 ms (3 ticks)`, each give or take a tick. A
+request your handlers never got (one that failed before it was sent)
+says `no call`. A worker's run is timed from its start to its answer,
+or to its deadline or its process's end.
+
+It is the time your sidecar process took to answer, as the server saw
+it: the trip through shared memory, the wait for the process to pick
+the request up, and your `route`, `prefetch`, `handle` and `render`,
+with whatever else that process was doing. It is not your handler's
+CPU time, and it is not the request's whole time in the server: the
+queries the server ran for it, its commit and any wait for its turn
+are outside it. A request of two trips has a record per trip, each
+with its own.
 
 Show a reference's records in full, by the reference or its first 8 or
 more digits:
@@ -64,7 +149,8 @@ more digits:
 tiger-web failures app.db 3f9a0c51
 ```
 
-You get every field the server knows, what your handler threw, and,
+You get every field the server knows (`call took` among them), what
+your handler threw, and,
 when the record kept them, the request your handler was given (its
 operation, id, time, visitor, user, body, and the rows of each query)
 and the size of what came back. The kept request holds the operation's
@@ -100,6 +186,7 @@ recorded.
 | `--failures=<N>` | Keep the newest N records, 256 by default, at most 16,384. `--failures=0` keeps no file |
 | `--failures-inputs` | Keep, with each failure, the request your handler was given and what it answered. Off by default in production: it puts your users' data (bodies, rows) in the file |
 | `--failures-calls` | Keep every request your handlers were given and what they answered, not only failures, in the same file. Implies `--failures-inputs`. For development: `dev` passes it |
+| `--failures-on-page` | Show each failure's record on its failure page, with what your handler threw and the commands to read and replay it. For development only: `dev` passes it, no other flag turns it on, and never start a server your users reach with it |
 
 The server reserves the file's whole size on the disk when it starts
 (132 MiB for 256 records), so a disk too full for it shows then, not
@@ -116,9 +203,10 @@ deleted. `tiger-web failures app.db.failures.aside-...` reads it.
 
 ## What `tiger-web dev` keeps
 
-`dev` passes `--failures-calls` and `--failures=4096`: on your machine,
-every request your handlers were given and what they answered is kept,
-whether it failed or not. A record that did not fail says `answered`
+`dev` passes `--failures-calls`, `--failures=4096` and
+`--failures-on-page`: on your machine, every request your handlers were
+given and what they answered is kept, whether it failed or not, and a
+failure's page shows its record. A record that did not fail says `answered`
 where a failure says what the user was told, and has no cause. Its
 file is beside the development database, `tiger_web.db.failures`.
 
@@ -226,8 +314,10 @@ process could not start or answer. A script or a test can rely on it.
 
 ### Debugging a failure, step by step
 
-1. The page shows a reference. Find it: `tiger-web failures tiger_web.db`
-   lists the failures, newest first.
+1. Under `dev` the page shows what your handler threw and the two
+   commands below, with the database and reference filled in. A page
+   from a server you deployed shows a reference: `tiger-web failures
+   tiger_web.db` lists the failures, newest first.
 2. Read it: `tiger-web failures tiger_web.db 3f9a0c51` shows what your
    handler was given and what it threw.
 3. Replay it: `tiger-web replay tiger_web.db 3f9a0c51`. It fails again,
@@ -299,7 +389,7 @@ A product sent with its closing brace missing fails. The page says
 tiger_web.db` lists it:
 
 ```
-2026-12-13T00:03:00.077Z  b629f5621b44fb61232b155b37d1a7ca  application  sidecar_failed  .create_product(1)  request  failed
+2026-12-13T00:03:00.077Z  b629f5621b44fb61232b155b37d1a7ca  application  sidecar_failed  .create_product(1)  request  failed  under 10 ms
 ```
 
 Write it as text:

@@ -66,7 +66,8 @@ fn records_find(source: Target, slot_count: u32, found: []Found) []Found {
 }
 
 /// Every failure, newest first, one line each: when, its reference, its
-/// kind and cause, the operation, and what its user was told. With
+/// kind and cause, the operation, what its user was told, and how long
+/// its CALL took (`call_duration_write`). With
 /// `calls`, the call records too, marked `call <n>` and the stage its
 /// CALL waited in where a failure has its kind and cause. Returns how
 /// many lines.
@@ -106,10 +107,12 @@ pub fn list(
             });
         }
         try operation_write(out, names, &header);
-        try out.print("  {s}  {s}\n", .{
+        try out.print("  {s}  {s}  ", .{
             enum_name(failure_record.SlotKind, header.slot_kind),
             enum_name(failure_record.Outcome, header.outcome),
         });
+        try call_duration_write(out, &header);
+        try out.writeAll("\n");
         listed += 1;
     }
     return listed;
@@ -315,6 +318,13 @@ fn reference_begins(reference: u128, prefix: []const u8) bool {
 /// (`SlotHeader.handlers_fingerprint`), short: its first 12 hex digits,
 /// 48 bits, enough to tell a few edits apart by eye; replay compares all
 /// 128. `unknown` for 0.
+/// How long a record's CALL took (`failure_record.Duration`), or that
+/// none was sent.
+pub fn call_duration_write(out: anytype, header: *const SlotHeader) !void {
+    const duration = header.duration() orelse return out.writeAll("no call");
+    try duration.write(out);
+}
+
 pub fn fingerprint_write(out: anytype, fingerprint: u128) !void {
     if (fingerprint == 0) return out.writeAll("unknown");
     try out.print("{x:0>12}", .{@as(u48, @intCast(fingerprint >> 80))});
@@ -338,6 +348,9 @@ pub fn show(
     try operation_write(out, names, header);
     try out.print("\nstage             {s}\n", .{stage_name(header.stage)});
     try out.print("call number       {d}\n", .{header.call_number});
+    try out.writeAll("call took         ");
+    try call_duration_write(out, header);
+    try out.writeAll("\n");
     try out.writeAll("handlers          ");
     try fingerprint_write(out, header.handlers_fingerprint);
     try out.writeAll("\n");
@@ -915,6 +928,14 @@ fn test_record(reference: u128, time_ms: i64) failure_record.Record {
     };
 }
 
+/// `test_record`, its CALL sent and answered after `ticks`.
+fn test_record_timed(reference: u128, time_ms: i64, ticks: u32) failure_record.Record {
+    var record = test_record(reference, time_ms);
+    record.call_number = 1;
+    record.call_duration = .{ .ticks = ticks, .tick_ms = 10 };
+    return record;
+}
+
 fn test_writer(memory: []u8) failure_record.Writer {
     return failure_record.Writer.init_memory(memory, .{
         .slot_count = 4,
@@ -956,7 +977,7 @@ test "failures command: the listing is newest first, one line each" {
         try testing.expect(std.mem.indexOf(u8, line, &hex) != null);
         try testing.expect(std.mem.startsWith(u8, line, "2025-12-12T07:29:47.12"));
         try testing.expect(std.mem.indexOf(u8, line, "application  sidecar_failed") != null);
-        try testing.expect(std.mem.indexOf(u8, line, ".create_thing(7)  request  failed") != null);
+        try expect_has(line, ".create_thing(7)  request  failed  no call");
     }
     try testing.expectEqualStrings("", lines.next().?);
     try testing.expect(std.mem.indexOf(u8, output.items, "aaaa") == null);
@@ -1053,7 +1074,8 @@ test "failures command: call records are listed with --calls, and shown by their
     route_trip.call_number = 1;
     route_trip.failure_text = "";
     route_trip.call = "route-call";
-    var handle_trip = test_record(reference, 1_765_524_587_000);
+    route_trip.call_duration = .{ .ticks = 0, .tick_ms = 10 };
+    var handle_trip = test_record_timed(reference, 1_765_524_587_000, 500);
     handle_trip.call_number = 2;
     handle_trip.call = "handle-call";
     _ = writer.write(&route_trip);
@@ -1084,8 +1106,9 @@ test "failures command: call records are listed with --calls, and shown by their
     ));
     try expect_has(
         output.items,
-        "call 1  route_prefetch_pending  .create_thing(7)  request  answered",
+        "call 1  route_prefetch_pending  .create_thing(7)  request  answered  under 10 ms\n",
     );
+    try expect_has(output.items, ".create_thing(7)  request  failed  about 5000 ms (500 ticks)\n");
 
     output.clearRetainingCapacity();
     try testing.expectEqual(@as(u32, 2), try show_reference(
@@ -1102,6 +1125,8 @@ test "failures command: call records are listed with --calls, and shown by their
     const handle_at = std.mem.indexOf(u8, output.items, "call number       2").?;
     try testing.expect(route_at < handle_at);
     try expect_has(output.items, "kind              none: a call answered, not a failure");
+    try expect_has(output.items, "call took         under 10 ms\n");
+    try expect_has(output.items, "call took         about 5000 ms (500 ticks)\n");
     try expect_has(output.items, "cause             sidecar_failed");
 
     var header: SlotHeader = undefined;

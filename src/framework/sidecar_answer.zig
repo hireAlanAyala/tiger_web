@@ -92,6 +92,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// after `worker_entry` is let go.
             worker_delivery: u8 = 0,
 
+            /// The ticks from the slot's last CALL being sent to its
+            /// answer arriving (`Failures.call_answered`), or to the
+            /// time limit cutting it off (`Failures.time_limit_pass`):
+            /// how long a record says the CALL took
+            /// (`failure_record.Duration`). Null while it waits, and
+            /// again when the next CALL is sent (`Failures.call_sent`).
+            call_ticks: ?u32 = null,
+
             /// A two-trip prefetch's declarations, as its route result
             /// carried them after the body: checked whole when the
             /// RESULT was read (`declarations_check`), kept here while

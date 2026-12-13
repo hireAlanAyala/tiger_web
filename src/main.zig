@@ -19,6 +19,7 @@ const TraceWriter = @import("framework/trace_writer.zig").TraceWriter;
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
 const failure_record = @import("framework/failure_record.zig");
+const failure_page = @import("framework/failure_page.zig");
 const protocol = @import("framework/protocol.zig");
 const call_text = @import("call_text.zig");
 /// A CALL as text for this build's operations (`failures --export=*.json`,
@@ -94,6 +95,7 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
         .failures = cli.failures,
         .failures_inputs = cli.failures_inputs,
         .failures_calls = cli.failures_calls,
+        .failures_on_page = cli.failures_on_page,
     }) catch |err| {
         log.err("server failed: {}", .{err});
         std.process.exit(1);
@@ -120,6 +122,9 @@ pub const ServerOptions = struct {
     /// The failure record keeps every CALL answered, with its answer,
     /// not only failures; its inputs too (`failure_record.Options.calls`).
     failures_calls: bool = false,
+    /// The failure page shows the failure's record
+    /// (`failure_page.write_development`): for development only.
+    failures_on_page: bool = false,
 };
 
 /// Run the server. Returns errors instead of calling process.exit.
@@ -194,6 +199,16 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     };
     defer if (failures) |*writer| writer.deinit();
 
+    // Failure pages that show their record: what a handler threw goes to
+    // the browser. Only when asked for by name; no other flag implies it
+    // (`docs/internal/decision-failure-record.md`).
+    var failure_development: failure_page.Development =
+        if (opts.failures_on_page) failure_page.Development.init(opts.db) else undefined;
+    if (opts.failures_on_page) {
+        log.info("failure pages show their record (--failures-on-page): for development; " ++
+            "a server that users reach must not be started with it", .{});
+    }
+
     var time_real = TimeOS{};
 
     var tracer = try Trace.Tracer.init(allocator, time_real.time(), .{
@@ -212,6 +227,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     );
     server.wire_connections();
     if (failures) |*writer| server.failures = writer;
+    if (opts.failures_on_page) server.failure_development = &failure_development;
 
     // Sidecar machinery is compiled in unconditionally, but pairing a
     // sidecar process is opt-in at runtime: only when the user passes
@@ -1036,6 +1052,16 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
             "keeps none", .{});
         return error.InvalidConfig;
     }
+    if (opts.failures_on_page and opts.failures == 0) {
+        log.err("--failures-on-page shows each failure's record, and --failures=0 " ++
+            "keeps none", .{});
+        return error.InvalidConfig;
+    }
+    if (opts.failures_on_page and opts.db.len > failure_page.db_path_max) {
+        log.err("--failures-on-page: the page's commands name the database, of at most " ++
+            "{d} bytes; --db has {d}", .{ failure_page.db_path_max, opts.db.len });
+        return error.InvalidConfig;
+    }
     if (opts.failures_calls and opts.failures == 0) {
         log.err("--failures-calls keeps every call in the failure record, and --failures=0 " ++
             "keeps none", .{});
@@ -1446,6 +1472,13 @@ pub const StartArgs = struct {
     /// `--failures-inputs`. `tiger-web dev` passes it, with
     /// `--failures=4096` (`failure_record.slots_development`).
     failures_calls: bool = false,
+    /// Each failure page shows the failure's record under its message:
+    /// the operation, stage, cause, what was applied, how long its CALL
+    /// took, what the handler threw, and the commands that read and
+    /// replay it. For development: `tiger-web dev` passes it, and no
+    /// other flag implies it. Without it the page says only what is
+    /// known and the reference (`docs/internal/decision-teapot.md`).
+    failures_on_page: bool = false,
     /// Extended args after `--` are the sidecar command argv.
     @"--": void,
 };

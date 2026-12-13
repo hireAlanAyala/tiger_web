@@ -1351,6 +1351,7 @@ test "replay: a file of one reference's records names it, and one of several is 
         .cause = .sidecar_failed,
         .outcome = .failed,
         .call_number = 1,
+        .call_duration = .{ .ticks = 0, .tick_ms = 10 },
     };
     _ = writer.write(&record);
     record.call_number = 2;

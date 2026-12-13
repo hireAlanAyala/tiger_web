@@ -684,13 +684,14 @@ const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
 const item_id = "0123456789abcdef0123456789abcdef";
 const item_name = "project-test-item";
 
-// The handlers' fingerprint in records and replay, and a CALL as text:
-// each in a file of its own, as this one is near the size past which a
-// file is split. It shares
-// this file's helpers, so each is in this binary, not one of its own.
+// The handlers' fingerprint in records and replay, a CALL as text, and
+// the failure page in development: each in a file of its own, as this
+// one is near the size past which a file is split. Each shares this
+// file's helpers, so each is in this binary, not one of its own.
 comptime {
     _ = @import("project_tests_fingerprint.zig");
     _ = @import("project_tests_call_text.zig");
+    _ = @import("project_tests_failure_page.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -816,7 +817,9 @@ test "scaffolded project: its own operations are executed and recorded" {
     // will not help. Why is in the server's log, with the function and
     // the operation that threw.
     try thrown.expect_failure(.failed);
-    try std.testing.expect(std.mem.indexOf(u8, thrown.body, "handle failed") == null);
+    // Under `dev` the page shows it too (`project_tests_failure_page.zig`);
+    // a production page never does (`sim_sidecar_failures.zig`).
+    try std.testing.expect(std.mem.indexOf(u8, thrown.body, "handle failed") != null);
     // The page gives the reference the line and the record carry.
     const thrown_reference = failure_page.reference_of(thrown.body) orelse
         return error.TestUnexpectedResult;
@@ -1042,7 +1045,9 @@ fn expect_call_recorded(shell: *Shell, project: []const u8, operation: u16) !voi
     const line = listing[line_start..line_end];
     try std.testing.expect(std.mem.indexOf(u8, line, "  call ") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, ".create_item") != null);
-    try std.testing.expect(std.mem.endsWith(u8, line, "  request  answered"));
+    // Then how long its CALL took: under a tick, or some ticks.
+    try std.testing.expect(std.mem.indexOf(u8, line, "  request  answered  ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, line, " ms") or std.mem.endsWith(u8, line, ")"));
     const shown = try shell.exec_stdout(
         "{cli} failures tiger_web.db {prefix}",
         .{ .cli = cli_exe, .prefix = reference_hex[0..12] },

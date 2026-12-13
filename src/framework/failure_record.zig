@@ -70,7 +70,9 @@ const ChecksumStream = checksum_module.ChecksumStream;
 /// records (`Outcome.answered`, cause 0) and the CALL's number in its
 /// operation (`SlotHeader.call_number`). Version 3: the fingerprint of
 /// the handlers that answered (`SlotHeader.handlers_fingerprint`).
-pub const format_version: u32 = 3;
+/// Version 4: how long the CALL took (`SlotHeader.call_ticks`,
+/// `SlotHeader.call_tick_ms`).
+pub const format_version: u32 = 4;
 
 /// "tigerfai" in ASCII, as a little-endian u64: what tells a failure
 /// file from anything else at the path.
@@ -349,7 +351,16 @@ pub const SlotHeader = extern struct {
     call_number: u8 = 0,
     /// The sidecar's text with the failure flag: why, in its words.
     failure_text: [protocol.failure_text_max]u8 = @splat(0),
-    padding: [2928]u8 = @splat(0),
+    /// How long the CALL took (`Duration`): the server's ticks from the
+    /// CALL being sent to its answer arriving, or to the server giving
+    /// up on it. `call_tick_ms` is the length of a tick in milliseconds
+    /// when the CALL was timed, so a reader needs no constant of the
+    /// server's; 0 when no CALL was timed (none was sent: a native
+    /// handler's, a cron's whose CALL never went out), and then
+    /// `call_ticks` is 0 too.
+    call_ticks: u32 = 0,
+    call_tick_ms: u16 = 0,
+    padding: [2922]u8 = @splat(0),
 
     comptime {
         assert(@sizeOf(SlotHeader) == header_size);
@@ -367,10 +378,65 @@ pub const SlotHeader = extern struct {
         return header.failure_text[0..header.failure_text_len];
     }
 
+    /// How long its CALL took, or null when none was timed.
+    pub fn duration(header: *const SlotHeader) ?Duration {
+        if (header.call_tick_ms == 0) return null;
+        return .{ .ticks = header.call_ticks, .tick_ms = header.call_tick_ms };
+    }
+
     /// A call record, not a failure's.
     pub fn answered(header: *const SlotHeader) bool {
         return header.outcome == @intFromEnum(Outcome.answered);
     }
+};
+
+/// How long an operation's CALL took, in the server's ticks: from the
+/// tick the CALL was sent in to the tick its answer arrived in, or the
+/// tick the server gave up on it (a time limit, a sidecar that closed).
+/// It is what the sidecar's process took to answer, as the server saw
+/// it: the trip through shared memory, the wait for the process to
+/// pick the CALL up, and the handlers' route, prefetch, handle and
+/// render (or a worker's whole run) with whatever else that process did
+/// meanwhile. It is not the handler's CPU time, and not the request's
+/// time in the server (its queries, its commit, a wait for the mutation
+/// turn or a slot are outside it).
+///
+/// Ticks, not the monotonic clock: the tick is the server's unit of
+/// time, the one its time limits count in, so a CALL cut off by the
+/// time limit records exactly that limit; it is the same in the
+/// simulator as in production, so a simulation's records are the same
+/// for its seed; and it costs no clock read, the tick that sent the
+/// CALL being kept already (`PipelineSlot.pending_since`). Its
+/// resolution is one tick (10 ms): an answer within the tick its CALL
+/// was sent in is 0 ticks, under 10 ms; N ticks is between N - 1 and
+/// N + 1 ticks of real time, as the CALL was sent and its answer taken
+/// somewhere within their ticks.
+pub const Duration = struct {
+    ticks: u32,
+    /// The length of a tick (`constants.tick_ms`).
+    tick_ms: u16,
+
+    /// Approximately, in milliseconds: ticks times their length.
+    pub fn ms(duration: Duration) u64 {
+        assert(duration.tick_ms > 0);
+        return @as(u64, duration.ticks) * duration.tick_ms;
+    }
+
+    /// As people read it: `under 10 ms` for no tick, `about 30 ms (3
+    /// ticks)` otherwise. At most `text_max` bytes.
+    pub fn write(duration: Duration, out: anytype) !void {
+        assert(duration.tick_ms > 0);
+        if (duration.ticks == 0) return out.print("under {d} ms", .{duration.tick_ms});
+        try out.print("about {d} ms ({d} tick{s})", .{
+            duration.ms(),
+            duration.ticks,
+            if (duration.ticks == 1) "" else "s",
+        });
+    }
+
+    /// `about ` and 15 digits of milliseconds (a u32 of ticks times a
+    /// u16), ` ms (`, 10 digits of ticks, ` ticks)`.
+    pub const text_max = "about ".len + 15 + " ms (".len + 10 + " ticks)".len;
 };
 
 /// One failure, or one CALL answered, as the server gives it.
@@ -389,6 +455,8 @@ pub const Record = struct {
     call_number: u8 = 0,
     /// `SlotHeader.handlers_fingerprint`: the channel's, 0 for none.
     handlers_fingerprint: u128 = 0,
+    /// `SlotHeader.call_ticks`: null when no CALL was sent.
+    call_duration: ?Duration = null,
     applied_op: u64 = 0,
     applied_checksum: u128 = 0,
     dispatch_op: u64 = 0,
@@ -612,6 +680,12 @@ pub const Writer = struct {
         if (record.slot_kind == .worker_run) assert(record.call_number == 0);
         // Pair: only a CALL a sidecar answered names the code that did.
         if (record.call_number == 0) assert(record.handlers_fingerprint == 0);
+        // Pair: a CALL sent is timed, and nothing else is: every CALL a
+        // slot sent (`call_number`), and a worker's run, whose CALL is
+        // in the workers' memory.
+        const timed = record.call_number > 0 or record.slot_kind == .worker_run;
+        assert((record.call_duration != null) == timed);
+        if (record.call_duration) |duration| assert(duration.tick_ms > 0);
         if (record.slot_kind == .worker_run) assert(record.dispatch_op > 0);
         if (record.dispatch_op == 0) assert(record.attempt == 0);
         assert(writer.tick_records <= failure_records_per_tick_max);
@@ -689,6 +763,8 @@ pub const Writer = struct {
             .cause = if (record.cause) |cause| @intFromEnum(cause) else 0,
             .outcome = @intFromEnum(record.outcome),
             .call_number = record.call_number,
+            .call_ticks = if (record.call_duration) |duration| duration.ticks else 0,
+            .call_tick_ms = if (record.call_duration) |duration| duration.tick_ms else 0,
         };
         stdx.copy_disjoint(
             .inexact,
@@ -970,6 +1046,8 @@ pub fn slot_header_read(
     if (header.failure_text_len > protocol.failure_text_max) return .torn;
     if (header.call_len > protocol.frame_max) return .torn;
     if (header.answer_len > protocol.frame_max) return .torn;
+    // Pair: an untimed CALL has no ticks (`header_build`).
+    if (header.call_tick_ms == 0 and header.call_ticks != 0) return .torn;
     // A header that checks in a slot its number does not name was
     // copied there: not a record this file's writer put in that slot.
     if (header.sequence % slot_count != index) return .torn;
@@ -1205,6 +1283,7 @@ test "failure record: call records, a CALL each, found together under their refe
     route_trip.call_number = 1;
     route_trip.failure_text = "";
     route_trip.handlers_fingerprint = 0xc0de_0001;
+    route_trip.call_duration = .{ .ticks = 3, .tick_ms = 10 };
     var handle_trip = route_trip;
     handle_trip.stage = .handle_pending;
     handle_trip.call_number = 2;
@@ -1229,10 +1308,14 @@ test "failure record: call records, a CALL each, found together under their refe
         try testing.expectEqual(@as(u8, 0), header.kind);
         try testing.expectEqual(@as(u64, if (call_number == 2) 9 else 0), header.applied_op);
         try testing.expectEqual(@as(u128, 0xc0de_0001), header.handlers_fingerprint);
+        try testing.expectEqual(@as(?Duration, .{ .ticks = 3, .tick_ms = 10 }), header.duration());
     }
     // A failure with no CALL sent names no code.
     try testing.expectEqual(@as(?u32, 0), find(writer.target, 4, 0xdef, &header));
     try testing.expectEqual(@as(u128, 0), header.handlers_fingerprint);
+    // Nor is anything timed.
+    try testing.expectEqual(@as(?Duration, null), header.duration());
+    try testing.expectEqual(@as(u32, 0), header.call_ticks);
     try testing.expectEqual(@as(usize, 1), find_all(writer.target, 4, 0xdef, &found_buffer).len);
     // The newest of the reference is its last CALL.
     try testing.expectEqual(found[1].index, find(writer.target, 4, 0xabc, &header).?);
@@ -1259,8 +1342,10 @@ test "failure record: records copied to a file of their own read back as they we
     route_trip.outcome = .answered;
     route_trip.call_number = 1;
     route_trip.failure_text = "";
+    route_trip.call_duration = .{ .ticks = 0, .tick_ms = 10 };
     var handle_trip = test_record(0xabc);
     handle_trip.call_number = 2;
+    handle_trip.call_duration = .{ .ticks = 500, .tick_ms = 10 };
     handle_trip.call = "CALL-2";
     _ = writer.write(&route_trip);
     _ = writer.write(&handle_trip);
@@ -1601,4 +1686,23 @@ fn remove_test_files(path: [:0]const u8) void {
         if (!std.mem.startsWith(u8, entry.name[name.len..], aside_suffix)) continue;
         dir.deleteFile(entry.name) catch {};
     }
+}
+
+test "failure record: a duration as people read it, within its bound" {
+    var buffer: [Duration.text_max]u8 = undefined;
+    const cases = [_]struct { duration: Duration, text: []const u8 }{
+        .{ .duration = .{ .ticks = 0, .tick_ms = 10 }, .text = "under 10 ms" },
+        .{ .duration = .{ .ticks = 1, .tick_ms = 10 }, .text = "about 10 ms (1 tick)" },
+        .{ .duration = .{ .ticks = 500, .tick_ms = 10 }, .text = "about 5000 ms (500 ticks)" },
+    };
+    for (cases) |case| {
+        var stream = std.io.fixedBufferStream(&buffer);
+        try case.duration.write(stream.writer());
+        try testing.expectEqualStrings(case.text, stream.getWritten());
+    }
+    // The longest fits.
+    var stream = std.io.fixedBufferStream(&buffer);
+    const longest: Duration = .{ .ticks = std.math.maxInt(u32), .tick_ms = std.math.maxInt(u16) };
+    try longest.write(stream.writer());
+    try testing.expect(stream.getWritten().len <= Duration.text_max);
 }

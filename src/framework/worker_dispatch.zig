@@ -147,6 +147,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// The server's tick count when the CALL was sent: the
             /// run's timeout counts from it.
             dispatched_tick: u32 = 0,
+            /// The server's tick count when its answer arrived: a
+            /// RESULT, or the QUERY past its most that ended it
+            /// (`poll_completions`). With `dispatched_tick`, how long its
+            /// record says the run took (`failure_record.Duration`).
+            answered_tick: u32 = 0,
             /// The worker's timeout, in ticks: its operation's, given
             /// by the server with the CALL (`dispatch`). The run is
             /// ended when it passes (`expire_past_deadline`).
@@ -381,7 +386,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// Poll all in-flight slots for RESULT or QUERY frames from the sidecar.
         /// RESULT terminates the exchange (entry → completed).
         /// QUERY executes SQL and writes QUERY_RESULT (entry stays in_flight).
-        pub fn poll_completions(self: *WorkerDispatch, storage: anytype) void {
+        /// `tick` is the server's tick count, for `Entry.answered_tick`.
+        pub fn poll_completions(self: *WorkerDispatch, storage: anytype, tick: u32) void {
             const region = self.region orelse return;
 
             for (&self.entries, 0..) |*entry, i| {
@@ -405,7 +411,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .query => self.handle_query(entry, slot, frame, @intCast(i), storage),
                     .call, .query_result, .ready => unreachable, // `parse_sidecar_frame`.
                 }
-                if (entry.state != .in_flight) withdraw(slot);
+                if (entry.state != .in_flight) {
+                    entry.answered_tick = tick;
+                    withdraw(slot);
+                }
             }
         }
 
@@ -837,7 +846,7 @@ test "WorkerDispatch: poll detects completion" {
     // Simulate sidecar writing a RESULT.
     simulate_result(&wd, 0, 1, .success, "result_data_123");
 
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
 
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
     try testing.expectEqual(protocol.WorkerOutcome.returned, wd.entries[0].outcome);
@@ -857,7 +866,7 @@ test "WorkerDispatch: take_completed returns entry" {
 
     wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, test_owner, 300, test_timeout_ticks);
     simulate_result(&wd, 0, 1, .success, "done");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
 
     const entry = wd.take_completed();
     try testing.expect(entry != null);
@@ -883,7 +892,7 @@ test "WorkerDispatch: failure result" {
         test_timeout_ticks,
     );
     simulate_result(&wd, 0, 1, .failure, "error: timeout");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
 
     try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
     try testing.expectEqualSlices(
@@ -925,7 +934,7 @@ test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answ
 
     // The worker answers after all.
     simulate_result(&wd, 0, 1, .success, "late");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     try testing.expectEqual(protocol.WorkerOutcome.no_answer, wd.entries[0].outcome);
     try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
     wd.invariants();
@@ -1037,7 +1046,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     for (0..constants.worker_queries_max) |query| {
         const query_id: u16 = @intCast(query);
         simulate_query(&wd, 0, request_id, query_id);
-        wd.poll_completions(&storage);
+        wd.poll_completions(&storage, 0);
 
         try testing.expectEqual(@as(u32, query_id) + 1, calls);
         try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
@@ -1051,7 +1060,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     // One more. The database is not asked; the worker is told its
     // query failed (no row set), and has failed.
     simulate_query(&wd, 0, request_id, constants.worker_queries_max);
-    wd.poll_completions(&storage);
+    wd.poll_completions(&storage, 0);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
     try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
@@ -1064,7 +1073,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
 
     // Whatever it then returns is not its result.
     simulate_result(&wd, 0, request_id, .success, "{}");
-    wd.poll_completions(&storage);
+    wd.poll_completions(&storage, 0);
     try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     wd.invariants();
@@ -1081,7 +1090,7 @@ test "WorkerDispatch: invariants" {
     wd.invariants();
 
     simulate_result(&wd, 0, 1, .success, "");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     wd.invariants();
 
     wd.release(&wd.entries[0]);

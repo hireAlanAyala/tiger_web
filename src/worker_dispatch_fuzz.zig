@@ -81,7 +81,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         } else if (action < 96) {
             fuzz_deadline(&wd, &slots, &dispatched_count, &counters, &prng, tick);
         } else {
-            wd.poll_completions(&DummyStorage{});
+            wd.poll_completions(&DummyStorage{}, 0);
         }
 
         wd.invariants();
@@ -143,7 +143,7 @@ fn fuzz_valid_result(
     const slot = pick_in_flight_slot(wd, prng) orelse return 0;
     const flag: u8 = if (prng.boolean()) 0x00 else 0x01;
     write_result(wd, slot, slots[slot].request_id, flag, "valid_data");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     if (wd.entries[slot].state == .completed) {
         counters.valid_completions += 1;
         wd.release(&wd.entries[slot]);
@@ -161,7 +161,7 @@ fn fuzz_wrong_request_id(
     _ = slots;
     const slot = pick_in_flight_slot(wd, prng) orelse return;
     write_result(wd, slot, prng.range_inclusive(u32, 100_000, 200_000), 0x00, "wrong_id");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
 }
@@ -170,7 +170,7 @@ fn fuzz_bad_crc(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, p
     const slot = pick_in_flight_slot(wd, prng) orelse return;
     write_result(wd, slot, slots[slot].request_id, 0x00, "bad_crc");
     wd.region.?.slots[slot].header.response_crc +%= 1;
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
 }
@@ -179,7 +179,7 @@ fn fuzz_truncated_result(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Co
     _ = slots;
     const slot = first_in_flight_slot(wd) orelse return;
     write_raw_frame(wd, slot, &.{ 0x11, 0, 0 });
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
 }
@@ -187,7 +187,7 @@ fn fuzz_truncated_result(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Co
 fn fuzz_wrong_tag(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, prng: *PRNG) void {
     const slot = pick_in_flight_slot(wd, prng) orelse return;
     write_result_with_tag(wd, slot, 0x10, slots[slot].request_id, 0x00, "wrong_tag");
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
 }
@@ -200,7 +200,7 @@ fn fuzz_truncated_query(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Cou
     frame[0] = @intFromEnum(protocol.CallTag.query);
     std.mem.writeInt(u64, frame[1..9], slots[slot].request_id, .big);
     write_raw_frame(wd, slot, &frame);
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
 }
@@ -215,7 +215,7 @@ fn fuzz_invalid_query_mode(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *
     frame[13] = 0xFF; // Invalid mode byte.
     frame[14] = 0; // param_count = 0.
     write_raw_frame(wd, slot, &frame);
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     counters.rejected_completions += 1;
 }
@@ -244,7 +244,7 @@ fn fuzz_refused_query_sql(wd: *WorkerDispatch, counters: *Counters, prng: *PRNG)
     frame[14 + @as(usize, sql_len)] = 0; // param_count.
     write_raw_frame(wd, slot, frame);
     const queries_before = wd.entries[slot].queries;
-    wd.poll_completions(&DummyStorage{});
+    wd.poll_completions(&DummyStorage{}, 0);
     assert(wd.entries[slot].state == .in_flight);
     assert(wd.entries[slot].queries == queries_before + 1);
     // The answer: [tag][request_id][query_id], no row set.

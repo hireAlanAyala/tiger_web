@@ -41,8 +41,10 @@ stream, worker run), the stage it was given up in, the cause and its
 kind, what the user was told (nothing applied, failed, saved but not
 shown) and, when saved, the log entry that holds what was applied,
 and which of its operation's CALLs the frames are (`call_number`, from
-1; 0 when none was sent), and the fingerprint of the handlers that
-answered that CALL (`handlers_fingerprint`, below; format version 3). A
+1; 0 when none was sent), the fingerprint of the handlers that
+answered that CALL (`handlers_fingerprint`, below; format version 3),
+and how long the CALL took (`call_ticks` and `call_tick_ms`, below;
+format version 4). A
 worker's run or completion adds its dispatch (log entry and index) and
 attempt. The sidecar's failure text follows, at most 1,024 bytes. Two
 checksums: one of the header (which covers the second), one of the
@@ -223,7 +225,8 @@ Not recorded, each on purpose:
 - A completion whose CALL could not be sent: its outcome is still
   pending and is delivered again.
 - A request answered without a slot (no sidecar ready, every slot
-  stuck): it has no reference, its page none, and no record.
+  stuck): it has no reference, its page none, and no record. In
+  development its page says so (below).
 
 ## Workers
 
@@ -662,6 +665,120 @@ is `docs/guide/failures.md`, "Editing a request and running it").
   name, a real by its shortest digits that read back as its bits, a
   body as JSON only when JSON written compact gives its bytes again.
 
+## How long a CALL took (built 2026-12-12, format version 4)
+
+The owner's notes: "use the tick to track: failures, time the function
+took". Every record says how long its CALL took
+(`failure_record.Duration`): `call_ticks`, and `call_tick_ms`, the
+length of a tick when it was recorded, so a reader needs no constant of
+the server's; `call_tick_ms` is 0 when nothing was timed. Both come
+from the slot header's padding.
+
+- **What it measures.** From the tick the CALL was sent in to the tick
+  its answer arrived in (`Failures.call_answered`, at the one place a
+  RESULT is taken, `shm_on_frame`), or to the tick the server gave up
+  on it unanswered: the time limit (`Failures.time_limit_pass` stores
+  the limit as it passes, so a timeout records exactly 500 ticks
+  however late the close comes), or the close of a sidecar's
+  connection. That is the sidecar process's answer as the server saw
+  it: the trip through shared memory, the wait until the process picks
+  the CALL up, the handlers' phases, and whatever else that process did
+  meanwhile. Not the handler's CPU time, and not the operation's time
+  in the server: its queries, its commit, a wait for the mutation turn
+  or a slot are outside it. A request of two trips has a record per
+  CALL, each timed alone, as `pending_since` restarts at each CALL.
+- **Which records.** Every CALL a slot sent (`call_number` above 0)
+  and every worker's run, and nothing else: the writer asserts it. A
+  run is timed from `Entry.dispatched_tick` to `Entry.answered_tick`
+  (set by `poll_completions` when its RESULT or its last query arrived,
+  not when its completion was taken, which may wait for a slot), or to
+  its deadline or its process's end.
+- **Ticks, not the monotonic clock.** The tick is the server's unit of
+  time and the one its limits count in; it is the same under the
+  simulator as in production (the simulator's monotonic clock is ticks
+  too), so a seed gives the same records; and it costs no clock read:
+  the tick a CALL was sent in was kept already (`pending_since`, for
+  the response timeout). The price is resolution: 10 ms, read as
+  `under 10 ms` or `about N ms (N ticks)`, each give or take a tick. A
+  handler's ordinary millisecond is under a tick; what the duration is
+  for is the slow call and the timeout. A finer measure would be a
+  clock read on every CALL and answer, for a figure the record's reader
+  cannot act on more than this one.
+- **Shown** in `tiger-web failures`'s list (the last column) and full
+  view (`call took`), and on the development page. Tests: a CALL
+  answered after 0, 1, 7 and 120 ticks records each, as a failure and as
+  a call record; a timeout records the limit; a worker's deadline its
+  timeout (`sim_sidecar_failures.zig`); the fuzzer writes and reads it
+  back (`failure_record_fuzz.zig`).
+
+## The record on the page, in development (built 2026-12-12)
+
+The owner's notes: "In dev mode record inputs and outputs and show them
+to the user for them to debug easily". With `--failures-on-page`, which
+`tiger-web dev` passes, the failure page shows the failure's record
+under its plain message (`failure_page.write_development`): the
+operation, the stage, the cause and its kind, what was applied, how
+long the CALL took, the sidecar's error text, and the two commands to
+run next, `tiger-web failures <db> <reference>` and `tiger-web replay
+<db> <reference>`, with the database as the server was given it and
+the reference filled in. Both forms: before `</body>` in a navigation's
+document, inside the notice of a Datastar event.
+
+- **Its own flag, not `--failures-calls`.** `--failures-calls` is about
+  what the file keeps; the guide tells a test run to pass it too, and
+  an operator may keep every call on a staging server for `replay
+  --all`. Neither should put handlers' error text in front of whoever
+  loads a page. A flag named for what it does, that nothing implies, is
+  the explicit choice: a production operator would have had to type
+  `--failures-on-page` on the server's command line. It is refused with
+  `--failures=0`, as the other record flags are, and said at start.
+- **Why production stays silent.** The teapot decision: the page tells
+  the reader what is known about the outcome, and the why is the
+  developer's. A handler's error text is whatever its code put there (a
+  row, a key, a user's input), and the reader of a production page is
+  anyone. Production pages are byte for byte what they were (a golden
+  in `failure_page.zig`, and a sim test that compares every form with
+  `failure_page.write` with every input kept).
+- **Where the record comes from.** `cancel_slot` records a failure,
+  then answers: `Failures.slot_failed` keeps the request's record
+  (`failure_page.Development.shown_set`, its text copied) and
+  `Failures.page_write` writes the page from it, asserting the
+  reference is the page's. The page says when the record was not kept
+  (dropped past the per-tick bound, a write that failed, no file) and
+  then gives no commands; and when replay will refuse (no CALL sent, no
+  inputs kept). A request answered before it held a slot has no record:
+  the page says so.
+- **Escaped, one line.** Every value is escaped (the five characters
+  `html.escaped` escapes, and a line break as `&#10;` or `&#13;`), so
+  the section is one line: a Datastar data line cannot be ended by an
+  error text, nor can it add an event. The database path is one word
+  for the shell (single quotes when it needs them, a `'` as `'\''`,
+  `./` before a leading `-`), then escaped.
+- **Bounded.** In the connection's own 64 KiB send buffer, as the
+  production page. The section is at most 44,183 bytes
+  (`section_size_max`, its sum beside it): its words (2,048), four names
+  (`name_max`, 128, each byte at most 6 escaped), the error text
+  (`protocol.failure_text_max`, 1,024 bytes, at most 6,144 escaped), a
+  duration, a log entry's number, and two commands whose path is at
+  most `db_path_max` (1,024 bytes; `--failures-on-page` with a longer
+  `--db` is refused) at 16 bytes a byte (`'` is `'\''` and each `'`
+  `&#39;`). With the longest production page and cookie, under 46 KiB.
+  A unit test writes the worst case. A stream's request never gets the
+  page (it is told to ask again), so the stream page limit does not
+  apply.
+- **A click in the record does not close the Datastar notice**
+  (`event.stopPropagation()`), so the commands can be selected.
+- **Tests.** Unit (`failure_page.zig`): both forms, the hostile text,
+  no slot, every reason a record is not kept or not replayable, the
+  shell word, the worst case, the production golden. Sim
+  (`sim_sidecar_failures.zig`): both forms through the server with a
+  hostile text (HTML and a Datastar event's terminator), the no-slot
+  page, production unchanged byte for byte. End to end
+  (`src/project_tests_failure_page.zig`): under `dev` a handler that
+  throws gives a page with its text and the commands, and the two
+  commands, read back from the page's HTML and run by the shell as
+  they stand, show the record and replay the failure.
+
 ## Reading it: `tiger-web failures`
 
 `tiger-web failures <db> [<reference>] [--raw]` lists the records newest
@@ -709,10 +826,6 @@ returned exactly, and the newest undamaged record is found.
   tested by its own fuzzers. Keeping the bytes is a second copy of up
   to the receive buffer per record, and replaying them needs a
   server. Starts if a bug is found that the CALL does not show.
-- **A duration in the record.** Replay's timing is not the server's
-  (another process, cold JIT, a debugger), and the record's is wanted
-  for counts and slowness, which are deferred above with the per
-  operation counts. A slot header field when they start.
 - **A worker run's frames.** The run's CALL and RESULT are in the
   workers' shared memory, not a slot's; keeping them is a copy of up to
   two frames per failed run. Starts with replay of workers, which is
