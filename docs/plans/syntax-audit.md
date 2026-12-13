@@ -23,6 +23,7 @@ application.
 4. Handle: `ctx`, `db.execute`, the status it returns.
    **Reviewed 2026-12-13.**
 5. Statuses: plain strings, and the render that must cover each.
+   **Reviewed 2026-12-13.**
 6. Render: a string, `esc` and the helpers, Datastar pages.
 7. Identity and sessions: visitor, user, sign in, sign out, revoke.
 8. Time and randomness: `now`, `random.id`, `.int`, `.bytes`.
@@ -765,3 +766,94 @@ operation succeeded, not that the worker's job is done.
 - `ctx.body` to `ctx.data` (piece 2).
 - The guide does not say that a status is not a rollback, nor what
   `"ok"` means after a dispatch.
+
+## 5. Statuses
+
+As written today:
+
+```ts
+// [handle] .transfer_inventory
+export function handle(ctx, db) {
+  if (!ctx.prefetched.source) return "not_found";
+  db.execute("UPDATE ...", ctx.id, ctx.data.quantity);
+  return "ok";
+}
+
+// [render] .transfer_inventory
+export function render(ctx) {
+  switch (ctx.status) {
+    case "ok": return "<div>Transferred</div>";
+    case "not_found": return "<div>Product not found</div>";
+  }
+  throw new Error("unreachable: " + ctx.status);
+}
+```
+
+A status is a plain string a handle returns (a-z, 0-9, `_`). Nothing
+declares it: the build collects them from the handle's text (`return
+"x"`, `status: "x"`) and refuses a render that has no `case "x":` or
+`=== "x"` for one. `ok` always exists. All statuses of a project form
+one list, at most 255. A status carries no data and is not an HTTP
+status.
+
+### The owner's verdict, 2026-12-13
+
+The chat proposed a declaration line (`// outcomes ok sold_out`), the
+word `outcome`, and one list per operation. The owner: "I'm not
+convinced on these suggestions." A TigerBeetle review, asked without a
+hint, came down against the declaration too, and found what the owner
+then ruled ("Yes document the new verdicts"):
+
+- **The returns are the declaration; there is no declaration line.**
+  A separate list would be another copy of one fact, kept in step by
+  hand. To make the build's reading exact, **every return in a handle
+  is a literal**: a string, or `{ status: "literal", ... }`. Anything
+  else is a build error, as SQL that is not a literal is.
+
+  ```ts
+  return "not_found";
+  return full ? "sold_out" : "ok";
+  const s = pick(); return s;        // refused by the build
+  ```
+
+- **A missing or empty return is an error, not `ok`.** Today a handle
+  that forgets to return, or returns the empty string, is taken as
+  `ok` and its writes commit as a success.
+- **A status the build never collected fails the whole operation.**
+  Today the server logs a warning and relabels it `storage_error`
+  after the render has already run with it.
+- **The render is checked both ways**: it covers every status its
+  handle returns (today), and it names none its handle does not
+  return (a typo or a dead case passes today). What counts as covering
+  is tightened to a test of `ctx.status` itself: today any `=== "x"`
+  in a render counts, and comments are read too.
+
+Not ruled on:
+
+- **Writes under a status that is not `ok`.** The chat: they commit,
+  and that is intended (a failed login counts its attempt and returns
+  `invalid_password`). The TigerBeetle review: a refusal commits
+  nothing, writes and dispatches alike, as TigerBeetle returns every
+  error before it changes anything; a write on a refusal is the
+  explicit exception. The session leans to the review. It would need
+  the framework to know which statuses refuse (the simplest rule:
+  every one but `ok`) and a way for the login counter to say "keep
+  these". This also holds piece 4's open question.
+- **The word**: `status` stays unless the owner changes it. The chat
+  offered `outcome`, the review noted TigerBeetle's own word is
+  `result`.
+- **One list per operation** (TigerBeetle has an enum per operation):
+  it would make the checks exact where today an operation returning
+  another operation's status goes unseen; no new syntax, a change to
+  the generated tables.
+
+A correction to what the session told the chat: a status crosses the
+wire as its name, not a number.
+
+### Owed
+
+- The four rulings above; none is built.
+- `storage_error` is still in every project's list from an earlier
+  design, though no render is given it.
+- The guide does not say what a status is not (an HTTP status, a
+  rollback as things stand).
