@@ -527,7 +527,19 @@ at the owner's recollection that it was written down):
 Where the note and what is built differ: the note gives retries to the
 client alone and cleanup to the server; what is built has the server
 run a worker again after a process death, and leaves cleanup to the
-developer's handle. Not ruled on.
+developer's handle.
+
+The owner, 2026-12-13, when the session said a worker often has no
+connected client left: "there is a connected client in the sense of
+there's likely still a browser session that can manually retry. We
+favor manual retries." So a retry is a person's: the failure is
+written into the application's state by the operation that takes it,
+the person's page shows it (a live page without a reload) with a way
+to try again, and trying again is a new request and a new dispatch.
+What that asks of what is built, to be ruled with the worker fix:
+whether the server still runs a worker again by itself after its
+process died (three runs today), or that too becomes a failure the
+person retries.
 
 Ideas from that history worth keeping that are not in what is built:
 one way in for every source (a worker's result runs an ordinary
