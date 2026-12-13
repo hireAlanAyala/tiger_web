@@ -21,6 +21,7 @@ application.
 3. Prefetch: named `db.query` and `db.queryAll`, parameters, one trip
    and two. **Reviewed 2026-12-13.**
 4. Handle: `ctx`, `db.execute`, the status it returns.
+   **Reviewed 2026-12-13.**
 5. Statuses: plain strings, and the render that must cover each.
 6. Render: a string, `esc` and the helpers, Datastar pages.
 7. Identity and sessions: visitor, user, sign in, sign out, revoke.
@@ -672,3 +673,95 @@ survey's sources were not opened by the session.
   queries"; it still says a missing id is the id of all zeros (piece
   2 ruled otherwise); it does not say that 4 queries is the one-trip
   threshold and 16 the limit as two different things.
+
+## 4. Handle
+
+As written today:
+
+```ts
+// [handle] .transfer_inventory
+export function handle(ctx: HandleContext, db: WriteDb): string {
+  const source = ctx.prefetched.source;          // a row, or null
+  const target = ctx.prefetched.target;
+  if (!source || !target) return "not_found";
+  const qty = ctx.body.quantity as number;
+  if (source.inventory < qty) return "insufficient_inventory";
+  db.execute("UPDATE products SET inventory = inventory - ?2 WHERE id = ?1", ctx.id, qty);
+  db.execute("UPDATE products SET inventory = inventory + ?2 WHERE id = ?1", ctx.body.target_id, qty);
+  worker.notify_warehouse(ctx.id, { qty });
+  return "ok";
+}
+```
+
+A handle decides from the prefetched rows and cannot read the
+database. `db.execute` records a write and does not run at its line:
+after the handle returns the server runs the writes in order in one
+transaction with the log entry, then render runs. At most 21 writes
+and 4 dispatches. A handle never sees a write's result; a write that
+breaks a CHECK or UNIQUE rolls the operation back and the person gets
+the framework's failure page. It returns a status, a string or
+`{ status, session }`. A handle with nothing to do is the annotation
+alone. Whether an operation is a mutation or a read is inferred by the
+build from the handle's text.
+
+### The owner's verdict, 2026-12-13
+
+The owner, of the review's and the session's recommendations as put to
+them: "Yes document these." Recorded as the verdict:
+
+- **The primitive and the surface stay**: a synchronous function that
+  decides from prefetched rows, records writes and dispatches, and
+  returns a status. Not seeing a write's result stays (the chat: "a
+  strength, not a missing feature").
+- **A write's SQL is a literal**, as prefetch's is (piece 3).
+  Parameters computed in the function and writes made under a
+  condition stay.
+- **A write may say how many rows it expects.** The server checks it
+  inside the transaction and a mismatch rolls the operation back;
+  the handle still sees no result. Optional: a purge that deletes
+  nothing is legitimate. The chat's spelling, not chosen by the owner
+  in so many words:
+
+  ```ts
+  db.execute("DELETE FROM orders WHERE id = ?1", ctx.id).expectRows(1);
+  ```
+
+- **Write ownership is owed** (`// writes: orders.payment_status` on a
+  handle, `draft_handle-write-ownership.md`), as its own piece of work
+  after the mission-critical fixes; its rules for inserts, deletes and
+  shared columns are settled there.
+- **Kept as they are**: `db` declaring reads in prefetch and recording
+  writes in handle; the two return shapes; the null check written by
+  hand (`if (!source) return "not_found"` is a decision of the
+  application's); read-or-mutation inferred and reported by the build;
+  limits enforced with no directive in the source; an expected refusal
+  ("that name is taken") prefetched and returned as a status, with the
+  UNIQUE index the backstop behind it.
+
+Not ruled on: **writes recorded before a refusing status.** A status
+is not a rollback: `db.execute(...)` followed by `return "invalid"`
+still commits the write (the session's understanding of the code, not
+re-checked). Either the guide says so plainly, or a status can discard
+the writes; today the only way to refuse and write nothing is to
+return before recording any.
+
+### The chat's view (2026-12-13)
+
+Keep the handle almost unchanged; literal SQL, optional affected-row
+expectations and the ownership mechanism. Its history: the owner
+(2026-03-25, substance) explicit SQL, the handle owns the decision and
+the writes, the framework the transaction; column ownership discussed
+2026-05-01; `.expectRows(1)` its own suggestion of 2026-12-12. Traps
+for a first user: the status that is not a rollback; an assertion used
+where a status belongs; `return "ok"` after a dispatch means the
+operation succeeded, not that the worker's job is done.
+
+### Owed
+
+- SQL built at run time is accepted in a write.
+- No row expectation exists; an `UPDATE` that matches nothing is
+  silent.
+- Write ownership is not built.
+- `ctx.body` to `ctx.data` (piece 2).
+- The guide does not say that a status is not a rollback, nor what
+  `"ok"` means after a dispatch.
