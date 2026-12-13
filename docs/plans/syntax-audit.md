@@ -17,7 +17,7 @@ application.
 
 1. The annotations and the file. **Reviewed 2026-12-13.**
 2. Route: `// match`, `// query`, what `route` is given and returns.
-   **Reviewed 2026-12-13.**
+   **Reviewed and closed 2026-12-13.**
 3. Prefetch: named `db.query` and `db.queryAll`, parameters, one trip
    and two.
 4. Handle: `ctx`, `db.execute`, the status it returns.
@@ -200,21 +200,69 @@ adds anything):
   "written in place"); a literal word the build must know is collected
   as statuses are.
 
-### Not ruled on yet
+### The id: the owner's verdict, 2026-12-13
 
-- The record a route passes on: today `{ id, body }`. Raised: `data`
-  for `body` (it is not the request's body), and the id inside the data
-  or beside it.
-- An operation with no entity (a search): how it says it has no id. The
-  TigerBeetle review: each operation declares whether it has one.
-- What `// query q` means exactly, now that it decides ownership (the
-  session proposed: matches only when `q` is present and not empty).
-- A safe way to parse a body in the adapter (every route repeats
-  `JSON.parse(req.body || "{}")`); what a body that is not JSON does
-  today was not checked.
+**The id is the developer's business. The framework never requires one
+and never makes one up.** The owner, of a rule about which operations
+must have an id: "Is this really something that the framework should
+concern itself about. Or should we leave this to the user?"
+
+- A route may pass an id on or leave it out. Left out, it is absent:
+  not the all-zero id.
+- A `:id` in an address stays strict (32 hex digits; a malformed one
+  does not match): that is the framework parsing its own input.
+- Logout has no id; it uses the user every phase is given.
+- Making a repeated request harmless is the developer's SQL (a primary
+  key, `INSERT OR IGNORE`). The guide says so, and gives as a recipe
+  the browser making up a create's id, and `PUT /things/:id` for a
+  create whose id is in its address.
+
+Why (read from the code by a TigerBeetle review, 2026-12-13): the
+framework uses a request's id for one thing, a parameter of the queries
+it runs. The log entry holds no request id, and a worker is dispatched
+with whatever id the handle passes. Whether an operation "names a
+record" changes nothing the framework does.
+
+Explored and left:
+
+- **"An operation that writes must name its id; a read may have none"**
+  (the owner's first rule, from the example: 17 of 25 operations carry
+  an id and every one that writes a record does). The review rejected
+  it: TigerBeetle asks whether a request names one object, not whether
+  it writes; a read of one record needs its id; a cron writes with
+  nothing to name; "writes" is decided by the build reading source
+  text.
+- **Logout given the user's id as its id**: the user is already given
+  to every phase; two fields would mean one thing.
+- **Each operation declaring whether it names a record** (the review's
+  own rule), with a `// id` line for an id taken from the body, or
+  every record-naming operation required to have `:id` in its address:
+  rules with nothing of the framework's behind them.
+- **The id as an ordinary field inside the data**, found by name: the
+  review refused it (TigerBeetle's id is a fixed first field).
+- **The id removed as a special field altogether**: would touch the
+  wire and every handler; nothing asks for it.
+
+### The record a route passes on
+
+`{ id?, data }`: the object the later phases are given is `data`, not
+`body` (the owner's word, in the uniform shape they proposed; `req.body`
+stays the request's own). The id is not repeated inside it.
+
+### Carried, with the review's recommendation, not ruled on
+
+- **`// query q`**: the parameter is required for the route to match,
+  and an empty value counts as present (treating `?q=` as absent would
+  be a silent coercion); a second spelling for "must be absent" so that
+  a list and a search can share an address; the build proves that no
+  two operations can match one request (today a clash is a warning and
+  the first match wins).
+- **Reading a body**: the adapter gives a parse that never throws (a
+  body that is not JSON is a refusal) and small typed readers that
+  refuse a wrong type and never coerce or fill in a default. Plain
+  functions, no schema language. Their names are not chosen.
 - Path and query parameters share `req.params`: refuse a clash of names
-  at build (the chat).
-- One `match` per operation: kept until someone needs two (the chat).
+  at build (the chat). One `match` per operation: kept (the chat).
 
 ### Owed
 
@@ -228,5 +276,17 @@ adds anything):
   as a name is accepted as the text `[object Object]`; search writes a
   zero id by hand.
 - A refused request is not visible to the developer.
-- Correction to what this session said during the review: a route that
-  returns nothing is read as a refusal, not as accepting.
+- The two runtimes read a query string differently: the TypeScript side
+  decodes percent escapes and `+`, the Zig side passes the raw bytes
+  (`parse.zig`). A repeated parameter takes the first value in both,
+  without a word.
+- A body that is not JSON makes the route throw, so the request fails
+  as the sidecar's error and not as a refusal.
+- The example fills in a price and a stock of 0 when none was sent
+  (`?? 0`), and the server's own parameters copy that defaulting
+  (`prefetch_params.zig`, `.empty` and `.zeros`).
+- The example's plain list declares `q` and refuses it in its route's
+  code: ownership decided by code.
+- Corrections to what this session said during the review: a route that
+  returns nothing is read as a refusal, not as accepting; a request's
+  id is not written into the log entry.
