@@ -467,6 +467,35 @@ The session's reading: measured against that proposal, what is built
 lacks two things, a prefetch for the operation that takes a worker's
 result, and that operation having a name of its own.
 
+The owner's original design, searched for on 2026-12-13. The chat
+holds the direction (2026-04-15: a worker is the non-deterministic
+boundary and comes back in through the inbox; 2026-04-30: worker
+functions return results) and no syntax for how a worker names an
+operation, nor whether the call is made at a line or at the end. The
+owner's own notes hold one line that settles who chooses (2026-03-19,
+"proxy pattern"): "The worker decides then which operation to trigger
+based on the data." So the operation is chosen by the worker's code as
+it runs, not fixed by a declaration; the chat's `// outcome .name`
+gives that up.
+
+The session's reading of how the two fit, not ruled on: the worker
+writes the call (the owner's syntax) and the server treats it as it
+treats `worker.name(id, body)` and `db.execute` in a handle today, a
+record of what was asked, taken when the function ends and submitted
+once. The call's place in the code then decides nothing about when it
+happens, a second run of the worker submits nothing twice, and what is
+built underneath stays: the dispatch in the log entry, the pending
+index, the timeout, the marker, one committed completion per dispatch.
+Still open under it: what is submitted for a worker that threw, timed
+out or lost its process.
+
+Ideas from that history worth keeping that are not in what is built:
+one way in for every source (a worker's result runs an ordinary
+operation, with its prefetch); and worker answers recorded and played
+back in simulation (the owner's note of 2026-03-21: "record responses
+in prod and play them at simulation. This gets you 90% there with 10%
+effort"), for which the call records are the raw material.
+
 ### What other frameworks check at the build (surveyed 2026-12-13)
 
 Split by ecosystem: the default in Rust, the typed functional languages
