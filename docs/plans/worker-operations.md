@@ -126,7 +126,9 @@ Zig, the worker's read queries.
 ## Decisions the inventory raised (the owner's)
 
 These are not syntax; each changes behaviour. The recommendation is
-the session's.
+the session's. **The owner, 2026-12-13: "I like your other
+recommendations"**: decisions 1, 2, 4, 5 and 6 are ruled as
+recommended. Decision 3 (how the worker reaches `operation`) is open.
 
 1. **A restart with a dispatch whose completion did not commit.** The
    pending index is rebuilt from the log, and today the worker is run
