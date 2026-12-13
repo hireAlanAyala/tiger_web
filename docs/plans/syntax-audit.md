@@ -439,6 +439,34 @@ reverses recorded decisions:
   with (exactly once, as today's completion is) and whose identity it
   carries.
 
+The owner's argument, 2026-12-13: "a worker is already a side effect
+not [a] deterministic escape hatch", so it needs no lifecycle of its
+own. The chat agreed with the separation (its reasons, by weight: the
+operation that takes the result can prefetch the order as it is now;
+every change of state goes through one kind of operation) and not with
+the call inside the worker: a worker that dies names nothing, and a
+call made at a line is made again when the worker is run again. Its
+proposal, new and not approved: the worker returns its result, and
+declares the ordinary operation the server submits however it ended.
+
+```ts
+// [worker] .charge_payment
+// outcome .payment_completed
+export async function charge_payment(ctx) {
+  const charge = await provider.charge(ctx.id, ctx.data.amount);
+  return { charge_id: charge.id };
+}
+
+// [prefetch] .payment_completed
+// [handle] .payment_completed     (given ctx.outcome, as today)
+```
+
+For a cron it would put `// [cron]` and `// every` on an ordinary
+operation with no function of the cron's own, which is what is built.
+The session's reading: measured against that proposal, what is built
+lacks two things, a prefetch for the operation that takes a worker's
+result, and that operation having a name of its own.
+
 ### What other frameworks check at the build (surveyed 2026-12-13)
 
 Split by ecosystem: the default in Rust, the typed functional languages
