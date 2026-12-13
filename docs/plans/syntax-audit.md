@@ -19,7 +19,7 @@ application.
 2. Route: `// match`, `// query`, what `route` is given and returns.
    **Reviewed and closed 2026-12-13.**
 3. Prefetch: named `db.query` and `db.queryAll`, parameters, one trip
-   and two.
+   and two. **Reviewed 2026-12-13.**
 4. Handle: `ctx`, `db.execute`, the status it returns.
 5. Statuses: plain strings, and the render that must cover each.
 6. Render: a string, `esc` and the helpers, Datastar pages.
@@ -290,3 +290,125 @@ stays the request's own). The id is not repeated inside it.
 - Corrections to what this session said during the review: a route that
   returns nothing is read as a refusal, not as accepting; a request's
   id is not written into the log entry.
+
+## 3. Prefetch
+
+As written today:
+
+```ts
+// [prefetch] .get_product
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    product: db.query("SELECT id, name FROM products WHERE id = ?1", msg.id),
+  };
+}
+```
+
+A prefetch declares named queries and reads nothing; the server runs
+them and the rows are `ctx.prefetched.<name>` in handle and render.
+`db.query` is one row or null, `db.queryAll` an array. One `return` of
+an object written out, `SELECT` only, at most 16 queries, none that
+uses another's rows. Whether the server runs the queries before calling
+the sidecar (one trip) or asks the prefetch for them (two) is read from
+how the function is written, and the build reports it.
+
+### The owner's verdict, 2026-12-13
+
+**A list's limit is said in the SQL, and it may not be left out.** The
+owner: "I'd lean towards letting sql establish the limit instead of
+inventing a new thing. As long as this is an invariant of most sql
+languages. And let the future db adapters expose setting these rules.
+So users don't get to skip setting the limit."
+
+- No new call (`db.many(50, ...)`, the TigerBeetle review's proposal,
+  is not taken up). A `db.queryAll` without a limit is refused by the
+  build.
+- How a limit is spelled belongs to the database's adapter: `LIMIT n`
+  in SQLite, Postgres and MySQL; the standard's `FETCH FIRST n ROWS
+  ONLY` and SQL Server's `TOP n` are the same thing. Every SQL dialect
+  has one, so the rule holds for all of them.
+
+The other points the owner left to the TigerBeetle review ("Let tiger
+beetle decide the other points"). Its answers, which stand as the
+verdict:
+
+- **Keep the primitive**: named, declared reads the server runs.
+  TigerBeetle's own prefetch has this shape.
+- **Keep one trip or two inferred**, reported by the build. But the two
+  are two implementations of one meaning: under `dev` and in simulation
+  the server also runs the function on a one-trip request and compares
+  what it declares with what the server ran.
+- **`db.query` that finds a second row fails the request**, naming the
+  SQL. Wanting the first of several is `ORDER BY ... LIMIT 1`.
+- **An empty prefetch may be the annotation with no function** (piece
+  1's rule); `return {}` stays legal.
+- **The names stay** (`req`, `msg`, `ctx`: phases are given different
+  things), and they are fixed: the build refuses a prefetch whose
+  parameters are not named `msg` and `db` instead of silently finding
+  no queries. The chat's `ctx` everywhere is not taken up.
+- **SQL is a literal.** SQL built at run time in a prefetch is refused:
+  each list length is another statement, which nothing bounds and the
+  build cannot check. A list of ids is one parameter
+  (`WHERE id IN (SELECT value FROM json_each(?1))`). A parameter
+  computed in the function is still allowed, at the price of the second
+  trip.
+- **Every language declares.** The Zig handlers' prefetch, which reads
+  rows itself and may loop, is to be held to the same contract; this is
+  worked in the poly-language step.
+
+The session's reading, to be confirmed: the required limit is a number
+written in the SQL, not a parameter; and a list that reaches its limit
+is what the developer asked for, not a failure.
+
+### The chat's view (2026-12-13)
+
+Keep the primitive, the two names and the inferred trips; refuse a
+query builder, a trip directive and a special list call. It would keep
+SQL built at run time and rename `msg` to `ctx` (neither taken up). It
+asks for two guarantees stated as the framework's: an operation's rows
+come from one consistent state, and one trip never behaves differently
+from two.
+
+### What other frameworks check at the build (surveyed 2026-12-13)
+
+Split by ecosystem: the default in Rust, the typed functional languages
+and the type-generating TypeScript tools; an optional add-on in Rails,
+Django and Laravel. Common: routes and links, request types, SQL
+against the schema (sqlx, sqlc, jOOQ), template fields. Found nowhere
+at the build: a render covering every status, a ban on the clock and
+randomness in handlers (Convex, Temporal and Restate enforce it at run
+time), a handler's writes against what it declared. The common check
+this framework lacks is SQL against the schema, which would also catch
+a misspelt column read from a prefetched row without any types. The
+survey's sources were not opened by the session.
+
+### Owed
+
+- The build requires a limit on every `db.queryAll`; today nothing in
+  the TypeScript path does, and the Zig path looks only for the text
+  `LIMIT`.
+- `db.query` keeps the first row and ignores the rest
+  (`query_raw_rows`, `rows_max = 1`).
+- The build finds a query only by the text `db.query(`: a parameter of
+  another name gives no queries and no error.
+- A route parameter named `id`, `body` or `operation` overwrites that
+  field of what prefetch is given (`dispatch.ts`, the spread).
+- SQL built at run time is accepted; the example's order builds its
+  `IN` list (to become one `json_each` parameter: check that the
+  index on the id is still used), and its search builds `%q%` in code
+  where `'%' || ?1 || '%'` in the SQL keeps one trip.
+- Nothing compares a one-trip request's queries with what its prefetch
+  would declare. A one-trip query that fails falls back to two trips,
+  so the path depends on data as well as source (read, not traced).
+- An operation's queries are not in one read transaction: the server
+  commits nothing between them, but another program writing to the
+  database can land between two.
+- Read by the review on the Zig side, not checked by the session: a
+  list query asserts on a table that outgrew the caller's maximum, and
+  a busy or failed read comes back as "not found" or a shortened list;
+  a comment in `server.zig` says a null prefetch means "row doesn't
+  exist" where the code retries it as busy.
+- The guide: "the same queries on every request" becomes "fixed named
+  queries"; it still says a missing id is the id of all zeros (piece
+  2 ruled otherwise); it does not say that 4 queries is the one-trip
+  threshold and 16 the limit as two different things.
