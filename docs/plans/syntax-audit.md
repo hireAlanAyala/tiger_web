@@ -502,6 +502,33 @@ index, the timeout, the marker, one committed completion per dispatch.
 Still open under it: what is submitted for a worker that threw, timed
 out or lost its process.
 
+What the history holds about a worker that fails (searched 2026-12-13
+at the owner's recollection that it was written down):
+
+- The owner's notes, 2026-03-19, "how do we rewind a partial failure?":
+  "Example multi step processing. Part 1,2,3. Failure happened at 3 but
+  partial data is risky we need to clean up 1 and 2 and retry from
+  scratch. Invariant client connected to server is ALWAYS in charge of
+  retries. Render will receive a ctx.status of error, it's then in
+  charge of sending js to the browser that will retry. We accept a full
+  roundtrip on retry even when the server could retry by itself so that
+  we have one consistent place that owns retries. Server should
+  probably own the cleanup in case the client never retries."
+- The chat, 2026-03-29 (the owner's, substance only): a worker starts
+  another pipeline at prefetch. That answers where a named operation
+  enters: at its prefetch, with the id and data it was given, no route.
+- The chat found no worker-written catch naming a failure operation, no
+  compensation or dead-letter design. What it holds of failure is
+  December's, as built: the server detects it and tells the
+  application (`returned`, `failed`, `no_answer`); it runs a worker
+  again only when its process died (three runs), never after a throw
+  or a timeout; a worker's calls must be safe to repeat.
+
+Where the note and what is built differ: the note gives retries to the
+client alone and cleanup to the server; what is built has the server
+run a worker again after a process death, and leaves cleanup to the
+developer's handle. Not ruled on.
+
 Ideas from that history worth keeping that are not in what is built:
 one way in for every source (a worker's result runs an ordinary
 operation, with its prefetch); and worker answers recorded and played
