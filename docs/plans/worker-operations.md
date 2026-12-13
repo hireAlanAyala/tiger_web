@@ -62,6 +62,33 @@ export async function charge_payment(ctx) {
 6. (The session's, to confirm) One named operation per run. A second
    call in one run fails the run.
 
+### Where a named operation enters: the evidence
+
+Rule 3 (it skips its route and enters at its prefetch) was written
+into the audit by the session from the chat's recovery, and the owner
+has not ruled it in so many words. What the history holds (asked again
+2026-12-13):
+
+- The chat, 2026-03-29 22:25 UTC, the owner's position in substance,
+  not verbatim: the lifecycle is route, prefetch, handle, render; the
+  handle that dispatched answers at once; "the worker subsequently
+  executes another pipeline starting with prefetch".
+- The chat, 2026-03-30, the proxy pattern: the worker selects the
+  destination operation; the assistant's advice then was to feed it
+  into the pipeline and not to have a worker invoke a route.
+- The owner's notes, 2026-03-19: the proxy pattern ("The worker
+  decides then which operation to trigger based on the data"), which
+  does not say where it enters; and an open question of the owner's
+  own: "Messages should carry the http request that triggered them,
+  but then we'd need to stub it out?"
+- Nothing recovered says a route validates every input whatever its
+  source.
+
+Not settled by the history: who checks the shape of the data a worker
+passes (a route does it for a request; nothing does it here), and
+whether a submitted operation carries the HTTP request that first
+caused it.
+
 ## What stays underneath
 
 The dispatch recorded in the handle's log entry (at most 4), the
@@ -167,7 +194,11 @@ prefetch on an id and a body without running a route (the two-trip
 road is `route_prefetch`, which needs a method and a path); "no
 browser" is decided by "is a completion or a cron" in the answer
 reader. A run that named nothing needs a log entry of its own that
-resolves the dispatch. `worker_runs_max` and its code go.
+resolves the dispatch. The entry of a submitted operation says
+which road it came by (a worker's run, with the dispatch it resolves),
+explicitly and not by inference, now that one operation can be both a
+request and a worker's result: the log is the one record of who caused
+what. `worker_runs_max` and its code go.
 `server.zig` is 19.7 KB under the blob limit: additions there are call
 sites, the rest goes in `server_workers.zig`.
 
