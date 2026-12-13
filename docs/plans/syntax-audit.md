@@ -590,6 +590,9 @@ export function handle(ctx, db) {
   `// failed none` was refused by the owner). A worker that truly has
   nothing to undo still records that it failed, in the application's
   own state, where a person or a cron can find it.
+- Several workers may name the same failure operation (the owner,
+  2026-12-13: "I like this"); the alternatives weighed and left are in
+  `worker-operations.md`, rule 4.
 - A run that returns having named no operation runs nothing: a worker
   may be ephemeral.
 - A decline is the worker's own answer (`payment_declined`), not a

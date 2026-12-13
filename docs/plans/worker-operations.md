@@ -57,6 +57,26 @@ export async function charge_payment(ctx) {
    in its data, whether the worker threw or did not answer. There is no
    opting out: "all workers must handle failure and also all failures
    must communicate back."
+   The owner confirmed the line itself on 2026-12-13 ("I like this"),
+   after asking whether it is idiomatic and whether one project-wide
+   handler would do. It has the shape of the other directives
+   (`// match`, `// timeout`, `// every`). Several workers may name the
+   same failure operation, which is the generic catch-all for whoever
+   wants one (`// failed .job_failed` on each), with no second
+   mechanism. One operation is told both "threw" and "did not answer";
+   there is no separate operation per kind. Left: the failure
+   operation found by name (`charge_payment_failed`, nothing written:
+   it forbids sharing); one project-wide failure operation (it knows
+   only the worker's name, id and data, so it cannot set the order's
+   or the product's own state, and a failed job's record is already
+   kept by the failure record); naming it at the dispatch (`operation`
+   would be reachable from a handle). Why per worker: a worker fails
+   after its request was answered, so the failure reaches a person
+   only as the state of the record they are looking at, and which
+   record and column that is differs per worker. It is the cloud's
+   on-failure destination (declared outside the function, because a
+   timed-out or dead function runs no code), made mandatory and
+   without the hidden retries.
 5. No automatic retries. The server never runs a worker again by
    itself; a retry is a person's, a new request and a new dispatch.
 6. (The session's, to confirm) One named operation per run. A second
