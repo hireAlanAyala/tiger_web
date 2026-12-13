@@ -64,10 +64,14 @@ export async function charge_payment(ctx) {
 
 ### Where a named operation enters: the evidence
 
-Rule 3 (it skips its route and enters at its prefetch) was written
-into the audit by the session from the chat's recovery, and the owner
-has not ruled it in so many words. What the history holds (asked again
-2026-12-13):
+Rule 3 (it skips its route and enters at its prefetch) was first
+written in by the session from the chat's recovery. **The owner
+confirmed it on 2026-12-13: "I agree"**, and gave the reason it holds:
+"a worker can skip the route with operation.pay_sucess and operation
+object is only callable from a worker. So it's a special ability."
+So `operation` exists only in a worker: no route, prefetch, handle or
+render can reach it, and the build refuses a use of it anywhere else.
+What the history holds (asked again 2026-12-13):
 
 - The chat, 2026-03-29 22:25 UTC, the owner's position in substance,
   not verbatim: the lifecycle is route, prefetch, handle, render; the
