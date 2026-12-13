@@ -28,7 +28,7 @@ export function handle(ctx, db) {
 
 // [worker] .charge_payment
 // failed .payment_failed
-export async function charge_payment(ctx) {
+export async function charge_payment(ctx, db) {
   const charge = await provider.charge(ctx.id, ctx.data.amount);
   if (charge.status === "succeeded") operation.payment_charged(ctx.id, { charge_id: charge.id });
   else operation.payment_declined(ctx.id, { reason: charge.reason });
@@ -128,7 +128,7 @@ Zig, the worker's read queries.
 These are not syntax; each changes behaviour. The recommendation is
 the session's. **The owner, 2026-12-13: "I like your other
 recommendations"**: decisions 1, 2, 4, 5 and 6 are ruled as
-recommended. Decision 3 (how the worker reaches `operation`) is open.
+recommended. Decision 3 the owner ruled otherwise, below.
 
 1. **A restart with a dispatch whose completion did not commit.** The
    pending index is rebuilt from the log, and today the worker is run
@@ -148,15 +148,37 @@ recommended. Decision 3 (how the worker reaches `operation`) is open.
    does not commit either, the dispatch is ended with a failure record
    and nothing more (the chain must end somewhere, and a handler that
    cannot run is a bug the record shows).
-3. **How the worker's code reaches `operation`.** Workers are async
-   and several run interleaved in one process, so a plain global
-   cannot know which run called it. Either the adapter keeps a per-run
-   scope behind the global (Node's `AsyncLocalStorage`; every
-   language's adapter then needs its own equivalent), or it is given
-   to the function: `charge_payment(ctx, db, operation)` or
-   `ctx.operation.payment_charged(...)`. *Recommend* the argument: no
-   hidden state, the same in every language. This is developer-facing
-   syntax, so it is the owner's.
+3. **How the worker's code reaches `operation`.** Ruled by the owner,
+   2026-12-13: a global, with no extra parameter
+   (`operation.payment_charged(ctx.id, { ... })` in a worker written
+   `charge_payment(ctx, db)`). The session had recommended passing it
+   as an argument, because several async workers run interleaved in
+   one process and a plain global cannot know which run called it.
+   The owner: "It can tell if [we] change it at compile time of the
+   framework. We can transpile it from nice syntax to the user into
+   good syntax to the machine", and of the cost (the code that runs is
+   then not the code written): "since our framework is a compile step
+   in the tooling and a lot of the value comes from there we will need
+   source maps eventually anyway."
+   - *The contract, the same in every language:* `operation` used
+     inside a worker's own body is bound to that worker's run. The
+     build refuses it anywhere else, a helper outside the worker's
+     body included. That rule is enforced from the first day: it is
+     what lets an adapter change how it binds the call without a
+     developer changing a line.
+   - *How an adapter binds it is the adapter's.* The TypeScript
+     adapter uses Node's `AsyncLocalStorage` now. A build step that
+     rewrites the worker (`operation.x(` to a call on a hidden run
+     argument), with source maps, is the owner's expected direction
+     and its own piece of work: it needs a real parser of the
+     language, not the token scanner, and is not part of this plan.
+   - *The known risk of the Node mechanism:* a callback a library
+     invokes can lose the run's context (the call then fails the run,
+     loudly) or, rarely, carry another run's (a shared connection
+     pool whose callback was registered under another run): that one
+     is silent, and would resolve one dispatch with another's
+     operation. A test plants it; the guide says where `operation`
+     may be called from.
 4. **Whose identity the named operation runs with.** A dispatch
    records no visitor or user today, so the named operation would be
    given none, as a completion is now. An operation that also has an
@@ -229,7 +251,8 @@ what. `worker_runs_max` and its code go.
 sites, the rest goes in `server_workers.zig`.
 
 **SDK** (`sidecar.ts`, `dispatch.ts`, `codegen.ts`, `types.ts`): the
-worker is given `operation` (decision 3) and `ctx.data`; the run's one
+worker's `operation` global, bound to its run (decision 3), and
+`ctx.data`; the run's one
 call is written into the RESULT; `dispatchWorkerCompletion`,
 `CompletionContext` and the outcome guard go; `dispatchHandleRender`
 learns the third road (no visitor, no render) beside a cron's.
