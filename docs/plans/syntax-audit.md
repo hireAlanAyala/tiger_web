@@ -95,7 +95,11 @@ the comment mark, types, how a phase maps to a function.
 
 ### Owed (the code does not yet do what the verdict says)
 
-Read from the code on 2026-12-13, not yet tested:
+Read from the code on 2026-12-13, not yet reproduced in a test. The
+first is recorded as mission critical at the top of `todo.md`: a handle
+under another name never runs and its writes are never made, and two
+operations in one file run the first one's functions, both without a
+word from the build.
 
 - **The TypeScript adapter finds a phase by a fixed name in one module
   per operation**, not by its annotation. `codegen.ts` keeps one file

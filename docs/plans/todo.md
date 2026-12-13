@@ -1,5 +1,43 @@
 # Active plans
 
+## Mission critical
+
+Defects that lose or misdirect a developer's code without a word. Fixed
+before anyone outside is handed the framework.
+
+- [ ] **The TypeScript adapter runs a phase by a fixed function name in
+  one file per operation, not the function its annotation is above**
+  (found in the syntax audit, 2026-12-13; read from the code, not yet
+  reproduced in a test). The scanner records an annotation's phase,
+  operation and file, not the function under it. `codegen.ts` keeps the
+  first file it sees for an operation and imports it whole, and the
+  sidecar calls `mod.route`, `mod.prefetch`, `mod.handle`, `mod.render`
+  (`dispatch.ts`). What that does:
+  - `// [handle] .save_item` above a function named anything but
+    `handle`: the build passes, the handle never runs (`if (mod?.handle)`),
+    its writes are never made, and the request is answered as if it had
+    no handle.
+  - Two operations in one file: both are given the same module, so the
+    second runs the first's `route`, `handle` and `render`.
+  - One operation's phases in two files: only the first file is
+    imported; the phases in the other are absent.
+  The owner's verdict on the syntax (`syntax-audit.md`, piece 1): a
+  function's name is not checked against its phase, phases may be in
+  any file, and a skipped phase is still written. So the fix is not a
+  check on names. The scanner records the function each annotation is
+  above (its name, its file), the generated table imports exactly that
+  function for that phase of that operation, and a phase is absent only
+  when its annotation has no function under it. The build refuses an
+  annotation whose function it cannot name or that is not exported, and
+  two functions annotated as the same phase of one operation. Tests end
+  to end: a handle under another name makes its writes; two operations
+  in one file each run their own phases; phases in two files all run.
+  This binding, an annotation to a callable, is the first adapter
+  primitive every language needs (`multi-language-adapters.md`): the
+  Zig side already binds by the scanner's table.
+
+## The plans
+
 1. **Simulation testing** — Phase 1 DONE, Phase 2-3 pending
    Phase 1 (done): sim.zig 220 tests, SimIO fault injection, PRNG-seeded
    deterministic replay. sim_sidecar.zig: 11 sidecar + 4 concurrent tests.
