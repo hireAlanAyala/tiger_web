@@ -17,6 +17,7 @@ application.
 
 1. The annotations and the file. **Reviewed 2026-12-13.**
 2. Route: `// match`, `// query`, what `route` is given and returns.
+   **Reviewed 2026-12-13.**
 3. Prefetch: named `db.query` and `db.queryAll`, parameters, one trip
    and two.
 4. Handle: `ctx`, `db.execute`, the status it returns.
@@ -116,3 +117,116 @@ word from the build.
   be skipped is for the piece that owns it (2, 3, 6).
 - What the build says for two operations in one file was not checked;
   under the verdict it must simply work.
+
+## 2. Route
+
+As written today:
+
+```ts
+// [route] .create_product
+// match POST /products
+export function route(req: RouteRequest): RouteResult | null {
+  const parsed = JSON.parse(req.body || "{}");
+  const name = String(parsed.name || "");
+  if (name.length === 0) return null;
+  const id = String(parsed.id || "");
+  if (!/^[0-9a-f]{32}$/.test(id)) return null;
+  return { id, body: { id, name } };
+}
+```
+
+`// match METHOD /path/:name`, one per operation; `:id` is a 128-bit id
+and a malformed one does not match; `// query q` puts a query-string
+value in `req.params.q`. `route` is given the method, path, the body as
+a raw string, the params, and the operation's time, visitor, user and
+randomness. It returns `null` or `{ id?, body? }`; the returned `body`
+is what the later phases are given, not the request's.
+
+### The owner's verdict, 2026-12-13
+
+**One primitive: a route passes the operation's data on, or it refuses,
+and a refusal has no reason.**
+
+- A route checks shape: can this request be made into the operation's
+  data at all. What a person can get wrong and should be told ("that
+  name is taken", "a name is required") is a status a handle returns
+  and a render explains, as it is today.
+- No `reject` and no `decline`. The owner: two primitives were
+  "confusing. Maybe we just need one primitive instead of two", and of
+  a bad form explaining itself, "Why would a bad form need to express
+  itself?"
+- The owner, on the result: "I think this matches our teapot philosophy
+  and we provide more tools to deduce what happened from the real
+  inputs." So a refused request is explained to the developer by the
+  tools (its real input, which route refused it), not to the browser.
+
+What follows from it (the session's reading, to be confirmed where it
+adds anything):
+
+- A refusal means "malformed", never "not mine". The address decides
+  which operation owns a request: the annotations alone, checked by the
+  build, so that no two operations can match one request. A route's
+  code no longer chooses among operations, and the server's reroute
+  (guess an operation, let its route decline, try another) goes away.
+- Nothing defaults in silence: not the all-zero id for a missing one,
+  not the request's raw body passed on when a route gives none, not an
+  id that does not parse turned into a refusal without a word.
+- Under `dev`, a refused request is visible: which route refused it,
+  and what it was sent.
+
+### What was explored on the way, and why it was left
+
+- **A reason a route can give** (`reject`), going straight to render.
+  Proposed by the chat, supported by the TigerBeetle review. Left: an
+  honest visitor's form is stopped by the page's own rules before it is
+  sent; a malformed request is a bug in the developer's page or a
+  hand-made request, and neither needs a designed answer. TigerBeetle
+  itself refuses a malformed message at its boundary with no reason and
+  gives reason codes later, in the function that decides, after the
+  reads (`state_machine.zig` `input_valid`, then `execute`); it runs the
+  reads even for events that turn out invalid.
+- **Decline** ("not mine, try the next operation"), which is what
+  `null` means today. Left: in the example one address in 24 is shared
+  (`GET /products`, list and search), and 22 `return null` are bad
+  input passed off as "not mine".
+- **Shapes for three outcomes**, each dropped with the outcomes: verb
+  functions (`accept(...)`, `reject(...)`, `decline()`); one key naming
+  the variant (`{ reject: { reason, body } }`); a flat record with
+  `decision`; a uniform `{ status, reason, data }` (the owner's, for
+  "things that all languages have so it looks the same or closely").
+  What stays from them: a result is plain data, the same record in
+  every language, checked by the adapter when the route returns and not
+  by a rule about how it is written (the TigerBeetle review refused
+  "written in place"); a literal word the build must know is collected
+  as statuses are.
+
+### Not ruled on yet
+
+- The record a route passes on: today `{ id, body }`. Raised: `data`
+  for `body` (it is not the request's body), and the id inside the data
+  or beside it.
+- An operation with no entity (a search): how it says it has no id. The
+  TigerBeetle review: each operation declares whether it has one.
+- What `// query q` means exactly, now that it decides ownership (the
+  session proposed: matches only when `q` is present and not empty).
+- A safe way to parse a body in the adapter (every route repeats
+  `JSON.parse(req.body || "{}")`); what a body that is not JSON does
+  today was not checked.
+- Path and query parameters share `req.params`: refuse a clash of names
+  at build (the chat).
+- One `match` per operation: kept until someone needs two (the chat).
+
+### Owed
+
+- The server and the SDK still treat `null` as "not mine" and reroute;
+  the build allows two operations on one address.
+- The three silent defaults above (`route_request.ts`).
+- The example: routes refuse what a person can get wrong (an empty
+  product name) where a handle's status should say it; routes check
+  `:id` by a regular expression though the framework already refuses a
+  malformed one; `String(parsed.name || "")` coerces, so an object sent
+  as a name is accepted as the text `[object Object]`; search writes a
+  zero id by hand.
+- A refused request is not visible to the developer.
+- Correction to what this session said during the review: a route that
+  returns nothing is read as a refusal, not as accepting.
