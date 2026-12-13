@@ -342,10 +342,10 @@ verdict:
   SQL. Wanting the first of several is `ORDER BY ... LIMIT 1`.
 - **An empty prefetch may be the annotation with no function** (piece
   1's rule); `return {}` stays legal.
-- **The names stay** (`req`, `msg`, `ctx`: phases are given different
-  things), and they are fixed: the build refuses a prefetch whose
-  parameters are not named `msg` and `db` instead of silently finding
-  no queries. The chat's `ctx` everywhere is not taken up.
+- **The names are fixed**: the build refuses a prefetch whose
+  parameters do not have the expected names instead of silently finding
+  no queries. (The review would have kept `msg`; the owner took the
+  chat's rename, below.)
 - **SQL is a literal.** SQL built at run time in a prefetch is refused:
   each list length is another statement, which nothing bounds and the
   build cannot check. A list of ids is one parameter
@@ -356,6 +356,22 @@ verdict:
   rows itself and may loop, is to be held to the same contract; this is
   worked in the poly-language step.
 
+**The owner, of the chat's changes, 2026-12-13: "Yes I like these
+changes."** They are:
+
+- `msg` becomes `ctx` in prefetch (`PrefetchMessage` becomes
+  `PrefetchContext`), so `req` is the route's and `ctx` every later
+  phase's. The fixed names the build enforces in a prefetch are then
+  `ctx` and `db`.
+- `db.query` finding more than one row is a failure.
+- An empty prefetch is the annotation alone.
+- The guide says "fixed named queries".
+- Zig handlers declare their reads.
+
+Where the chat and the review differed and the owner's approval does
+not reach, the review's answer stands: SQL built at run time is
+refused (the chat would have kept it).
+
 The session's reading, to be confirmed: the required limit is a number
 written in the SQL, not a parameter; and a list that reaches its limit
 is what the developer asked for, not a failure.
@@ -364,10 +380,32 @@ is what the developer asked for, not a failure.
 
 Keep the primitive, the two names and the inferred trips; refuse a
 query builder, a trip directive and a special list call. It would keep
-SQL built at run time and rename `msg` to `ctx` (neither taken up). It
+SQL built at run time (not taken up) and rename `msg` to `ctx`
+(taken). It
 asks for two guarantees stated as the framework's: an operation's rows
 come from one consistent state, and one trip never behaves differently
 from two.
+
+### Carried from the owner's question: an empty route
+
+"When would we have an empty route?" Not ruled on. A worker and a cron
+have no route at all (nothing addresses them). For a request, 13 of the
+example's 25 routes do nothing but pass the address on:
+
+```ts
+// [route] .get_product
+// match GET /products/:id
+export function route(req: RouteRequest): RouteResult | null {
+  return { id: req.params.id };
+}
+```
+
+By piece 1's rule that could be the annotation and its `// match`
+alone, with no function. That needs a rule for what an absent route
+passes on, and "nothing defaults in silence" (piece 2) limits it: the
+`:id` of the address when there is one and no data is a stated rule; a
+route for a request that has a body must be written. Today a route
+annotation with no function is an error.
 
 ### What other frameworks check at the build (surveyed 2026-12-13)
 
@@ -408,6 +446,10 @@ survey's sources were not opened by the session.
   a busy or failed read comes back as "not found" or a shortened list;
   a comment in `server.zig` says a null prefetch means "row doesn't
   exist" where the code retries it as busy.
+- `msg` to `ctx` in prefetch: the SDK's types, the scanner (which
+  reads `msg.id`, `msg.body.<field>` and the rest to keep one trip),
+  the template, the example and the guide; best done with piece 2's
+  `body` to `data`.
 - The guide: "the same queries on every request" becomes "fixed named
   queries"; it still says a missing id is the id of all zeros (piece
   2 ruled otherwise); it does not say that 4 queries is the one-trip
