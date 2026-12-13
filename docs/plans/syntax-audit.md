@@ -546,7 +546,15 @@ retries."** The server no longer runs a worker again after its process
 died; a dead process is one more failure the person retries. With it
 goes the rule that a worker can run more than once for one dispatch.
 
-**When a worker fails: the proposal, not yet ruled on** (the session's
+**The owner, 2026-12-13, of the proposal below: "I like your idea I
+think this is what I had original planned." And of `// failed none`:
+"Is a worker that doesn't communicate it failed an actual common case?
+That's seems wrong.. the invariant seems like all workers must handle
+failure and also all failures must communicate back." So: every worker
+names its failure operation, and every failed run runs it. There is no
+`// failed none`.**
+
+**When a worker fails** (the session's
 and the chat's, drawn from the rulings above, the owner's note of
 2026-03-19 and, from the chat, the owner's position of 2026-04-20 in
 substance: retries explicit, visible and bounded, compensation the
@@ -577,9 +585,11 @@ export function handle(ctx, db) {
 }
 ```
 
-- The directive is required. A worker whose failure needs no answer
-  says so: `// failed none` (the failure is still recorded for the
-  developer). A worker with neither is refused by the build.
+- The directive is required: a worker without `// failed .operation`
+  is refused by the build. A worker cannot opt out (the chat's
+  `// failed none` was refused by the owner). A worker that truly has
+  nothing to undo still records that it failed, in the application's
+  own state, where a person or a cron can find it.
 - A run that returns having named no operation runs nothing: a worker
   may be ephemeral.
 - A decline is the worker's own answer (`payment_declined`), not a

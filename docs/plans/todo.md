@@ -45,9 +45,8 @@ operation that takes its result (`operation.payment_charged(id,
 data)`), chosen by its code; the call is a record the server takes when
 the worker ends and submits once, as a handle's `worker.name(...)` is
 today. Ruled: no automatic retries, the re-run after a process death
-goes too. Proposed, not ruled: a required `// failed .operation` (or
-`// failed none`) on the worker for a run that threw, timed out or
-lost its process. It reverses parts of
+goes too; every worker names the operation a failed run runs
+(`// failed .operation`, required, no opting out). It reverses parts of
 `decision-worker-api.md`. Detail and what was recovered of the original
 design: `syntax-audit.md`, piece 3, "Workers and crons".
 
