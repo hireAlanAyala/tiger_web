@@ -541,6 +541,70 @@ whether the server still runs a worker again by itself after its
 process died (three runs today), or that too becomes a failure the
 person retries.
 
+**The owner's ruling, 2026-12-13: "We will remove the automatic
+retries."** The server no longer runs a worker again after its process
+died; a dead process is one more failure the person retries. With it
+goes the rule that a worker can run more than once for one dispatch.
+
+**When a worker fails: the proposal, not yet ruled on** (the session's
+and the chat's, drawn from the rulings above, the owner's note of
+2026-03-19 and, from the chat, the owner's position of 2026-04-20 in
+substance: retries explicit, visible and bounded, compensation the
+application developer's).
+
+A directive on the worker names the ordinary operation the server
+submits when a run threw, passed its timeout or lost its process:
+
+```ts
+// [worker] .charge_payment
+// failed .payment_failed
+export async function charge_payment(ctx) {
+  const charge = await provider.charge(ctx.id, ctx.data.amount);
+  if (charge.status === "succeeded") operation.payment_charged(ctx.id, { charge_id: charge.id });
+  else operation.payment_declined(ctx.id, { reason: charge.reason });
+}
+
+// [prefetch] .payment_failed
+export function prefetch(ctx, db) {
+  return { order: db.query("SELECT id, payment_status FROM orders WHERE id = ?1", ctx.id) };
+}
+
+// [handle] .payment_failed
+export function handle(ctx, db) {
+  if (ctx.prefetched.order.payment_status !== "charging") return "ignored";
+  db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1", ctx.id);
+  return "ok";
+}
+```
+
+- The directive is required. A worker whose failure needs no answer
+  says so: `// failed none` (the failure is still recorded for the
+  developer). A worker with neither is refused by the build.
+- A run that returns having named no operation runs nothing: a worker
+  may be ephemeral.
+- A decline is the worker's own answer (`payment_declined`), not a
+  failure: failure means the worker did not get to answer.
+- The failure operation is given the id and data that were dispatched,
+  and whether the worker threw or did not answer. Neither means the
+  outside effect did not happen.
+- Cleanup of a job's earlier steps needs nothing more: the failure
+  operation is an ordinary one, so it writes and may dispatch a
+  cleanup worker.
+- The page: the order's ordinary page shows the state the failure
+  operation wrote, with a button; pressing it is a new request and a
+  new dispatch, with the same outside idempotency key.
+
+Left: the dispatching handle naming the failure operation at the call
+(the policy would be spread over call sites); the worker's own
+`try`/`catch` alone (silent on a timeout or a dead process); one
+operation after every run beside the named one (two paths for one
+run).
+
+Open in it: how the failure operation is told "threw" or "did not
+answer" (a field such as `ctx.outcome` exists on no other ordinary
+operation); whether an operation named by a worker may also have an
+address.
+
 Ideas from that history worth keeping that are not in what is built:
 one way in for every source (a worker's result runs an ordinary
 operation, with its prefetch); and worker answers recorded and played

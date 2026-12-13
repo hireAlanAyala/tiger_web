@@ -44,8 +44,10 @@ owner approved: a worker is one function, and it names the ordinary
 operation that takes its result (`operation.payment_charged(id,
 data)`), chosen by its code; the call is a record the server takes when
 the worker ends and submits once, as a handle's `worker.name(...)` is
-today. Open, the owner's to rule: what is submitted for a worker that
-threw, timed out or lost its process. It reverses parts of
+today. Ruled: no automatic retries, the re-run after a process death
+goes too. Proposed, not ruled: a required `// failed .operation` (or
+`// failed none`) on the worker for a run that threw, timed out or
+lost its process. It reverses parts of
 `decision-worker-api.md`. Detail and what was recovered of the original
 design: `syntax-audit.md`, piece 3, "Workers and crons".
 
