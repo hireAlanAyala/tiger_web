@@ -386,26 +386,58 @@ asks for two guarantees stated as the framework's: an operation's rows
 come from one consistent state, and one trip never behaves differently
 from two.
 
-### Carried from the owner's question: an empty route
+### A route that only passes the address on: the owner, 2026-12-13
 
-"When would we have an empty route?" Not ruled on. A worker and a cron
-have no route at all (nothing addresses them). For a request, 13 of the
-example's 25 routes do nothing but pass the address on:
+"Routes that just pass the input are fine and normal." So the 13 of the
+example's 25 routes that are `return { id: req.params.id };` stay
+written as they are. No annotation-only route is added, and no rule
+for what an absent route would pass on.
+
+### Workers and crons: the owner's direction, for pieces 10 and 11
+
+The owner, 2026-12-13: "Workers and cron don't need the other parts of
+the lifecycles they should be isolated but can call back to other
+starts of a life cycle. Gpt session has more details on this."
+
+What the chat recovered (substance, not verbatim): on 2026-04-15 the
+owner's constraint that a worker may be ephemeral or trigger another
+operation through the inbox, never affecting the pipeline that
+dispatched it except as a new, explicit input. It recovered nothing
+earlier that says the same of crons, and no settled syntax.
+
+What is built differs at the declaration: a worker owns a `[handle]`
+that is given `ctx.outcome`, and a cron owns a `[prefetch]` and a
+`[handle]` (`decision-worker-api.md`, `decision-cron.md`). The
+direction is that a worker or cron is only its own function, and what
+changes the application's state is an ordinary operation it names,
+which runs through its own phases. The chat's illustration, not
+approved syntax:
 
 ```ts
-// [route] .get_product
-// match GET /products/:id
-export function route(req: RouteRequest): RouteResult | null {
-  return { id: req.params.id };
+// [worker] .charge_payment
+export async function chargePayment(ctx: WorkerContext) {
+  const payment = await provider.charge(ctx.data);
+  operation.payment_completed(ctx.id, { charge_id: payment.id });
+}
+
+// [cron] .purge_login_codes
+// every 1h
+export function purgeLoginCodes() {
+  operation.delete_expired_codes();
 }
 ```
 
-By piece 1's rule that could be the annotation and its `// match`
-alone, with no function. That needs a rule for what an absent route
-passes on, and "nothing defaults in silence" (piece 2) limits it: the
-`:id` of the address when there is one and no data is a stated rule; a
-route for a request that has a body must be written. Today a route
-annotation with no function is an error.
+Not settled, and the owner's to rule in pieces 10 and 11, since it
+reverses recorded decisions:
+
+- Who tells the application when a worker throws, times out or loses
+  its process: it cannot name an operation then. Today the server
+  runs the completion with the failure as its outcome.
+- Where a named operation enters (its route, or its prefetch with the
+  data given), and whether it may also have an address.
+- Whether one run may name several operations; what it is delivered
+  with (exactly once, as today's completion is) and whose identity it
+  carries.
 
 ### What other frameworks check at the build (surveyed 2026-12-13)
 
