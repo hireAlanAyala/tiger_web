@@ -89,6 +89,7 @@ const emit_manifest_cron = scanner.emit_manifest_cron;
 const parse_live_directive = scanner.parse_live_directive;
 const live_check = scanner.live_check;
 const emit_live_section = scanner.emit_live_section;
+const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
 const protocol = @import("framework/protocol.zig");
 
 test "parse_annotation valid" {
@@ -4301,6 +4302,43 @@ test "emit_live_section: true for a live operation, false for the rest" {
         \\    false, // .charge_payment
         \\    false, // unused value 3
         \\    true, // .order_status
+        \\};
+        \\
+    , stream.getWritten());
+}
+
+test "emit_prefetch_keys_section: each operation's keys in order, empty for the rest" {
+    var dashboard = test_annotation(.prefetch, "dashboard");
+    dashboard.prefetch_keys = &.{
+        .{ .key = "products", .mode = .query_all },
+        .{ .key = "order", .mode = .query },
+    };
+    var item = test_annotation(.prefetch, "create_item");
+    item.prefetch_keys = &.{.{ .key = "existing", .mode = .query }};
+    const annotations = [_]Annotation{
+        dashboard,
+        item,
+        test_annotation(.translate, "dashboard"),
+        test_annotation(.worker, "charge_payment"),
+    };
+    var buf: [2048]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try emit_prefetch_keys_section(stream.writer(), &annotations, &.{
+        .{ .name = "root", .value = 0, .mutation = false },
+        .{ .name = "create_item", .value = 1 },
+        .{ .name = "charge_payment", .value = 2, .worker = true },
+        .{ .name = "dashboard", .value = 4, .mutation = false },
+    });
+    try std.testing.expectEqualStrings(
+        \\/// The names each operation's prefetch returns its queries under, in
+        \\/// the order it makes them: the names its handlers give the row sets
+        \\/// of a CALL. Indexed by operation value.
+        \\pub const prefetch_keys = [5][]const []const u8{
+        \\    &.{}, // .root
+        \\    &.{"existing"}, // .create_item
+        \\    &.{}, // .charge_payment
+        \\    &.{}, // unused value 3
+        \\    &.{ "products", "order" }, // .dashboard
         \\};
         \\
     , stream.getWritten());

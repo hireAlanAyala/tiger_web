@@ -140,11 +140,10 @@ pub fn run(
     };
     defer handlers_process.stop(out);
 
-    const header_first = &records[0].header;
     const handlers_now = try ready_check(
         out,
         &handlers_process,
-        header_first,
+        records[0].header.registry_checksum,
         "its output is above",
         null,
     ) orelse return .refused;
@@ -163,6 +162,116 @@ pub fn run(
         if (outcome == .refused) break;
     }
     return exit;
+}
+
+/// The CALL of one record of `reference` (its CALL `call_number`, named
+/// when it has several), checked as one replay checks it, for
+/// `failures --export=<file>.json` (`call_text.zig`): null, said on
+/// `err`, when there is none, or it cannot be replayed.
+pub fn call_pick(
+    arena: std.mem.Allocator,
+    err: anytype,
+    source: Target,
+    slot_count: u32,
+    reference: u128,
+    call_number: ?u8,
+    project: Project,
+) !?[]const u8 {
+    assert(reference != 0);
+    const records = try records_read(arena, source, slot_count, reference, call_number);
+    if (records.len == 0) {
+        try err.print("error: {x:0>32}: no record of CALL {?d}\n", .{ reference, call_number });
+        return null;
+    }
+    if (records.len > 1) {
+        try err.print("error: {x:0>32}: {d} records, a CALL each: name the one to write " ++
+            "as text with --call=<n>\n", .{ reference, records.len });
+        return null;
+    }
+    const record = &records[0];
+    if (refusal(record, project)) |unreplayable| {
+        try err.print("error: {x:0>32} CALL {d}: {s}\n", .{
+            reference,
+            record.header.call_number,
+            unreplayable.reason(),
+        });
+        return null;
+    }
+    assert(record.call.len > 0);
+    return record.call;
+}
+
+/// Give the handlers one CALL a text said (`tiger-web replay
+/// <file>.json`, `call_text.zig`), already encoded by the server's
+/// builders, and show what they answer: the CALL decoded, what the
+/// handlers print, then their answer decoded and its page in full.
+/// Nothing is compared: a CALL edited by hand has no recorded answer.
+/// Exit: `same` (0) when the handlers answered, `different` (1) when
+/// they refused it (a handler threw, or the SDK's limits refused its
+/// answer: the SDK prints the error and its stack), `refused` (2) when
+/// the handlers' process could not answer.
+pub fn run_text(
+    allocator: std.mem.Allocator,
+    out: anytype,
+    call: []const u8,
+    handlers: []const u8,
+    names: command.Names,
+) !Exit {
+    assert(call.len > 0);
+    assert(handlers.len > 0);
+    var arena_instance = std.heap.ArenaAllocator.init(allocator);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+    var handlers_process = HandlersProcess.start(allocator, handlers, .shown) catch |err| {
+        try out.print("error: the handlers' process could not be started ({}): {s}\n", .{
+            err,
+            handlers,
+        });
+        return .refused;
+    };
+    defer handlers_process.stop(out);
+
+    _ = try ready_check(
+        out,
+        &handlers_process,
+        names.registry_checksum,
+        "its output is above",
+        null,
+    ) orelse return .refused;
+    try command.call_write(out, call, names, names.registry_checksum);
+    try out.writeAll("--- the handlers' output ---\n");
+    // No deadline: a debugger may hold the handlers (`all_call_timeout_ms`).
+    const sent = handlers_process.call_send(call, null) catch |err| {
+        try out.print("error: the CALL could not be sent ({}): the handlers' process " ++
+            "ended\n", .{err});
+        return .refused;
+    };
+    assert(sent == .sent);
+    const answer = switch (try handlers_process.frame_receive(null)) {
+        .frame => |frame| frame,
+        .ended => {
+            try out.writeAll("--- the handlers' process ended without answering ---\n");
+            return .refused;
+        },
+        .late => unreachable,
+    };
+    try out.writeAll("--- end of the handlers' output ---\n");
+    const decoded = try command.answer_decode(arena, command.call_function(call), answer);
+    for (decoded.fields) |field| try out.print("answer {s: <11}{s}\n", .{
+        field.label,
+        field.value,
+    });
+    if (decoded.page) |page| if (page.len > 0) {
+        try out.print("--- the page ({d} bytes) ---\n{s}\n--- end of the page ---\n", .{
+            page.len,
+            page,
+        });
+    };
+    if (answer.len < protocol.result_prefix_size) return .refused;
+    const flag = answer[protocol.result_prefix_size - 1];
+    if (flag == @intFromEnum(protocol.ResultFlag.failure)) return .different;
+    return .same;
 }
 
 /// How many handlers' processes `--all` starts at once. Each CALL is
@@ -405,7 +514,8 @@ fn batch_replay(
             path,
             header.reference,
         });
-        const handlers_now = try ready_check(out, process, header, where, &deadline) orelse
+        const registry = header.registry_checksum;
+        const handlers_now = try ready_check(out, process, registry, where, &deadline) orelse
             return false;
         const code = Code.of(header.handlers_fingerprint, handlers_now);
 
@@ -948,7 +1058,7 @@ fn term_write(out: anytype, term: std.process.Child.Term) !void {
 fn ready_check(
     out: anytype,
     process: *HandlersProcess,
-    header: *const SlotHeader,
+    registry_checksum: u32,
     output_where: []const u8,
     deadline: ?*Deadline,
 ) !?u128 {
@@ -978,11 +1088,11 @@ fn ready_check(
             "{d}: build the project again\n", .{ ready.version, protocol.protocol_version });
         return null;
     }
-    if (ready.registry_checksum != header.registry_checksum) {
+    if (ready.registry_checksum != registry_checksum) {
         try out.print("error: the handlers were loaded with registry {x:0>8}, and the " ++
-            "record is of {x:0>8}: build the project again (tiger-web build, or dev)\n", .{
+            "CALL is of {x:0>8}: build the project again (tiger-web build, or dev)\n", .{
             ready.registry_checksum,
-            header.registry_checksum,
+            registry_checksum,
         });
         return null;
     }

@@ -267,6 +267,176 @@ the bare bytes of one trip, for a tool of your own, with nothing to
 check them by or to say what they were recorded with, so replay does
 not read them.
 
+### Editing a request and running it: a CALL as text
+
+A record holds what your handlers were given, exactly. To try a
+different input (another body, a row your query did not return, a time
+or a user), write it as text, edit it, and run it:
+
+```
+tiger-web failures --export=lamp.json tiger_web.db b629f562
+tiger-web replay lamp.json
+```
+
+A name ending in `.json` writes one trip as text (`--call=<n>` picks it
+when the request took two). Replay of a `.json` file reads the text as
+it reads anything from outside, encodes it with the code the server
+sends its requests with, and gives it to your handlers through the
+same code as a live request. It compares nothing: an edited request has
+no recorded answer. It shows the request, what your handlers print, and
+their answer decoded: the status, each write with its SQL and
+parameters, each worker dispatched, the session change, and the page in
+full. A handler that throws shows what it threw and its stack.
+
+The exit code is 0 when your handlers answered, 1 when they refused the
+request (a handler threw, or the SDK's limits refused its answer), and
+2 when the file was refused or your handlers could not start.
+
+#### A worked example: the example shop
+
+A product sent with its closing brace missing fails. The page says
+`Reference: b629f5621b44fb61232b155b37d1a7ca`, and `tiger-web failures
+tiger_web.db` lists it:
+
+```
+2026-12-13T00:03:00.077Z  b629f5621b44fb61232b155b37d1a7ca  application  sidecar_failed  .create_product(1)  request  failed
+```
+
+Write it as text:
+
+```
+tiger-web failures --export=lamp.json tiger_web.db b629f562
+```
+
+```json
+{
+  "tiger_web_call": 1,
+  "kind": "handle_render",
+  "request_id": 2,
+  "operation": "create_product",
+  "id": "00000000000000000000000000000000",
+  "context": {
+    "time_ms": 1797120180077,
+    "time": "2026-12-13T00:03:00.077Z",
+    "visitor": "4276b598cce9120cbf29db6a37366e35",
+    "user": null,
+    "seed": "572ea4226c88c5a05d27e57f8f791ddda69469beb30e849a77246a2960346ec7"
+  },
+  "route": {
+    "method": "POST",
+    "path": "/products",
+    "params": [
+      ["0123456789abcdef0123456789abcdef"]
+    ]
+  },
+  "body_text": "{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"Lamp\",\"price_cents\":1999,\"inventory\":5",
+  "rows": [
+    {
+      "key": "existing",
+      "columns": ["id"],
+      "rows": []
+    }
+  ]
+}
+```
+
+Run it, and it fails again, with the stack:
+
+```
+--- the handlers' output ---
+[route] .create_product: Expected ',' or '}' after property value in JSON at position 87 (line 1 column 88)
+    at JSON.parse (<anonymous>)
+    at route (handlers/create_product.ts:6:23)
+    ...
+--- end of the handlers' output ---
+answer flag       failure
+```
+
+The body was not JSON, so the text holds it as `body_text`. Replace that
+line with the body you meant, as JSON:
+
+```json
+  "body": {"id":"0123456789abcdef0123456789abcdef","name":"Lamp","price_cents":1999,"inventory":5},
+```
+
+and run it again:
+
+```
+tiger-web replay lamp.json
+```
+
+```
+answer flag       success
+answer status     "ok"
+answer session    none
+answer writes     1
+answer write 1    "INSERT INTO products (id, name, description, price_cents, inventory, version, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)" ("0123456789abcdef0123456789abcdef", "Lamp", "", 1999, 5, 1, 1)
+answer dispatches 0
+answer page       0 bytes
+```
+
+Nothing was written: replay runs no SQL. To see what the handler does
+when the product exists, give its query a row:
+
+```json
+      "rows": [
+        ["0123456789abcdef0123456789abcdef"]
+      ]
+```
+
+```
+answer status     "version_conflict"
+answer writes     0
+--- the page (47 bytes) ---
+<div class="error">Product already exists</div>
+--- end of the page ---
+```
+
+To step through it, attach a debugger as for any replay:
+
+```
+NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
+```
+
+#### The shape of the text
+
+| Field | What it is |
+|---|---|
+| `tiger_web_call` | The text's version: `1` |
+| `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `worker_completion` |
+| `request_id` | The trip's number on the wire. Optional: 1 when left out |
+| `operation` | The operation's name. Not in a `route_prefetch`: its `route` decides |
+| `id` | The operation's id, 32 hex digits |
+| `context.time_ms`, `context.time` | The operation's time, in milliseconds and as `2026-12-13T00:03:00.077Z` (UTC). Give either, or both alike |
+| `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and a completion have neither |
+| `context.seed` | The seed of the handlers' `random`, 64 hex digits |
+| `route` | The request `route` is run on: `method`, `path` (with its query string) and, in a `handle_render`, `params`, the values the server gave each query. `null` when `route` already ran (the second trip) or for a cron |
+| `body`, `body_text`, `body_hex` | The body, exactly one of them: JSON (sent as `JSON.stringify` writes it, with no spaces), text, or bytes as hex |
+| `rows` | In a `handle_render`: one row set per query of the operation's prefetch, in order, each named by its `key` (the name your prefetch returns it under), with its `columns` and `rows` |
+| `outcome` | In a `worker_completion`: `returned`, `failed` or `no_answer`. Only `returned` has a body |
+
+A cell is an integer, a string (text), `null`, `{"real": 2.5}`,
+`{"blob": "00ff"}` (bytes as hex), `{"text_hex": "fffe"}` (text that is
+not UTF-8), or `{"real_bits": "7ff8000000000001"}` (a NaN, by its bits).
+A real is always written as `{"real": ...}`, so that `1` and `1.0`
+stay apart, as they do in SQLite. A column name or a path that is not
+UTF-8 is `{"hex": "..."}`.
+
+The text is checked as the server checks the requests it sends: an
+operation of this build, a kind its handlers are given, every field in
+its place and none other, and every limit (the body limit, the path,
+the parameters, the number of columns, a cell's size, the room a
+request has for rows). A refusal names the field and the limit:
+
+```
+error: bad.json: operation: "create_products": no operation of this build has that name
+```
+
+The text writes the trip exactly: written as text and read back, it is
+the same bytes the server sent. It cannot run one phase alone (`render`
+on rows you write, without `handle`), generate inputs for you, or keep
+a prompt open between runs.
+
 ### Checking that your handlers are deterministic: `--all`
 
 Your handlers must give the same answer whenever they are given the
@@ -389,4 +559,5 @@ reproduction.
 It does not replay a worker's run, a sequence of requests, or the
 request's HTTP bytes (the record holds what your handlers were given,
 not the request as the browser sent it). It replays one trip whole: it
-does not run one phase alone, or with an input you edit.
+does not run one phase alone. To run a trip with an input you edit,
+write it as text (above).

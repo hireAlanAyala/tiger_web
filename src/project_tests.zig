@@ -684,11 +684,13 @@ const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
 const item_id = "0123456789abcdef0123456789abcdef";
 const item_name = "project-test-item";
 
-// The handlers' fingerprint in records and replay: in a file of its own,
-// as this one is near the size past which a file is split. It shares
-// this file's helpers, so it is in this binary, not one of its own.
+// The handlers' fingerprint in records and replay, and a CALL as text:
+// each in a file of its own, as this one is near the size past which a
+// file is split. It shares
+// this file's helpers, so each is in this binary, not one of its own.
 comptime {
     _ = @import("project_tests_fingerprint.zig");
+    _ = @import("project_tests_call_text.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {

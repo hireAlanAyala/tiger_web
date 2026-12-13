@@ -24,6 +24,7 @@ pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
+pub const prefetch_keys = generated.prefetch_keys;
 
 /// The live operations, for the tests of streams
 /// (`sim_sidecar_streams.zig`): the example's own live page, the order's,

@@ -86,6 +86,7 @@ comptime {
     _ = @import("framework/failure_record.zig");
     _ = @import("framework/server_failures.zig");
     _ = @import("failures_command.zig");
+    _ = @import("call_text.zig");
     _ = @import("replay_command.zig");
 
     // NOTE: framework/stdx/* files are intentionally NOT imported
@@ -217,6 +218,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests.zig",
     // Imported by project_tests.zig, in its binary.
     "src/project_tests_fingerprint.zig",
+    "src/project_tests_call_text.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

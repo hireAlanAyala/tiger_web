@@ -237,6 +237,53 @@ comptime {
     assert(3 * value_max_encoded > highest.rows_max);
 }
 
+/// What a route_prefetch CALL carries: the first CALL of a request of
+/// two round trips, which runs the handlers' `route` and `prefetch` on
+/// the request as it came. Named, as handle_render's are.
+pub const RoutePrefetch = struct {
+    /// The operation's context: its time, who is asking, its seed.
+    context: protocol.OperationContext,
+    method: http.Method,
+    /// The path and its query string.
+    path: []const u8,
+    /// The request's body, at most the project's `request_body_max`.
+    body: []const u8,
+};
+
+/// The most bytes of route_prefetch args for a project whose request
+/// bodies are at most `request_body_max`: the context, a path of a
+/// whole header and the longest body.
+pub fn route_prefetch_args_max(comptime request_body_max: u32) usize {
+    return protocol.operation_context_size + 1 + 2 + http.max_header_size + 2 + request_body_max;
+}
+
+/// Build route_prefetch args: the one definition of the layout, for the
+/// server's CALL and for a CALL encoded from text (`call_text.zig`).
+///
+///   [context:72][method:1][path_len:2 BE][path][body_len:2 BE][body]
+pub fn build_route_prefetch_args(buffer: []u8, args: *const RoutePrefetch) usize {
+    assert(args.path.len > 0);
+    assert(args.path[0] == '/');
+    assert(args.path.len <= http.max_header_size);
+    assert(args.body.len <= std.math.maxInt(u16));
+    assert(buffer.len >= protocol.operation_context_size + 1 + 2 + args.path.len + 2 +
+        args.body.len);
+    var pos = protocol.operation_context_write(buffer, &args.context);
+    buffer[pos] = @intFromEnum(args.method);
+    pos += 1;
+    std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(args.path.len), .big);
+    pos += 2;
+    stdx.copy_disjoint(.exact, u8, buffer[pos..][0..args.path.len], args.path);
+    pos += args.path.len;
+    std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(args.body.len), .big);
+    pos += 2;
+    if (args.body.len > 0) {
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..args.body.len], args.body);
+        pos += args.body.len;
+    }
+    return pos;
+}
+
 const worker_completion_name = "worker_completion";
 
 /// What a worker_completion CALL carries: named, as two of its fields

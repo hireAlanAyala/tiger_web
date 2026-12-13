@@ -193,10 +193,17 @@ reproduces. Neither replaces the other.
   stack, a debugger through `NODE_OPTIONS`; the answer compared byte
   for byte and a difference decoded; `failures --export` keeps a
   record in a file of its own (`decision-failure-record.md`, "Replay").
-- [ ] The SDK runs any lifecycle function on a record or on supplied or
-  generated inputs, and a test can assert on its status, writes,
-  dispatches and page (the owner's command line). Replay gives a whole
-  CALL; one phase, or edited inputs, is this item, deferred there.
+- [x] Supplied inputs (part of the owner's command line): a recorded
+  CALL written as text (`failures --export=<file>.json`), edited, and
+  run (`replay <file>.json`): encoded by the server's own builders,
+  answered through the shared dispatch, its status, writes, dispatches,
+  session and page decoded, a throw's stack shown; exit 0, 1 or 2
+  (`decision-failure-record.md`, "A CALL as text").
+- [ ] The rest of the owner's command line: generated inputs (body
+  types are parked), one phase alone (render on given rows, without
+  handle), and a test that asserts on the answer through an API rather
+  than replay's printed output and exit code. A whole CALL is run; a
+  phase alone is not.
 - [x] The replay tool works for a TypeScript project (`tiger-web new`'s
   and examples/ecommerce-ts: the CLI installs the SDK's replay entry).
 - [x] `tiger-web replay --all` replays every recorded call, each in a

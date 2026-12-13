@@ -33,6 +33,7 @@ pub const names = [_][]const u8{
     "cron",
     "live",
     "failure_record",
+    "call_text",
 };
 
 /// Run by `tiger-fuzz-sidecar`, compiled with the sidecar simulation's

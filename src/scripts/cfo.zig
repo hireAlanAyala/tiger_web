@@ -101,6 +101,7 @@ const Fuzzer = enum {
     cron,
     live,
     failure_record,
+    call_text,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -156,6 +157,10 @@ const Fuzzer = enum {
         // A file written, damaged and read: few states, but the one
         // test of the reader against any bytes.
         .failure_record = 1,
+        // A CALL written as text and read back, and damaged frames and
+        // texts: cheap per event, and the one test of the text reader
+        // against any input.
+        .call_text = 1,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

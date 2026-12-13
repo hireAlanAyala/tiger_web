@@ -1314,33 +1314,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
-            // [context:72][method:1][path_len:2][path][body_len:2][body]
-            const args_max = proto_limits.operation_context_size + 1 + 2 +
-                http.max_header_size + 2 + App.request_body_max;
-            var args_buf: [args_max]u8 = undefined;
-            var pos: usize = 0;
-
+            const sd = @import("sidecar_dispatch.zig");
+            var args_buf: [sd.route_prefetch_args_max(App.request_body_max)]u8 = undefined;
             assert(slot.kind == .request or slot.kind == .stream);
-            const context = operation_context(slot);
-            pos += proto_limits.operation_context_write(args_buf[pos..], &context);
-            args_buf[pos] = @intFromEnum(method);
-            pos += 1;
-            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(path.len), .big);
-            pos += 2;
-            stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..path.len], path);
-            pos += path.len;
-            std.mem.writeInt(u16, args_buf[pos..][0..2], @intCast(body.len), .big);
-            pos += 2;
-            if (body.len > 0) {
-                stdx.copy_disjoint(.exact, u8, args_buf[pos..][0..body.len], body);
-                pos += body.len;
-            }
+            const pos = sd.build_route_prefetch_args(&args_buf, &.{
+                .context = operation_context(slot),
+                .method = method,
+                .path = path,
+                .body = body,
+            });
 
             const request_id = server.sidecar_next_request_id;
             server.sidecar_next_request_id +%= 1;
             const slot_idx = server.slot_index(slot);
 
-            const sd = @import("sidecar_dispatch.zig");
             if (!sd.send_call(
                 @TypeOf(bus.*),
                 bus,

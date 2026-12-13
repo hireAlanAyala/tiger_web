@@ -329,6 +329,70 @@ pub fn live_operations_check(
     }
 }
 
+/// Validate a project's prefetch keys at compile time (`prefetch_keys`
+/// in the project file, by operation value): the names a sidecar gives
+/// a CALL's row sets, one per query. Each operation has an entry; an
+/// operation has at most `protocol.queries_max` keys, each 1 to 255
+/// bytes (a route result writes a key's length in a byte), none twice;
+/// and where the server runs an operation's queries itself
+/// (`prefetch_specs`), its queries are those keys in the same order.
+/// That last is the scanner's `prefetch_keys_agree`, from the same
+/// annotations; held here whoever wrote the file, since a CALL text
+/// names rows by these keys and the sidecar reads them by them.
+pub fn prefetch_keys_check(
+    comptime Operation: type,
+    comptime prefetch_keys: anytype,
+    comptime specs: anytype,
+) void {
+    comptime {
+        for (prefetch_keys, 0..) |keys, value| {
+            if (keys.len > protocol.queries_max) {
+                @compileError(std.fmt.comptimePrint(
+                    "value {d}: {d} prefetch keys, the limit is {d}",
+                    .{ value, keys.len, protocol.queries_max },
+                ));
+            }
+            for (keys, 0..) |key, index| {
+                if (key.len == 0 or key.len > std.math.maxInt(u8)) {
+                    @compileError(std.fmt.comptimePrint(
+                        "value {d}: prefetch key {d} is {d} bytes, not 1 to 255",
+                        .{ value, index, key.len },
+                    ));
+                }
+                for (keys[0..index]) |earlier| {
+                    if (std.mem.eql(u8, earlier, key)) {
+                        @compileError(std.fmt.comptimePrint(
+                            "value {d}: prefetch key \"{s}\" twice",
+                            .{ value, key },
+                        ));
+                    }
+                }
+            }
+            if (value >= specs.len) continue;
+            const spec = specs[value] orelse continue;
+            if (spec.queries.len != keys.len) {
+                @compileError(std.fmt.comptimePrint(
+                    "value {d}: the server runs {d} queries, and its prefetch keys are {d}",
+                    .{ value, spec.queries.len, keys.len },
+                ));
+            }
+            for (spec.queries, keys) |query, key| {
+                if (!std.mem.eql(u8, query.key, key)) {
+                    @compileError(std.fmt.comptimePrint(
+                        "value {d}: the server's query is named \"{s}\" and its key \"{s}\"",
+                        .{ value, query.key, key },
+                    ));
+                }
+            }
+        }
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= prefetch_keys.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in prefetch_keys");
+            }
+        }
+    }
+}
+
 comptime {
     // Method enum values match the cross-language contract
     // (method_vectors.json). If someone adds or reorders variants this

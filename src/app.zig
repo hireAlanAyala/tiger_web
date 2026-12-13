@@ -208,6 +208,16 @@ comptime {
     project_shapes.live_operations_check(Operation, &live_operations, &cron_intervals_ms, routes);
 }
 
+/// The names each operation's prefetch returns its queries under, by
+/// operation value, in order: what the handlers call a CALL's row sets
+/// (see `framework/project.zig`). Read by the CALL text
+/// (`call_text.zig`), never by the server's pipeline.
+pub const prefetch_keys = project.prefetch_keys;
+
+comptime {
+    project_shapes.prefetch_keys_check(Operation, &prefetch_keys, prefetch_specs);
+}
+
 /// Whether a request routed to `operation` may open a stream.
 pub fn is_live(operation: Operation) bool {
     return live_operations[@intFromEnum(operation)];

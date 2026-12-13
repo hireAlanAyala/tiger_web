@@ -4305,6 +4305,8 @@ pub fn project_zig_text(
     try w.writeAll("\n");
     try emit_live_section(w, annotations, registry);
     try w.writeAll("\n");
+    try emit_prefetch_keys_section(w, annotations, registry);
+    try w.writeAll("\n");
     try emit_handler_imports(
         w,
         try handler_imports_collect(arena, annotations, registry, out_dir),
@@ -4438,6 +4440,61 @@ pub fn emit_live_section(
         if (live) assert(!entry.worker);
         if (live) assert(!entry.mutation);
         try w.print("    {}, // .{s}\n", .{ live, entry.name });
+    }
+    assert(registry_next == registry.len);
+    try w.writeAll("};\n");
+}
+
+/// The names each sidecar operation's prefetch returns its queries
+/// under, in the order it makes them: the names its handlers give the
+/// row sets of a handle_render CALL, one per row set, whoever ran the
+/// queries. The manifest's `keys` (the sidecar's `prefetchKeyMap`), from
+/// the same `prefetch_keys`, so the two cannot disagree. The server does
+/// not run a query by it; its CALL text names a CALL's rows by it
+/// (`src/call_text.zig`). One entry per operation value, as the live
+/// table; empty for an operation with no queries, a native handler's,
+/// or a value no operation has.
+pub fn emit_prefetch_keys_section(
+    w: anytype,
+    annotations: []const Annotation,
+    registry: []const OperationEntry,
+) !void {
+    assert(registry.len > 0);
+    const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+
+    try w.writeAll(
+        \\/// The names each operation's prefetch returns its queries under, in
+        \\/// the order it makes them: the names its handlers give the row sets
+        \\/// of a CALL. Indexed by operation value.
+        \\
+    );
+    try w.print("pub const prefetch_keys = [{d}][]const []const u8{{\n", .{value_count});
+    var registry_next: usize = 0;
+    for (0..value_count) |value| {
+        // Sorted by value, no value twice (`registry_parse`).
+        if (registry[registry_next].value != value) {
+            try w.print("    &.{{}}, // unused value {d}\n", .{value});
+            continue;
+        }
+        const entry = registry[registry_next];
+        registry_next += 1;
+        const keys: []const PrefetchKey = for (annotations) |ann| {
+            if (ann.phase == .prefetch and std.mem.eql(u8, ann.operation, entry.name)) {
+                break ann.prefetch_keys;
+            }
+        } else &.{};
+        // As `zig fmt` writes it: no spaces inside the braces of none or
+        // one, a space inside those of several.
+        const padding = if (keys.len > 1) " " else "";
+        try w.print("    &.{{{s}", .{padding});
+        for (keys, 0..) |key, index| {
+            assert(key.key.len > 0);
+            try w.print("{s}\"{}\"", .{
+                if (index == 0) "" else ", ",
+                std.zig.fmtEscapes(key.key),
+            });
+        }
+        try w.print("{s}}}, // .{s}\n", .{ padding, entry.name });
     }
     assert(registry_next == registry.len);
     try w.writeAll("};\n");

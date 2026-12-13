@@ -529,6 +529,44 @@ pub const live_operations = [32]bool{
     false, // .logout_everywhere
 };
 
+/// The names each operation's prefetch returns its queries under, in
+/// the order it makes them: the names its handlers give the row sets
+/// of a CALL. Indexed by operation value.
+pub const prefetch_keys = [32][]const []const u8{
+    &.{}, // .root
+    &.{"existing"}, // .create_product
+    &.{"product"}, // .get_product
+    &.{"products"}, // .list_products
+    &.{"product"}, // .update_product
+    &.{"product"}, // .delete_product
+    &.{"product"}, // .get_product_inventory
+    &.{"existing"}, // .create_collection
+    &.{"collection"}, // .get_collection
+    &.{"collections"}, // .list_collections
+    &.{"collection"}, // .delete_collection
+    &.{"collection"}, // .add_collection_member
+    &.{"collection"}, // .remove_collection_member
+    &.{ "source", "target" }, // .transfer_inventory
+    &.{"products"}, // .create_order
+    &.{"order"}, // .get_order
+    &.{"orders"}, // .list_orders
+    &.{"order"}, // .complete_order
+    &.{"order"}, // .cancel_order
+    &.{"results"}, // .search_products
+    &.{ "products", "collections", "orders" }, // .page_load_dashboard
+    &.{}, // .request_login_code
+    &.{ "login_code", "user" }, // .verify_login_code
+    &.{}, // .logout
+    &.{"account"}, // .page_load_login
+    &.{}, // .charge_payment
+    &.{}, // .process_image
+    &.{}, // .send_order_email
+    &.{}, // .list_items
+    &.{}, // .create_item
+    &.{"expired"}, // .purge_login_codes
+    &.{}, // .logout_everywhere
+};
+
 /// The project's native (Zig) handlers, by operation. An operation
 /// that is not here runs in the sidecar. The framework derives
 /// dispatch from this table.

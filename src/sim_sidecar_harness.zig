@@ -28,6 +28,8 @@ const wal_framework = @import("framework/wal.zig");
 const EntryHeader = wal_framework.EntryHeader;
 const revocations = @import("framework/revocations.zig");
 const failure_record = @import("framework/failure_record.zig");
+const call_text = @import("call_text.zig");
+const CallText = call_text.CallTextType(call_text.ProjectType(App));
 const checksum = @import("framework/checksum.zig").checksum;
 
 /// The example's tables. A project without Zig code gives the server
@@ -1363,8 +1365,49 @@ pub const TestHarness = struct {
         const wal = h.wal != null;
         h.server_stop();
         h.storage.deinit();
+        if (h.failures != null) h.calls_as_text_check();
         if (h.failures_memory) |memory| h.allocator.free(memory);
         if (wal) std.posix.unlink(wal_path) catch {};
+    }
+
+    /// Every CALL the record kept, written as text (`call_text.zig`):
+    /// `export_text` asserts the text encodes back to the CALL's bytes.
+    /// A CALL the text cannot say is refused, not checked: one whose
+    /// row sets are not its operation's keys (the simulated sidecar
+    /// declares what queries it likes on two trips; the SDK names them
+    /// by the scanner's keys), or of the operation with a native Zig
+    /// handle. Every other CALL of every sim test with a record is
+    /// written and read back.
+    fn calls_as_text_check(h: *TestHarness) void {
+        const writer = &h.failures.?;
+        var arena_instance = std.heap.ArenaAllocator.init(h.allocator);
+        defer arena_instance.deinit();
+
+        const arena = arena_instance.allocator();
+        const frames = arena.create([failure_record.frames_size]u8) catch unreachable;
+        var header: failure_record.SlotHeader = undefined;
+        for (0..writer.slot_count) |index| {
+            const read = failure_record.slot_header_read(
+                writer.target,
+                writer.slot_count,
+                @intCast(index),
+                &header,
+            );
+            if (read != .valid or header.call_len == 0) continue;
+            if (!failure_record.slot_frames_read(
+                writer.target,
+                writer.slot_count,
+                @intCast(index),
+                &header,
+                frames,
+            )) continue;
+            var diagnostic: call_text.Diagnostic = .{};
+            _ = CallText.export_text(arena, frames[0..header.call_len], &diagnostic) catch |err|
+                switch (err) {
+                    error.OutOfMemory => unreachable,
+                    error.Refused => continue,
+                };
+        }
     }
 
     /// Keep a failure record of `slot_count` slots in memory, with

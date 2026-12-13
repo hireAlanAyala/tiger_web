@@ -20,6 +20,10 @@ const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
 const failure_record = @import("framework/failure_record.zig");
 const protocol = @import("framework/protocol.zig");
+const call_text = @import("call_text.zig");
+/// A CALL as text for this build's operations (`failures --export=*.json`,
+/// `replay *.json`).
+const CallText = call_text.CallTextType(call_text.ProjectType(App));
 
 const Server = ServerType(App, IO, App.Storage);
 const supervisor = @import("framework/supervisor.zig");
@@ -453,6 +457,23 @@ fn failures_reference_run(
     const stdout = std.io.getStdOut().writer();
     const stderr = std.io.getStdErr().writer();
     if (cli.@"export") |export_path| {
+        if (std.mem.endsWith(u8, export_path, ".json")) {
+            if (cli.raw) {
+                try stderr.print("error: --raw writes the frames to stdout, --export a file: " ++
+                    "one or the other\n", .{});
+                std.process.exit(1);
+            }
+            const exported = try failures_export_text(
+                allocator,
+                source,
+                slot_count,
+                reference,
+                cli.call,
+                export_path,
+            );
+            if (!exported) std.process.exit(1);
+            return;
+        }
         if (cli.raw) {
             try stderr.print("error: --raw writes the frames to stdout, --export a file: " ++
                 "one or the other\n", .{});
@@ -532,6 +553,70 @@ fn failures_reference_run(
     if (frames_checked) |bytes| try stdout.writeAll(bytes);
 }
 
+/// `failures --export=<file>.json`: one record's CALL written as text
+/// (`call_text.zig`), to a new file, to read, edit and run with
+/// `tiger-web replay <file>.json`. False when refused, said on stderr.
+fn failures_export_text(
+    allocator: std.mem.Allocator,
+    source: failure_record.Target,
+    slot_count: u32,
+    reference: u128,
+    call_number: ?u8,
+    export_path: []const u8,
+) !bool {
+    const replay = @import("replay_command.zig");
+    const stdout = std.io.getStdOut().writer();
+    const stderr = std.io.getStdErr().writer();
+    var arena_instance = std.heap.ArenaAllocator.init(allocator);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+    const call = try replay.call_pick(
+        arena,
+        stderr,
+        source,
+        slot_count,
+        reference,
+        call_number,
+        replay_project(),
+    ) orelse return false;
+    var diagnostic: call_text.Diagnostic = .{};
+    const text = CallText.export_text(arena, call, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Refused => {
+            try stderr.print("error: {x:0>32}: its CALL cannot be written as text: {s}\n", .{
+                reference,
+                diagnostic.message,
+            });
+            return false;
+        },
+    };
+    const file = std.fs.cwd().createFile(export_path, .{ .exclusive = true }) catch |err| {
+        try stderr.print("error: {s}: {s}\n", .{ export_path, switch (err) {
+            error.PathAlreadyExists => "a file is there already: give a new path",
+            else => @errorName(err),
+        } });
+        return false;
+    };
+    defer file.close();
+
+    try file.writeAll(text);
+    try stdout.print("{s}: the CALL of {x:0>32} as text. Edit it, then run it with: " ++
+        "tiger-web replay {s}\n", .{ export_path, reference, export_path });
+    return true;
+}
+
+/// What replay knows of this build's project.
+fn replay_project() @import("replay_command.zig").Project {
+    return .{
+        .names = .{
+            .registry_checksum = comptime protocol.registry_checksum(App.Operation),
+            .name_of = &operation_name,
+        },
+        .native = &operation_native,
+    };
+}
+
 /// The slots of the file: its header's, or, when the header does not
 /// check (a file moved aside for it), as many as its size holds.
 fn failures_slot_count(
@@ -582,6 +667,14 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
             "tiger-web replay gives the TypeScript SDK's\n", .{});
         return .refused;
     };
+    if (std.mem.endsWith(u8, cli.path, ".json")) {
+        if (cli.all or cli.call != null or cli.reference != null) {
+            try stderr.print("error: {s}: a CALL as text is one CALL: give no reference, no " ++
+                "--call and no --all\n", .{cli.path});
+            return .refused;
+        }
+        return replay_text_run(allocator, cli.path, handlers);
+    }
     const path = try record_path(allocator, cli.path);
     const file = std.fs.cwd().openFile(path, .{}) catch |err| {
         try stderr.print("error: {s}: {}\n", .{ path, err });
@@ -591,13 +684,7 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
 
     const source: failure_record.Target = .{ .file = file.handle };
     const slot_count = try failures_slot_count(file, source, stderr, path);
-    const project: replay.Project = .{
-        .names = .{
-            .registry_checksum = comptime protocol.registry_checksum(App.Operation),
-            .name_of = &operation_name,
-        },
-        .native = &operation_native,
-    };
+    const project = replay_project();
     if (cli.all) {
         if (cli.reference != null or cli.call != null) {
             try stderr.print("error: --all replays every record: give no reference and " ++
@@ -620,6 +707,48 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
     } else try replay.sole_reference(source, slot_count, stderr) orelse return .refused;
     const call = cli.call;
     return replay.run(allocator, stdout, source, slot_count, reference, call, handlers, project);
+}
+
+/// `replay <file>.json`: the CALL the text says, read as outside input
+/// and encoded by the server's builders (`call_text.zig`), given to the
+/// handlers (`replay_command.run_text`).
+fn replay_text_run(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    handlers: []const u8,
+) !@import("replay_command.zig").Exit {
+    const replay = @import("replay_command.zig");
+    const stdout = std.io.getStdOut().writer();
+    const stderr = std.io.getStdErr().writer();
+    var arena_instance = std.heap.ArenaAllocator.init(allocator);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+    // One byte past the most read, so that a text over it is refused by
+    // `import_frame`, which names the limit, and not cut short here.
+    const text = std.fs.cwd().readFileAlloc(arena, path, call_text.text_size_max + 1) catch |err|
+        switch (err) {
+            error.FileTooBig => {
+                try stderr.print("error: {s}: over {d} bytes, the most a CALL's text is " ++
+                    "(text_size_max)\n", .{ path, call_text.text_size_max });
+                return .refused;
+            },
+            else => {
+                try stderr.print("error: {s}: {}\n", .{ path, err });
+                return .refused;
+            },
+        };
+    const frame = try arena.create([protocol.frame_max]u8);
+    var diagnostic: call_text.Diagnostic = .{};
+    const len = CallText.import_frame(arena, text, frame, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Refused => {
+            try stderr.print("error: {s}: {s}\n", .{ path, diagnostic.message });
+            return .refused;
+        },
+    };
+    try stdout.print("replay {s}\n", .{path});
+    return replay.run_text(allocator, stdout, frame[0..len], handlers, replay_project().names);
 }
 
 pub fn cmd_schema(cli: SchemaArgs) void {
@@ -1245,6 +1374,7 @@ const Command = union(enum) {
         \\  tiger-web replay    --handlers=<command> [--call=<n>]
         \\                      <db or record file> [<reference>]
         \\  tiger-web replay    --handlers=<command> --all <db or record file>
+        \\  tiger-web replay    --handlers=<command> <file>.json
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:
@@ -1260,7 +1390,9 @@ const Command = union(enum) {
         \\             CALL then its answer to stdout (--call=<n> picks it when
         \\             there are several); --export=<file> copies its records to
         \\             a new file of the same format, which failures and replay
-        \\             read as given. Only reads: safe beside a running server
+        \\             read as given; --export=<file>.json writes one record's
+        \\             CALL as text to read and edit (--call=<n> when there are
+        \\             several). Only reads: safe beside a running server
         \\  replay     The project's handlers, as they are now, given a record's
         \\             CALLs again (every CALL of the reference, or --call=<n>):
         \\             what they print, then whether they answer as recorded,
@@ -1274,7 +1406,13 @@ const Command = union(enum) {
         \\             a line for each CALL that differs or is not answered
         \\             in 10 s (its process killed), then the counts
         \\             (replayed, same, different, skipped and why). Exit 2
-        \\             also when nothing could be replayed
+        \\             also when nothing could be replayed. <file>.json: the
+        \\             CALL a text says (failures --export=<file>.json, edited
+        \\             or not), checked as outside input, encoded and given to
+        \\             the handlers: what they print, then their answer
+        \\             decoded. Exit 0: they answered; 1: they refused it (a
+        \\             handler threw, or the SDK's limits); 2: the file was
+        \\             refused, or the handlers could not answer
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
         \\
         \\Development commands (via zig build):
@@ -1357,7 +1495,9 @@ pub const FailuresArgs = struct {
     /// The record of this CALL of the reference's operation, from 1.
     call: ?u8 = null,
     /// Copy the reference's records (or CALL `call`'s) to a new file of
-    /// the record's format, to keep past the ring and replay later.
+    /// the record's format, to keep past the ring and replay later; or,
+    /// to a name ending `.json`, write one record's CALL as text, to
+    /// read, edit and replay (`call_text.zig`).
     @"export": ?[]const u8 = null,
     @"--": void,
     /// The database the record is beside, or the record's own file.
@@ -1379,8 +1519,9 @@ pub const ReplayArgs = struct {
     /// whole session or test run.
     all: bool = false,
     @"--": void,
-    /// The database the record is beside, or a record's own file (one
-    /// `failures --export` made).
+    /// The database the record is beside, a record's own file (one
+    /// `failures --export` made), or a CALL as text (a name ending
+    /// `.json`, one `failures --export=<file>.json` made).
     path: []const u8,
     /// A record's reference, or at least 8 of its first hex digits. Not
     /// needed for a file that holds one reference's records.

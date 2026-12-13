@@ -338,6 +338,42 @@ pub const live_operations = [30]bool{
     false, // .create_item
 };
 
+/// The names each operation's prefetch returns its queries under, in
+/// the order it makes them: the names its handlers give the row sets
+/// of a CALL. Indexed by operation value.
+pub const prefetch_keys = [30][]const []const u8{
+    &.{}, // .root
+    &.{}, // .create_product
+    &.{}, // .get_product
+    &.{}, // .list_products
+    &.{}, // .update_product
+    &.{}, // .delete_product
+    &.{}, // .get_product_inventory
+    &.{}, // .create_collection
+    &.{}, // .get_collection
+    &.{}, // .list_collections
+    &.{}, // .delete_collection
+    &.{}, // .add_collection_member
+    &.{}, // .remove_collection_member
+    &.{}, // .transfer_inventory
+    &.{}, // .create_order
+    &.{}, // .get_order
+    &.{}, // .list_orders
+    &.{}, // .complete_order
+    &.{}, // .cancel_order
+    &.{}, // .search_products
+    &.{}, // .page_load_dashboard
+    &.{}, // .request_login_code
+    &.{}, // .verify_login_code
+    &.{}, // .logout
+    &.{}, // .page_load_login
+    &.{}, // .charge_payment
+    &.{}, // .process_image
+    &.{}, // .send_order_email
+    &.{}, // .list_items
+    &.{}, // .create_item
+};
+
 /// The project's native (Zig) handlers, by operation. An operation
 /// that is not here runs in the sidecar. The framework derives
 /// dispatch from this table.

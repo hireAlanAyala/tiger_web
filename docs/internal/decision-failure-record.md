@@ -594,6 +594,74 @@ that answered its CALL.
   after its handler is edited under `dev`, its older record replays as
   changed code, and `--all` counts both as changed.
 
+## A CALL as text (built 2026-12-12)
+
+`tiger-web failures --export=<file>.json <db> <reference> [--call=<n>]`
+writes one recorded CALL as JSON; `tiger-web replay <file>.json` reads
+it, encodes it and gives it to the handlers. The owner's goal: a CALL a
+developer can read, edit and run (`src/call_text.zig`; the user's view
+is `docs/guide/failures.md`, "Editing a request and running it").
+
+- **Command shapes.** Two flags already meant "a record to a file" and
+  "a file to the handlers": `--export` and `replay <file>`. The text is
+  picked by the name's `.json`, so there is no third command, no flag
+  to forget, and a record file and a text cannot be confused (a text
+  names one CALL, so `--call` is needed when the reference has several,
+  and `replay` refuses a reference, `--call` or `--all` beside one).
+- **One encoder, in Zig.** The text is read by the server binary, which
+  knows the project's operations, its body limits and its prefetch
+  keys, and encodes the frame with the builders it sends CALLs with:
+  `HandleRenderType.build_frame`, `build_worker_completion_frame`, and
+  `build_route_prefetch_args`, taken out of `server.zig` for it. The
+  frame then goes through the replay path that exists
+  (`replay_command.run_text`): the same pipes, the SDK's
+  `sidecarDispatch` and its guard. No CALL is written in TypeScript, no
+  second wire format exists, and there is no entry per phase.
+- **The rows' keys.** A handle_render's row sets are positional on the
+  wire; the SDK names them by the scanner's prefetch keys. The server
+  had no such table, so the scanner now emits one
+  (`prefetch_keys` in `project.generated.zig`), checked at compile time
+  against `prefetch_specs` where both exist (`prefetch_keys_check`).
+  The text names each row set by its key, and refuses a frame or a text
+  whose row sets are not its operation's keys in order.
+- **The round trip.** `export_text` encodes its own text again and
+  asserts it is the CALL's bytes, so every export checks it. Tested: a
+  unit test per kind with every cell type; the sim harness exports
+  every CALL its records keep at the end of each test
+  (`sim_sidecar_harness.zig`, `calls_as_text_check`: route_prefetch,
+  handle_render and worker_completion; it skips the two-trip CALLs
+  whose simulated declarations are not the operation's keys); the
+  end-to-end test exports every CALL of a session; `call_text_fuzz.zig`
+  (a fuzzer of its own, in `tiger-fuzz`, on a test project of every
+  role, as no operation of the shop sends a CALL) makes random CALLs,
+  damaged frames and damaged texts.
+- **Outside input.** Every limit the server holds its own CALLs to is
+  checked, with a message that names the field and the limit: the body
+  (`request_body_max` for a request's own bytes, `body_max` for a body
+  `route` returned or a cron's, `worker_result_max` for a completion),
+  the path (`http.max_header_size`), the parameters (one list per
+  query, `parameters_max`, `handle_render_params_max`), the columns
+  (`columns_max`, `column_name_max`), a cell (`cell_value_max`), the
+  room for rows (`rows_max`), and the context's rules (a time of 1 to
+  2^53, no user without a visitor, a seed not all zeros). An operation
+  of another build, root, a native one, a kind its role is not given
+  (a worker's operation only completed, a cron's run with no request
+  and no browser, a request with a visitor), a field that does not
+  belong and a field given twice are refused. A text is at most
+  `text_size_max` (16 frames, with its reasoning).
+- **Exit.** 0 when the handlers answered (success, a route declined, a
+  reroute), 1 when they refused (a throw, or the SDK's limits), 2 when
+  the file is refused or the handlers' process could not answer.
+  Nothing is compared: an edited CALL has no recorded answer.
+- **What the JSON cannot carry**, refused, never dropped: bytes after a
+  CALL's args; a row set of rows with no columns (no query returns one,
+  and its text would have no frame bytes behind it); row sets that are
+  not the operation's keys (a two-trip CALL whose sidecar declared other
+  queries: never the SDK). Everything else is said exactly: a byte
+  string that is not UTF-8 as hex, a NaN by its bits, an infinity by
+  name, a real by its shortest digits that read back as its bits, a
+  body as JSON only when JSON written compact gives its bytes again.
+
 ## Reading it: `tiger-web failures`
 
 `tiger-web failures <db> [<reference>] [--raw]` lists the records newest
@@ -621,11 +689,18 @@ returned exactly, and the newest undamaged record is found.
   the log's format is the logger's, apart from this.
 - **Requests counted per operation and outcome.** Separate from the
   record; the tracer counts records written, dropped and unwritten.
-- **Replaying one phase, or with edited inputs** (the owner's "cli
-  repl", developer-primitives phase 3). Replay gives a whole CALL, as
-  the server does; a phase alone needs an entry per phase and inputs
-  the server never built, a second dispatch beside the one shared.
-  Starts as that phase item, on the same dispatch.
+- **Replaying one phase** (the owner's "cli repl", developer-primitives
+  phase 3). Edited inputs are built (above, "A CALL as text"); a phase
+  alone needs an entry per phase and inputs the server never built, a
+  second dispatch beside the one shared. Starts as that phase item, on
+  the same dispatch.
+- **Generated inputs** for a CALL as text: a body made from its type
+  needs the body types, which are parked (the adapters own them). The
+  text takes the body a developer writes.
+- **A persistent interactive prompt.** Each `replay <file>.json` starts
+  the handlers' process and runs one CALL: an editor and the command
+  line already give the loop, and a prompt would hold handlers loaded
+  across edits, which replay exists to avoid.
 - **Replaying a sequence by seed** (the simulator, phase 4). One
   record is one call; a sequence needs the application's handlers
   under the framework's simulation, which is its own design.
