@@ -909,19 +909,28 @@ commit", which is true only of the Zig path).
   reads after the commit (`// [render_reads]`). The owner: "I don't
   think we need a secondary read phase. This is about as close to the
   commit as you can get."
-- **Storage is not to be polished.** The owner: "Data storage needs to
+- **Datastar is not to be polished.** The owner: "Data star needs to
   be swapped out for our own custom client engine, so let's not focus
-  on this." So what a render may read, and that the Zig render reads
-  after the commit where the TypeScript one cannot, is left as it is
-  until then.
+  on this." (First dictated as "data storage" and recorded so by the
+  session; the owner corrected it.) So how a page reaches the browser
+  through Datastar, a document against a fragment and the element ids
+  its morphing needs, is left as it is until the client engine is the
+  project's own.
 - The render stays a plain function that returns a string (the chat
   and the session agreed; the owner changed nothing in it).
 
-Not ruled on: **one document for a navigation and a Datastar
-request** (the chat: write one document with stable element ids, the
-framework delivers it either way, a render never branches on the
-transport). How a Datastar request that is not a live page is answered
-today was not checked by the session.
+Left by that: one document for a navigation and a Datastar request
+(the chat: write one document with stable element ids, never branch on
+the transport). Carried to the poly-language step: the Zig render may
+read the database after the commit and the TypeScript one may not.
+
+Why no read phase is needed (the session's, at the owner's question):
+one mutation runs at a time between its reads and its commit, so the
+rows a render is given and what its handle decided determine the state
+after the commit exactly; ids are the developer's and known. What is
+missing is narrower: a handle cannot hand its render a value it
+computed (a status carries no data), so a render works it out again
+from the same rows. Not ruled on.
 
 ### Owed
 
