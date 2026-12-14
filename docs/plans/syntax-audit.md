@@ -955,6 +955,16 @@ with ids (piece 2). The Zig `render(ctx, db)` is the outlier and is
 removed in the poly-language step, with `complete_order.zig`'s read
 after the commit. `decision-render-db-access.md` is overruled.
 
+How the new state is shown, in the owner's words (2026-12-13): "If you
+want to commit then read the commit would communicate back to the
+client and then fire a read operation." A mutation answers what
+happened; the state after it is a read operation's to show, asked for
+by the client (a live page does so by itself). It is TigerBeetle's
+split: a create replies with result codes, and balances are a lookup.
+Owed to the guide: the database assigns nothing a page needs
+(auto-increment numbers, defaults); what a page shows after a write
+comes from the handler or from a read that follows.
+
 ### Owed
 
 - Nothing enforces escaping today.
