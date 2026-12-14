@@ -27,6 +27,7 @@ application.
 6. Render: a string, `esc` and the helpers, Datastar pages.
    **Reviewed 2026-12-13.**
 7. Identity and sessions: visitor, user, sign in, sign out, revoke.
+   **Reviewed 2026-12-13.**
 8. Time and randomness: `now`, `random.id`, `.int`, `.bytes`.
 9. Assertions and helpers: `assert`, `unreachable`, `price`, `shortId`.
 10. Workers: `// [worker]`, `// timeout`, `worker.name(id, body)`, the
@@ -977,3 +978,88 @@ run.
 - The guide says a render "runs after the commit"; for the TypeScript
   path it runs before the writes are applied and its page is sent
   after.
+
+## 7. Identity and sessions
+
+As written today:
+
+```ts
+// every phase is given visitor (the browser's id) and user (or null)
+
+// [handle] .verify_login_code
+export function handle(ctx, db) {
+  const user = ctx.prefetched.user;
+  if (user) return { status: "ok", session: { signIn: user.user_id } };
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.body.email);
+  return { status: "ok", session: { signIn: ctx.visitor } };
+}
+
+// [handle] .logout
+export function handle(ctx) { return { status: "ok", session: "signOut" }; }
+
+return { status: "ok", session: { revoke: userId } };                  // out on every browser
+return { status: "ok", session: { signIn: ctx.user, revoke: true } };  // out everywhere else
+```
+
+The framework owns identity (a visitor and a user in a signed cookie,
+no session table); the project owns accounts. A session change applies
+only if the handle's writes commit. A sign-in lasts a fixed 30 days.
+Authorization is by hand in each handler. The cookie is HttpOnly and
+SameSite=Lax with no Secure attribute; the server checks no Origin.
+
+### The owner's verdict, 2026-12-13
+
+The owner approved these six ("Yes"), put after the chat's review and a
+TigerBeetle review asked without a hint:
+
+1. **The server refuses a cross-site write.** On a request that is not
+   a GET or HEAD: refused when `Sec-Fetch-Site` is present and is not
+   `same-origin` or `none`, or when `Origin` is present and its host
+   is not the request's `Host`; answered with the failure page. No
+   handler syntax, no token. SameSite=Lax alone is not enough: a form
+   on another site posted to a sign-in address is sent with no cookie,
+   so the server makes a new visitor and signs that browser into the
+   attacker's account. A project that takes cross-origin writes on
+   purpose would need a flag; none is planned.
+2. **The build refuses a GET route that writes or changes a session.**
+   Lax still sends the cookie on a top-level GET, and today only a
+   live route's method is checked.
+3. **The cookie is always `Secure`, and named with the `__Host-`
+   prefix.** Today its safety depends on a proxy the developer has to
+   configure. Browsers accept a Secure cookie on `http://localhost`
+   (the review's inference: to be checked when built).
+4. **The example and the guide give an account an id of its own**
+   (`ctx.random.id("user")`), not the browser's visitor id. As
+   written it is a bug: `users.user_id` is the primary key, so a
+   browser that signs out and signs up a second email collides and
+   can never make the second account.
+5. **Authorization stays in the handler.** The chat's
+   `// authenticated` directive is not taken up: what a signed-out
+   person sees is the project's page, which a status and its render
+   already give; a refusal by the framework would need a page the
+   project does not own, and it would cover only half of
+   authorization (whose record this is stays a query).
+6. **The rest stays**: the four shapes of `session` (the SDK refuses a
+   malformed one whole), the fixed 30 days (a stated bound), a copied
+   cookie outliving a sign-out (bounded by the 30 days, closed by a
+   revoke; the price of no session table, which the owner chose on
+   2026-12-12), the session change carried on the handle's return.
+
+### What the reviews read in the code
+
+- No road applies a session change whose writes did not commit (both
+  the sidecar's and the native one read by the review).
+- A sign-in can be lost after it committed when the client goes before
+  the cookie reaches it; the login code is spent, so the person asks
+  for another (the review's inference, not traced).
+- A sign-in or sign-out from an operation that is a read runs with no
+  transaction and no log entry: harmless, the cookie being the only
+  state, and owed one line in `decision-sessions.md`.
+- A worker's operation and a cron have no visitor and no user; they
+  may revoke, not sign in.
+
+### Owed
+
+- The four rulings that change code (1 to 4); none is built.
+- Tests and scripts that post will need an `Origin` or a
+  `Sec-Fetch-Site` that passes, or none at all.
