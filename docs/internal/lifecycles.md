@@ -61,7 +61,13 @@ Why:
   (`decision-handler-owns-response.md`) and reads nothing: it works
   from the prefetched rows and what its handle decided. The owner,
   2026-12-13: "there's no realistic reason why render should read from
-  the db" (audit, piece 6).
+  the db" (audit, piece 6). This is not a limitation: a write answers
+  what happened and a read shows the state after it ("the commit would
+  communicate back to the client and then fire a read operation"), as
+  TigerBeetle answers a create with result codes and a balance is a
+  lookup. One mutation at a time makes what the handle decided exactly
+  what the database holds; a live page is the read that follows.
+  Examples: `docs/guide/after-a-write.md`.
 - **Annotations are comments bound to the function under them; a
   skipped phase is still written** (audit, piece 1).
 

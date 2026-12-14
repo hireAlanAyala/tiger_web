@@ -1,5 +1,13 @@
 # Design 008: Render Gets Read-Only DB Access
 
+**Overruled 2026-12-13.** A render reads nothing, in any language: the
+owner, "there's no realistic reason why render should read from the db".
+The ruling, its reasons and the history of the sidecar's third exchange
+are in `docs/plans/syntax-audit.md`, piece 6; for users,
+`docs/guide/after-a-write.md`. What follows is kept as the record of
+what was decided before, and of the Zig `render(ctx, db)` that is still
+in the code until the poly-language step removes it.
+
 ## Problem
 
 After a mutation commits, the handler's render phase needs to show the

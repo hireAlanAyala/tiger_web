@@ -961,9 +961,13 @@ client and then fire a read operation." A mutation answers what
 happened; the state after it is a read operation's to show, asked for
 by the client (a live page does so by itself). It is TigerBeetle's
 split: a create replies with result codes, and balances are a lookup.
-Owed to the guide: the database assigns nothing a page needs
-(auto-increment numbers, defaults); what a page shows after a write
-comes from the handler or from a read that follows.
+Written for users, with examples: `docs/guide/after-a-write.md` (say
+what happened from the handler's values; show the new state with a
+read, live or asked for after the answer; a number the page shows is
+made by the handler, the database assigns nothing; "did it exist" is
+prefetched). Its examples use today's names (`msg`, `ctx.body`) and
+are renamed with the rest. They were written from the rules and not
+run.
 
 ### Owed
 

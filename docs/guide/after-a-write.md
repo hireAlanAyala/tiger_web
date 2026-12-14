@@ -1,0 +1,173 @@
+# After a write: showing what changed
+
+A `render` never reads the database. It makes its page from the rows
+`prefetch` read and from what `handle` decided. This page shows why
+that is enough, with the cases where you might expect to need a read
+after the write.
+
+The rule in one line: **a write answers what happened; the state after
+it is shown by a read.**
+
+That is not a restriction to work around. It is the same split a bank
+ledger uses (TigerBeetle answers a transfer with a result code, and a
+balance is a separate lookup), and it is what keeps every `render` a
+plain function of its inputs: the same inputs give the same page, so a
+recorded request can be replayed and a live page can be rendered again
+exactly.
+
+## 1. Say what happened: the handler already knows
+
+One operation at a time runs between reading its rows and committing
+its writes, so nothing else changes those rows in between. What
+`handle` decided is what the database will hold.
+
+```ts
+// [prefetch] .transfer_inventory
+export function prefetch(msg, db) {
+  return { source: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.id) };
+}
+
+// [handle] .transfer_inventory
+export function handle(ctx, db) {
+  if (ctx.prefetched.source.inventory < ctx.body.quantity) return "insufficient_inventory";
+  db.execute("UPDATE products SET inventory = inventory - ?2 WHERE id = ?1", ctx.id, ctx.body.quantity);
+  return "ok";
+}
+
+// [render] .transfer_inventory
+export function render(ctx) {
+  switch (ctx.status) {
+    case "ok": {
+      const left = ctx.prefetched.source.inventory - ctx.body.quantity;
+      return `<div id="notice">Transferred. ${left} left.</div>`;
+    }
+    case "insufficient_inventory":
+      return `<div id="notice">Not enough stock.</div>`;
+  }
+}
+```
+
+No read is needed to know `left`: it is the row that was read, less
+what was written.
+
+## 2. Show the new state: a read operation does it
+
+The page that shows an order is a read operation of its own. Make it a
+[live page](live-partial-updates.md) and it shows every change to the
+order without any code in the operations that write:
+
+```ts
+// [route] .get_order
+// match GET /orders/:id
+// live
+export function route(req) { return { id: req.params.id }; }
+
+// [prefetch] .get_order
+export function prefetch(msg, db) {
+  return { order: db.query("SELECT id, status, total_cents FROM orders WHERE id = ?1", msg.id) };
+}
+
+// [render] .get_order      the whole order page, from the row as it is now
+```
+
+```ts
+// [handle] .complete_order
+export function handle(ctx, db) {
+  db.execute("UPDATE orders SET status = 'confirmed' WHERE id = ?1", ctx.id);
+  return "ok";
+}
+
+// [render] .complete_order
+export function render(ctx) {
+  return `<div id="notice">Payment received.</div>`;
+}
+```
+
+What happens when the person presses "Pay":
+
+1. `complete_order` commits and answers "Payment received."
+2. The server sees that the order page read a table that was just
+   written, runs `get_order` again, and sends the open page its new
+   state.
+
+The order page reads fresh rows through its own `prefetch`. The write
+did not have to know what the page shows, and the page is right even
+when the change came from somewhere else: a worker, a cron, another
+person.
+
+The same is true without a live page: after the write is answered, the
+browser asks for `GET /orders/:id`, and that read shows the state after
+the commit. Commit, tell the client, then read.
+
+## 3. A value the page must show: you supply it
+
+The database assigns nothing a page needs. A value the person will be
+shown is made by the handler, so `render` has it without reading.
+
+An id:
+
+```ts
+// [handle] .create_order
+export function handle(ctx, db) {
+  db.execute("INSERT INTO orders (id, total_cents) VALUES (?1, ?2)", ctx.id, total);
+  return "ok";
+}
+// render: ctx.id is the order's id
+```
+
+A running order number, from a counter row the operation reads and
+writes itself:
+
+```ts
+// [prefetch] .create_order
+export function prefetch(msg, db) {
+  return { counter: db.query("SELECT value FROM counters WHERE name = 'order_number'") };
+}
+
+// [handle] .create_order
+export function handle(ctx, db) {
+  const number = ctx.prefetched.counter.value + 1;
+  db.execute("UPDATE counters SET value = ?1 WHERE name = 'order_number'", number);
+  db.execute("INSERT INTO orders (id, number, total_cents) VALUES (?1, ?2, ?3)", ctx.id, number, total);
+  return "ok";
+}
+
+// [render] .create_order
+export function render(ctx) {
+  const number = ctx.prefetched.counter.value + 1;
+  return `<div id="notice">Your order number is #${number}</div>`;
+}
+```
+
+Two orders cannot get the same number: one mutation runs at a time.
+Do not use an auto-increment column or a column default for a value a
+page shows: nothing in your code would know it.
+
+## 4. "Did it already exist?": read it first
+
+Do not write blind and ask afterwards. Read the fact in `prefetch` and
+decide in `handle`; the UNIQUE index stays as the backstop
+([where a rule goes](where-a-rule-goes.md)).
+
+```ts
+// [prefetch] .create_collection
+export function prefetch(msg, db) {
+  return { existing: db.query("SELECT id FROM collections WHERE name = ?1", msg.body.name) };
+}
+
+// [handle] .create_collection
+export function handle(ctx, db) {
+  if (ctx.prefetched.existing) return "name_taken";
+  db.execute("INSERT INTO collections (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
+  return "ok";
+}
+```
+
+## In short
+
+| You want | Do |
+|---|---|
+| to say what the write did | compute it in `render` from the rows read and the request's body |
+| to show the record after the write | a read operation, live or asked for after the answer |
+| to show a number or id made at the write | make it in the handler, not in the database |
+| to know whether a row was there | prefetch it and return a status |
