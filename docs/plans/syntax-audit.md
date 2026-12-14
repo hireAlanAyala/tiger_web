@@ -932,6 +932,21 @@ missing is narrower: a handle cannot hand its render a value it
 computed (a status carries no data), so a render works it out again
 from the same rows. Not ruled on.
 
+The owner, 2026-12-13, of what a Zig render can do and a TypeScript one
+cannot (read a value the database assigned, such as an auto-increment
+order number, after the commit): "I thought the sidecar could do those
+example it would just run an unoptimized code path." Checked: it could,
+in the design of 2026-03-25 (commit 8b5f59f, "Two pipelines, shared
+building blocks"): after the writes committed the server ran the
+render's own declared SQL and made a third exchange for the page
+(`execute_render_sql`, `exchange_render`, "RT3"). That road was removed
+when the protocol was folded to one trip, and nothing replaced it:
+today no sidecar road runs a render after the commit, optimized or not.
+The Zig road still does (`render(ctx, db)`, `handler.zig`; used by
+`complete_order.zig`). Not ruled on: whether the slower road comes
+back for a render that declares reads, as a prefetch that the build
+cannot read takes two trips today.
+
 ### Owed
 
 - Nothing enforces escaping today.
