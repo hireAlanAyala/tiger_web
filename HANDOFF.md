@@ -1,0 +1,238 @@
+# Handoff: Tiger Web, 2026-12-14
+
+For whoever picks this work up from the repository. It covers the
+session of 2026-12-12 and 13: the debugging tools that were built, the
+syntax audit that followed, and the two fixes that are ruled and not
+built. Read `CLAUDE.md` first; this page assumes it.
+
+## Where things stand
+
+- `main` is pushed and every commit passed the gates. The newest commit
+  before this page is `337ad3b`.
+- **No code changed on 2026-12-13.** That day was design: the owner
+  audited the developer-facing syntax piece by piece and ruled on it.
+  The rulings are recorded; none is built.
+- **The next work is two fixes the owner called mission critical**
+  (top of `docs/plans/todo.md`). Both are ruled and ready to build.
+- The one file to leave alone: `src/scripts/cfo_supervisor.sh` shows as
+  modified in the owner's checkout. It is the owner's own uncommitted
+  change. Never commit it and never stash the whole tree.
+
+## What was built (2026-12-12, all on `main`)
+
+The theme was debugging: a failed request should explain itself, and
+any recorded call should be runnable again.
+
+| Built | Commit | Where to read |
+|---|---|---|
+| Handlers cannot reach the clock, randomness, `fetch` or timers: refused by the build and again when the code runs | `ae0f376`, `fb99185` | `packages/ts/src/ambient.ts`, `docs/internal/decision-handler-determinism.md` |
+| Randomness given by the framework, `ctx.random` (protocol 13) | `f1a5e0a` | `src/framework/handler_random.zig`, `decision-handler-random.md` |
+| The failure record: a reference on every failure page and log line, a record per failed request, worker run, cron run and stream render | `668f863`, `bdd2da9` | `src/framework/failure_record.zig`, `decision-failure-record.md` |
+| Every answered call recorded in development (`--failures-calls`) | `7f045c2` | `src/sim_sidecar_calls.zig` |
+| `tiger-web replay`: a recorded call given to today's handlers and the answers compared; `--all` for every record | `16ee6c4`, `18936c1`, `a651934` | `src/replay_command.zig`, `packages/ts/src/replay.ts`, `dispatch.ts` |
+| A fingerprint of the handlers' code in every record (protocol 14), so a difference is labelled "same code" or "changed" | `4663f32` | `packages/ts/src/fingerprint.ts` |
+| A call exported as text a developer can edit and run | `b2bc2e0` | `src/call_text.zig`, `src/call_text_fuzz.zig` |
+| The development failure page shows the record; every record has a duration (format 4) | `c761eb6` | `src/framework/failure_page.zig` |
+| Production reserves the record file's space at start | `30be21e` | `failure_record.zig` `space_reserve` |
+| npm dependencies pinned, lockfiles committed, `npm ci` everywhere | `f38eb55` | `src/scripts/gates.sh` |
+| The scanner's body checks moved to their own file (the scanner was near the 256 KiB blob limit) | `9ef06b2` | `src/annotation_body_checks.zig` |
+| Application rules: go in the schema (CHECK, UNIQUE) and in `assert`; nothing new built | `f0758a6` | `decision-application-rules.md`, `docs/guide/where-a-rule-goes.md` |
+
+For users: `docs/guide/failures.md`.
+
+## What was decided (2026-12-13, documents only)
+
+The owner is reviewing what a developer writes, one piece at a time.
+The procedure: show the surface as it is today, ask the owner's
+architecture chat and a TigerBeetle-minded review whether it is right,
+the owner rules, the ruling is recorded, nothing is built.
+
+**The record is `docs/plans/syntax-audit.md`.** Each piece has the
+syntax as written, the owner's verdict in their words, what was left
+and why, and an "Owed" list of what the code does not yet do.
+
+| Piece | Ruling, in short |
+|---|---|
+| 1 Annotations | An annotation binds the function under it. Function names are not checked, phases may be in any file, a skipped phase is still written. |
+| 2 Route | A route passes on `{ id?, data }` or refuses with no reason. The address alone decides which operation owns a request. The id is the developer's: never required, never made up. |
+| 3 Prefetch | Declared, named reads the server runs. A list's limit is written in the SQL and required. SQL is a literal. `db.query` finding a second row fails. `msg` becomes `ctx`. |
+| 4 Handle | The surface stays. A write's SQL is a literal. A write may state how many rows it expects. Write ownership (`// writes:`) is owed as its own work. |
+| 5 Statuses | The returns are the declaration and must be literals; no declaration line. A missing return and an unknown status are errors. Render is checked both ways. |
+| 6 Render | A plain function returning a string. **It reads nothing, in any language.** Escaping belongs to each language's adapter. Datastar is to be replaced by the project's own client engine, so its specifics are not polished. |
+| 7 Sessions | The server refuses cross-site writes. The build refuses a GET that writes. The cookie is always `Secure`. Authorization stays in the handler. |
+| 10 Workers | Settled ahead of its turn; see below. |
+
+Pieces 8, 9, 11 to 16 are not reviewed: time and randomness,
+assertions and helpers, crons (one question: keep as built or reshape),
+live pages, schema, project files, the CLI, the text form of a call.
+
+Two pages were written to hold the reasoning:
+
+- `docs/internal/lifecycles.md`: the request, the worker, the cron and
+  the live page, why each has its shape, and the older records it
+  overrules. Read this before trusting any `decision-*.md`.
+- `docs/guide/after-a-write.md`: why a render that reads nothing is
+  enough, with four worked cases.
+
+### Why the big decisions went the way they did
+
+- **A worker names an ordinary operation.** The owner's design from
+  March and April 2026 had a worker re-enter the application as a new
+  input; December's build gave each worker a special `handle` of its
+  own that cannot prefetch. The owner: "a major problem and a miss."
+  Now: a worker is one async function; its code calls
+  `operation.payment_charged(id, data)`; the call is a record the
+  server submits once when the worker ends; the operation enters at its
+  prefetch and skips its route. `operation` exists only in a worker.
+- **Every worker has `// failed .operation`**, required, with no opting
+  out. A worker that times out or dies runs no code, so the failure's
+  destination must be known outside it (the same reason a cloud
+  function's on-failure destination is configuration).
+- **No automatic retries**, including after a process death or a
+  restart. The owner: "We favor manual retries." The failure is written
+  into the application's state, the person's page shows it, and trying
+  again is a new request.
+- **A render reads nothing.** One mutation runs at a time, so the rows
+  read plus what the handle decided give the state after the commit;
+  the state after a write is shown by a read operation the client asks
+  for. TigerBeetle does the same: a create answers with result codes
+  and a balance is a lookup.
+- **Literals where the build must read**: SQL in prefetch and handle,
+  and a handle's returned status. The build reads source text, so
+  anything it must know has to be written out.
+- **No declarations that repeat the code.** A proposed `// outcomes`
+  line was refused: it would be a second copy of the returns.
+- **The framework is a compile step.** The owner accepts the build
+  rewriting source for cleaner syntax and expects source maps
+  eventually. Do not count "the running code differs from the written
+  code" against a syntax.
+
+## What is open or unfinished
+
+**Ruled, ready to build, in this order:**
+
+1. **Workers name ordinary operations.** The plan is
+   `docs/plans/worker-operations.md`: the rules, what stays underneath,
+   six decisions (all ruled), the work by layer and the build order.
+   About 70 tests encode today's shape. Two traps from the inventory:
+   an operation a worker submits must leave a log entry even when it
+   writes nothing, and its prefetch has no route to trace parameters
+   through.
+2. **A phase is bound to its annotation.** Today the TypeScript adapter
+   calls `mod.route`, `mod.prefetch`, `mod.handle`, `mod.render` by
+   fixed name in one module per operation, so a `[handle]` above a
+   function of another name never runs and its writes are lost with no
+   error. Read from the code, not yet reproduced in a test. See the top
+   of `docs/plans/todo.md`.
+
+**Owed from the audit, not built:** the "Owed" list under each piece in
+`syntax-audit.md`. The ones a user would hit first:
+
+- The example's sign-up makes an account's id equal to the browser's
+  visitor id, which is the table's primary key: a second sign-up from
+  the same browser fails for good. The guide teaches the same pattern.
+- A handle that forgets to return is treated as `ok` and its writes
+  commit.
+- Nothing refuses a cross-site POST; the cookie has no `Secure`.
+- `db.query` silently keeps the first of several rows.
+- The Zig render can still be given a database handle
+  (`render(ctx, db)`, used once in `complete_order.zig`); it is to go.
+
+**Not ruled; ask the owner, do not decide:**
+
+- Whether writes recorded before a non-`ok` status commit (today) or
+  are discarded.
+- How the TypeScript adapter escapes automatically: a build check, the
+  build inserting the escape, or a tagged template.
+- The spelling of a write's row expectation (`.expectRows(1)` was a
+  suggestion).
+- What `// query q` means, and the names of the body-reading helpers.
+- Crons: keep as built or reshape like workers.
+- Foreign keys are not enforced (SQLite's checking was never turned
+  on).
+
+**After the audit, in the owner's order:** the poly-language adapters,
+an agent building a small project in an isolated machine with its
+issues written down, then a real application.
+
+**Known caveats in what was written:**
+
+- The examples in `docs/guide/after-a-write.md` were written from the
+  rules and not run. They use today's names (`msg`, `ctx.body`), not
+  the ruled ones (`ctx`, `ctx.data`).
+- `lifecycles.md` draws its reasons from an agent's reading of about
+  twenty decision records; eight quotes were checked against their
+  files, not all.
+- Several older `decision-*.md` files now contradict the rulings. They
+  are listed at the end of `lifecycles.md` and have not been rewritten.
+
+## How to run and test
+
+One-time setup:
+
+```
+sh zig/download.sh
+npm ci
+cd examples/ecommerce-ts && npm ci
+```
+
+The gates every commit must pass (over ten minutes; a pre-commit hook
+refuses a tree that did not pass):
+
+```
+bash src/scripts/gates.sh
+```
+
+For a commit of Markdown only (seconds):
+
+```
+bash src/scripts/gates.sh --docs
+```
+
+The pieces, when working on one area:
+
+```
+./zig/zig build unit-test
+./zig/zig build test
+./zig/zig build test-sidecar
+./zig/zig build test-project
+./zig/zig build fuzz -- smoke
+./zig/zig build bench
+```
+
+Running the example and the debugging tools, from
+`examples/ecommerce-ts`:
+
+```
+npm run dev
+tiger-web failures tiger_web.db
+tiger-web replay tiger_web.db <reference>
+tiger-web replay --all tiger_web.db
+```
+
+In this repository the CLI is `zig-out/dist/tiger-web` (built by
+`./zig/zig build cli`); `zig-out/bin/tiger-web` is the reference shop's
+server.
+
+## Working rules that are easy to break
+
+- Run the gates, then commit in a separate command, then read
+  `git show --stat`. Commit with explicit paths.
+- The docs gate wants exactly one top-level `# Title` per Markdown
+  file.
+- No blob over 256 KiB may enter history. `src/framework/server.zig` is
+  about 20 KB under: additions there are call sites, and new logic goes
+  in `server_workers.zig` or a file of its own.
+- A wire change lands in Zig, TypeScript and the simulated sidecar in
+  one commit, and the other language is then mutated to prove a test
+  catches it.
+- Developer-facing syntax, new primitives and reversals of a recorded
+  decision are the owner's to rule. Present the surface, the options
+  and a recommendation; record the verdict in the owner's words.
+- When a reviewer proposes new syntax, check it against the owner's
+  standing tastes before recommending it: no second copy of a fact, no
+  extra phases, no triggers, no configurable failure page, nothing that
+  defaults in silence, the smallest rule that closes a real hole.
+- A review handed a hypothesis tends to confirm it. Brief reviewers
+  with the code and the question, not the answer, and check what comes
+  back against the source before recording it.
