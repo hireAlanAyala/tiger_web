@@ -921,8 +921,7 @@ commit", which is true only of the Zig path).
 
 Left by that: one document for a navigation and a Datastar request
 (the chat: write one document with stable element ids, never branch on
-the transport). Carried to the poly-language step: the Zig render may
-read the database after the commit and the TypeScript one may not.
+the transport).
 
 Why no read phase is needed (the session's, at the owner's question):
 one mutation runs at a time between its reads and its commit, so the
@@ -943,9 +942,18 @@ render's own declared SQL and made a third exchange for the page
 when the protocol was folded to one trip, and nothing replaced it:
 today no sidecar road runs a render after the commit, optimized or not.
 The Zig road still does (`render(ctx, db)`, `handler.zig`; used by
-`complete_order.zig`). Not ruled on: whether the slower road comes
-back for a render that declares reads, as a prefetch that the build
-cannot read takes two trips today.
+`complete_order.zig`).
+
+**Ruled by the owner, 2026-12-13: a render does not read the
+database.** "I think we decided that there's no realistic reason why
+render should read from the db. You can read from handle and render
+happens right after." The slower road does not come back. A render
+works from the rows prefetched and what its handle decided; a value
+the page must show is one the developer supplied (an order number
+drawn or counted in the handler), not one the database assigned, as
+with ids (piece 2). The Zig `render(ctx, db)` is the outlier and is
+removed in the poly-language step, with `complete_order.zig`'s read
+after the commit. `decision-render-db-access.md` is overruled.
 
 ### Owed
 

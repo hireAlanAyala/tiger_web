@@ -34,7 +34,7 @@ of a bug, "I can replay it by a hash" (2026-04-29).
 | route | turns the HTTP request into the operation's data `{ id?, data }`, or refuses | give a reason; choose among operations |
 | prefetch | declares named queries; the server runs them | read; depend on another query's rows; build SQL |
 | handle | decides from those rows: a status, writes, worker dispatches | read the database; wait |
-| render | makes the page from the status and the rows, after the commit | write |
+| render | makes the page from the status and the rows | write; read the database |
 
 Why:
 
@@ -57,8 +57,11 @@ Why:
 - **A list says its limit in the SQL**, and SQL is a literal. The
   owner: "So users don't get to skip setting the limit" (audit, piece
   3).
-- **Render owns the whole response** and may read
-  (`decision-handler-owns-response.md`, `decision-render-db-access.md`).
+- **Render owns the whole response**
+  (`decision-handler-owns-response.md`) and reads nothing: it works
+  from the prefetched rows and what its handle decided. The owner,
+  2026-12-13: "there's no realistic reason why render should read from
+  the db" (audit, piece 6).
 - **Annotations are comments bound to the function under them; a
   skipped phase is still written** (audit, piece 1).
 
@@ -189,6 +192,8 @@ a re-render would run its writes again).
 - `msg` in prefetch (now `ctx`): the guides and `decision-cron.md`.
 - "Each phase is a pure function" and the old phase names:
   `decision-user-space.md`.
+- A render given a database handle: `decision-render-db-access.md`,
+  and the Zig `render(ctx, db)`. Ruled out 2026-12-13.
 - Replay and determinism: `decision-prefetch-commit.md` ("The
   determinism question doesn't arise").
 - A handler "can still call `Date.now()`": `decision-operation-time.md`,
