@@ -29,6 +29,7 @@ application.
 7. Identity and sessions: visitor, user, sign in, sign out, revoke.
    **Reviewed 2026-12-13.**
 8. Time and randomness: `now`, `random.id`, `.int`, `.bytes`.
+   **Reviewed 2026-12-16.**
 9. Assertions and helpers: `assert`, `unreachable`, `price`, `shortId`.
 10. Workers: `// [worker]`, `// timeout`, `worker.name(id, body)`, the
     completion and `ctx.outcome`.
@@ -1063,3 +1064,148 @@ TigerBeetle review asked without a hint:
 - The four rulings that change code (1 to 4); none is built.
 - Tests and scripts that post will need an `Origin` or a
   `Sec-Fetch-Site` that passes, or none at all.
+
+## 8. Time and randomness
+
+As written today:
+
+```ts
+// [handle] .request_login_code
+export function handle(ctx, db) {
+  const code = String(ctx.random.int("login_code", 1000000)).padStart(6, "0");
+  const expires_at = ctx.now + 600_000;            // milliseconds, as ctx.now is
+  db.execute("INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, ?3)",
+    ctx.data.email, code, expires_at);
+  return "ok";
+}
+
+ctx.random.id("order")              // 32 lowercase hex digits, never all zeros
+ctx.random.int("login_code", n)     // a whole number in [0, n), 1 <= n <= 2^32
+ctx.random.bytes("token", 32)       // 1 to 256 bytes (a Uint8Array)
+
+// [prefetch] .purge_login_codes
+db.queryAll("... WHERE expires_at <= ?1 LIMIT 100", msg.now)   // one round trip
+```
+
+`now` is the wall clock in milliseconds, read by the server every tick
+(10 ms) and taken by an operation when it takes its slot: every phase
+of the operation gets the same value (`req.now`, `msg.now`, `ctx.now`).
+It is not clamped and not an ordering: two operations may share one,
+and a clock set back gives a later operation an earlier time
+(`decision-operation-time.md`, decision 4). The log entry is stamped
+with it in seconds. A native Zig handler has `ctx.fw.now` in seconds.
+
+`random` draws a value by name from a seed the server derives per
+operation from its secret key and the operation's reference
+(`handler_random.zig`, `decision-handler-random.md`). No state is kept:
+the same call gives the same value in every phase, and when a recorded
+CALL is replayed. Drawing the same name twice in one phase is allowed
+today and gives the same value twice.
+
+A phase cannot reach the machine's clock or randomness: the build
+refuses `Date.now()`, `new Date()`, `performance.now()`,
+`Math.random()` and the `crypto` draws in a handler's body
+(`annotation_body_checks.zig`), and the sidecar withholds them while a
+phase runs (`ambient.ts`). A `[worker]` function is given neither and
+may use the platform's.
+
+What is not closed today, read from the code:
+
+- **SQL.** Nothing refuses `random()`, `randomblob()`,
+  `CURRENT_TIMESTAMP`, `date('now')` and the like in a project's SQL.
+  The authorizer (`storage.zig`, `authorize`) refuses only the
+  framework's reserved tables, ATTACH and `writable_schema`; the build
+  does not read SQL for them. A schema default such as
+  `DEFAULT CURRENT_TIMESTAMP` runs on insert unseen. The example
+  schemas use none.
+- **The sidecar's time zone and locale** are whatever the machine has.
+  Nothing sets `TZ`, and `new Date(ctx.now).toLocaleString()` gives
+  another answer on another machine.
+- **The development key.** With `SECRET_KEY` unset the server warns and
+  uses its development key (`main.zig`), with which every drawn value
+  follows from a failure's reference. **Nothing refuses it:**
+  `tiger-web start` is the same command for development and
+  production, and there is no production mode for a check to hang on.
+
+### The owner's verdict, 2026-12-16
+
+On SQL, in the owner's words: "We need to refuse side effects at the
+right boundary for the db make the adapter provider in charge of
+removing side effect capabilities from the db." The other points the
+owner left to the session's judgment, reviewed as TigerBeetle's authors
+would. The owner accepted that review: "I like your verdict for eight".
+Recorded as the verdict:
+
+1. **The adapter strips SQL's side effects from the database handle it
+   gives a phase.** The SQLite authorizer denies by name `random`,
+   `randomblob`, `current_timestamp`, `current_date` and
+   `current_time`. `'now'` is an argument (`date('now')`), which the
+   authorizer cannot see, so the adapter's VFS supplies SQLite's clock
+   and fails it. A schema default such as `DEFAULT CURRENT_TIMESTAMP`
+   runs through the same handle on insert and is refused the same way.
+   No build check is added as a second copy of the rule. One test per
+   refused function, in Zig and in TypeScript, and a test must prove
+   that `'now'` is an error.
+2. **`ctx.now` and `ctx.random` stay.** A mutation's `now` becomes
+   `max(wall clock, the last mutation's now + 1)`, so the times
+   mutations record only go forward. One mutation runs at a time (the
+   mutation turn), and `now` is carried in the CALL and the log, so a
+   replay stays exact. A read keeps the wall clock as it is. This
+   overrules decision 4 of `decision-operation-time.md` ("Not
+   clamped") for mutations.
+3. **The same name drawn in two phases stays the same value; the same
+   name drawn twice within one phase is an error.** A second draw is a
+   copy-paste that silently gives two things one value. A loop builds
+   its names (`"line_" + i`).
+4. **The sidecar runs in UTC with a fixed locale.** No ban on
+   `toLocale*`: with the zone and locale fixed, it gives the same
+   answer everywhere.
+5. **Secrets drawn from `ctx.random` stay.** The guide says that the
+   record file is as sensitive as the database (a recorded CALL holds
+   the seed). Production refuses to start with the development key.
+6. **Left as they are:** `now` in milliseconds as a plain number, the
+   three draws (`id`, `int`, `bytes`), and workers given neither.
+
+### The chat's view
+
+The architecture chat agreed on keeping both primitives and on secrets
+from `ctx.random`. It wanted SQL refused at the build and at run time
+(the owner put the rule at one boundary, the adapter's), same-name
+draws left as they are, and a `toLocale*` ban at the build (ruling 4
+fixes the zone and locale instead). It did not raise a `now` that only
+goes forward, nor the development key.
+
+### Not settled by the verdict, read from the code
+
+- **A failed clock gives NULL, not an error.** In the vendored SQLite
+  (3.53.0), `sqlite3StmtCurrentTime` turns a failure of the VFS's
+  `xCurrentTimeInt64` into time 0, and `setDateTimeToCurrent` then
+  makes `date('now')`, `datetime('now')`, `julianday('now')`,
+  `strftime(..., 'now')` and `unixepoch('now')` return NULL with no
+  error. So ruling 1's test, as ruled, would fail. How `'now'` is made
+  an error is to be chosen when this is built; one road is for the
+  adapter to register its own `date`, `time`, `datetime`, `julianday`,
+  `strftime`, `unixepoch` and `timediff` over SQLite's (an
+  application-defined function of the same name takes the built-in's
+  place) and fail on `'now'`, `'subsec'` and no argument. Not decided
+  here.
+- **The last mutation's `now` after a restart.** The log stamps
+  seconds, and ruling 2 needs the last mutation's time in
+  milliseconds. Either the log keeps milliseconds or the server
+  starts from the last second it logged plus one. Not decided here.
+- **Ruling 3 needs state in a phase.** Today `random` keeps none. An
+  error on a second draw needs the names drawn so far in the phase,
+  and a stated limit on how many (with its reason and what an excess
+  gets, as `name_max` has).
+
+### Owed
+
+- Rulings 1 to 5; none is built.
+- No production mode exists for the development key's refusal to hang
+  on: `start` serves both. What marks production (a flag, the release
+  build, the absence of `--failures-on-page`) is to be named when it is
+  built.
+- `decision-operation-time.md` and `decision-handler-random.md` say
+  what ruling 2 and ruling 3 change; they are not yet rewritten.
+- The guide does not say that a recorded CALL is as sensitive as the
+  database.
