@@ -36,6 +36,7 @@ application.
     completion and `ctx.outcome`.
     **Reviewed 2026-12-16.**
 11. Crons: `// [cron]`, `// every`.
+    **Reviewed 2026-12-16.**
 12. Live pages: `// live`.
 13. Schema and rules: `schema.sql`, migrations, `schema apply`.
 14. Project files: `.tigerweb`, `package.json`, the generated
@@ -1460,3 +1461,104 @@ consistency as medium. It proposed no new syntax beyond the five.
   and its code go, one delivery of a completion.
 - The guide says what happens when worker slots are full, and that a
   worker's reads are not one snapshot.
+
+## 11. Crons
+
+As written today (`docs/guide/cron.md`, `decision-cron.md`):
+
+```ts
+// [cron] .purge_login_codes
+// every 1m
+
+// [prefetch] .purge_login_codes
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return {
+    expired: db.queryAll(
+      "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
+      msg.now,
+    ),
+  };
+}
+
+// [handle] .purge_login_codes
+export function handle(ctx: HandleContext, db: WriteDb): string { ... }
+```
+
+- `// [cron] .name` and `// every <N><unit>` (`s`, `m`, `h`; 1 second
+  to 24 hours) sit on an ordinary operation with its own `[prefetch]`
+  and `[handle]`: no route, no render, no function of the cron's own.
+  At most 16. TypeScript only; a `[cron]` in a Zig file is refused.
+- The server runs a cron's prefetch itself, always: a parameter may
+  only be `msg.now` or a number, and arithmetic on the time goes in
+  the SQL. A request's prefetch with a computed parameter takes a
+  second trip to the sidecar instead.
+- One run at a time for the whole server, the one due longest first.
+  The interval counts from the end of a run, in the server's ticks,
+  not from `now`. A failure backs off, up to five minutes; a run
+  refused for want of room for its workers saves nothing and is not a
+  failure. A failed run is kept in the failure record.
+- Nothing of the schedule is saved: every cron runs shortly after
+  every start, and missed runs are not made up.
+- The status the handle returns is only logged. A cron that neither
+  writes nor dispatches is allowed.
+
+### The review's questions, and the chat's answer
+
+The review asked four things, and ChatGPT was asked them on
+2026-12-16 before the owner ruled:
+
+1. A cron stays an ordinary operation on a schedule, with no function
+   of its own and no `operation.x` call (left open on 2026-12-13,
+   "Workers and crons"). The chat agreed: a schedule is one more
+   source of input, and a function that only calls `operation.x`
+   adds a step and no capability.
+2. A cron's handle returns nothing. The chat disagreed: it would give
+   crons a handle unlike every other, and `"nothing_due"` against
+   `"processed"` is useful in the log and in the simulator.
+3. The build refuses a cron that can neither write nor dispatch. The
+   chat disagreed: a cron that only reads can run assertions and
+   checks of consistency, and there is no hole to close.
+4. `every` stops at 1 hour. The chat disagreed: a lower limit does not
+   change what a restart does; the guide should say that `every` is
+   how often a cron looks, not a schedule it keeps.
+
+The session took the chat's side on 2, 3 and 4. Of the gaps the chat
+listed, one is new: a cron's prefetch is stricter than a request's
+for no reason a developer can see. The rest are already built or
+already owed: due-longest-first order, nothing saved on a refusal for
+room, ticks apart from `now`, batches bounded by `LIMIT`, the
+scheduler's fuzzer and simulator tests; per-cron statistics are an
+open entry in `docs/plans/todo.md`.
+
+### The owner's verdict, 2026-12-16
+
+The owner: "Yes", to the session's account after the chat's answer.
+Recorded as the verdict:
+
+1. **A cron stays an ordinary operation triggered by a schedule**
+   instead of a route: `// [cron]` and `// every` on the operation,
+   with no function of its own and no `operation.x` call. This closes
+   the open point of 2026-12-13 for crons.
+2. **The handle returns a status, as every handle does**; for a cron
+   it is logged.
+3. **A cron that only reads stays allowed.**
+4. **`every` keeps its range, 1 second to 24 hours.** The guide says
+   that it sets how often a cron looks, not a schedule kept across a
+   restart.
+5. **A cron's prefetch follows a request's rules.** A parameter the
+   server cannot compute takes the sidecar's trip, as a request's
+   does, instead of being refused by the build.
+
+### Owed
+
+- Ruling 5: a cron's prefetch run by the sidecar when a parameter is
+  computed, with the second kind of CALL `decision-cron.md` chose not
+  to add; the build's refusal and the guide's "What a cron's prefetch
+  may read" go.
+- The guide's "What it promises" says `every` is how often a cron
+  looks, not a schedule it keeps.
+- Per-cron statistics for the developer (last run, failures in a row,
+  next run, refusals for room, how long a run took), already open in
+  `docs/plans/todo.md`.
+- Native Zig crons, already deferred, under piece 9's one rule for
+  every language.
