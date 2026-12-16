@@ -38,6 +38,7 @@ application.
 11. Crons: `// [cron]`, `// every`.
     **Reviewed 2026-12-16.**
 12. Live pages: `// live`.
+    **Reviewed 2026-12-16.**
 13. Schema and rules: `schema.sql`, migrations, `schema apply`.
 14. Project files: `.tigerweb`, `package.json`, the generated
     `tigerweb/` directory.
@@ -1562,3 +1563,90 @@ Recorded as the verdict:
   `docs/plans/todo.md`.
 - Native Zig crons, already deferred, under piece 9's one rule for
   every language.
+
+## 12. Live pages
+
+As written today (`docs/guide/live-partial-updates.md`,
+`docs/internal/decision-live-updates.md`):
+
+```ts
+// [route] .get_order
+// match GET /orders/:id
+// live
+```
+
+```html
+<script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.7/bundles/datastar.js"></script>
+<div id="order" data-init="@get('/orders/${id}', {retry: 'error'})">
+```
+
+- `// live` under `// match GET` makes a page live. The build refuses
+  it on a route with no `// match GET`, with no render, or whose
+  handle may write or dispatch a worker. TypeScript only.
+- After a commit, a page is rendered again when a table it read was
+  written, the whole table at once, through the whole pipeline with a
+  fresh operation time. A page equal to the last one sent is not sent.
+- Every phase is given `now` and `random`, and each re-render is a new
+  operation with new values, so a page that shows either is sent
+  again on every write to a table it reads. Only the guide warns.
+- The page opens its stream by hand: the pinned Datastar script, and
+  an element with a stable `id` whose `data-init` asks for the same
+  route with `{retry: 'error'}`. If that element changes, Datastar
+  opens the stream again on every update: measured, about 5,000
+  requests in 4 seconds.
+
+### The review's questions, and the chat's answer
+
+The review asked three things, and ChatGPT was asked them on
+2026-12-16 before the owner ruled:
+
+1. `// live` stays as it is. The chat agreed: one line says the whole
+   intent, with no subscription, dependency or invalidation to
+   declare.
+2. The build refuses `now` and `random` in a live page's handle and
+   render. The chat asked for more: every phase of a live operation,
+   route and prefetch too, or the values come in through another
+   phase. The session took the chat's side: a live page is rendered
+   again only when a table it read is written, so anything computed
+   from the time goes stale as time passes, whatever phase computed it.
+3. The future client engine opens the stream itself, so `// live` is
+   all a page says. The chat agreed, and added what the engine owes.
+
+Of the gaps the chat listed, most are already built: a live
+operation's handle that answers a session change is refused as a
+violation; SQLite's authorizer reports the tables read through views,
+trigger bodies and foreign key actions; a slow browser holds no queue
+(one event in flight, changes within 500 ms sent as one, only the
+latest page); and the streams have simulator tests
+(`src/sim_sidecar_streams.zig`) and a fuzzer (`src/live_fuzz.zig`).
+Two are real, and `decision-live-updates.md` already lists them under
+"What it does not cover": a session that expires keeps its stream
+until the stream's lifetime ends, at most 12 minutes, and a change to
+a row that decides access, when the page's queries do not read it,
+neither ends the stream nor sends it again.
+
+### The owner's verdict, 2026-12-16
+
+The owner: "Record it", to the session's account after the chat's
+answer. Recorded as the verdict:
+
+1. **`// live` stays as it is**: one line under `// match GET`.
+2. **The build refuses `now` and `random` in every phase of a live
+   operation**: route, prefetch, handle and render, and what they
+   call.
+3. **The future client engine opens the stream itself.** `// live` is
+   all a page says: no script tag, no `data-init`, no element id.
+   Datastar is left as it is, by piece 6's ruling.
+
+### Owed
+
+- Ruling 2: the build's refusal, with tests, and the guide's warning
+  turned into the rule.
+- Ruling 3, for the client engine: a stream belongs to the page's
+  lifetime, not to an element; navigating away closes it; an older
+  page never replaces a newer one; a page that arrives keeps unsaved
+  form input, focus, the cursor and the client's own signals.
+- A session that expires ends its streams when it expires, not when
+  the stream's lifetime ends.
+- A change to a row that decides access ends or re-renders the streams
+  that depend on it, even when the page's queries do not read it.
