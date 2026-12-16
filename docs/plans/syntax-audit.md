@@ -31,6 +31,7 @@ application.
 8. Time and randomness: `now`, `random.id`, `.int`, `.bytes`.
    **Reviewed 2026-12-16.**
 9. Assertions and helpers: `assert`, `unreachable`, `price`, `shortId`.
+   **Reviewed 2026-12-16.**
 10. Workers: `// [worker]`, `// timeout`, `worker.name(id, body)`, the
     completion and `ctx.outcome`.
 11. Crons: `// [cron]`, `// every`.
@@ -1209,3 +1210,129 @@ goes forward, nor the development key.
   what ruling 2 and ruling 3 change; they are not yet rewritten.
 - The guide does not say that a recorded CALL is as sensitive as the
   database.
+
+## 9. Assertions and helpers
+
+As written today:
+
+```ts
+import { assert, unreachable, price, shortId } from "tigerweb-node";
+
+assert(products.length <= items.length, "at most one row per product asked for");
+throw new Error("unreachable: " + ctx.status);   // closes every render's switch
+price(p.price_cents)                             // "$12.50"
+shortId(o.id)                                    // the first 8 characters
+```
+
+The four are plain functions in `packages/ts/src/types.ts`:
+
+- `assert(condition: unknown, msg: string)` throws
+  `Error("assertion failed: " + msg)` when the condition is falsy. The
+  example uses it three times, on rows a handler relies on
+  (`create_order.ts`, `verify_login_code.ts`). A thrown assertion
+  fails the request: nothing applied, recorded with its text, replayed
+  with its stack (`decision-application-rules.md`).
+- `unreachable(x: never)` throws. It is meant to close a `switch`, but
+  `RenderContext.status` is a `string`, so `unreachable(ctx.status)`
+  does not type-check. Every render in the example writes the throw by
+  hand instead.
+- `price(cents)` returns `"$" + (cents / 100).toFixed(2)`.
+- `shortId(id)` returns `id.slice(0, 8)`. The example never calls it;
+  it writes `o.id.slice(0, 8)`.
+
+What the review found, read from the code and run on 2026-12-16:
+
+- **A failed assertion can be caught.** It is a plain `Error`, so a
+  handler that wraps its code in `try { } catch { }` swallows it and
+  goes on. `phaseRun` (`ambient.ts`) throws again at the end of a
+  phase only a reach for the clock, randomness, the outside or a wait.
+- **`assert` takes anything.** It tests truthiness: `assert([], ...)`
+  and `assert(somePromise, ...)` pass.
+- **`price` gives a page a wrong value in silence**, and knows only
+  dollars: `price(null)` is `"$0.00"`, `price(undefined)` `"$NaN"`,
+  `price(-5)` `"$-0.05"`, `price(1.5)` `"$0.01"`, `price("199")`
+  `"$1.99"`.
+- **`shortId` checks nothing**: any string is cut to 8 characters.
+- **The two languages differ.** A failed `assert` in a native Zig
+  handler (`std.debug.assert`) stops the server; in TypeScript it
+  fails the one request. `decision-application-rules.md` says "never a
+  crash over a broken business rule".
+
+### The owner's verdict, 2026-12-16
+
+Given by voice; the transcription read "have Noah sort message", which
+is "no assert message". The owner: "For number two, have no assert
+message and write down why Tiger Beetle has no assert message as well.
+We will adopt this. For number five, in development, crash the server.
+In production, fail the request. And I agree with the rest." Recorded
+as the verdict:
+
+1. **A failed assertion fails its phase even when the handler catches
+   it**, as a reach for the clock already does: the first failure of a
+   phase is thrown again when the phase ends, whatever the handler
+   returned. **`assert` takes only a boolean**
+   (`condition: boolean`), so `assert(rows.length)` and
+   `assert(promise)` are type errors.
+2. **An assertion has no message.** `assert(products.length <=
+   items.length)`. Adopted from TigerBeetle, for the reasons below.
+3. **`unreachable` is removed from the SDK.** The hand-written throw
+   that closes a render stays until the source rewriting removes it
+   (piece 6, Owed); the build's check that a render covers its
+   handle's statuses both ways (piece 5) is what holds the switch.
+4. **`price` and `shortId` move out of the framework into the
+   example**, as the shop's own helpers. The SDK ships no helper that
+   knows a shop's domain.
+5. **In development a failed assertion crashes the server; in
+   production it fails the request.** Asked of the Zig handler's
+   assertion, and put as one rule for every language's adapter; the
+   session records it as applying to every language.
+
+### Why TigerBeetle has no assertion message
+
+TigerBeetle writes Zig, whose `std.debug.assert` takes one argument,
+a `bool`: there is no place for a message, and `docs/TIGER_STYLE.md`
+gives no rule about one because it needs none. What the style guide
+does say shows where the information goes instead:
+
+- **The line is the message.** A failed assertion stops the program
+  with a stack trace that names the file and the line, and the
+  condition written there says what was expected.
+- **Split assertions give the precision.** "Split compound
+  assertions: prefer `assert(a); assert(b);` over `assert(a and
+  b);`. The former is simpler to read, and provides more precise
+  information if the condition fails."
+- **The why is a comment.** "Don't forget to say why. Code alone is
+  not documentation. Use comments to explain why you wrote the code
+  the way you did." And "On occasion, you may use a blatantly true assertion instead of
+  a comment as stronger documentation".
+- **An assertion is for the programmer.** "Assertions detect
+  programmer errors. Unlike operating errors, which are expected and
+  which must be handled, assertion failures are unexpected." The one
+  who reads a failure has the source, and its line says more than a
+  string beside it, which can drift from the condition it describes.
+
+For Tiger Web the same holds: the failure record keeps the stack, and
+`tiger-web replay` stops at the line. The three asserts in the example
+lose their strings; what the strings said becomes a comment above them
+where it is not already there.
+
+The first and third reasons are read from the style guide's text; the
+second and fourth are the session's reading of what follows from it,
+not words of TigerBeetle's.
+
+### Owed
+
+- `assert(condition: boolean): asserts condition`, with no message,
+  in `types.ts`; its failure kept as the phase's first failure and
+  thrown again by `phaseRun`.
+- `unreachable` out of `types.ts` and `index.ts`.
+- `price` and `shortId` out of the SDK; `price` into the example's own
+  helpers, with an assertion that its argument is a safe integer.
+- What text a failed assertion leaves in the failure record and log
+  line, with no message: at least the file and line it failed at.
+- Ruling 5 needs development and production told apart, which the
+  server cannot do today (piece 8, Owed). What a crash means for the
+  TypeScript sidecar in development (the sidecar stops, and the server
+  with it) is to be designed with it.
+- `decision-application-rules.md` ("recorded with its text") and the
+  guide's `where-a-rule-goes.md` follow the rulings.
