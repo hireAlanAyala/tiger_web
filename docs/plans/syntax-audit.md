@@ -34,6 +34,7 @@ application.
    **Reviewed 2026-12-16.**
 10. Workers: `// [worker]`, `// timeout`, `worker.name(id, body)`, the
     completion and `ctx.outcome`.
+    **Reviewed 2026-12-16.**
 11. Crons: `// [cron]`, `// every`.
 12. Live pages: `// live`.
 13. Schema and rules: `schema.sql`, migrations, `schema apply`.
@@ -1336,3 +1337,126 @@ not words of TigerBeetle's.
   with it) is to be designed with it.
 - `decision-application-rules.md` ("recorded with its text") and the
   guide's `where-a-rule-goes.md` follow the rulings.
+
+## 10. Workers
+
+Most of the worker surface was ruled on 2026-12-13 (piece 3, "Workers
+and crons", and `docs/plans/worker-operations.md`): a worker hands its
+result to an ordinary operation by calling `operation.x(...)`, each
+worker declares `// failed .op`, and there are no automatic retries.
+This review looked only at what those rulings leave open.
+
+As written today:
+
+```ts
+// [handle] .create_order
+worker.charge_payment(ctx.id, { amount: total });
+
+// [worker] .charge_payment
+// timeout 2m
+export async function charge_payment(ctx, db) {
+  const order = await db.query("SELECT total_cents FROM orders WHERE id = ?1", ctx.id);
+  return payments.charge(order.total_cents, { idempotencyKey: ctx.id });
+}
+```
+
+What the review found, read from the code on 2026-12-16:
+
+- **`// timeout` can be left out.** A worker that declares none is given
+  30 seconds (`worker_timeout_ms`, `annotation_scanner.zig`), the one
+  resource limit a developer sets that has a silent default.
+- **The failure operation is not told which worker failed.** It is told
+  how the worker ended, so one `// failed .job_failed` shared by
+  several workers cannot tell them apart, and the worker's data and the
+  framework's keys share one object.
+- **One operation per run is not confirmed** (the plan's rule 6), and
+  what a throw after the call means is not written down.
+- **A worker that passes its timeout keeps running.** The server ends
+  the run as `no_answer` and drops an answer that comes later, but the
+  function in the sidecar is not told and nothing stops it. Its `ctx`
+  holds only `id` and `body`.
+- **A worker's reads are looser than prefetch's.** `db.query` keeps
+  the first of several rows and takes SQL built at run time; nothing
+  stops `operation[name]`.
+
+### The owner's verdict, 2026-12-16
+
+Checked against ChatGPT first (below). The owner: "Yes", to all five
+with the two changes the review suggested after that check. Recorded
+as the verdict:
+
+1. **`// timeout` is required.** A worker without one is refused by the
+   build; the 30-second default goes.
+2. **The failure operation is given `{ worker, ended, data }`**, with
+   `ended` one of `"threw"` and `"no_answer"` and the worker's own data
+   under `data`, so a failure operation shared by several workers knows
+   which one failed and why.
+3. **One `operation.x` call per run.** A second call fails the run, and
+   so does a throw after the call: the recorded call is dropped and the
+   failure operation is submitted instead. A run has one outcome.
+4. **Workers get `ctx.signal`, and the framework stops a worker at its
+   timeout.** The signal, a standard `AbortSignal` that fires at the
+   timeout, lets a worker that cooperates stop cleanly; it is not
+   enough alone, because a worker can ignore it. The framework ends the
+   run itself, and its late answer stays refused.
+5. **A worker's reads and operation names follow prefetch's rules**:
+   SQL written out, a second row fails the read, operation names
+   written out. A worker keeps its reads one after another; it is not
+   prefetch.
+6. **The idempotency key of a charge outlives a person's retry.** A
+   retry after an `"unknown"` outcome is a new dispatch, and must reach
+   the payment service with the key of the attempt it repeats, or the
+   customer can be charged twice. The guide's rule that the key differs
+   for every dispatch changes with it.
+
+### The chat's view
+
+Asked on 2026-12-16 with the five recommendations. It agreed with 1,
+2, 3 and 5, adding to 5 that workers keep sequential, dependent reads.
+On 4 it asked for a change: an `AbortSignal` is advisory, so the
+framework must enforce termination and reject late results. It listed
+what the five miss and ranked them: one terminal outcome per dispatch,
+crash recovery without running the worker again, and enforced
+termination as critical; failure-operation delivery, idempotency
+across manual retries and bounded admission as high; worker read
+consistency as medium. It proposed no new syntax beyond the five.
+
+### What the chat's list comes to, read from the code
+
+- **Late answers** are already handled: a run past its timeout ends as
+  `no_answer` (`expire_past_deadline`, `worker_dispatch.zig`), and an
+  answer that comes later finds nothing waiting.
+- **A restart, and a failure operation that does not commit**, were
+  ruled on 2026-12-13 (`worker-operations.md`, decisions 1 and 2) and
+  are not built: a restart still runs the worker again, up to
+  `worker_runs_max` (3) times in one server process, and a completion
+  is still delivered up to three times.
+- **Full worker slots** work and are not written down: a handle is
+  refused when the pending index has no room, a dispatch waits for a
+  free slot, and its timeout counts from when its worker is sent.
+- **Stopping a worker** and **the key across a retry** are new; they
+  are rulings 4 and 6.
+- **A worker's reads do not see one moment of the database**: each
+  read sees what is committed when it runs. Worth a line in the guide.
+
+### Owed
+
+- The build refuses a `// [worker]` with no `// timeout`;
+  `worker_timeout_default_ms` and its uses go.
+- The failure operation's data as `{ worker, ended, data }`, in the
+  SDK's types, the guide and `worker-operations.md` (rule 4).
+- Rule 6 of `worker-operations.md` confirmed, with a throw after the
+  call ending the run as a failure.
+- `ctx.signal` in the worker's `ctx` (`sidecar.ts`), aborted at the
+  timeout; and a way for the server to end a run that ignores it,
+  which today means ending the sidecar process the worker runs in.
+  What that does to the other handlers in that process is to be
+  designed with it.
+- A worker's `db.query` holds to piece 3's rules; `operation[name]` is
+  refused by the build.
+- How a person's retry carries the key of the attempt it repeats, in
+  the example and in the guide's "Naming what the worker does".
+- `worker-operations.md` decisions 1 and 2 built: `worker_runs_max`
+  and its code go, one delivery of a completion.
+- The guide says what happens when worker slots are full, and that a
+  worker's reads are not one snapshot.
