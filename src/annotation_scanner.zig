@@ -78,6 +78,7 @@ const operation_uses_check = body_checks.operation_uses_check;
 const worker_reads_check = body_checks.worker_reads_check;
 const worker_targets = body_checks.worker_targets;
 const worker_uses_check = body_checks.worker_uses_check;
+const sdk_imports_check = body_checks.sdk_imports_check;
 
 // What an annotation binds, read once (`annotation_binding.zig` says
 // how), and the phases an operation needs.
@@ -1125,6 +1126,11 @@ pub const LanguageAdapter = struct {
     /// before it (TypeScript's `): {` and `Promise<{`), or by the
     /// keyword (Zig's `error{`, `struct {`).
     type_braces: enum { after_type_punctuation, after_type_keyword },
+    /// The module a handler imports the SDK from, `worker` and
+    /// `operation` among it (`sdk_imports_check`): the package's own
+    /// name. Empty: the language's handlers are native and take the
+    /// project's `worker` by its name (`const worker = t.worker;`).
+    sdk_specifier: []const u8,
 };
 
 /// Zig adapter.
@@ -1151,6 +1157,7 @@ pub const zig_adapter = LanguageAdapter{
     .constant_keyword = "",
     .declaration_forms = "`pub fn name(`",
     .type_braces = .after_type_keyword,
+    .sdk_specifier = "",
 };
 
 /// TypeScript adapter.
@@ -1183,6 +1190,8 @@ pub const ts_adapter = LanguageAdapter{
     .declaration_forms = "`export function name(`, `export async function name(` or " ++
         "`export const name =`",
     .type_braces = .after_type_punctuation,
+    // `packages/ts/package.json`'s name, which exports only ".".
+    .sdk_specifier = "tigerweb-node",
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -1203,6 +1212,9 @@ comptime {
         assert(a.function_keyword.len > 0);
         assert(a.declaration_forms.len > 0);
         assert(!std.mem.eql(u8, a.export_keyword, a.function_keyword));
+        // A sidecar's handlers import the SDK; native ones are given it.
+        assert((a.runtime == .sidecar) == (a.sdk_specifier.len > 0));
+        for (a.sdk_specifier) |char| assert(char != '"' and char != '\'' and char != '/');
     }
 }
 
@@ -2089,8 +2101,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // other phase has writes. Where else the name `worker` appears in
     // a file is `worker_uses_check`'s; where `operation` does,
     // `operation_uses_check`'s, which keeps every operation a worker
-    // names one the build reads (`worker_targets`).
+    // names one the build reads (`worker_targets`). Both read a bare
+    // word as the SDK's because its module is imported only by name
+    // (`sdk_imports_check`).
     for (files.items) |file| {
+        errors += try sdk_imports_check(file, stderr);
         errors += try worker_uses_check(file, annotations.items, stderr);
         errors += try operation_uses_check(file, annotations.items, stderr);
     }

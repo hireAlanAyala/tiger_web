@@ -1,6 +1,7 @@
 //! The build's tests of workers: a worker's `// failed` directive, and
 //! that it has a timeout and a failure operation; where `operation` may
-//! be used (`operation_uses_check`); what a worker reads
+//! be used (`operation_uses_check`), and the SDK's module that it is
+//! imported from (`sdk_imports_check`); what a worker reads
 //! (`worker_reads_check`); the operations workers name
 //! (`worker_targets`) and what each may be (`worker_targets_check`);
 //! and the project file's tables of them (`worker_failures`,
@@ -26,6 +27,9 @@ const failed_message = scanner.failed_message;
 const Function = annotation_binding.Function;
 const worker_targets_check = annotation_binding.worker_targets_check;
 const operation_uses_check = body_checks.operation_uses_check;
+const sdk_imports_check = body_checks.sdk_imports_check;
+const sdk_import_message = body_checks.sdk_import_message;
+const SdkImport = body_checks.SdkImport;
 const worker_reads_check = body_checks.worker_reads_check;
 const worker_read_message = body_checks.worker_read_message;
 const worker_targets = body_checks.worker_targets;
@@ -271,7 +275,7 @@ test "operation uses: called in a worker's body, imported, a field of something 
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings("", try test_operation_uses(arena,
-        \\import { operation, type WorkerContext } from "tiger-web";
+        \\import { operation, type WorkerContext } from "tigerweb-node";
         \\
         \\// [worker] .charge
         \\// timeout 30s
@@ -311,7 +315,7 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
             "error: src/a.ts:14: " ++ outside_worker ++
             "error: src/a.ts:14: " ++ outside_worker,
         try test_operation_uses(arena,
-            \\import { operation } from "tiger-web";
+            \\import { operation } from "tigerweb-node";
             \\
             \\// [handle] .create
             \\export function handle(ctx, db) {
@@ -336,7 +340,7 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
             "error: src/b.ts:8: `operation` is called inside a template literal, where the " ++
             "build does not read it: make the call a statement of its own\n",
         try test_operation_uses(arena,
-            \\import { operation as submit } from "tiger-web";
+            \\import { operation as submit } from "tigerweb-node";
             \\// [worker] .charge
             \\// timeout 30s
             \\// failed .charge_failed
@@ -346,6 +350,171 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
             \\  await log(`sent ${operation.charged(ctx.id, {})}`);
             \\}
         , "src/b.ts"),
+    );
+}
+
+test "operation uses: another module's name, renamed or not, is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const imported = "`operation` is imported from another module: in these files the " ++
+        "name is the SDK's\n";
+    try std.testing.expectEqualStrings(
+        "error: src/c.ts:1: " ++ imported ++ "error: src/c.ts:2: " ++ imported,
+        try test_operation_uses(arena,
+            \\import { operation } from "./operations.ts";
+            \\import { submit as operation } from "./operations.ts";
+        , "src/c.ts"),
+    );
+}
+
+// --- The SDK's one door ---
+
+/// What `sdk_imports_check` reports for one TypeScript file.
+fn test_sdk_imports(arena: std.mem.Allocator, content: []const u8) ![]u8 {
+    var report = std.ArrayList(u8).init(arena);
+    const file: FileRecord = .{ .path = "src/a.ts", .content = content };
+    const errors = try sdk_imports_check(file, report.writer());
+    try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
+    return report.items;
+}
+
+/// The line `sdk_imports_check` reports for `module` at `line`.
+fn test_sdk_refused(
+    arena: std.mem.Allocator,
+    line: u32,
+    module: []const u8,
+    shape: SdkImport,
+) ![]u8 {
+    return std.fmt.allocPrint(arena, "error: src/a.ts:{d}: \"{s}\" {s}: the SDK is " ++
+        "imported by name, as import {{ worker }} from \"tigerweb-node\", so that the " ++
+        "build reads every use of `worker` and `operation`\n", .{
+        line,
+        module,
+        sdk_import_message(shape),
+    });
+}
+
+test "sdk imports: a static named import is the one door" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("", try test_sdk_imports(arena,
+        \\import type { HandleContext, WriteDb } from "tigerweb-node";
+        \\import {
+        \\  // The SDK's two primitives.
+        \\  worker, operation,
+        \\  type WorkerContext,
+        \\} from 'tigerweb-node';
+        \\import { esc } from "./esc.ts";
+        \\// import * as tw from "tigerweb-node", said in a comment.
+        \\const note = "tigerweb-node-extra";
+        \\export function handle(ctx: HandleContext, db: WriteDb) {
+        \\  return ctx.body.from === note ? "ok" : "invalid";
+        \\}
+    ));
+    // A native file imports no SDK: it is given the project's `worker`.
+    const file: FileRecord = .{ .path = "src/a.zig", .content = "const s = \"tigerweb-node\";" };
+    var report = std.ArrayList(u8).init(arena);
+    try std.testing.expectEqual(@as(u32, 0), try sdk_imports_check(file, report.writer()));
+}
+
+test "sdk imports: every other door is refused, each with its own message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const sdk = "tigerweb-node";
+    const cases = [_]struct { content: []const u8, module: []const u8, shape: SdkImport }{
+        .{
+            .content = "import * as tw from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .namespace,
+        },
+        .{
+            .content = "import type * as tw from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .namespace,
+        },
+        .{ .content = "import tw from \"tigerweb-node\";", .module = sdk, .shape = .default },
+        .{
+            .content = "import tw, { worker } from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .default,
+        },
+        .{
+            .content = "const tw = require(\"tigerweb-node\");",
+            .module = sdk,
+            .shape = .require,
+        },
+        .{
+            .content = "import tw = require( /* the SDK */ 'tigerweb-node');",
+            .module = sdk,
+            .shape = .require,
+        },
+        .{
+            .content = "const tw = await import(\"tigerweb-node\");",
+            .module = sdk,
+            .shape = .dynamic,
+        },
+        .{
+            .content = "export { worker } from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .reexport,
+        },
+        .{
+            .content = "import { esc } from \"./esc.ts\";\nexport * from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .reexport,
+        },
+        .{
+            .content = "import { worker } from \"tigerweb-node/src/worker.ts\";",
+            .module = "tigerweb-node/src/worker.ts",
+            .shape = .subpath,
+        },
+        .{
+            .content = "const name = \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .other,
+        },
+        .{ .content = "import \"tigerweb-node\";", .module = sdk, .shape = .other },
+    };
+    for (cases) |case| {
+        const line: u32 = @intCast(1 + std.mem.count(u8, case.content, "\n"));
+        try std.testing.expectEqualStrings(
+            try test_sdk_refused(arena, line, case.module, case.shape),
+            try test_sdk_imports(arena, case.content),
+        );
+    }
+}
+
+test "sdk imports: an operation reached through a namespace is refused at its import" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const content =
+        \\import * as tw from "tigerweb-node";
+        \\
+        \\// [worker] .charge
+        \\// timeout 30s
+        \\// failed .charge_failed
+        \\export async function charge(ctx, db) {
+        \\  tw.operation.charged(ctx.id, {});
+        \\}
+    ;
+    // A member is not the SDK's binding, so the word's check passes it
+    // by; the namespace import it was reached through is the error.
+    try std.testing.expectEqualStrings("", try test_operation_uses(arena, content, "src/a.ts"));
+    try std.testing.expectEqualStrings(
+        try test_sdk_refused(arena, 1, "tigerweb-node", .namespace),
+        try test_sdk_imports(arena, content),
     );
 }
 
