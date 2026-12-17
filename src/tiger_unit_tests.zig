@@ -48,6 +48,8 @@ comptime {
     _ = @import("annotation_scanner.zig");
     _ = @import("annotation_scanner_test.zig");
     _ = @import("annotation_body_checks.zig");
+    _ = @import("annotation_binding.zig");
+    _ = @import("annotation_binding_test.zig");
     _ = @import("framework/supervisor.zig");
 
     // SQLite-backed modules.
@@ -59,6 +61,9 @@ comptime {
     _ = @import("framework/bench.zig");
     _ = @import("framework/failure_page.zig");
     _ = @import("framework/handler.zig");
+    // Over the fixture in framework/testdata/binding/, inside this
+    // module's root (src/), as every file it imports.
+    _ = @import("framework/handler_dispatch_test.zig");
     _ = @import("framework/handler_random.zig");
     _ = @import("framework/http.zig");
     _ = @import("framework/io.zig");
@@ -221,6 +226,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_call_text.zig",
     "src/project_tests_failure_page.zig",
     "src/project_tests_constraints.zig",
+    "src/project_tests_binding.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

@@ -41,10 +41,20 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const thisFile = "replay_test.ts";
 
+/** A table as the generated module writes one: no prototype, frozen. */
+function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
+  return Object.freeze(Object.assign(Object.create(null), entries));
+}
+
+/** A request's route and prefetch, which these CALLs (the route
+ *  already run) do not reach: a request has all four phases. */
+const unrouted = { route: () => null, prefetch: () => ({}) };
+
 // State kept at the top of a module: what replay exists to catch.
 let seen = 0;
-const modules: Record<string, any> = {
+const phases = table<any>({
   echo: {
+    ...unrouted,
     handle: (ctx: any, db: any) => {
       db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
       return "ok";
@@ -52,17 +62,20 @@ const modules: Record<string, any> = {
     render: (ctx: any) => `<p>${ctx.body.name} at ${ctx.now}</p>`,
   },
   counter: {
+    ...unrouted,
     handle: () => { seen += 1; return "ok"; },
     render: () => `<p>seen=${seen}</p>`,
   },
   thrower: {
+    ...unrouted,
     handle: () => { throw new Error("boom"); },
     render: () => "",
   },
-};
+});
 const OperationValues = { echo: 1, counter: 2, thrower: 3 };
 const registry: SidecarRegistry = {
-  modules, routeTable: [], prefetchKeyMap: {}, prefetchParams: {}, OperationValues,
+  phases, routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
+  OperationValues: table(OperationValues), workerFunctions: table({}), crons: table({}),
 };
 
 /** A handle_render CALL frame of `operation`, the route already run:
@@ -160,20 +173,22 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
 {
   const project = mkdtempSync(join(tmpdir(), "tigerweb-replay-test-"));
   mkdirSync(join(project, "tigerweb"));
-  const shared = `export const routeTable = []; export const prefetchKeyMap = {};
-export const prefetchParams = {}; export const crons = {}; export const workerFunctions = {};
-export const OperationValues = ${JSON.stringify(OperationValues)};`;
+  const shared = `const table = (e: any) => Object.freeze(Object.assign(Object.create(null), e));
+export const routeTable = []; export const prefetchKeyMap = table({}); export const prefetchParams = table({}); export const crons = table({}); export const workerFunctions = table({});
+export const OperationValues = table(${JSON.stringify(OperationValues)});`;
   writeFileSync(join(project, "tigerweb/handlers.generated.ts"), `${shared}
 let seen = 0;
 function helper(): number { return Date.now(); }
-export const modules: Record<string, any> = {
+const unrouted = { route: () => null, prefetch: () => ({}) };
+export const phases = table({
   echo: {
+    ...unrouted,
     handle: (ctx: any) => { console.log("handle saw", ctx.body.name); return "ok"; },
     render: (ctx: any) => \`<p>\${ctx.body.name}</p>\`,
   },
-  counter: { handle: () => { seen += 1; return "ok"; }, render: () => \`<p>seen=\${seen}</p>\` },
-  thrower: { handle: () => helper(), render: () => "" },
-};
+  counter: { ...unrouted, handle: () => { seen += 1; return "ok"; }, render: () => \`<p>seen=\${seen}</p>\` },
+  thrower: { ...unrouted, handle: () => helper(), render: () => "" },
+});
 `);
   const calls = [callFrame(1n, "echo", "{\"name\":\"plum\"}"), callFrame(2n, "thrower", "")];
   const input = Buffer.concat(calls.flatMap((frame) => {

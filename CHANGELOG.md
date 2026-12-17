@@ -4,6 +4,35 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ## TigerWeb (unreleased)
 
+### Safety And Performance
+
+- [#17](https://github.com/hireAlanAyala/tiger_web/pull/17)
+
+  An annotation runs the function written under it, whatever its name and whichever file it
+  is in. Before, a `[handle]` above a function not named `handle` never ran and its writes
+  were lost without a word, and two operations in one file ran the first one's functions.
+
+  - The scanner reads the function under each annotation once, and every check of a phase's
+    code reads that function's body: an expression-bodied arrow, an overload or `= other;`
+    no longer gives a check the next function's body.
+  - Zig handlers bind by annotation too. The scanner writes `handlers` into the project file,
+    each phase the function under its annotation, in any file and under any name; two
+    operations may share a Zig file, and a request's Zig `[handle]` may be skipped. Breaking:
+    a hand-written `project.zig` names `handlers = generated.handlers`, where it named
+    `handler_imports`.
+  - Stricter source rules (breaking): a comment between an annotation (with its directives)
+    and its function is refused, Zig's `///` included, so a comment goes above the
+    annotation; an arrow whose body is an expression ends with `;`; a phase function takes
+    no type parameters; a worker's or a cron's `[handle]` cannot be skipped; `[worker]` in a
+    Zig file is refused.
+  - The TypeScript table is exact: a skipped handle is written `handle: null`, the sidecar
+    checks the whole table when it loads, and a CALL for an operation with no handlers fails
+    instead of answering an empty page. A load error says whether the generated file is
+    missing, a handler file is gone, or a function is no longer exported.
+  - The fuzzer reads each native operation's message generator and `input_valid` from
+    `fuzz_hooks` in `fuzz_messages.zig`, not from a handler file by fixed names, and refuses
+    at compile time a native operation without an entry.
+
 ### Internals
 
 - [5c600e4](https://github.com/hireAlanAyala/tiger_web/commit/5c600e4)

@@ -35,17 +35,21 @@ pub const HandleResult = struct {
     session: App.SessionAction = .none,
 };
 
-/// Validate a message's body for a given operation. Dispatches to the
-/// handler's `input_valid` function if it exports one, otherwise returns true.
-/// Used by the fuzzer to filter random messages before calling prefetch/commit.
+/// Validate a message's body for a given operation: the `input_valid`
+/// of the operation's entry in the project's `fuzz_hooks`
+/// (`fuzz_messages.zig`), where it has one, otherwise true. Used by the
+/// fuzzer and the benchmark to filter random messages before calling
+/// prefetch/commit. Only they call it, so only a project with
+/// `fuzz_messages` compiles it: a project with no Zig code has none.
 pub fn input_valid(msg: App.Message) bool {
-    const handlers = App.handler_dispatch;
     return switch (msg.operation) {
         .root => false,
         inline else => |comptime_op| {
-            const H = comptime handlers.HandlerModuleType(comptime_op);
-            if (H == void) return true; // sidecar-only — no native validation
-            if (@hasDecl(H, "input_valid")) return H.input_valid(msg);
+            // Sidecar-only — no native validation.
+            if (comptime App.handler_dispatch.is_sidecar_operation(comptime_op)) return true;
+            const fuzz_hooks = @import("project").fuzz_messages.fuzz_hooks;
+            const hooks = @field(fuzz_hooks, @tagName(comptime_op));
+            if (@hasDecl(hooks, "input_valid")) return hooks.input_valid(msg);
             return true; // no custom validation
         },
     };

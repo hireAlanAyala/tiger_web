@@ -713,7 +713,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             pos += 2;
             if (op == .root) return .violation;
             // A cron has no request: no route of the SDK's names one
-            // (`cronModulesCheck` in sidecar.ts).
+            // (`registryCheck` in dispatch.ts).
             if (App.is_cron(op)) {
                 log.mark.warn("ref={x:0>32}: route_prefetch: route result names .{s}, a cron", .{
                     reference,
@@ -723,8 +723,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             // A worker's handle completes the worker, given its result:
             // no request runs it. The build refuses a route on one, and
-            // the SDK a route table that names one (`workerRoutesCheck`
-            // in sidecar.ts).
+            // the SDK a route table that names one (`registryCheck` in
+            // dispatch.ts).
             if (op.is_worker()) {
                 log.mark.warn("ref={x:0>32}: " ++
                     "route_prefetch: route result names .{s}, a worker's operation", .{

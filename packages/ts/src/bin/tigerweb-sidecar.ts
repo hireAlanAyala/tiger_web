@@ -6,7 +6,7 @@
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
-import { registryFrom } from "../dispatch.ts";
+import { generatedLoad } from "../dispatch.ts";
 import { ambientInstall } from "../ambient.ts";
 import { handlersFingerprint } from "../fingerprint.ts";
 
@@ -34,13 +34,12 @@ try {
   const fingerprint = handlersFingerprint(process.cwd());
   console.log(`[shm] handlers ${(fingerprint >> 80n).toString(16).padStart(12, "0")} ` +
     `(fingerprint in ${(performance.now() - fingerprintStart).toFixed(1)} ms)`);
-  const gen = await import(genPath);
-  createSidecar(shmName, sockPath, registryFrom(gen), fingerprint);
+  // What is wrong with the generated module, if anything, is said by
+  // `generatedLoad` in the line it throws.
+  const registry = await generatedLoad(genPath);
+  createSidecar(shmName, sockPath, registry, fingerprint);
 } catch (e: any) {
-  if (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND") {
-    console.error(`error: ${genPath} not found — run 'tiger-web build' first`);
-  } else {
-    console.error(`error: failed to load handlers: ${e.message}`);
-  }
+  const message = String(e?.message ?? e);
+  console.error(message.startsWith("error: ") ? message : `error: failed to load handlers: ${message}`);
   process.exit(1);
 }

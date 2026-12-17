@@ -1047,6 +1047,8 @@ fn build_unit_tests(
         "src/annotation_scanner.zig",
         "src/annotation_scanner_test.zig",
         "src/annotation_body_checks.zig",
+        "src/annotation_binding.zig",
+        "src/annotation_binding_test.zig",
         "src/framework/supervisor.zig",
     });
 
@@ -1319,6 +1321,7 @@ fn build_adapter_tests(
         "packages/ts/test/fuzz_test.ts",
         "packages/ts/test/replay_test.ts",
         "packages/ts/test/fingerprint_test.ts",
+        "packages/ts/test/binding_test.ts",
     }) |test_file| {
         const cmd = b.addSystemCommand(&.{ "npx", "--no", "--", "tsx", test_file });
         steps.test_adapter.dependOn(&cmd.step);

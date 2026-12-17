@@ -39,8 +39,10 @@
 //! ## Manifest
 //!
 //! Outputs a JSON manifest for language-specific adapters to consume.
-//! The adapter reads the manifest, extracts function names from the
-//! source files, and generates the dispatch file in the target language.
+//! Each annotation over a function names it (`function`): the scanner
+//! reads the name from the declaration under the annotation
+//! (`annotation_binding.zig`), and the adapter imports each function by
+//! that name to generate the dispatch file in the target language.
 //!
 //! ## Usage
 //!
@@ -57,10 +59,7 @@ const protocol = @import("framework/protocol.zig");
 const body_checks = @import("annotation_body_checks.zig");
 const CodeTokenIterator = body_checks.CodeTokenIterator;
 const PrefetchKey = body_checks.PrefetchKey;
-const arrow_returns_literal = body_checks.arrow_returns_literal;
 const declaration_async = body_checks.declaration_async;
-const function_body = body_checks.function_body;
-const function_header = body_checks.function_header;
 const handle_may_write = body_checks.handle_may_write;
 const is_identifier_char = body_checks.is_identifier_char;
 const nondeterminism_check = body_checks.nondeterminism_check;
@@ -72,6 +71,12 @@ const synchronous_message = body_checks.synchronous_message;
 const WorkerCallIterator = body_checks.WorkerCallIterator;
 const worker_outcome_check = body_checks.worker_outcome_check;
 const worker_uses_check = body_checks.worker_uses_check;
+
+// What an annotation binds, read once (`annotation_binding.zig` says
+// how), and the phases an operation needs.
+const annotation_binding = @import("annotation_binding.zig");
+const Binding = annotation_binding.Binding;
+const Span = annotation_binding.Span;
 
 /// Phases the scanner recognizes.
 pub const Phase = enum {
@@ -166,7 +171,10 @@ pub const Annotation = struct {
     operation: []const u8,
     file: []const u8,
     line: u32,
-    has_body: bool,
+    /// The function under the annotation, its name and where its header
+    /// and its body are in the file, which every check of the phase's
+    /// code reads; or none (a `[cron]`, a skipped `[handle]`).
+    binding: Binding,
     route_match: ?RouteMatch = null,
     /// A prefetch the server cannot run ahead of the sidecar, and why:
     /// its operation takes two round trips. Null: one, or not a
@@ -583,12 +591,11 @@ pub const EveryDirective = struct {
 };
 
 /// Parse an `every` directive: a comment whose first word is `every`.
-/// Null if the line is not one. After a `[cron]` (`strict`) any such
-/// comment is the directive, so that a mistyped one is refused, not
-/// skipped. After any other annotation only `every` and one word is:
-/// a sentence that begins with "every" is a comment there, and
-/// `// every 1m` is refused as a directive that phase cannot have.
-pub fn parse_every_directive(line: []const u8, prefix: []const u8, strict: bool) ?EveryDirective {
+/// Null if the line is not one. Under a `[cron]` any such comment is
+/// the directive, so that a mistyped one is refused, not skipped; under
+/// any other annotation it is a comment, which is refused there
+/// (`file_scan`).
+pub fn parse_every_directive(line: []const u8, prefix: []const u8) ?EveryDirective {
     const trimmed = std.mem.trimLeft(u8, line, " \t");
     if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
     const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
@@ -598,10 +605,6 @@ pub fn parse_every_directive(line: []const u8, prefix: []const u8, strict: bool)
     // `everything`, `every_ms`: another word, a comment.
     if (rest.len > 0 and is_identifier_char(rest[0])) return null;
     const text = std.mem.trim(u8, rest, " \t\r");
-    if (!strict) {
-        if (text.len == 0) return null;
-        if (std.mem.indexOfAny(u8, text, " \t") != null) return null;
-    }
     return .{ .text = text, .every_ms = every_parse(text) };
 }
 
@@ -708,7 +711,8 @@ pub const PendingEvery = struct {
     every_ms: ?u32 = null,
 };
 
-/// A `[cron]` annotation is complete: the next annotation follows it.
+/// A `[cron]` annotation is complete: the next annotation, code, or the
+/// end of the file follows it (`file_scan`).
 /// Registers it, with its interval, and reports when it has none (only
 /// when no directive was read: one refused was reported already). It is
 /// registered either way, so that the operation is known to be a cron
@@ -730,7 +734,7 @@ pub fn cron_take(
         .operation = try allocator.dupe(u8, operation),
         .file = try allocator.dupe(u8, path),
         .line = line,
-        .has_body = false,
+        .binding = .none,
         .every_ms = pending.every_ms,
     });
     if (pending.seen) return 0;
@@ -739,12 +743,6 @@ pub fn cron_take(
     });
     return 1;
 }
-
-/// What the build says of a `[cron]` followed by anything but its
-/// `every` and the next annotation, after "[cron] .name is followed by
-/// <what>: ".
-pub const cron_not_followed_message = "a [cron] annotates no function of its own. Write " ++
-    "`// every 1m` on the next line, then the operation's [prefetch] and [handle]";
 
 // =====================================================================
 // A live page: `// live`
@@ -762,12 +760,11 @@ pub const LiveDirective = struct {
 };
 
 /// Parse a `live` directive: a comment whose first word is `live`.
-/// Null if the line is not one. After a `[route]` (`strict`) any such
-/// comment is the directive, so that `// live 5s` is refused, not
-/// skipped. After any other annotation only `live` alone is: a sentence
-/// that begins with "live" is a comment there, and `// live` is refused
-/// as a directive that phase cannot have.
-pub fn parse_live_directive(line: []const u8, prefix: []const u8, strict: bool) ?LiveDirective {
+/// Null if the line is not one. Under a `[route]` any such comment is
+/// the directive, so that `// live 5s` is refused, not skipped; under
+/// any other annotation it is a comment, which is refused there
+/// (`file_scan`).
+pub fn parse_live_directive(line: []const u8, prefix: []const u8) ?LiveDirective {
     const trimmed = std.mem.trimLeft(u8, line, " \t");
     if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
     const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
@@ -777,7 +774,6 @@ pub fn parse_live_directive(line: []const u8, prefix: []const u8, strict: bool) 
     // `lively`, `live_count`: another word, a comment.
     if (rest.len > 0 and is_identifier_char(rest[0])) return null;
     const text = std.mem.trim(u8, rest, " \t\r");
-    if (!strict and text.len > 0) return null;
     return .{ .text = text };
 }
 
@@ -953,7 +949,7 @@ pub const Runtime = enum {
     // Polyglot future: `python`, `ruby`, `go`, etc. — added when adapters land.
 };
 
-const LanguageAdapter = struct {
+pub const LanguageAdapter = struct {
     extensions: []const []const u8,
     /// Comment-line prefix for this language ("//" for C-family,
     /// "#" for Python/Ruby/shell, "--" for Lua/Haskell, etc.). Used
@@ -970,6 +966,28 @@ const LanguageAdapter = struct {
     /// manifest per operation; used by the server's
     /// per-operation fork to route each request to the right runtime.
     runtime: Runtime,
+    /// The declaration an annotation binds, as `function_declared`
+    /// reads it: `[export] [modifier] function name(` or
+    /// `[export] constant name =`. The adapter imports the function by
+    /// its name, so the name must be on the line and exported.
+    ///
+    /// The word that exports a declaration (`export`, `pub`).
+    export_keyword: []const u8,
+    /// The word that declares a function (`function`, `fn`).
+    function_keyword: []const u8,
+    /// A word that may stand between the export and the function
+    /// keyword (`async`). Empty: the language has none.
+    modifier_keyword: []const u8,
+    /// The word that declares a constant whose value is the function
+    /// (`const`). Empty: a function is declared only as a function.
+    constant_keyword: []const u8,
+    /// The forms accepted, as the refusal of any other names them.
+    declaration_forms: []const u8,
+    /// How a return type in braces is told from the body's brace
+    /// (`annotation_binding.zig`, `body_open`): by the punctuation
+    /// before it (TypeScript's `): {` and `Promise<{`), or by the
+    /// keyword (Zig's `error{`, `struct {`).
+    type_braces: enum { after_type_punctuation, after_type_keyword },
 };
 
 /// Zig adapter.
@@ -990,6 +1008,12 @@ pub const zig_adapter = LanguageAdapter{
         .{ .prefix = ".", .terminators = " \t\n=>,)", .suffix = "=>" },
     },
     .runtime = .native,
+    .export_keyword = "pub",
+    .function_keyword = "fn",
+    .modifier_keyword = "",
+    .constant_keyword = "",
+    .declaration_forms = "`pub fn name(`",
+    .type_braces = .after_type_keyword,
 };
 
 /// TypeScript adapter.
@@ -1015,6 +1039,13 @@ pub const ts_adapter = LanguageAdapter{
         .{ .prefix = "=== \"", .terminators = "\"" },
     },
     .runtime = .sidecar,
+    .export_keyword = "export",
+    .function_keyword = "function",
+    .modifier_keyword = "async",
+    .constant_keyword = "const",
+    .declaration_forms = "`export function name(`, `export async function name(` or " ++
+        "`export const name =`",
+    .type_braces = .after_type_punctuation,
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -1029,6 +1060,12 @@ comptime {
         // that it's a valid variant. No length check needed.
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
         for (a.render_patterns) |p| assert(p.prefix.len > 0);
+        // Every language exports and declares a function by a word;
+        // a modifier and a constant are optional.
+        assert(a.export_keyword.len > 0);
+        assert(a.function_keyword.len > 0);
+        assert(a.declaration_forms.len > 0);
+        assert(!std.mem.eql(u8, a.export_keyword, a.function_keyword));
     }
 }
 
@@ -1046,22 +1083,16 @@ pub fn find_adapter(path: []const u8) ?LanguageAdapter {
 pub const zig_status_patterns = zig_adapter.handle_patterns;
 pub const ts_status_patterns = ts_adapter.handle_patterns;
 
-/// Extract status literals from a function body.
-///
-/// The body is the one `function_body` finds, as for every other check
-/// of a phase's body: past the signature, whose braces (an object type
-/// among the parameters) are not the body's. Within the body, applies
-/// each pattern to extract status names.
+/// Extract status literals from a function body: the bound function's
+/// (`Annotation.binding`), as for every other check of a phase's body.
+/// Within the body, applies each pattern to extract status names.
 ///
 /// Used for both handle and render extraction — patterns differ.
 pub fn extract_statuses_from_body(
-    content: []const u8,
-    start_line: u32,
+    body: []const u8,
     patterns: []const StatusPattern,
 ) StatusSet {
-    assert(start_line > 0); // 1-based
     var result = StatusSet{};
-    const body = function_body(content, start_line);
     for (0..body.len) |pos| {
         for (patterns) |pat| {
             if (!std.mem.startsWith(u8, body[pos..], pat.prefix)) continue;
@@ -1093,11 +1124,10 @@ pub fn extract_statuses_from_body(
 /// HandlerContextType defaults status to .ok — the variant must exist.
 /// Bodyless handles (read-only) return only ok, set by the caller.
 pub fn extract_statuses_from_handle(
-    content: []const u8,
-    start_line: u32,
+    body: []const u8,
     patterns: []const StatusPattern,
 ) StatusSet {
-    var result = extract_statuses_from_body(content, start_line, patterns);
+    var result = extract_statuses_from_body(body, patterns);
     result.add("ok");
     assert(result.len >= 1); // "ok" was just added
     assert(has_name(&result, "ok")); // pair: add promised, we verify
@@ -1111,8 +1141,8 @@ fn is_terminator(ch: u8, terminators: []const u8) bool {
     return false;
 }
 
-/// Scan a single file's content for annotations. Returns the number of errors found.
-/// Extracted from main() for testability.
+/// Scan a single file's content for annotations, reporting to stderr.
+/// Returns the number of errors found. `file_scan` says what is read.
 ///
 /// All string fields on Annotation (operation, file, route_match.pattern)
 /// are duped via the allocator. In main() this is an arena — no individual
@@ -1124,302 +1154,477 @@ pub fn scan_file_content(
     path: []const u8,
     annotations: *std.ArrayList(Annotation),
 ) !u32 {
-    var errors: u32 = 0;
+    const adapter = find_adapter(path) orelse unreachable;
+    assert(std.mem.eql(u8, prefix, adapter.comment_prefix));
     const stderr = std.io.getStdErr().writer();
+    return file_scan(allocator, stderr.any(), content, path, annotations);
+}
 
-    var line_num: u32 = 0;
+/// One pass over a file, line by line: each annotation, the directives
+/// under it, and then what it binds (`annotation_binding.zig`). Under
+/// an annotation come only its phase's directives and then its
+/// function: a comment that is not one is refused, and so is code that
+/// is not a function the build can bind. An annotation followed by the
+/// next one, or by the end of the file, binds none: a `[cron]`, always;
+/// a `[handle]`, skipped (which operations may skip one is
+/// `phases_check`'s); any other is refused. Code that no annotation is
+/// over is the file's own, and so is a comment. Returns the errors
+/// found, each reported to `writer`.
+pub fn file_scan(
+    allocator: std.mem.Allocator,
+    writer: std.io.AnyWriter,
+    content: []const u8,
+    path: []const u8,
+    annotations: *std.ArrayList(Annotation),
+) !u32 {
+    assert(content.len <= std.math.maxInt(u32));
+    const adapter = find_adapter(path) orelse unreachable;
+    var walk: Walk = .{
+        .allocator = allocator,
+        .writer = writer,
+        .content = content,
+        .path = path,
+        .adapter = adapter,
+        .annotations = annotations,
+    };
     var lines = std.mem.splitScalar(u8, content, '\n');
-    var prev_annotation: ?struct { phase: Phase, operation: []const u8, line: u32 } = null;
-    var pending_match: ?RouteMatch = null;
-    var pending_params: [max_annotation_param_hints]?ParamHint =
-        .{null} ** max_annotation_param_hints;
-    var pending_param_count: u8 = 0;
-    var pending_timeout: PendingTimeout = .{};
-    var pending_every: PendingEvery = .{};
-    var pending_live: PendingLive = .{};
-
+    var line_number: u32 = 0;
+    var line_start: usize = 0;
     while (lines.next()) |line| {
-        line_num += 1;
-
-        if (prev_annotation) |ann| {
-            if (!is_empty(line)) {
-                const next_ann = parse_annotation(line, prefix);
-
-                if (next_ann != null or is_comment(line, prefix)) {
-                    // `// timeout 2m` — a worker's timeout.
-                    if (next_ann == null) {
-                        if (parse_timeout_directive(line, prefix)) |directive| {
-                            errors += try timeout_directive_take(
-                                stderr,
-                                path,
-                                line_num,
-                                ann.phase,
-                                ann.operation,
-                                directive,
-                                &pending_timeout,
-                            );
-                            continue;
-                        }
-                        // `// every 1m` — a cron's interval.
-                        const strict = ann.phase == .cron;
-                        if (parse_every_directive(line, prefix, strict)) |directive| {
-                            errors += try every_directive_take(
-                                stderr,
-                                path,
-                                line_num,
-                                ann.phase,
-                                ann.operation,
-                                directive,
-                                &pending_every,
-                            );
-                            continue;
-                        }
-                        // `// live` — a route's page is sent again.
-                        const route = ann.phase == .translate;
-                        if (parse_live_directive(line, prefix, route)) |directive| {
-                            errors += try live_directive_take(
-                                stderr,
-                                path,
-                                line_num,
-                                ann.phase,
-                                ann.operation,
-                                directive,
-                                &pending_live,
-                            );
-                            continue;
-                        }
-                    }
-
-                    // Check for `// match` directive between [route] and function body.
-                    if (ann.phase == .translate and next_ann == null) {
-                        if (parse_match_directive(line, prefix)) |m| {
-                            if (pending_match != null) {
-                                try stderr.print(
-                                    "error: {s}:{d}: duplicate match directive for [route] .{s}\n",
-                                    .{ path, line_num, ann.operation },
-                                );
-                                errors += 1;
-                            } else if (validate_route_pattern(m.pattern)) |err| {
-                                try stderr.print(
-                                    "error: {s}:{d}: invalid route pattern '{s}': {s}\n",
-                                    .{ path, line_num, m.pattern, err },
-                                );
-                                errors += 1;
-                            } else {
-                                pending_match = .{
-                                    .method = m.method,
-                                    .pattern = try allocator.dupe(u8, m.pattern),
-                                    .line = line_num,
-                                };
-                            }
-                            continue; // Stay in prev_annotation state, wait for function body.
-                        }
-
-                        // `// query <name>` — extract query param into RouteParams.
-                        // Only valid after `// match`. Multiple allowed.
-                        if (pending_match != null) {
-                            if (parse_query_directive(line, prefix)) |name| {
-                                const qp_full = pending_match.?.query_params.len >=
-                                    RouteMatch.max_query_params;
-                                if (qp_full) {
-                                    try stderr.print(
-                                        "error: {s}:{d}: too many query params (max {d})\n",
-                                        .{ path, line_num, RouteMatch.max_query_params },
-                                    );
-                                    errors += 1;
-                                } else {
-                                    pending_match.?.query_params.add(try allocator.dupe(u8, name));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-
-                    if (ann.phase == .prefetch and next_ann == null) {
-                        // `// @param json_array field.subfield` — declares a
-                        // body_json_array param for the next query.
-                        if (parse_param_directive(line, prefix)) |pd| {
-                            if (pending_param_count < pending_params.len) {
-                                pending_params[pending_param_count] = .{
-                                    .source = .json_array,
-                                    .field = pd.field,
-                                    .subfield = pd.subfield,
-                                };
-                                pending_param_count += 1;
-                            }
-                            continue;
-                        }
-                    }
-
-                    // `// match` on non-route phases is an error.
-                    if (ann.phase != .translate and ann.phase != .worker and next_ann == null) {
-                        if (parse_match_directive(line, prefix) != null) {
-                            try stderr.print(
-                                "error: {s}:{d}: " ++
-                                    "match directive only valid after [route], not [{s}]\n",
-                                .{ path, line_num, user_phase_name(ann.phase) },
-                            );
-                            errors += 1;
-                            prev_annotation = null;
-                            pending_match = null;
-                            pending_timeout = .{};
-                            pending_every = .{};
-                            pending_live = .{};
-                            continue;
-                        }
-                    }
-
-                    // A [cron] annotates no function: after its `every`
-                    // comes the operation's next annotation.
-                    if (ann.phase == .cron) {
-                        if (next_ann == null) {
-                            try stderr.print("error: {s}:{d}: [cron] .{s} is followed by a " ++
-                                "comment: {s}\n", .{
-                                path, ann.line, ann.operation, cron_not_followed_message,
-                            });
-                            errors += 1;
-                        } else {
-                            errors += try cron_take(
-                                allocator,
-                                stderr,
-                                path,
-                                ann.line,
-                                ann.operation,
-                                pending_every,
-                                annotations,
-                            );
-                        }
-                        prev_annotation = null;
-                        pending_timeout = .{};
-                        pending_every = .{};
-                        pending_live = .{};
-                        if (next_ann) |na| {
-                            prev_annotation = .{
-                                .phase = na.phase,
-                                .operation = na.operation,
-                                .line = line_num,
-                            };
-                        }
-                        continue;
-                    }
-
-                    // [handle] without function body = read-only, register it.
-                    // Other phases without a body are warnings/errors.
-                    if (ann.phase == .execute) {
-                        try annotations.append(.{
-                            .phase = ann.phase,
-                            .operation = try allocator.dupe(u8, ann.operation),
-                            .file = try allocator.dupe(u8, path),
-                            .line = ann.line,
-                            .has_body = false,
-                        });
-                    } else if (next_ann == null) {
-                        try stderr.print(
-                            "warning: {s}:{d}: annotation followed by comment, skipping\n",
-                            .{ path, ann.line },
-                        );
-                    } else {
-                        try stderr.print("error: {s}:{d}: [{s}] .{s} requires a function body\n", .{
-                            path, ann.line, user_phase_name(ann.phase), ann.operation,
-                        });
-                        errors += 1;
-                    }
-                    prev_annotation = null;
-                    if (pending_match) |rm| rm.deinit(allocator);
-                    pending_match = null;
-                    pending_timeout = .{};
-                    pending_every = .{};
-                    pending_live = .{};
-
-                    if (next_ann) |na| {
-                        prev_annotation = .{
-                            .phase = na.phase,
-                            .operation = na.operation,
-                            .line = line_num,
-                        };
-                    }
-                } else if (ann.phase == .cron) {
-                    try stderr.print("error: {s}:{d}: [cron] .{s} is followed by code: " ++
-                        "{s}\n", .{ path, ann.line, ann.operation, cron_not_followed_message });
-                    errors += 1;
-                    prev_annotation = null;
-                    pending_timeout = .{};
-                    pending_every = .{};
-                    pending_live = .{};
-                    continue;
-                } else {
-                    // Non-empty, non-comment, non-annotation = code. Register.
-                    // All annotated operations are valid — the scanner discovers
-                    // the operation set, not validates against a pre-existing enum.
-                    {
-                        try annotations.append(.{
-                            .phase = ann.phase,
-                            .operation = try allocator.dupe(u8, ann.operation),
-                            .file = try allocator.dupe(u8, path),
-                            .line = ann.line,
-                            .has_body = true,
-                            .route_match = pending_match,
-                            .param_hints = pending_params,
-                            .param_hint_count = pending_param_count,
-                            .timeout_ms = pending_timeout.timeout_ms,
-                            .live = pending_live.live,
-                        });
-                    }
-                    prev_annotation = null;
-                    pending_match = null;
-                    pending_timeout = .{};
-                    pending_every = .{};
-                    pending_live = .{};
-                    pending_param_count = 0;
-                    pending_params = .{null} ** 4;
-                    continue;
-                }
-            } else {
-                continue;
-            }
+        line_number += 1;
+        const offset = line_start;
+        line_start += line.len + 1;
+        const code = std.mem.trimLeft(u8, line, &std.ascii.whitespace);
+        if (code.len == 0) continue;
+        if (parse_annotation(line, adapter.comment_prefix)) |found| {
+            try walk.annotation_take(found.phase, found.operation, line_number, offset);
+        } else if (is_comment(line, adapter.comment_prefix)) {
+            try walk.comment_take(line, line_number, offset);
         } else {
-            if (parse_annotation(line, prefix)) |ann| {
-                prev_annotation = .{
-                    .phase = ann.phase,
-                    .operation = ann.operation,
-                    .line = line_num,
-                };
-            } else if (parse_match_directive(line, prefix) != null) {
-                // match directive outside any annotation.
-                try stderr.print(
-                    "error: {s}:{d}: match directive without preceding [route] annotation\n",
-                    .{ path, line_num },
+            try walk.code_take(line_number, offset + (line.len - code.len));
+        }
+    }
+    try walk.unbound_take();
+    assert(walk.pending == null);
+    return walk.errors;
+}
+
+/// An annotation the walk has read, and the directives read under it,
+/// until it reads what the annotation binds.
+const Pending = struct {
+    phase: Phase,
+    /// A slice of the content, duped when registered.
+    operation: []const u8,
+    line: u32,
+    match: ?RouteMatch = null,
+    params: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
+    param_count: u8 = 0,
+    timeout: PendingTimeout = .{},
+    every: PendingEvery = .{},
+    live: PendingLive = .{},
+};
+
+/// `file_scan`'s state.
+const Walk = struct {
+    allocator: std.mem.Allocator,
+    writer: std.io.AnyWriter,
+    content: []const u8,
+    path: []const u8,
+    adapter: LanguageAdapter,
+    annotations: *std.ArrayList(Annotation),
+    pending: ?Pending = null,
+    /// Past the last function bound in the file, and its annotation's
+    /// index in `annotations`: an annotation before it is inside that
+    /// function.
+    bound_end: u32 = 0,
+    bound_index: ?usize = null,
+    errors: u32 = 0,
+
+    fn annotation_take(
+        walk: *Walk,
+        phase: Phase,
+        operation: []const u8,
+        line_number: u32,
+        offset: usize,
+    ) !void {
+        if (offset < walk.bound_end) {
+            assert(walk.pending == null);
+            const bound = walk.annotations.items[walk.bound_index.?];
+            try annotation_binding.nested_refused(
+                walk.writer,
+                walk.path,
+                line_number,
+                phase,
+                operation,
+                bound,
+            );
+            walk.errors += 1;
+            return;
+        }
+        try walk.unbound_take();
+        assert(walk.pending == null);
+        walk.pending = .{ .phase = phase, .operation = operation, .line = line_number };
+    }
+
+    /// A comment under an annotation is one of its directives, or it is
+    /// refused (and the annotation with it). Anywhere else it is the
+    /// file's own, but for a `// match`, which is a route's.
+    fn comment_take(walk: *Walk, line: []const u8, line_number: u32, offset: usize) !void {
+        const prefix = walk.adapter.comment_prefix;
+        const pending = if (walk.pending) |*pending| pending else {
+            if (offset < walk.bound_end) return;
+            if (parse_match_directive(line, prefix) == null) return;
+            try walk.writer.print("error: {s}:{d}: match directive without preceding " ++
+                "[route] annotation\n", .{ walk.path, line_number });
+            walk.errors += 1;
+            return;
+        };
+        const word = annotation_binding.directive_first_word(line, prefix);
+        for (annotation_binding.phase_directives(pending.phase)) |directive| {
+            if (!std.mem.eql(u8, word, annotation_binding.directive_word(directive))) continue;
+            walk.errors += try walk.directive_take(pending, directive, line, line_number);
+            return;
+        }
+        try annotation_binding.comment_refused(
+            walk.writer,
+            walk.path,
+            line_number,
+            pending.phase,
+            pending.operation,
+            pending.line,
+        );
+        walk.errors += 1;
+        walk.pending_drop();
+    }
+
+    /// A directive of the pending annotation's phase, read strictly:
+    /// one not written as the build reads it is refused. Returns the
+    /// errors found.
+    fn directive_take(
+        walk: *Walk,
+        pending: *Pending,
+        directive: annotation_binding.Directive,
+        line: []const u8,
+        line_number: u32,
+    ) !u32 {
+        const prefix = walk.adapter.comment_prefix;
+        const writer = walk.writer;
+        const path = walk.path;
+        switch (directive) {
+            .match => return walk.match_take(pending, line, line_number),
+            .query => return walk.query_take(pending, line, line_number),
+            .param => {
+                const param = parse_param_directive(line, prefix) orelse
+                    return walk.directive_malformed(pending.*, directive, line_number);
+                if (pending.param_count < pending.params.len) {
+                    pending.params[pending.param_count] = .{
+                        .source = .json_array,
+                        .field = param.field,
+                        .subfield = param.subfield,
+                    };
+                    pending.param_count += 1;
+                }
+                return 0;
+            },
+            // Each of these parsers reads any comment whose first word is
+            // its directive's: what follows the word is checked by its take.
+            .live => return live_directive_take(
+                writer,
+                path,
+                line_number,
+                pending.phase,
+                pending.operation,
+                parse_live_directive(line, prefix).?,
+                &pending.live,
+            ),
+            .timeout => return timeout_directive_take(
+                writer,
+                path,
+                line_number,
+                pending.phase,
+                pending.operation,
+                parse_timeout_directive(line, prefix).?,
+                &pending.timeout,
+            ),
+            .every => return every_directive_take(
+                writer,
+                path,
+                line_number,
+                pending.phase,
+                pending.operation,
+                parse_every_directive(line, prefix).?,
+                &pending.every,
+            ),
+        }
+    }
+
+    /// `// match METHOD /pattern`, once.
+    fn match_take(walk: *Walk, pending: *Pending, line: []const u8, line_number: u32) !u32 {
+        const found = parse_match_directive(line, walk.adapter.comment_prefix) orelse
+            return walk.directive_malformed(pending.*, .match, line_number);
+        if (pending.match != null) {
+            try walk.writer.print("error: {s}:{d}: duplicate match directive for [route] " ++
+                ".{s}\n", .{ walk.path, line_number, pending.operation });
+            return 1;
+        }
+        if (validate_route_pattern(found.pattern)) |err| {
+            try walk.writer.print("error: {s}:{d}: invalid route pattern '{s}': {s}\n", .{
+                walk.path, line_number, found.pattern, err,
+            });
+            return 1;
+        }
+        pending.match = .{
+            .method = found.method,
+            .pattern = try walk.allocator.dupe(u8, found.pattern),
+            .line = line_number,
+        };
+        return 0;
+    }
+
+    /// `// query name`, after the `// match` whose query it names.
+    fn query_take(walk: *Walk, pending: *Pending, line: []const u8, line_number: u32) !u32 {
+        const name = parse_query_directive(line, walk.adapter.comment_prefix) orelse
+            return walk.directive_malformed(pending.*, .query, line_number);
+        const match = if (pending.match) |*match|
+            match
+        else
+            return walk.directive_malformed(pending.*, .query, line_number);
+        if (match.query_params.len >= RouteMatch.max_query_params) {
+            try walk.writer.print("error: {s}:{d}: too many query params (max {d})\n", .{
+                walk.path, line_number, RouteMatch.max_query_params,
+            });
+            return 1;
+        }
+        match.query_params.add(try walk.allocator.dupe(u8, name));
+        return 0;
+    }
+
+    fn directive_malformed(
+        walk: *Walk,
+        pending: Pending,
+        directive: annotation_binding.Directive,
+        line_number: u32,
+    ) !u32 {
+        try annotation_binding.directive_refused(
+            walk.writer,
+            walk.path,
+            line_number,
+            directive,
+            pending.phase,
+            pending.operation,
+        );
+        return 1;
+    }
+
+    /// Code under an annotation is its function, or is refused (and the
+    /// annotation with it). Under a `[cron]`, which annotates none, it
+    /// is the file's own.
+    fn code_take(walk: *Walk, line_number: u32, start: usize) !void {
+        const pending = walk.pending orelse return;
+        if (pending.phase == .cron) {
+            try walk.unbound_take();
+            return;
+        }
+        const parsed = annotation_binding.declaration_parse(
+            walk.content,
+            @intCast(start),
+            line_number,
+            walk.adapter,
+        );
+        const function = switch (parsed) {
+            .function => |function| function,
+            .refused => |refusal| {
+                const line_end = std.mem.indexOfScalarPos(u8, walk.content, start, '\n') orelse
+                    walk.content.len;
+                try annotation_binding.refusal_print(
+                    walk.writer,
+                    walk.path,
+                    pending.line,
+                    pending.phase,
+                    pending.operation,
+                    refusal,
+                    walk.content[start..line_end],
+                    walk.adapter,
                 );
+                walk.errors += 1;
+                walk.pending_drop();
+                return;
+            },
+        };
+        assert(function.line == line_number);
+        assert(function.declaration.start == start);
+        try walk.register(.{ .function = function });
+        walk.bound_end = function.declaration.end;
+        walk.bound_index = walk.annotations.items.len - 1;
+        assert(walk.bound_end > start);
+    }
+
+    /// The pending annotation binds no function: the next annotation, or
+    /// the end of the file, follows it.
+    fn unbound_take(walk: *Walk) !void {
+        const pending = walk.pending orelse return;
+        switch (pending.phase) {
+            .cron => {
+                assert(pending.match == null);
+                walk.errors += try cron_take(
+                    walk.allocator,
+                    walk.writer,
+                    walk.path,
+                    pending.line,
+                    pending.operation,
+                    pending.every,
+                    walk.annotations,
+                );
+                walk.pending = null;
+            },
+            .execute => try walk.register(.skipped),
+            .translate, .prefetch, .render, .worker => {
+                try annotation_binding.missing_refused(
+                    walk.writer,
+                    walk.path,
+                    pending.line,
+                    pending.phase,
+                    pending.operation,
+                );
+                walk.errors += 1;
+                walk.pending_drop();
+            },
+        }
+        assert(walk.pending == null);
+    }
+
+    fn register(walk: *Walk, binding: Binding) !void {
+        const pending = walk.pending.?;
+        switch (binding) {
+            .none => unreachable,
+            .skipped => assert(pending.phase == .execute),
+            .function => assert(pending.phase != .cron),
+        }
+        try walk.annotations.append(.{
+            .phase = pending.phase,
+            .operation = try walk.allocator.dupe(u8, pending.operation),
+            .file = try walk.allocator.dupe(u8, walk.path),
+            .line = pending.line,
+            .binding = binding,
+            .route_match = pending.match,
+            .param_hints = pending.params,
+            .param_hint_count = pending.param_count,
+            .timeout_ms = pending.timeout.timeout_ms,
+            .live = pending.live.live,
+        });
+        walk.pending = null;
+    }
+
+    /// The pending annotation is refused: what was duped for it is freed.
+    fn pending_drop(walk: *Walk) void {
+        const pending = walk.pending.?;
+        if (pending.match) |match| match.deinit(walk.allocator);
+        walk.pending = null;
+    }
+};
+
+// =====================================================================
+// Binding: the function under an annotation
+//
+// An annotation binds the function declared on the first line under it
+// and its directives (`file_scan`, `annotation_binding.zig`). The name
+// must be on that line, and exported: the adapter imports the function
+// by that name, from whichever file the phase is in, so that two
+// operations may share a file and one operation's phases may be in
+// several. The name is not checked against the phase's: a handler file
+// names its functions as it likes.
+// =====================================================================
+
+/// What a declaration line says of the function on it.
+pub const FunctionDeclared = struct {
+    /// A slice of the line.
+    name: []const u8,
+    /// Whether the declaration begins with the adapter's export keyword.
+    exported: bool,
+};
+
+/// The function declared on `line`, as `adapter` writes one:
+/// `[export] [modifier] function name(` (or `name<`), or
+/// `[export] constant name =` (or `name:`). Anything else (a default
+/// export, `let`, a generator, a class, a decorator, a doc comment, an
+/// export list, a name on a later line) is not a function the build can
+/// name, and is refused as one.
+pub fn function_declared(
+    line: []const u8,
+    adapter: LanguageAdapter,
+) error{NotAFunction}!FunctionDeclared {
+    assert(adapter.export_keyword.len > 0);
+    assert(adapter.function_keyword.len > 0);
+    var pos: usize = 0;
+    var word = declaration_word(line, &pos);
+    const exported = std.mem.eql(u8, word, adapter.export_keyword);
+    if (exported) word = declaration_word(line, &pos);
+    // A modifier (`async`) is of a function only: `async const` is not
+    // a declaration.
+    const modified = adapter.modifier_keyword.len > 0 and
+        std.mem.eql(u8, word, adapter.modifier_keyword);
+    if (modified) word = declaration_word(line, &pos);
+    const function = std.mem.eql(u8, word, adapter.function_keyword);
+    const constant = !modified and adapter.constant_keyword.len > 0 and
+        std.mem.eql(u8, word, adapter.constant_keyword);
+    if (!function and !constant) return error.NotAFunction;
+    assert(function != constant);
+
+    // The keyword, a space or a tab, then the name: `function*` and
+    // `function` at the end of the line are not.
+    if (pos == line.len) return error.NotAFunction;
+    if (line[pos] != ' ' and line[pos] != '\t') return error.NotAFunction;
+    const name = declaration_word(line, &pos);
+    if (name.len == 0) return error.NotAFunction;
+    if (std.ascii.isDigit(name[0])) return error.NotAFunction;
+
+    while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) pos += 1;
+    if (pos == line.len) return error.NotAFunction;
+    const follows: []const u8 = if (function) "(<" else "=:";
+    if (std.mem.indexOfScalar(u8, follows, line[pos]) == null) return error.NotAFunction;
+
+    assert(name.len > 0);
+    assert(is_identifier_char(name[0]));
+    return .{ .name = name, .exported = exported };
+}
+
+/// The word at `pos.*` in a declaration line, past the spaces and tabs
+/// before it: its identifier characters, empty where there are none.
+/// `pos.*` is left past the word.
+fn declaration_word(line: []const u8, pos: *usize) []const u8 {
+    assert(pos.* <= line.len);
+    while (pos.* < line.len and (line[pos.*] == ' ' or line[pos.*] == '\t')) pos.* += 1;
+    const start = pos.*;
+    while (pos.* < line.len and is_identifier_char(line[pos.*])) pos.* += 1;
+    assert(start <= pos.*);
+    assert(pos.* <= line.len);
+    return line[start..pos.*];
+}
+
+/// Each phase of an operation is written once: of two, the build could
+/// not say which runs. Two functions bound in one file are two
+/// (`file_scan` reads on past the end of each it binds).
+pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
+    var errors: u32 = 0;
+    for (annotations, 0..) |a, i| {
+        for (annotations[i + 1 ..]) |b| {
+            if (a.binding == .function and b.binding == .function and
+                std.mem.eql(u8, a.file, b.file))
+            {
+                const a_declaration = a.binding.function.declaration;
+                const b_declaration = b.binding.function.declaration;
+                assert(a_declaration.end <= b_declaration.start or
+                    b_declaration.end <= a_declaration.start);
+            }
+            if (a.phase == b.phase and std.mem.eql(u8, a.operation, b.operation)) {
+                try writer.print("error: duplicate handler for [{s}] .{s}\n" ++
+                    "  --> {s}:{d}\n  --> {s}:{d}\n", .{
+                    user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
+                });
                 errors += 1;
             }
         }
     }
-
-    // Handle annotation at EOF.
-    if (prev_annotation) |ann| {
-        if (ann.phase == .cron) {
-            try stderr.print("error: {s}:{d}: [cron] .{s} is followed by the end of the " ++
-                "file: {s}\n", .{ path, ann.line, ann.operation, cron_not_followed_message });
-            errors += 1;
-        } else if (ann.phase == .execute) {
-            try annotations.append(.{
-                .phase = ann.phase,
-                .operation = try allocator.dupe(u8, ann.operation),
-                .file = try allocator.dupe(u8, path),
-                .line = ann.line,
-                .has_body = false,
-            });
-        } else {
-            try stderr.print(
-                "warning: {s}:{d}: annotation at end of file, no code follows\n",
-                .{ path, ann.line },
-            );
-        }
-        // Free pending match if it was duped but never stored on an annotation.
-        if (pending_match) |rm| rm.deinit(allocator);
-        pending_match = null;
-    }
-
     return errors;
 }
 
@@ -1531,25 +1736,17 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
-    // Check for duplicates.
-    for (annotations.items, 0..) |a, i| {
-        for (annotations.items[i + 1 ..]) |b| {
-            if (a.phase == b.phase and std.mem.eql(u8, a.operation, b.operation)) {
-                try stderr.print("error: duplicate handler for [{s}] .{s}\n" ++
-                    "  --> {s}:{d}\n  --> {s}:{d}\n", .{
-                    user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
-                });
-                errors += 1;
-            }
-        }
-    }
+    // Each annotation bound the function under it, by its name, as the
+    // walk read it (`file_scan`): the adapter imports that name,
+    // whichever file the phase is in. Then what annotations may not
+    // share: a phase of an operation.
+    errors += try duplicate_check(stderr, annotations.items);
 
     // Cross-handler runtime consistency: all phases of one operation must
-    // share a runtime. Today this holds by construction (route/prefetch/
-    // handle/render must live in one source file, so they share an
-    // adapter), but the assumption is implicit and could silently break
-    // if the scanner ever permits cross-file phase splitting. Validate
-    // explicitly so Phase 2's dispatcher table can rely on the invariant.
+    // share a runtime. An operation's phases may be in several files
+    // (each annotation binds the function under it, `file_scan`),
+    // and nothing else keeps those files in one language, so this check
+    // is what does: the dispatcher table relies on the invariant.
     for (annotations.items, 0..) |a, i| {
         const a_adapter = find_adapter(a.file) orelse unreachable;
         for (annotations.items[i + 1 ..]) |b| {
@@ -1598,58 +1795,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // Check exhaustiveness — three handler patterns:
     // HTTP operations: [route] + [prefetch] + [handle] + [render]
-    // Worker operations: [worker] + [handle] (`worker_check`)
-    // Cron operations: [cron] + [prefetch] + [handle] (`cron_check`)
+    // Worker operations: [worker] + [handle]
+    // Cron operations: [cron] + [prefetch] + [handle]
     //
-    // An operation is a worker if it has a [worker] annotation.
-    // The exhaustiveness check is per-operation, not per-enum-variant,
-    // because the scanner discovers operations from annotations.
-
-    // Collect all unique operation names from annotations: a cron's
-    // phases are checked by `cron_check`, a worker's by `worker_check`,
-    // a request's below.
-    const OperationKind = enum { request, worker, cron };
-    var all_ops = std.StringHashMap(OperationKind).init(allocator);
-    defer all_ops.deinit();
-
-    for (annotations.items) |ann| {
-        const existing = all_ops.get(ann.operation) orelse .request;
-        const kind: OperationKind = switch (ann.phase) {
-            .cron => .cron,
-            .worker => if (existing == .cron) .cron else .worker,
-            .translate, .prefetch, .execute, .render => existing,
-        };
-        try all_ops.put(ann.operation, kind);
-    }
+    // The scanner discovers operations from annotations, so the check is
+    // per operation, of what its kind needs (`phases_check`). Where a
+    // cron's phases are written, and how many crons, is `cron_check`'s.
+    errors += try annotation_binding.phases_check(stderr, annotations.items);
     errors += try cron_check(stderr, annotations.items);
-    errors += try worker_check(stderr, annotations.items);
-
-    var op_iter = all_ops.iterator();
-    while (op_iter.next()) |entry| {
-        const op = entry.key_ptr.*;
-        switch (entry.value_ptr.*) {
-            .request => {},
-            .cron, .worker => continue, // `cron_check`, `worker_check`.
-        }
-        // HTTP: needs [route] + [prefetch] + [handle] + [render].
-        const required = [_]Phase{ .translate, .prefetch, .execute, .render };
-        for (required) |phase| {
-            var found = false;
-            for (annotations.items) |ann| {
-                if (ann.phase == phase and std.mem.eql(u8, ann.operation, op)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                try stderr.print(
-                    "error: missing handler for [{s}] .{s}\n",
-                    .{ user_phase_name(phase), op },
-                );
-                errors += 1;
-            }
-        }
-    }
 
     // --- Status exhaustiveness check ---
     //
@@ -1672,13 +1825,18 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // extensions, so any file in `annotations` has a matching adapter.
         const adapter = find_adapter(ann.file) orelse unreachable;
 
-        if (!ann.has_body) {
-            // Bodyless handle — read-only, only status is ok.
-            var ss = StatusSet{};
-            ss.add("ok");
-            try op_statuses.append(.{ .operation = ann.operation, .statuses = ss });
-            continue;
-        }
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            // Only a [cron] binds none.
+            .none => unreachable,
+            .skipped => {
+                // Bodyless handle — read-only, only status is ok.
+                var ss = StatusSet{};
+                ss.add("ok");
+                try op_statuses.append(.{ .operation = ann.operation, .statuses = ss });
+                continue;
+            },
+        };
 
         // File content must exist — stored in the same scan pass that registered this annotation.
         const content = for (files.items) |f| {
@@ -1686,8 +1844,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         } else unreachable;
 
         const handle_statuses = extract_statuses_from_handle(
-            content,
-            ann.line,
+            function.body.text(content),
             adapter.handle_patterns,
         );
         try op_statuses.append(.{ .operation = ann.operation, .statuses = handle_statuses });
@@ -1697,15 +1854,15 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         if (handle_statuses.len <= 1) continue;
 
         // Find the matching [render] annotation for this operation. A
-        // worker's and a cron's handle have none (`worker_check`,
-        // `cron_check`), and no other phase that must cover their
-        // statuses. A request's missing render is caught by the exhaustiveness
-        // check above.
+        // worker's and a cron's handle have none (`phases_check`), and
+        // no other phase that must cover their statuses. A request's
+        // missing render is caught by the exhaustiveness check above.
         const render_ann = for (annotations.items) |r| {
             if (r.phase == .render and std.mem.eql(u8, r.operation, ann.operation)) break r;
         } else continue;
 
-        if (!render_ann.has_body) continue; // Bodyless render — nothing to check.
+        // A render binds its function, or was refused (`file_scan`).
+        const render_function = render_ann.binding.function;
 
         // Render file content must exist — same scan pass stored all file contents.
         const render_content = for (files.items) |f| {
@@ -1715,8 +1872,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // find_adapter null is unreachable — see explanation at line 1198.
         const render_adapter = find_adapter(render_ann.file) orelse unreachable;
         const render_statuses = extract_statuses_from_body(
-            render_content,
-            render_ann.line,
+            render_function.body.text(render_content),
             render_adapter.render_patterns,
         );
 
@@ -1745,14 +1901,18 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (h.phase == .execute and std.mem.eql(u8, h.operation, ann.operation)) break h;
         } else continue;
 
-        if (!handle_ann.has_body) continue;
+        // A worker's [handle] with none is refused (`phases_check`).
+        const handle_function = switch (handle_ann.binding) {
+            .function => |function| function,
+            .none, .skipped => continue,
+        };
 
         const handle_content = for (files.items) |f| {
             if (std.mem.eql(u8, f.path, handle_ann.file)) break f.content;
         } else continue;
 
         const line_comment = comment_prefix(handle_ann.file) orelse continue;
-        const body = SqlStringIterator.init(handle_content, handle_ann.line, '`').body;
+        const body = handle_function.body.text(handle_content);
         errors += try worker_outcome_check(stderr, handle_ann, body, line_comment);
     }
 
@@ -1768,15 +1928,18 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         errors += try worker_uses_check(file, annotations.items, stderr);
     }
     for (annotations.items) |ann| {
-        if (!ann.has_body) continue;
         if (ann.phase != .execute) continue;
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped => continue,
+        };
 
         const content = for (files.items) |f| {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
         } else continue;
 
         const line_comment = comment_prefix(ann.file) orelse continue;
-        const body = SqlStringIterator.init(content, ann.line, '`').body;
+        const body = function.body.text(content);
         var calls = WorkerCallIterator{
             .tokens = .{ .body = body, .line_comment = line_comment },
         };
@@ -1797,7 +1960,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // be"). A prefetch is checked with its declarations, below; a
     // worker is async and is not one of them.
     for (annotations.items) |ann| {
-        if (!ann.has_body) continue;
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped => continue,
+        };
         switch (ann.phase) {
             .translate, .execute, .render => {},
             .prefetch, .worker, .cron => continue,
@@ -1811,7 +1977,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         const adapter = find_adapter(ann.file) orelse unreachable;
         if (adapter.runtime != .sidecar) continue;
 
-        const header = function_header(content, ann.line);
+        const header = function.header.text(content);
         if (!declaration_async(header, adapter.comment_prefix)) continue;
         try stderr.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
             ann.file,      ann.line,                       user_phase_name(ann.phase),
@@ -1836,7 +2002,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // Build-time enforcement of read/write separation — same guarantee as
     // Zig-native ReadView/WriteView but via source text scanning.
     for (annotations.items) |ann| {
-        if (!ann.has_body) continue;
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped => continue,
+        };
 
         const content = for (files.items) |f| {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
@@ -1847,7 +2016,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         const quote = adapter.sql_quote;
 
         // Get function body for non-literal SQL detection.
-        const body = SqlStringIterator.init(content, ann.line, quote).body;
+        const body = function.body.text(content);
 
         switch (ann.phase) {
             .prefetch => {
@@ -1855,9 +2024,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 // read or wait.
                 var declared_keys: []const PrefetchKey = &.{};
                 var declared_ok = adapter.runtime == .sidecar;
+                const reading = annotation_binding.prefetch_reading(function, content);
                 if (adapter.runtime == .sidecar) {
-                    const header = function_header(content, ann.line);
-                    if (prefetch_declared(header, body, adapter.comment_prefix)) |declared| {
+                    const declared_read = prefetch_declared(
+                        reading.header,
+                        reading.body,
+                        adapter.comment_prefix,
+                    );
+                    if (declared_read) |declared| {
                         declared_keys = try allocator.dupe(
                             PrefetchKey,
                             declared.keys[0..declared.count],
@@ -1872,7 +2046,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     }
                 }
 
-                var sql_iter = SqlStringIterator.init(content, ann.line, quote);
+                var sql_iter = SqlStringIterator.init(content, function.body, quote);
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
@@ -1899,8 +2073,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 // (`two_trips_report`).
                 var plan = try prefetch_plan(
                     allocator,
-                    body,
-                    arrow_returns_literal(function_header(content, ann.line)),
+                    reading.body,
+                    reading.literal,
                     quote,
                     adapter.comment_prefix,
                     found_sql,
@@ -1949,7 +2123,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 }
             },
             .execute => {
-                var sql_iter = SqlStringIterator.init(content, ann.line, quote);
+                var sql_iter = SqlStringIterator.init(content, function.body, quote);
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
@@ -1970,7 +2144,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 }
             },
             .render => {
-                var sql_iter = SqlStringIterator.init(content, ann.line, quote);
+                var sql_iter = SqlStringIterator.init(content, function.body, quote);
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
@@ -2137,8 +2311,8 @@ pub const SqlStringIterator = struct {
     pos: usize,
     quote: u8,
 
-    pub fn init(content: []const u8, start_line: u32, quote: u8) SqlStringIterator {
-        return .{ .body = function_body(content, start_line), .pos = 0, .quote = quote };
+    pub fn init(content: []const u8, body: Span, quote: u8) SqlStringIterator {
+        return .{ .body = body.text(content), .pos = 0, .quote = quote };
     }
 
     pub fn next(self: *SqlStringIterator) ?[]const u8 {
@@ -2726,22 +2900,15 @@ fn js_property(entry: []const u8) ?struct { key: []const u8, value: []const u8 }
 }
 
 /// The name a route function gives its request parameter: the first
-/// identifier after the `(` that follows the annotation at `line`.
-pub fn route_request_name(content: []const u8, line: u32) ?[]const u8 {
-    var pos: usize = 0;
-    var line_now: u32 = 1;
-    while (pos < content.len and line_now < line) : (pos += 1) {
-        if (content[pos] == '\n') line_now += 1;
-    }
-    const brace = std.mem.indexOfScalarPos(u8, content, pos, '{') orelse return null;
-    const paren = std.mem.indexOfScalarPos(u8, content, pos, '(') orelse return null;
-    if (paren > brace) return null;
+/// identifier after the first `(` of its header (`Function.header`).
+pub fn route_request_name(header: []const u8) ?[]const u8 {
+    const paren = std.mem.indexOfScalar(u8, header, '(') orelse return null;
     var start = paren + 1;
-    while (start < brace and std.ascii.isWhitespace(content[start])) start += 1;
+    while (start < header.len and std.ascii.isWhitespace(header[start])) start += 1;
     var end = start;
-    while (end < brace and is_identifier_char(content[end])) end += 1;
+    while (end < header.len and is_identifier_char(header[end])) end += 1;
     if (end == start) return null;
-    return content[start..end];
+    return header[start..end];
 }
 
 /// The `:name` segments of a route pattern.
@@ -2775,14 +2942,18 @@ fn route_trace_for(
     const ann = route orelse return RouteTrace.unknown;
     const adapter = find_adapter(ann.file) orelse unreachable;
     if (adapter.runtime != .sidecar) return RouteTrace.request_shaped;
-    if (!ann.has_body) return RouteTrace.unknown;
+    const function = switch (ann.binding) {
+        .function => |function| function,
+        .none, .skipped => return RouteTrace.unknown,
+    };
     const match = ann.route_match orelse return RouteTrace.unknown;
 
     const content = for (files) |file| {
         if (std.mem.eql(u8, file.path, ann.file)) break file.content;
     } else return RouteTrace.unknown;
-    const request_name = route_request_name(content, ann.line) orelse return RouteTrace.unknown;
-    const body = SqlStringIterator.init(content, ann.line, adapter.sql_quote).body;
+    const request_name = route_request_name(function.header.text(content)) orelse
+        return RouteTrace.unknown;
+    const body = function.body.text(content);
     return route_trace_ts(
         allocator,
         body,
@@ -2865,7 +3036,7 @@ pub const TwoTrips = enum {
 pub fn prefetch_plan(
     allocator: std.mem.Allocator,
     body_source: []const u8,
-    /// The body is an arrow's object literal (`arrow_returns_literal`).
+    /// The body is an arrow's object literal (`prefetch_reading`).
     literal_body: bool,
     quote: u8,
     line_comment: []const u8,
@@ -3439,52 +3610,6 @@ pub fn registry_assign(
     return added;
 }
 
-/// Every worker against the other phases of its operation: a `[handle]`,
-/// and no `[route]`, `[prefetch]` or `[render]`. The server runs a
-/// worker operation only to complete a dispatch, with the worker's
-/// result as its input: no request reaches it, and no browser is
-/// answered. A page that shows what the worker did updates because the
-/// completion's writes committed (live updates), not because the
-/// completion renders. A `[worker]` on a cron is `cron_check`'s. Returns
-/// the errors found, each reported to `writer`.
-pub fn worker_check(writer: anytype, annotations: []const Annotation) !u32 {
-    var errors: u32 = 0;
-    for (annotations) |worker| {
-        if (worker.phase != .worker) continue;
-        if (cron_declared(annotations, worker.operation)) continue;
-        var handle_found = false;
-        for (annotations) |other| {
-            if (!std.mem.eql(u8, other.operation, worker.operation)) continue;
-            const why: []const u8 = switch (other.phase) {
-                // A second [worker] is reported as a duplicate handler.
-                .worker => continue,
-                .execute => {
-                    handle_found = true;
-                    continue;
-                },
-                // Not a worker: `cron_declared` above.
-                .cron => unreachable,
-                .translate, .prefetch => "Its [handle] completes the worker, given its " ++
-                    "result, and no request runs it",
-                .render => "Its completion has no browser to answer: pages update because " ++
-                    "its writes committed",
-            };
-            try writer.print("error: {s}:{d}: .{s} is a worker: it cannot have a [{s}]. " ++
-                "{s}\n", .{
-                other.file, other.line, other.operation, user_phase_name(other.phase), why,
-            });
-            errors += 1;
-        }
-        if (handle_found) continue;
-        try writer.print("error: {s}:{d}: worker .{s} missing [handle] phase: a worker's " ++
-            "[handle] commits what the worker returned\n", .{
-            worker.file, worker.line, worker.operation,
-        });
-        errors += 1;
-    }
-    return errors;
-}
-
 /// Whether the scan gives operation `name` a `[cron]` phase.
 pub fn cron_declared(annotations: []const Annotation, name: []const u8) bool {
     for (annotations) |ann| {
@@ -3503,17 +3628,17 @@ pub const crons_max_message = std.fmt.comptimePrint(
     .{ protocol.crons_max, protocol.crons_max, protocol.crons_max - 1 },
 );
 
-/// Every cron against the other phases of its operation: a `[prefetch]`
-/// and a `[handle]`, in the cron's file, and no `[route]`, `[render]` or
-/// `[worker]`; in a TypeScript file; at most `protocol.crons_max` of
-/// them. Returns the errors found, each reported to `writer`. What its
-/// prefetch's queries may take is `cron_prefetch_check`'s.
+/// Every cron against where it is written: in a TypeScript file, with
+/// its phases in its file; and at most `protocol.crons_max` of them.
+/// Which phases a cron has is `phases_check`'s (`annotation_binding.zig`),
+/// what its prefetch's queries may take `cron_prefetch_check`'s.
+/// Returns the errors found, each reported to `writer`.
 pub fn cron_check(writer: anytype, annotations: []const Annotation) !u32 {
     var errors: u32 = 0;
     var cron_count: u32 = 0;
     for (annotations) |cron| {
         if (cron.phase != .cron) continue;
-        assert(!cron.has_body);
+        assert(cron.binding == .none);
         cron_count += 1;
         // Every collected annotation's file has an adapter
         // (`scan_file_content`).
@@ -3523,24 +3648,14 @@ pub fn cron_check(writer: anytype, annotations: []const Annotation) !u32 {
                 "written in TypeScript for now\n", .{ cron.file, cron.line, cron.operation });
             errors += 1;
         }
-        var prefetch_found = false;
-        var handle_found = false;
         for (annotations) |other| {
             if (!std.mem.eql(u8, other.operation, cron.operation)) continue;
             switch (other.phase) {
                 // A second [cron] is reported as a duplicate handler.
                 .cron => continue,
-                .prefetch => prefetch_found = true,
-                .execute => handle_found = true,
-                .translate, .render, .worker => {
-                    try writer.print("error: {s}:{d}: .{s} is a cron: it cannot have a " ++
-                        "[{s}]. A cron has no request and no page: it has a [prefetch] " ++
-                        "and a [handle]\n", .{
-                        other.file, other.line, other.operation, user_phase_name(other.phase),
-                    });
-                    errors += 1;
-                    continue;
-                },
+                .prefetch, .execute => {},
+                // A cron cannot have one (`phases_check`).
+                .translate, .render, .worker => continue,
             }
             if (!std.mem.eql(u8, other.file, cron.file)) {
                 try writer.print("error: {s}:{d}: [{s}] .{s} is not in the file of its " ++
@@ -3550,17 +3665,6 @@ pub fn cron_check(writer: anytype, annotations: []const Annotation) !u32 {
                 });
                 errors += 1;
             }
-        }
-        for ([_]struct { found: bool, phase: Phase }{
-            .{ .found = prefetch_found, .phase = .prefetch },
-            .{ .found = handle_found, .phase = .execute },
-        }) |required| {
-            if (required.found) continue;
-            try writer.print("error: {s}:{d}: cron .{s} missing [{s}] phase: a cron has a " ++
-                "[prefetch] and a [handle]\n", .{
-                cron.file, cron.line, cron.operation, user_phase_name(required.phase),
-            });
-            errors += 1;
         }
     }
     if (cron_count > protocol.crons_max) {
@@ -3630,7 +3734,7 @@ pub fn registry_derive_mutations(
 }
 
 /// Whether operation `name`'s scanned `[handle]` may write or dispatch.
-/// A bodyless `[handle]` cannot. An operation with no `[handle]` in the
+/// A skipped `[handle]` cannot. An operation with no `[handle]` in the
 /// scan, or one whose body cannot be read, is taken to.
 pub fn operation_may_write(
     annotations: []const Annotation,
@@ -3640,13 +3744,17 @@ pub fn operation_may_write(
     const handle: Annotation = for (annotations) |ann| {
         if (ann.phase == .execute and std.mem.eql(u8, ann.operation, name)) break ann;
     } else return true;
-    if (!handle.has_body) return false;
+    const function = switch (handle.binding) {
+        .function => |function| function,
+        .skipped => return false,
+        // Only a [cron] binds none.
+        .none => unreachable,
+    };
     const content = for (files) |file| {
         if (std.mem.eql(u8, file.path, handle.file)) break file.content;
     } else return true;
     const line_comment = comment_prefix(handle.file) orelse return true;
-    const body = SqlStringIterator.init(content, handle.line, '`').body;
-    return handle_may_write(body, line_comment);
+    return handle_may_write(function.body.text(content), line_comment);
 }
 
 fn registry_checksum(allocator: std.mem.Allocator, registry: []const OperationEntry) !u32 {
@@ -3916,8 +4024,9 @@ fn emit_manifest(
             ann.operation,
             ann.file,
             @tagName(adapter.runtime),
-            if (ann.has_body) "true" else "false",
+            if (ann.binding == .function) "true" else "false",
         });
+        try emit_manifest_function(w, ann);
 
         // Include route match for translate (route) phase annotations.
         if (ann.route_match) |rm| {
@@ -3995,6 +4104,23 @@ fn emit_manifest(
     try file.writeAll(buf.items);
 }
 
+/// The name of the function an annotation binds, in its manifest
+/// entry, right after `has_body`: the name the adapter imports it by
+/// (`Annotation.binding`). Only an annotation that binds a function has
+/// one; a skipped handle and a cron have none.
+pub fn emit_manifest_function(w: anytype, ann: Annotation) !void {
+    switch (ann.binding) {
+        .none => assert(ann.phase == .cron),
+        .skipped => assert(ann.phase == .execute),
+        .function => |function| {
+            assert(ann.phase != .cron);
+            assert(function.name.len > 0);
+            assert(function.line > ann.line);
+            try w.print(", \"function\": \"{s}\"", .{function.name});
+        },
+    }
+}
+
 /// A worker's timeout in its manifest entry, its directive's or the
 /// default: what the server allows a run of it (the project file holds
 /// the same, `worker_timeouts_ms`).
@@ -4008,7 +4134,7 @@ pub fn emit_manifest_worker(w: anytype, ann: Annotation) !void {
 /// the same, `cron_intervals_ms`).
 pub fn emit_manifest_cron(w: anytype, ann: Annotation) !void {
     assert(ann.phase == .cron);
-    assert(!ann.has_body);
+    assert(ann.binding == .none);
     try w.print(", \"every_ms\": {d}", .{ann.every_ms.?});
 }
 
@@ -4166,62 +4292,142 @@ pub fn emit_routes_section(
     try w.writeAll("    };\n}\n");
 }
 
-/// One native handler: the operation and the path of its module as
-/// the generated file imports it.
-const HandlerImport = struct {
-    operation: []const u8,
+/// A phase of a native operation as the generated table names it: the
+/// file its function is in, as `@import` takes it from the table's
+/// directory, and the function's name in that file.
+pub const BoundPhase = struct {
     import_path: []const u8,
+    name: []const u8,
+};
+
+/// A native operation's phases, each the function under its
+/// annotation, in whichever file and under whichever name. Null
+/// `handle`: the request's `[handle]` has no function under it.
+pub const HandlerBinding = struct {
+    operation: []const u8,
+    route: BoundPhase,
+    prefetch: BoundPhase,
+    handle: ?BoundPhase,
+    render: BoundPhase,
 };
 
 /// The project's native (Zig) handlers, in registry order: every
-/// operation whose `[handle]` is in a `.zig` file. `out_dir` is the
-/// directory the table is written to; import paths are relative to it,
-/// as `@import` wants them.
-pub fn handler_imports_collect(
+/// operation whose phases run natively (an operation's phases share a
+/// runtime, the check in `scan`). `out_dir` is the directory the table
+/// is written to; import paths are relative to it, as `@import` wants
+/// them.
+pub fn handler_bindings_collect(
     arena: std.mem.Allocator,
     annotations: []const Annotation,
     registry: []const OperationEntry,
     out_dir: []const u8,
-) ![]const HandlerImport {
-    var imports = std.ArrayList(HandlerImport).init(arena);
+) ![]const HandlerBinding {
+    var bindings = std.ArrayList(HandlerBinding).init(arena);
     for (registry) |entry| {
-        const handle: Annotation = for (annotations) |ann| {
-            if (ann.phase != .execute) continue;
+        const first: Annotation = for (annotations) |ann| {
             if (std.mem.eql(u8, ann.operation, entry.name)) break ann;
         } else continue;
-        if (!std.mem.endsWith(u8, handle.file, ".zig")) continue;
+        // Every annotation came through the walk, from a file an
+        // adapter claims.
+        const adapter = find_adapter(first.file) orelse unreachable;
+        if (adapter.runtime != .native) continue;
 
-        const relative = try std.fs.path.relative(arena, out_dir, handle.file);
-        // `@import` takes forward slashes on every platform.
-        std.mem.replaceScalar(u8, relative, std.fs.path.sep, '/');
-        try imports.append(.{ .operation = entry.name, .import_path = relative });
+        // A native operation is a request: a `[worker]` and a `[cron]`
+        // in a Zig file are refused (`phases_check`, `cron_check`).
+        const kind = annotation_binding.operation_kind(annotations, entry.name);
+        assert(kind == .request);
+        const name = entry.name;
+        const route = try handler_phase_bound(arena, annotations, name, .translate, out_dir);
+        const prefetch = try handler_phase_bound(arena, annotations, name, .prefetch, out_dir);
+        const handle = try handler_phase_bound(arena, annotations, name, .execute, out_dir);
+        const render = try handler_phase_bound(arena, annotations, name, .render, out_dir);
+        // A request's route, prefetch and render are functions; only its
+        // handle may have none (`phase_need`).
+        assert(route != null);
+        assert(prefetch != null);
+        assert(render != null);
+        try bindings.append(.{
+            .operation = entry.name,
+            .route = route.?,
+            .prefetch = prefetch.?,
+            .handle = handle,
+            .render = render.?,
+        });
     }
-    return imports.items;
+    return bindings.items;
 }
 
-/// The table `framework/handler_dispatch.zig` derives dispatch from.
-/// Nothing but the imports: Zig requires string literals for @import,
-/// so this is the one part of dispatch that cannot be derived.
-pub fn emit_handler_imports(w: anytype, imports: []const HandlerImport) !void {
+/// The function under `phase` of a native request, as the table names
+/// it. Null: a `[handle]` with no function under it.
+fn handler_phase_bound(
+    arena: std.mem.Allocator,
+    annotations: []const Annotation,
+    operation: []const u8,
+    phase: Phase,
+    out_dir: []const u8,
+) !?BoundPhase {
+    // A request has each of its four phases once (`phases_check`,
+    // `duplicate_check`): the build stops before it writes a table.
+    const found: Annotation = for (annotations) |ann| {
+        if (ann.phase == phase and std.mem.eql(u8, ann.operation, operation)) break ann;
+    } else unreachable;
+    const bound = switch (found.binding) {
+        .function => |function| function,
+        .skipped => {
+            assert(phase == .execute);
+            return null;
+        },
+        // Only a `[cron]` binds none.
+        .none => unreachable,
+    };
+    assert(bound.name.len > 0);
+
+    const relative = try std.fs.path.relative(arena, out_dir, found.file);
+    // `@import` takes forward slashes on every platform.
+    std.mem.replaceScalar(u8, relative, std.fs.path.sep, '/');
+    assert(std.mem.endsWith(u8, relative, ".zig"));
+    return .{ .import_path = relative, .name = bound.name };
+}
+
+/// The table `framework/handler_dispatch.zig` derives dispatch from:
+/// for each native operation, its four phases by the functions under
+/// their annotations. Zig requires string literals for `@import`, so
+/// this is the one part of dispatch that cannot be derived.
+pub fn emit_handlers(w: anytype, bindings: []const HandlerBinding) !void {
     try w.writeAll(
-        \\/// The project's native (Zig) handlers, by operation. An operation
-        \\/// that is not here runs in the sidecar. The framework derives
-        \\/// dispatch from this table.
+        \\/// The project's native (Zig) handlers, by operation: each phase is the
+        \\/// function under its annotation. An operation that is not here runs in
+        \\/// the sidecar. The framework derives dispatch from this table.
         \\
     );
-    if (imports.len == 0) {
+    if (bindings.len == 0) {
         // As `zig fmt` writes an empty struct.
-        try w.writeAll("pub const handler_imports = struct {};\n");
+        try w.writeAll("pub const handlers = struct {};\n");
         return;
     }
-    try w.writeAll("pub const handler_imports = struct {\n");
-    for (imports) |import| {
-        try w.print(
-            "    pub const {s} = @import(\"{s}\");\n",
-            .{ import.operation, import.import_path },
-        );
+    try w.writeAll("pub const handlers = struct {\n");
+    for (bindings) |binding| {
+        try w.print("    pub const {s} = struct {{\n", .{binding.operation});
+        try emit_handler_phase(w, "route", binding.route);
+        try emit_handler_phase(w, "prefetch", binding.prefetch);
+        if (binding.handle) |handle| {
+            try emit_handler_phase(w, "handle", handle);
+        } else {
+            // No function: the framework answers `ok` and writes
+            // nothing (`handler.handle_skipped`).
+            try w.writeAll("        pub const handle = null;\n");
+        }
+        try emit_handler_phase(w, "render", binding.render);
+        try w.writeAll("    };\n");
     }
     try w.writeAll("};\n");
+}
+
+fn emit_handler_phase(w: anytype, phase: []const u8, bound: BoundPhase) !void {
+    try w.print(
+        "        pub const {s} = @import(\"{s}\").{s};\n",
+        .{ phase, bound.import_path, bound.name },
+    );
 }
 
 /// Write the project file: everything about a project that is compiled
@@ -4307,9 +4513,9 @@ pub fn project_zig_text(
     try w.writeAll("\n");
     try emit_prefetch_keys_section(w, annotations, registry);
     try w.writeAll("\n");
-    try emit_handler_imports(
+    try emit_handlers(
         w,
-        try handler_imports_collect(arena, annotations, registry, out_dir),
+        try handler_bindings_collect(arena, annotations, registry, out_dir),
     );
     return buf.items;
 }

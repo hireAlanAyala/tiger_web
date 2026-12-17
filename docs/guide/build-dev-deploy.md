@@ -176,6 +176,25 @@ short: missing its end after a machine failure, or missing what it
 could not write while the disk was full
 ([workers](workers.md), "What the server checks when it starts").
 
+### When the sidecar cannot load your handlers
+
+The sidecar runs the functions the last build bound to your
+annotations, from `tigerweb/handlers.generated.ts`. It loads that file
+when it starts, before it answers anything, and exits saying what is
+wrong when it cannot:
+
+| The sidecar says | Because |
+|---|---|
+| `error: <project>/tigerweb/handlers.generated.ts not found. Run 'tiger-web build' first` | The project has not been built here |
+| `error: <project>/tigerweb/handlers.generated.ts imports a module that was not found (...). A handler file was moved or deleted since the last build: run 'tiger-web build'` | A file the last build bound a function in is gone |
+| `error: <project>/tigerweb/handlers.generated.ts names a function its file no longer exports (...). Run 'tiger-web build'` | A function the last build bound was renamed, or is no longer exported |
+
+Building again binds the functions as the files are now, or says what
+it cannot bind. Any other failure to load is
+`error: failed to load handlers: ...`, with the reason; that includes a
+generated table that is not as `tiger-web build` writes it.
+`tigerweb-replay` loads the same file, and stops with the same lines.
+
 ## Deploy
 
 What has to be on the machine that runs it: the project directory after

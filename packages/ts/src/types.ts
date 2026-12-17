@@ -323,3 +323,36 @@ export function price(cents: number): string {
 export function shortId(id: string): string {
   return id.slice(0, 8);
 }
+
+/** The phases a request runs: the keys of an operation's entry in the
+ *  generated phases table (codegen.ts writes them in this order). Here,
+ *  in a module that imports nothing, so codegen.ts and dispatch.ts share
+ *  one list. */
+export const phaseNames = ["route", "prefetch", "handle", "render"] as const;
+export type PhaseName = (typeof phaseNames)[number];
+
+/** What an operation is: a request (a browser's), a worker (its
+ *  completion is the operation) or a cron (run on the server's
+ *  schedule). */
+export type OperationKind = "request" | "worker" | "cron";
+
+const workerPhases = Object.freeze(["handle"] as const);
+const cronPhases = Object.freeze(["prefetch", "handle"] as const);
+
+/** The keys an operation of each kind has in the generated phases
+ *  table, exactly, in the order codegen.ts writes them. A request runs
+ *  all four (its `handle` may be skipped: `handle: null`); a worker's
+ *  operation is its completion's handle; a cron is a prefetch and a
+ *  handle. The one list codegen.ts writes by and dispatch.ts checks. */
+export function phasesRequired(kind: OperationKind): readonly PhaseName[] {
+  switch (kind) {
+    case "request": return phaseNames;
+    case "worker": return workerPhases;
+    case "cron": return cronPhases;
+  }
+}
+
+/** Phases as a message lists them: "route, handle", or "none". */
+export function phaseList(phases: readonly string[]): string {
+  return phases.length === 0 ? "none" : phases.join(", ");
+}

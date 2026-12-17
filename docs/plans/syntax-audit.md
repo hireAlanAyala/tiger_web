@@ -110,27 +110,67 @@ the comment mark, types, how a phase maps to a function.
 
 ### Owed (the code does not yet do what the verdict says)
 
-Read from the code on 2026-12-13, not yet reproduced in a test. The
-first is recorded as mission critical at the top of `todo.md`: a handle
-under another name never runs and its writes are never made, and two
-operations in one file run the first one's functions, both without a
-word from the build.
+Nothing is owed now. Read from the code on 2026-12-13, and recorded as
+mission critical at the top of `todo.md`: a handle under another name
+never ran and its writes were never made, and two operations in one
+file ran the first one's functions, both without a word from the
+build. Done on 2026-12-17 (branch `fix-phase-binding`), in two rounds.
 
-- **The TypeScript adapter finds a phase by a fixed name in one module
-  per operation**, not by its annotation. `codegen.ts` keeps one file
-  per operation and the sidecar calls `mod.route`, `mod.prefetch`,
-  `mod.handle`, `mod.render` (`dispatch.ts`). So today a `[handle]`
-  above a function of another name, or a phase in a second file, is not
-  the function that runs; a phase the module does not export under its
-  fixed name is treated as absent. The verdict needs the scanner to
-  record the function each annotation is above (its name and file) and
-  the adapter to call exactly that. This is also the adapter primitive
-  every language needs: an annotation bound to a callable.
-- **Only a handle may be skipped today**; a route, prefetch or render
-  annotation with no function is an error. Whether any other phase may
-  be skipped is for the piece that owns it (2, 3, 6).
-- What the build says for two operations in one file was not checked;
-  under the verdict it must simply work.
+- ~~**The TypeScript adapter finds a phase by a fixed name in one module
+  per operation**, not by its annotation.~~ **Done.** The scanner reads
+  the function under each annotation once, in its one walk over a file
+  (`declaration_parse`, `src/annotation_binding.zig`): its name, and
+  where its header and body are, which every check of the phase's code
+  reads. The manifest carries the name (`"function"`); `codegen.ts`
+  imports exactly that function for that phase of that operation into
+  a `phases` table that holds exactly the phases of the operation's
+  kind (a skipped handle as `handle: null`), and the sidecar checks the
+  table when it loads and calls it.
+- ~~**Zig handlers are called by fixed names in one file per
+  operation.**~~ **Done.** The scanner writes the project's native
+  handlers as a table (`handlers` in the project file): each phase is
+  the function under its annotation, in any file and under any name.
+  The framework reads each operation's types from those functions'
+  signatures. What a Zig handler file exported only for the fuzzer is
+  named in a table of the project's (`fuzz_hooks`, below).
+- ~~What the build says for two operations in one file was not checked;
+  under the verdict it must simply work.~~ **Done**, in TypeScript and
+  in Zig, tested end to end.
+- **Only a handle may be skipped**, and only a request's (below); a
+  route, prefetch or render annotation with no function is an error.
+  Whether any other phase may be skipped is for the piece that owns it
+  (2, 3, 6).
+
+Tests: `packages/ts/test/binding_test.ts`,
+`src/project_tests_binding.zig`, `src/annotation_binding_test.zig`,
+`src/framework/handler_dispatch_test.zig`.
+
+### The owner's rulings, 2026-12-17
+
+- On the three gaps the first round left (the function under an
+  annotation found again by each check, a TypeScript table that was not
+  exact, Zig not bound by annotation at all): "Do it in the most
+  fundamentally correct way." Each was fixed at its root, not checked
+  around.
+- What a Zig handler gives the fuzzer (its message generator, and its
+  `input_valid`): "A table in fuzz_messages.zig". So `fuzz_hooks` in
+  `examples/ecommerce-zig/fuzz_messages.zig`, one entry per native
+  operation; `src/fuzz.zig` refuses at compile time a native operation
+  without one.
+- Stricter rules for what is written, shown to the owner and in:
+  - **One comment rule.** Under an annotation come only its directives
+    (`// match`, `// query`, `// live`, `// @param`, `// timeout`,
+    `// every`, each under its own phase) and then its function. Any
+    other comment there is refused, Zig's `///` and a mistyped
+    directive included: a comment goes above the annotation.
+  - **An arrow whose body is an expression ends with `;`**: the build
+    reads the body to that `;`, and refuses an arrow without one.
+  - **A phase function takes no type parameters**: the framework calls
+    it with one type.
+  - **Only a request may skip its handle.** A worker's `[handle]`
+    commits what the worker returned and a cron's is what the cron
+    does: each needs a function.
+  - **`[worker]` is TypeScript only**, as `[cron]` already was.
 
 ## 2. Route
 

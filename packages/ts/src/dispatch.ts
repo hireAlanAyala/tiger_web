@@ -34,16 +34,49 @@ import {
 } from "./protocol_generated.ts";
 import { DispatchScope, runHandle } from "./worker.ts";
 import { ambientInstall, phaseRun } from "./ambient.ts";
+import { existsSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
-/** Registry of generated handler modules — injected by the bin entry point. */
+// The phase names live in types.ts, which imports nothing, so the build's
+// codegen.ts can share them without loading the sidecar's runtime.
+import {
+  assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
+} from "./types.ts";
+export { phaseNames, type PhaseName };
+
+/** One operation's functions, by phase, as the generated phases table
+ *  holds them: exactly the keys its kind has (`phasesRequired`). A
+ *  request's `handle` is null when the project skipped it. */
+export interface OperationEntry {
+  route?: (req: any) => any;
+  prefetch?: (msg: any, db: any) => any;
+  handle?: ((ctx: any, db: any) => unknown) | null;
+  render?: (ctx: any, db?: any) => unknown;
+}
+
+/** A worker: its function, and what it returns. */
+export interface WorkerEntry {
+  fn: (...args: any[]) => Promise<any>;
+  returns: string;
+}
+
+/** Registry of the generated handlers — injected by the bin entry point.
+ *  Every table keyed by operation has no prototype (codegen.ts writes
+ *  them with `table`): a name that is not an operation of it, as
+ *  `constructor`, is undefined there. */
 export interface SidecarRegistry {
-  modules: Record<string, any>;
-  routeTable: Array<{ method: string; pattern: string; operation: string; query_params: string[] }>;
-  prefetchKeyMap: Record<string, Array<{ key: string; mode: "query" | "queryAll" }>>;
+  /** Per operation, the function each of its annotations binds, by
+   *  phase: the function under `// [handle] .op` is `phases.op.handle`,
+   *  whatever it is called. */
+  phases: Readonly<Record<string, OperationEntry>>;
+  routeTable: ReadonlyArray<{ method: string; pattern: string; operation: string; query_params: string[] }>;
+  prefetchKeyMap: Readonly<Record<string, Array<{ key: string; mode: "query" | "queryAll" }>>>;
   /** Per operation, the queries the server runs itself (one round trip). */
-  prefetchParams: Record<string, PrefetchQuerySpec[]>;
-  OperationValues: Record<string, number>;
-  workerFunctions?: Record<string, { fn: (...args: any[]) => Promise<any>; returns: string }>;
+  prefetchParams: Readonly<Record<string, PrefetchQuerySpec[]>>;
+  /** Every operation of the project, by name: the sidecar's, and the
+   *  native ones and those no handler serves any more. */
+  OperationValues: Readonly<Record<string, number>>;
+  workerFunctions: Readonly<Record<string, WorkerEntry>>;
   /** The project's body limit, `body_max` in `.tigerweb` (codegen.ts
    *  writes it when it is set): the most bytes of JSON a `route` may
    *  return. Absent: the framework's default, `body_max_default`. */
@@ -51,84 +84,131 @@ export interface SidecarRegistry {
   /** The crons, by operation: each one's interval in milliseconds
    *  (codegen.ts). The server runs them on its schedule; a cron's CALL
    *  is a handle_render with no route, and nothing is rendered for it. */
-  crons?: Record<string, number>;
+  crons: Readonly<Record<string, number>>;
 }
 
-/** Refuse a cron module that is not a prefetch and a handle, or that a
- *  route names: the build's checks, for modules from any other road. */
-export function cronModulesCheck(
-  crons: Record<string, number>,
-  modules: Record<string, any>,
-  routeTable: Array<{ operation: string }>,
-): void {
-  for (const operation of Object.keys(crons)) {
-    const mod = modules[operation];
-    for (const phase of ["prefetch", "handle"]) {
-      if (typeof mod?.[phase] !== "function") {
-        throw new Error(
-          `${operation}: a cron has a prefetch and a handle, and this one has no ${phase}`);
-      }
+/** The tables of a registry that are keyed by operation. */
+const operationTables = [
+  "phases", "workerFunctions", "crons", "prefetchKeyMap", "prefetchParams", "OperationValues",
+] as const;
+
+/** A table as `table` in the generated module makes one: an object
+ *  with no prototype. */
+function operationTableIs(value: unknown): boolean {
+  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === null;
+}
+
+/** An operation's kind, by the tables that name it. */
+function operationKind(registry: SidecarRegistry, operation: string): OperationKind {
+  if (Object.hasOwn(registry.crons, operation)) return "cron";
+  if (Object.hasOwn(registry.workerFunctions, operation)) return "worker";
+  return "request";
+}
+
+/** Refuse a registry that is not exactly what `tiger-web build`
+ *  generates for a project whose handlers the build accepted: every
+ *  operation of the phases table has exactly the phases of its kind,
+ *  each a function (a request's handle may be null, skipped), and
+ *  every other table names only operations of it, as the kind it is.
+ *  The generated table binds each annotation's function by its name;
+ *  a name bound to something else (`export const handle = 5`) is
+ *  accepted by the build and refused here, at load, before any CALL. A
+ *  registry from any other road is held to the same. */
+export function registryCheck(registry: SidecarRegistry): void {
+  for (const name of operationTables) {
+    if (!operationTableIs(registry[name])) tableRefuse(name);
+  }
+  if (!Array.isArray(registry.routeTable)) tableRefuse("routeTable");
+  const { phases, workerFunctions, crons, OperationValues } = registry;
+
+  for (const [operation, worker] of Object.entries(workerFunctions)) {
+    if (Object.hasOwn(crons, operation)) throw new Error(`${operation}: it is a cron and a worker`);
+    if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its worker has no phases`);
+    if (typeof worker?.fn !== "function") {
+      throw new Error(`${operation}: its worker is not a function`);
     }
-    for (const phase of ["route", "render"]) {
-      if (mod[phase] !== undefined) {
-        throw new Error(
-          `${operation}: a cron cannot have a ${phase}. A cron has no request and no page`);
-      }
+  }
+  for (const [operation, every] of Object.entries(crons)) {
+    if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its cron has no phases`);
+    if (!Number.isInteger(every) || every <= 0) {
+      throw new Error(`${operation}: its cron's interval is not a positive whole number`);
     }
-    if (routeTable.some(entry => entry.operation === operation)) {
+  }
+
+  const counts: Record<OperationKind, number> = { request: 0, worker: 0, cron: 0 };
+  for (const [operation, entry] of Object.entries(phases)) {
+    if (entry === null || typeof entry !== "object") {
+      throw new Error(`${operation}: its phases are not a table of functions`);
+    }
+    if (!Object.hasOwn(OperationValues, operation)) {
+      throw new Error(`${operation}: it has handlers and is not in the operations table`);
+    }
+    if (operation === "root") {
+      throw new Error("root: it has handlers, and root is the operation of no request");
+    }
+    const kind = operationKind(registry, operation);
+    const found = Object.keys(entry);
+    const required = phasesRequired(kind);
+    const exact = found.length === required.length &&
+      required.every((phase) => Object.hasOwn(entry, phase));
+    if (!exact) {
+      throw new Error(`${operation}: its phases are ${phaseList(found)}, and a ${kind} has ` +
+        `exactly ${phaseList(required)}`);
+    }
+    for (const phase of required) {
+      const value = entry[phase];
+      if (phase === "handle" && value === null) {
+        if (kind !== "request") {
+          throw new Error(`${operation}: its handle is skipped, and only a request's handle may be`);
+        }
+        continue;
+      }
+      if (typeof value !== "function") throw new Error(`${operation}: its ${phase} is not a function`);
+    }
+    counts[kind] += 1;
+  }
+
+  for (const entry of registry.routeTable) {
+    const operation = entry?.operation;
+    if (typeof operation !== "string" || !Object.hasOwn(phases, operation)) {
+      throw new Error(`${operation}: a route names it, and it has no handlers`);
+    }
+    if (Object.hasOwn(workerFunctions, operation)) {
+      throw new Error(`${operation}: a route names it, and a worker's handle runs ` +
+        "only when its worker has ended, never for a request");
+    }
+    if (Object.hasOwn(crons, operation)) {
       throw new Error(`${operation}: a route names it, and a cron has no request`);
     }
   }
-}
-
-/** Refuse a worker module that has no handle, or that has a route, a
- *  prefetch or a render: the build's checks, for modules from any other
- *  road. A worker's handle completes it, given its result; no request
- *  runs it, and no browser is answered: a page that shows what the
- *  worker did updates because the completion's writes committed. */
-export function workerModulesCheck(
-  workers: Record<string, unknown>,
-  modules: Record<string, any>,
-): void {
-  for (const operation of Object.keys(workers)) {
-    const mod = modules[operation];
-    if (typeof mod?.handle !== "function") {
-      throw new Error(`${operation}: a worker's handle commits what the worker returned, ` +
-        "and this one has no handle");
-    }
-    for (const phase of ["route", "prefetch", "render"]) {
-      if (mod[phase] === undefined) continue;
-      const why = phase === "render"
-        ? "Its completion has no browser to answer: pages update because its writes committed"
-        : "Its handle completes the worker, given its result, and no request runs it";
-      throw new Error(`${operation}: a worker cannot have a ${phase}. ${why}`);
+  for (const name of ["prefetchKeyMap", "prefetchParams"] as const) {
+    for (const operation of Object.keys(registry[name])) {
+      if (typeof phases[operation]?.prefetch !== "function") {
+        throw new Error(`${operation}: prefetch keys are declared for it, and it has no prefetch`);
+      }
     }
   }
+  assert(counts.request + counts.worker + counts.cron === Object.keys(phases).length,
+    "every operation of the phases table is a request, a worker or a cron");
 }
 
-/** Refuse a route that names a worker: a worker's handle completes the
- *  worker, given its result, and no request runs it. The build refuses
- *  a [route] on a worker; this is its check for a route table from any
- *  other road. The server refuses a route result that names one as a
- *  protocol violation (`parse_route_result`, sidecar_answer.zig). */
-export function workerRoutesCheck(
-  workers: Record<string, unknown>,
-  routeTable: Array<{ operation: string }>,
-): void {
-  for (const entry of routeTable) {
-    if (Object.hasOwn(workers, entry.operation)) {
-      throw new Error(`${entry.operation}: a route names it, and a worker's handle runs ` +
-        "only when its worker has ended, never for a request");
-    }
-  }
+function tableRefuse(name: string): never {
+  throw new Error(`the ${name} table is not as tiger-web build writes it. Run \`tiger-web build\``);
 }
 
 /** The registry from the module `tiger-web build` generates
  *  (`tigerweb/handlers.generated.ts`): what both entry points load, the
- *  live sidecar's and replay's. */
+ *  live sidecar's and replay's. Refused as `registryCheck` refuses. */
 export function registryFrom(generated: any): SidecarRegistry {
-  return {
-    modules: generated.modules,
+  // A module generated before annotations bound their functions has a
+  // `modules` table of namespaces, looked up by fixed names: it would
+  // run none of a phase named otherwise, and say nothing.
+  if (generated.phases === undefined) {
+    throw new Error("tigerweb/handlers.generated.ts has no `phases` table: it was generated by " +
+      "an older tiger-web. Run `tiger-web build`");
+  }
+  const registry: SidecarRegistry = {
+    phases: generated.phases,
     routeTable: generated.routeTable,
     prefetchKeyMap: generated.prefetchKeyMap,
     prefetchParams: generated.prefetchParams,
@@ -137,6 +217,41 @@ export function registryFrom(generated: any): SidecarRegistry {
     crons: generated.crons,
     bodyMax: generated.bodyMax,
   };
+  registryCheck(registry);
+  return registry;
+}
+
+/** Load the generated module at `genPath` (an absolute path), and its
+ *  registry. Throws, with the line to print, when it is not there, when
+ *  a file it imports is not there or no longer exports the function it
+ *  names (a handler moved, renamed or deleted since the last build),
+ *  or when it cannot be loaded or its registry is refused: the original
+ *  error is the thrown one's `cause`. */
+export async function generatedLoad(genPath: string): Promise<SidecarRegistry> {
+  if (!existsSync(genPath)) {
+    throw new Error(`error: ${genPath} not found. Run 'tiger-web build' first`);
+  }
+  let generated: any;
+  try {
+    generated = await import(pathToFileURL(genPath).href);
+  } catch (e: any) {
+    const message = String(e?.message ?? e);
+    if (e?.code === "ERR_MODULE_NOT_FOUND") {
+      throw new Error(`error: ${genPath} imports a module that was not found (${message}). A ` +
+        "handler file was moved or deleted since the last build: run 'tiger-web build'",
+      { cause: e });
+    }
+    if (e instanceof SyntaxError && /does not provide an export named/.test(message)) {
+      throw new Error(`error: ${genPath} names a function its file no longer exports ` +
+        `(${message}). Run 'tiger-web build'`, { cause: e });
+    }
+    throw new Error(`error: failed to load handlers: ${message}`, { cause: e });
+  }
+  try {
+    return registryFrom(generated);
+  } catch (e: any) {
+    throw new Error(`error: failed to load handlers: ${e?.message ?? e}`, { cause: e });
+  }
 }
 
 /** The functions a CALL names, by the index the native poll gives
@@ -163,7 +278,13 @@ export type FailureReport = (reason: string, error: unknown) => void;
  *  refused. */
 export function sidecarDispatch(registry: SidecarRegistry, report: FailureReport): AnswerCall {
 
-const { modules, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
+const { phases, routeTable, prefetchKeyMap, prefetchParams, OperationValues } = registry;
+
+// Exactly the table the build generates for handlers it accepted: each
+// operation the phases of its kind, each a function. Before anything
+// else, so no check below reads a table that is not one, and every
+// lookup below finds what it looks for.
+registryCheck(registry);
 
 // Every phase is called with the machine's clock, randomness, the
 // outside and waiting withheld (ambient.ts). The bin installs the
@@ -189,9 +310,9 @@ const asyncRefusals: Record<(typeof synchronousPhases)[number], string> = {
     "`await` is lost. Work that waits belongs in a worker.",
   render: "The page is what it returns, when it returns.",
 };
-for (const [operation, mod] of Object.entries(modules)) {
+for (const [operation, entry] of Object.entries(phases)) {
   for (const phase of synchronousPhases) {
-    if (isAsyncFunction(mod?.[phase])) {
+    if (isAsyncFunction(entry[phase])) {
       throw new Error(`${operation}: ${phase} must not be async. ${asyncRefusals[phase]}`);
     }
   }
@@ -199,13 +320,8 @@ for (const [operation, mod] of Object.entries(modules)) {
 
 // A cron is a prefetch and a handle, and a worker's operation a worker
 // and a handle: the server runs neither for a request, so there is
-// nothing to route and nobody to render for. The build refuses any
-// other shape; a sidecar handed modules by another road refuses it
-// here, before it serves a request.
-const crons: Record<string, number> = registry.crons ?? {};
-cronModulesCheck(crons, modules, routeTable);
-workerModulesCheck(registry.workerFunctions ?? {}, modules);
-workerRoutesCheck(registry.workerFunctions ?? {}, routeTable);
+// nothing to route and nobody to render for (`registryCheck`).
+const crons = registry.crons;
 
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
@@ -354,7 +470,7 @@ const FLAG_REROUTED = ResultFlag.rerouted;
 // Routes by operation, for a handle_render CALL that carries the
 // request: the server matched the pattern and named the operation, and
 // only that operation's routes are run.
-const routesByOperation: Record<string, RouteEntry[]> = {};
+const routesByOperation: Record<string, RouteEntry[]> = Object.create(null);
 for (const entry of routeTable) {
   (routesByOperation[entry.operation] ||= []).push(entry);
 }
@@ -404,8 +520,9 @@ function routePrefetch(
   let matchedOp = "";
   for (const entry of routeTable) {
     if (entry.operation === skipOperation) continue;
-    const routeFn = modules[entry.operation]?.route;
-    if (!routeFn) continue;
+    // A route names a request, which has a route (`registryCheck`).
+    const routeFn = phases[entry.operation].route;
+    assert(typeof routeFn === "function", `${entry.operation} has a route`);
     routeResult = runRoute(entry, routeFn, methodStr, path, body, context);
     if (routeResult) { matchedOp = entry.operation; break; }
   }
@@ -424,7 +541,9 @@ function prefetchResult(
   // What `prefetch` declares for this id and body. A prefetch that
   // breaks its contract throws, and the request fails with the reason
   // in this process's log.
-  const mod = modules[matchedOp];
+  // A request, whose route accepted: it has a prefetch (`registryCheck`).
+  const prefetch = phases[matchedOp].prefetch;
+  assert(typeof prefetch === "function", `${matchedOp} has a prefetch`);
   const idHex = routedId(routeResult);
   const bodyJsonText = routedBodyJson(routeResult, body);
   const msg = {
@@ -439,13 +558,11 @@ function prefetchResult(
     user: context.user,
     random: context.random,
   };
-  let captured: PrefetchCapture = { queries: [], keys: [] };
-  if (mod?.prefetch) {
-    try {
-      captured = capturePrefetch(mod.prefetch, msg, prefetchKeyMap[matchedOp] || []);
-    } catch (e: any) {
-      throw phaseError("prefetch", matchedOp, e);
-    }
+  let captured: PrefetchCapture;
+  try {
+    captured = capturePrefetch(prefetch, msg, prefetchKeyMap[matchedOp] || []);
+  } catch (e: any) {
+    throw phaseError("prefetch", matchedOp, e);
   }
 
   // Reuse the module-level payload buffer instead of allocating
@@ -534,6 +651,13 @@ function dispatchHandleRender(
       requestId, `handle_render: unknown operation number ${opValue} (${args.length} bytes)`,
     );
   }
+  // The one lookup of the operation's functions: an operation of the
+  // project that this sidecar has no handlers for (a native one, or a
+  // table older than the server's) is not answered as if it had.
+  const entry = phases[opName];
+  if (entry === undefined) {
+    return failureResult(requestId, `operation ${opName} has no handlers in this sidecar`);
+  }
 
   // Decode id (16 bytes LE → hex string, no dashes).
   let id = "";
@@ -575,11 +699,13 @@ function dispatchHandleRender(
   if (routeLen > 0) {
     if (!routeMethod) return failureResult(requestId, `${opName}: unknown method in route`);
     let outcome: RouteOutcome | null = null;
-    const routeFn = modules[opName]?.route;
-    const entries = routesByOperation[opName];
-    if (routeFn && entries) {
-      for (const entry of entries) {
-        outcome = runRoute(entry, routeFn, routeMethod, routePath, bodyStr, context);
+    const routes = routesByOperation[opName];
+    if (routes !== undefined) {
+      // A route names a request, which has a route (`registryCheck`).
+      const routeFn = entry.route;
+      assert(typeof routeFn === "function", `${opName} has a route`);
+      for (const route of routes) {
+        outcome = runRoute(route, routeFn, routeMethod, routePath, bodyStr, context);
         if (outcome) break;
       }
     }
@@ -625,7 +751,7 @@ function dispatchHandleRender(
   ctx.visitor = context.visitor; ctx.user = context.user;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   // A cron's run is a handle_render with no route: there is no page.
-  return handleRender(requestId, opName, ctx, !cron, startTime, t0);
+  return handleRender(requestId, opName, entry, ctx, !cron, startTime, t0);
 }
 
 /// `ctx.outcome` by the outcome byte of a worker_completion CALL:
@@ -634,7 +760,7 @@ const workerOutcomes = ["returned", "failed", "no_answer"] as const;
 
 /// A worker finished, failed or was given up on: run the handler that
 /// completes it. Not a request: no route, no prefetched rows, no render
-/// (`workerModulesCheck`). The answer has the layout of a handle_render
+/// (`registryCheck`). The answer has the layout of a handle_render
 /// RESULT, with no page: the server refuses one.
 function dispatchWorkerCompletion(
   requestId: bigint, context: RequestContext, args: Uint8Array,
@@ -649,6 +775,10 @@ function dispatchWorkerCompletion(
   const opName = reverseOpMap[opValue];
   if (!opName) {
     return failureResult(requestId, `worker completion: unknown operation number ${opValue}`);
+  }
+  const entry = phases[opName];
+  if (entry === undefined) {
+    return failureResult(requestId, `operation ${opName} has no handlers in this sidecar`);
   }
   let id = "";
   for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
@@ -686,7 +816,7 @@ function dispatchWorkerCompletion(
   _completionBody = returned && bodyLen > 0
     ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
   ctx.prefetched = {}; ctx.rows = _emptyRows;
-  return handleRender(requestId, opName, ctx, false, startTime, t0);
+  return handleRender(requestId, opName, entry, ctx, false, startTime, t0);
 }
 
 /// What a handler's function threw, named as the annotation names the
@@ -700,7 +830,7 @@ function phaseError(phase: string, operation: string, e: any): Error {
 /// Run `handle` (and `render`, for a request) and build the RESULT. A
 /// completion's and a cron's carry no page: the server refuses one.
 function handleRender(
-  requestId: bigint, opName: string, ctx: any, render: boolean,
+  requestId: bigint, opName: string, entry: OperationEntry, ctx: any, render: boolean,
   startTime: number, t0: number,
 ): Uint8Array {
   const id: string = ctx.id;
@@ -708,7 +838,6 @@ function handleRender(
   // when the worker did not return, and a completion has no render.
   const body = render ? ctx.body : undefined;
   const prefetched = ctx.prefetched;
-  const mod = modules[opName];
   const t1 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Handle phase — reuse write array. What the handle dispatches
@@ -719,12 +848,17 @@ function handleRender(
 
   let status = "ok";
   let session: SessionAnswer = { kind: "none" };
-  if (mod?.handle) {
+  // Null: a request's handle the project skipped, which writes nothing
+  // and answers "ok". Any other kind's is a function (`registryCheck`).
+  const handle = entry.handle;
+  assert(handle !== undefined, `${opName} has a handle`);
+  if (handle !== null) {
+    assert(typeof handle === "function", `${opName}: its handle is a function`);
     let r: unknown;
     try {
       // With the clock, randomness, the outside and waiting withheld
       // (ambient.ts), as every phase is.
-      r = phaseRun("handle", runHandle, scope, mod.handle, ctx, _writeDb);
+      r = phaseRun("handle", runHandle, scope, handle, ctx, _writeDb);
     } catch (e: any) {
       throw phaseError("handle", opName, e);
     }
@@ -746,14 +880,17 @@ function handleRender(
 
   // Render phase — reuse pre-allocated ctx.
   let html = "";
-  if (render && mod?.render) {
+  if (render) {
+    // A request's: it has a render (`registryCheck`).
+    const renderFn = entry.render;
+    assert(typeof renderFn === "function", `${opName} has a render`);
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
     rc.visitor = ctx.visitor; rc.user = ctx.user;
     rc.body = body; rc.prefetched = prefetched;
     let page: unknown;
     try {
-      page = phaseRun("render", mod.render, rc);
+      page = phaseRun("render", renderFn, rc);
     } catch (e: any) {
       throw phaseError("render", opName, e);
     }

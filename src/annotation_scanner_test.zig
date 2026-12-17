@@ -8,6 +8,7 @@
 const std = @import("std");
 const scanner = @import("annotation_scanner.zig");
 const body_checks = @import("annotation_body_checks.zig");
+const annotation_binding = @import("annotation_binding.zig");
 const assert = std.debug.assert;
 const Phase = scanner.Phase;
 const PrefetchQuery = scanner.PrefetchQuery;
@@ -58,22 +59,20 @@ const prefetch_declared_max = body_checks.prefetch_declared_max;
 const PrefetchMode = body_checks.PrefetchMode;
 const PrefetchContractError = body_checks.PrefetchContractError;
 const prefetch_declared = body_checks.prefetch_declared;
-const function_header = body_checks.function_header;
 const has_name = scanner.has_name;
 const OperationEntry = scanner.OperationEntry;
 const OperationValue = scanner.OperationValue;
 const registry_value_max = scanner.registry_value_max;
 const registry_parse = scanner.registry_parse;
 const registry_assign = scanner.registry_assign;
-const worker_check = scanner.worker_check;
 const registry_derive_mutations = scanner.registry_derive_mutations;
 const statuses_framework = scanner.statuses_framework;
 const statuses_collect = scanner.statuses_collect;
 const emit_is_worker = scanner.emit_is_worker;
 const emit_manifest_queries = scanner.emit_manifest_queries;
 const emit_routes_section = scanner.emit_routes_section;
-const handler_imports_collect = scanner.handler_imports_collect;
-const emit_handler_imports = scanner.emit_handler_imports;
+const handler_bindings_collect = scanner.handler_bindings_collect;
+const emit_handlers = scanner.emit_handlers;
 const parse_timeout_directive = scanner.parse_timeout_directive;
 const timeout_directive_take = scanner.timeout_directive_take;
 const PendingTimeout = scanner.PendingTimeout;
@@ -90,6 +89,9 @@ const parse_live_directive = scanner.parse_live_directive;
 const live_check = scanner.live_check;
 const emit_live_section = scanner.emit_live_section;
 const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
+const function_declared = scanner.function_declared;
+const duplicate_check = scanner.duplicate_check;
+const emit_manifest_function = scanner.emit_manifest_function;
 const protocol = @import("framework/protocol.zig");
 
 test "parse_annotation valid" {
@@ -377,7 +379,7 @@ test "scan: route with match directive" {
     try std.testing.expectEqual(@as(u32, 0), result.errors);
     try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
     try std.testing.expectEqual(Phase.translate, result.annotations.items[0].phase);
-    try std.testing.expect(result.annotations.items[0].has_body);
+    try std.testing.expect(result.annotations.items[0].binding == .function);
     try std.testing.expect(result.annotations.items[0].route_match != null);
     try std.testing.expectEqual(result.annotations.items[0].route_match.?.method, .get);
     const pat = result.annotations.items[0].route_match.?.pattern;
@@ -473,7 +475,7 @@ test "scan: route with match at EOF does not leak" {
 /// The body of the first function at or after line 1, as the worker
 /// validation extracts it.
 fn test_handle_reads_worker_failed(content: []const u8) bool {
-    const body = SqlStringIterator.init(content, 1, '`').body;
+    const body = test_function(content, 1).body.text(content);
     assert(body.len > 0);
     return body_uses_identifier(body, "worker_failed", "//");
 }
@@ -489,10 +491,11 @@ test "worker_failed: read as code is accepted" {
         \\}
     ));
     // Negated, destructured, after a string and a comment on the same line.
-    try std.testing.expect(test_handle_reads_worker_failed("function handle(ctx) {" ++
+    try std.testing.expect(test_handle_reads_worker_failed("export function handle(ctx) {" ++
         " const s = \"it's fine\"; /* note */ if (!ctx.worker_failed) return \"ok\"; }"));
     try std.testing.expect(test_handle_reads_worker_failed(
-        "function handle(ctx) { const { worker_failed } = ctx; return worker_failed ? 1 : 0; }",
+        "export function handle(ctx) { const { worker_failed } = ctx;" ++
+            " return worker_failed ? 1 : 0; }",
     ));
     try std.testing.expect(test_handle_reads_worker_failed(
         "pub fn handle(ctx: Ctx) Status { return if (ctx.worker_failed) .failed else .ok; }",
@@ -508,34 +511,36 @@ test "worker_failed: mention in a comment is rejected" {
         \\}
     ));
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { /* ctx.worker_failed\n is handled elsewhere */ return \"ok\"; }",
+        "export function handle(ctx) { /* ctx.worker_failed\n is handled elsewhere */" ++
+            " return \"ok\"; }",
     ));
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { return \"ok\"; // worker_failed\n}",
+        "export function handle(ctx) { return \"ok\"; // worker_failed\n}",
     ));
 }
 
 test "worker_failed: longer identifier is rejected" {
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { const worker_failed_count = 0; return \"ok\"; }",
+        "export function handle(ctx) { const worker_failed_count = 0; return \"ok\"; }",
     ));
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { if (ctx.is_worker_failed) return \"failed\"; return \"ok\"; }",
+        "export function handle(ctx) { if (ctx.is_worker_failed) return \"failed\";" ++
+            " return \"ok\"; }",
     ));
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { if (ctx.$worker_failed) return \"failed\"; return \"ok\"; }",
+        "export function handle(ctx) { if (ctx.$worker_failed) return \"failed\"; return \"ok\"; }",
     ));
 }
 
 test "worker_failed: mention in a string literal is rejected" {
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { log(\"worker_failed\"); return \"ok\"; }",
+        "export function handle(ctx) { log(\"worker_failed\"); return \"ok\"; }",
     ));
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { log('ctx.worker_failed \\' still'); return \"ok\"; }",
+        "export function handle(ctx) { log('ctx.worker_failed \\' still'); return \"ok\"; }",
     ));
     try std.testing.expect(!test_handle_reads_worker_failed(
-        "function handle(ctx) { log(`worker_failed\nworker_failed`); return \"ok\"; }",
+        "export function handle(ctx) { log(`worker_failed\nworker_failed`); return \"ok\"; }",
     ));
     // A Zig multiline string line.
     try std.testing.expect(!test_handle_reads_worker_failed(
@@ -546,7 +551,7 @@ test "worker_failed: mention in a string literal is rejected" {
 
 test "worker_failed: an unclosed quote does not hide the rest of the body" {
     try std.testing.expect(test_handle_reads_worker_failed(
-        "function handle(ctx) {\n  const re = /\"/;\n" ++
+        "export function handle(ctx) {\n  const re = /\"/;\n" ++
             "  if (ctx.worker_failed) return \"failed\";\n}",
     ));
 }
@@ -556,7 +561,7 @@ test "worker_failed: an unclosed quote does not hide the rest of the body" {
 /// What `worker_outcome_check` reports for the handle in `content` (the
 /// body of its first function), into `buffer`.
 fn test_worker_outcomes(content: []const u8, buffer: []u8) ![]const u8 {
-    const body = SqlStringIterator.init(content, 1, '`').body;
+    const body = test_function(content, 1).body.text(content);
     assert(body.len > 0);
     var stream = std.io.fixedBufferStream(buffer);
     var handle = test_annotation(.execute, "charge_payment");
@@ -585,7 +590,7 @@ test "worker outcomes: a switch with a case for each is accepted" {
     try std.testing.expectEqualStrings("", try test_worker_outcomes(outcomes_switch, &buffer));
     // Compared, not switched on, with the literal on either side.
     try std.testing.expectEqualStrings("", try test_worker_outcomes(
-        "function handle(ctx) { if (ctx.outcome === \"returned\") return \"ok\";" ++
+        "export function handle(ctx) { if (ctx.outcome === \"returned\") return \"ok\";" ++
             " if ('failed' != ctx.outcome) return ctx.outcome == 'no_answer' ? \"a\" : \"b\";" ++
             " return \"c\"; }",
         &buffer,
@@ -622,7 +627,8 @@ test "worker outcomes: each one missing is named, with the file and operation" {
         try std.testing.expectEqualStrings(expected, said);
     }
     // None of them: three errors.
-    const none = try test_worker_outcomes("function handle(ctx) { return \"ok\"; }", &buffer);
+    const none =
+        try test_worker_outcomes("export function handle(ctx) { return \"ok\"; }", &buffer);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, none, "does not handle"));
 }
 
@@ -630,7 +636,7 @@ test "worker outcomes: the old flag is refused, with what replaced it" {
     var buffer: [1024]u8 = undefined;
     // Even beside the three names: the flag is gone from the context.
     const said = try test_worker_outcomes(
-        "function handle(ctx) { if (ctx.worker_failed) return \"failed\";" ++
+        "export function handle(ctx) { if (ctx.worker_failed) return \"failed\";" ++
             " switch (ctx.outcome) { case \"returned\": case \"failed\":" ++
             " case \"no_answer\": return \"ok\"; } }",
         &buffer,
@@ -640,7 +646,7 @@ test "worker outcomes: the old flag is refused, with what replaced it" {
         "\"returned\", \"failed\" and \"no_answer\"\n", said);
     // In a comment it is not read.
     try std.testing.expectEqualStrings("", try test_worker_outcomes(
-        "function handle(ctx) {\n  // was: ctx.worker_failed\n" ++
+        "export function handle(ctx) {\n  // was: ctx.worker_failed\n" ++
             "  switch (ctx.outcome) { case \"returned\": case \"failed\": " ++
             "case \"no_answer\": return \"ok\"; }\n}",
         &buffer,
@@ -717,7 +723,7 @@ test "worker outcomes: a literal that is not a test of the outcome does not coun
 test "worker outcomes: a returned status does not handle the outcome of its name" {
     var buffer: [1024]u8 = undefined;
     const said = try test_worker_outcomes(
-        "function handle(ctx) {\n  switch (ctx.outcome) {\n" ++
+        "export function handle(ctx) {\n  switch (ctx.outcome) {\n" ++
             "    case \"returned\": return \"ok\";\n" ++
             "    case \"no_answer\": return \"failed\";\n  }\n" ++
             "  // \"failed\" falls through to here\n  return \"failed\";\n}",
@@ -746,7 +752,7 @@ test "worker outcomes: the example's three workers test each outcome" {
             try std.fmt.bufPrint(&annotation_buffer, "// [handle] .{s}\n", .{worker});
         const at = std.mem.indexOf(u8, content, annotation).?;
         const line: u32 = @intCast(std.mem.count(u8, content[0..at], "\n") + 1);
-        const body = SqlStringIterator.init(content, line, '`').body;
+        const body = test_function(content, line).body.text(content);
         assert(body.len > 0);
         for (body_checks.worker_outcomes) |outcome| {
             try std.testing.expect(body_tests_string(body, outcome, "//"));
@@ -756,8 +762,32 @@ test "worker outcomes: the example's three workers test each outcome" {
 
 // --- function body ---
 
+/// The function declared on the first line at or after `line` that is
+/// code (past an annotation and its directives), as the annotation over
+/// it binds it: in Zig where the content has `pub fn`, else TypeScript.
+fn test_function(content: []const u8, line: u32) annotation_binding.Function {
+    const adapter = if (std.mem.indexOf(u8, content, "pub fn") != null) zig_adapter else ts_adapter;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var line_number: u32 = 0;
+    var line_start: usize = 0;
+    while (lines.next()) |text| {
+        line_number += 1;
+        const offset = line_start;
+        line_start += text.len + 1;
+        const code = std.mem.trimLeft(u8, text, " \t");
+        if (line_number < line or code.len == 0 or is_comment(text, "//")) continue;
+        const start: u32 = @intCast(offset + text.len - code.len);
+        return switch (annotation_binding.declaration_parse(content, start, line_number, adapter)) {
+            .function => |function| function,
+            .refused => unreachable,
+        };
+    }
+    unreachable;
+}
+
+/// The body of the first function of `content`, as every check reads it.
 fn test_body(content: []const u8) []const u8 {
-    return SqlStringIterator.init(content, 1, '`').body;
+    return test_function(content, 1).body.text(content);
 }
 
 test "function body: braces in the signature are not the body" {
@@ -795,16 +825,25 @@ test "function body: braces in the signature are not the body" {
     try std.testing.expect(std.mem.startsWith(u8, promised, "\n  return { a: 1 };"));
 
     // An arrow whose body is the object it returns: the body is the
-    // literal. It was read as a type, and the body search ran on into
-    // the next function.
-    const expression = test_body(
+    // expression, to its `;`. It was read as a type, and the body search
+    // ran on into the next function. A prefetch's checks read the
+    // literal's inside, as they did (`prefetch_reading`).
+    const expression_content =
         \\// [prefetch] .a
         \\export const prefetch = (msg: Message, db: Db) => ({ a: db.query("SELECT 1") });
         \\
         \\// [handle] .a
         \\export function handle(ctx, db) { return "ok"; }
+    ;
+    const expression = test_function(expression_content, 1);
+    try std.testing.expectEqualStrings(
+        "({ a: db.query(\"SELECT 1\") })",
+        expression.body.text(expression_content),
     );
-    try std.testing.expectEqualStrings(" a: db.query(\"SELECT 1\") }", expression);
+    const reading = annotation_binding.prefetch_reading(expression, expression_content);
+    try std.testing.expect(reading.literal);
+    try std.testing.expectEqualStrings(" a: db.query(\"SELECT 1\") }", reading.body);
+    try std.testing.expect(std.mem.endsWith(u8, reading.header, "=> ("));
 
     // Zig: nothing to skip.
     const zig = test_body(
@@ -817,10 +856,11 @@ test "function body: braces in the signature are not the body" {
 }
 
 test "function body: comments around and inside it do not move its ends" {
-    // Between the annotation and the function.
+    // Above the annotation (between it and the function is refused,
+    // `file_scan`).
     const before = test_body(
-        \\// [handle] .a
         \\// Runs (later) when { the worker } has ended.
+        \\// [handle] .a
         \\export function handle(ctx) {
         \\  return "ok";
         \\}
@@ -861,7 +901,7 @@ test "function body: comments around and inside it do not move its ends" {
 /// The workers the first function of `content` dispatches, joined by
 /// commas.
 fn test_worker_calls(content: []const u8, buffer: []u8) []const u8 {
-    const body = SqlStringIterator.init(content, 1, '`').body;
+    const body = test_function(content, 1).body.text(content);
     assert(body.len > 0);
     var calls = WorkerCallIterator{ .tokens = .{ .body = body, .line_comment = "//" } };
     var stream = std.io.fixedBufferStream(buffer);
@@ -884,7 +924,8 @@ test "worker calls: each call in a handle body is found, in order" {
     , &buffer));
     // The same worker twice is two dispatches.
     try std.testing.expectEqualStrings("a,a", test_worker_calls(
-        "function handle(ctx, db, worker) { worker.a(ctx.id); worker.a(ctx.id); return \"ok\"; }",
+        "export function handle(ctx, db, worker) { worker.a(ctx.id); worker.a(ctx.id);" ++
+            " return \"ok\"; }",
         &buffer,
     ));
 }
@@ -903,7 +944,8 @@ test "worker calls: what is not a call of the worker argument is not one" {
     // A field of something else, a longer name, a property that is not
     // called, the argument on its own.
     try std.testing.expectEqualStrings("", test_worker_calls(
-        "function handle(ctx, db, worker) { ctx.worker.a(1); my_worker.b(1); workers.c(1);" ++
+        "export function handle(ctx, db, worker) { ctx.worker.a(1); my_worker.b(1);" ++
+            " workers.c(1);" ++
             " const f = worker.d; helper(worker); return \"ok\"; }",
         &buffer,
     ));
@@ -916,14 +958,14 @@ test "worker calls: a call names a declared worker or it does not" {
             .operation = "charge_payment",
             .file = "a.ts",
             .line = 1,
-            .has_body = true,
+            .binding = test_bound,
         },
         .{
             .phase = .execute,
             .operation = "create_order",
             .file = "b.ts",
             .line = 1,
-            .has_body = true,
+            .binding = test_bound,
         },
     };
     try std.testing.expect(worker_declared(&annotations, "charge_payment"));
@@ -1164,7 +1206,7 @@ test "scan: annotation followed by code" {
     try std.testing.expectEqual(@as(u32, 0), result.errors);
     try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
     try std.testing.expectEqual(Phase.translate, result.annotations.items[0].phase);
-    try std.testing.expect(result.annotations.items[0].has_body);
+    try std.testing.expect(result.annotations.items[0].binding == .function);
 }
 
 test "scan: bodyless handle followed by next annotation" {
@@ -1179,10 +1221,10 @@ test "scan: bodyless handle followed by next annotation" {
     try std.testing.expectEqual(@as(usize, 2), result.annotations.items.len);
     // First: handle, bodyless.
     try std.testing.expectEqual(Phase.execute, result.annotations.items[0].phase);
-    try std.testing.expect(!result.annotations.items[0].has_body);
+    try std.testing.expect(result.annotations.items[0].binding == .skipped);
     // Second: render, with body.
     try std.testing.expectEqual(Phase.render, result.annotations.items[1].phase);
-    try std.testing.expect(result.annotations.items[1].has_body);
+    try std.testing.expect(result.annotations.items[1].binding == .function);
 }
 
 test "scan: bodyless handle at EOF" {
@@ -1192,7 +1234,7 @@ test "scan: bodyless handle at EOF" {
     try std.testing.expectEqual(@as(u32, 0), result.errors);
     try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
     try std.testing.expectEqual(Phase.execute, result.annotations.items[0].phase);
-    try std.testing.expect(!result.annotations.items[0].has_body);
+    try std.testing.expect(result.annotations.items[0].binding == .skipped);
 }
 
 test "scan: non-handle without body followed by annotation is error" {
@@ -1227,13 +1269,13 @@ test "scan: all 4 phases with bodyless handle" {
     try std.testing.expectEqual(@as(u32, 0), result.errors);
     try std.testing.expectEqual(@as(usize, 4), result.annotations.items.len);
     try std.testing.expectEqual(Phase.translate, result.annotations.items[0].phase);
-    try std.testing.expect(result.annotations.items[0].has_body);
+    try std.testing.expect(result.annotations.items[0].binding == .function);
     try std.testing.expectEqual(Phase.prefetch, result.annotations.items[1].phase);
-    try std.testing.expect(result.annotations.items[1].has_body);
+    try std.testing.expect(result.annotations.items[1].binding == .function);
     try std.testing.expectEqual(Phase.execute, result.annotations.items[2].phase);
-    try std.testing.expect(!result.annotations.items[2].has_body);
+    try std.testing.expect(result.annotations.items[2].binding == .skipped);
     try std.testing.expectEqual(Phase.render, result.annotations.items[3].phase);
-    try std.testing.expect(result.annotations.items[3].has_body);
+    try std.testing.expect(result.annotations.items[3].binding == .function);
 }
 
 test "scan: handle with body is mutation" {
@@ -1245,7 +1287,7 @@ test "scan: handle with body is mutation" {
 
     try std.testing.expectEqual(@as(u32, 0), result.errors);
     try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
-    try std.testing.expect(result.annotations.items[0].has_body);
+    try std.testing.expect(result.annotations.items[0].binding == .function);
 }
 
 // --- Status extraction tests ---
@@ -1260,7 +1302,7 @@ test "status: extracts HandleResult literal patterns" {
         \\    return .{};
         \\}
     ;
-    const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), zig_status_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1278,7 +1320,7 @@ test "status: deduplicates same status" {
         \\    return .{};
         \\}
     ;
-    const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), zig_status_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
 }
 
@@ -1290,7 +1332,7 @@ test "status: always includes ok" {
         \\    return .{ .status = .not_found };
         \\}
     ;
-    const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), zig_status_patterns);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
 }
@@ -1305,7 +1347,7 @@ test "status: multiple distinct statuses" {
         \\    return .{};
         \\}
     ;
-    const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), zig_status_patterns);
     try std.testing.expectEqual(@as(u8, 3), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1321,7 +1363,7 @@ test "status: a session change still extracts ok" {
         \\}
     ;
     // .session = .sign_out does not match status patterns, but ok is always added.
-    const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), zig_status_patterns);
     try std.testing.expectEqual(@as(u8, 1), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
 }
@@ -1335,7 +1377,7 @@ test "status: TypeScript pattern" {
         \\    return { status: "ok", writes: [] };
         \\}
     ;
-    const ss = extract_statuses_from_handle(content, 1, ts_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), ts_status_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1353,7 +1395,7 @@ test "status: a brace in the signature is not the body" {
         \\  return "ok";
         \\}
     ;
-    const ss = extract_statuses_from_handle(content, 1, ts_status_patterns);
+    const ss = extract_statuses_from_handle(test_body(content), ts_status_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "failed"));
@@ -1368,7 +1410,7 @@ test "status: a brace in the signature is not the body" {
         \\  return "ok";
         \\}
     ;
-    const ss_lines = extract_statuses_from_handle(content_lines, 1, ts_status_patterns);
+    const ss_lines = extract_statuses_from_handle(test_body(content_lines), ts_status_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss_lines.len);
     try std.testing.expect(has_name(&ss_lines, "failed"));
 
@@ -1382,15 +1424,15 @@ test "status: a brace in the signature is not the body" {
         \\  }
         \\}
     ;
-    const rs = extract_statuses_from_body(render, 1, ts_adapter.render_patterns);
+    const rs = extract_statuses_from_body(test_body(render), ts_adapter.render_patterns);
     try std.testing.expectEqual(@as(u8, 2), rs.len);
     try std.testing.expect(has_name(&rs, "failed"));
     try std.testing.expect(has_name(&rs, "ok"));
 }
 
 test "status: no body (no brace) still returns ok" {
-    const content = "// [handle] .get_product\n";
-    const ss = extract_statuses_from_handle(content, 1, zig_status_patterns);
+    // A skipped handle: no body to read.
+    const ss = extract_statuses_from_handle("", zig_status_patterns);
     try std.testing.expectEqual(@as(u8, 1), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
 }
@@ -1416,7 +1458,7 @@ test "render: extracts Zig switch arms" {
         \\    };
         \\}
     ;
-    const ss = extract_statuses_from_body(content, 1, zig_adapter.render_patterns);
+    const ss = extract_statuses_from_body(test_body(content), zig_adapter.render_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1432,7 +1474,7 @@ test "render: extracts TS case statements" {
         \\    }
         \\}
     ;
-    const ss = extract_statuses_from_body(content, 1, ts_adapter.render_patterns);
+    const ss = extract_statuses_from_body(test_body(content), ts_adapter.render_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1448,7 +1490,7 @@ test "render: suffix rejects non-switch-arm dots" {
         \\    };
         \\}
     ;
-    const ss = extract_statuses_from_body(content, 1, zig_adapter.render_patterns);
+    const ss = extract_statuses_from_body(test_body(content), zig_adapter.render_patterns);
     // .product and .prefetched should NOT be extracted — no "=>" suffix.
     // Only .ok should match.
     try std.testing.expectEqual(@as(u8, 1), ss.len);
@@ -1494,8 +1536,7 @@ test "integration: extracted handle statuses match declared Status enum" {
 
         // Extract statuses from handle body.
         const extracted = extract_statuses_from_handle(
-            content,
-            start_line,
+            test_function(content, start_line).body.text(content),
             zig_adapter.handle_patterns,
         );
 
@@ -1568,7 +1609,7 @@ test "render: Zig multi-status with other switches" {
         \\    return buf[0..pos];
         \\}
     ;
-    const ss = extract_statuses_from_body(content, 1, zig_adapter.render_patterns);
+    const ss = extract_statuses_from_body(test_body(content), zig_adapter.render_patterns);
     // Picks up all switch arms: ok, not_found, pending, confirmed, failed, cancelled.
     // The exhaustiveness check only looks for handle statuses in this set,
     // so extra statuses from other switches are harmless.
@@ -1589,7 +1630,7 @@ test "sql: SqlStringIterator extracts SQL from TS prefetch" {
         \\  };
         \\}
     ;
-    var iter = SqlStringIterator.init(content, 1, '"');
+    var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
     const sql1 = iter.next();
     try std.testing.expect(sql1 != null);
     try std.testing.expect(sql_starts_with_select(sql1.?));
@@ -1603,7 +1644,7 @@ test "sql: SqlStringIterator extracts SQL from TS handle" {
         \\  return "ok";
         \\}
     ;
-    var iter = SqlStringIterator.init(content, 1, '"');
+    var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
     const sql1 = iter.next();
     try std.testing.expect(sql1 != null);
     try std.testing.expect(sql_starts_with_write(sql1.?));
@@ -1617,7 +1658,7 @@ test "sql: SqlStringIterator skips non-SQL strings" {
         \\  return "<div>Error</div>";
         \\}
     ;
-    var iter = SqlStringIterator.init(content, 1, '"');
+    var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
     // "ok", "<div>Done</div>", "<div>Error</div>" — none are SQL.
     try std.testing.expect(iter.next() == null);
 }
@@ -1634,14 +1675,14 @@ test "sql: SqlStringIterator scoped to function body" {
         \\}
     ;
     // Scan from line 1 (prefetch) — should only find SELECT.
-    var iter1 = SqlStringIterator.init(content, 1, '"');
+    var iter1 = SqlStringIterator.init(content, test_function(content, 1).body, '"');
     const sql1 = iter1.next();
     try std.testing.expect(sql1 != null);
     try std.testing.expect(sql_starts_with_select(sql1.?));
     try std.testing.expect(iter1.next() == null); // INSERT is in the next function
 
     // Scan from line 4 (handle) — should only find INSERT.
-    var iter2 = SqlStringIterator.init(content, 4, '"');
+    var iter2 = SqlStringIterator.init(content, test_function(content, 4).body, '"');
     const sql2 = iter2.next();
     try std.testing.expect(sql2 != null);
     try std.testing.expect(sql_starts_with_write(sql2.?));
@@ -1686,7 +1727,7 @@ test "sql: braces inside strings don't break body scoping" {
         \\}
     ;
     // Prefetch body should contain the SELECT but not the INSERT.
-    var iter = SqlStringIterator.init(content, 1, '"');
+    var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
     const sql1 = iter.next();
     try std.testing.expect(sql1 != null);
     try std.testing.expect(sql_starts_with_select(sql1.?));
@@ -1701,11 +1742,11 @@ test "sql: Zig handle with comptime SQL constant" {
         \\    return .{};
         \\}
     ;
-    var iter = SqlStringIterator.init(content, 1, '"');
+    var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
     // No SQL string literals found.
     try std.testing.expect(iter.next() == null);
     // But body references execute.
-    const body = SqlStringIterator.init(content, 1, '"').body;
+    const body = test_function(content, 1).body.text(content);
     try std.testing.expect(body_references_sql(body, .execute));
 }
 
@@ -1764,8 +1805,25 @@ test "registry: a file that cannot be trusted is an error, never an empty regist
 }
 
 fn test_annotation(phase: Phase, operation: []const u8) Annotation {
-    return .{ .phase = phase, .operation = operation, .file = "t.ts", .line = 1, .has_body = true };
+    return .{
+        .phase = phase,
+        .operation = operation,
+        .file = "t.ts",
+        .line = 1,
+        .binding = test_bound,
+    };
 }
+
+/// A function bound under a test's annotation that no check reads: its
+/// spans are empty, at the start of any file.
+const test_bound: annotation_binding.Binding = .{ .function = .{
+    .name = "f",
+    .line = 2,
+    .declaration = .{ .start = 0, .end = 0 },
+    .header = .{ .start = 0, .end = 0 },
+    .body = .{ .start = 0, .end = 0 },
+    .body_kind = .block,
+} };
 
 fn test_registry_assign(
     registry: *std.ArrayList(OperationEntry),
@@ -1864,7 +1922,7 @@ test "registry: an operation past the last number is an error, not a wrapped num
 // --- Which operations write ---
 
 fn test_handle_may_write(content: []const u8, line_comment: []const u8) bool {
-    const body = SqlStringIterator.init(content, 1, '`').body;
+    const body = test_function(content, 1).body.text(content);
     assert(body.len > 0);
     return handle_may_write(body, line_comment);
 }
@@ -1885,7 +1943,7 @@ test "handle_may_write: a body that names neither db nor worker is a read" {
     , "//"));
     // Only in a comment, only in a string, only as part of a longer name.
     try std.testing.expect(!test_handle_may_write(
-        \\function handle(ctx) {
+        \\export function handle(ctx) {
         \\  // db.execute("DELETE FROM items") was here; worker too; revoke
         \\  const dbname = "db"; const coworker = `worker`; const revoked = "revoke";
         \\  return dbname + coworker + revoked;
@@ -1902,21 +1960,21 @@ test "handle_may_write: naming db or worker is a write" {
     , "//"));
     // Passed to a helper: the scanner cannot see what the helper does.
     try std.testing.expect(test_handle_may_write(
-        "function handle(ctx, db) { save(db, ctx); return \"ok\"; }",
+        "export function handle(ctx, db) { save(db, ctx); return \"ok\"; }",
         "//",
     ));
     // Dispatch only, no SQL.
     try std.testing.expect(test_handle_may_write(
-        "function handle(ctx, db, worker) { worker.send_email(ctx.id, {}); return \"ok\"; }",
+        "export function handle(ctx, db, worker) { worker.send_email(ctx.id, {}); return \"ok\"; }",
         "//",
     ));
     // A revoke, and no SQL: it writes the framework's table.
     try std.testing.expect(test_handle_may_write(
-        "function handle(ctx) { return { status: \"ok\", session: { revoke: ctx.user } }; }",
+        "export function handle(ctx) { return { status: \"ok\", session: { revoke: ctx.user } }; }",
         "//",
     ));
     try std.testing.expect(test_handle_may_write(
-        "function handle(ctx) { return { session: { signIn: ctx.user, revoke: true } }; }",
+        "export function handle(ctx) { return { session: { signIn: ctx.user, revoke: true } }; }",
         "//",
     ));
     try std.testing.expect(test_handle_may_write(
@@ -1945,10 +2003,13 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
         .{ .name = "gone", .value = 5 },
     };
     const files = [_]FileRecord{
-        .{ .path = "list.ts", .content = "function handle(_ctx) { return \"ok\"; }" },
-        .{ .path = "create.ts", .content = "function handle(ctx, db) { db.execute(\"X\"); }" },
+        .{ .path = "list.ts", .content = "export function handle(_ctx) { return \"ok\"; }" },
+        .{
+            .path = "create.ts",
+            .content = "export function handle(ctx, db) { db.execute(\"X\"); }",
+        },
         // A worker completion that happens not to write.
-        .{ .path = "email.ts", .content = "function handle(ctx) { return ctx.outcome; }" },
+        .{ .path = "email.ts", .content = "export function handle(ctx) { return ctx.outcome; }" },
     };
     var annotations = [_]Annotation{
         test_annotation(.execute, "list_items"),
@@ -1958,10 +2019,13 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
         test_annotation(.execute, "send_email"),
     };
     annotations[0].file = "list.ts";
+    annotations[0].binding = .{ .function = test_function(files[0].content, 1) };
     annotations[1].file = "create.ts";
-    annotations[2].has_body = false;
+    annotations[1].binding = .{ .function = test_function(files[1].content, 1) };
+    annotations[2].binding = .skipped;
     annotations[3].file = "email.ts";
     annotations[4].file = "email.ts";
+    annotations[4].binding = .{ .function = test_function(files[2].content, 1) };
 
     registry_derive_mutations(&registry, &annotations, &files);
     try std.testing.expect(!registry[0].mutation); // root
@@ -1978,63 +2042,89 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
     }
 }
 
-test "handler imports: native handlers only, in registry order, paths from the output" {
+/// The binding fixture's files (`framework/testdata/binding/`), read
+/// as the build reads a project's: `split` across four files under free
+/// names, and `pair_a` and `pair_b` in one, `pair_b`'s `[handle]` with
+/// no function under it and a decoy `handle` under no annotation.
+const test_binding_directory = "src/framework/testdata/binding";
+const test_binding_sources = [_]struct { path: []const u8, content: []const u8 }{
+    .{
+        .path = test_binding_directory ++ "/prelude.zig",
+        .content = @embedFile("framework/testdata/binding/prelude.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_route.zig",
+        .content = @embedFile("framework/testdata/binding/split_route.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_prefetch.zig",
+        .content = @embedFile("framework/testdata/binding/split_prefetch.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_handle.zig",
+        .content = @embedFile("framework/testdata/binding/split_handle.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_render.zig",
+        .content = @embedFile("framework/testdata/binding/split_render.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/pair.zig",
+        .content = @embedFile("framework/testdata/binding/pair.zig"),
+    },
+};
+
+test "handlers table: what the scanner writes is the fixture's table" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
+    var report = std.ArrayList(u8).init(arena);
+    const writer = report.writer();
+    var annotations = std.ArrayList(Annotation).init(arena);
+    for (test_binding_sources) |source| {
+        const errors = try scanner.file_scan(
+            arena,
+            writer.any(),
+            source.content,
+            source.path,
+            &annotations,
+        );
+        try std.testing.expectEqual(@as(u32, 0), errors);
+    }
+    try std.testing.expectEqualStrings("", report.items);
+    try std.testing.expectEqual(@as(usize, 12), annotations.items.len);
+
+    // As `prelude.zig`'s `Operation`: `root` runs in the sidecar.
     const registry = [_]OperationEntry{
         .{ .name = "root", .value = 0, .mutation = false },
-        .{ .name = "get_item", .value = 1 },
-        .{ .name = "send_email", .value = 2, .worker = true },
-        .{ .name = "create_item", .value = 3 },
-        .{ .name = "gone", .value = 4 },
+        .{ .name = "split", .value = 1 },
+        .{ .name = "pair_a", .value = 2 },
+        .{ .name = "pair_b", .value = 3 },
     };
-    var annotations = [_]Annotation{
-        // Scan order is not registry order.
-        test_annotation(.execute, "create_item"),
-        test_annotation(.translate, "get_item"),
-        test_annotation(.execute, "get_item"),
-        test_annotation(.execute, "send_email"),
-    };
-    // A doubled separator, as a directory argument with a trailing
-    // slash gives.
-    annotations[0].file = "src/handlers//create_item.zig";
-    annotations[1].file = "src/handlers/get_item.zig";
-    annotations[2].file = "src/handlers/get_item.zig";
-    annotations[3].file = "src/handlers/send_email.ts";
+    // The table is written into the fixture's directory, so its imports
+    // are the files' names.
+    const bindings = try handler_bindings_collect(
+        arena,
+        annotations.items,
+        &registry,
+        test_binding_directory,
+    );
+    try std.testing.expectEqual(@as(usize, 3), bindings.len);
+    try std.testing.expect(bindings[2].handle == null);
 
-    const imports = try handler_imports_collect(arena, &annotations, &registry, "src/generated");
-    try std.testing.expectEqual(@as(usize, 2), imports.len);
-    try std.testing.expectEqualStrings("get_item", imports[0].operation);
-    try std.testing.expectEqualStrings("../handlers/get_item.zig", imports[0].import_path);
-    try std.testing.expectEqualStrings("create_item", imports[1].operation);
-    try std.testing.expectEqualStrings("../handlers/create_item.zig", imports[1].import_path);
-
-    var buf: [1024]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&buf);
-    try emit_handler_imports(stream.writer(), imports);
-    // (Spelled in pieces: tidy reads an import written out in full,
-    // even in a string, as a file this one depends on.)
-    const import = "@" ++ "import";
-    try std.testing.expect(std.mem.endsWith(
-        u8,
-        stream.getWritten(),
-        "pub const handler_imports = struct {\n" ++
-            "    pub const get_item = " ++ import ++ "(\"../handlers/get_item.zig\");\n" ++
-            "    pub const create_item = " ++ import ++ "(\"../handlers/create_item.zig\");\n" ++
-            "};\n",
-    ));
+    var table = std.ArrayList(u8).init(arena);
+    try emit_handlers(table.writer(), bindings);
+    try std.testing.expectEqualStrings(
+        @embedFile("framework/testdata/binding/handlers.zig"),
+        table.items,
+    );
 
     // A project with no native handlers: an empty table, which
     // compiles, and every operation runs in the sidecar.
-    stream.reset();
-    try emit_handler_imports(stream.writer(), &.{});
-    try std.testing.expect(std.mem.endsWith(
-        u8,
-        stream.getWritten(),
-        "pub const handler_imports = struct {};\n",
-    ));
+    table.clearRetainingCapacity();
+    try emit_handlers(table.writer(), &.{});
+    try std.testing.expect(std.mem.endsWith(u8, table.items, "pub const handlers = struct {};\n"));
 }
 
 test "emit_is_worker: one arm per answer, and no empty arm" {
@@ -2080,7 +2170,7 @@ test "ts handle: a status returned as a bare string is extracted" {
         \\  return "archived";
         \\}
     ;
-    const statuses = extract_statuses_from_handle(content, 1, ts_adapter.handle_patterns);
+    const statuses = extract_statuses_from_handle(test_body(content), ts_adapter.handle_patterns);
     // `ok` is always present: every handler can return it.
     try std.testing.expectEqual(@as(u8, 4), statuses.len);
     try std.testing.expect(has_name(&statuses, "ok"));
@@ -2575,7 +2665,6 @@ test "project_zig_text: the project file is as zig fmt writes it" {
         \\
     , "//", "h/items.ts", &annotations);
     try std.testing.expectEqual(@as(u32, 0), errors);
-    try annotations.append(test_phase(.execute, "native", "h/native.zig", 1));
 
     // A query with each number of parameters the server takes, and one
     // of each kind.
@@ -2604,6 +2693,13 @@ test "project_zig_text: the project file is as zig fmt writes it" {
     var two_trips = test_phase(.prefetch, "search", "h/items.ts", 1);
     two_trips.two_trips = .parameter;
     try annotations.append(two_trips);
+    // A native request, its `[handle]` with no function under it.
+    try annotations.append(test_phase(.translate, "native", "h/native.zig", 1));
+    try annotations.append(test_phase(.prefetch, "native", "h/native.zig", 4));
+    var native_handle = test_phase(.execute, "native", "h/native.zig", 9);
+    native_handle.binding = .skipped;
+    try annotations.append(native_handle);
+    try annotations.append(test_phase(.render, "native", "h/native.zig", 10));
 
     const registry = [_]OperationEntry{
         .{ .name = "root", .value = 0, .mutation = false },
@@ -2629,6 +2725,7 @@ test "project_zig_text: the project file is as zig fmt writes it" {
             null);
         try std.testing.expect(std.mem.indexOf(u8, text, ".query_params = &.{ \"q\", \"page\" }") !=
             null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "pub const handle = null;\n") != null);
 
         const source = try arena.dupeZ(u8, text);
         var tree = try std.zig.Ast.parse(arena, source, .zig);
@@ -2810,8 +2907,13 @@ test "route_request_name: the route function's own name for the request" {
         \\  return { id: _request.params.id };
         \\}
     ;
-    try std.testing.expectEqualStrings("_request", route_request_name(source, 1).?);
-    try std.testing.expect(route_request_name("export function route() {}", 1) == null);
+    const header = test_function(source, 1).header.text(source);
+    try std.testing.expectEqualStrings("_request", route_request_name(header).?);
+    try std.testing.expect(route_request_name("export function route() ") == null);
+    // An arrow's parameter list, its parentheses written.
+    const arrow = "export const route = (req) => ";
+    try std.testing.expectEqualStrings("req", route_request_name(arrow).?);
+    try std.testing.expect(route_request_name("export const route = req => ") == null);
 }
 
 // --- What a sidecar handler's prefetch may be ---
@@ -2925,8 +3027,8 @@ test "prefetch_declared: async, and every other way to wait, is refused" {
 
 test "prefetch_declared: an arrow's header ends at its `=>`" {
     // A prefetch that is an arrow whose body is an expression, not the
-    // object it returns: its header runs on into the next function, an
-    // async worker. That one is not this one.
+    // object it returns. Its header ends at the `=>`, not in the next
+    // function, an async worker.
     const content =
         \\// [prefetch] .charge
         \\export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => none;
@@ -2936,10 +3038,15 @@ test "prefetch_declared: an arrow's header ends at its `=>`" {
         \\  return {};
         \\}
     ;
-    const header = function_header(content, 1);
-    try std.testing.expect(std.mem.indexOf(u8, header, "async function charge") != null);
-    const declared = try prefetch_declared(header, test_body(content), "//");
+    const bound = test_function(content, 1);
+    const header = bound.header.text(content);
+    const declared = try prefetch_declared(header, bound.body.text(content), "//");
     try std.testing.expectEqual(@as(u8, 0), declared.count);
+    try std.testing.expectEqualStrings(
+        "export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ",
+        header,
+    );
+    try std.testing.expectEqualStrings("none", bound.body.text(content));
 }
 
 test "prefetch_declared: what is returned is the queries, each once, in order" {
@@ -3019,8 +3126,8 @@ test "declaration_async: an async route, handle or render is refused" {
     // The word in a comment above the function is not the keyword.
     try std.testing.expect(!declaration_async("// not async\nexport function render(ctx) ", "//"));
 
-    // An arrow whose body is an expression: its header runs on into
-    // the next function, an async worker. That one is not this one.
+    // An arrow whose body is an expression: its header ends at the
+    // `=>`, not in the next function, an async worker.
     const content =
         \\// [render] .charge
         \\export const render = (ctx: RenderContext) => "";
@@ -3030,9 +3137,9 @@ test "declaration_async: an async route, handle or render is refused" {
         \\  return {};
         \\}
     ;
-    const header = function_header(content, 1);
-    try std.testing.expect(std.mem.indexOf(u8, header, "async function charge") != null);
-    try std.testing.expect(!declaration_async(header, "//"));
+    const bound = test_function(content, 1).header.text(content);
+    try std.testing.expect(std.mem.indexOf(u8, bound, "async function charge") == null);
+    try std.testing.expect(!declaration_async(bound, "//"));
 }
 
 test "synchronous_message: says what to do instead" {
@@ -3281,7 +3388,7 @@ test "nondeterminism: every handler of the example passes, its workers included"
     try std.testing.expectEqual(@as(u32, 3), workers_waiting);
 }
 
-test "function_header: from the annotation to the body, types and all" {
+test "function header: from the declaration to the body, types and all" {
     const content =
         \\// [route] .get_thing
         \\export function route(req: Req): Result | null { return {}; }
@@ -3291,8 +3398,8 @@ test "function_header: from the annotation to the body, types and all" {
         \\  return {};
         \\}
     ;
-    const header = function_header(content, 4);
-    try std.testing.expect(std.mem.indexOf(u8, header, "async function prefetch") != null);
+    const header = test_function(content, 4).header.text(content);
+    try std.testing.expect(std.mem.startsWith(u8, header, "export async function prefetch"));
     try std.testing.expect(std.mem.indexOf(u8, header, "Promise<{ a: number }>") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "route") == null);
     try std.testing.expect(std.mem.indexOf(u8, header, "return") == null);
@@ -3467,7 +3574,7 @@ test "timeout directive: the build's errors say what is wrong and what is accept
 
 test "scan: a worker's timeout is read, once, and only after [worker]" {
     {
-        var result = try test_scan(
+        var result = try test_scan_ts(
             \\// [worker] .process_image
             \\// timeout 2m
             \\export async function process_image() {}
@@ -3500,7 +3607,7 @@ test "scan: a worker's timeout is read, once, and only after [worker]" {
         "// [route] .a\n// match GET /a\n// timeout 1m\nexport function route() {}\n",
     };
     for (refused) |content| {
-        var result = try test_scan(content);
+        var result = try test_scan_ts(content);
         defer free_test_scan(&result.annotations);
 
         try std.testing.expectEqual(@as(u32, 1), result.errors);
@@ -3513,7 +3620,7 @@ test "emit_worker_timeouts_section: every worker's timeout, the default written 
         .operation = "process_image",
         .file = "t.ts",
         .line = 1,
-        .has_body = true,
+        .binding = test_bound,
         .timeout_ms = 120_000,
     };
     const annotations = [_]Annotation{
@@ -3569,27 +3676,22 @@ test "every directive: seconds, minutes and hours, both ends of the range" {
         .{ .line = "// every 1m\r", .every_ms = 60_000 },
     };
     for (accepted) |case| {
-        for ([_]bool{ true, false }) |strict| {
-            const directive = parse_every_directive(case.line, "//", strict).?;
-            try std.testing.expectEqual(case.every_ms, try directive.every_ms);
-        }
+        const directive = parse_every_directive(case.line, "//").?;
+        try std.testing.expectEqual(case.every_ms, try directive.every_ms);
     }
 
-    // Not a directive anywhere: another word, or not a comment.
-    for ([_]bool{ true, false }) |strict| {
-        try std.testing.expect(parse_every_directive("// everything runs", "//", strict) == null);
-        try std.testing.expect(parse_every_directive("// every_ms 5", "//", strict) == null);
-        try std.testing.expect(parse_every_directive("// runs every 1m", "//", strict) == null);
-        try std.testing.expect(parse_every_directive("every 1m", "//", strict) == null);
-    }
-    // After another annotation, a sentence that begins with "every" is
-    // a comment; after a [cron] it is the directive, and refused.
-    try std.testing.expect(parse_every_directive("// every item is read", "//", false) == null);
-    try std.testing.expect(parse_every_directive("// every", "//", false) == null);
-    const sentence = parse_every_directive("// every item is read", "//", true).?;
+    // Not a directive: another word, or not a comment.
+    try std.testing.expect(parse_every_directive("// everything runs", "//") == null);
+    try std.testing.expect(parse_every_directive("// every_ms 5", "//") == null);
+    try std.testing.expect(parse_every_directive("// runs every 1m", "//") == null);
+    try std.testing.expect(parse_every_directive("every 1m", "//") == null);
+    // A sentence that begins with "every" is the directive, and refused
+    // (under any annotation but a [cron] it is a comment, refused there:
+    // `file_scan`).
+    const sentence = parse_every_directive("// every item is read", "//").?;
     try std.testing.expectError(error.NotADuration, sentence.every_ms);
     // Any language's comment.
-    const hash = parse_every_directive("# every 2m", "#", true).?;
+    const hash = parse_every_directive("# every 2m", "#").?;
     try std.testing.expectEqual(@as(u32, 120_000), try hash.every_ms);
 }
 
@@ -3615,7 +3717,7 @@ test "every directive: what is not an interval, and why" {
         .{ .line = "// every 99999999999999999999999h", .err = error.OverMax },
     };
     for (refused) |case| {
-        const directive = parse_every_directive(case.line, "//", true).?;
+        const directive = parse_every_directive(case.line, "//").?;
         try std.testing.expectError(case.err, directive.every_ms);
     }
 }
@@ -3633,7 +3735,7 @@ fn test_every_take(
         5,
         phase,
         "purge",
-        parse_every_directive(line, "//", phase == .cron).?,
+        parse_every_directive(line, "//").?,
         pending,
     );
 }
@@ -3727,8 +3829,8 @@ test "scan: a cron's interval is read, and a [cron] annotates no function" {
             \\// [prefetch] .purge
             \\export function prefetch() { return {}; }
             \\
-            \\// [handle] .purge
             \\// every item is read here
+            \\// [handle] .purge
             \\export function handle() { return "ok"; }
         );
         defer free_test_scan(&result.annotations);
@@ -3738,7 +3840,7 @@ test "scan: a cron's interval is read, and a [cron] annotates no function" {
         const cron = result.annotations.items[0];
         try std.testing.expectEqual(Phase.cron, cron.phase);
         try std.testing.expectEqual(@as(?u32, 60_000), cron.every_ms);
-        try std.testing.expect(!cron.has_body);
+        try std.testing.expect(cron.binding == .none);
         // Only the cron has an interval.
         try std.testing.expectEqual(@as(?u32, null), result.annotations.items[1].every_ms);
         try std.testing.expectEqual(@as(?u32, null), result.annotations.items[2].every_ms);
@@ -3749,19 +3851,31 @@ test "scan: a cron's interval is read, and a [cron] annotates no function" {
         // A refused `every`, and a second one.
         "// [cron] .a\n// every 2d\n// [prefetch] .a\nexport function prefetch() {}\n",
         "// [cron] .a\n// every 1m\n// every 2m\n// [prefetch] .a\nexport function prefetch() {}\n",
-        // An `every` on another phase.
+        // An `every` on another phase: a comment, which it cannot have.
         "// [handle] .a\n// every 1m\nexport function handle() {}\n",
         "// [worker] .a\n// every 1m\nexport async function a() {}\n",
-        // A [cron] followed by code, by a comment, by the end of the file.
-        "// [cron] .a\n// every 1m\nexport function a() {}\n",
+        // A [cron] followed by a comment.
         "// [cron] .a\n// every 1m\n// what follows\n\n",
-        "// [cron] .a\n// every 1m\n",
     };
     for (refused) |content| {
         var result = try test_scan_ts(content);
         defer free_test_scan(&result.annotations);
 
         try std.testing.expectEqual(@as(u32, 1), result.errors);
+    }
+    // A [cron] followed by code (the file's own) or by the end of the
+    // file: it annotates no function.
+    const accepted = [_][]const u8{
+        "// [cron] .a\n// every 1m\nexport function a() {}\n",
+        "// [cron] .a\n// every 1m\n",
+    };
+    for (accepted) |content| {
+        var result = try test_scan_ts(content);
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
+        try std.testing.expect(result.annotations.items[0].binding == .none);
     }
 }
 
@@ -3771,7 +3885,7 @@ fn test_cron(operation: []const u8, file: []const u8) Annotation {
         .operation = operation,
         .file = file,
         .line = 1,
-        .has_body = false,
+        .binding = .none,
         .every_ms = 60_000,
     };
 }
@@ -3782,11 +3896,11 @@ fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) 
         .operation = operation,
         .file = file,
         .line = line,
-        .has_body = true,
+        .binding = test_bound,
     };
 }
 
-test "cron_check: a prefetch and a handle in its file, in TypeScript, at most crons_max" {
+test "cron_check: a cron and its phases in its file, in TypeScript, at most crons_max" {
     var report = std.ArrayList(u8).init(std.testing.allocator);
     defer report.deinit();
 
@@ -3799,52 +3913,6 @@ test "cron_check: a prefetch and a handle in its file, in TypeScript, at most cr
     try std.testing.expectEqualStrings("", report.items);
 
     const cases = [_]struct { annotations: []const Annotation, said: []const u8 }{
-        .{
-            .annotations = &.{
-                test_cron("purge", "src/purge.ts"),
-                test_phase(.prefetch, "purge", "src/purge.ts", 4),
-            },
-            .said = "error: src/purge.ts:1: cron .purge missing [handle] phase: a cron has a " ++
-                "[prefetch] and a [handle]\n",
-        },
-        .{
-            .annotations = &.{
-                test_cron("purge", "src/purge.ts"),
-                test_phase(.execute, "purge", "src/purge.ts", 9),
-            },
-            .said = "error: src/purge.ts:1: cron .purge missing [prefetch] phase: a cron has a " ++
-                "[prefetch] and a [handle]\n",
-        },
-        .{
-            .annotations = &.{
-                test_cron("purge", "src/purge.ts"),
-                test_phase(.prefetch, "purge", "src/purge.ts", 4),
-                test_phase(.execute, "purge", "src/purge.ts", 9),
-                test_phase(.render, "purge", "src/purge.ts", 14),
-            },
-            .said = "error: src/purge.ts:14: .purge is a cron: it cannot have a [render]. A " ++
-                "cron has no request and no page: it has a [prefetch] and a [handle]\n",
-        },
-        .{
-            .annotations = &.{
-                test_cron("purge", "src/purge.ts"),
-                test_phase(.translate, "purge", "src/purge.ts", 3),
-                test_phase(.prefetch, "purge", "src/purge.ts", 4),
-                test_phase(.execute, "purge", "src/purge.ts", 9),
-            },
-            .said = "error: src/purge.ts:3: .purge is a cron: it cannot have a [route]. A " ++
-                "cron has no request and no page: it has a [prefetch] and a [handle]\n",
-        },
-        .{
-            .annotations = &.{
-                test_cron("purge", "src/purge.ts"),
-                test_phase(.prefetch, "purge", "src/purge.ts", 4),
-                test_phase(.execute, "purge", "src/purge.ts", 9),
-                test_phase(.worker, "purge", "src/purge.ts", 12),
-            },
-            .said = "error: src/purge.ts:12: .purge is a cron: it cannot have a [worker]. A " ++
-                "cron has no request and no page: it has a [prefetch] and a [handle]\n",
-        },
         .{
             .annotations = &.{
                 test_cron("purge", "src/purge.ts"),
@@ -3890,67 +3958,6 @@ test "cron_check: a prefetch and a handle in its file, in TypeScript, at most cr
         "at a time, and the last of 16 due together waits for the other 15; one cron can " ++
         "serve several kinds of work (each its own query for what is due)\n";
     try std.testing.expectEqualStrings(said, report.items);
-}
-
-test "worker_check: a handle, and no route, prefetch or render" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    const worker = test_phase(.worker, "send_email", "src/email.ts", 2);
-    const handle = test_phase(.execute, "send_email", "src/email.ts", 9);
-    const render = test_phase(.render, "send_email", "src/email.ts", 14);
-    const route = test_phase(.translate, "send_email", "src/email.ts", 1);
-    const prefetch = test_phase(.prefetch, "send_email", "src/email.ts", 5);
-    // What a worker is; a request beside it is not the worker's.
-    try std.testing.expectEqual(@as(u32, 0), try worker_check(report.writer(), &.{
-        worker,
-        handle,
-        test_phase(.translate, "create_item", "src/item.ts", 1),
-        test_phase(.render, "create_item", "src/item.ts", 20),
-    }));
-    try std.testing.expectEqualStrings("", report.items);
-
-    const cases = [_]struct { annotations: []const Annotation, said: []const u8 }{
-        .{
-            .annotations = &.{worker},
-            .said = "error: src/email.ts:2: worker .send_email missing [handle] phase: a " ++
-                "worker's [handle] commits what the worker returned\n",
-        },
-        .{
-            .annotations = &.{ worker, handle, render },
-            .said = "error: src/email.ts:14: .send_email is a worker: it cannot have a " ++
-                "[render]. Its completion has no browser to answer: pages update because " ++
-                "its writes committed\n",
-        },
-        .{
-            .annotations = &.{ worker, handle, route },
-            .said = "error: src/email.ts:1: .send_email is a worker: it cannot have a " ++
-                "[route]. Its [handle] completes the worker, given its result, and no " ++
-                "request runs it\n",
-        },
-        .{
-            .annotations = &.{ worker, handle, prefetch },
-            .said = "error: src/email.ts:5: .send_email is a worker: it cannot have a " ++
-                "[prefetch]. Its [handle] completes the worker, given its result, and no " ++
-                "request runs it\n",
-        },
-    };
-    for (cases) |case| {
-        report.clearRetainingCapacity();
-        const errors = try worker_check(report.writer(), case.annotations);
-        try std.testing.expectEqual(@as(u32, 1), errors);
-        try std.testing.expectEqualStrings(case.said, report.items);
-    }
-
-    // A [worker] on a cron is reported once, by `cron_check`.
-    report.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(u32, 0), try worker_check(report.writer(), &.{
-        test_cron("purge", "src/purge.ts"),
-        test_phase(.prefetch, "purge", "src/purge.ts", 4),
-        test_phase(.execute, "purge", "src/purge.ts", 9),
-        test_phase(.worker, "purge", "src/purge.ts", 12),
-    }));
-    try std.testing.expectEqualStrings("", report.items);
 }
 
 fn test_query(sql: []const u8, params: anytype) PrefetchQuery {
@@ -4056,29 +4063,43 @@ test "emit_cron_intervals_section: every cron's interval, null for the rest" {
 
 // --- A live page: `// live` in a [route]'s block ---
 
-test "live directive: the word alone; after a [route] any `live` comment is one" {
-    // After a [route] (strict).
+test "live directive: the word alone; any comment whose first word is `live` is one" {
     for ([_][]const u8{ "// live", "  //   live  ", "// live\r" }) |line| {
-        const directive = parse_live_directive(line, "//", true).?;
+        const directive = parse_live_directive(line, "//").?;
         try std.testing.expectEqualStrings("", directive.text);
     }
-    try std.testing.expectEqualStrings("5s", parse_live_directive("// live 5s", "//", true).?.text);
+    try std.testing.expectEqualStrings("5s", parse_live_directive("// live 5s", "//").?.text);
     try std.testing.expectEqualStrings(
         "updates here",
-        parse_live_directive("// live updates here", "//", true).?.text,
+        parse_live_directive("// live updates here", "//").?.text,
     );
-    // Another word, or no comment: not a directive anywhere.
+    // Another word, or no comment: not a directive.
     for ([_][]const u8{ "// lively", "// live_count", "// alive", "live", "# live" }) |line| {
-        try std.testing.expect(parse_live_directive(line, "//", true) == null);
-        try std.testing.expect(parse_live_directive(line, "//", false) == null);
+        try std.testing.expect(parse_live_directive(line, "//") == null);
     }
-    // After any other annotation, a sentence is a comment.
-    try std.testing.expect(parse_live_directive("// live data is read", "//", false) == null);
-    try std.testing.expectEqualStrings("", parse_live_directive("// live", "//", false).?.text);
 }
 
 /// A TypeScript file and a Zig file: the two language adapters.
 const test_live_paths = [_][]const u8{ "t.ts", "test.zig" };
+
+/// `content`, a TypeScript file's, as the file at `path` writes it: in
+/// a Zig file each `export function name() {}` is `pub fn name() void {}`.
+fn test_live_content(buffer: *[2][256]u8, content: []const u8, path: []const u8) []const u8 {
+    if (!std.mem.endsWith(u8, path, ".zig")) return content;
+    const replacements = [_][2][]const u8{
+        .{ "export async function ", "pub fn " },
+        .{ "export function ", "pub fn " },
+        .{ "() {}", "() void {}" },
+    };
+    var text = content;
+    for (replacements, 0..) |replacement, index| {
+        const size = std.mem.replacementSize(u8, text, replacement[0], replacement[1]);
+        const out = buffer[index % 2][0..size];
+        _ = std.mem.replace(u8, text, replacement[0], replacement[1], out);
+        text = out;
+    }
+    return text;
+}
 
 fn test_scan_path(content: []const u8, path: []const u8) !TestScan {
     var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
@@ -4104,8 +4125,9 @@ test "scan: a route's `// live` is read, once, alone, in both languages" {
         \\// match GET /orders/:id
         \\pub fn route() void {}
     ;
+    var buffer: [2][256]u8 = undefined;
     for (test_live_paths) |path| {
-        var result = try test_scan_path(live_route, path);
+        var result = try test_scan_path(test_live_content(&buffer, live_route, path), path);
         defer free_test_scan(&result.annotations);
 
         try std.testing.expectEqual(@as(u32, 0), result.errors);
@@ -4123,12 +4145,14 @@ test "scan: a route's `// live` is read, once, alone, in both languages" {
         try std.testing.expect(result.annotations.items[0].route_match != null);
     }
     {
-        // A sentence that begins with "live" after another phase.
+        // A sentence that begins with "live" after another phase is a
+        // comment, which no annotation but a [route] has under it.
         var result = try test_scan_ts("// [render] .a\n// live data is read\n" ++
             "// [render] .b\nexport function render() {}\n");
         defer free_test_scan(&result.annotations);
 
-        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expectEqual(@as(u32, 1), result.errors);
+        try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
     }
     const refused = [_][]const u8{
         // Twice; with text after it.
@@ -4144,7 +4168,7 @@ test "scan: a route's `// live` is read, once, alone, in both languages" {
     };
     for (refused) |content| {
         for (test_live_paths) |path| {
-            var result = try test_scan_path(content, path);
+            var result = try test_scan_path(test_live_content(&buffer, content, path), path);
             defer free_test_scan(&result.annotations);
 
             try std.testing.expectEqual(@as(u32, 1), result.errors);
@@ -4190,9 +4214,15 @@ test "live_check: a read's GET route with a page, not a worker or a cron" {
     const read = [_]FileRecord{.{ .path = "src/h.ts", .content = read_file }};
     const write = [_]FileRecord{.{ .path = "src/h.ts", .content = write_file }};
     const dispatch = [_]FileRecord{.{ .path = "src/h.ts", .content = dispatch_file }};
-    const handle = test_phase(.execute, "a", "src/h.ts", 1);
+    // Each file's [handle], bound as the walk binds it.
+    var handle = test_phase(.execute, "a", "src/h.ts", 1);
+    handle.binding = .{ .function = test_function(read_file, 1) };
+    var handle_write = handle;
+    handle_write.binding = .{ .function = test_function(write_file, 1) };
+    var handle_dispatch = handle;
+    handle_dispatch.binding = .{ .function = test_function(dispatch_file, 1) };
     var handle_bodyless = handle;
-    handle_bodyless.has_body = false;
+    handle_bodyless.binding = .skipped;
     const render = test_phase(.render, "a", "src/a.ts", 20);
     const get = test_live_route("a", "GET");
 
@@ -4232,13 +4262,13 @@ test "live_check: a read's GET route with a page, not a worker or a cron" {
             .said = "has no [render]: what is sent again is the page",
         },
         .{
-            .annotations = &.{ get, handle, render },
+            .annotations = &.{ get, handle_write, render },
             .files = &write,
             .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
                 "sent again runs it again",
         },
         .{
-            .annotations = &.{ get, handle, render },
+            .annotations = &.{ get, handle_dispatch, render },
             .files = &dispatch,
             .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
                 "sent again runs it again",
@@ -4355,4 +4385,125 @@ test "sql_names_reserved: a word that begins with the framework's prefix, outsid
     try std.testing.expect(!names_reserved("SELECT id FROM my_tiger_web_log"));
     try std.testing.expect(!names_reserved("SELECT 'it''s', name FROM tiger_web"));
     try std.testing.expect(names_reserved("SELECT 'it''s' FROM tiger_web_log"));
+}
+
+// --- The declaration under an annotation: `function_declared` ---
+
+const TestDeclared = struct { line: []const u8, name: []const u8, exported: bool };
+
+fn test_function_declared(adapter: @TypeOf(ts_adapter), cases: []const TestDeclared) !void {
+    for (cases) |expected| {
+        const declared = try function_declared(expected.line, adapter);
+        try std.testing.expectEqualStrings(expected.name, declared.name);
+        try std.testing.expectEqual(expected.exported, declared.exported);
+    }
+}
+
+test "function_declared: a TypeScript function, named on its line, exported or not" {
+    try test_function_declared(ts_adapter, &.{
+        .{ .line = "export function save(ctx): string {", .name = "save", .exported = true },
+        .{ .line = "export function page<T>(ctx: T) {", .name = "page", .exported = true },
+        .{ .line = "export async function deliver(input) {", .name = "deliver", .exported = true },
+        .{ .line = "export const accept = (req) => {", .name = "accept", .exported = true },
+        .{ .line = "export const reads: Prefetch = (m) => ({", .name = "reads", .exported = true },
+        .{ .line = "  export\tfunction  spaced (req) {", .name = "spaced", .exported = true },
+        .{ .line = "export function $dollar_1(", .name = "$dollar_1", .exported = true },
+        // A constant that is not a function: the build names it, and
+        // the sidecar refuses it when it loads the handlers.
+        .{ .line = "export const handle = 5;", .name = "handle", .exported = true },
+        .{ .line = "function save(ctx) {", .name = "save", .exported = false },
+        .{ .line = "async function deliver() {", .name = "deliver", .exported = false },
+        .{ .line = "const accept = (req) => {", .name = "accept", .exported = false },
+    });
+    for ([_][]const u8{
+        "",
+        "export default function (req) {",
+        "export default function save(req) {",
+        "export let save = () => {",
+        "export var save = () => {",
+        "export function* save() {",
+        "export function *save() {",
+        "export class Save {",
+        "export { save };",
+        "export function",
+        "export function\r",
+        "export function save",
+        "export function save {",
+        "export function 1save() {",
+        "export async const save = () => {",
+        "export const save;",
+        "@decorated export function save() {",
+        "/** The handle. */ export function save() {",
+        "import { save } from \"./save.ts\";",
+        "exportfunction save() {",
+        "pub fn save() void {",
+    }) |line| {
+        try std.testing.expectError(error.NotAFunction, function_declared(line, ts_adapter));
+    }
+}
+
+test "function_declared: a Zig function is `pub fn name(`" {
+    try test_function_declared(zig_adapter, &.{
+        .{ .line = "pub fn route(ctx: t.Context) ?t.Message {", .name = "route", .exported = true },
+        .{ .line = "pub fn handle(ctx: Context) void {", .name = "handle", .exported = true },
+        .{ .line = "fn render(ctx: Context) []const u8 {", .name = "render", .exported = false },
+    });
+    for ([_][]const u8{
+        "pub const handle = other.handle;",
+        "pub inline fn handle() void {",
+        "export fn handle() void {",
+        "pub async fn handle() void {",
+        "pub fn",
+        "pub fn handle",
+        "export function handle() {",
+    }) |line| {
+        try std.testing.expectError(error.NotAFunction, function_declared(line, zig_adapter));
+    }
+}
+
+test "duplicate_check: a phase of an operation twice, in one file or in two" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // One operation's phases in two files, each once.
+    try std.testing.expectEqual(@as(u32, 0), try duplicate_check(report.writer(), &.{
+        test_phase(.translate, "save_note", "src/a.ts", 1),
+        test_phase(.execute, "save_note", "src/b.ts", 4),
+        test_phase(.execute, "list_notes", "src/a.ts", 9),
+    }));
+    try std.testing.expectEqualStrings("", report.items);
+
+    try std.testing.expectEqual(@as(u32, 1), try duplicate_check(report.writer(), &.{
+        test_phase(.execute, "save_note", "src/a.ts", 3),
+        test_phase(.render, "save_note", "src/a.ts", 9),
+        test_phase(.execute, "save_note", "src/a.ts", 14),
+    }));
+    try std.testing.expectEqualStrings("error: duplicate handler for [handle] .save_note\n" ++
+        "  --> src/a.ts:3\n  --> src/a.ts:14\n", report.items);
+
+    report.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u32, 1), try duplicate_check(report.writer(), &.{
+        test_phase(.render, "save_note", "src/a.ts", 9),
+        test_phase(.render, "save_note", "src/b.ts", 2),
+    }));
+    try std.testing.expectEqualStrings("error: duplicate handler for [render] .save_note\n" ++
+        "  --> src/a.ts:9\n  --> src/b.ts:2\n", report.items);
+}
+
+test "emit_manifest_function: the bound name after has_body, nothing for a skipped handle" {
+    var buf: [128]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+
+    const content = "// [handle] .save_note\nexport function save() { return \"ok\"; }\n";
+    var bound = test_phase(.execute, "save_note", "src/save_note.ts", 1);
+    bound.binding = .{ .function = test_function(content, 2) };
+    try std.testing.expectEqualStrings("save", bound.binding.function.name);
+    try emit_manifest_function(stream.writer(), bound);
+    try std.testing.expectEqualStrings(", \"function\": \"save\"", stream.getWritten());
+
+    stream.reset();
+    var skipped = test_phase(.execute, "list_notes", "src/list_notes.ts", 3);
+    skipped.binding = .skipped;
+    try emit_manifest_function(stream.writer(), skipped);
+    try std.testing.expectEqualStrings("", stream.getWritten());
 }

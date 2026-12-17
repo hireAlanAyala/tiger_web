@@ -37,10 +37,14 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 ```
 
-- `// [cron] .name` and, on the next line, `// every <number><unit>`.
+- `// [cron] .name` and, directly under it, `// every <number><unit>`.
   The unit is `s`, `m` or `h`, with no space: `30s`, `5m`, `1h`. From
-  one second to 24 hours.
-- The `[prefetch]` and `[handle]` of the operation, in the same file.
+  one second to 24 hours. Nothing else goes between them, or under
+  `// every` before the next annotation or code: a comment there is
+  refused (write it above `// [cron]`).
+- The `[prefetch]` and `[handle]` of the operation, in the same file,
+  each with its function under it: a cron's `[handle]` is what the cron
+  does, so it cannot be skipped as a request's can.
   A cron has no `[route]`, no `[render]`, and is not a `[worker]`.
 - At most 16 crons in a project. One cron can serve several kinds of
   work, each with its own query.

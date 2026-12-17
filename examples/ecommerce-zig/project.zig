@@ -23,7 +23,7 @@ pub const worker_timeouts_ms = generated.worker_timeouts_ms;
 pub const live_operations = generated.live_operations;
 pub const prefetch_keys = generated.prefetch_keys;
 pub const cron_intervals_ms = generated.cron_intervals_ms;
-pub const handler_imports = generated.handler_imports;
+pub const handlers = generated.handlers;
 
 /// The largest request body: the order request.
 pub const body_max = message.body_max;

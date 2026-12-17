@@ -49,6 +49,43 @@ declaration". For users: `docs/guide/prefetch.md`.
 
 ---
 
+## Binding an annotation to its function
+
+**Done 2026-12-17** for TypeScript and Zig (`todo.md`, mission
+critical; `syntax-audit.md`, piece 1). The first primitive every
+adapter needs: the function under `// [phase] .operation` is the one
+that runs for that phase, whatever it is called and whichever file it
+is in. The scanner does the binding for every language; the adapter
+gives it the language's grammar and takes back the names.
+
+What an adapter supplies (a `LanguageAdapter` in
+`src/annotation_scanner.zig`): its file extensions and comment mark;
+the words that export a declaration, declare a function, may stand
+between them and declare a constant whose value is the function
+(`export_keyword`, `function_keyword`, `modifier_keyword`,
+`constant_keyword`); the forms a refusal names (`declaration_forms`);
+and how a return type written in braces is told from the body's brace
+(`type_braces`: by the punctuation before it, as TypeScript's `): {`,
+or by a keyword, as Zig's `error{` and `struct {`).
+
+What it gets back: for each annotation a binding
+(`src/annotation_binding.zig`), read once by the scanner's walk with
+`declaration_parse`: the function's name, and its header and body as
+spans of the file, which every check of the phase's code reads; or
+none, for a request's `[handle]` written with no function, and for a
+`[cron]`. The manifest carries the name (`"function"`).
+
+What it does with them: generates a table that binds exactly that
+name to that phase of that operation, with exactly the phases the
+operation's kind has (`phase_need` in the scanner, `phasesRequired` in
+the TypeScript SDK), and refuses any other table before it serves a
+request. TypeScript: the `phases` table in `handlers.generated.ts`,
+checked when the sidecar loads it (`registryCheck`). Zig: the
+`handlers` table in the project file, checked at compile time
+(`ValidateHandlerType`).
+
+---
+
 ## Phase 4 — Documentation extraction
 
 **Touches:** `docs/guide/`.
@@ -84,6 +121,9 @@ declaration". For users: `docs/guide/prefetch.md`.
 
 Go, Ruby, PHP follow the Rust template. Each adapter is roughly:
 
+- Give the scanner its declaration grammar (a `LanguageAdapter`), and
+  generate and check the table of bound functions ("Binding an
+  annotation to its function", above)
 - Implement wire encode/decode for the host language
 - Implement the synchronous capture proxy
 - Provide the four lifecycle entry points

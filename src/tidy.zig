@@ -293,12 +293,13 @@ fn tidy_file(
         var tree = try std.zig.Ast.parse(gpa, file.text, .zig);
         defer tree.deinit(gpa);
 
-        // Generated files: skip dead-declaration check. The handler
-        // imports in examples/ecommerce-zig/generated/project.generated.zig are accessed
-        // via @field(handler_imports, @tagName(op)) reflection — the
-        // lexer-only heuristic doesn't see those usages and reports
-        // every handler as dead. Principled skip — generated files
-        // should not be linted with whole-program-aware rules.
+        // Generated files: skip dead-declaration check. The handlers
+        // table in examples/ecommerce-zig/generated/project.generated.zig
+        // is read through @field(handlers, @tagName(op)) reflection, and
+        // each entry's phases by name in framework/handler_dispatch.zig;
+        // the lexer-only heuristic doesn't see those usages. Principled
+        // skip — generated files should not be linted with
+        // whole-program-aware rules.
         if (!path_is_generated(file.path)) {
             tidy_dead_declarations(file, &tree, counter, errors);
         }
