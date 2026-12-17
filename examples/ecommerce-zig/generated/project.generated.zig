@@ -374,32 +374,152 @@ pub const prefetch_keys = [30][]const []const u8{
     &.{}, // .create_item
 };
 
-/// The project's native (Zig) handlers, by operation. An operation
-/// that is not here runs in the sidecar. The framework derives
-/// dispatch from this table.
-pub const handler_imports = struct {
-    pub const create_product = @import("../handlers/create_product.zig");
-    pub const get_product = @import("../handlers/get_product.zig");
-    pub const list_products = @import("../handlers/list_products.zig");
-    pub const update_product = @import("../handlers/update_product.zig");
-    pub const delete_product = @import("../handlers/delete_product.zig");
-    pub const get_product_inventory = @import("../handlers/get_product_inventory.zig");
-    pub const create_collection = @import("../handlers/create_collection.zig");
-    pub const get_collection = @import("../handlers/get_collection.zig");
-    pub const list_collections = @import("../handlers/list_collections.zig");
-    pub const delete_collection = @import("../handlers/delete_collection.zig");
-    pub const add_collection_member = @import("../handlers/add_collection_member.zig");
-    pub const remove_collection_member = @import("../handlers/remove_collection_member.zig");
-    pub const transfer_inventory = @import("../handlers/transfer_inventory.zig");
-    pub const create_order = @import("../handlers/create_order.zig");
-    pub const get_order = @import("../handlers/get_order.zig");
-    pub const list_orders = @import("../handlers/list_orders.zig");
-    pub const complete_order = @import("../handlers/complete_order.zig");
-    pub const cancel_order = @import("../handlers/cancel_order.zig");
-    pub const search_products = @import("../handlers/search_products.zig");
-    pub const page_load_dashboard = @import("../handlers/page_load_dashboard.zig");
-    pub const request_login_code = @import("../handlers/request_login_code.zig");
-    pub const verify_login_code = @import("../handlers/verify_login_code.zig");
-    pub const logout = @import("../handlers/logout.zig");
-    pub const page_load_login = @import("../handlers/page_load_login.zig");
+/// The project's native (Zig) handlers, by operation: each phase is the
+/// function under its annotation. An operation that is not here runs in
+/// the sidecar. The framework derives dispatch from this table.
+pub const handlers = struct {
+    pub const create_product = struct {
+        pub const route = @import("../handlers/create_product.zig").route;
+        pub const prefetch = @import("../handlers/create_product.zig").prefetch;
+        pub const handle = @import("../handlers/create_product.zig").handle;
+        pub const render = @import("../handlers/create_product.zig").render;
+    };
+    pub const get_product = struct {
+        pub const route = @import("../handlers/get_product.zig").route;
+        pub const prefetch = @import("../handlers/get_product.zig").prefetch;
+        pub const handle = @import("../handlers/get_product.zig").handle;
+        pub const render = @import("../handlers/get_product.zig").render;
+    };
+    pub const list_products = struct {
+        pub const route = @import("../handlers/list_products.zig").route;
+        pub const prefetch = @import("../handlers/list_products.zig").prefetch;
+        pub const handle = @import("../handlers/list_products.zig").handle;
+        pub const render = @import("../handlers/list_products.zig").render;
+    };
+    pub const update_product = struct {
+        pub const route = @import("../handlers/update_product.zig").route;
+        pub const prefetch = @import("../handlers/update_product.zig").prefetch;
+        pub const handle = @import("../handlers/update_product.zig").handle;
+        pub const render = @import("../handlers/update_product.zig").render;
+    };
+    pub const delete_product = struct {
+        pub const route = @import("../handlers/delete_product.zig").route;
+        pub const prefetch = @import("../handlers/delete_product.zig").prefetch;
+        pub const handle = @import("../handlers/delete_product.zig").handle;
+        pub const render = @import("../handlers/delete_product.zig").render;
+    };
+    pub const get_product_inventory = struct {
+        pub const route = @import("../handlers/get_product_inventory.zig").route;
+        pub const prefetch = @import("../handlers/get_product_inventory.zig").prefetch;
+        pub const handle = @import("../handlers/get_product_inventory.zig").handle;
+        pub const render = @import("../handlers/get_product_inventory.zig").render;
+    };
+    pub const create_collection = struct {
+        pub const route = @import("../handlers/create_collection.zig").route;
+        pub const prefetch = @import("../handlers/create_collection.zig").prefetch;
+        pub const handle = @import("../handlers/create_collection.zig").handle;
+        pub const render = @import("../handlers/create_collection.zig").render;
+    };
+    pub const get_collection = struct {
+        pub const route = @import("../handlers/get_collection.zig").route;
+        pub const prefetch = @import("../handlers/get_collection.zig").prefetch;
+        pub const handle = @import("../handlers/get_collection.zig").handle;
+        pub const render = @import("../handlers/get_collection.zig").render;
+    };
+    pub const list_collections = struct {
+        pub const route = @import("../handlers/list_collections.zig").route;
+        pub const prefetch = @import("../handlers/list_collections.zig").prefetch;
+        pub const handle = @import("../handlers/list_collections.zig").handle;
+        pub const render = @import("../handlers/list_collections.zig").render;
+    };
+    pub const delete_collection = struct {
+        pub const route = @import("../handlers/delete_collection.zig").route;
+        pub const prefetch = @import("../handlers/delete_collection.zig").prefetch;
+        pub const handle = @import("../handlers/delete_collection.zig").handle;
+        pub const render = @import("../handlers/delete_collection.zig").render;
+    };
+    pub const add_collection_member = struct {
+        pub const route = @import("../handlers/add_collection_member.zig").route;
+        pub const prefetch = @import("../handlers/add_collection_member.zig").prefetch;
+        pub const handle = @import("../handlers/add_collection_member.zig").handle;
+        pub const render = @import("../handlers/add_collection_member.zig").render;
+    };
+    pub const remove_collection_member = struct {
+        pub const route = @import("../handlers/remove_collection_member.zig").route;
+        pub const prefetch = @import("../handlers/remove_collection_member.zig").prefetch;
+        pub const handle = @import("../handlers/remove_collection_member.zig").handle;
+        pub const render = @import("../handlers/remove_collection_member.zig").render;
+    };
+    pub const transfer_inventory = struct {
+        pub const route = @import("../handlers/transfer_inventory.zig").route;
+        pub const prefetch = @import("../handlers/transfer_inventory.zig").prefetch;
+        pub const handle = @import("../handlers/transfer_inventory.zig").handle;
+        pub const render = @import("../handlers/transfer_inventory.zig").render;
+    };
+    pub const create_order = struct {
+        pub const route = @import("../handlers/create_order.zig").route;
+        pub const prefetch = @import("../handlers/create_order.zig").prefetch;
+        pub const handle = @import("../handlers/create_order.zig").handle;
+        pub const render = @import("../handlers/create_order.zig").render;
+    };
+    pub const get_order = struct {
+        pub const route = @import("../handlers/get_order.zig").route;
+        pub const prefetch = @import("../handlers/get_order.zig").prefetch;
+        pub const handle = @import("../handlers/get_order.zig").handle;
+        pub const render = @import("../handlers/get_order.zig").render;
+    };
+    pub const list_orders = struct {
+        pub const route = @import("../handlers/list_orders.zig").route;
+        pub const prefetch = @import("../handlers/list_orders.zig").prefetch;
+        pub const handle = @import("../handlers/list_orders.zig").handle;
+        pub const render = @import("../handlers/list_orders.zig").render;
+    };
+    pub const complete_order = struct {
+        pub const route = @import("../handlers/complete_order.zig").route;
+        pub const prefetch = @import("../handlers/complete_order.zig").prefetch;
+        pub const handle = @import("../handlers/complete_order.zig").handle;
+        pub const render = @import("../handlers/complete_order.zig").render;
+    };
+    pub const cancel_order = struct {
+        pub const route = @import("../handlers/cancel_order.zig").route;
+        pub const prefetch = @import("../handlers/cancel_order.zig").prefetch;
+        pub const handle = @import("../handlers/cancel_order.zig").handle;
+        pub const render = @import("../handlers/cancel_order.zig").render;
+    };
+    pub const search_products = struct {
+        pub const route = @import("../handlers/search_products.zig").route;
+        pub const prefetch = @import("../handlers/search_products.zig").prefetch;
+        pub const handle = @import("../handlers/search_products.zig").handle;
+        pub const render = @import("../handlers/search_products.zig").render;
+    };
+    pub const page_load_dashboard = struct {
+        pub const route = @import("../handlers/page_load_dashboard.zig").route;
+        pub const prefetch = @import("../handlers/page_load_dashboard.zig").prefetch;
+        pub const handle = @import("../handlers/page_load_dashboard.zig").handle;
+        pub const render = @import("../handlers/page_load_dashboard.zig").render;
+    };
+    pub const request_login_code = struct {
+        pub const route = @import("../handlers/request_login_code.zig").route;
+        pub const prefetch = @import("../handlers/request_login_code.zig").prefetch;
+        pub const handle = @import("../handlers/request_login_code.zig").handle;
+        pub const render = @import("../handlers/request_login_code.zig").render;
+    };
+    pub const verify_login_code = struct {
+        pub const route = @import("../handlers/verify_login_code.zig").route;
+        pub const prefetch = @import("../handlers/verify_login_code.zig").prefetch;
+        pub const handle = @import("../handlers/verify_login_code.zig").handle;
+        pub const render = @import("../handlers/verify_login_code.zig").render;
+    };
+    pub const logout = struct {
+        pub const route = @import("../handlers/logout.zig").route;
+        pub const prefetch = @import("../handlers/logout.zig").prefetch;
+        pub const handle = @import("../handlers/logout.zig").handle;
+        pub const render = @import("../handlers/logout.zig").render;
+    };
+    pub const page_load_login = struct {
+        pub const route = @import("../handlers/page_load_login.zig").route;
+        pub const prefetch = @import("../handlers/page_load_login.zig").prefetch;
+        pub const handle = @import("../handlers/page_load_login.zig").handle;
+        pub const render = @import("../handlers/page_load_login.zig").render;
+    };
 };

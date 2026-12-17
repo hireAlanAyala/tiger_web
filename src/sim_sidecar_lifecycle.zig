@@ -43,7 +43,7 @@ test "project: the server under test is a TypeScript project's" {
         const operation: App.Operation = @enumFromInt(field.value);
         if (operation == native_operation) continue;
         try std.testing.expect(comptime dispatch.is_sidecar_operation(operation));
-        try std.testing.expect(dispatch.HandlerModuleType(operation) == void);
+        try std.testing.expect(dispatch.HandlerType(operation) == void);
         // Its workers are known, and have no route.
         if (operation.is_worker()) {
             for (App.routes) |route| try std.testing.expect(route.operation != operation);
