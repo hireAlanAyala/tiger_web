@@ -13,6 +13,8 @@
 // Run: npx tsx packages/ts/test/worker_host_test.ts
 
 import { AsyncResource } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
 import { operation } from "../src/operation.ts";
 import { crcFrame } from "../src/shm_layout.ts";
@@ -466,6 +468,27 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   host.poll();
   release();
   await pump(host, () => !host.running);
+}
+
+// --- What a process is, the server says in TIGERWEB_ROLE. The bin
+// refuses to start without it, naming it, rather than run as a request
+// process; ROLE, a name a developer's wrapper may use, is not read.
+{
+  console.log("the role, in the environment:");
+  const bin = fileURLToPath(new URL("../src/bin/tigerweb-sidecar.ts", import.meta.url));
+  const start = (role: Record<string, string>) => {
+    const env: Record<string, string | undefined> = { ...process.env, ...role };
+    if (!("TIGERWEB_ROLE" in role)) delete env.TIGERWEB_ROLE;
+    return spawnSync(process.execPath, ["--import", "tsx", bin, "tiger-test", ""],
+      { env, encoding: "utf8", timeout: 30_000 });
+  };
+  const unset = start({ ROLE: "worker" });
+  check("unset: an error that names it, and the process exits", unset.status === 1 &&
+    unset.stderr.includes("error: TIGERWEB_ROLE is not set"), `${unset.status} ${unset.stderr}`);
+  const wrong = start({ TIGERWEB_ROLE: "workers" });
+  check("a value that is no role: an error", wrong.status === 1 &&
+    wrong.stderr.includes("error: TIGERWEB_ROLE is \"workers\"; it is \"requests\" or \"worker\""),
+    `${wrong.status} ${wrong.stderr}`);
 }
 
 if (failed > 0) {

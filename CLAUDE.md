@@ -356,9 +356,10 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
   `tiger-<port>-workers`. One pair per port; the next server on the
   port replaces it.
 - `start ... -- <command>` runs and supervises the sidecar, which is
-  given `SHM`, `SOCK` and `ROLE` in its environment and exits when its
-  control socket closes. In a project with workers it also runs the
-  worker processes, the same command with `ROLE=worker` (4 by
+  given `SHM`, `SOCK` and `TIGERWEB_ROLE` in its environment (it refuses
+  to start without the role) and exits when its control socket closes.
+  In a project with workers it also runs the worker processes, the same
+  command with `TIGERWEB_ROLE=worker` (4 by
   default, `--workers`, 1 to 16; 2 under `dev`). The server has no
   shutdown procedure: it is killed.
 
@@ -374,7 +375,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor, user and random seed: `operation_context_size`, 72 bytes, protocol 13), READY (version, registry checksum, process, the handlers' fingerprint and the build's digest: `ready_frame_size`, 47 bytes, protocol 15), the session byte of a handle answer (`SessionByte`: none, sign in, sign out, revoke, revoke and sign in), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions: the `phases` table imports exactly the function under each annotation, with exactly the phases of the operation's kind (`phasesRequired`, a skipped handle `handle: null`), every operation-keyed table with no prototype |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime for requests — the transport (SHM client, READY with role `requests`, polling), worker proxy; answers each CALL with `dispatch.ts` |
-| `packages/ts/src/worker_host.ts` | A worker process (`ROLE=worker`): opens the workers' region, READY with role `worker`, runs one worker's run at a time with its `ctx.signal`, answers the operation the run named, and an empty answer for a run the server withdrew; after a run that threw or was stopped it runs nothing more and exits once the server has its answer, so the next run starts in a fresh process |
+| `packages/ts/src/worker_host.ts` | A worker process (`TIGERWEB_ROLE=worker`): opens the workers' region, READY with role `worker`, runs one worker's run at a time with its `ctx.signal`, answers the operation the run named, and an empty answer for a run the server withdrew; after a run that threw or was stopped it runs nothing more and exits once the server has its answer, so the next run starts in a fresh process |
 | `packages/ts/src/operation.ts` | `operation.<name>(id, data)`: the one operation a worker's run names, checked against the build's table and `worker_result_max`, recorded and submitted when the function returns (`runWorker`, `RunScope`) |
 | `packages/ts/src/dispatch.ts` | The function that turns a CALL into a RESULT (`sidecarDispatch`): 1-RT/2-RT, route, prefetch, handle, render, a submitted operation's prefetch (`submitted_prefetch`), under the run-time guard. The live sidecar and replay both answer with it; a failure goes to the report each gives. Loads the generated module (`generatedLoad`: not found, a handler file gone, a function no longer exported) and checks the whole registry once (`registryCheck`) |
 | `packages/ts/src/fingerprint.ts` | The handlers' fingerprint the sidecar and replay state in READY: SHA-256 (first 16 bytes) of the registry and the project files its relative imports reach, the lockfiles and the SDK's own source, framed and sorted; bounded (`fingerprint_files_max`, `fingerprint_bytes_max`); `test/fingerprint_test.ts` |

@@ -2,7 +2,7 @@
 // run at a time and nothing else.
 //
 // The server starts worker processes beside the request sidecars
-// (`ROLE=worker`, bin/tigerweb-sidecar.ts). Each opens the worker region
+// (`TIGERWEB_ROLE=worker`, bin/tigerweb-sidecar.ts). Each opens the worker region
 // (`<shm>-workers`), not the request region, sends READY with its role,
 // and polls the slots for a CALL that names it (worker_slot.ts). A run
 // is the worker's function, given `ctx = { id, data, signal }` and a
