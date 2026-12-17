@@ -636,10 +636,18 @@ const DevProcesses = struct {
     /// and every process that runs handlers takes the new code. A run in
     /// a worker process ends `no_answer` and its failure operation runs,
     /// as for any lost process (`docs/guide/workers.md`).
+    ///
+    /// The sidecar first: that failure operation is submitted to a
+    /// request process the moment the worker process is seen gone. Were
+    /// the old sidecar still up, it would take the CALL and be killed
+    /// under it, and a failure operation that does not commit is not
+    /// submitted again (`submitted_not_committed`): the dispatch would
+    /// end dead. With no request process ready the operation waits, and
+    /// the new sidecar runs it.
     fn sidecar_restart(dev: *DevProcesses) !void {
-        dev.workers_stop();
         if (dev.sidecar) |*sidecar| sidecar.kill();
         dev.sidecar = null;
+        dev.workers_stop();
         std.time.sleep(500 * std.time.ns_per_ms); // bus deadline
         try dev.sidecar_start();
         try dev.workers_start();
