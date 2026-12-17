@@ -396,6 +396,11 @@ test "recovery: each of the four entries that end a dispatch resolves it, once (
     try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
     // Every entry is kept: four dispatches, the open one, four ends.
     try testing.expectEqual(@as(u64, 2 * kinds.len + 2), wal.op);
+    // Each in the format version this server writes, the root's too.
+    var versions: [2 * kinds.len + 2]u8 = undefined;
+    const found = try log_versions(f.path, &versions);
+    try testing.expectEqual(@as(usize, versions.len), found.len);
+    for (found) |version| try testing.expectEqual(wal_mod.format_version, version);
 }
 
 test "recovery: a second resolve of one dispatch, and one of none, are counted (I1)" {
@@ -424,6 +429,121 @@ test "recovery: a second resolve of one dispatch, and one of none, are counted (
     // Counted, not refused: the log is read whole, and kept.
     try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
     try testing.expectEqual(@as(u64, 6), wal.op);
+}
+
+/// The format version of each entry of the log, the root's first.
+fn log_versions(path: [:0]const u8, versions: []u8) ![]const u8 {
+    const file = try std.fs.cwd().openFileZ(path, .{});
+    defer file.close();
+
+    const size = (try file.stat()).size;
+    var offset: u64 = 0;
+    var count: usize = 0;
+    while (offset < size) : (count += 1) {
+        var header: [@sizeOf(wal_mod.EntryHeader)]u8 = undefined;
+        assert(try file.preadAll(&header, offset) == header.len);
+        const entry_len = std.mem.readInt(
+            u32,
+            header[@offsetOf(wal_mod.EntryHeader, "entry_len")..][0..4],
+            .little,
+        );
+        versions[count] = header[@offsetOf(wal_mod.EntryHeader, "version")];
+        offset += entry_len;
+    }
+    assert(offset == size);
+    return versions[0..count];
+}
+
+test "version: a log of version 3 is read, and what is appended to it is of version 4" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var completed: u64 = 0;
+    var dead: u64 = 0;
+    var open: u64 = 0;
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        completed = f.dispatch(&wal);
+        dead = f.dispatch(&wal);
+        open = f.dispatch(&wal);
+        f.resolve(&wal, completed, .completion);
+        f.resolve(&wal, dead, .dead_dispatch);
+    }
+    // As a server of version 3 left it: its kinds only (0 to 2), and
+    // every entry, the root's among them, of version 3.
+    try wt.log_rewrite(f.path, &f.marker, .{ .version = 3 });
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        // Kinds 1 and 2 of version 3 resolve as they do in 4.
+        try testing.expectEqual(@as(u8, 1), f.pending.len);
+        try testing.expect(pending_has(&f.pending, open));
+        try testing.expectEqual(@as(u32, 0), wal.recovery.resolves_unmatched);
+        try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
+        try testing.expectEqual(@as(u64, 6), wal.op);
+        f.resolve(&wal, open, .run_named_none);
+    }
+
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u8, 0), f.pending.len);
+    try testing.expectEqual(@as(u64, 7), wal.recovery.entries);
+    try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
+    // The root keeps the version the log was begun in.
+    var versions: [7]u8 = undefined;
+    try testing.expectEqualSlices(
+        u8,
+        &.{ 3, 3, 3, 3, 3, 3, wal_mod.format_version },
+        try log_versions(f.path, &versions),
+    );
+}
+
+test "version: an entry of a kind its version does not have refuses the start, unchanged" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        const op = f.dispatch(&wal);
+        f.resolve(&wal, op, .run_named_none);
+    }
+    // A kind of no version, then a kind of 4 in an entry of 3: each
+    // refused, not skipped.
+    const rewrites = [_]wt.Rewrite{
+        .{ .kind = .{ .op = 2, .flags = 5 } },
+        .{ .version = 3, .kind = .{ .op = 2, .flags = 3 } },
+    };
+    for (rewrites) |rewrite| {
+        try wt.log_rewrite(f.path, &f.marker, rewrite);
+        const before = try std.fs.cwd().readFileAlloc(testing.allocator, f.path, 4096);
+        defer testing.allocator.free(before);
+
+        const mark = marks.check("which format version");
+        try testing.expectError(error.EntryKindUnknown, f.start());
+        try mark.expect_hit();
+        try testing.expectError(error.EntryKindUnknown, Wal.inspect(f.path, &f.pending));
+
+        const after = try std.fs.cwd().readFileAlloc(testing.allocator, f.path, 4096);
+        defer testing.allocator.free(after);
+
+        try testing.expectEqualSlices(u8, before, after);
+    }
+
+    // The same entry in version 4, where the kind is one: read.
+    try wt.log_rewrite(f.path, &f.marker, .{ .version = wal_mod.format_version });
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u8, 0), f.pending.len);
+    try testing.expectEqual(@as(u64, 3), wal.op);
 }
 
 test "marker: a database restored from an older copy sets aside everything it does not hold" {
@@ -915,7 +1035,7 @@ test "open: a file that is not a log is refused before the database is touched" 
 /// A log as another version of the server left it: a root entry that
 /// is whole, and says format version `version`.
 fn log_of_version_write(path: []const u8, version: u8) !void {
-    assert(version != wal_mod.format_version);
+    assert(!wal_mod.version_read(version));
     const checksum = @import("framework/checksum.zig");
     var root = std.mem.zeroes(wal_mod.EntryHeader);
     root.entry_len = @sizeOf(wal_mod.EntryHeader);
@@ -931,7 +1051,8 @@ test "open: a log in another format version is refused as that, and kept" {
     try f.init();
     defer f.deinit();
 
-    try log_of_version_write(f.path, 1);
+    // The newest version not read.
+    try log_of_version_write(f.path, wal_mod.format_version_oldest_read - 1);
     const before = try std.fs.cwd().readFileAlloc(testing.allocator, f.path, 4096);
     defer testing.allocator.free(before);
 

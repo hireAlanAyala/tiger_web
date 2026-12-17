@@ -193,7 +193,9 @@ committed), `run_named_none` (the run named none) and
 `completion_failure` (the failure operation committed). One operation
 can be a request, a named result and a failure operation, and the log
 is the one record of who caused what, so the entry says which road it
-came by.
+came by. The kinds are part of the log's format: kinds 3 and 4 came
+with format version 4, and a start refuses an entry of a kind its
+version does not have (`wal.entry_kind_known`) rather than skip it.
 The operation field identifies the handler; the flags field identifies
 the entry type. This avoids consuming Operation enum values for
 framework-internal concepts.

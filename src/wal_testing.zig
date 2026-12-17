@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const wal_mod = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const revocations = @import("framework/revocations.zig");
+const checksum = @import("framework/checksum.zig").checksum;
 
 /// Any value but zero: these logs belong to no database.
 pub const lineage: u128 = 0x7469676572_5f776562_5f74657374;
@@ -114,6 +115,59 @@ pub fn append_completion(
     const written = wal.commit_prepared(marker, buf);
     assert(written);
     wal.transaction_committed();
+}
+
+/// What `log_rewrite` changes.
+pub const Rewrite = struct {
+    /// Every entry's format version, the root's among them.
+    version: ?u8 = null,
+    /// The kind of the entry at `op`, as the number on disk.
+    kind: ?struct { op: u64, flags: u8 } = null,
+};
+
+/// Change the log at `path` as `rewrite` says, and give every entry a
+/// checksum and a parent that match: not damage, but a log another
+/// server wrote (a server of another version, or one with a fault).
+/// The marker follows its entry's new checksum, as the database of
+/// that server would hold it. Entries of at most 4 KiB, all whole.
+pub fn log_rewrite(path: [:0]const u8, marker: *Marker, rewrite: Rewrite) !void {
+    const file = try std.fs.cwd().openFileZ(path, .{ .mode = .read_write });
+    defer file.close();
+
+    const size = (try file.stat()).size;
+    var entry: [4096]u8 align(@alignOf(wal_mod.EntryHeader)) = undefined;
+    var offset: u64 = 0;
+    var parent: u128 = 0;
+    var kind_done = rewrite.kind == null;
+    while (offset < size) {
+        const read = try file.preadAll(&entry, offset);
+        const hdr: *wal_mod.EntryHeader = @ptrCast(&entry);
+        assert(hdr.entry_len <= read);
+        const bytes = entry[0..hdr.entry_len];
+        assert(hdr.valid_checksum(bytes));
+
+        // Read and written as bytes: the kinds written may be none of
+        // `EntryFlags`.
+        if (hdr.op > 0) hdr.parent = parent;
+        if (rewrite.version) |version| bytes[@offsetOf(wal_mod.EntryHeader, "version")] = version;
+        if (rewrite.kind) |kind| {
+            if (kind.op == hdr.op) {
+                assert(kind.op > 0);
+                bytes[@offsetOf(wal_mod.EntryHeader, "entry_flags")] = kind.flags;
+                kind_done = true;
+            }
+        }
+        const checksum_offset = @offsetOf(wal_mod.EntryHeader, "checksum") + @sizeOf(u128);
+        hdr.checksum = checksum(bytes[checksum_offset..]);
+        assert(hdr.valid_checksum(bytes));
+        if (hdr.op == marker.op and marker.op > 0) marker.checksum = hdr.checksum;
+        try file.pwriteAll(bytes, offset);
+
+        parent = hdr.checksum;
+        offset += hdr.entry_len;
+    }
+    assert(offset == size);
+    assert(kind_done);
 }
 
 /// Remove a log and the files set aside from it.
