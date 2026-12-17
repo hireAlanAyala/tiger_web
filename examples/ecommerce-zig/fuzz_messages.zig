@@ -3,7 +3,8 @@
 //! its handlers pick existing entities from.
 //!
 //! Each native handler's `gen_fuzz_message` builds its message from
-//! these; the state machine fuzzer (`fuzz.zig`) calls the handlers.
+//! these; the state machine fuzzer (`fuzz.zig`) reads them, and each
+//! handler's `input_valid`, from `fuzz_hooks`.
 //! Moved out of `fuzz.zig` and `fuzz_lib.zig`, which are the harness
 //! for any project's handlers; these are about the shop's types.
 
@@ -12,6 +13,99 @@ const assert = std.debug.assert;
 const math = std.math;
 const message = @import("message.zig");
 const PRNG = @import("stdx").PRNG;
+
+/// What the fuzzer asks of each native operation: how to make its message,
+/// and, when its handler checks one, whether a message is valid. One
+/// entry per native operation, in registry order. The handlers table
+/// binds each phase to the function under its annotation, so it names
+/// no other function of a handler's file; these are named here.
+pub const fuzz_hooks = struct {
+    pub const create_product = struct {
+        pub const gen = @import("handlers/create_product.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/create_product.zig").input_valid;
+    };
+    pub const get_product = struct {
+        pub const gen = @import("handlers/get_product.zig").gen_fuzz_message;
+    };
+    pub const list_products = struct {
+        pub const gen = @import("handlers/list_products.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/list_products.zig").input_valid;
+    };
+    pub const update_product = struct {
+        pub const gen = @import("handlers/update_product.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/update_product.zig").input_valid;
+    };
+    pub const delete_product = struct {
+        pub const gen = @import("handlers/delete_product.zig").gen_fuzz_message;
+    };
+    pub const get_product_inventory = struct {
+        pub const gen = @import("handlers/get_product_inventory.zig").gen_fuzz_message;
+    };
+    pub const create_collection = struct {
+        pub const gen = @import("handlers/create_collection.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/create_collection.zig").input_valid;
+    };
+    pub const get_collection = struct {
+        pub const gen = @import("handlers/get_collection.zig").gen_fuzz_message;
+    };
+    pub const list_collections = struct {
+        pub const gen = @import("handlers/list_collections.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/list_collections.zig").input_valid;
+    };
+    pub const delete_collection = struct {
+        pub const gen = @import("handlers/delete_collection.zig").gen_fuzz_message;
+    };
+    pub const add_collection_member = struct {
+        pub const gen = @import("handlers/add_collection_member.zig").gen_fuzz_message;
+    };
+    pub const remove_collection_member = struct {
+        pub const gen = @import("handlers/remove_collection_member.zig").gen_fuzz_message;
+    };
+    pub const transfer_inventory = struct {
+        pub const gen = @import("handlers/transfer_inventory.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/transfer_inventory.zig").input_valid;
+    };
+    pub const create_order = struct {
+        pub const gen = @import("handlers/create_order.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/create_order.zig").input_valid;
+    };
+    pub const get_order = struct {
+        pub const gen = @import("handlers/get_order.zig").gen_fuzz_message;
+    };
+    pub const list_orders = struct {
+        pub const gen = @import("handlers/list_orders.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/list_orders.zig").input_valid;
+    };
+    pub const complete_order = struct {
+        pub const gen = @import("handlers/complete_order.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/complete_order.zig").input_valid;
+    };
+    pub const cancel_order = struct {
+        pub const gen = @import("handlers/cancel_order.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/cancel_order.zig").input_valid;
+    };
+    pub const search_products = struct {
+        pub const gen = @import("handlers/search_products.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/search_products.zig").input_valid;
+    };
+    pub const page_load_dashboard = struct {
+        pub const gen = @import("handlers/page_load_dashboard.zig").gen_fuzz_message;
+    };
+    pub const request_login_code = struct {
+        pub const gen = @import("handlers/request_login_code.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/request_login_code.zig").input_valid;
+    };
+    pub const verify_login_code = struct {
+        pub const gen = @import("handlers/verify_login_code.zig").gen_fuzz_message;
+        pub const input_valid = @import("handlers/verify_login_code.zig").input_valid;
+    };
+    pub const logout = struct {
+        pub const gen = @import("handlers/logout.zig").gen_fuzz_message;
+    };
+    pub const page_load_login = struct {
+        pub const gen = @import("handlers/page_load_login.zig").gen_fuzz_message;
+    };
+};
 
 /// ID pools for fuzz message generation. Handlers that reference
 /// existing entities (get_product, transfer_inventory, etc.) pick

@@ -1640,48 +1640,6 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
     return errors;
 }
 
-/// A Zig handler file holds one operation. The server imports the file
-/// of each operation's `[handle]` (`handler_imports_collect`) and calls
-/// its phases by their names there (`handler_dispatch.zig`), so a second
-/// operation in the file would be run with the first one's phases, and
-/// nothing would say so. Each operation after a file's first is refused
-/// once, at its first annotation in the file.
-pub fn native_binding_check(writer: anytype, annotations: []const Annotation) !u32 {
-    var errors: u32 = 0;
-    for (annotations, 0..) |ann, index| {
-        // find_adapter null is unreachable, as in `function_bind`.
-        const adapter = find_adapter(ann.file) orelse unreachable;
-        if (adapter.runtime != .native) continue;
-
-        const earlier = annotations[0..index];
-        // The file's first annotation names the operation it holds.
-        const first = for (earlier) |other| {
-            if (std.mem.eql(u8, other.file, ann.file)) break other;
-        } else continue;
-        if (std.mem.eql(u8, first.operation, ann.operation)) continue;
-        const reported = for (earlier) |other| {
-            const same_file = std.mem.eql(u8, other.file, ann.file);
-            if (same_file and std.mem.eql(u8, other.operation, ann.operation)) break true;
-        } else false;
-        if (reported) continue;
-
-        assert(!std.mem.eql(u8, first.operation, ann.operation));
-        try writer.print("error: {s}:{d}: [{s}] .{s} shares {s} with .{s}: a Zig handler " ++
-            "file holds one operation, because its phases are called by their names in " ++
-            "that file. Move .{s} to a file of its own\n", .{
-            ann.file,
-            ann.line,
-            user_phase_name(ann.phase),
-            ann.operation,
-            ann.file,
-            first.operation,
-            ann.operation,
-        });
-        errors += 1;
-    }
-    return errors;
-}
-
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
 pub const ScanOptions = struct {
     scan_dir: []const u8,
@@ -1793,9 +1751,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // Each annotation bound the function under it, by its name, as the
     // walk read it (`file_scan`): the adapter imports that name,
     // whichever file the phase is in. Then what annotations may not
-    // share: a phase of an operation, and a Zig handler file.
+    // share: a phase of an operation.
     errors += try duplicate_check(stderr, annotations.items);
-    errors += try native_binding_check(stderr, annotations.items);
 
     // Cross-handler runtime consistency: all phases of one operation must
     // share a runtime. An operation's phases may be in several files
@@ -4347,62 +4304,142 @@ pub fn emit_routes_section(
     try w.writeAll("    };\n}\n");
 }
 
-/// One native handler: the operation and the path of its module as
-/// the generated file imports it.
-const HandlerImport = struct {
-    operation: []const u8,
+/// A phase of a native operation as the generated table names it: the
+/// file its function is in, as `@import` takes it from the table's
+/// directory, and the function's name in that file.
+pub const BoundPhase = struct {
     import_path: []const u8,
+    name: []const u8,
+};
+
+/// A native operation's phases, each the function under its
+/// annotation, in whichever file and under whichever name. Null
+/// `handle`: the request's `[handle]` has no function under it.
+pub const HandlerBinding = struct {
+    operation: []const u8,
+    route: BoundPhase,
+    prefetch: BoundPhase,
+    handle: ?BoundPhase,
+    render: BoundPhase,
 };
 
 /// The project's native (Zig) handlers, in registry order: every
-/// operation whose `[handle]` is in a `.zig` file. `out_dir` is the
-/// directory the table is written to; import paths are relative to it,
-/// as `@import` wants them.
-pub fn handler_imports_collect(
+/// operation whose phases run natively (an operation's phases share a
+/// runtime, the check in `scan`). `out_dir` is the directory the table
+/// is written to; import paths are relative to it, as `@import` wants
+/// them.
+pub fn handler_bindings_collect(
     arena: std.mem.Allocator,
     annotations: []const Annotation,
     registry: []const OperationEntry,
     out_dir: []const u8,
-) ![]const HandlerImport {
-    var imports = std.ArrayList(HandlerImport).init(arena);
+) ![]const HandlerBinding {
+    var bindings = std.ArrayList(HandlerBinding).init(arena);
     for (registry) |entry| {
-        const handle: Annotation = for (annotations) |ann| {
-            if (ann.phase != .execute) continue;
+        const first: Annotation = for (annotations) |ann| {
             if (std.mem.eql(u8, ann.operation, entry.name)) break ann;
         } else continue;
-        if (!std.mem.endsWith(u8, handle.file, ".zig")) continue;
+        // Every annotation came through the walk, from a file an
+        // adapter claims.
+        const adapter = find_adapter(first.file) orelse unreachable;
+        if (adapter.runtime != .native) continue;
 
-        const relative = try std.fs.path.relative(arena, out_dir, handle.file);
-        // `@import` takes forward slashes on every platform.
-        std.mem.replaceScalar(u8, relative, std.fs.path.sep, '/');
-        try imports.append(.{ .operation = entry.name, .import_path = relative });
+        // A native operation is a request: a `[worker]` and a `[cron]`
+        // in a Zig file are refused (`phases_check`, `cron_check`).
+        const kind = annotation_binding.operation_kind(annotations, entry.name);
+        assert(kind == .request);
+        const name = entry.name;
+        const route = try handler_phase_bound(arena, annotations, name, .translate, out_dir);
+        const prefetch = try handler_phase_bound(arena, annotations, name, .prefetch, out_dir);
+        const handle = try handler_phase_bound(arena, annotations, name, .execute, out_dir);
+        const render = try handler_phase_bound(arena, annotations, name, .render, out_dir);
+        // A request's route, prefetch and render are functions; only its
+        // handle may have none (`phase_need`).
+        assert(route != null);
+        assert(prefetch != null);
+        assert(render != null);
+        try bindings.append(.{
+            .operation = entry.name,
+            .route = route.?,
+            .prefetch = prefetch.?,
+            .handle = handle,
+            .render = render.?,
+        });
     }
-    return imports.items;
+    return bindings.items;
 }
 
-/// The table `framework/handler_dispatch.zig` derives dispatch from.
-/// Nothing but the imports: Zig requires string literals for @import,
-/// so this is the one part of dispatch that cannot be derived.
-pub fn emit_handler_imports(w: anytype, imports: []const HandlerImport) !void {
+/// The function under `phase` of a native request, as the table names
+/// it. Null: a `[handle]` with no function under it.
+fn handler_phase_bound(
+    arena: std.mem.Allocator,
+    annotations: []const Annotation,
+    operation: []const u8,
+    phase: Phase,
+    out_dir: []const u8,
+) !?BoundPhase {
+    // A request has each of its four phases once (`phases_check`,
+    // `duplicate_check`): the build stops before it writes a table.
+    const found: Annotation = for (annotations) |ann| {
+        if (ann.phase == phase and std.mem.eql(u8, ann.operation, operation)) break ann;
+    } else unreachable;
+    const bound = switch (found.binding) {
+        .function => |function| function,
+        .skipped => {
+            assert(phase == .execute);
+            return null;
+        },
+        // Only a `[cron]` binds none.
+        .none => unreachable,
+    };
+    assert(bound.name.len > 0);
+
+    const relative = try std.fs.path.relative(arena, out_dir, found.file);
+    // `@import` takes forward slashes on every platform.
+    std.mem.replaceScalar(u8, relative, std.fs.path.sep, '/');
+    assert(std.mem.endsWith(u8, relative, ".zig"));
+    return .{ .import_path = relative, .name = bound.name };
+}
+
+/// The table `framework/handler_dispatch.zig` derives dispatch from:
+/// for each native operation, its four phases by the functions under
+/// their annotations. Zig requires string literals for `@import`, so
+/// this is the one part of dispatch that cannot be derived.
+pub fn emit_handlers(w: anytype, bindings: []const HandlerBinding) !void {
     try w.writeAll(
-        \\/// The project's native (Zig) handlers, by operation. An operation
-        \\/// that is not here runs in the sidecar. The framework derives
-        \\/// dispatch from this table.
+        \\/// The project's native (Zig) handlers, by operation: each phase is the
+        \\/// function under its annotation. An operation that is not here runs in
+        \\/// the sidecar. The framework derives dispatch from this table.
         \\
     );
-    if (imports.len == 0) {
+    if (bindings.len == 0) {
         // As `zig fmt` writes an empty struct.
-        try w.writeAll("pub const handler_imports = struct {};\n");
+        try w.writeAll("pub const handlers = struct {};\n");
         return;
     }
-    try w.writeAll("pub const handler_imports = struct {\n");
-    for (imports) |import| {
-        try w.print(
-            "    pub const {s} = @import(\"{s}\");\n",
-            .{ import.operation, import.import_path },
-        );
+    try w.writeAll("pub const handlers = struct {\n");
+    for (bindings) |binding| {
+        try w.print("    pub const {s} = struct {{\n", .{binding.operation});
+        try emit_handler_phase(w, "route", binding.route);
+        try emit_handler_phase(w, "prefetch", binding.prefetch);
+        if (binding.handle) |handle| {
+            try emit_handler_phase(w, "handle", handle);
+        } else {
+            // No function: the framework answers `ok` and writes
+            // nothing (`handler.handle_skipped`).
+            try w.writeAll("        pub const handle = null;\n");
+        }
+        try emit_handler_phase(w, "render", binding.render);
+        try w.writeAll("    };\n");
     }
     try w.writeAll("};\n");
+}
+
+fn emit_handler_phase(w: anytype, phase: []const u8, bound: BoundPhase) !void {
+    try w.print(
+        "        pub const {s} = @import(\"{s}\").{s};\n",
+        .{ phase, bound.import_path, bound.name },
+    );
 }
 
 /// Write the project file: everything about a project that is compiled
@@ -4488,9 +4525,9 @@ pub fn project_zig_text(
     try w.writeAll("\n");
     try emit_prefetch_keys_section(w, annotations, registry);
     try w.writeAll("\n");
-    try emit_handler_imports(
+    try emit_handlers(
         w,
-        try handler_imports_collect(arena, annotations, registry, out_dir),
+        try handler_bindings_collect(arena, annotations, registry, out_dir),
     );
     return buf.items;
 }

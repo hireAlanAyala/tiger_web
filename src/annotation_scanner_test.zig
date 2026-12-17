@@ -72,8 +72,8 @@ const statuses_collect = scanner.statuses_collect;
 const emit_is_worker = scanner.emit_is_worker;
 const emit_manifest_queries = scanner.emit_manifest_queries;
 const emit_routes_section = scanner.emit_routes_section;
-const handler_imports_collect = scanner.handler_imports_collect;
-const emit_handler_imports = scanner.emit_handler_imports;
+const handler_bindings_collect = scanner.handler_bindings_collect;
+const emit_handlers = scanner.emit_handlers;
 const parse_timeout_directive = scanner.parse_timeout_directive;
 const timeout_directive_take = scanner.timeout_directive_take;
 const PendingTimeout = scanner.PendingTimeout;
@@ -92,7 +92,6 @@ const emit_live_section = scanner.emit_live_section;
 const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
 const function_declared = scanner.function_declared;
 const duplicate_check = scanner.duplicate_check;
-const native_binding_check = scanner.native_binding_check;
 const emit_manifest_function = scanner.emit_manifest_function;
 const protocol = @import("framework/protocol.zig");
 
@@ -2044,63 +2043,89 @@ test "registry_derive_mutations: root, body-less, worker and unscanned operation
     }
 }
 
-test "handler imports: native handlers only, in registry order, paths from the output" {
+/// The binding fixture's files (`framework/testdata/binding/`), read
+/// as the build reads a project's: `split` across four files under free
+/// names, and `pair_a` and `pair_b` in one, `pair_b`'s `[handle]` with
+/// no function under it and a decoy `handle` under no annotation.
+const test_binding_directory = "src/framework/testdata/binding";
+const test_binding_sources = [_]struct { path: []const u8, content: []const u8 }{
+    .{
+        .path = test_binding_directory ++ "/prelude.zig",
+        .content = @embedFile("framework/testdata/binding/prelude.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_route.zig",
+        .content = @embedFile("framework/testdata/binding/split_route.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_prefetch.zig",
+        .content = @embedFile("framework/testdata/binding/split_prefetch.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_handle.zig",
+        .content = @embedFile("framework/testdata/binding/split_handle.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/split_render.zig",
+        .content = @embedFile("framework/testdata/binding/split_render.zig"),
+    },
+    .{
+        .path = test_binding_directory ++ "/pair.zig",
+        .content = @embedFile("framework/testdata/binding/pair.zig"),
+    },
+};
+
+test "handlers table: what the scanner writes is the fixture's table" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
+    var report = std.ArrayList(u8).init(arena);
+    const writer = report.writer();
+    var annotations = std.ArrayList(Annotation).init(arena);
+    for (test_binding_sources) |source| {
+        const errors = try scanner.file_scan(
+            arena,
+            writer.any(),
+            source.content,
+            source.path,
+            &annotations,
+        );
+        try std.testing.expectEqual(@as(u32, 0), errors);
+    }
+    try std.testing.expectEqualStrings("", report.items);
+    try std.testing.expectEqual(@as(usize, 12), annotations.items.len);
+
+    // As `prelude.zig`'s `Operation`: `root` runs in the sidecar.
     const registry = [_]OperationEntry{
         .{ .name = "root", .value = 0, .mutation = false },
-        .{ .name = "get_item", .value = 1 },
-        .{ .name = "send_email", .value = 2, .worker = true },
-        .{ .name = "create_item", .value = 3 },
-        .{ .name = "gone", .value = 4 },
+        .{ .name = "split", .value = 1 },
+        .{ .name = "pair_a", .value = 2 },
+        .{ .name = "pair_b", .value = 3 },
     };
-    var annotations = [_]Annotation{
-        // Scan order is not registry order.
-        test_annotation(.execute, "create_item"),
-        test_annotation(.translate, "get_item"),
-        test_annotation(.execute, "get_item"),
-        test_annotation(.execute, "send_email"),
-    };
-    // A doubled separator, as a directory argument with a trailing
-    // slash gives.
-    annotations[0].file = "src/handlers//create_item.zig";
-    annotations[1].file = "src/handlers/get_item.zig";
-    annotations[2].file = "src/handlers/get_item.zig";
-    annotations[3].file = "src/handlers/send_email.ts";
+    // The table is written into the fixture's directory, so its imports
+    // are the files' names.
+    const bindings = try handler_bindings_collect(
+        arena,
+        annotations.items,
+        &registry,
+        test_binding_directory,
+    );
+    try std.testing.expectEqual(@as(usize, 3), bindings.len);
+    try std.testing.expect(bindings[2].handle == null);
 
-    const imports = try handler_imports_collect(arena, &annotations, &registry, "src/generated");
-    try std.testing.expectEqual(@as(usize, 2), imports.len);
-    try std.testing.expectEqualStrings("get_item", imports[0].operation);
-    try std.testing.expectEqualStrings("../handlers/get_item.zig", imports[0].import_path);
-    try std.testing.expectEqualStrings("create_item", imports[1].operation);
-    try std.testing.expectEqualStrings("../handlers/create_item.zig", imports[1].import_path);
-
-    var buf: [1024]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&buf);
-    try emit_handler_imports(stream.writer(), imports);
-    // (Spelled in pieces: tidy reads an import written out in full,
-    // even in a string, as a file this one depends on.)
-    const import = "@" ++ "import";
-    try std.testing.expect(std.mem.endsWith(
-        u8,
-        stream.getWritten(),
-        "pub const handler_imports = struct {\n" ++
-            "    pub const get_item = " ++ import ++ "(\"../handlers/get_item.zig\");\n" ++
-            "    pub const create_item = " ++ import ++ "(\"../handlers/create_item.zig\");\n" ++
-            "};\n",
-    ));
+    var table = std.ArrayList(u8).init(arena);
+    try emit_handlers(table.writer(), bindings);
+    try std.testing.expectEqualStrings(
+        @embedFile("framework/testdata/binding/handlers.zig"),
+        table.items,
+    );
 
     // A project with no native handlers: an empty table, which
     // compiles, and every operation runs in the sidecar.
-    stream.reset();
-    try emit_handler_imports(stream.writer(), &.{});
-    try std.testing.expect(std.mem.endsWith(
-        u8,
-        stream.getWritten(),
-        "pub const handler_imports = struct {};\n",
-    ));
+    table.clearRetainingCapacity();
+    try emit_handlers(table.writer(), &.{});
+    try std.testing.expect(std.mem.endsWith(u8, table.items, "pub const handlers = struct {};\n"));
 }
 
 test "emit_is_worker: one arm per answer, and no empty arm" {
@@ -2641,7 +2666,6 @@ test "project_zig_text: the project file is as zig fmt writes it" {
         \\
     , "//", "h/items.ts", &annotations);
     try std.testing.expectEqual(@as(u32, 0), errors);
-    try annotations.append(test_phase(.execute, "native", "h/native.zig", 1));
 
     // A query with each number of parameters the server takes, and one
     // of each kind.
@@ -2670,6 +2694,13 @@ test "project_zig_text: the project file is as zig fmt writes it" {
     var two_trips = test_phase(.prefetch, "search", "h/items.ts", 1);
     two_trips.two_trips = .parameter;
     try annotations.append(two_trips);
+    // A native request, its `[handle]` with no function under it.
+    try annotations.append(test_phase(.translate, "native", "h/native.zig", 1));
+    try annotations.append(test_phase(.prefetch, "native", "h/native.zig", 4));
+    var native_handle = test_phase(.execute, "native", "h/native.zig", 9);
+    native_handle.binding = .skipped;
+    try annotations.append(native_handle);
+    try annotations.append(test_phase(.render, "native", "h/native.zig", 10));
 
     const registry = [_]OperationEntry{
         .{ .name = "root", .value = 0, .mutation = false },
@@ -2695,6 +2726,7 @@ test "project_zig_text: the project file is as zig fmt writes it" {
             null);
         try std.testing.expect(std.mem.indexOf(u8, text, ".query_params = &.{ \"q\", \"page\" }") !=
             null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "pub const handle = null;\n") != null);
 
         const source = try arena.dupeZ(u8, text);
         var tree = try std.zig.Ast.parse(arena, source, .zig);
@@ -4463,27 +4495,6 @@ test "duplicate_check: a phase of an operation twice, in one file or in two" {
     }));
     try std.testing.expectEqualStrings("error: duplicate handler for [render] .save_note\n" ++
         "  --> src/a.ts:9\n  --> src/b.ts:2\n", report.items);
-}
-
-test "native_binding_check: a Zig handler file holds one operation" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    try std.testing.expectEqual(@as(u32, 1), try native_binding_check(report.writer(), &.{
-        test_phase(.translate, "get_note", "handlers/notes.zig", 1),
-        test_phase(.execute, "get_note", "handlers/notes.zig", 5),
-        test_phase(.translate, "list_notes", "handlers/notes.zig", 10),
-        test_phase(.execute, "list_notes", "handlers/notes.zig", 14),
-        test_phase(.translate, "save_note", "handlers/save_note.zig", 1),
-        test_phase(.execute, "save_note", "handlers/save_note.zig", 5),
-        // A TypeScript file may hold two.
-        test_phase(.translate, "pair_first", "src/pair.ts", 1),
-        test_phase(.translate, "pair_second", "src/pair.ts", 9),
-    }));
-    try std.testing.expectEqualStrings("error: handlers/notes.zig:10: [route] .list_notes " ++
-        "shares handlers/notes.zig with .get_note: a Zig handler file holds one operation, " ++
-        "because its phases are called by their names in that file. Move .list_notes to a " ++
-        "file of its own\n", report.items);
 }
 
 test "emit_manifest_function: the bound name after has_body, nothing for a skipped handle" {

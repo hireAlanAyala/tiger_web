@@ -442,11 +442,47 @@ pub const FeatureCoverage = struct {
 
 pub const IdPools = fuzz_messages.IdPools;
 
+// What the fuzzer asks of every native operation, in the project's
+// `fuzz_hooks` (`fuzz_messages.zig`): a `gen` that makes its message,
+// and, where its body is a struct, an `input_valid` that checks one.
+// Void and primitive bodies (u128) have nothing to validate. Without
+// an entry, the fuzzer would send a void-body message to a handler
+// that reads a typed one.
+comptime {
+    @setEvalBranchQuota(10_000);
+    const handlers = App.handler_dispatch;
+    for (@typeInfo(App.Operation).@"enum".fields) |field| {
+        const operation: App.Operation = @enumFromInt(field.value);
+        if (handlers.is_sidecar_operation(operation)) continue;
+        if (!@hasDecl(fuzz_messages.fuzz_hooks, field.name)) {
+            @compileError("fuzz_hooks has no entry for ." ++ field.name);
+        }
+        const hooks = @field(fuzz_messages.fuzz_hooks, field.name);
+        if (!@hasDecl(hooks, "gen")) {
+            @compileError("fuzz_hooks." ++ field.name ++ " has no gen");
+        }
+        const Body = App.Message.BodyType(operation);
+        if (@typeInfo(Body) == .@"struct" and !@hasDecl(hooks, "input_valid")) {
+            @compileError("fuzz_hooks." ++ field.name ++
+                " has a struct body and no input_valid");
+        }
+    }
+    // And no entry for an operation the fuzzer never asks it of.
+    for (@typeInfo(fuzz_messages.fuzz_hooks).@"struct".decls) |declaration| {
+        if (!@hasField(App.Operation, declaration.name)) {
+            @compileError("fuzz_hooks." ++ declaration.name ++ " is not an operation");
+        }
+        if (handlers.is_sidecar_operation(@field(App.Operation, declaration.name))) {
+            @compileError("fuzz_hooks." ++ declaration.name ++ " has no native handlers");
+        }
+    }
+}
+
 /// Generate a Message for the given operation, or null if prerequisites
 /// aren't met (e.g., transfer_inventory needs 2 products).
 /// Sometimes generates intentionally invalid messages to exercise input_valid.
-/// Dispatches to handler's gen_fuzz_message if exported, otherwise generates
-/// a default message with void body and random ID.
+/// A native operation's message is its `fuzz_hooks` entry's `gen`; a
+/// sidecar operation's has a void body and a random ID.
 pub fn gen_message(prng: *PRNG, operation: message.Operation, pools: IdPools) ?message.Message {
     // ~10% chance: generate a random message with correct operation tag but
     // random fields — exercises the input_valid boundary.
@@ -454,20 +490,15 @@ pub fn gen_message(prng: *PRNG, operation: message.Operation, pools: IdPools) ?m
         return fuzz_messages.gen_random_message(prng, operation);
     }
 
-    const handlers = @import("app.zig").handler_dispatch;
+    const handlers = App.handler_dispatch;
     return switch (operation) {
         .root => unreachable,
         inline else => |comptime_op| {
-            const H = comptime handlers.HandlerModuleType(comptime_op);
-            if (H == void) {
+            if (comptime handlers.is_sidecar_operation(comptime_op)) {
                 // Sidecar-only — void body, random ID.
                 return message.Message.init(operation, prng.int(u128) | 1, {});
             }
-            if (@hasDecl(H, "gen_fuzz_message")) {
-                return H.gen_fuzz_message(prng, pools);
-            }
-            // No custom generation — default with void body.
-            return message.Message.init(operation, prng.int(u128) | 1, {});
+            return @field(fuzz_messages.fuzz_hooks, @tagName(comptime_op)).gen(prng, pools);
         },
     };
 }
