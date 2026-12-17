@@ -40,6 +40,7 @@ application.
 12. Live pages: `// live`.
     **Reviewed 2026-12-16.**
 13. Schema and rules: `schema.sql`, migrations, `schema apply`.
+    **Reviewed 2026-12-17.**
 14. Project files: `.tigerweb`, `package.json`, the generated
     `tigerweb/` directory.
 15. The CLI and its flags.
@@ -1650,3 +1651,118 @@ answer. Recorded as the verdict:
   the stream's lifetime ends.
 - A change to a row that decides access ends or re-renders the streams
   that depend on it, even when the page's queries do not read it.
+
+## 13. Schema and rules
+
+As written today (`docs/guide/where-a-rule-goes.md`,
+`docs/guide/build-dev-deploy.md`, `decision-database.md`,
+`decision-application-rules.md`):
+
+```sql
+CREATE TABLE products (
+    ...
+    inventory INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT product_inventory_not_negative CHECK (inventory >= 0),
+    ...
+);
+CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '';
+```
+
+```
+tiger-web schema --db=tiger_web.db apply migrations/2026-12-13-constraints.sql
+```
+
+- A rule about one row, or about what must be unique, is a named
+  `CHECK` or `UNIQUE` in `schema.sql`. A write that breaks one is
+  refused, the operation is rolled back whole, and the failure record
+  names the constraint, the write and its SQL.
+- A TypeScript project has no schema version. `dev` applies
+  `schema.sql` at every start, and the image at every container start;
+  the guide says to write it with `CREATE TABLE IF NOT EXISTS`, so a
+  change to a table that exists is skipped without a word. The shop's
+  own `schema.sql` uses plain `CREATE TABLE`, and `dev` exits when the
+  apply fails, so, from reading `cli.zig`, its second start stops.
+- A migration is a file of SQL run by hand with `schema apply`, the
+  server stopped. Nothing records that it ran. `schema apply` runs the
+  file a statement at a time: the statements before a failure stay
+  applied unless the file has its own `BEGIN`.
+- A Zig project keeps `PRAGMA user_version`. At start the server makes
+  a new database from `schema.sql`, runs the one pending migration on
+  a database that is behind, and refuses one newer than the server.
+  The migration and the new version are two calls, not one
+  transaction. Migrations are additive only (`decision-database.md`),
+  yet the shop's TypeScript migration rebuilds tables.
+- Foreign keys: the server's connection never turns them on, so
+  `REFERENCES` refuses nothing. The guide says so.
+- `schema reset` deletes the database file and leaves its logs
+  (already in `docs/plans/todo.md`).
+
+### The review's questions, and the chat's answer
+
+The review asked three things, and ChatGPT was asked them on
+2026-12-17 before the owner ruled:
+
+1. One kind of migration for both languages: numbered files, the
+   database records the last one applied, and the server refuses to
+   start on a database that is behind. The chat asked for a change:
+   read with 2, the server migrates an older database and refuses only
+   a newer one; and the record should keep each migration's number and
+   a hash of its file, so that an applied migration edited since is
+   refused.
+2. The server applies the missing migrations itself at start, each in
+   one transaction, and stops if one fails; `schema.sql` only makes a
+   new database; `schema apply` goes. The chat agreed, and added that
+   the migration and its record commit together, and that a check
+   should show a new database and a migrated one have the same schema.
+3. Foreign keys checked. The chat agreed, and added that turning them
+   on does not check the rows already there: `PRAGMA
+   foreign_key_check` should, and the server should not start while a
+   violation remains.
+
+The session took the chat's side on all three. Of the gaps the chat
+listed, one is new and became a question of its own: whether
+migrations stay additive only (4 below). The Zig server's migration
+and its version being two calls is the gap the chat's point on one
+transaction closes. Two are already answered: the failure record
+already names the constraint, the write and its SQL, and a handler's
+status already stands apart from a refusal by the database; rules
+across rows are `decision-application-rules.md`'s option 4, not built
+until what reopens it happens.
+
+### The owner's verdict, 2026-12-17
+
+The owner: "Record it", to the session's account after the chat's
+answer. Recorded as the verdict:
+
+1. **One kind of migration for both languages**: numbered files in
+   `migrations/`. The database records each migration applied, with a
+   hash of its file. The server migrates an older database, and
+   refuses one newer than itself or one whose applied migration has
+   changed or is missing.
+2. **The server applies the missing migrations at start**, each with
+   its record in one transaction, and stops if one fails. `schema.sql`
+   only makes a new database. `schema apply` goes. A test shows that a
+   new database and a migrated one have the same schema.
+3. **Foreign keys are checked.** The migration that turns them on runs
+   `PRAGMA foreign_key_check`, and the server does not start while a
+   violation remains. Nothing deletes or repairs a row by itself.
+4. **A migration may rebuild or drop.** Additive only goes: a table
+   made again with its rows copied, a column dropped or renamed, in an
+   explicit migration. SQLite cannot add a `CHECK` any other way.
+
+### Owed
+
+- Rulings 1 and 2 in the server, for both languages; the record of
+  migrations applied; the guide's "Adding a constraint", the
+  Dockerfile and `dev` changed to match; `decision-database.md`
+  rewritten.
+- The test that a new database and a migrated one match: tables,
+  columns, constraints, indexes, triggers and views.
+- A migration interrupted by a crash, a failing one, and a start on a
+  newer database, in the simulator or the tests.
+- Ruling 3: foreign keys on in every connection the server opens, the
+  check at the migration that turns them on.
+- The shop's `schema.sql` and its migration written as the first
+  numbered migrations.
+- `schema reset`, if it stays, removes the database's logs too
+  (already in `docs/plans/todo.md`).
