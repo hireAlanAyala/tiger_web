@@ -45,6 +45,7 @@ application.
     `tigerweb/` directory.
     **Reviewed 2026-12-17.**
 15. The CLI and its flags.
+    **Reviewed 2026-12-17.**
 16. The text form of a CALL (`failures --export`, `replay`).
 
 ## 1. The annotations and the file
@@ -1850,3 +1851,82 @@ answer. Recorded as the verdict:
   alone.
 - How npm's lock file records a local package, checked before ruling
   1's mechanism is settled.
+
+## 15. The CLI and its flags
+
+As written today (`cli.zig`, the argument structs in `src/main.zig`,
+parsed by `stdx/flags.zig`, TigerBeetle's parser):
+
+```
+tiger-web start --port=3000 --db=app.db --log-debug --failures=4096 --failures-calls --failures-on-page -- <sidecar>
+tiger-web benchmark --port=3000 --connections=128 --requests=100000 --ops=create_product:80,list_products:20
+tiger-web failures --db=app.db --calls
+tiger-web schema apply --db=app.db schema.sql
+```
+
+- `cli.zig` runs `new`, `build` and `dev` itself and passes `start`,
+  `trace`, `schema`, `failures`, `replay` and `benchmark` on to the
+  project's own server binary in `tigerweb/bin/`, which is compiled
+  for each project.
+- The database is named three ways: `db` in `.tigerweb`, `--db` on
+  `start` with its own default of `tiger_web.db`, and a required
+  `--db` on `failures` and `schema`.
+- Logging takes three booleans, `--log-debug`, `--log-trace` and
+  `--log-quiet`, beside `--trace`, which captures a Chrome trace and
+  is not logging.
+- `benchmark --ops` defaults to the shop's own operations,
+  `create_product:80,list_products:20`, which a new project does not
+  have.
+- Failure recording takes four flags: `--failures=<slots>`,
+  `--failures-inputs`, `--failures-calls` and `--failures-on-page`.
+  Inputs are off unless asked for; `dev` passes the other three.
+- The parser already refuses an unknown flag, a flag given twice, a
+  flag missing its value and a stray argument.
+- Commands look for `.tigerweb` in the current directory only.
+
+### The review's questions, and the chat's answer
+
+The review asked three things, and ChatGPT was asked them on
+2026-12-17 before the owner ruled:
+
+1. Every command reads the database from `.tigerweb`, and `--db` is
+   the one override. The chat agreed.
+2. One `--log=warn|info|debug|trace` flag replaces the three
+   booleans. The chat agreed.
+3. `benchmark --ops` is required. The chat agreed.
+
+Of the gaps the chat listed, two are new and are recorded below as 4
+and 5. The rest:
+
+- Strict flags and a replay that opens no database are already built.
+- `schema apply`, the sidecar after `--` and the handler path already
+  go by pieces 13 and 14.
+- One public executable is not adopted: the server is compiled for
+  each project, and the CLI already passes commands through.
+- `trace` stays, since it is a trace capture and not a log level.
+- `benchmark` drives HTTP against a running server, so it writes to
+  whatever database that server uses. That is listed under Owed.
+
+### The owner's verdict, 2026-12-17
+
+The owner: "Record it", to the session's account after the chat's
+answer. Recorded as the verdict:
+
+1. **The database comes from `.tigerweb` in every command.** `--db`
+   is the one override, and no command has a default of its own.
+2. **One `--log=warn|info|debug|trace` flag.** `--log-debug`,
+   `--log-trace` and `--log-quiet` go.
+3. **`benchmark --ops` is required.** It has no default.
+4. **One flag says what failure recording keeps:**
+   `--failures=failures|inputs|calls`, each level keeping what the one
+   before it keeps. The slot count moves to `.tigerweb`. Failure
+   details show on the failure page only in development.
+5. **Commands find `.tigerweb` by searching up from the current
+   directory**, and every path counts from the project's root.
+
+### Owed
+
+- Rulings 1 to 5 in `cli.zig`, `src/main.zig`, `dev`'s flags, the
+  Dockerfile and the guide's tables.
+- A way for `benchmark` to run against a database it can throw away,
+  so it never writes to a project's real one.
