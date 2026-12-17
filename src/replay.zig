@@ -269,17 +269,18 @@ fn inspect(args: InspectArgs) void {
         }
 
         // Summary line — always show flags/dispatch info when present.
-        if (hdr.entry_flags == .completion) {
-            stdout.print("op={d} {s} [completion completes_op={d} index={d}] " ++
+        if (entry_resolves(&hdr)) |resolves| {
+            stdout.print("op={d} {s} [{s} completes_op={d} index={d}] " ++
                 "writes={d} dispatches={d} ts={d} len={d}\n", .{
-                hdr.op,          op_name,            hdr.completes_op, hdr.completes_index,
-                hdr.write_count, hdr.dispatch_count, hdr.timestamp,    hdr.entry_len,
-            }) catch {};
-        } else if (hdr.entry_flags == .dead_dispatch) {
-            stdout.print("op={d} {s} [dead_dispatch completes_op={d} index={d}] " ++
-                "ts={d} len={d}\n", .{
-                hdr.op,        op_name,       hdr.completes_op, hdr.completes_index,
-                hdr.timestamp, hdr.entry_len,
+                hdr.op,
+                op_name,
+                resolves,
+                hdr.completes_op,
+                hdr.completes_index,
+                hdr.write_count,
+                hdr.dispatch_count,
+                hdr.timestamp,
+                hdr.entry_len,
             }) catch {};
         } else if (hdr.dispatch_count > 0) {
             stdout.print("op={d} {s} writes={d} dispatches={d} ts={d} len={d}\n", .{
@@ -409,6 +410,20 @@ fn replay(args: ReplayArgs) void {
     }
 
     stdout.print("replay complete: {d} entries applied\n", .{entries_replayed}) catch {};
+}
+
+/// How an entry resolves a worker's dispatch, by the name of its kind
+/// (`wal.EntryFlags`: the named operation committed, neither operation
+/// did, the run named none, the failure operation committed), or null
+/// for an entry that resolves none. By the byte as read: the entry is
+/// read from disk, so a value no server writes is said, not trusted.
+fn entry_resolves(hdr: *const EntryHeader) ?[]const u8 {
+    const flags: u8 = @intFromEnum(hdr.entry_flags);
+    if (flags == @intFromEnum(wal_mod.EntryFlags.normal)) return null;
+    inline for (comptime std.enums.values(wal_mod.EntryFlags)) |known| {
+        if (flags == @intFromEnum(known)) return @tagName(known);
+    }
+    return "flags_unknown";
 }
 
 /// The entry changes the database when replayed: it has writes, or

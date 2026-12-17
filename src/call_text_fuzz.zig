@@ -100,15 +100,15 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     log.info(
         \\CALL text fuzz done:
-        \\  events={} valid={} (route_prefetch={} handle_render={} worker_completion={})
+        \\  events={} valid={} (route_prefetch={} handle_render={} submitted_prefetch={})
         \\  frames damaged: accepted={} refused={}
         \\  texts damaged: accepted={} refused={}
     , .{
         events_max,
         stats.valid,
-        stats.kinds[0],
-        stats.kinds[1],
-        stats.kinds[2],
+        stats.kinds[@intFromEnum(call_text.Kind.route_prefetch)],
+        stats.kinds[@intFromEnum(call_text.Kind.handle_render)],
+        stats.kinds[@intFromEnum(call_text.Kind.submitted_prefetch)],
         stats.frame_accepted,
         stats.frame_refused,
         stats.text_accepted,
@@ -125,12 +125,19 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
 const Stats = struct {
     valid: u64 = 0,
-    kinds: [3]u64 = .{ 0, 0, 0 },
+    kinds: [kinds_count]u64 = @splat(0),
     frame_accepted: u64 = 0,
     frame_refused: u64 = 0,
     text_accepted: u64 = 0,
     text_refused: u64 = 0,
 };
+
+const kinds_count = @typeInfo(call_text.Kind).@"enum".fields.len;
+
+comptime {
+    // The summary names each kind.
+    assert(kinds_count == 3);
+}
 
 /// A CALL the server could send: within every limit `call_check` holds.
 fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
@@ -158,7 +165,6 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
         .route = null,
         .body = "",
         .rows = &.{},
-        .outcome = null,
     };
     switch (kind) {
         .route_prefetch => {
@@ -175,17 +181,24 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
                 .list_things = 2,
                 .add_thing = 1,
                 .sweep = 1,
+                .thing_made = 1,
             });
             const operation: Project.Operation = switch (pick) {
                 .get_thing => .get_thing,
                 .list_things => .list_things,
                 .add_thing => .add_thing,
                 .sweep => .sweep,
+                .thing_made => .thing_made,
             };
             call.operation = operation;
             call.id = if (prng.boolean()) 0 else prng.int(u128);
             const keys = Project.prefetch_keys[@intFromEnum(operation)];
-            if (operation == .sweep) {
+            // A cron's run, and a submitted operation's second trip
+            // (always for one with no address, sometimes for the
+            // request a worker also names): no request, no browser.
+            const browserless = operation == .sweep or operation == .thing_made or
+                (Project.submitted(operation) and prng.boolean());
+            if (browserless) {
                 call.context.visitor = 0;
                 call.context.user = 0;
                 call.body = try body_random(arena, prng, Project.body_max);
@@ -213,15 +226,14 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
             }
             call.rows = try rows_random(arena, prng, keys);
         },
-        .worker_completion => {
-            call.operation = .make_thing;
+        .submitted_prefetch => {
+            // The operation a worker named, or its failure operation.
+            call.operation = if (prng.boolean()) .thing_made else .add_thing;
+            assert(Project.submitted(call.operation.?));
             call.id = prng.int(u128);
             call.context.visitor = 0;
             call.context.user = 0;
-            call.outcome = prng.enum_uniform(protocol.WorkerOutcome);
-            if (call.outcome.? == .returned) {
-                call.body = try body_random(arena, prng, protocol.worker_result_max);
-            }
+            call.body = try body_random(arena, prng, Project.body_max);
         },
     }
     return call;

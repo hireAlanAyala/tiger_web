@@ -1,9 +1,11 @@
 //! Replay fuzzer — exercises WAL write + replay round trip.
 //!
-//! Generates random SQL writes, worker dispatches, completions, and
-//! dead-dispatch entries. Replays the WAL against a fresh database
-//! and verifies entries parse. Also verifies the pending index
-//! recovers correctly.
+//! Generates random SQL writes, worker dispatches, and the four entries
+//! that resolve a dispatch: the named operation committed, the failure
+//! operation committed (both with writes, and maybe dispatches of their
+//! own), the run named none, neither operation committed. Replays the
+//! WAL against a fresh database and verifies entries parse. Also
+//! verifies the pending index recovers correctly.
 //!
 //! Follows TigerBeetle's fuzz pattern: library called by fuzz_tests.zig.
 
@@ -223,9 +225,11 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 const Phase2Result = struct { file_size: u64, entries_replayed: u64 };
 
 /// Phase 1: write random WAL entries (60% normal / 15% dispatch /
-/// 15% completion / 10% dead). An entry that dispatches carries one to
-/// `dispatches_per_handle_max` dispatches, and so may a completion:
-/// its handler dispatched the next worker. Records each entry's
+/// 15% completion, of the named operation or the failure operation /
+/// 10% dispatch end, neither committed or the run named none). An
+/// entry that dispatches carries one to `dispatches_per_handle_max`
+/// dispatches, and so may a completion: the submitted operation's
+/// handle dispatched the next worker. Records each entry's
 /// end_offset and pending-set snapshot in `entries_log` so phase 4 can
 /// derive the expected pending state at any truncation.
 ///
@@ -276,26 +280,37 @@ fn phase_1_write_entries(
             );
             model.add_entry(wal.op - 1, &dispatches);
         } else if (roll >= 75 and roll < 90 and model.len > 0) {
+            // The operation submitted for the dispatch committed: the
+            // one its run named, or its failure operation. Either is an
+            // operation of its own, not the worker's.
             const completes = model.remove_random(prng);
             const dispatches = build_dispatches(
                 prng,
                 if (prng.boolean()) 0 else dispatch_count_random(prng, model.room()),
             );
+            const flags: wal_mod.EntryFlags =
+                if (prng.boolean()) .completion else .completion_failure;
             wt.append_completion(
                 &wal,
                 &marker,
-                .fuzz_worker,
+                op,
                 timestamp,
                 writes,
                 1,
                 dispatches.slice(),
                 dispatches.count,
                 completes,
+                flags,
                 &scratch,
             );
             model.add_entry(wal.op - 1, &dispatches);
         } else if (roll >= 90 and model.len > 0) {
-            wal.append_dead_dispatch(.fuzz_worker, timestamp, model.remove_random(prng), &scratch);
+            // Resolved in no transaction: neither operation committed,
+            // or the run named none.
+            const flags: wal_mod.EntryFlags =
+                if (prng.boolean()) .dead_dispatch else .run_named_none;
+            const completes = model.remove_random(prng);
+            wal.append_dispatch_end(.fuzz_worker, timestamp, completes, flags, &scratch);
         } else if (roll < 10) {
             const revoke = revokes.next(prng);
             wt.append_writes_revoke(
