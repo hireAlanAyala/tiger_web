@@ -80,8 +80,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         /// NOTE: No slot_state field — unlike shm_bus.zig's SlotHeader which
         /// has an explicit SlotState enum. Worker dispatch uses Entry.State for
-        /// lifecycle tracking (in-flight/completed/free), not a shared-memory
-        /// field. Different SHM region, different protocol. The shared leading
+        /// lifecycle tracking (free, in_flight, completed, stopping), not a
+        /// shared-memory field. Different SHM region, different protocol. The shared leading
         /// 24 bytes are pair-asserted against shm_layout — drift there would
         /// silently break the TS sidecar reader.
         pub const SlotHeader = extern struct {

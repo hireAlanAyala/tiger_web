@@ -387,10 +387,16 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             return null;
         }
 
-        /// Give `pending` dispatches to idle worker processes, oldest
-        /// first, each in a free worker slot. Stops when no process is
-        /// idle or no slot is free: the dispatch waits, pending, and
-        /// its timeout counts from when it is sent.
+        /// Give `pending` dispatches to idle worker processes, each in a
+        /// free worker slot, in the order of the pending index. That is
+        /// not the order they were dispatched in: the index fills a
+        /// resolved dispatch's place with its last entry
+        /// (`PendingIndex.resolve`). Each is sent within the poll that
+        /// finds a process and a slot for it, so the order decides only
+        /// which of several waiting goes first when processes are
+        /// short. Stops when no process is idle or no slot is free: the
+        /// dispatch waits, pending, and its timeout counts from when it
+        /// is sent.
         pub fn dispatch_pending_workers(server: *Server) void {
             // Reachability: gated by `sidecar_bus_wired` in tick.
             assert(server.sidecar_bus_wired);
