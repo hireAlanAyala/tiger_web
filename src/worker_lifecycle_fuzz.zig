@@ -150,6 +150,13 @@ const Weights = struct {
     /// what holds a process or the request process for long (a silent
     /// run for its deadline, a silent or refused submission for the time
     /// limit and a replacement).
+    ///
+    /// A run stops when it asks one query past its most, which takes it
+    /// 65 turns of its process (about 200 steps at the slow pace), and
+    /// its process must live through them: a process dies at random at
+    /// most once in about a hundred steps, and a plan goes past the most
+    /// often enough that some do. (At a cap of 10 and a floor of 10,
+    /// seed 123 stopped none in 728 runs.)
     fn init(prng: *PRNG) Weights {
         var weights: Weights = .{
             .action = fuzz.random_enum_weights(prng, Action),
@@ -161,7 +168,7 @@ const Weights = struct {
         };
         weights.action.request = @max(weights.action.request, 50);
         weights.action.workers_connect = @max(weights.action.workers_connect, 10);
-        weights.action.worker_dies = @min(weights.action.worker_dies, 10);
+        weights.action.worker_dies = @min(weights.action.worker_dies, 1);
         weights.action.request_process_dies = @min(weights.action.request_process_dies, 5);
         weights.action.submitted_dispatches = @min(weights.action.submitted_dispatches, 20);
         weights.action.idle = @min(weights.action.idle, 50);
@@ -170,7 +177,7 @@ const Weights = struct {
         weights.query_count.zero = @max(weights.query_count.zero, 30);
         weights.query_count.many = @min(weights.query_count.many, 20);
         weights.query_count.at_most = @min(weights.query_count.at_most, 20);
-        weights.query_count.past_most = @max(weights.query_count.past_most, 10);
+        weights.query_count.past_most = @max(weights.query_count.past_most, 20);
         weights.run_end.named = @max(weights.run_end.named, 30);
         weights.run_end.threw = @max(weights.run_end.threw, 10);
         weights.run_end.silent = @min(weights.run_end.silent, 3);
