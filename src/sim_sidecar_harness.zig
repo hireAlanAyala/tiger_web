@@ -1501,7 +1501,9 @@ pub const TestHarness = struct {
     /// Failure pages that show their record (`failures_on_page`).
     failure_development: failure_page.Development,
 
-    const killed_max = 8;
+    /// A worker process is killed after each run that did not end
+    /// cleanly (`worker_killed`): a test of several has several.
+    const killed_max = 32;
     const worker_calls_max = 64;
 
     const WorkerCall = struct {
@@ -1801,21 +1803,25 @@ pub const TestHarness = struct {
         return null;
     }
 
-    /// The worker process `process` ends (its connection closes, or the
-    /// server closed it after asking for its kill), and the server sees
-    /// it end. Its supervisor starts another, with a new id: connected
-    /// by the next `connect_workers`.
+    /// The worker process `process` ends, and the server sees it end.
+    /// Its supervisor starts another, with a new id: connected by the
+    /// next `connect_workers`. One the server had killed has ended
+    /// already (`worker_killed`): no worker has its id, and the server
+    /// is only waited for.
     pub fn worker_process_close(h: *TestHarness, process: u64) void {
-        const worker = for (&h.workers) |*worker| {
+        assert(process != 0);
+        const live: ?*SimWorkerProcess = for (&h.workers) |*worker| {
             if (worker.process == process) break worker;
-        } else unreachable;
-        if (worker.connected()) worker.disconnect();
+        } else null;
+        if (live) |worker| {
+            if (worker.connected()) worker.disconnect();
+        }
         for (0..max_wait_ticks) |_| {
             if (h.worker_channel_index(process) == null and
                 h.server.worker_dispatch.entry_of(process) == null) break;
             h.tick_server();
         } else @panic("worker_process_close: the server did not see the process end");
-        worker.restart_as_new_process();
+        if (live) |worker| worker.restart_as_new_process();
     }
 
     /// Connect primary sidecar and complete READY handshake: the crons
@@ -2039,12 +2045,31 @@ pub const TestHarness = struct {
     }
 
     /// Take the kills the server asked for, as main.zig does after each
-    /// call into the server, and record them.
+    /// call into the server, and record them. A worker process killed
+    /// ends (`worker_killed`); a request process is the test's to end.
     pub fn kills_take(h: *TestHarness) void {
         while (h.server.sidecar_kill_take()) |pid| {
             assert(h.killed_count < killed_max);
             h.killed[h.killed_count] = pid;
             h.killed_count += 1;
+            h.worker_killed(pid);
+        }
+    }
+
+    /// The worker process with `pid`, if one is, is killed: its socket
+    /// closes with it, and its supervisor starts another, with a new id
+    /// (`restart_as_new_process`), connected by the next
+    /// `connect_workers`. The server asks a worker's kill after its run
+    /// did not end cleanly, to replace it
+    /// (`Server.worker_process_replace`), or after it did not stop
+    /// within the grace: the test does not end it by hand.
+    fn worker_killed(h: *TestHarness, pid: std.posix.pid_t) void {
+        for (&h.workers) |*worker| {
+            if (!worker.connected()) continue;
+            if (h.io.client_peer_pid(worker.client) != pid) continue;
+            worker.disconnect();
+            worker.restart_as_new_process();
+            return;
         }
     }
 
@@ -2201,6 +2226,8 @@ pub const TestHarness = struct {
     /// The request whose handler dispatches the worker, up to the
     /// worker's CALL being out. Returns the log's next op.
     pub fn dispatch_worker(h: *TestHarness) !u64 {
+        // Those killed since are started again (`worker_killed`).
+        h.connect_workers();
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -2404,6 +2431,8 @@ pub const TestHarness = struct {
         const submitted_before = h.sidecar.submitted_prefetch_calls;
         const handled_before = h.sidecar.submitted_handle_calls;
 
+        // Those killed since are started again (`worker_killed`).
+        h.connect_workers();
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -2525,6 +2554,29 @@ pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
     const dispatch = &h.server.worker_dispatch;
     const shm_slot = &dispatch.region.?.slots[index];
     const server_seq = dispatch.server_seqs[index];
+    worker_query_write(h, index, query_id, sql);
+
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (dispatch.server_seqs[index] != server_seq) break;
+    } else @panic("worker_query: the server did not answer");
+
+    // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
+    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
+    assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
+    return answer.len > 1 + 8 + 2;
+}
+
+/// Play the process of the run in worker slot `index` writing a QUERY
+/// of `sql`, with no parameters, at the server's sequence number, and
+/// nothing more: whether and when the server answers is the test's to
+/// look at. A stopped run's process may write one it began before it
+/// saw the stop.
+pub fn worker_query_write(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) void {
+    const dispatch = &h.server.worker_dispatch;
+    assert(dispatch.entries[index].state != .free);
+    const shm_slot = &dispatch.region.?.slots[index];
 
     // QUERY: [tag][request_id: u64 BE][query_id: u16 BE][sql_len: u16 BE]
     //   [sql][mode][param_count]
@@ -2539,18 +2591,7 @@ pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
     const response_len: u32 = @intCast(15 + sql.len);
     shm_slot.header.response_len = response_len;
     shm_slot.header.response_crc = shm_layout.crc_frame(response_len, frame);
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
-
-    for (0..TestHarness.max_wait_ticks) |_| {
-        h.tick_all();
-        if (dispatch.server_seqs[index] != server_seq) break;
-    } else @panic("worker_query: the server did not answer");
-
-    // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
-    const answer = shm_slot.request[0..shm_slot.header.request_len];
-    assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
-    assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
-    return answer.len > 1 + 8 + 2;
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
 }
 
 /// Tick the server alone: the sidecar answers nothing meanwhile.

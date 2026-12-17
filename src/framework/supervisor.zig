@@ -19,6 +19,8 @@
 //! in. Either way the exit is reaped here and another of its role is
 //! started. That is how the server stops a worker's run that is past its
 //! deadline and its grace: the run's process is killed, and nothing else.
+//! It is also how it replaces a worker process whose run did not end
+//! cleanly (`Server.worker_process_replace`): killed, and started fresh.
 //!
 //! TB pattern (Vortex LoggedProcess): std.process.Child for spawn,
 //! waitpid(WNOHANG) for non-blocking reap, no signal handlers.
@@ -131,8 +133,8 @@ pub const Supervisor = struct {
     }
 };
 
-/// Kill the sidecar process `pid`, which the server gave up on
-/// (`Server.sidecar_kill_take`). With a supervisor that started it:
+/// Kill the sidecar process `pid`, which the server gave up on or
+/// replaces (`Server.sidecar_kill_take`). With a supervisor that started it:
 /// its whole process group, which the supervisor then reaps and
 /// starts again. Otherwise (no supervisor, as under `tiger-web dev`,
 /// or a sidecar this one did not start): `pid` itself, and whoever
@@ -172,7 +174,7 @@ pub fn kill_sidecar(supervisor: ?*Supervisor, pid: posix.pid_t) void {
         error.ProcessNotFound => return log.debug("sidecar pid={d}: already gone", .{pid}),
         else => return log.warn("sidecar pid={d}: kill failed: {}", .{ pid, err }),
     };
-    log.warn("sidecar pid={d}: killed (SIGKILL): the server gave up on it", .{pid});
+    log.warn("sidecar pid={d}: killed (SIGKILL), as the server asked", .{pid});
 }
 
 /// Put the role a sidecar is started in into its environment: `ROLE`,
@@ -322,7 +324,7 @@ pub const Process = struct {
             },
             else => return log.warn("sidecar group={d}: kill failed: {}", .{ self.group, err }),
         };
-        log.warn("sidecar group={d}: killed (SIGKILL): the server gave up on it", .{self.group});
+        log.warn("sidecar group={d}: killed (SIGKILL), as the server asked", .{self.group});
     }
 
     pub fn shutdown(self: *Process) void {

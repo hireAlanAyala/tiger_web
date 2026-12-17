@@ -186,8 +186,15 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             stop_tick: u32 = 0,
             stop_grace_ticks: u32 = 0,
             /// The grace passed and the server was asked to kill the
-            /// process (`stop_overdue`): once (I9).
+            /// process (`stop_overdue`): once (I9). From then on what
+            /// the process writes is not looked at: its close frees
+            /// the entry.
             kill_asked: bool = false,
+            /// When `stopping`: the process said its function has
+            /// settled (`stop_answered`). The entry waits for the
+            /// server to free it and to replace the process
+            /// (`take_settled`), in the poll that saw it.
+            settled: bool = false,
 
             pub const ResultKind = enum(u8) { none, named, threw };
 
@@ -196,6 +203,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 /// The worker answered with the failure flag.
                 threw,
                 /// It asked more than `constants.worker_queries_max`.
+                /// Not an answer: the server ends the run on its own
+                /// word, as at a deadline (`take_cut_short`, `stop`),
+                /// and the run's entry is never `completed`.
                 queries_too_many,
                 /// Its RESULT is not a worker's
                 /// (`protocol.parse_worker_result` refused it).
@@ -215,17 +225,23 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             pub const State = enum(u8) {
                 free = 0,
-                /// The CALL is out; the worker has not answered.
+                /// The CALL is out; the worker has not answered. With
+                /// `run_failure` set (`queries_too_many`) the server has
+                /// cut the run short, and ends it in the same poll
+                /// (`take_cut_short`): nothing more of the slot is read.
                 in_flight = 1,
-                /// The worker answered (or failed in a way this side
-                /// sees: `run_failure`). The answer waits here for the
-                /// server to take it (`take_completed`, `release`).
+                /// The worker answered: its RESULT, read whole (or one
+                /// that is not a worker's: `answer_malformed`). The
+                /// answer waits here for the server to take it
+                /// (`take_completed`, `release`).
                 completed = 2,
-                /// The run is over without an answer (its deadline):
-                /// the slot no longer names the process, and the entry
-                /// waits for the process to say it is free (an answer,
-                /// not read), its close, or its kill. Never given to
-                /// another dispatch until then.
+                /// The server ended the run without its process's word
+                /// (its deadline, or a query past its most): the slot no
+                /// longer names the process, and the entry waits for the
+                /// process to say its function settled (the empty answer,
+                /// or the RESULT of the run, not read: `settled`), its
+                /// close, or its kill. Never given to another dispatch
+                /// until then.
                 stopping = 3,
             };
         };
@@ -410,15 +426,22 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// Poll the slots for frames from worker processes. For an
         /// `in_flight` entry: a RESULT ends the exchange (entry →
         /// `completed`); a QUERY is run and answered (entry stays
-        /// `in_flight`). For a `stopping` entry, an answer only says
-        /// that the process is free: the entry is released and nothing
-        /// in the slot is read (I8). `tick` is the server's tick count,
-        /// for `Entry.answered_tick`.
+        /// `in_flight`), and one past the most cuts the run short
+        /// (`take_cut_short`). For a `stopping` entry, a frame only says
+        /// whether the process has settled its function
+        /// (`stop_answered`): nothing in it is acted on (I8). An entry
+        /// that waits for the server (cut short, settled) or for its
+        /// process's close (`kill_asked`) is not looked at. `tick` is
+        /// the server's tick count, for `Entry.answered_tick`.
         pub fn poll_completions(self: *WorkerDispatch, storage: anytype, tick: u32) void {
             const region = self.region orelse return;
 
             for (&self.entries, 0..) |*entry, i| {
-                if (entry.state != .in_flight and entry.state != .stopping) continue;
+                switch (entry.state) {
+                    .free, .completed => continue,
+                    .in_flight => if (entry.run_failure != .none) continue,
+                    .stopping => if (entry.settled or entry.kill_asked) continue,
+                }
 
                 // An active entry has had a CALL: a non-zero server_seq.
                 assert(self.server_seqs[i] > 0);
@@ -443,39 +466,51 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .query => self.handle_query(entry, slot, frame, @intCast(i), storage),
                     .call, .query_result, .ready => unreachable, // `parse_sidecar_frame`.
                 }
-                if (entry.state != .in_flight) {
-                    assert(entry.state == .completed);
+                if (entry.state == .completed) {
                     entry.answered_tick = tick;
                     withdraw(slot);
+                } else if (entry.run_failure != .none) {
+                    assert(entry.state == .in_flight);
+                    assert(entry.run_failure == .queries_too_many);
+                    entry.answered_tick = tick;
                 }
             }
         }
 
         /// A `stopping` entry's process has written to the slot since
-        /// the last frame the server sent. The answer of a stopped run
-        /// is empty (`response_len` 0): the process has settled the
-        /// run's function and runs nothing, so the entry is freed.
-        /// Only the length is looked at, never the bytes: a non-empty
-        /// answer is a frame the process wrote before the stop (a
-        /// QUERY the server did not read in time, or a RESULT that
-        /// came after the deadline) and the process may still be in
-        /// the run (waiting for that QUERY's answer); it is waited on
-        /// until it writes the empty answer, its connection closes, or
-        /// the grace passes and it is killed.
+        /// the last frame the server sent. Two writes say that it has
+        /// settled the run's function and runs nothing (`settled`):
+        /// the empty answer (`response_len` 0), which it gives when it
+        /// sees the slot no longer names it; and a RESULT of this run,
+        /// which it wrote when it last read the slot as its own, just
+        /// before the stop. Neither is read beyond that: a RESULT's
+        /// payload is not looked at, let alone acted on (I8). Anything
+        /// else (a QUERY the server did not read in time, a frame of no
+        /// use) leaves it waiting: the process may still be in the run,
+        /// waiting for that QUERY's answer, and is waited on until it
+        /// settles, its connection closes, or the grace passes and it
+        /// is killed.
         fn stop_answered(self: *WorkerDispatch, entry: *Entry, slot: *const SlotPair) void {
             assert(entry.state == .stopping);
             assert(entry.stop_grace_ticks > 0);
-            if (@atomicLoad(u32, &slot.header.response_len, .acquire) != 0) return;
-            log.debug("ref={x:0>32}: worker slot {d}: the stopped run's process is free", .{
+            assert(!entry.settled);
+            assert(!entry.kill_asked);
+            if (@atomicLoad(u32, &slot.header.response_len, .acquire) != 0) {
+                const bytes = validate_response(slot) orelse return;
+                const frame = protocol.parse_sidecar_frame(bytes) orelse return;
+                if (frame.request_id != entry.request_id) return;
+                if (frame.tag != .result) return;
+            }
+            log.debug("ref={x:0>32}: worker slot {d}: the stopped run's process has settled", .{
                 entry.reference,
                 self.entry_index(entry),
             });
-            self.release(entry);
+            entry.settled = true;
         }
 
-        /// The worker's run in this slot is over: no process is to run
-        /// what the slot holds. Every way out of `in_flight` passes
-        /// here.
+        /// The run's slot no longer names its process: the process is
+        /// to run nothing of what the slot holds. Every way out of
+        /// `in_flight` passes here.
         ///
         /// Nothing is asserted of the header here or anywhere: the
         /// region is memory a sidecar process can write, so what it
@@ -484,15 +519,20 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             @atomicStore(u64, &slot.header.owner, 0, .release);
         }
 
-        /// The run in `entry` is over without an answer (its deadline):
-        /// its process is told so by the slot no longer naming it, and
-        /// has `grace_ticks` to stop and say it is free. The entry keeps
-        /// its owner: the process is not idle until then (I7).
+        /// The server has ended the run in `entry` without its
+        /// process's word: its deadline passed (`expire_past_deadline`),
+        /// or it was cut short (`take_cut_short`). Its process is told
+        /// so by the slot no longer naming it, and has `grace_ticks` to
+        /// settle its function and say so (`stop_answered`). The entry
+        /// keeps its owner: the process is not idle until then (I7).
         pub fn stop(self: *WorkerDispatch, entry: *Entry, tick: u32, grace_ticks: u32) void {
             assert(entry.state == .in_flight);
+            assert(entry.run_failure == .none or entry.run_failure == .queries_too_many);
+            assert(entry.result_len == 0);
             assert(entry.owner != 0);
             assert(grace_ticks > 0);
             assert(!entry.kill_asked);
+            assert(!entry.settled);
             withdraw(&self.region.?.slots[self.entry_index(entry)]);
             entry.state = .stopping;
             entry.stop_tick = tick;
@@ -508,6 +548,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             for (&self.entries) |*entry| {
                 if (entry.state != .stopping) continue;
                 if (entry.kill_asked) continue;
+                // Taken in the poll that saw it (`take_settled`).
+                assert(!entry.settled);
                 assert(entry.stop_grace_ticks > 0);
                 if (tick -% entry.stop_tick < entry.stop_grace_ticks) continue;
                 assert(!entry.kill_asked);
@@ -532,23 +574,29 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// answered (`in_flight`), or being stopped (`stopping`), or
         /// null. For the server to decide what becomes of it when that
         /// process has ended (`Workers.workers_of_ended_process`), which
-        /// frees it. A `completed` entry is not one: its answer came,
-        /// and is taken as any other.
+        /// frees it. None is `completed`, cut short or settled: those
+        /// are taken in the poll that made them, and a close is never
+        /// between that poll and its take.
         pub fn entry_of(self: *WorkerDispatch, owner: u64) ?*Entry {
             assert(owner != 0);
             for (&self.entries) |*entry| {
                 if (entry.owner != owner) continue;
-                if (entry.state == .in_flight or entry.state == .stopping) return entry;
+                if (entry.state == .in_flight or entry.state == .stopping) {
+                    if (entry.state == .in_flight) assert(entry.run_failure == .none);
+                    assert(!entry.settled);
+                    return entry;
+                }
             }
             return null;
         }
 
-        /// The process of an `in_flight` entry ended: no answer will
-        /// come, and nothing is left to stop. The slot is given back.
+        /// The process of an `in_flight` or `stopping` entry is gone:
+        /// no answer will come, and nothing is left to stop. The slot
+        /// is given back.
         pub fn end_lost(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state == .in_flight or entry.state == .stopping);
             withdraw(&self.region.?.slots[self.entry_index(entry)]);
-            self.release(entry);
+            self.free(entry);
         }
 
         /// Validate CRC and bounds on the response area. Returns the frame
@@ -626,7 +674,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // A worker has a fixed number of queries. One more and it
             // has failed: it is told so (a QUERY_RESULT with no row
             // set is a query that could not run), the database is not
-            // asked, and nothing it sends after this is looked at.
+            // asked, and nothing it sends after this is read as its
+            // run's. The server ends the run on its own word, as at a
+            // deadline (`take_cut_short`): the process is still in its
+            // function, which may catch the failed query and go on.
             assert(entry.queries <= constants.worker_queries_max);
             const over_limit = entry.queries == constants.worker_queries_max;
             if (over_limit) {
@@ -662,9 +713,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             if (over_limit) {
+                assert(entry.result_len == 0);
                 entry.run_failure = .queries_too_many;
-                entry.result_len = 0;
-                entry.state = .completed;
             } else {
                 entry.queries += 1;
             }
@@ -750,6 +800,33 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
+        /// The first `in_flight` entry the server cut short (a query
+        /// past its most: `run_failure`), or null. The caller ends the
+        /// run and stops it (`stop`), as at a deadline, which takes it
+        /// out of this search. Never `release`d from here: its process
+        /// has not said that its function settled.
+        pub fn take_cut_short(self: *WorkerDispatch) ?*Entry {
+            for (&self.entries) |*entry| {
+                if (entry.state != .in_flight) continue;
+                if (entry.run_failure == .none) continue;
+                assert(entry.run_failure == .queries_too_many);
+                return entry;
+            }
+            return null;
+        }
+
+        /// The first `stopping` entry whose process said its function
+        /// settled (`settled`), or null. The caller releases it.
+        pub fn take_settled(self: *WorkerDispatch) ?*Entry {
+            for (&self.entries) |*entry| {
+                if (entry.state != .stopping) continue;
+                if (!entry.settled) continue;
+                assert(!entry.kill_asked);
+                return entry;
+            }
+            return null;
+        }
+
         /// The first `in_flight` entry whose run is past its own
         /// timeout (its deadline), or null. The caller ends the run
         /// (`no_answer`) and stops it (`stop`), which takes it out of
@@ -758,6 +835,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         pub fn expire_past_deadline(self: *WorkerDispatch, current_tick: u32) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.state != .in_flight) continue;
+                // A run cut short is ended in the poll that cut it.
+                assert(entry.run_failure == .none);
                 // Pair: `dispatch` set it, in range.
                 assert(entry.timeout_ticks > 0);
                 if (current_tick -% entry.dispatched_tick < entry.timeout_ticks) continue;
@@ -766,8 +845,18 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
-        /// Release an entry back to free.
+        /// Release an entry whose process has spoken: its run's answer
+        /// was taken (`completed`), or the process said the stopped
+        /// run's function settled (`settled`). Either way the process
+        /// is in no function of this run, so the slot can be given to
+        /// another (I7, I8). An entry whose process is gone is given
+        /// back by `end_lost`; no other is freed.
         pub fn release(self: *WorkerDispatch, entry: *Entry) void {
+            assert(entry.state == .completed or (entry.state == .stopping and entry.settled));
+            self.free(entry);
+        }
+
+        fn free(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state != .free); // Negative space: releasing a free entry is a bug.
             assert(entry.dispatch_op > 0); // Pair: active entries always have a dispatch op.
             const idx = self.entry_index(entry);
@@ -796,6 +885,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     assert(entry.result_len == 0);
                     assert(entry.stop_grace_ticks == 0);
                     assert(!entry.kill_asked);
+                    assert(!entry.settled);
                     continue;
                 }
                 assert(entry.request_id > 0);
@@ -807,17 +897,30 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 // `stop_grace_ticks` is set exactly when stopping.
                 assert((entry.state == .stopping) == (entry.stop_grace_ticks > 0));
                 if (entry.kill_asked) assert(entry.state == .stopping);
-                if (entry.state != .completed) {
-                    assert(entry.result_len == 0);
-                    assert(entry.run_failure == .none);
+                if (entry.settled) {
+                    assert(entry.state == .stopping);
+                    assert(!entry.kill_asked);
                 }
-                if (entry.state == .completed) {
-                    if (entry.result_kind == .named) {
-                        assert(entry.result_operation != 0);
-                        assert(entry.result_len > 0);
-                    }
-                    if (entry.result_kind == .none) assert(entry.result_len == 0);
-                    if (entry.result_kind == .threw) assert(entry.run_failure == .threw);
+                switch (entry.state) {
+                    .free => unreachable,
+                    // Nothing of an answer is read into a run the server
+                    // ends on its own word (I8); its one reason to keep
+                    // is a query past the most.
+                    .in_flight, .stopping => {
+                        assert(entry.result_len == 0);
+                        assert(entry.result_kind == .none);
+                        assert(entry.run_failure == .none or
+                            entry.run_failure == .queries_too_many);
+                    },
+                    .completed => {
+                        assert(entry.run_failure != .queries_too_many);
+                        if (entry.result_kind == .named) {
+                            assert(entry.result_operation != 0);
+                            assert(entry.result_len > 0);
+                        }
+                        if (entry.result_kind == .none) assert(entry.result_len == 0);
+                        if (entry.result_kind == .threw) assert(entry.run_failure == .threw);
+                    },
                 }
                 for (self.entries[i + 1 ..]) |*other| {
                     if (other.state == .free) continue;
@@ -1017,19 +1120,66 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
     try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
     wd.invariants();
 
-    // The worker's RESULT comes after all: not read, and the process
-    // may still be in its run, so the entry waits.
-    simulate_named(&wd, 0, 1, 7, 1, "{}");
+    // A QUERY it wrote before it saw the stop: not answered, and the
+    // process may still be in its run, waiting for it: the entry waits.
+    const server_seq = wd.server_seqs[0];
+    simulate_query(&wd, 0, 1, 0, .query);
     wd.poll_completions(&DummyStorage{}, 3200);
     try testing.expectEqual(EntryState.stopping, wd.entries[0].state);
-    try testing.expectEqual(@as(u16, 0), wd.entries[0].result_len);
+    try testing.expectEqual(server_seq, wd.server_seqs[0]);
+    try testing.expect(wd.take_settled() == null);
+    // So does a RESULT of another run's.
+    simulate_named(&wd, 0, 2, 7, 1, "{}");
+    wd.poll_completions(&DummyStorage{}, 3200);
+    try testing.expect(wd.take_settled() == null);
 
-    // The process says it is free: the empty answer.
+    // The process says it has settled: the empty answer. Not free until
+    // the server takes it.
     simulate_stopped_answer(&wd, 0);
     wd.poll_completions(&DummyStorage{}, 3201);
+    try testing.expectEqual(EntryState.stopping, wd.entries[0].state);
+    try testing.expect(!wd.idle(test_owner));
+    wd.invariants();
+    const settled = wd.take_settled().?;
+    try testing.expect(settled == &wd.entries[0]);
+    try testing.expectEqual(@as(u16, 0), settled.result_len);
+    wd.release(settled);
     try testing.expectEqual(EntryState.free, wd.entries[0].state);
     try testing.expect(wd.idle(test_owner));
     try testing.expect(wd.stop_overdue(1_000_000) == null);
+    wd.invariants();
+}
+
+test "WorkerDispatch: a stopped run's RESULT says its process settled; nothing of it is read" {
+    // The process read the slot as its own, the server stopped the run,
+    // and the process wrote its RESULT: it is in no function, and will
+    // write nothing more. Its RESULT is not acted on (I8).
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    wd.dispatch(0, "racy", "", .{ .op = 23, .index = 0 }, test_owner, 0, test_timeout_ticks);
+    const stop_tick = test_timeout_ticks;
+    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
+    simulate_named(&wd, 0, 1, 7, 1, "{\"ok\":true}");
+    wd.poll_completions(&DummyStorage{}, stop_tick + 1);
+    try testing.expect(wd.take_completed() == null);
+    const settled = wd.take_settled().?;
+    try testing.expectEqual(@as(u16, 0), settled.result_len);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, settled.result_kind);
+    wd.invariants();
+    wd.release(settled);
+    try testing.expect(wd.idle(test_owner));
+
+    // Once its kill is asked, nothing it writes is looked at: its
+    // close frees the entry.
+    wd.dispatch(0, "stuck", "", .{ .op = 24, .index = 0 }, test_owner, 0, test_timeout_ticks);
+    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
+    try testing.expect(wd.stop_overdue(stop_tick + test_grace_ticks) != null);
+    simulate_stopped_answer(&wd, 0);
+    wd.poll_completions(&DummyStorage{}, stop_tick + test_grace_ticks + 1);
+    try testing.expect(wd.take_settled() == null);
+    wd.end_lost(wd.entry_of(test_owner).?);
+    try testing.expect(wd.idle(test_owner));
     wd.invariants();
 }
 
@@ -1196,30 +1346,45 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     }
 
     // One more. The database is not asked; the worker is told its
-    // query failed (no row set), and has failed.
+    // query failed (no row set), and the run is cut short: the server
+    // ends it, and the process, still in its function, is not idle.
     simulate_query(&wd, 0, request_id, constants.worker_queries_max, .query);
-    wd.poll_completions(&storage, 0);
+    wd.poll_completions(&storage, 40);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
-    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
-    try testing.expectEqual(
-        TestDispatch.Entry.RunFailure.queries_too_many,
-        wd.entries[0].run_failure,
-    );
-    try testing.expectEqual(@as(u16, 0), wd.entries[0].result_len);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
+    try testing.expect(wd.take_completed() == null);
+    try testing.expect(!wd.idle(test_owner));
+    const cut = wd.take_cut_short().?;
+    try testing.expect(cut == &wd.entries[0]);
+    try testing.expectEqual(TestDispatch.Entry.RunFailure.queries_too_many, cut.run_failure);
+    try testing.expectEqual(@as(u32, 40), cut.answered_tick);
+    try testing.expectEqual(@as(u16, 0), cut.result_len);
     try testing.expectEqual(@as(u32, 1 + 8 + 2), slot.header.request_len);
     try testing.expectEqual(
         @as(u16, constants.worker_queries_max),
         std.mem.readInt(u16, slot.request[9..11], .big),
     );
+    wd.invariants();
 
-    // Whatever it then returns is not its result.
+    // Whatever it writes before the stop is not read.
     simulate_named(&wd, 0, request_id, 7, 1, "{}");
-    wd.poll_completions(&storage, 0);
-    try testing.expectEqual(
-        TestDispatch.Entry.RunFailure.queries_too_many,
-        wd.entries[0].run_failure,
-    );
-    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, wd.entries[0].result_kind);
+    wd.poll_completions(&storage, 41);
+    try testing.expect(wd.take_completed() == null);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, cut.result_kind);
+
+    // Stopped as at a deadline: the slot no longer names it, and its
+    // RESULT (written when it last read the slot as its own) says it
+    // settled. Only then is the entry released.
+    wd.stop(cut, 42, test_grace_ticks);
+    try testing.expectEqual(@as(u64, 0), slot.header.owner);
+    try testing.expect(!wd.idle(test_owner));
+    wd.invariants();
+    wd.poll_completions(&storage, 43);
+    const settled = wd.take_settled().?;
+    try testing.expect(settled == cut);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, settled.result_kind);
+    wd.release(settled);
+    try testing.expect(wd.idle(test_owner));
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     wd.invariants();
 }

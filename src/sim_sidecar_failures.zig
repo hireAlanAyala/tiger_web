@@ -676,12 +676,15 @@ fn worker_run_fault(fault: RunFault) !void {
     try std.testing.expectEqual(constants.tick_ms, duration.tick_ms);
     if (fault == .deadline) {
         try std.testing.expectEqual(timeout_ticks, duration.ticks);
-        // Stopped: its process says it is free.
-        h.worker_stopped_answer(index);
     } else {
         try std.testing.expect(duration.ticks < timeout_ticks);
     }
+    // A run the server ended (its deadline, a query past the most) is
+    // stopped: its process says it is free.
+    if (fault == .deadline or fault == .queries_too_many) h.worker_stopped_answer(index);
     try std.testing.expect(h.worker_lifecycle_settles());
+    // A run that did not end cleanly leaves its process replaced.
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
 }
 
 test "failures: a worker's run that did not return is recorded once, under its own reference" {

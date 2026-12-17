@@ -1275,6 +1275,11 @@ test "worker: a worker that threw: its failure operation runs" {
         App.worker_failure(sidecar_harness.worker_operation),
         h.sidecar.submitted_handle_last.?.operation,
     );
+    // Its process is replaced before it runs again: killed, and another
+    // started, which the next run is given to.
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    try h.run_worker_lifecycle(.none);
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
 }
 
 // =====================================================================

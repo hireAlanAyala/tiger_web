@@ -814,7 +814,9 @@ fn tick(env: *Env) void {
 /// call into the server, by the pid each connection was accepted with:
 /// of the request process, for an answer that broke the protocol; or
 /// of the worker process, for a stopped run it did not say it was free
-/// of within the grace, which ends it (`worker_ensure` starts another).
+/// of within the grace, or after a run that did not end cleanly (it
+/// threw, or was stopped), which replaces it (`worker_ensure` starts
+/// another).
 /// True when the request process's was one.
 fn kills_take(env: *Env) bool {
     var killed = false;
@@ -1332,6 +1334,8 @@ fn worker_answer_maybe(env: *Env) void {
                 slot.header.response_crc = shm_layout.crc_frame(0, &slot.response);
                 @atomicStore(u32, &slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
                 env.server.poll();
+                // Settled, and replaced: its kill is asked at once.
+                _ = kills_take(env);
                 entry_released(entry, stopped);
                 env.stats.runs_stopped += 1;
             },

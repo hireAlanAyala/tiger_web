@@ -319,7 +319,8 @@ is up:
 3. If the function has not settled 5 seconds later, the server kills
    its process and another is started. Your worker is stopped either
    way: a worker that ignores the signal, or never returns, does not
-   keep its process.
+   keep its process. One that settles in time does not keep it
+   either: its process is replaced ("Worker processes", below).
 
 So `"no_answer"` means "no answer arrived in time", not "the work did
 not happen". A charge that was slow to answer may have gone through at
@@ -349,6 +350,13 @@ its process, without failing a request or another worker.
 process is a runtime of its own, with its memory: more processes run
 more workers at once and cost more memory.
 
+A run that does not end cleanly leaves its process: one that threw,
+gave an answer the server refuses, or was stopped (its time was up, or
+it asked a query too many). The server replaces that process with a
+fresh one before it runs another worker, so that a timer, a promise or
+module state the run left behind cannot reach into the next. A run that
+returns, naming an operation or none, keeps its process.
+
 When every worker process is busy:
 
 - **A dispatch waits.** It is kept until a process is free. Its
@@ -375,7 +383,9 @@ When every worker process is busy:
   fails the read: the promise rejects, and unless the worker catches
   it, the run ends `"threw"`. Use `db.queryAll` for several.
 - **At most 64 queries per run**, of at most 4,096 bytes each. The
-  65th fails the run.
+  65th is not run, and fails the run, `"threw"`: the run has ended,
+  and the worker is stopped as when its time is up (`ctx.signal` is
+  aborted; 5 seconds to settle, or its process is killed).
 
 They run one after another, as the worker awaits each, and **they are
 not one snapshot** of the database. Each sees what is committed when

@@ -1445,13 +1445,14 @@ fn run_loop(state: *RunState) void {
 }
 
 /// Kill the sidecar processes the server gave up on (a response
-/// timeout, a protocol violation, a worker process whose run passed its
-/// deadline and did not stop in the grace after it): it names them, by
+/// timeout, a protocol violation, a worker process whose run the server
+/// ended and that did not stop in the grace after it) or replaces (a
+/// worker process whose run did not end cleanly): it names them, by
 /// pid, and kills none itself (`Server.sidecar_kills`). Called after
 /// every call into the server, so that each kill follows its request in
-/// the same turn of the loop: the server sends no worker while one is
-/// not taken, and `tick` asserts all were taken. Who is killed, and why SIGKILL:
-/// `supervisor.kill_sidecar`.
+/// the same turn of the loop, while the pid still names that process
+/// (why that matters: `supervisor.kill_sidecar`); `tick` asserts all
+/// were taken. Who is killed, and why SIGKILL: `supervisor.kill_sidecar`.
 fn sidecar_kills_carry_out(state: *RunState) void {
     while (state.server.sidecar_kill_take()) |pid| {
         supervisor.kill_sidecar(if (state.supervisor) |*sup| sup else null, pid);

@@ -651,6 +651,8 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
     // id, given `{ worker, ended, data }` with the dispatched body,
     // and it commits entry 4. The run's own failure is in the failure
     // record, its text with it, and not in what the operation is given.
+    // A process whose run threw or was stopped is replaced: killed, and
+    // another started before it runs again. One that ended is gone.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -709,6 +711,11 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
             .process_closed => h.connect_workers(),
         }
         h.run_until(TestHarness.worker_lifecycle_settled);
+        const kills: usize = switch (ending) {
+            .threw => 1,
+            .deadline, .process_closed => 2,
+        };
+        try std.testing.expectEqual(kills, h.kills().len);
         h.prepare_next_request();
     }
 }
@@ -716,9 +723,12 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
 test "worker: a stopped run's late answer is not read; its process is free only when it says so" {
     // Past its deadline a run is over: its failure operation runs at
     // once, and its slot no longer names its process (I8). The process
-    // is not idle, and the slot not free, until it gives the empty
-    // answer; a process that does not within the grace is killed, and
-    // asked for once (I9).
+    // is not idle, and the slot not free, until it says it has settled
+    // the run's function: with the RESULT it wrote before it saw the
+    // stop, of which nothing is read, or with the empty answer. A QUERY
+    // says it may still be in the function. A process that does not
+    // settle within the grace is killed, asked for once (I9); one that
+    // does is replaced all the same, before it runs again.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -729,18 +739,18 @@ test "worker: a stopped run's late answer is not read; its process is free only 
     const index = h.worker_in_flight_index().?;
     const request_id = h.server.worker_dispatch.entries[index].request_id;
     const process = worker_process_of(&h, index);
+    const pid = worker_pid(&h, process);
     _ = try run_to_deadline(&h, index);
     h.run_until(submitted_settled);
     try expect_failure_operation_committed(&h, worker_operation, .no_answer, op_first);
-    const wal_op = h.wal.?.op;
-    const handled = h.sidecar.submitted_handle_calls;
 
-    // The worker answers after all: nothing of it is read.
-    h.worker_answer_call(index, request_id, answer_named);
+    // A QUERY it wrote is not answered, and it is waited on still.
+    const server_seq = h.server.worker_dispatch.server_seqs[index];
+    sidecar_harness.worker_query_write(&h, index, 0, "SELECT 1");
     for (0..50) |_| h.tick_all();
     try std.testing.expect(h.server.worker_dispatch.entries[index].state == .stopping);
-    try std.testing.expectEqual(handled, h.sidecar.submitted_handle_calls);
-    try std.testing.expectEqual(wal_op, h.wal.?.op);
+    try std.testing.expectEqual(server_seq, h.server.worker_dispatch.server_seqs[index]);
+    try std.testing.expect(!h.server.worker_dispatch.idle(process));
 
     // The next run goes to the other process, in another slot.
     h.prepare_next_request();
@@ -748,38 +758,62 @@ test "worker: a stopped run's late answer is not read; its process is free only 
     const index_next = h.worker_in_flight_index().?;
     try std.testing.expect(index_next != index);
     try std.testing.expect(worker_process_of(&h, index_next) != process);
+    h.worker_answer(.none);
+    h.run_until(submitted_settled);
+    const wal_op = h.wal.?.op;
+    const handled = h.sidecar.submitted_handle_calls;
 
-    // Past the grace its process is killed, once.
-    const pid = worker_pid(&h, process);
-    const killed = marks.check("of its run's deadline: it is killed");
+    // Within the grace the worker answers after all: its process has
+    // settled, and is replaced. Nothing of the answer is read.
     const stop_tick = h.server.worker_dispatch.entries[index].stop_tick;
-    tick_until(&h, stop_tick + constants.worker_stop_grace_ticks - 1);
-    try std.testing.expect(h.server.worker_dispatch.entries[index].state == .stopping);
+    try std.testing.expect(h.server.tick_count - stop_tick < constants.worker_stop_grace_ticks);
     try std.testing.expectEqual(@as(usize, 0), h.kills().len);
-    h.tick_all();
-    try killed.expect_hit();
+    const replaced = marks.check("it is replaced before it runs another");
+    h.worker_answer_call(index, request_id, answer_named);
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try replaced.expect_hit();
+    try std.testing.expectEqual(handled, h.sidecar.submitted_handle_calls);
+    try std.testing.expectEqual(wal_op, h.wal.?.op);
     try std.testing.expectEqual(@as(usize, 1), h.kills().len);
     try std.testing.expectEqual(pid, h.kills()[0]);
-    // Its close frees the slot, and nothing asks again.
-    h.worker_process_close(process);
-    try std.testing.expect(h.server.worker_dispatch.entries[index].state == .free);
-    for (0..50) |_| h.tick_all();
-    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
-    h.connect_workers();
-    h.worker_answer(.none);
-    h.run_until(TestHarness.worker_lifecycle_settled);
 
-    // A process that gives the empty answer within the grace is free
-    // at once, and is not killed.
+    // One that says nothing is killed past the grace, once.
+    h.prepare_next_request();
+    _ = try h.dispatch_worker();
+    const index_second = h.worker_in_flight_index().?;
+    const process_second = worker_process_of(&h, index_second);
+    const pid_second = worker_pid(&h, process_second);
+    _ = try run_to_deadline(&h, index_second);
+    h.run_until(submitted_settled);
+    const killed = marks.check("of its run's deadline: it is killed");
+    const stop_tick_second = h.server.worker_dispatch.entries[index_second].stop_tick;
+    tick_until(&h, stop_tick_second + constants.worker_stop_grace_ticks - 1);
+    try std.testing.expect(h.server.worker_dispatch.entries[index_second].state == .stopping);
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    h.tick_all();
+    try killed.expect_hit();
+    try std.testing.expectEqual(@as(usize, 2), h.kills().len);
+    try std.testing.expectEqual(pid_second, h.kills()[1]);
+    // Its close frees the slot, and nothing asks again.
+    h.worker_process_close(process_second);
+    try std.testing.expect(h.server.worker_dispatch.entries[index_second].state == .free);
+    for (0..50) |_| h.tick_all();
+    try std.testing.expectEqual(@as(usize, 2), h.kills().len);
+
+    // One that gives the empty answer within the grace is free at once,
+    // and replaced then, not at the grace.
     h.prepare_next_request();
     _ = try h.dispatch_worker();
     const index_third = h.worker_in_flight_index().?;
+    const pid_third = worker_pid(&h, worker_process_of(&h, index_third));
     _ = try run_to_deadline(&h, index_third);
     h.run_until(submitted_settled);
     h.worker_stopped_answer(index_third);
     h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(@as(usize, 3), h.kills().len);
+    try std.testing.expectEqual(pid_third, h.kills()[2]);
     for (0..constants.worker_stop_grace_ticks + 1) |_| h.tick_all();
-    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    try std.testing.expectEqual(@as(usize, 3), h.kills().len);
 }
 
 test "worker: a restart with a dispatch unfinished: not run again, its failure operation commits" {
@@ -1304,24 +1338,71 @@ fn submitted_has_the_turn(h: *TestHarness) bool {
 }
 
 test "worker: one that asks one query more than it has fails, as one that threw" {
+    // The query past the most is answered as one that could not run,
+    // and the run ends, failed (`worker_queries_too_many`). Its process
+    // is still in the run's function, which may catch that and go on,
+    // so the run is stopped as at a deadline: the slot no longer names
+    // the process, which is not idle until it says it has settled (and
+    // is then replaced), and is killed if it does not within the grace.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
 
+    try h.failures_record(8, false);
     h.connect_sidecar();
     h.connect_http();
-    const op_dispatched = (try h.dispatch_worker()) - 1;
 
-    for (0..constants.worker_queries_max) |query_id| {
-        try std.testing.expect(worker_query(&h, @intCast(query_id), "SELECT 1"));
-        try std.testing.expect(h.worker_in_flight());
+    for ([_]bool{ true, false }, 0..) |settles, kills_before| {
+        const op_dispatched = (try h.dispatch_worker()) - 1;
+        const index = h.worker_in_flight_index().?;
+        const process = worker_process_of(&h, index);
+        const pid = worker_pid(&h, process);
+        const handled_before = h.sidecar.submitted_handle_calls;
+
+        for (0..constants.worker_queries_max) |query_id| {
+            try std.testing.expect(worker_query(&h, @intCast(query_id), "SELECT 1"));
+            try std.testing.expect(h.worker_in_flight());
+        }
+        try std.testing.expectEqual(handled_before, h.sidecar.submitted_handle_calls);
+
+        // One more: not run, and the run has failed, and is stopped.
+        const failed = marks.check("worker failed: .");
+        try std.testing.expect(!worker_query(&h, constants.worker_queries_max, "SELECT 1"));
+        try failed.expect_hit();
+        const entry = &h.server.worker_dispatch.entries[index];
+        try std.testing.expect(entry.state == .stopping);
+        try std.testing.expectEqual(@as(u64, 0), h.worker_slot_owner(index));
+        h.run_until(submitted_settled);
+        try std.testing.expectEqual(handled_before + 1, h.sidecar.submitted_handle_calls);
+        try expect_failure_operation_committed(&h, worker_operation, .threw, op_dispatched);
+        const cause = @intFromEnum(failure_record.Cause.worker_queries_too_many);
+        try std.testing.expectEqual(cause, h.failure_newest().?.cause);
+
+        // Its process is in the function still: not idle, not killed.
+        for (0..50) |_| h.tick_all();
+        try std.testing.expect(entry.state == .stopping);
+        try std.testing.expect(!h.server.worker_dispatch.idle(process));
+        try std.testing.expectEqual(kills_before, h.kills().len);
+
+        if (settles) {
+            h.worker_stopped_answer(index);
+            try std.testing.expect(h.worker_lifecycle_settles());
+        } else {
+            const killed = marks.check("of its run's deadline: it is killed");
+            tick_until(&h, entry.stop_tick + constants.worker_stop_grace_ticks - 1);
+            try std.testing.expect(entry.state == .stopping);
+            try std.testing.expectEqual(kills_before, h.kills().len);
+            h.tick_all();
+            try killed.expect_hit();
+            h.worker_process_close(process);
+            try std.testing.expect(entry.state == .free);
+        }
+        // Either way its process is killed, once, and another started.
+        try std.testing.expectEqual(kills_before + 1, h.kills().len);
+        try std.testing.expectEqual(pid, h.kills()[kills_before]);
+        try std.testing.expectEqual(handled_before + 1, h.sidecar.submitted_handle_calls);
+        h.prepare_next_request();
     }
-    try std.testing.expectEqual(@as(u32, 0), h.sidecar.submitted_prefetch_calls);
-    // One more: not run, and the run has failed.
-    try std.testing.expect(!worker_query(&h, constants.worker_queries_max, "SELECT 1"));
-    try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
-    try expect_failure_operation_committed(&h, worker_operation, .threw, op_dispatched);
 }
 
 /// A named RESULT whose data is one byte over `worker_result_max`.
@@ -1423,6 +1504,8 @@ comptime {
 /// The request whose handler dispatches `operation`, up to its CALL
 /// being out. Returns the worker slot.
 fn dispatch_worker_operation(h: *TestHarness, operation: App.Operation) !u8 {
+    // Those killed since are started again (`TestHarness.worker_killed`).
+    h.connect_workers();
     h.sidecar.dispatch_worker_name = @tagName(operation);
     h.inject_post();
     const response = h.wait_response() orelse return error.TestUnexpectedResult;

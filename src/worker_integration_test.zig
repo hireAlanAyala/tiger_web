@@ -284,21 +284,28 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
     // The process is not idle until it says it is free.
     try testing.expect(!worker_dispatch.idle(test_owner));
 
-    // An answer that comes after the stop is not read, and does not
-    // free the slot: only the empty answer does.
+    // A frame of another run, written after the stop, is not read and
+    // frees nothing. This run's RESULT, written before its process saw
+    // the stop, says the process has settled: nothing of it is read,
+    // and the server releases the slot (`take_settled`). The empty
+    // answer would say the same.
     var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
     const payload_len = protocol.build_worker_result(&payload_buf, .none);
-    simulate_worker_result(
-        &worker_dispatch,
-        slot,
-        expired.request_id,
-        payload_buf[0..payload_len],
-    );
+    const payload = payload_buf[0..payload_len];
+    simulate_worker_result(&worker_dispatch, slot, expired.request_id +% 1, payload);
     worker_dispatch.poll_completions(&DummyStorage{}, 100 + timeout_ticks + 1);
     try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
-    try testing.expect(worker_dispatch.take_completed() == null);
-    simulate_worker_result(&worker_dispatch, slot, expired.request_id, "");
+    try testing.expect(!expired.settled);
+    try testing.expect(worker_dispatch.take_settled() == null);
+    simulate_worker_result(&worker_dispatch, slot, expired.request_id, payload);
     worker_dispatch.poll_completions(&DummyStorage{}, 100 + timeout_ticks + 2);
+    try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
+    try testing.expect(worker_dispatch.take_completed() == null);
+    try testing.expectEqual(@as(u16, 0), expired.result_len);
+    const settled = worker_dispatch.take_settled().?;
+    try testing.expect(settled == expired);
+    try testing.expect(!worker_dispatch.idle(test_owner));
+    worker_dispatch.release(settled);
     try testing.expect(worker_dispatch.idle(test_owner));
     try testing.expect(worker_dispatch.stop_overdue(100 + timeout_ticks + grace_ticks) == null);
 

@@ -4681,6 +4681,37 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             unreachable;
         }
 
+        /// The worker process `process` is given no other run: its
+        /// last did not end cleanly (it threw, its answer broke the
+        /// protocol, or the server ended it: a deadline, a query past
+        /// the most), and timers, promises or module state it left
+        /// behind could reach into the next. Its connection is ended
+        /// and its kill asked, as for one given up on
+        /// (`terminate_sidecar_connection`); whoever started it starts
+        /// a fresh one (the supervisor: `supervisor.zig`). One already
+        /// being given up on is going already. Called once its entry is
+        /// released, so it is idle: nothing of a run is lost with it.
+        pub fn worker_process_replace(server: *Server, process: u64) void {
+            assert(server.sidecar_bus_wired);
+            assert(process != 0);
+            assert(server.worker_dispatch.idle(process));
+            for (&server.sidecar_channels, 0..) |*channel, index| {
+                if (channel.process != process) continue;
+                // Pair: a close resets the channel, and comes between
+                // polls (`sidecar_on_close`), while the entry of this
+                // process was released in the poll that took it.
+                assert(channel.role == .worker);
+                if (channel.ready) {
+                    log.mark.info("sidecar: worker process 0x{x}: its run did not end " ++
+                        "cleanly: it is replaced before it runs another", .{process});
+                    server.terminate_sidecar_connection(@intCast(index));
+                }
+                assert(!channel.ready);
+                return;
+            }
+            unreachable;
+        }
+
         /// A sidecar process to kill, taken off the record; null when
         /// none is left. The caller kills it (main.zig): the server
         /// sends no worker until every kill is taken, and `tick`
