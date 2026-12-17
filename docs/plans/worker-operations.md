@@ -21,13 +21,21 @@ before the change. The worker as built: `docs/internal/lifecycles.md`
   route section and no visitor. One path for every operation, no
   second trace, no fallback. The cost is one more round trip on a road
   that runs once per worker run.
-- **Four log entry kinds, format version 3 kept.** `completion` (1, the
+- **Four log entry kinds, format version 4.** `completion` (1, the
   named operation committed), `dead_dispatch` (2, neither the named nor
   the failure operation committed), `run_named_none` (3), and
   `completion_failure` (4, the failure operation committed). 1 and 4
   are written in the transaction of the operation's writes; 2 and 3
   belong to none. The entry says which road it came by, as "What
-  stands in the way" below asks.
+  stands in the way" below asks. The design kept version 3; review
+  (S6) found that a server of version 3 skips kinds it does not know
+  and runs their workers again, so the version went to 4. A server of
+  version 3 refuses a log begun in 4. A log of version 3 is read (its
+  kinds are 0 to 2, and recovery reads 1 and 2 as in 4), and what is
+  appended to it is of version 4; a server of version 3 sets such
+  entries aside, so a downgrade after an upgrade is not supported. An
+  entry of a kind its version does not have refuses the start
+  (`EntryKindUnknown`); it used to be skipped with a warning.
 - **Worker processes.** Workers run in processes of their own, one run
   per process and no request handler in them, 4 by default
   (`--workers`, at most 16), 2 under `dev`, none for a project with no
