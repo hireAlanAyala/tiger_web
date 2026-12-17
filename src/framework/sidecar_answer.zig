@@ -690,6 +690,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     });
                     return error.Violation;
                 };
+                // The run time's half of a pair: the build refuses a
+                // dispatch whose target is no worker where it can read
+                // it (`worker_uses_check`, `annotation_body_checks.zig`);
+                // what it cannot read (a module outside the scanned
+                // directory, a name built at run time) is refused here,
+                // and fails its request as a case the build rules out
+                // would (`.failed`). Nothing of it is applied or logged.
                 if (pd.worker_operation(App.Operation, parsed.name) == null) {
                     log.mark.warn("ref={x:0>32}: " ++
                         "sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++

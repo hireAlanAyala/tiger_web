@@ -214,6 +214,17 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 // handle's were written by `worker.zig`, whose names
                 // are the worker operations.
                 const parsed = pd.parse_one_dispatch(dispatches, &dpos).?;
+                // A dispatch's target is a worker: the run time's half
+                // of a pair whose other half is the build's
+                // (`worker_uses_check`, `annotation_body_checks.zig`:
+                // `worker.<name>(` in a `[handle]` is the one way to
+                // dispatch). What the scanner cannot see (a module
+                // outside the scanned directory, a name built at run
+                // time) was refused with its request, `.failed` as a
+                // case the build rules out would be
+                // (`parse_dispatches_section_into_slot`), and never
+                // reaches the log or this index.
+                assert(pd.worker_operation(App.Operation, parsed.name) != null);
                 // The same identity recovery gives it: this entry's op
                 // and the dispatch's place in it.
                 const id: pd.DispatchId = .{ .op = wal_op, .index = @intCast(index) };
