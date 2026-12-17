@@ -606,6 +606,7 @@ const coverage_events_max = .{
     .sidecar_answer = 10_000, // 3.7 s.
     .mutation_turn = 10_000, // 2.6 s without kcov.
     .streams = 10_000,
+    .worker_lifecycle = 10_000, // Not measured.
 };
 
 fn devhub_coverage(shell: *Shell) !void {

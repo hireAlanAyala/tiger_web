@@ -997,7 +997,8 @@ fn commit_apply(env: *Env, entry: []const u8) void {
     const header = std.mem.bytesToValue(EntryHeader, entry[0..@sizeOf(EntryHeader)]);
     assert(header.entry_len == entry.len);
     // Nothing this fuzzer answers dispatches a worker: every entry is
-    // a request's commit.
+    // a request's commit. Workers' dispatches, runs and the entries that
+    // resolve them are `worker_lifecycle_fuzz.zig`'s.
     assert(header.entry_flags == .normal);
     assert(header.dispatch_count == 0);
     assert(header.completes_op == 0);
@@ -1830,7 +1831,8 @@ fn call_answer(env: *Env, slot_index: u8, server_seq: u32) void {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
         // Nothing this fuzzer answers dispatches a worker: no
-        // operation is ever submitted.
+        // operation is ever submitted (`worker_lifecycle_fuzz.zig`
+        // submits them).
         .submitted_prefetch => unreachable,
     }
 }

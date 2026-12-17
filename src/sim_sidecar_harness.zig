@@ -1489,6 +1489,16 @@ pub const TestHarness = struct {
     /// Present only for worker tests: dispatches are recorded in the
     /// WAL, so without one the server never queues a worker.
     wal: ?App.Wal,
+    /// Where the log is: the tests' one path, or a fuzzer's own, as
+    /// seeds of a fuzzer run side by side (`init_with`).
+    wal_path: [:0]const u8,
+    /// The seed every server of the harness starts from: the test
+    /// runner's, or a fuzzer's.
+    seed: u64,
+    /// Called after every tick, of the server alone or of everything:
+    /// a fuzzer's model checks the server between any two ticks,
+    /// those the harness's helpers run included. None in the tests.
+    tick_observer: ?*const fn (h: *TestHarness) void,
     /// The sidecar processes the server asked to kill, by pid, in the
     /// order it asked: taken after every call into the server, as
     /// main.zig takes them. The simulation has no processes to kill.
@@ -1512,7 +1522,7 @@ pub const TestHarness = struct {
         dispatch: pd.DispatchId,
     };
 
-    const wal_path = "/tmp/tiger_sim_sidecar_worker_test.wal";
+    const wal_path_test: [:0]const u8 = "/tmp/tiger_sim_sidecar_worker_test.wal";
     pub const http_listen_fd: SimIO.fd_t = 1;
     const sidecar_listen_fd: SimIO.fd_t = 2;
     const sidecar_slot: usize = 0;
@@ -1532,7 +1542,25 @@ pub const TestHarness = struct {
     }
 
     pub fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
-        h.allocator = std.testing.allocator;
+        try h.init_with(std.testing.allocator, .{
+            .wal = options.wal,
+            .wal_path = wal_path_test,
+            .seed = std.testing.random_seed,
+        });
+    }
+
+    /// `init_options` outside the test runner: a fuzzer gives its own
+    /// allocator, its own log path (a test's is shared by every test),
+    /// and its seed.
+    pub fn init_with(
+        h: *TestHarness,
+        allocator: std.mem.Allocator,
+        options: struct { wal: bool, wal_path: [:0]const u8, seed: u64 },
+    ) !void {
+        h.allocator = allocator;
+        h.wal_path = options.wal_path;
+        h.seed = options.seed;
+        h.tick_observer = null;
         h.storage = try Storage.init(":memory:");
         h.storage.script_execute(project_schema);
         h.post_count = 0;
@@ -1543,7 +1571,7 @@ pub const TestHarness = struct {
         h.worker_calls_count = 0;
         h.server_generation = 0;
         // A stale file from a crashed run would be recovered as state.
-        if (options.wal) std.posix.unlink(wal_path) catch {};
+        if (options.wal) std.posix.unlink(h.wal_path) catch {};
         try h.server_start(options.wal);
         assert(h.server.pending_index.len == 0);
     }
@@ -1552,8 +1580,10 @@ pub const TestHarness = struct {
     /// `wal` is set: whatever the log holds is recovered, as at any
     /// start.
     fn server_start(h: *TestHarness, wal: bool) !void {
-        var seed_prng = PRNG.from_seed_testing();
-        h.io = SimIO.init(seed_prng.int(u64));
+        var seed_prng = PRNG.from_seed(h.seed);
+        // In place: a SimIO is megabytes, too large for a fuzzer's stack
+        // to build by value (`SimIO.init_in_place`).
+        h.io.init_in_place(seed_prng.int(u64));
 
         h.time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
@@ -1562,7 +1592,8 @@ pub const TestHarness = struct {
         var pending_index = App.Wal.PendingIndex{};
         assert(h.wal == null);
         if (wal) {
-            h.wal = try App.Wal.open(wal_path, &pending_index, &h.storage, seed_prng.int(u128) | 1);
+            const lineage = seed_prng.int(u128) | 1;
+            h.wal = try App.Wal.open(h.wal_path, &pending_index, &h.storage, lineage);
         }
 
         h.server = try Server.init(
@@ -1627,7 +1658,7 @@ pub const TestHarness = struct {
         h.storage.deinit();
         if (h.failures != null) h.calls_as_text_check();
         if (h.failures_memory) |memory| h.allocator.free(memory);
-        if (wal) std.posix.unlink(wal_path) catch {};
+        if (wal) std.posix.unlink(h.wal_path) catch {};
     }
 
     /// Every CALL the record kept, written as text (`call_text.zig`):
@@ -2017,6 +2048,7 @@ pub const TestHarness = struct {
         h.kills_take();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
+        if (h.tick_observer) |observe| observe(h);
     }
 
     /// One tick of everything.
@@ -2028,6 +2060,7 @@ pub const TestHarness = struct {
         h.sidecar_b.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
+        if (h.tick_observer) |observe| observe(h);
     }
 
     /// Record the worker CALLs the server sent since the last look:
@@ -2267,9 +2300,9 @@ pub const TestHarness = struct {
     pub fn restart_after_death(h: *TestHarness) !void {
         assert(h.wal != null);
         assert(h.storage.test_died);
-        const size_at_death = (try std.fs.cwd().statFile(wal_path)).size;
+        const size_at_death = (try std.fs.cwd().statFile(h.wal_path)).size;
         h.server_stop();
-        try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(wal_path)).size);
+        try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(h.wal_path)).size);
         h.storage.test_died = false;
         try h.server_start(true);
     }
@@ -2293,7 +2326,7 @@ pub const TestHarness = struct {
         // A test's log holds a few dozen entries of at most `entry_max`
         // bytes; one that holds more than this has gone wrong.
         const log_size_max = 64 * wal_framework.entry_max;
-        const bytes = try std.fs.cwd().readFileAlloc(h.allocator, wal_path, log_size_max);
+        const bytes = try std.fs.cwd().readFileAlloc(h.allocator, h.wal_path, log_size_max);
         defer h.allocator.free(bytes);
 
         var header: EntryHeader = undefined;
