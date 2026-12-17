@@ -833,6 +833,15 @@ test "scaffolded project: its own operations are executed and recorded" {
     // A worker past its own timeout (2 s; its function takes 6): its
     // failure operation is told no answer came when the 2 seconds are
     // up, not 6.
+    //
+    // The 2 s count from when the run is given to a worker process, not
+    // from the POST: a run waits for a ready process first. The process
+    // that ran the failing run exits (a run that threw ends its process)
+    // and `dev` starts another; on a slow machine the first two may not
+    // both be ready yet either. So the clock starts once every process
+    // has said READY: the request process, the two worker processes and
+    // the one started after the failing run.
+    try dev.wait_until_log_count("[shm] READY sent", 1 + 2 + 1);
     const late_start_ms = std.time.milliTimestamp();
     const late = try dev.request(.POST, "/late", "{\"id\":\"" ++ item_id ++ "\"}");
     try late.expect_ok();
