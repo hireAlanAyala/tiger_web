@@ -60,8 +60,6 @@ const body_checks = @import("annotation_body_checks.zig");
 const CodeTokenIterator = body_checks.CodeTokenIterator;
 const PrefetchKey = body_checks.PrefetchKey;
 const declaration_async = body_checks.declaration_async;
-const function_body = body_checks.function_body;
-const function_header = body_checks.function_header;
 const handle_may_write = body_checks.handle_may_write;
 const is_identifier_char = body_checks.is_identifier_char;
 const nondeterminism_check = body_checks.nondeterminism_check;
@@ -1453,7 +1451,6 @@ const Walk = struct {
         };
         assert(function.line == line_number);
         assert(function.declaration.start == start);
-        if (function.body_kind == .block) function_read_before_assert(walk.content, function);
         try walk.register(.{ .function = function });
         walk.bound_end = function.declaration.end;
         walk.bound_index = walk.annotations.items.len - 1;
@@ -1523,17 +1520,6 @@ const Walk = struct {
         walk.pending = null;
     }
 };
-
-/// A bound block body is the bytes every check of a body read before
-/// there was one binding (`function_header`, `function_body`, which
-/// read from the function's line).
-fn function_read_before_assert(content: []const u8, function: annotation_binding.Function) void {
-    assert(function.body_kind == .block);
-    const header_read = function_header(content, function.line);
-    const header = std.mem.trimLeft(u8, header_read, &std.ascii.whitespace);
-    assert(std.mem.eql(u8, function.header.text(content), header));
-    assert(std.mem.eql(u8, function.body.text(content), function_body(content, function.line)));
-}
 
 // =====================================================================
 // Binding: the function under an annotation
@@ -3091,7 +3077,7 @@ pub const TwoTrips = enum {
 pub fn prefetch_plan(
     allocator: std.mem.Allocator,
     body_source: []const u8,
-    /// The body is an arrow's object literal (`arrow_returns_literal`).
+    /// The body is an arrow's object literal (`prefetch_reading`).
     literal_body: bool,
     quote: u8,
     line_comment: []const u8,

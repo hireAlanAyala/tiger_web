@@ -59,10 +59,9 @@ pub const Function = struct {
     /// From the declaration's first byte to where its body begins: its
     /// name, parameters and return type (an arrow's `=>` too).
     header: Span,
-    /// A block: past its `{`, through the `}` that closes it, the bytes
-    /// every check of a body read before there was one binding
-    /// (`annotation_body_checks.zig`, `function_body`). An expression:
-    /// from its first byte after the `=>` to the `;` that ends it.
+    /// A block: past its `{`, through the `}` that closes it. An
+    /// expression: from its first byte after the `=>` to the `;` that
+    /// ends it.
     body: Span,
     body_kind: BodyKind,
 };
@@ -427,9 +426,10 @@ const TypeEnd = enum { assignment, arrow };
 /// Past a type that begins after the `:` at `colon`: the `=` that gives
 /// the constant its value (`.assignment`), or the `=>` of the arrow
 /// whose return type it is (`.arrow`). Null when there is none before
-/// the declaration ends.
+/// the declaration ends. Its brackets and `<>` hold no end of it.
 fn type_end(content: []const u8, colon: usize, adapter: LanguageAdapter, end: TypeEnd) ?usize {
     assert(content[colon] == ':');
+    var angles: u32 = 0;
     var pos = colon + 1;
     while (pos < content.len) {
         if (text_skip(content, pos, adapter.comment_prefix)) |skipped| {
@@ -447,16 +447,21 @@ fn type_end(content: []const u8, colon: usize, adapter: LanguageAdapter, end: Ty
                 pos = skip_balanced(content, pos, char, closer(char)) orelse return null;
                 continue;
             },
+            '<' => angles += 1,
+            // A type has no `>=`: `Handler<X>= f` closes its arguments.
+            '>' => {
+                if (angles > 0) angles -= 1;
+            },
             '=' => {
                 const next: u8 = if (pos + 1 < content.len) content[pos + 1] else 0;
                 if (next == '>') {
-                    if (end == .arrow) return pos;
+                    if (end == .arrow and angles == 0) return pos;
                     pos += 2;
                     continue;
                 }
                 const operator = next == '=' or
-                    std.mem.indexOfScalar(u8, "!<>=", content[pos - 1]) != null;
-                if (end == .assignment and !operator) return pos;
+                    std.mem.indexOfScalar(u8, "!<=", content[pos - 1]) != null;
+                if (end == .assignment and angles == 0 and !operator) return pos;
             },
             else => {},
         }

@@ -193,6 +193,31 @@ test "declaration_parse: an expression body ends at its `;`, not at the function
     });
 }
 
+test "declaration_parse: a constant's type, braces and arguments and all, is skipped" {
+    // A brace in the type before the `(` was read as the body, before
+    // there was one binding.
+    try test_parsed_expect(ts_adapter, &.{
+        .{
+            .content = "export const h: Handler<{a: 1}> = (ctx) => {\n  return ctx;\n};\n",
+            .name = "h",
+            .header = "export const h: Handler<{a: 1}> = (ctx) => ",
+            .body = "\n  return ctx;\n}",
+        },
+        .{
+            .content = "export const h: Handler<{ a: 1 }>= async (ctx) => ctx.a;\n",
+            .name = "h",
+            .header = "export const h: Handler<{ a: 1 }>= async (ctx) => ",
+            .body = "ctx.a",
+        },
+        .{
+            .content = "export const h = (ctx): Promise<(x: X) => void> => {\n  return go;\n};\n",
+            .name = "h",
+            .header = "export const h = (ctx): Promise<(x: X) => void> => ",
+            .body = "\n  return go;\n}",
+        },
+    });
+}
+
 const TestRefused = struct { content: []const u8, refusal: Refusal };
 
 test "declaration_parse: what it refuses, one case at least for each refusal" {

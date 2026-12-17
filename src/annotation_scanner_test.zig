@@ -59,7 +59,6 @@ const prefetch_declared_max = body_checks.prefetch_declared_max;
 const PrefetchMode = body_checks.PrefetchMode;
 const PrefetchContractError = body_checks.PrefetchContractError;
 const prefetch_declared = body_checks.prefetch_declared;
-const function_header = body_checks.function_header;
 const has_name = scanner.has_name;
 const OperationEntry = scanner.OperationEntry;
 const OperationValue = scanner.OperationValue;
@@ -2996,9 +2995,8 @@ test "prefetch_declared: async, and every other way to wait, is refused" {
 
 test "prefetch_declared: an arrow's header ends at its `=>`" {
     // A prefetch that is an arrow whose body is an expression, not the
-    // object it returns. Its header was read on into the next function,
-    // an async worker; bound, it ends at the `=>`. That one is not this
-    // one either way.
+    // object it returns. Its header ends at the `=>`, not in the next
+    // function, an async worker.
     const content =
         \\// [prefetch] .charge
         \\export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => none;
@@ -3008,14 +3006,13 @@ test "prefetch_declared: an arrow's header ends at its `=>`" {
         \\  return {};
         \\}
     ;
-    const header = function_header(content, 1);
-    try std.testing.expect(std.mem.indexOf(u8, header, "async function charge") != null);
-    const declared = try prefetch_declared(header, test_body(content), "//");
-    try std.testing.expectEqual(@as(u8, 0), declared.count);
     const bound = test_function(content, 1);
+    const header = bound.header.text(content);
+    const declared = try prefetch_declared(header, bound.body.text(content), "//");
+    try std.testing.expectEqual(@as(u8, 0), declared.count);
     try std.testing.expectEqualStrings(
         "export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ",
-        bound.header.text(content),
+        header,
     );
     try std.testing.expectEqualStrings("none", bound.body.text(content));
 }
@@ -3097,9 +3094,8 @@ test "declaration_async: an async route, handle or render is refused" {
     // The word in a comment above the function is not the keyword.
     try std.testing.expect(!declaration_async("// not async\nexport function render(ctx) ", "//"));
 
-    // An arrow whose body is an expression: its header was read on into
-    // the next function, an async worker; bound, it ends at the `=>`.
-    // That one is not this one either way.
+    // An arrow whose body is an expression: its header ends at the
+    // `=>`, not in the next function, an async worker.
     const content =
         \\// [render] .charge
         \\export const render = (ctx: RenderContext) => "";
@@ -3109,9 +3105,6 @@ test "declaration_async: an async route, handle or render is refused" {
         \\  return {};
         \\}
     ;
-    const header = function_header(content, 1);
-    try std.testing.expect(std.mem.indexOf(u8, header, "async function charge") != null);
-    try std.testing.expect(!declaration_async(header, "//"));
     const bound = test_function(content, 1).header.text(content);
     try std.testing.expect(std.mem.indexOf(u8, bound, "async function charge") == null);
     try std.testing.expect(!declaration_async(bound, "//"));
@@ -3363,7 +3356,7 @@ test "nondeterminism: every handler of the example passes, its workers included"
     try std.testing.expectEqual(@as(u32, 3), workers_waiting);
 }
 
-test "function_header: from the annotation to the body, types and all" {
+test "function header: from the declaration to the body, types and all" {
     const content =
         \\// [route] .get_thing
         \\export function route(req: Req): Result | null { return {}; }
@@ -3373,8 +3366,8 @@ test "function_header: from the annotation to the body, types and all" {
         \\  return {};
         \\}
     ;
-    const header = function_header(content, 4);
-    try std.testing.expect(std.mem.indexOf(u8, header, "async function prefetch") != null);
+    const header = test_function(content, 4).header.text(content);
+    try std.testing.expect(std.mem.startsWith(u8, header, "export async function prefetch"));
     try std.testing.expect(std.mem.indexOf(u8, header, "Promise<{ a: number }>") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "route") == null);
     try std.testing.expect(std.mem.indexOf(u8, header, "return") == null);

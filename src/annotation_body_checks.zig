@@ -2,9 +2,7 @@
 //! as code (`annotation_scanner.zig` reads the annotations, and
 //! `annotation_binding.zig` the function each binds; this file reads
 //! that function's body and header): the token reader they share
-//! (`CodeTokenIterator`) and how the body and header were read before
-//! there was one binding (`function_body`, `function_header`, which the
-//! walk checks its spans against); a worker's `[handle]` against
+//! (`CodeTokenIterator`); a worker's `[handle]` against
 //! the outcomes (`worker_outcome_check`) and every use of `worker`
 //! (`worker_uses_check`); whether a `[handle]` may write
 //! (`handle_may_write`); what a sidecar handler may not be or call
@@ -548,73 +546,6 @@ fn line_of(content: []const u8, offset: usize) u32 {
     return @intCast(1 + std.mem.count(u8, content[0..offset], "\n"));
 }
 
-/// The body of the function whose annotation is on `start_line`
-/// (1-based): from past its `{` (`function_body_open`) to past the `}`
-/// that closes it (`skip_balanced`, which steps over strings and
-/// comments). Empty when there is no body; an unclosed body runs to
-/// the end of the file. Every phase's body is read through here.
-pub fn function_body(content: []const u8, start_line: u32) []const u8 {
-    assert(start_line > 0);
-    var pos: usize = 0;
-    var line: u32 = 1;
-    while (pos < content.len and line < start_line) : (pos += 1) {
-        if (content[pos] == '\n') line += 1;
-    }
-    const brace_start = function_body_open(content, pos) orelse return "";
-    assert(content[brace_start] == '{');
-    const body_end = skip_balanced(content, brace_start, '{', '}') orelse content.len;
-    assert(body_end > brace_start);
-    return content[brace_start + 1 .. body_end];
-}
-
-/// Where the body of the function that follows `start` opens: the
-/// position of its `{`.
-///
-/// Not the first brace. A signature has braces of its own (an object
-/// type among the parameters, a destructured parameter, an object as
-/// the return type), and so can a comment between the annotation and
-/// the function. So: past the comment lines, past the parameter list,
-/// and past each brace that opens a type, which is one that follows
-/// `:`, `<`, `,`, `|`, `&`, `(` or `[`.
-///
-/// One pass over text, for every handler language, so it has limits: a
-/// generic parameter list with a brace in it before the parameters, or
-/// a Zig return type written out as a struct, is read as the body, as
-/// every signature brace was before. What follows from a misread is
-/// mostly a build error that names the handler (a check finds nothing
-/// where it requires something). Not for a handle's statuses: read from
-/// the type, a handle returns only `ok`, and its render is not checked.
-fn function_body_open(content: []const u8, start: usize) ?usize {
-    assert(start <= content.len);
-    var pos = start;
-    while (pos < content.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
-        const line = std.mem.trim(u8, content[pos..line_end], " \t\r");
-        const skip = line.len == 0 or std.mem.startsWith(u8, line, "//") or line[0] == '#';
-        if (!skip) break;
-        pos = @min(line_end + 1, content.len);
-    }
-
-    const brace_first = std.mem.indexOfScalarPos(u8, content, pos, '{') orelse return null;
-    const paren = std.mem.indexOfScalarPos(u8, content, pos, '(') orelse return brace_first;
-    // No parameter list before the brace: not a function as we know
-    // one. The first brace, as before.
-    if (paren > brace_first) return brace_first;
-    pos = skip_balanced(content, paren, '(', ')') orelse return null;
-
-    while (std.mem.indexOfScalarPos(u8, content, pos, '{')) |brace| {
-        const before = std.mem.trimRight(u8, content[pos..brace], " \t\r\n");
-        // `=> ({`: an arrow whose body is the object it returns. The
-        // body is that literal.
-        if (arrow_returns_literal(content[start..brace])) return brace;
-        const opens_type = before.len > 0 and
-            std.mem.indexOfScalar(u8, ":<,|&([", before[before.len - 1]) != null;
-        if (!opens_type) return brace;
-        pos = skip_balanced(content, brace, '{', '}') orelse return null;
-    }
-    return null;
-}
-
 /// A header that ends `=> (`: the function is an arrow whose body is
 /// the object literal that follows.
 pub fn arrow_returns_literal(header: []const u8) bool {
@@ -740,10 +671,9 @@ pub fn skip_string_literal(body: []const u8, start: usize) usize {
 // =====================================================================
 
 /// Whether a function's declaration says it is `async` or returns a
-/// promise. `header` is `function_header`'s, read up to an arrow
-/// function's `=>`: an arrow whose body is an expression has no brace,
-/// and its header runs on into the code that follows. A prefetch is
-/// read the same way (`prefetch_declared`).
+/// promise. `header` is the bound function's (`annotation_binding.zig`),
+/// read up to an arrow's `=>`, where an arrow's header ends. A prefetch
+/// is read the same way (`prefetch_declared`).
 pub fn declaration_async(header: []const u8, line_comment: []const u8) bool {
     const declaration = header[0 .. std.mem.indexOf(u8, header, "=>") orelse header.len];
     if (body_uses_identifier(declaration, "async", line_comment)) return true;
@@ -1124,8 +1054,8 @@ pub fn prefetch_contract_message(err: PrefetchContractError) []const u8 {
 }
 
 /// The names a prefetch returns its queries under, or how it departs
-/// from what a prefetch may be. `header` is the source from the
-/// annotation to the body's opening brace.
+/// from what a prefetch may be. `header` and `body` are as
+/// `prefetch_reading` reads the bound function.
 pub fn prefetch_declared(
     header: []const u8,
     body: []const u8,
@@ -1300,17 +1230,4 @@ fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const
         }
     }
     return pos;
-}
-
-/// The source of a function from its annotation's line to the opening
-/// brace of its body: its name, parameters and return type.
-pub fn function_header(content: []const u8, start_line: u32) []const u8 {
-    var pos: usize = 0;
-    var line: u32 = 1;
-    while (pos < content.len and line < start_line) : (pos += 1) {
-        if (content[pos] == '\n') line += 1;
-    }
-    const brace = function_body_open(content, pos) orelse return content[pos..];
-    assert(brace >= pos);
-    return content[pos..brace];
 }
