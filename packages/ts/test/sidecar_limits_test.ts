@@ -93,7 +93,22 @@ function stampedAt(): number {
   return Date.now();
 }
 
-const phases: Record<string, any> = {
+/** A table as the generated module writes one: no prototype, frozen. */
+function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
+  return Object.freeze(Object.assign(Object.create(null), entries));
+}
+
+/** A request has all four phases. The ones a case does not reach: a
+ *  route that declines, a prefetch that declares nothing, a skipped
+ *  handle, an empty page. */
+const requestPhases = { route: () => null, prefetch: () => ({}), handle: null, render: () => "" };
+
+/** The operations whose completions these tests send: workers. */
+const workerOperations = ["time_completion", "outcome_switch", "outcome_body", "session_completion"];
+/** A cron is a prefetch and a handle. */
+const cronOperations = ["cron_sweep"];
+
+const handlers: Record<string, any> = {
   ctx_writes_over: {
     handle: (ctx: any) => {
       for (let i = 0; i <= writes_max; i++) ctx.write([insert, id, `item ${i}`]);
@@ -313,8 +328,14 @@ const phases: Record<string, any> = {
   render_empty: { handle: () => "ok", render: () => "" },
 };
 
+const phases = table<any>(Object.fromEntries(Object.entries(handlers).map(([name, entry]) => [
+  name,
+  workerOperations.includes(name) || cronOperations.includes(name)
+    ? entry : { ...requestPhases, ...entry },
+])));
+
 const OperationValues: Record<string, number> = {};
-Object.keys(phases).forEach((name, index) => { OperationValues[name] = index + 1; });
+Object.keys(handlers).forEach((name, index) => { OperationValues[name] = index + 1; });
 
 const registry: SidecarRegistry = {
   phases,
@@ -340,7 +361,7 @@ const registry: SidecarRegistry = {
     { method: "post", pattern: "/time", operation: "time_phases", query_params: [] },
     { method: "post", pattern: "/ids/:id", operation: "route_id", query_params: [] },
   ],
-  prefetchKeyMap: {
+  prefetchKeyMap: table({
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
     prefetch_sql_over: [{ key: "a", mode: "query" }],
     prefetch_params_over: [{ key: "a", mode: "query" }],
@@ -350,17 +371,19 @@ const registry: SidecarRegistry = {
       ({ key: `q${i}`, mode: "query" as const })),
     time_phases: [{ key: "clock", mode: "query" }],
     cron_sweep: [{ key: "due", mode: "queryAll" }],
-  },
+  }),
   // `route_body` and `route_id` take one trip when the server sends
   // their route: they have no queries for the server to run first. `time_phases`' one
   // query has one parameter, the operation's time.
-  prefetchParams: {
+  prefetchParams: table({
     route_body: [], route_id: [], time_phases: [{ params: [{ source: "now" }] }],
-  },
-  OperationValues,
+  }),
+  OperationValues: table(OperationValues),
   // A project's own body limit (`body_max` in .tigerweb), not the default.
   bodyMax: 5_000,
-  crons: { cron_sweep: 60_000 },
+  crons: table({ cron_sweep: 60_000 }),
+  workerFunctions: table(Object.fromEntries(workerOperations.map((name) =>
+    [name, { fn: async () => ({}), returns: "" }]))),
 };
 
 // --- The region, as the server makes it: one slot of frame_max each way.
@@ -1156,39 +1179,51 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   cronSession = null;
 }
 
-// A cron module that is not a prefetch and a handle, or that a route
-// names, is refused when the sidecar loads it.
+// A registry of the operations below alone, for the refusals at load.
+function loadRegistry(over: Partial<SidecarRegistry>): SidecarRegistry {
+  return {
+    phases: table({}), routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
+    OperationValues: table({ load_cron: 1, load_worker: 2, load_async: 3 }),
+    workerFunctions: table({}), crons: table({}), ...over,
+  };
+}
+
+/** What creating a sidecar over `registry` threw, or "". */
+function loadRefused(registry: SidecarRegistry): string {
+  try {
+    createSidecar(`${shmName}-never`, "", registry, 1n);
+  } catch (e: any) {
+    return String(e?.message ?? e);
+  }
+  return "";
+}
+
+// A cron whose phases are not exactly a prefetch and a handle, or that
+// a route names, is refused when the sidecar loads it.
 {
   const prefetch = () => ({});
   const handle = () => "ok";
+  const exactly = "and a cron has exactly prefetch, handle";
   const shapes: Array<[string, any, string]> = [
-    ["no handle", { prefetch }, "load_cron: a cron has a prefetch and a handle, and this one has no handle"],
-    ["no prefetch", { handle }, "load_cron: a cron has a prefetch and a handle, and this one has no prefetch"],
+    ["no handle", { prefetch }, `load_cron: its phases are prefetch, ${exactly}`],
+    ["no prefetch", { handle }, `load_cron: its phases are handle, ${exactly}`],
     ["a render", { prefetch, handle, render: () => "" },
-      "load_cron: a cron cannot have a render. A cron has no request and no page"],
+      `load_cron: its phases are prefetch, handle, render, ${exactly}`],
     ["a route", { prefetch, handle, route: () => null },
-      "load_cron: a cron cannot have a route. A cron has no request and no page"],
+      `load_cron: its phases are prefetch, handle, route, ${exactly}`],
+    ["a skipped handle", { prefetch, handle: null },
+      "load_cron: its handle is skipped, and only a request's handle may be"],
   ];
   for (const [name, mod, expected] of shapes) {
-    let refused = "";
-    try {
-      createSidecar(`${shmName}-never`, "", {
-        ...registry, phases: { load_cron: mod }, crons: { load_cron: 60_000 },
-      }, 1n);
-    } catch (e: any) {
-      refused = String(e?.message ?? e);
-    }
+    const refused = loadRefused(loadRegistry({
+      phases: table({ load_cron: mod }), crons: table({ load_cron: 60_000 }),
+    }));
     check(`a cron with ${name} is refused at load`, refused === expected, refused);
   }
-  let named = "";
-  try {
-    createSidecar(`${shmName}-never`, "", {
-      ...registry, phases: { load_cron: { prefetch, handle } }, crons: { load_cron: 60_000 },
-      routeTable: [{ method: "get", pattern: "/c", operation: "load_cron", query_params: [] }],
-    }, 1n);
-  } catch (e: any) {
-    named = String(e?.message ?? e);
-  }
+  const named = loadRefused(loadRegistry({
+    phases: table({ load_cron: { prefetch, handle } }), crons: table({ load_cron: 60_000 }),
+    routeTable: [{ method: "get", pattern: "/c", operation: "load_cron", query_params: [] }],
+  }));
   check("a cron a route names is refused at load",
     named === "load_cron: a route names it, and a cron has no request", named);
 }
@@ -1196,48 +1231,36 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 // A route that names a worker is refused when the sidecar loads it: no
 // request runs a worker's handle.
 {
-  let named = "";
-  try {
-    createSidecar(`${shmName}-never`, "", {
-      ...registry,
-      phases: { load_worker: { handle: () => "ok" } }, crons: {},
-      workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
-      routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
-    }, 1n);
-  } catch (e: any) {
-    named = String(e?.message ?? e);
-  }
+  const named = loadRefused(loadRegistry({
+    phases: table({ load_worker: { handle: () => "ok" } }),
+    workerFunctions: table({ load_worker: { fn: async () => ({}), returns: "" } }),
+    routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
+  }));
   check("a worker a route names is refused at load",
     named === "load_worker: a route names it, and a worker's handle runs only when its " +
       "worker has ended, never for a request", named);
 }
 
-// A worker module that has no handle, or has a route, a prefetch or a
-// render, is refused when the sidecar loads it: its completion is run
-// for no request and answers no browser.
+// A worker's operation whose phases are not exactly a handle is refused
+// when the sidecar loads it: its completion is run for no request and
+// answers no browser.
 {
   const handle = () => "ok";
-  const notRequest = "Its handle completes the worker, given its result, and no request runs it";
+  const exactly = "and a worker has exactly handle";
   const shapes: Array<[string, any, string]> = [
-    ["no handle", {},
-      "load_worker: a worker's handle commits what the worker returned, and this one has no handle"],
-    ["a render", { handle, render: () => "" },
-      "load_worker: a worker cannot have a render. Its completion has no browser to answer: " +
-        "pages update because its writes committed"],
-    ["a route", { handle, route: () => null }, `load_worker: a worker cannot have a route. ${notRequest}`],
+    ["no handle", {}, `load_worker: its phases are none, ${exactly}`],
+    ["a render", { handle, render: () => "" }, `load_worker: its phases are handle, render, ${exactly}`],
+    ["a route", { handle, route: () => null }, `load_worker: its phases are handle, route, ${exactly}`],
     ["a prefetch", { handle, prefetch: () => ({}) },
-      `load_worker: a worker cannot have a prefetch. ${notRequest}`],
+      `load_worker: its phases are handle, prefetch, ${exactly}`],
+    ["a skipped handle", { handle: null },
+      "load_worker: its handle is skipped, and only a request's handle may be"],
   ];
   for (const [name, mod, expected] of shapes) {
-    let refused = "";
-    try {
-      createSidecar(`${shmName}-never`, "", {
-        ...registry, phases: { load_worker: mod }, crons: {},
-        workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
-      }, 1n);
-    } catch (e: any) {
-      refused = String(e?.message ?? e);
-    }
+    const refused = loadRefused(loadRegistry({
+      phases: table({ load_worker: mod }),
+      workerFunctions: table({ load_worker: { fn: async () => ({}), returns: "" } }),
+    }));
     check(`a worker with ${name} is refused at load`, refused === expected, refused);
   }
 }
@@ -1245,14 +1268,9 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 // A function written `async` is refused when the sidecar loads it,
 // before it serves a request.
 for (const phase of ["route", "prefetch", "handle", "render"]) {
-  let refused = "";
-  try {
-    createSidecar(`${shmName}-never`, "", {
-      ...registry, phases: { load_async: { [phase]: async () => ({}) } },
-    }, 1n);
-  } catch (e: any) {
-    refused = String(e?.message ?? e);
-  }
+  const refused = loadRefused(loadRegistry({
+    phases: table({ load_async: { ...requestPhases, [phase]: async () => ({}) } }),
+  }));
   check(`an async ${phase} is refused at load`,
     refused.startsWith(`load_async: ${phase} must not be async.`), refused);
 }

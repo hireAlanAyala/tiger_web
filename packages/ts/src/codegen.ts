@@ -11,12 +11,23 @@
 // `export function save(` makes `save` the handle of save_item. Nothing
 // here looks a phase up by a fixed name, so two operations can share a
 // file and one operation's phases can be in several.
+//
+// The tables are exact: every operation of the sidecar's (a native
+// one is the server's, and is not here) has in the phases table
+// exactly the keys of its kind (`phasesRequired`), a skipped handle as
+// `handle: null`, and every table keyed by operation is an object with
+// no prototype (`table`), so a name that is no operation is undefined.
+// The sidecar checks the same when it loads them (`registryCheck`,
+// dispatch.ts). Every string the manifest gives is written as
+// JSON.stringify writes it.
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
-// The keys of the phases table, in the order it lists them: the ones
-// the sidecar reads it by.
-import { phaseNames, type PhaseName } from "./types.ts";
+import { dirname, relative, resolve, sep } from "node:path";
+// The keys of the phases table, in the order it lists them, and the
+// ones each kind of operation has: the ones the sidecar reads it by.
+import {
+  assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
+} from "./types.ts";
 
 export interface CodegenArgs {
   manifestPath: string;
@@ -34,6 +45,9 @@ export interface ManifestAnnotation {
   phase: ManifestPhase;
   operation: string;
   file: string;
+  /** Where the function runs: `sidecar` (this adapter's) or `native`
+   *  (Zig, compiled into the server). Only the sidecar's are generated. */
+  runtime: "sidecar" | "native";
   /** Whether a function is under the annotation: false for a `[cron]`,
    *  which annotates none, and for a `[handle]` the project skipped. */
   has_body: boolean;
@@ -70,13 +84,40 @@ function annotationName(phase: ManifestPhase): string {
 const functionNamePattern = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const operationPattern = /^[a-z_][a-z0-9_]*$/;
 
+/** Whether `file` is a path inside the project, as the generated module
+ *  can import it: relative, no `..`, and none of the characters that
+ *  would make its import specifier mean something else (a query, a
+ *  fragment, an escape, a quote, a control character). */
+function projectPathIs(file: unknown): boolean {
+  if (typeof file !== "string" || file.length === 0) return false;
+  if (file.startsWith("/") || /^[A-Za-z]:/.test(file)) return false;
+  if (/[\x00-\x1f\x7f\\"?#%]/.test(file)) return false;
+  return !file.split("/").includes("..");
+}
+
+/** An operation's name in the generated tables, which are objects:
+ *  `__proto__` in an object literal is no key. */
+function operationNameRefuse(source: string, operation: string): void {
+  if (operation === "__proto__") {
+    throw new Error(`${source}: an operation cannot be named \`__proto__\` in a ` +
+      "TypeScript project");
+  }
+}
+
 /** Refuse a manifest the generated module could not be built from: one
  *  from a scanner that names no functions, an annotation twice, an
- *  operation that is not a name. The scanner refuses all of these; this
- *  is the codegen's check of what it was given. */
-export function manifestAnnotationsCheck(annotations: ManifestAnnotation[]): void {
+ *  operation that is not a name, a file outside the project, an
+ *  operation whose phases are not its kind's. The scanner refuses all
+ *  of these; this is the codegen's check of what it was given. */
+export function manifestAnnotationsCheck(
+  annotations: unknown[],
+): asserts annotations is ManifestAnnotation[] {
   const seen = new Set<string>();
-  for (const ann of annotations) {
+  annotations.forEach((value, i) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error(`manifest.json: annotation ${i} is not an object`);
+    }
+    const ann = value as ManifestAnnotation;
     const where = `[${annotationName(ann.phase)}] .${ann.operation} in ${ann.file}`;
     if (!Object.hasOwn(manifestPhaseKeys, ann.phase)) {
       throw new Error(`manifest: ${where}: \`${ann.phase}\` is not a phase`);
@@ -85,13 +126,26 @@ export function manifestAnnotationsCheck(annotations: ManifestAnnotation[]): voi
       throw new Error(`manifest: ${where}: the operation is not a name of lower-case letters, ` +
         "digits and underscores");
     }
+    operationNameRefuse("manifest.json", ann.operation);
+    if (!projectPathIs(ann.file)) {
+      throw new Error(`manifest.json: annotation ${i}: its file \`${ann.file}\` is not a path ` +
+        "inside the project");
+    }
+    if (ann.runtime !== "sidecar" && ann.runtime !== "native") {
+      throw new Error(`manifest.json: annotation ${i}: its runtime \`${ann.runtime}\` is ` +
+        "neither sidecar nor native");
+    }
     if (typeof ann.has_body !== "boolean") {
       throw new Error(`manifest: ${where}: has_body is not true or false`);
     }
     if (ann.has_body) {
-      if (typeof ann.function !== "string" || !functionNamePattern.test(ann.function)) {
+      if (typeof ann.function !== "string") {
         throw new Error(`manifest: ${where} has a function and no name for it: ` +
           "the manifest is from an older tiger-web. Build again with this one");
+      }
+      if (!functionNamePattern.test(ann.function)) {
+        throw new Error(`manifest.json: annotation ${i}: \`${ann.function}\` is not a ` +
+          "function's name");
       }
     } else if (ann.function !== undefined) {
       throw new Error(`manifest: ${where} has no function, and names one, \`${ann.function}\``);
@@ -107,6 +161,64 @@ export function manifestAnnotationsCheck(annotations: ManifestAnnotation[]): voi
     const key = `${ann.phase} ${ann.operation}`;
     if (seen.has(key)) throw new Error(`manifest: ${where}: the annotation is there twice`);
     seen.add(key);
+  });
+  for (const operation of operationsOf(annotations as ManifestAnnotation[])) {
+    operationShapeCheck(operation);
+  }
+}
+
+/** One operation of the sidecar's, as its annotations make it: what it
+ *  is, and the annotation of each of its phases. */
+interface OperationShape {
+  name: string;
+  kind: OperationKind;
+  /** Both [cron] and [worker]: refused (`operationShapeCheck`). */
+  cronAndWorker: boolean;
+  phases: Partial<Record<PhaseName, ManifestAnnotation>>;
+}
+
+/** The sidecar's operations, by name: a native one is the server's. */
+function operationsOf(annotations: ManifestAnnotation[]): OperationShape[] {
+  const byName = new Map<string, OperationShape>();
+  for (const ann of annotations) {
+    if (ann.runtime !== "sidecar") continue;
+    let operation = byName.get(ann.operation);
+    if (operation === undefined) {
+      operation = { name: ann.operation, kind: "request", cronAndWorker: false, phases: {} };
+      byName.set(ann.operation, operation);
+    }
+    const key = manifestPhaseKeys[ann.phase];
+    if (key !== null) {
+      operation.phases[key] = ann;
+    } else if (ann.phase === "cron") {
+      operation.cronAndWorker ||= operation.kind === "worker";
+      operation.kind = "cron";
+    } else {
+      assert(ann.phase === "worker", "a phase with no key is a worker's or a cron's");
+      operation.cronAndWorker ||= operation.kind === "cron";
+      if (operation.kind !== "cron") operation.kind = "worker";
+    }
+  }
+  return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** The phases an operation has against the ones its kind has exactly:
+ *  the sidecar's own check at load (`registryCheck`, dispatch.ts), in
+ *  its words. */
+function operationShapeCheck(operation: OperationShape): void {
+  const { name, kind } = operation;
+  if (operation.cronAndWorker) throw new Error(`manifest.json: ${name}: it is a cron and a worker`);
+  const found = phaseNames.filter((phase) => operation.phases[phase] !== undefined);
+  const required = phasesRequired(kind);
+  if (found.join() !== required.join()) {
+    throw new Error(`manifest.json: ${name}: its phases are ${phaseList(found)}, and a ${kind} ` +
+      `has exactly ${phaseList(required)}`);
+  }
+  for (const phase of found) {
+    if (operation.phases[phase]!.has_body) continue;
+    if (kind === "request" && phase === "handle") continue;
+    throw new Error(`manifest.json: ${name}: its ${phase} is skipped, and only a request's ` +
+      "handle may be");
   }
 }
 
@@ -119,48 +231,73 @@ function bindingAlias(ann: ManifestAnnotation): string {
   return `${prefix}__${ann.operation}`;
 }
 
-/** One import per annotation that binds a function, in the manifest's
- *  order: `import { save as handle__save_item } from "<path>";`, the
- *  path of src/save_item.ts relative to the generated file. */
+/** One import per sidecar annotation that binds a function, in the
+ *  manifest's order: `import { save as handle__save_item } from
+ *  "<path>";`, the path of src/save_item.ts relative to the generated
+ *  file, written with `/` whatever the platform's separator. */
 function bindingImports(
   annotations: ManifestAnnotation[], projectDir: string, outputPath: string,
 ): string {
   const outputDir = dirname(resolve(outputPath));
+  const aliases = new Set<string>();
   let out = "";
   for (const ann of annotations) {
-    if (!ann.has_body) continue;
-    let path = relative(outputDir, resolve(projectDir, ann.file));
+    if (ann.runtime !== "sidecar" || !ann.has_body) continue;
+    let path = relative(outputDir, resolve(projectDir, ann.file)).split(sep).join("/");
     if (!path.startsWith(".")) path = "./" + path;
-    out += `import { ${ann.function} as ${bindingAlias(ann)} } from ${JSON.stringify(path)};\n`;
+    const alias = bindingAlias(ann);
+    assert(!aliases.has(alias), `the alias ${alias} is imported once`);
+    aliases.add(alias);
+    out += `import { ${ann.function} as ${alias} } from ${JSON.stringify(path)};\n`;
   }
+  const bound = annotations.filter((ann) => ann.runtime === "sidecar" && ann.has_body).length;
+  assert(aliases.size === bound, "one import for each sidecar annotation that binds a function");
   return out;
 }
 
-/** The phases table: every operation the manifest names, by name, with
- *  the functions its annotations bind, in the order of `phaseNames`. A
- *  skipped handle has no `handle` key. */
-function phasesTable(annotations: ManifestAnnotation[]): string {
-  const operations = [...new Set(annotations.map((ann) => ann.operation))].sort();
+/** The phases table: every operation of the sidecar's, by name, with
+ *  exactly the keys its kind has (`phasesRequired`), in that order,
+ *  each the function its annotation binds; a skipped handle is
+ *  `handle: null`. */
+function phasesTable(operations: OperationShape[]): string {
   let out = `
 export interface OperationPhases {
   route?: (req: any) => any | null;
   prefetch?: (msg: any, db: any) => any;
-  handle?: (ctx: any, db: any) => string;
+  /** A status, or a status and a session. null: the request's handle
+   *  is skipped. */
+  handle?: ((ctx: any, db: any) => unknown) | null;
   render?: (ctx: any, db?: any) => string;
 }
 
-export const phases: Record<string, OperationPhases> = {\n`;
+export const phases = table<OperationPhases>({\n`;
   for (const operation of operations) {
+    const keys: PhaseName[] = [];
     const bound: string[] = [];
-    for (const phase of phaseNames) {
-      const ann = annotations.find((candidate) => candidate.operation === operation &&
-        candidate.has_body && manifestPhaseKeys[candidate.phase] === phase);
-      if (ann !== undefined) bound.push(`${phase}: ${bindingAlias(ann)}`);
+    for (const phase of phasesRequired(operation.kind)) {
+      const ann = operation.phases[phase];
+      assert(ann !== undefined, `${operation.name} has its ${phase}`);
+      assert(ann.has_body || (operation.kind === "request" && phase === "handle"),
+        `${operation.name}: only a request's handle is skipped`);
+      keys.push(phase);
+      bound.push(`${phase}: ${ann.has_body ? bindingAlias(ann) : "null"}`);
     }
-    out += `  ${JSON.stringify(operation)}: { ${bound.join(", ")} },\n`;
+    assert(keys.join() === phasesRequired(operation.kind).join(),
+      `${operation.name}: its keys are its kind's`);
+    out += `  ${JSON.stringify(operation.name)}: { ${bound.join(", ")} },\n`;
   }
-  return out + "};\n";
+  return out + "});\n";
 }
+
+/** What every operation-keyed table is built with, in the generated
+ *  module: an object with no prototype, so that a name that is not an
+ *  operation (`constructor`) is undefined, frozen. */
+const tableFunction = `
+/** A table with no inherited keys: a name that is not in it is undefined. */
+function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
+  return Object.freeze(Object.assign(Object.create(null), entries));
+}
+`;
 
 export function runCodegen(args: CodegenArgs): void {
 
@@ -169,18 +306,22 @@ const projectDir = args.projectDir ?? process.cwd();
 
 // Read manifest. `body_max` is there only when the project sets it
 // (`body_max` in .tigerweb).
-const manifest: { body_max?: number; annotations: ManifestAnnotation[] } = JSON.parse(
+const manifest: { body_max?: number; annotations: unknown } = JSON.parse(
   readFileSync(manifestPath, "utf-8")
 );
 if (!Array.isArray(manifest.annotations)) {
   throw new Error(`manifest: ${manifestPath} has no annotations`);
 }
-manifestAnnotationsCheck(manifest.annotations);
+const annotations: unknown[] = manifest.annotations;
+manifestAnnotationsCheck(annotations);
+const operations = operationsOf(annotations);
+// The sidecar's annotations: a native one is the server's.
+const sidecarAnnotations = annotations.filter((ann) => ann.runtime === "sidecar");
 
 // Build route table from match directives.
 interface RouteEntry { operation: string; method: string; pattern: string; query_params: string[]; }
 const routeTable: RouteEntry[] = [];
-for (const ann of manifest.annotations) {
+for (const ann of sidecarAnnotations) {
   if (ann.phase === "translate" && ann.route_match) {
     routeTable.push({
       operation: ann.operation,
@@ -210,7 +351,9 @@ routeTable.sort((a, b) => {
   return a.operation < b.operation ? -1 : 1;
 });
 
-// Generate output.
+// Generate output. Every string the manifest gives is written as
+// JSON.stringify writes it: a quote or a backslash in a pattern is the
+// pattern's, not the generated module's.
 let out = `// Auto-generated by the TypeScript adapter — do not edit.
 //
 // The functions the annotations bind, the phases table, and the route
@@ -218,8 +361,9 @@ let out = `// Auto-generated by the TypeScript adapter — do not edit.
 // annotation scanner's manifest.json.
 
 `;
-out += bindingImports(manifest.annotations, projectDir, outputPath);
-out += phasesTable(manifest.annotations);
+out += bindingImports(sidecarAnnotations, projectDir, outputPath);
+out += tableFunction;
+out += phasesTable(operations);
 out += `
 export interface RouteTableEntry {
   operation: string;
@@ -230,10 +374,7 @@ export interface RouteTableEntry {
 
 export const routeTable: RouteTableEntry[] = [\n`;
 for (const r of routeTable) {
-  const qp = r.query_params.length > 0
-    ? `[${r.query_params.map((q: string) => `'${q}'`).join(', ')}]`
-    : `[]`;
-  out += `  { operation: '${r.operation}', method: '${r.method}', pattern: '${r.pattern}', query_params: ${qp} },\n`;
+  out += `  ${JSON.stringify(r)},\n`;
 }
 out += `];\n`;
 
@@ -256,7 +397,7 @@ export const bodyMax = ${manifest.body_max};
 // of a request by this list.
 interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }
 const prefetchKeyMapData: Record<string, PrefetchKeyInfo[]> = {};
-for (const ann of manifest.annotations) {
+for (const ann of sidecarAnnotations) {
   if (ann.phase === "prefetch" && ann.keys) prefetchKeyMapData[ann.operation] = ann.keys;
 }
 
@@ -264,7 +405,7 @@ for (const ann of manifest.annotations) {
 // extracted them. The sidecar checks the server's parameters against
 // them (route_request.ts: prefetchParamsMatch).
 const prefetchParamsData: Record<string, Array<{ params: unknown[] }>> = {};
-for (const ann of manifest.annotations) {
+for (const ann of sidecarAnnotations) {
   if (ann.phase === "prefetch" && ann.queries) prefetchParamsData[ann.operation] = ann.queries;
 }
 
@@ -279,48 +420,50 @@ if (opsRegistryPath) {
     try { opsJson = JSON.parse(readFileSync(resolve(dirname(resolve(outputPath)), "operations.json"), "utf-8")); } catch { /* no ops registry */ }
   }
 }
+// JSON.parse makes `__proto__` a key of its own; the object literal
+// written below would not.
+for (const name of Object.keys(opsJson)) operationNameRefuse("operations.json", name);
 
 // Generate Operation type union from operations.json — gives IDE type
 // checking for new operations without editing a type by hand.
 const opNames = Object.keys(opsJson).filter(k => k !== "root");
 const opType = opNames.length > 0
-  ? opNames.map(n => `"${n}"`).join(" | ")
+  ? opNames.map(n => JSON.stringify(n)).join(" | ")
   : "string";
 
 out += `
 export interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }
-export const prefetchKeyMap: Record<string, PrefetchKeyInfo[]> = ${JSON.stringify(prefetchKeyMapData)};
-export const prefetchParams: Record<string, Array<{ params: any[] }>> = ${JSON.stringify(prefetchParamsData)};
+export const prefetchKeyMap = table<PrefetchKeyInfo[]>(${JSON.stringify(prefetchKeyMapData)});
+export const prefetchParams = table<Array<{ params: any[] }>>(${JSON.stringify(prefetchParamsData)});
 
 // Generated from operations.json — always includes new operations.
-export const OperationValues: Record<string, number> = ${JSON.stringify(opsJson)};
+export const OperationValues = table<number>(${JSON.stringify(opsJson)});
 export type Operation = ${opType};
 `;
 
-// Worker functions — one entry per [worker] annotation.
-const workerAnnotations = manifest.annotations.filter(a => a.phase === "worker");
-if (workerAnnotations.length > 0) {
-  out += `
+// Worker functions — one entry per [worker] annotation, the table
+// written whether or not there is one.
+out += `
 export interface WorkerFunction {
   fn: (...args: any[]) => Promise<any>;
   returns: string;
 }
 
-export const workerFunctions: Record<string, WorkerFunction> = {\n`;
-  for (const ann of workerAnnotations) {
-    out += `  ${JSON.stringify(ann.operation)}: { fn: ${bindingAlias(ann)}, ` +
-      `returns: '${ann.returns || ''}' },\n`;
-  }
-  out += `};\n`;
+export const workerFunctions = table<WorkerFunction>({\n`;
+for (const ann of sidecarAnnotations) {
+  if (ann.phase !== "worker") continue;
+  out += `  ${JSON.stringify(ann.operation)}: { fn: ${bindingAlias(ann)}, ` +
+    `returns: ${JSON.stringify(String(ann.returns ?? ""))} },\n`;
 }
+out += `});\n`;
 
 // The crons, by operation, with each one's interval in milliseconds.
 // The server keeps the schedule; the sidecar needs to know only which
 // operations are crons: it runs no `render` for one, and refuses at
-// load a cron module that has a `route` or `render`, or lacks a
-// `prefetch` or `handle` (sidecar.ts).
+// load one whose phases are not a prefetch and a handle (dispatch.ts,
+// `registryCheck`).
 const cronsData: Record<string, number> = {};
-for (const ann of manifest.annotations) {
+for (const ann of sidecarAnnotations) {
   if (ann.phase !== "cron") continue;
   if (!Number.isInteger(ann.every_ms)) {
     throw new Error(`manifest: cron ${ann.operation} has no every_ms`);
@@ -329,7 +472,7 @@ for (const ann of manifest.annotations) {
 }
 out += `
 /** The crons, by operation: each one's interval in milliseconds. */
-export const crons: Record<string, number> = ${JSON.stringify(cronsData)};
+export const crons = table<number>(${JSON.stringify(cronsData)});
 `;
 
 writeFileSync(outputPath, out);
@@ -339,7 +482,7 @@ console.log(`Generated: ${outputPath}`);
 if (opsOutputPath && Object.keys(opsJson).length > 0) {
   const opNames = Object.keys(opsJson).filter(k => k !== "root");
   const opUnion = opNames.length > 0
-    ? opNames.map(n => `"${n}"`).join(" | ")
+    ? opNames.map(n => JSON.stringify(n)).join(" | ")
     : "string";
   const opsOut =
     `// Generated from operations.json — do not edit.\n` +

@@ -113,14 +113,21 @@ import { prefetch as prefetch__verify_login_code } from "../handlers/verify_logi
 import { handle as handle__verify_login_code } from "../handlers/verify_login_code.ts";
 import { render as render__verify_login_code } from "../handlers/verify_login_code.ts";
 
+/** A table with no inherited keys: a name that is not in it is undefined. */
+function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
+  return Object.freeze(Object.assign(Object.create(null), entries));
+}
+
 export interface OperationPhases {
   route?: (req: any) => any | null;
   prefetch?: (msg: any, db: any) => any;
-  handle?: (ctx: any, db: any) => string;
+  /** A status, or a status and a session. null: the request's handle
+   *  is skipped. */
+  handle?: ((ctx: any, db: any) => unknown) | null;
   render?: (ctx: any, db?: any) => string;
 }
 
-export const phases: Record<string, OperationPhases> = {
+export const phases = table<OperationPhases>({
   "add_collection_member": { route: route__add_collection_member, prefetch: prefetch__add_collection_member, handle: handle__add_collection_member, render: render__add_collection_member },
   "cancel_order": { route: route__cancel_order, prefetch: prefetch__cancel_order, handle: handle__cancel_order, render: render__cancel_order },
   "charge_payment": { handle: handle__charge_payment },
@@ -150,7 +157,7 @@ export const phases: Record<string, OperationPhases> = {
   "transfer_inventory": { route: route__transfer_inventory, prefetch: prefetch__transfer_inventory, handle: handle__transfer_inventory, render: render__transfer_inventory },
   "update_product": { route: route__update_product, prefetch: prefetch__update_product, handle: handle__update_product, render: render__update_product },
   "verify_login_code": { route: route__verify_login_code, prefetch: prefetch__verify_login_code, handle: handle__verify_login_code, render: render__verify_login_code },
-};
+});
 
 export interface RouteTableEntry {
   operation: string;
@@ -160,39 +167,39 @@ export interface RouteTableEntry {
 }
 
 export const routeTable: RouteTableEntry[] = [
-  { operation: 'remove_collection_member', method: 'delete', pattern: '/collections/:id/members/:sub_id', query_params: [] },
-  { operation: 'delete_collection', method: 'delete', pattern: '/collections/:id', query_params: [] },
-  { operation: 'delete_product', method: 'delete', pattern: '/products/:id', query_params: [] },
-  { operation: 'get_product_inventory', method: 'get', pattern: '/products/:id/inventory', query_params: [] },
-  { operation: 'get_collection', method: 'get', pattern: '/collections/:id', query_params: [] },
-  { operation: 'get_order', method: 'get', pattern: '/orders/:id', query_params: [] },
-  { operation: 'get_product', method: 'get', pattern: '/products/:id', query_params: [] },
-  { operation: 'list_collections', method: 'get', pattern: '/collections', query_params: [] },
-  { operation: 'list_orders', method: 'get', pattern: '/orders', query_params: [] },
-  { operation: 'list_products', method: 'get', pattern: '/products', query_params: ['q'] },
-  { operation: 'page_load_login', method: 'get', pattern: '/login', query_params: [] },
-  { operation: 'search_products', method: 'get', pattern: '/products', query_params: ['q'] },
-  { operation: 'page_load_dashboard', method: 'get', pattern: '/', query_params: [] },
-  { operation: 'transfer_inventory', method: 'post', pattern: '/products/:id/transfer-inventory/:sub_id', query_params: [] },
-  { operation: 'add_collection_member', method: 'post', pattern: '/collections/:id/members', query_params: [] },
-  { operation: 'cancel_order', method: 'post', pattern: '/orders/:id/cancel', query_params: [] },
-  { operation: 'complete_order', method: 'post', pattern: '/orders/:id/complete', query_params: [] },
-  { operation: 'logout_everywhere', method: 'post', pattern: '/logout/everywhere', query_params: [] },
-  { operation: 'request_login_code', method: 'post', pattern: '/login/request', query_params: [] },
-  { operation: 'verify_login_code', method: 'post', pattern: '/login/verify', query_params: [] },
-  { operation: 'create_collection', method: 'post', pattern: '/collections', query_params: [] },
-  { operation: 'create_order', method: 'post', pattern: '/orders', query_params: [] },
-  { operation: 'create_product', method: 'post', pattern: '/products', query_params: [] },
-  { operation: 'logout', method: 'post', pattern: '/logout', query_params: [] },
-  { operation: 'update_product', method: 'put', pattern: '/products/:id', query_params: [] },
+  {"operation":"remove_collection_member","method":"delete","pattern":"/collections/:id/members/:sub_id","query_params":[]},
+  {"operation":"delete_collection","method":"delete","pattern":"/collections/:id","query_params":[]},
+  {"operation":"delete_product","method":"delete","pattern":"/products/:id","query_params":[]},
+  {"operation":"get_product_inventory","method":"get","pattern":"/products/:id/inventory","query_params":[]},
+  {"operation":"get_collection","method":"get","pattern":"/collections/:id","query_params":[]},
+  {"operation":"get_order","method":"get","pattern":"/orders/:id","query_params":[]},
+  {"operation":"get_product","method":"get","pattern":"/products/:id","query_params":[]},
+  {"operation":"list_collections","method":"get","pattern":"/collections","query_params":[]},
+  {"operation":"list_orders","method":"get","pattern":"/orders","query_params":[]},
+  {"operation":"list_products","method":"get","pattern":"/products","query_params":["q"]},
+  {"operation":"page_load_login","method":"get","pattern":"/login","query_params":[]},
+  {"operation":"search_products","method":"get","pattern":"/products","query_params":["q"]},
+  {"operation":"page_load_dashboard","method":"get","pattern":"/","query_params":[]},
+  {"operation":"transfer_inventory","method":"post","pattern":"/products/:id/transfer-inventory/:sub_id","query_params":[]},
+  {"operation":"add_collection_member","method":"post","pattern":"/collections/:id/members","query_params":[]},
+  {"operation":"cancel_order","method":"post","pattern":"/orders/:id/cancel","query_params":[]},
+  {"operation":"complete_order","method":"post","pattern":"/orders/:id/complete","query_params":[]},
+  {"operation":"logout_everywhere","method":"post","pattern":"/logout/everywhere","query_params":[]},
+  {"operation":"request_login_code","method":"post","pattern":"/login/request","query_params":[]},
+  {"operation":"verify_login_code","method":"post","pattern":"/login/verify","query_params":[]},
+  {"operation":"create_collection","method":"post","pattern":"/collections","query_params":[]},
+  {"operation":"create_order","method":"post","pattern":"/orders","query_params":[]},
+  {"operation":"create_product","method":"post","pattern":"/products","query_params":[]},
+  {"operation":"logout","method":"post","pattern":"/logout","query_params":[]},
+  {"operation":"update_product","method":"put","pattern":"/products/:id","query_params":[]},
 ];
 
 export interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }
-export const prefetchKeyMap: Record<string, PrefetchKeyInfo[]> = {"add_collection_member":[{"key":"collection","mode":"query"}],"cancel_order":[{"key":"order","mode":"query"}],"complete_order":[{"key":"order","mode":"query"}],"create_collection":[{"key":"existing","mode":"query"}],"create_order":[{"key":"products","mode":"queryAll"}],"create_product":[{"key":"existing","mode":"query"}],"delete_collection":[{"key":"collection","mode":"query"}],"delete_product":[{"key":"product","mode":"query"}],"get_collection":[{"key":"collection","mode":"query"}],"get_order":[{"key":"order","mode":"query"}],"get_product":[{"key":"product","mode":"query"}],"get_product_inventory":[{"key":"product","mode":"query"}],"list_collections":[{"key":"collections","mode":"queryAll"}],"list_orders":[{"key":"orders","mode":"queryAll"}],"list_products":[{"key":"products","mode":"queryAll"}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"key":"products","mode":"queryAll"},{"key":"collections","mode":"queryAll"},{"key":"orders","mode":"queryAll"}],"page_load_login":[{"key":"account","mode":"query"}],"purge_login_codes":[{"key":"expired","mode":"queryAll"}],"remove_collection_member":[{"key":"collection","mode":"query"}],"request_login_code":[],"search_products":[{"key":"results","mode":"queryAll"}],"transfer_inventory":[{"key":"source","mode":"query"},{"key":"target","mode":"query"}],"update_product":[{"key":"product","mode":"query"}],"verify_login_code":[{"key":"login_code","mode":"query"},{"key":"user","mode":"query"}]};
-export const prefetchParams: Record<string, Array<{ params: any[] }>> = {"add_collection_member":[{"params":[{"source":"id"}]}],"cancel_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"complete_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"create_collection":[{"params":[{"source":"id"}]}],"create_product":[{"params":[{"source":"id"}]}],"delete_collection":[{"params":[{"source":"id"}]}],"delete_product":[{"params":[{"source":"id"}]}],"get_collection":[{"params":[{"source":"id"}]}],"get_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"get_product":[{"params":[{"source":"id"}]}],"get_product_inventory":[{"params":[{"source":"id"}]}],"list_collections":[{"params":[{"source":"literal_int","value":50}]}],"list_orders":[{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"list_products":[{"params":[{"source":"literal_int","value":50}]}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"page_load_login":[{"params":[{"source":"user"}]}],"purge_login_codes":[{"params":[{"source":"now"}]}],"remove_collection_member":[{"params":[{"source":"id"}]}],"request_login_code":[],"transfer_inventory":[{"params":[{"source":"id"}]},{"params":[{"source":"body_field","field":"target_id"}]}],"update_product":[{"params":[{"source":"id"}]}],"verify_login_code":[{"params":[{"source":"body_field","field":"email"}]},{"params":[{"source":"body_field","field":"email"}]}]};
+export const prefetchKeyMap = table<PrefetchKeyInfo[]>({"add_collection_member":[{"key":"collection","mode":"query"}],"cancel_order":[{"key":"order","mode":"query"}],"complete_order":[{"key":"order","mode":"query"}],"create_collection":[{"key":"existing","mode":"query"}],"create_order":[{"key":"products","mode":"queryAll"}],"create_product":[{"key":"existing","mode":"query"}],"delete_collection":[{"key":"collection","mode":"query"}],"delete_product":[{"key":"product","mode":"query"}],"get_collection":[{"key":"collection","mode":"query"}],"get_order":[{"key":"order","mode":"query"}],"get_product":[{"key":"product","mode":"query"}],"get_product_inventory":[{"key":"product","mode":"query"}],"list_collections":[{"key":"collections","mode":"queryAll"}],"list_orders":[{"key":"orders","mode":"queryAll"}],"list_products":[{"key":"products","mode":"queryAll"}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"key":"products","mode":"queryAll"},{"key":"collections","mode":"queryAll"},{"key":"orders","mode":"queryAll"}],"page_load_login":[{"key":"account","mode":"query"}],"purge_login_codes":[{"key":"expired","mode":"queryAll"}],"remove_collection_member":[{"key":"collection","mode":"query"}],"request_login_code":[],"search_products":[{"key":"results","mode":"queryAll"}],"transfer_inventory":[{"key":"source","mode":"query"},{"key":"target","mode":"query"}],"update_product":[{"key":"product","mode":"query"}],"verify_login_code":[{"key":"login_code","mode":"query"},{"key":"user","mode":"query"}]});
+export const prefetchParams = table<Array<{ params: any[] }>>({"add_collection_member":[{"params":[{"source":"id"}]}],"cancel_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"complete_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"create_collection":[{"params":[{"source":"id"}]}],"create_product":[{"params":[{"source":"id"}]}],"delete_collection":[{"params":[{"source":"id"}]}],"delete_product":[{"params":[{"source":"id"}]}],"get_collection":[{"params":[{"source":"id"}]}],"get_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"get_product":[{"params":[{"source":"id"}]}],"get_product_inventory":[{"params":[{"source":"id"}]}],"list_collections":[{"params":[{"source":"literal_int","value":50}]}],"list_orders":[{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"list_products":[{"params":[{"source":"literal_int","value":50}]}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"page_load_login":[{"params":[{"source":"user"}]}],"purge_login_codes":[{"params":[{"source":"now"}]}],"remove_collection_member":[{"params":[{"source":"id"}]}],"request_login_code":[],"transfer_inventory":[{"params":[{"source":"id"}]},{"params":[{"source":"body_field","field":"target_id"}]}],"update_product":[{"params":[{"source":"id"}]}],"verify_login_code":[{"params":[{"source":"body_field","field":"email"}]},{"params":[{"source":"body_field","field":"email"}]}]});
 
 // Generated from operations.json — always includes new operations.
-export const OperationValues: Record<string, number> = {"root":0,"create_product":1,"get_product":2,"list_products":3,"update_product":4,"delete_product":5,"get_product_inventory":6,"create_collection":7,"get_collection":8,"list_collections":9,"delete_collection":10,"add_collection_member":11,"remove_collection_member":12,"transfer_inventory":13,"create_order":14,"get_order":15,"list_orders":16,"complete_order":17,"cancel_order":18,"search_products":19,"page_load_dashboard":20,"request_login_code":21,"verify_login_code":22,"logout":23,"page_load_login":24,"charge_payment":25,"process_image":26,"send_order_email":27,"list_items":28,"create_item":29,"purge_login_codes":30,"logout_everywhere":31};
+export const OperationValues = table<number>({"root":0,"create_product":1,"get_product":2,"list_products":3,"update_product":4,"delete_product":5,"get_product_inventory":6,"create_collection":7,"get_collection":8,"list_collections":9,"delete_collection":10,"add_collection_member":11,"remove_collection_member":12,"transfer_inventory":13,"create_order":14,"get_order":15,"list_orders":16,"complete_order":17,"cancel_order":18,"search_products":19,"page_load_dashboard":20,"request_login_code":21,"verify_login_code":22,"logout":23,"page_load_login":24,"charge_payment":25,"process_image":26,"send_order_email":27,"list_items":28,"create_item":29,"purge_login_codes":30,"logout_everywhere":31});
 export type Operation = "create_product" | "get_product" | "list_products" | "update_product" | "delete_product" | "get_product_inventory" | "create_collection" | "get_collection" | "list_collections" | "delete_collection" | "add_collection_member" | "remove_collection_member" | "transfer_inventory" | "create_order" | "get_order" | "list_orders" | "complete_order" | "cancel_order" | "search_products" | "page_load_dashboard" | "request_login_code" | "verify_login_code" | "logout" | "page_load_login" | "charge_payment" | "process_image" | "send_order_email" | "list_items" | "create_item" | "purge_login_codes" | "logout_everywhere";
 
 export interface WorkerFunction {
@@ -200,11 +207,11 @@ export interface WorkerFunction {
   returns: string;
 }
 
-export const workerFunctions: Record<string, WorkerFunction> = {
-  "charge_payment": { fn: worker__charge_payment, returns: '' },
-  "process_image": { fn: worker__process_image, returns: '' },
-  "send_order_email": { fn: worker__send_order_email, returns: '' },
-};
+export const workerFunctions = table<WorkerFunction>({
+  "charge_payment": { fn: worker__charge_payment, returns: "" },
+  "process_image": { fn: worker__process_image, returns: "" },
+  "send_order_email": { fn: worker__send_order_email, returns: "" },
+});
 
 /** The crons, by operation: each one's interval in milliseconds. */
-export const crons: Record<string, number> = {"purge_login_codes":60000};
+export const crons = table<number>({"purge_login_codes":60000});

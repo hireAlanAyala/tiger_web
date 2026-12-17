@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCodegen } from "../src/codegen.ts";
-import { phasesCheck, registryFrom, sidecarDispatch } from "../src/dispatch.ts";
+import { generatedLoad, registryCheck, registryFrom, sidecarDispatch } from "../src/dispatch.ts";
 import { replayAnswer } from "../src/replay.ts";
 import { buildCallFrame, operation_context_size, ResultFlag } from "../src/protocol_generated.ts";
 
@@ -92,6 +92,7 @@ function annotation(
 function manifestFiles(annotations: Array<Record<string, unknown>>): Record<string, string> {
   const operations: Record<string, number> = {};
   for (const ann of annotations) {
+    if (ann === null) continue;
     const operation = ann.operation as string;
     if (!Object.hasOwn(operations, operation)) {
       operations[operation] = Object.keys(operations).length + 1;
@@ -262,18 +263,41 @@ export function page(ctx) { return "<p>saved " + ctx.body.name + "</p>"; }
     Object.keys(phases).join() === "route,prefetch,handle,render", Object.keys(phases).join());
 }
 
+/** The route and prefetch of a request a case reaches only through
+ *  handle_render with the route already run: a request has all four
+ *  phases. In `file`, named after `prefix`. */
+function unrouted(operation: string, file: string, prefix: string): Array<Record<string, unknown>> {
+  return [
+    annotation("translate", operation, file, `${prefix}Accept`, { live: false }),
+    annotation("prefetch", operation, file, `${prefix}Reads`, { keys: [] }),
+  ];
+}
+
+/** Their functions, as `unrouted` names them. */
+function unroutedSource(operation: string, prefix: string): string {
+  return `
+// [route] .${operation}
+export function ${prefix}Accept(req) { return null; }
+
+// [prefetch] .${operation}
+export function ${prefix}Reads(msg, db) { return {}; }
+`;
+}
+
 // --- Two operations in one file: each answers with its own writes and page.
 {
   console.log("two operations in one file:");
   const file = "src/pair.ts";
   const project = projectMake({
     ...manifestFiles([
+      ...unrouted("pair_left", file, "left"),
       annotation("execute", "pair_left", file, "leftSave"),
       annotation("render", "pair_left", file, "leftPage"),
+      ...unrouted("pair_right", file, "right"),
       annotation("execute", "pair_right", file, "rightSave"),
       annotation("render", "pair_right", file, "rightPage"),
     ]),
-    [file]: `
+    [file]: unroutedSource("pair_left", "left") + unroutedSource("pair_right", "right") + `
 // [handle] .pair_left
 export function leftSave(ctx, db) {
   db.execute("INSERT INTO notes (id) VALUES (?1)", ctx.id);
@@ -359,18 +383,20 @@ export function page(ctx) { return "<p>split " + ctx.body.name + " " + ctx.prefe
   console.log("two files that both export `handle`:");
   const project = projectMake({
     ...manifestFiles([
+      ...unrouted("one", "src/one.ts", "one"),
       annotation("execute", "one", "src/one.ts", "handle"),
       annotation("render", "one", "src/one.ts", "render"),
+      ...unrouted("two", "src/two.ts", "two"),
       annotation("execute", "two", "src/two.ts", "handle"),
       annotation("render", "two", "src/two.ts", "render"),
     ]),
-    "src/one.ts": `
+    "src/one.ts": unroutedSource("one", "one") + `
 // [handle] .one
 export function handle(ctx, db) { db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id); return "ok"; }
 // [render] .one
 export function render(ctx) { return "<p>one</p>"; }
 `,
-    "src/two.ts": `
+    "src/two.ts": unroutedSource("two", "two") + `
 // [handle] .two
 export function handle(ctx, db) { return "ok"; }
 // [render] .two
@@ -391,15 +417,52 @@ export function render(ctx) { return "<p>two</p>"; }
     second.text.endsWith("<p>two</p>"), `${first.text} | ${second.text}`);
 }
 
-// --- A skipped handle: no handle key, "ok", nothing written, the page rendered.
+// --- A function named `handle` that no annotation binds, beside the
+// bound one: the decoy never runs.
 {
-  console.log("a skipped handle:");
+  console.log("an unannotated `handle` beside the bound one:");
+  const file = "src/decoy.ts";
   const project = projectMake({
     ...manifestFiles([
-      annotation("execute", "show_page", "src/show_page.ts", null),
-      annotation("render", "show_page", "src/show_page.ts", "page"),
+      ...unrouted("save_decoy", file, "decoy"),
+      annotation("execute", "save_decoy", file, "save"),
+      annotation("render", "save_decoy", file, "page"),
     ]),
-    "src/show_page.ts": `
+    [file]: unroutedSource("save_decoy", "decoy") + `
+export const calls = { decoy: 0, save: 0 };
+
+// Not annotated: the name the framework once called.
+export function handle(ctx, db) { calls.decoy += 1; return "decoy"; }
+
+// [handle] .save_decoy
+export function save(ctx, db) { calls.save += 1; return "ok"; }
+
+// [render] .save_decoy
+export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
+`,
+  });
+  const generated = await generate(project);
+  const fixture = await projectImport(project, file);
+  const answer = sidecarDispatch(registryFrom(generated), report);
+  const result = answerRead(replayAnswer(answer, handleRenderFrame(20n, 1, "")));
+  rmSync(project, { recursive: true });
+  check("the bound handle ran, the decoy did not", fixture.calls.save === 1 &&
+    fixture.calls.decoy === 0, JSON.stringify(fixture.calls));
+  check("answered by the bound handle's status", result.status === "ok" &&
+    result.text.endsWith("<p>ok</p>"), `${result.status} ${result.text}`);
+}
+
+// --- A skipped handle: `handle: null`, "ok", nothing written, the page rendered.
+{
+  console.log("a skipped handle:");
+  const file = "src/show_page.ts";
+  const project = projectMake({
+    ...manifestFiles([
+      ...unrouted("show_page", file, "show"),
+      annotation("execute", "show_page", file, null),
+      annotation("render", "show_page", file, "page"),
+    ]),
+    [file]: unroutedSource("show_page", "show") + `
 // [handle] .show_page
 // [render] .show_page
 export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
@@ -409,8 +472,9 @@ export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
   const answer = sidecarDispatch(registryFrom(generated), report);
   const result = answerRead(replayAnswer(answer, handleRenderFrame(8n, 1, "")));
   rmSync(project, { recursive: true });
-  check("the phases table has no handle for it",
-    Object.keys(generated.phases.show_page).join() === "render",
+  check("the phases table has its handle, null",
+    "handle" in generated.phases.show_page && generated.phases.show_page.handle === null &&
+      Object.keys(generated.phases.show_page).join() === "route,prefetch,handle,render",
     Object.keys(generated.phases.show_page).join());
   check("answered ok, nothing written, its page rendered", result.flag === ResultFlag.success &&
     result.status === "ok" && result.writeCount === 0 && result.text.endsWith("<p>ok</p>"),
@@ -486,11 +550,54 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
     result.writeCount === 1, `${result.flag} ${result.text}`);
 }
 
+// --- An operation of the project with no handlers in this sidecar: a
+// native one, or one the sidecar's table is older than. Its CALL fails,
+// naming it, and is not answered "ok" with an empty page.
+{
+  console.log("an operation with no handlers in this sidecar:");
+  const file = "src/here.ts";
+  const project = projectMake({
+    "tigerweb/manifest.json": JSON.stringify({ annotations: [
+      ...unrouted("here", file, "here"),
+      annotation("execute", "here", file, null),
+      annotation("render", "here", file, "page"),
+      // A native operation: the server's, not imported here.
+      { ...annotation("execute", "native_op", "handlers/native.zig", "handle"), runtime: "native" },
+    ] }),
+    "tigerweb/operations.json": JSON.stringify({ root: 0, here: 1, native_op: 2, constructor: 3 }),
+    [file]: unroutedSource("here", "here") + `
+// [handle] .here
+// [render] .here
+export function page(ctx) { return "<p>here</p>"; }
+`,
+  });
+  const generated = await generate(project);
+  const text = readFileSync(join(project, "tigerweb/handlers.generated.ts"), "utf-8");
+  rmSync(project, { recursive: true });
+  reports.length = 0;
+  const answer = sidecarDispatch(registryFrom(generated), report);
+  const native = answerRead(Uint8Array.from(replayAnswer(answer, handleRenderFrame(11n, 2, ""))));
+  check("a native operation's CALL fails, naming it", native.flag === ResultFlag.failure &&
+    native.text === "operation native_op has no handlers in this sidecar", native.text);
+  check("a native annotation is not imported, and has no phases",
+    !text.includes("native.zig") && !text.includes("__native_op"), text);
+  const named = answerRead(Uint8Array.from(replayAnswer(answer, handleRenderFrame(12n, 3, ""))));
+  check("`constructor`, an operation with no handlers: not Object's, and refused",
+    generated.phases.constructor === undefined && named.flag === ResultFlag.failure &&
+      named.text === "operation constructor has no handlers in this sidecar", named.text);
+  const completion = answerRead(replayAnswer(answer, completionFrame(13n, 2, "{}")));
+  check("a completion of it fails the same", completion.flag === ResultFlag.failure &&
+    completion.text === "operation native_op has no handlers in this sidecar", completion.text);
+  check("the operation it has still answers", answerRead(
+    replayAnswer(answer, handleRenderFrame(14n, 1, ""))).text.endsWith("<p>here</p>"));
+}
+
 // --- What the codegen refuses in a manifest.
 {
   console.log("the codegen refuses:");
   const file = "src/x.ts";
-  const refusals: Array<[string, Array<Record<string, unknown>>, string]> = [
+  const outside = ["..", "outside.ts"].join("/");
+  const refusals: Array<[string, Array<unknown>, string]> = [
     ["has_body that is not true or false",
       [{ ...annotation("render", "x", file, "page"), has_body: "yes" }],
       "manifest: [render] .x in src/x.ts: has_body is not true or false"],
@@ -500,7 +607,9 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
         "from an older tiger-web. Build again with this one"],
     ["a function whose name is not a name",
       [annotation("execute", "x", file, "save-it")],
-      "manifest: [handle] .x in src/x.ts has a function and no name for it"],
+      "manifest.json: annotation 0: `save-it` is not a function's name"],
+    ["a function whose name would end the import", [annotation("execute", "x", file, "a;b")],
+      "manifest.json: annotation 0: `a;b` is not a function's name"],
     ["no function, and a name for one",
       [{ ...annotation("execute", "x", file, null), function: "save" }],
       "manifest: [handle] .x in src/x.ts has no function, and names one, `save`"],
@@ -510,6 +619,8 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
     ["an operation that is not a name",
       [annotation("render", "Save-Item", file, "page")],
       "manifest: [render] .Save-Item in src/x.ts: the operation is not a name"],
+    ["an operation named __proto__", [annotation("render", "__proto__", file, "page")],
+      "manifest.json: an operation cannot be named `__proto__` in a TypeScript project"],
     ["a phase that is not one",
       [annotation("paint", "x", file, "page")],
       "manifest: [paint] .x in src/x.ts: `paint` is not a phase"],
@@ -519,9 +630,37 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
     ["a cron with a function",
       [annotation("cron", "x", file, "sweep", { every_ms: 1000 })],
       "manifest: [cron] .x in src/x.ts has a function, and a cron annotates none"],
+    ["an annotation that is null", [annotation("render", "x", file, "page"), null],
+      "manifest.json: annotation 1 is not an object"],
+    // Built, so that tidy's check of relative imports does not read it
+    // as one of this file's.
+    ["a file outside the project", [annotation("render", "x", outside, "page")],
+      `manifest.json: annotation 0: its file \`${outside}\` is not a path inside the project`],
+    ["an absolute file", [annotation("render", "x", "/etc/x.ts", "page")],
+      "manifest.json: annotation 0: its file `/etc/x.ts` is not a path inside the project"],
+    ["a file with a quote", [annotation("render", "x", "src/a\".ts", "page")],
+      "manifest.json: annotation 0: its file `src/a\".ts` is not a path inside the project"],
+    ["a file with a #", [annotation("render", "x", "src/a#b.ts", "page")],
+      "manifest.json: annotation 0: its file `src/a#b.ts` is not a path inside the project"],
+    ["a request with no route and no prefetch",
+      [annotation("execute", "x", file, "save"), annotation("render", "x", file, "page")],
+      "manifest.json: x: its phases are handle, render, and a request has exactly route, " +
+        "prefetch, handle, render"],
+    ["a worker with a render", [annotation("worker", "x", file, "run"),
+      annotation("execute", "x", file, "done"), annotation("render", "x", file, "page")],
+      "manifest.json: x: its phases are handle, render, and a worker has exactly handle"],
+    ["a worker's skipped handle",
+      [annotation("worker", "x", file, "run"), annotation("execute", "x", file, null)],
+      "manifest.json: x: its handle is skipped, and only a request's handle may be"],
+    ["a cron's skipped handle", [annotation("cron", "x", file, null, { every_ms: 1000 }),
+      annotation("prefetch", "x", file, "gather"), annotation("execute", "x", file, null)],
+      "manifest.json: x: its handle is skipped, and only a request's handle may be"],
+    ["a request's skipped render", [...unrouted("x", file, "x"),
+      annotation("execute", "x", file, "save"), annotation("render", "x", file, null)],
+      "manifest.json: x: its render is skipped, and only a request's handle may be"],
   ];
   for (const [name, annotations, message] of refusals) {
-    const project = projectMake(manifestFiles(annotations));
+    const project = projectMake(manifestFiles(annotations as Array<Record<string, unknown>>));
     const error = await thrown(() => codegen(project));
     const written = existsSync(join(project, "tigerweb/handlers.generated.ts"));
     rmSync(project, { recursive: true });
@@ -529,23 +668,117 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
   }
 }
 
+// --- Strings the manifest gives are the generated module's values, as
+// they are: a quote or a backslash in a pattern or a worker's returns.
+{
+  console.log("strings with quotes and backslashes:");
+  const file = "src/odd.ts";
+  const pattern = "/it's/a\\b\"c";
+  const returns = "it's \\ \"done\"";
+  const project = projectMake({
+    ...manifestFiles([
+      annotation("translate", "odd", file, "accept",
+        { route_match: { method: "get", pattern, query_params: ["q'\\"] }, live: false }),
+      annotation("prefetch", "odd", file, "reads", { keys: [] }),
+      annotation("execute", "odd", file, "save"),
+      annotation("render", "odd", file, "page"),
+      annotation("worker", "odd_work", file, "work", { returns }),
+      annotation("execute", "odd_work", file, "done"),
+    ]),
+    [file]: `
+export function accept(req) { return null; }
+export function reads(msg, db) { return {}; }
+export function save(ctx, db) { return "ok"; }
+export function page(ctx) { return ""; }
+export async function work(ctx, db) { return {}; }
+export function done(ctx, db) { return "ok"; }
+`,
+  });
+  const generated = await generate(project);
+  rmSync(project, { recursive: true });
+  const route = generated.routeTable[0];
+  check("the route's pattern and query parameter, as the manifest has them",
+    route.pattern === pattern && route.query_params[0] === "q'\\", JSON.stringify(route));
+  check("the worker's returns, as the manifest has it",
+    generated.workerFunctions.odd_work.returns === returns,
+    JSON.stringify(generated.workerFunctions.odd_work.returns));
+}
+
 // --- What the sidecar refuses at load.
 {
   console.log("the sidecar refuses at load:");
-  const base = { routeTable: [], prefetchKeyMap: {}, prefetchParams: {}, OperationValues: { x: 1 } };
-  const load = (phases: unknown, workerFunctions?: unknown) => () =>
-    sidecarDispatch({ ...base, phases, workerFunctions } as any, report);
-  check("a key that is not a phase",
-    await thrown(load({ x: { handle: () => "ok", paint: () => "" } })) === "x: `paint` is not a phase");
-  check("a phase that is not a function",
-    await thrown(load({ x: { handle: 5 } })) === "x: its handle is not a function");
-  check("an entry that is not a table of functions",
-    await thrown(load({ x: null })) === "x: its phases are not a table of functions");
-  check("a worker that is not a function",
-    await thrown(load({ x: { handle: () => "ok" } }, { x: { fn: "deliver", returns: "" } })) ===
-      "x: its worker is not a function");
-  check("phasesCheck alone, on a table that is right", await thrown(() =>
-    phasesCheck({ x: { route: () => null, handle: () => "ok" } }, { x: { fn: async () => 1 } })) === "");
+  const table = <T>(entries: Record<string, T>): Readonly<Record<string, T>> =>
+    Object.freeze(Object.assign(Object.create(null), entries));
+  const route = () => null;
+  const prefetch = () => ({});
+  const handle = () => "ok";
+  const render = () => "";
+  const request = { route, prefetch, handle, render };
+  const worker = { fn: async () => ({}), returns: "" };
+  const base = {
+    routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
+    OperationValues: table({ root: 0, x: 1 }), workerFunctions: table({}), crons: table({}),
+  };
+  const load = (over: Record<string, unknown>) => () =>
+    sidecarDispatch({ ...base, phases: table({ x: request }), ...over } as any, report);
+  const refusals: Array<[string, Record<string, unknown>, string]> = [
+    ["a key that is not a phase", { phases: table({ x: { ...request, paint: render } }) },
+      "x: its phases are route, prefetch, handle, render, paint, and a request has exactly " +
+        "route, prefetch, handle, render"],
+    ["a phase missing", { phases: table({ x: { route, handle, render } }) },
+      "x: its phases are route, handle, render, and a request has exactly route, prefetch, " +
+        "handle, render"],
+    ["a phase that is not a function", { phases: table({ x: { ...request, handle: 5 } }) },
+      "x: its handle is not a function"],
+    ["an entry that is not a table of functions", { phases: table({ x: null }) },
+      "x: its phases are not a table of functions"],
+    ["a worker that is not a function", {
+      phases: table({ x: { handle } }), workerFunctions: table({ x: { fn: "deliver", returns: "" } }),
+    }, "x: its worker is not a function"],
+    ["a worker's skipped handle", {
+      phases: table({ x: { handle: null } }), workerFunctions: table({ x: worker }),
+    }, "x: its handle is skipped, and only a request's handle may be"],
+    ["a cron's skipped handle", {
+      phases: table({ x: { prefetch, handle: null } }), crons: table({ x: 1000 }),
+    }, "x: its handle is skipped, and only a request's handle may be"],
+    ["a worker with no phases", { workerFunctions: table({ y: worker }) },
+      "y: its worker has no phases"],
+    ["a cron with no phases", { crons: table({ y: 1000 }) }, "y: its cron has no phases"],
+    ["a cron and a worker", {
+      phases: table({ x: { handle } }), workerFunctions: table({ x: worker }),
+      crons: table({ x: 1000 }),
+    }, "x: it is a cron and a worker"],
+    ["a cron's interval that is not one", {
+      phases: table({ x: { prefetch, handle } }), crons: table({ x: 0 }),
+    }, "x: its cron's interval is not a positive whole number"],
+    ["handlers of an operation the project does not have",
+      { phases: table({ x: request, gone: request }) },
+      "gone: it has handlers and is not in the operations table"],
+    ["handlers of root", { phases: table({ x: request, root: request }) },
+      "root: it has handlers, and root is the operation of no request"],
+    ["a route of an operation with no handlers",
+      { routeTable: [{ method: "get", pattern: "/y", operation: "y", query_params: [] }] },
+      "y: a route names it, and it has no handlers"],
+    ["prefetch keys of an operation with no prefetch", {
+      phases: table({ x: { handle } }), workerFunctions: table({ x: worker }),
+      prefetchKeyMap: table({ x: [] }),
+    }, "x: prefetch keys are declared for it, and it has no prefetch"],
+    ["a phases table with a prototype", { phases: { x: request } },
+      "the phases table is not as tiger-web build writes it. Run `tiger-web build`"],
+    ["no workerFunctions table", { workerFunctions: undefined },
+      "the workerFunctions table is not as tiger-web build writes it. Run `tiger-web build`"],
+    ["a route table that is not an array", { routeTable: table({}) },
+      "the routeTable table is not as tiger-web build writes it. Run `tiger-web build`"],
+  ];
+  for (const [name, over, message] of refusals) {
+    const error = await thrown(load(over));
+    check(name, error === message, error);
+  }
+  check("registryCheck alone, on a table that is right", await thrown(() => registryCheck({
+    ...base, OperationValues: table({ x: 1, w: 2, c: 3 }),
+    phases: table({ x: { ...request, handle: null }, w: { handle }, c: { prefetch, handle } }),
+    workerFunctions: table({ w: worker }), crons: table({ c: 1000 }),
+  } as any)) === "");
   check("a generated module with no phases table",
     await thrown(() => registryFrom({ modules: {}, routeTable: [] })) ===
       "tigerweb/handlers.generated.ts has no `phases` table: it was generated by an older " +
@@ -553,24 +786,36 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
 
   // `export const save = 5` under a [handle]: the build accepts it, the
   // sidecar refuses it, before any CALL.
+  const file = "src/x.ts";
   const project = projectMake({
-    ...manifestFiles([annotation("execute", "x", "src/x.ts", "save")]),
-    "src/x.ts": "// [handle] .x\nexport const save = 5;\n",
+    ...manifestFiles([
+      ...unrouted("x", file, "x"),
+      annotation("execute", "x", file, "save"),
+      annotation("render", "x", file, "page"),
+    ]),
+    [file]: unroutedSource("x", "x") +
+      "// [handle] .x\nexport const save = 5;\n// [render] .x\nexport function page() { return \"\"; }\n",
   });
-  const generated = await generate(project);
+  const generated = await import(pathToFileURL(codegen(project)).href);
   rmSync(project, { recursive: true });
   check("a constant under [handle] that is not a function",
-    await thrown(() => sidecarDispatch(registryFrom(generated), report)) ===
-      "x: its handle is not a function");
+    await thrown(() => registryFrom(generated)) === "x: its handle is not a function");
 }
 
 // --- A name the file does not export: the generated module does not load.
 {
   console.log("a name the file does not export:");
-  const project = projectMake({
-    ...manifestFiles([annotation("execute", "x", "src/x.ts", "missing")]),
-    "src/x.ts": "// [handle] .x\nexport function save(ctx, db) { return \"ok\"; }\n",
-  });
+  const file = "src/x.ts";
+  const files = (type: "module" | "commonjs") => projectMake({
+    ...manifestFiles([
+      ...unrouted("x", file, "x"),
+      annotation("execute", "x", file, "missing"),
+      annotation("render", "x", file, "page"),
+    ]),
+    [file]: unroutedSource("x", "x") + "// [handle] .x\nexport function save(ctx, db) { " +
+      "return \"ok\"; }\n// [render] .x\nexport function page() { return \"\"; }\n",
+  }, type);
+  const project = files("module");
   const error = await thrown(() => generate(project));
   rmSync(project, { recursive: true });
   check("importing the generated module fails, naming it",
@@ -579,27 +824,87 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
   // Where the files are not modules (no `"type": "module"`), the import
   // is a property read, and the name is undefined: the sidecar refuses
   // it at load.
-  const common = projectMake({
-    ...manifestFiles([annotation("execute", "x", "src/x.ts", "missing")]),
-    "src/x.ts": "// [handle] .x\nexport function save(ctx, db) { return \"ok\"; }\n",
-  }, "commonjs");
+  const common = files("commonjs");
   const generated = await generate(common);
   rmSync(common, { recursive: true });
   check("not modules: the sidecar refuses it at load",
-    await thrown(() => sidecarDispatch(registryFrom(generated), report)) ===
-      "x: its handle is not a function");
+    await thrown(() => registryFrom(generated)) === "x: its handle is not a function");
 }
 
-// --- The generated file: one import per bound annotation, the phases table.
+// --- What the bins say when the generated module cannot be loaded:
+// three causes, three messages, each naming the file.
+{
+  console.log("generatedLoad:");
+  const file = "src/x.ts";
+  const source = unroutedSource("x", "x") + "// [handle] .x\nexport function save(ctx, db) { " +
+    "return \"ok\"; }\n// [render] .x\nexport function page() { return \"\"; }\n";
+  const manifest = (handle: string) => manifestFiles([
+    ...unrouted("x", file, "x"),
+    annotation("execute", "x", file, handle),
+    annotation("render", "x", file, "page"),
+  ]);
+
+  const absent = projectMake({ [file]: source });
+  const absentPath = join(absent, "tigerweb/handlers.generated.ts");
+  const absentError = await thrown(() => generatedLoad(absentPath));
+  rmSync(absent, { recursive: true });
+  check("not built: not found", absentError ===
+    `error: ${absentPath} not found. Run 'tiger-web build' first`, absentError);
+
+  // Built, then the handler file deleted.
+  const deleted = projectMake({ ...manifest("save"), [file]: source });
+  const deletedPath = codegen(deleted);
+  rmSync(join(deleted, file));
+  const deletedError = await thrown(() => generatedLoad(deletedPath));
+  rmSync(deleted, { recursive: true });
+  check("a handler file deleted since the build: a module not found", deletedError.startsWith(
+    `error: ${deletedPath} imports a module that was not found (`) && deletedError.endsWith(
+    "). A handler file was moved or deleted since the last build: run 'tiger-web build'"),
+  deletedError);
+
+  // Built, then the function renamed.
+  const renamed = projectMake({ ...manifest("missing"), [file]: source });
+  const renamedPath = codegen(renamed);
+  const renamedError = await thrown(() => generatedLoad(renamedPath));
+  rmSync(renamed, { recursive: true });
+  check("a function no longer exported: named", renamedError.startsWith(
+    `error: ${renamedPath} names a function its file no longer exports (`) &&
+    renamedError.includes("missing") && renamedError.endsWith("). Run 'tiger-web build'"),
+  renamedError);
+
+  // Built, then the handlers refused at load.
+  const refused = projectMake({
+    ...manifest("save"),
+    [file]: source.replace("export function save(ctx, db) { return \"ok\"; }",
+      "export const save = 5;"),
+  });
+  const refusedPath = codegen(refused);
+  const refusedError = await thrown(() => generatedLoad(refusedPath));
+  rmSync(refused, { recursive: true });
+  check("handlers the sidecar refuses: failed to load", refusedError ===
+    "error: failed to load handlers: x: its handle is not a function", refusedError);
+
+  const loaded = projectMake({ ...manifest("save"), [file]: source });
+  const loadedPath = codegen(loaded);
+  const registry = await generatedLoad(loadedPath);
+  rmSync(loaded, { recursive: true });
+  check("a module that is right: its registry", typeof registry.phases.x.handle === "function");
+}
+
+// --- The generated file: one import per bound annotation, the tables.
 {
   console.log("the generated file:");
   const project = projectMake({
     ...manifestFiles([
+      annotation("translate", "b_op", "src/b.ts", "accept_b"),
+      annotation("prefetch", "b_op", "src/b.ts", "load_b"),
       annotation("execute", "b_op", "src/b.ts", "save"),
       annotation("render", "b_op", "src/b.ts", "page"),
       annotation("translate", "a_op", "src/a.ts", "accept",
         { route_match: { method: "get", pattern: "/a" }, live: false }),
+      annotation("prefetch", "a_op", "src/a.ts", "load_a"),
       annotation("execute", "a_op", "src/a.ts", null),
+      annotation("render", "a_op", "src/a.ts", "page_a"),
     ]),
   });
   const text = readFileSync(codegen(project), "utf-8");
@@ -608,15 +913,55 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
   // of relative imports does not read it as one of this file's.
   const src = [".."].concat("src").join("/");
   check("imports in the manifest's order, each under its phase's and operation's name",
-    text.includes(`import { save as handle__b_op } from "${src}/b.ts";\n` +
+    text.includes(`import { accept_b as route__b_op } from "${src}/b.ts";\n` +
+      `import { load_b as prefetch__b_op } from "${src}/b.ts";\n` +
+      `import { save as handle__b_op } from "${src}/b.ts";\n` +
       `import { page as render__b_op } from "${src}/b.ts";\n` +
-      `import { accept as route__a_op } from "${src}/a.ts";\n`), text);
-  check("operations by name, a skipped handle left out",
-    text.includes('export const phases: Record<string, OperationPhases> = {\n' +
-      '  "a_op": { route: route__a_op },\n' +
-      '  "b_op": { handle: handle__b_op, render: render__b_op },\n};\n'), text);
+      `import { accept as route__a_op } from "${src}/a.ts";\n` +
+      `import { load_a as prefetch__a_op } from "${src}/a.ts";\n` +
+      `import { page_a as render__a_op } from "${src}/a.ts";\n`), text);
+  check("operations by name, every key written, a skipped handle null",
+    text.includes("export const phases = table<OperationPhases>({\n" +
+      '  "a_op": { route: route__a_op, prefetch: prefetch__a_op, handle: null, ' +
+      "render: render__a_op },\n" +
+      '  "b_op": { route: route__b_op, prefetch: prefetch__b_op, handle: handle__b_op, ' +
+      "render: render__b_op },\n});\n"), text);
+  check("every table keyed by operation is made with table()",
+    ["prefetchKeyMap = table<", "prefetchParams = table<", "OperationValues = table<",
+      "workerFunctions = table<", "crons = table<"].every((made) => text.includes(made)) &&
+      text.includes("Object.freeze(Object.assign(Object.create(null), entries))"), text);
+  check("workerFunctions and crons, with no worker and no cron",
+    text.includes("export const workerFunctions = table<WorkerFunction>({\n});\n") &&
+      text.includes("export const crons = table<number>({});\n"), text);
+  check("the route table as JSON",
+    text.includes('  {"operation":"a_op","method":"get","pattern":"/a","query_params":[]},\n'),
+    text);
   check("no namespace import and no modules table",
     !text.includes("import * as") && !text.includes("modules"), text);
+}
+
+// --- The tables the generated module exports have no prototype.
+{
+  console.log("the generated tables:");
+  const file = "src/t.ts";
+  const project = projectMake({
+    ...manifestFiles([
+      ...unrouted("t", file, "t"),
+      annotation("execute", "t", file, null),
+      annotation("render", "t", file, "page"),
+    ]),
+    [file]: unroutedSource("t", "t") + "// [handle] .t\n// [render] .t\n" +
+      "export function page() { return \"\"; }\n",
+  });
+  const generated = await generate(project);
+  rmSync(project, { recursive: true });
+  const tables = ["phases", "prefetchKeyMap", "prefetchParams", "OperationValues",
+    "workerFunctions", "crons"];
+  check("each has no prototype and is frozen", tables.every((name) =>
+    Object.getPrototypeOf(generated[name]) === null && Object.isFrozen(generated[name])),
+  tables.map((name) => `${name}: ${Object.getPrototypeOf(generated[name])}`).join(", "));
+  check("a name that is no operation is undefined in each", tables.every((name) =>
+    generated[name].constructor === undefined && generated[name].toString === undefined));
 }
 
 if (failed > 0) {
