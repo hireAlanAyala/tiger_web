@@ -404,7 +404,11 @@ test "sdk imports: a static named import is the one door" {
 
     const arena = arena_state.allocator();
 
+    // The first import after a comment that ends in a full stop: the
+    // examples' handlers open that way.
     try std.testing.expectEqualStrings("", try test_sdk_imports(arena,
+        \\// The order is placed: it is charged.
+        \\
         \\import type { HandleContext, WriteDb } from "tigerweb-node";
         \\import {
         \\  // The SDK's two primitives.

@@ -88,8 +88,23 @@ pub const CodeTokenIterator = struct {
     /// Where a `${` opened past `template_nesting_max`: the iterator
     /// stops there, and the check that asked refuses the body.
     template_overflow: ?usize = null,
+    /// The dots in a row in the code since the last token, comments and
+    /// white space between them not counted: one makes the next word a
+    /// member (`Token.member`).
+    dots: u8 = 0,
 
-    const Token = struct { start: usize, end: usize };
+    const Token = struct {
+        start: usize,
+        end: usize,
+        /// A word after one dot in code, `<x>.<word>` or `<x>?.<word>`
+        /// (white space, line breaks and comments may stand between):
+        /// a field of something else, never the SDK's binding. A
+        /// spread, `...<word>`, is the word itself. Read from the code
+        /// and not from the text before the word, where a comment that
+        /// ends in a full stop would make the next line's first word a
+        /// member.
+        member: bool = false,
+    };
 
     /// The most `${...}` parts open inside one another, each in a
     /// template of the part before. Handlers nest two or three (a page,
@@ -107,6 +122,7 @@ pub const CodeTokenIterator = struct {
 
             const rest = body[self.pos..];
             if (self.template_text) {
+                self.dots = 0;
                 if (!self.template_text_skip()) return null;
             } else if (self.template_parts and body[self.pos] == '`') {
                 self.pos += 1;
@@ -126,14 +142,23 @@ pub const CodeTokenIterator = struct {
                 self.pos = close + 2;
             } else if (body[self.pos] == '"' or body[self.pos] == '\'' or body[self.pos] == '`') {
                 self.pos = skip_string_literal(body, self.pos);
+                self.dots = 0;
                 if (self.strings or (self.templates and body[pos_before] == '`')) {
                     return .{ .start = pos_before, .end = self.pos };
                 }
             } else if (is_identifier_char(body[self.pos])) {
                 while (self.pos < body.len and is_identifier_char(body[self.pos])) self.pos += 1;
-                return .{ .start = pos_before, .end = self.pos };
+                const member = self.dots == 1;
+                self.dots = 0;
+                return .{ .start = pos_before, .end = self.pos, .member = member };
             } else {
-                if (self.template_parts) self.template_brace(body[self.pos]);
+                const char = body[self.pos];
+                if (char == '.') {
+                    self.dots +|= 1;
+                } else if (!std.ascii.isWhitespace(char)) {
+                    self.dots = 0;
+                }
+                if (self.template_parts) self.template_brace(char);
                 self.pos += 1;
             }
         }
@@ -204,7 +229,8 @@ pub const primitive_operation = "operation";
 /// (`sdk_imports_check`), and `worker_uses_check` and
 /// `operation_uses_check` refuse every other use of the bare word in a
 /// sidecar's files, so what this iterator does not see does not build.
-/// A member, `<x>.<word>`, is a field of something else (`is_member`).
+/// A member, `<x>.<word>`, is a field of something else
+/// (`CodeTokenIterator.Token.member`).
 pub const PrimitiveCallIterator = struct {
     tokens: CodeTokenIterator,
     word: []const u8,
@@ -215,7 +241,7 @@ pub const PrimitiveCallIterator = struct {
         while (self.tokens.next()) |token| {
             assert(token.end <= body.len);
             if (!std.mem.eql(u8, body[token.start..token.end], self.word)) continue;
-            if (is_member(body, token.start)) continue;
+            if (token.member) continue;
             const name = call_name(body, token.end) orelse continue;
             self.tokens.pos = token.end + 1 + name.len;
             assert(self.tokens.pos <= body.len);
@@ -240,11 +266,12 @@ fn call_name(content: []const u8, end: usize) ?[]const u8 {
     return name;
 }
 
-/// Whether the word at `start` is a member, `<x>.<word>` or
-/// `<x>?.<word>` (spaces and line breaks may stand before the word): a
-/// field of something else, never the SDK's binding. A spread,
-/// `...<word>`, is the word itself.
-fn is_member(content: []const u8, start: usize) bool {
+/// Whether the word at `start` of a template literal's text is a member,
+/// `<x>.<word>` or `<x>?.<word>` (spaces and line breaks may stand
+/// before the word), read back from the word. Text holds no comment, so
+/// the character before is the code's; in code a token says it
+/// (`CodeTokenIterator.Token.member`).
+fn text_member(content: []const u8, start: usize) bool {
     assert(start <= content.len);
     var pos = start;
     while (pos > 0 and std.ascii.isWhitespace(content[pos - 1])) pos -= 1;
@@ -264,7 +291,7 @@ const CodeSeen = struct {
         assert(token.start < token.end);
         assert(token.end <= content.len);
         seen.previous = token;
-        if (is_member(content, token.start)) return;
+        if (token.member) return;
         const text = content[token.start..token.end];
         if (std.mem.eql(u8, text, "import")) seen.import = token;
         if (std.mem.eql(u8, text, "export")) seen.@"export" = token;
@@ -559,7 +586,7 @@ pub fn worker_uses_check(file: FileRecord, annotations: []const Annotation, writ
         } else use: {
             if (!std.mem.eql(u8, text, primitive_worker)) continue;
             const imports = adapter.sdk_specifier.len > 0;
-            if (imports and is_member(content, token.start)) continue;
+            if (imports and token.member) continue;
             break :use worker_use(file, annotations, adapter, token, seen);
         };
         const reason = switch (use) {
@@ -597,12 +624,12 @@ fn worker_use(
         // `worker` by that name, `const worker = t.worker;`.
         if (in_zig_worker_binding(content, token.start)) return .import;
     } else {
-        assert(!is_member(content, token.start));
+        assert(!token.member);
         if (import_names_use(content, adapter, token, seen)) |use| return use;
     }
     if (!in_phase_body(file, annotations, .execute, token.start)) return .outside_phase;
 
-    if (is_member(content, token.start)) return .not_a_call;
+    if (token.member) return .not_a_call;
     if (call_name(content, token.end) == null) return .not_a_call;
     return .call;
 }
@@ -681,7 +708,7 @@ pub fn operation_uses_check(
             break :use .in_template;
         } else use: {
             if (!std.mem.eql(u8, text, primitive_operation)) continue;
-            if (is_member(content, token.start)) continue;
+            if (token.member) continue;
             break :use operation_use(file, annotations, adapter, token, seen);
         };
         const reason = switch (use) {
@@ -715,7 +742,7 @@ fn operation_use(
 ) PrimitiveUse {
     const content = file.content;
     assert(std.mem.eql(u8, content[token.start..token.end], primitive_operation));
-    assert(!is_member(content, token.start));
+    assert(!token.member);
 
     if (import_names_use(content, adapter, token, seen)) |use| return use;
     var after = token.end;
@@ -771,7 +798,7 @@ fn template_calls(literal: []const u8, word: []const u8) bool {
     var from: usize = 1;
     while (std.mem.indexOfPos(u8, literal, from, word)) |at| {
         from = at + word.len;
-        if (is_identifier_char(literal[at - 1]) or is_member(literal, at)) continue;
+        if (is_identifier_char(literal[at - 1]) or text_member(literal, at)) continue;
         if (call_name(literal, from) != null) return true;
     }
     return false;
@@ -1527,7 +1554,7 @@ pub fn worker_reads_check(
     };
     while (tokens.next()) |token| {
         if (!std.mem.eql(u8, body[token.start..token.end], "db")) continue;
-        if (is_member(body, token.start)) continue;
+        if (token.member) continue;
         const site = prefetch_call_site(body, token.start) orelse {
             try worker_read_report(writer, worker, error.DbNotACall);
             errors += 1;

@@ -719,6 +719,15 @@ test "worker calls: each call in a handle body is found, in order" {
         \\  return "ok";
         \\}
     , &buffer));
+    // A comment that ends in a full stop leaves the next line's call a
+    // call: the dot before the word is read in the code, not the text.
+    try std.testing.expectEqualStrings("charge_payment", test_worker_calls(
+        \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
+        \\  // The order is placed, so it is charged.
+        \\  worker.charge_payment(ctx.id, { amount: 5 });
+        \\  return "ok";
+        \\}
+    , &buffer));
     // The same worker twice is two dispatches.
     try std.testing.expectEqualStrings("a,a", test_worker_calls(
         "export function handle(ctx, db, worker) { worker.a(ctx.id); worker.a(ctx.id);" ++
@@ -744,6 +753,13 @@ test "worker calls: what is not a call of the worker argument is not one" {
         "export function handle(ctx, db, worker) { ctx.worker.a(1); my_worker.b(1);" ++
             " workers.c(1);" ++
             " const f = worker.d; helper(worker); return \"ok\"; }",
+        &buffer,
+    ));
+    // A field of something else with a comment between its dot and its
+    // name.
+    try std.testing.expectEqualStrings("", test_worker_calls(
+        "export function handle(ctx, db, worker) { ctx. /* its worker */ worker.a(1);" ++
+            " ctx.\n  // its worker\n  worker.b(1); return \"ok\"; }",
         &buffer,
     ));
 }
