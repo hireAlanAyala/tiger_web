@@ -695,10 +695,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     dispatch_end(server, id, .run_named_none);
                     continue;
                 }
-                // On a CALL that could not be sent the dispatch is out
-                // of its slot again, its end changed or resolved
-                // (`submitted_not_committed`): not looked at here.
                 if (!submitted_send(server, dispatch)) return;
+                assert(dispatch.in_slot);
             }
         }
 
@@ -728,7 +726,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// declarations (`submitted_prefetch_result`); from there it
         /// goes the way a request's does after its route result
         /// (`.execute_route_prefetch`). False, with nothing taken, when
-        /// no slot is idle or no request process is ready.
+        /// no slot is idle, no request process is ready, or the bus has
+        /// no room; true with the CALL out.
         fn submitted_send(server: *Server, dispatch: *pd.PendingDispatch) bool {
             assert(dispatch.state == .ended);
             assert(dispatch.end != .none);
@@ -753,7 +752,12 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(dispatch.in_slot);
 
             const sd = @import("sidecar_dispatch.zig");
-            var args_buf: [sd.submitted_prefetch_args_max(App.body_max)]u8 = undefined;
+            const args_max = comptime sd.submitted_prefetch_args_max(App.body_max);
+            // The largest CALL fits the bus's frame: tag, request id,
+            // name length, name and args (`protocol.build_call`).
+            comptime assert(1 + 8 + 2 + sd.submitted_prefetch_name.len + args_max <=
+                protocol.frame_max - @TypeOf(bus.*).frame_header_size);
+            var args_buf: [args_max]u8 = undefined;
             const args_len = sd.build_submitted_prefetch_args(&args_buf, &.{
                 .context = Server.operation_context(slot),
                 .operation = @intFromEnum(msg.operation),
@@ -763,29 +767,19 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             const request_id = server.sidecar_next_request_id;
             server.sidecar_next_request_id +%= 1;
             const slot_index = server.slot_index(slot);
-            if (!sd.send_call(
+            // The bus was ready and had room (above, and nothing has
+            // sent since), and the CALL fits (the comptime assertion):
+            // `send_call` has no reason left to refuse it.
+            const sent = sd.send_call(
                 @TypeOf(bus.*),
                 bus,
                 slot_index,
                 channel.process,
-                "submitted_prefetch",
+                sd.submitted_prefetch_name,
                 args_buf[0..args_len],
                 request_id,
-            )) {
-                // The bus was ready and had room (above): what is left
-                // is a CALL that does not fit, which the build's limits
-                // rule out. Were it to happen, the operation did not
-                // commit, as any that ends early (`pipeline_reset`).
-                log.mark.warn("ref={x:0>32}: worker op={d} index={d}: the CALL of .{s} " ++
-                    "could not be sent", .{
-                    slot.reference,
-                    slot.sidecar.worker_completes_op,
-                    slot.sidecar.worker_completes_index,
-                    @tagName(msg.operation),
-                });
-                server.pipeline_reset(slot);
-                return true;
-            }
+            );
+            assert(sent);
             slot.sidecar.request_id = request_id;
             Server.Failures.call_sent(slot, .route_prefetch_pending);
             slot.stage = .route_prefetch_pending;
