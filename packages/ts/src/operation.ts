@@ -24,17 +24,19 @@
 // call from a callback that outlives its run finds that run's scope
 // closed and throws. A worker process runs one run at a time
 // (docs/internal/lifecycles.md), so a scope that is still open is the
-// one run of this process.
+// one run of this process, and a call that finds no scope while a run
+// is open is that run's, made from a callback that lost its scope.
 //
 // A call that breaks a rule (a second call, an operation the worker's
-// body does not name, an id or data that is not one) throws, and marks
-// the run: the run fails with that error whatever the function does
-// with the throw. A worker that catches it and goes on must not have
-// its run taken as one that named nothing.
+// body does not name, an id or data that is not one, a call that lost
+// its run's scope) throws, and marks the run: the run fails with that
+// error whatever the function does with the throw. A worker that
+// catches it and goes on must not have its run taken as one that named
+// nothing.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { worker_result_max } from "./protocol_generated.ts";
-import { idBytes, idPattern } from "./worker.ts";
+import { bodyJson, idBytes, idPattern } from "./worker.ts";
 import { assert, type Operations } from "./types.ts";
 
 /** One `operation.<name>(id, data)` call, in wire form. */
@@ -82,6 +84,17 @@ const scopes_key = Symbol.for("tigerweb-node.operation.scopes");
 const scopes_holder = globalThis as { [scopes_key]?: AsyncLocalStorage<RunScope> };
 const scopes = (scopes_holder[scopes_key] ??= new AsyncLocalStorage<RunScope>());
 
+// The run that is open in this process, if any, beside the store and
+// shared the same way. A process runs one run at a time, so a call that
+// finds no scope while a run is open is that run's: its execution lost
+// the scope on the way (a library that runs a callback from a queue or
+// a pool it set up outside the run). Such a call is refused, and the
+// run is marked: a worker that swallows the throw in that callback must
+// not end as one that named nothing.
+const open_key = Symbol.for("tigerweb-node.operation.open");
+const open_holder = globalThis as { [open_key]?: { scope: RunScope | null } };
+const open = (open_holder[open_key] ??= { scope: null });
+
 /**
  * Run the worker `fn` in `scope`, for the worker host. Resolves when
  * the run is over and named what `scope.call` holds (or nothing).
@@ -96,6 +109,8 @@ export async function runWorker<C, D>(
 ): Promise<void> {
   assert(scope.open && scope.call === null && scope.refused === null,
     "runWorker: a scope serves one run of one worker");
+  assert(open.scope === null, "runWorker: a process runs one worker's run at a time");
+  open.scope = scope;
   let returned: unknown = undefined;
   let threw = false;
   let thrown: unknown = null;
@@ -105,6 +120,8 @@ export async function runWorker<C, D>(
     threw = true;
     thrown = e;
   } finally {
+    assert(open.scope === scope, "runWorker: the open run is this one until it settles");
+    open.scope = null;
     scope.open = false;
   }
   if (scope.refused !== null) throw scope.refused;
@@ -124,9 +141,19 @@ const encoder = new TextEncoder();
 function call(name: string, id: unknown, data: unknown): void {
   const scope = scopes.getStore();
   if (scope === undefined) {
-    throw new Error(
-      `operation.${name}: only a worker can name an operation. This call is not inside a ` +
-      `[worker]'s run (a handle, a prefetch, a route, a render and code run at import cannot).`);
+    const lost = open.scope;
+    if (lost === null) {
+      throw new Error(
+        `operation.${name}: only a worker can name an operation. This call is not inside a ` +
+        `[worker]'s run (a handle, a prefetch, a route, a render and code run at import cannot).`);
+    }
+    assert(lost.open, "the open run's scope is open until it settles");
+    const error = new Error(
+      `operation.${name}: the worker .${lost.worker} is running, but this call lost its run: ` +
+      `it was made from a callback that a library ran outside the run's execution. Name the ` +
+      `operation from the worker's own code, after an await of that callback's result.`);
+    if (lost.refused === null) lost.refused = error;
+    throw error;
   }
   if (!scope.open) {
     throw new Error(
@@ -152,16 +179,9 @@ function call(name: string, id: unknown, data: unknown): void {
   if (typeof id !== "string" || !idPattern.test(id)) {
     refuse(`the first argument is the id, 32 hex characters; got ${JSON.stringify(id)}`);
   }
-  if (data !== undefined && (data === null || typeof data !== "object" || Array.isArray(data))) {
-    refuse(`the data is an object, the body the operation is given; got ${JSON.stringify(data)}`);
-  }
-  let json: string;
-  try {
-    json = JSON.stringify(data ?? {});
-  } catch (e: any) {
-    return refuse(`the data cannot be written as JSON: ${e?.message ?? e}`);
-  }
-  const dataBytes = encoder.encode(json);
+  const checked = bodyJson(data, "the data", "the body the operation is given");
+  if ("refused" in checked) return refuse(checked.refused);
+  const dataBytes = encoder.encode(checked.json);
   if (dataBytes.length > worker_result_max) {
     refuse(`the data is ${dataBytes.length} bytes of JSON; the most is ${worker_result_max}`);
   }

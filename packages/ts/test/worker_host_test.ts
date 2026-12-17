@@ -7,10 +7,14 @@
 // the owner, then server_seq. The test plays the server's side of a
 // run's queries too. What the server makes of a RESULT, and when it
 // withdraws a slot, is tested in the simulation; this is the process's
-// half. It needs no native addon: the host is given the region.
+// half, up to the point where it is spent and its loop exits. It needs
+// no native addon: the host is given the region.
 //
 // Run: npx tsx packages/ts/test/worker_host_test.ts
 
+import { AsyncResource } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
 import { operation } from "../src/operation.ts";
 import { crcFrame } from "../src/shm_layout.ts";
@@ -57,6 +61,10 @@ const seen: Record<string, unknown> = {};
 let release: () => void = () => {};
 const held = () => new Promise<void>((resolve) => { release = resolve; });
 
+/** A library's queue, set up before any run: what it runs has lost the
+ *  run's scope (operation.ts). */
+const pool = new AsyncResource("pool");
+
 const workerFunctions: Record<string, any> = Object.assign(Object.create(null), {
   send_note: {
     fn: async (ctx: any) => {
@@ -67,6 +75,15 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
     timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
   },
   quiet: { fn: async () => {}, timeout_ms: 30_000, failed: "note_failed", operations: [] },
+  lost: {
+    fn: async (ctx: any) => {
+      await Promise.resolve();
+      pool.runInAsyncScope(() => {
+        try { operation.note_sent(ctx.id, {}); } catch { /* the callback swallows it */ }
+      });
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
+  },
   boom: {
     fn: async () => { throw new Error("the provider is down"); },
     timeout_ms: 30_000, failed: "note_failed", operations: [],
@@ -246,7 +263,9 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     result === null ? "" : decoder.decode(result.subarray(19)));
 }
 
-// --- What else a run can end as: nothing named, a throw, a value returned.
+// --- What else a run can end as: nothing named, a throw, a value
+// returned. A run that ended cleanly leaves its process to run the next;
+// each failure is on a process of its own, which runs nothing after it.
 {
   console.log("other ends of a run:");
   const { buf, host } = regionWithHost();
@@ -256,29 +275,59 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   check("named nothing: success, operation 0, nothing after",
     none !== null && none.length === 3 && none[0] === ResultFlag.success &&
     none.readUInt16BE(1) === 0, String(none?.toString("hex")));
+  check("named nothing: the process runs the next run", !host.spent);
+  dispatch(buf, 0, mine, 47n, "send_note", "{\"at\":8}");
+  await pump(host, () => !host.running && resultOf(buf, 0, 47n) !== null);
+  const named = resultOf(buf, 0, 47n);
+  check("and it does", named !== null && named[0] === ResultFlag.success &&
+    named.readUInt16BE(1) === 3 && !host.spent);
 
-  dispatch(buf, 0, mine, 43n, "boom", "{}");
-  await pump(host, () => !host.running && resultOf(buf, 0, 43n) !== null);
-  const threw = resultOf(buf, 0, 43n);
-  check("threw: failure, then what it threw", threw !== null &&
-    threw[0] === ResultFlag.failure && decoder.decode(threw.subarray(1)) === "the provider is down",
-    String(threw && decoder.decode(threw)));
-  check("and it is reported", reported.at(-1) === "[worker] .boom failed: the provider is down",
+  const failures: Array<[string, bigint, string, string, (text: string) => boolean]> = [
+    ["threw: failure, then what it threw", 43n, "boom", "{}",
+      (text) => text === "the provider is down"],
+    ["returned a value: a failure", 44n, "returns", "{}",
+      (text) => text.includes("a worker returns nothing")],
+    ["data that is not an object: a failure", 45n, "quiet", "[1]",
+      (text) => text === "the CALL of .quiet has data that is not an object"],
+    ["a call that lost the run's scope, swallowed: a failure, not none", 48n, "lost", "{}",
+      (text) => text.startsWith("operation.note_sent: the worker .lost is running, but this " +
+        "call lost its run")],
+  ];
+  for (const [what, requestId, name, data, textOk] of failures) {
+    const { buf, host } = regionWithHost();
+    dispatch(buf, 0, mine, requestId, name, data);
+    await pump(host, () => !host.running && resultOf(buf, 0, requestId) !== null);
+    const result = resultOf(buf, 0, requestId);
+    const text = result === null ? "" : decoder.decode(result.subarray(1));
+    check(what, result !== null && result[0] === ResultFlag.failure && textOk(text), text);
+  }
+  check("and it is reported", reported.includes("[worker] .boom failed: the provider is down"),
     String(reported.at(-1)));
+}
 
-  dispatch(buf, 0, mine, 44n, "returns", "{}");
-  await pump(host, () => !host.running && resultOf(buf, 0, 44n) !== null);
-  const returned = resultOf(buf, 0, 44n);
-  check("returned a value: a failure", returned !== null && returned[0] === ResultFlag.failure &&
-    decoder.decode(returned.subarray(1)).includes("a worker returns nothing"));
+// --- A run that failed: its process runs nothing more, and is spent
+// (its loop exits) once the server has taken the RESULT, which it shows
+// by withdrawing the slot.
+{
+  console.log("a process after a run that failed:");
+  const { buf, host } = regionWithHost();
+  dispatch(buf, 0, mine, 80n, "boom", "{}");
+  await pump(host, () => !host.running && resultOf(buf, 0, 80n) !== null);
+  check("not spent while the server has not taken the RESULT", !host.spent);
+  dispatch(buf, 1, mine, 81n, "quiet", "{}");
+  check("a CALL meanwhile is not run", !host.poll() && !host.running &&
+    answerOf(buf, 1) === null);
+  buf.writeBigUInt64LE(0n, headerOf(0) + SlotHeader.owner.offset);
+  check("spent once the slot is withdrawn", host.spent);
 
-  dispatch(buf, 0, mine, 45n, "quiet", "[1]");
-  await pump(host, () => !host.running && resultOf(buf, 0, 45n) !== null);
-  const array = resultOf(buf, 0, 45n);
-  check("data that is not an object: a failure", array !== null &&
-    array[0] === ResultFlag.failure &&
-    decoder.decode(array.subarray(1)) === "the CALL of .quiet has data that is not an object",
-    String(array && decoder.decode(array)));
+  // The server gave the slot to this process again, for another run,
+  // before it saw the process go: the RESULT was taken all the same.
+  const again = regionWithHost();
+  dispatch(again.buf, 0, mine, 82n, "boom", "{}");
+  await pump(again.host, () => !again.host.running && resultOf(again.buf, 0, 82n) !== null);
+  dispatch(again.buf, 0, mine, 83n, "quiet", "{}");
+  check("spent once the slot holds another exchange", again.host.spent &&
+    !again.host.poll() && !again.host.running);
 }
 
 // --- A failure's text is cut to what a RESULT carries.
@@ -354,6 +403,9 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     answer !== null && answer.length === 0, String(answer?.length));
   check("and it is reported", reported.at(-1)?.startsWith(
     "[worker] .waits ended after the server stopped its run") === true, String(reported.at(-1)));
+  check("the process is spent at once: the server decided the run's end", host.spent);
+  dispatch(buf, 1, mine, 62n, "quiet", "{}");
+  check("and runs nothing more", !host.poll() && !host.running && answerOf(buf, 1) === null);
 }
 
 // --- A slot that names another process by the time the run ends is not
@@ -369,7 +421,7 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   await pump(host, () => !host.running);
   check("a slot given to another process: the run is stopped, and nothing written",
     seen.aborted === true && buf.readUInt32LE(headerOf(0) + sidecarSeqAt) === sidecarSeq &&
-    buf.readUInt32LE(headerOf(0) + responseLenAt) === 0);
+    buf.readUInt32LE(headerOf(0) + responseLenAt) === 0 && host.spent);
 }
 
 // --- A region whose slots cannot hold the largest RESULT is refused.
@@ -416,6 +468,27 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   host.poll();
   release();
   await pump(host, () => !host.running);
+}
+
+// --- What a process is, the server says in TIGERWEB_ROLE. The bin
+// refuses to start without it, naming it, rather than run as a request
+// process; ROLE, a name a developer's wrapper may use, is not read.
+{
+  console.log("the role, in the environment:");
+  const bin = fileURLToPath(new URL("../src/bin/tigerweb-sidecar.ts", import.meta.url));
+  const start = (role: Record<string, string>) => {
+    const env: Record<string, string | undefined> = { ...process.env, ...role };
+    if (!("TIGERWEB_ROLE" in role)) delete env.TIGERWEB_ROLE;
+    return spawnSync(process.execPath, ["--import", "tsx", bin, "tiger-test", ""],
+      { env, encoding: "utf8", timeout: 30_000 });
+  };
+  const unset = start({ ROLE: "worker" });
+  check("unset: an error that names it, and the process exits", unset.status === 1 &&
+    unset.stderr.includes("error: TIGERWEB_ROLE is not set"), `${unset.status} ${unset.stderr}`);
+  const wrong = start({ TIGERWEB_ROLE: "workers" });
+  check("a value that is no role: an error", wrong.status === 1 &&
+    wrong.stderr.includes("error: TIGERWEB_ROLE is \"workers\"; it is \"requests\" or \"worker\""),
+    `${wrong.status} ${wrong.stderr}`);
 }
 
 if (failed > 0) {

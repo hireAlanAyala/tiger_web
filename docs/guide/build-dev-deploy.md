@@ -106,11 +106,13 @@ arguments.
 - What follows `--` is the command that runs your sidecar. The server
   starts it, starts it again if it dies, and tells it where to attach
   through two environment variables, `SHM` and `SOCK`: the same two
-  your `.tigerweb` start hook is given by `dev`. A third, `ROLE`, says
-  what the process is: `requests`, or `worker`.
+  your `.tigerweb` start hook is given by `dev`. A third,
+  `TIGERWEB_ROLE`, says what the process is: `requests`, or `worker`.
+  The sidecar refuses to start without it, so a wrapper that clears
+  the environment has to pass all three on.
 - In a project with workers the server also starts worker processes,
   4 unless `--workers=N` (1 to 16) says otherwise, each the same
-  command with `ROLE=worker`; `dev` starts 2. A worker process runs one
+  command with `TIGERWEB_ROLE=worker`; `dev` starts 2. A worker process runs one
   worker at a time and no request handler ([workers](workers.md),
   "Worker processes, and what waits when they are busy").
 - A handler that never returns (a loop that does not end) is given 5

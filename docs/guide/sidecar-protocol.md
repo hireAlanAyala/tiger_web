@@ -78,9 +78,9 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
   `tiger-web build` refuses the next sidecar it starts until it is
   restarted. Replay does not compare it.
 - `role` is what this process is for: 1 `requests`, 2 `worker`. The
-  server starts each process with `ROLE` in its environment, beside
-  `SHM` and `SOCK` (`requests` or `worker`; unset means `requests`),
-  and the process sends it back here. A request process is given
+  server starts each process with `TIGERWEB_ROLE` in its environment,
+  beside `SHM` and `SOCK` (`requests` or `worker`; a sidecar started
+  without it refuses to start), and the process sends it back here. A request process is given
   request CALLs and never a worker's; a worker process is given
   workers' CALLs, one at a time, and never a request's. Any other byte
   is refused as a READY of the wrong length is, and so is a worker
@@ -799,7 +799,7 @@ An adapter must:
      [handle_render CALL args](#handle_render-call-args)).
    - `submitted_prefetch` (name = "submitted_prefetch") — the first
      trip of an operation a worker submitted: run its `prefetch`.
-4. **Poll worker slots, in a worker process** (`ROLE=worker`): same
+4. **Poll worker slots, in a worker process** (`TIGERWEB_ROLE=worker`): same
    protocol, different region, one run at a time. Worker CALLs name
    the worker function. QUERY sub-protocol for database reads during
    worker execution; the RESULT names the operation, and a withdrawn

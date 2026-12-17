@@ -2,7 +2,7 @@
 // run at a time and nothing else.
 //
 // The server starts worker processes beside the request sidecars
-// (`ROLE=worker`, bin/tigerweb-sidecar.ts). Each opens the worker region
+// (`TIGERWEB_ROLE=worker`, bin/tigerweb-sidecar.ts). Each opens the worker region
 // (`<shm>-workers`), not the request region, sends READY with its role,
 // and polls the slots for a CALL that names it (worker_slot.ts). A run
 // is the worker's function, given `ctx = { id, data, signal }` and a
@@ -25,6 +25,18 @@
 // A server that names this process in a second slot while a run is on
 // has broken the rule this rests on; the process ends, and the server
 // ends both runs as it ends any run whose process is gone.
+//
+// A process runs a second run only after a first that ended cleanly:
+// its function resolved, and its RESULT was taken. A run that threw (or
+// was refused) or that the server stopped may leave timers, listeners
+// and rejections behind, and the next run would meet them. So after
+// such a run the host runs nothing more and the process exits once the
+// server has its answer: a RESULT that failed once the slot no longer
+// holds it (the server withdraws a slot when it reads a RESULT), a
+// stopped run at once (the server decided its end when it stopped it).
+// The server sees the control connection close, and whoever started the
+// process starts a fresh one (supervisor.zig, `tiger-web dev`), as it
+// does for a process the server killed.
 
 import {
   ResultFlag, worker_queries_max, worker_result_max, ProcessRole,
@@ -107,6 +119,12 @@ const id_size = 16;
  *  and data of `worker_result_max`. A slot's area holds it. */
 const result_frame_max = 1 + 8 + 1 + 2 + id_size + worker_result_max;
 
+/** The run that ended this process's use: one that did not end cleanly. */
+interface Ended {
+  slot: number;
+  requestId: bigint;
+}
+
 /** The run this process is on. */
 interface Run {
   slot: number;
@@ -134,6 +152,8 @@ export class WorkerHost {
   private readonly queryBuf: Uint8Array;
   private readonly queryDv: DataView;
   private run: Run | null = null;
+  /** Set when a run ends without ending cleanly: no run starts after it. */
+  private ended: Ended | null = null;
 
   constructor(
     region: WorkerRegion, processId: bigint,
@@ -162,11 +182,30 @@ export class WorkerHost {
   }
 
   /**
+   * True once a run that did not end cleanly has ended and the server
+   * has its answer: the process is to exit (the header says why). Its
+   * slot no longer names this process, or names it for another
+   * exchange (a CALL the server gave after it took the answer, which
+   * ends with this process as any run of a lost process does).
+   */
+  get spent(): boolean {
+    const ended = this.ended;
+    if (ended === null) return false;
+    assert(this.run === null, "no run starts after one that did not end cleanly");
+    const header = this.slotHeader(ended.slot);
+    return !this.slotNamesThis(ended.slot) ||
+      !workerSlotHolds(this.region.buf, header, ended.requestId);
+  }
+
+  /**
    * Look at every slot once: start the run of a new CALL that names this
    * process, and abort the run whose slot no longer names it. True when
    * something was there to see.
    */
   poll(): boolean {
+    // A process whose run did not end cleanly runs nothing more; it
+    // waits for the server to take its answer, then exits (`spent`).
+    if (this.ended !== null) return false;
     const { buf, slotCount, frameMax } = this.region;
     let seen = false;
     for (let slot = 0; slot < slotCount; slot++) {
@@ -247,6 +286,7 @@ export class WorkerHost {
   /** The run's function has settled: answer its slot, and be free. */
   private finish(run: Run, result: WorkerResult): void {
     assert(this.run === run, "a process runs one run at a time");
+    assert(this.ended === null, "no run starts after one that did not end cleanly");
     const { buf } = this.region;
     const header = this.slotHeader(run.slot);
     const owner = workerSlotOwner(buf, header);
@@ -256,10 +296,13 @@ export class WorkerHost {
       // (a second CALL is refused by `poll`).
       assert(workerSlotHolds(buf, header, run.requestId), "the slot is on this run's exchange");
       this.resultWrite(header, run.requestId, result);
+      // What it threw is reported already (`execute`).
+      if (result.kind === "threw") this.ended = { slot: run.slot, requestId: run.requestId };
       return;
     }
+    this.ended = { slot: run.slot, requestId: run.requestId };
     this.report(`[worker] .${run.worker} ended after the server stopped its run: its result ` +
-      "is not sent");
+      "is not sent, and this process exits; the next run starts in a fresh one");
     // A stopped run's slot is given to no other run until this answer
     // frees it. A slot that names another process is not this one's.
     if (owner === 0n) workerSlotStopped(buf, header);
@@ -462,6 +505,11 @@ export function createWorkerHost(
   // while a run is on: its stop is seen at the next look.
   let lastWork = performance.now();
   const loop = () => {
+    if (host.spent) {
+      // The exit the header describes: not a failure of the process.
+      console.error("[worker] exiting after a run that did not end cleanly");
+      process.exit(0);
+    }
     if (host.poll() || host.running) lastWork = performance.now();
     if (performance.now() - lastWork >= idle_after_ms) setTimeout(loop, 1);
     else setImmediate(loop);

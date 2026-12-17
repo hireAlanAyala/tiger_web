@@ -88,7 +88,7 @@ client knows whether to ask again.
 its process** (2026-12-17; the owner's ruling 4 of piece 10: workers
 get `ctx.signal`, and the framework stops a worker at its timeout).
 Workers run in processes of their own, started by the server's
-supervisor (`ROLE=worker` in their environment, beside `SHM` and
+supervisor (`TIGERWEB_ROLE=worker` in their environment, beside `SHM` and
 `SOCK`; the same `start` hook), 4 by default (`--workers`, 1 to
 `worker_processes_max`, 16), 2 under `dev`, none for a project with no
 worker. No request handler runs in a worker process, and a worker

@@ -113,7 +113,7 @@ change if the owner decides otherwise.
 - **Smaller**: a submitted operation with no route may not have a
   `[render]`; no target's `[handle]` may be skipped; failure-record
   kind 2 is renamed `submitted` without a format change; the role
-  reaches the bin as `ROLE` in the environment, so no `start` line
+  reaches the bin as `TIGERWEB_ROLE` in the environment, so no `start` line
   changes.
 
 ## Why

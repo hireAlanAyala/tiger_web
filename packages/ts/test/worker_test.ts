@@ -121,6 +121,35 @@ check("a call outside any handle throws",
     scope.dispatches.length === dispatches_per_handle_max);
 }
 
+// --- A body is a JSON object, as `operation`'s data is (bodyJson,
+// worker.ts): the server hands it to the worker as its `ctx.data`. One
+// that is not is refused at the call, not later in the worker process.
+{
+  const scope = new DispatchScope("bodies");
+  const refusals: Array<[string, unknown, string]> = [
+    ["an array", [1], "the body is an object, the data the worker is given; got [1]"],
+    ["null", null, "got null"],
+    ["a string", "x", "got \"x\""],
+    ["a number", 5, "got 5"],
+    ["a bigint", 5n, "got a bigint"],
+    ["an object JSON cannot write", { amount: 1n }, "the body cannot be written as JSON"],
+    ["an object that writes as an array", { toJSON: () => [1] },
+      "written as JSON it is [1]"],
+    ["a Date, which writes as a string", new Date(0), "written as JSON it is \"1970"],
+  ];
+  const refused: string[] = [];
+  runHandle(scope, () => {
+    for (const [what, body, text] of refusals) {
+      if (!throws(() => worker.a(id_a, body as any), `worker.a: `) ||
+        !throws(() => worker.a(id_a, body as any), text)) refused.push(what);
+    }
+    worker.a(id_a, { amount: 5 });
+  }, null, null);
+  check("a body that is not a JSON object throws", refused.length === 0, refused.join(", "));
+  check("only the object was recorded",
+    scope.dispatches.length === 1 && decoder.decode(scope.dispatches[0].body) === '{"amount":5}');
+}
+
 // --- `worker` holds nothing and takes nothing.
 check("nothing can be assigned to worker",
   throws(() => { (worker as any).charge_payment = () => {}; }, "nothing can be assigned"));
