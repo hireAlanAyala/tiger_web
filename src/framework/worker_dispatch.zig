@@ -846,7 +846,7 @@ const test_timeout_ticks: u32 = 3000;
 const test_grace_ticks: u32 = 500;
 
 const TestDispatch = WorkerDispatchType(4);
-const State = TestDispatch.Entry.State;
+const EntryState = TestDispatch.Entry.State;
 
 // Local DummyStorage for tests — can't import fuzz_lib.zig (outside module path).
 const DummyStorage = struct {
@@ -898,7 +898,7 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
         test_timeout_ticks,
     );
 
-    try testing.expectEqual(State.in_flight, wd.entries[slot].state);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[slot].state);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].request_id);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].dispatch_op);
     try testing.expectEqual(@as(u32, 100), wd.entries[slot].dispatched_tick);
@@ -933,7 +933,7 @@ test "WorkerDispatch: a RESULT naming an operation completes the run" {
     wd.poll_completions(&DummyStorage{}, 250);
 
     const entry = &wd.entries[0];
-    try testing.expectEqual(State.completed, entry.state);
+    try testing.expectEqual(EntryState.completed, entry.state);
     try testing.expectEqual(TestDispatch.Entry.ResultKind.named, entry.result_kind);
     try testing.expectEqual(@as(protocol.OperationValue, 7), entry.result_operation);
     try testing.expectEqual(@as(u128, 0xAB), entry.result_id);
@@ -948,7 +948,7 @@ test "WorkerDispatch: a RESULT naming an operation completes the run" {
 
     try testing.expect(wd.take_completed().? == entry);
     wd.release(entry);
-    try testing.expectEqual(State.free, wd.entries[0].state);
+    try testing.expectEqual(EntryState.free, wd.entries[0].state);
     try testing.expect(wd.idle(test_owner));
     try testing.expectEqual(@as(?u8, 0), wd.acquire_slot());
     wd.invariants();
@@ -968,7 +968,7 @@ test "WorkerDispatch: a RESULT naming none, one that threw, and one that is no w
     wd.poll_completions(&DummyStorage{}, 20);
     wd.invariants();
 
-    try testing.expectEqual(State.completed, wd.entries[0].state);
+    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
     try testing.expectEqual(TestDispatch.Entry.ResultKind.none, wd.entries[0].result_kind);
     try testing.expectEqual(TestDispatch.Entry.RunFailure.none, wd.entries[0].run_failure);
     try testing.expectEqual(@as(usize, 0), wd.entries[0].result_data_slice().len);
@@ -977,7 +977,7 @@ test "WorkerDispatch: a RESULT naming none, one that threw, and one that is no w
     try testing.expectEqual(TestDispatch.Entry.RunFailure.threw, wd.entries[1].run_failure);
     try testing.expectEqualSlices(u8, "error: card declined", wd.entries[1].result_data_slice());
 
-    try testing.expectEqual(State.completed, wd.entries[2].state);
+    try testing.expectEqual(EntryState.completed, wd.entries[2].state);
     try testing.expectEqual(
         TestDispatch.Entry.RunFailure.answer_malformed,
         wd.entries[2].run_failure,
@@ -1001,14 +1001,14 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
 
     // Not past its deadline yet.
     try testing.expect(wd.expire_past_deadline(100 + test_timeout_ticks - 1) == null);
-    try testing.expectEqual(State.in_flight, wd.entries[0].state);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
 
     // Past it: returned, and still the caller's to stop.
     const expired = wd.expire_past_deadline(100 + test_timeout_ticks).?;
     try testing.expectEqual(@as(u64, 20), expired.dispatch_op);
-    try testing.expectEqual(State.in_flight, expired.state);
+    try testing.expectEqual(EntryState.in_flight, expired.state);
     wd.stop(expired, 100 + test_timeout_ticks, test_grace_ticks);
-    try testing.expectEqual(State.stopping, expired.state);
+    try testing.expectEqual(EntryState.stopping, expired.state);
     try testing.expectEqual(@as(u64, 0), wd.region.?.slots[0].header.owner);
     try testing.expect(wd.expire_past_deadline(9000) == null);
     try testing.expect(wd.take_completed() == null);
@@ -1021,13 +1021,13 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
     // may still be in its run, so the entry waits.
     simulate_named(&wd, 0, 1, 7, 1, "{}");
     wd.poll_completions(&DummyStorage{}, 3200);
-    try testing.expectEqual(State.stopping, wd.entries[0].state);
+    try testing.expectEqual(EntryState.stopping, wd.entries[0].state);
     try testing.expectEqual(@as(u16, 0), wd.entries[0].result_len);
 
     // The process says it is free: the empty answer.
     simulate_stopped_answer(&wd, 0);
     wd.poll_completions(&DummyStorage{}, 3201);
-    try testing.expectEqual(State.free, wd.entries[0].state);
+    try testing.expectEqual(EntryState.free, wd.entries[0].state);
     try testing.expect(wd.idle(test_owner));
     try testing.expect(wd.stop_overdue(1_000_000) == null);
     wd.invariants();
@@ -1095,11 +1095,11 @@ test "WorkerDispatch: each run is past its deadline at its own timeout" {
     const short = wd.expire_past_deadline(200 + timeout_short_ticks).?;
     try testing.expectEqual(@as(u64, 41), short.dispatch_op);
     wd.stop(short, 200 + timeout_short_ticks, test_grace_ticks);
-    try testing.expectEqual(State.in_flight, wd.entries[0].state);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
 
     // Everything short of its own: still running.
     try testing.expect(wd.expire_past_deadline(100 + timeout_long_ticks - 1) == null);
-    try testing.expectEqual(State.in_flight, wd.entries[0].state);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
     const long = wd.expire_past_deadline(100 + timeout_long_ticks).?;
     try testing.expectEqual(@as(u64, 40), long.dispatch_op);
     wd.stop(long, 100 + timeout_long_ticks, test_grace_ticks);
@@ -1187,7 +1187,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
         wd.poll_completions(&storage, 0);
 
         try testing.expectEqual(@as(u32, query_id) + 1, calls);
-        try testing.expectEqual(State.in_flight, wd.entries[0].state);
+        try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
         // The answer: [tag][request_id][query_id][row set of 6 bytes].
         try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
         try testing.expectEqual(@intFromEnum(protocol.CallTag.query_result), slot.request[0]);
@@ -1200,7 +1200,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     simulate_query(&wd, 0, request_id, constants.worker_queries_max, .query);
     wd.poll_completions(&storage, 0);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
-    try testing.expectEqual(State.completed, wd.entries[0].state);
+    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
     try testing.expectEqual(
         TestDispatch.Entry.RunFailure.queries_too_many,
         wd.entries[0].run_failure,
@@ -1243,7 +1243,7 @@ test "WorkerDispatch: a read of one row that finds two fails; a list may hold an
     simulate_query(&wd, 0, request_id, 2, .query);
     wd.poll_completions(&CountingStorage{ .calls = &calls, .rows = 2 }, 0);
     try testing.expectEqual(@as(u32, 1 + 8 + 2), slot.header.request_len);
-    try testing.expectEqual(State.in_flight, wd.entries[0].state);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
     // A list of two: the row set.
     simulate_query(&wd, 0, request_id, 3, .query_all);
     wd.poll_completions(&CountingStorage{ .calls = &calls, .rows = 2 }, 0);
@@ -1264,8 +1264,8 @@ test "WorkerDispatch: a process that ended loses its run" {
     try testing.expectEqual(@as(u64, 1), lost.dispatch_op);
     wd.end_lost(lost);
     try testing.expect(wd.entry_of(test_owner) == null);
-    try testing.expectEqual(State.free, wd.entries[0].state);
-    try testing.expectEqual(State.in_flight, wd.entries[1].state);
+    try testing.expectEqual(EntryState.free, wd.entries[0].state);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[1].state);
 
     // An answered run is not lost with its process: its answer is
     // taken as any other.

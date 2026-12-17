@@ -2105,20 +2105,6 @@ pub const TestHarness = struct {
         return null;
     }
 
-    /// What the test, playing a worker process, answers a run with.
-    pub const WorkerAnswer = union(enum) {
-        /// It returned having named no operation.
-        none,
-        /// It returned after `operation.<operation>(id, data)`.
-        named: struct { operation: App.Operation, id: u128, data: []const u8 },
-        /// It threw: its text.
-        threw: []const u8,
-        /// A RESULT's payload, from its flag on, as it is: an answer no
-        /// correct worker host gives (`protocol.parse_worker_result`
-        /// refuses it, or it names what the worker may not).
-        raw: []const u8,
-    };
-
     /// Play the worker process the unanswered run was given to: write
     /// its RESULT into its worker slot.
     pub fn worker_answer(h: *TestHarness, answer: WorkerAnswer) void {
@@ -2497,7 +2483,18 @@ pub const TestHarness = struct {
 };
 
 /// What the test, playing a worker process, answers a run with.
-pub const WorkerAnswer = TestHarness.WorkerAnswer;
+pub const WorkerAnswer = union(enum) {
+    /// It returned having named no operation.
+    none,
+    /// It returned after `operation.<operation>(id, data)`.
+    named: struct { operation: App.Operation, id: u128, data: []const u8 },
+    /// It threw: its text.
+    threw: []const u8,
+    /// A RESULT's payload, from its flag on, as it is: an answer no
+    /// correct worker host gives (`protocol.parse_worker_result`
+    /// refuses it, or it names what the worker may not).
+    raw: []const u8,
+};
 
 pub fn two_slots_handle_pending(h: *TestHarness) bool {
     comptime assert(@import("build_options").pipeline_slots == 2);

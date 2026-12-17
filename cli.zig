@@ -1195,6 +1195,14 @@ const package_files = .{
         @embedFile("packages/ts/src/worker_slot.ts"),
     },
     .{
+        "node_modules/tigerweb-node/src/worker_host.ts",
+        @embedFile("packages/ts/src/worker_host.ts"),
+    },
+    .{
+        "node_modules/tigerweb-node/src/operation.ts",
+        @embedFile("packages/ts/src/operation.ts"),
+    },
+    .{
         "node_modules/tigerweb-node/src/route_request.ts",
         @embedFile("packages/ts/src/route_request.ts"),
     },

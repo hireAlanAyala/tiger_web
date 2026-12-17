@@ -249,22 +249,23 @@ comptime {
     }
 }
 
-/// The operation the framework submits when a run of `worker` fails.
-pub fn worker_failure(worker: Operation) Operation {
-    assert(worker.is_worker());
-    const failure = worker_failures[@intFromEnum(worker)].?;
+/// The operation the framework submits when a run of `worker_operation`
+/// fails.
+pub fn worker_failure(worker_operation: Operation) Operation {
+    assert(worker_operation.is_worker());
+    const failure = worker_failures[@intFromEnum(worker_operation)].?;
     // A worker's failure operation is submitted (`worker_failures_check`).
     assert(!failure.is_worker());
     assert(is_submitted(failure));
     return failure;
 }
 
-/// Whether `worker`'s body names `target`, `operation.<target>(`: what
-/// a run of it may submit. A target that is no operation, a worker or a
-/// failure operation is named by none, so this is false for it.
-pub fn worker_names(worker: Operation, target: Operation) bool {
-    assert(worker.is_worker());
-    const named = worker_operations[@intFromEnum(worker)];
+/// Whether `worker_operation`'s body names `target`, `operation.<target>(`:
+/// what a run of it may submit. A target that is no operation, a worker or
+/// a failure operation is named by none, so this is false for it.
+pub fn worker_names(worker_operation: Operation, target: Operation) bool {
+    assert(worker_operation.is_worker());
+    const named = worker_operations[@intFromEnum(worker_operation)];
     assert(named.len < worker_operations.len);
     for (named) |candidate| {
         if (candidate == target) return true;

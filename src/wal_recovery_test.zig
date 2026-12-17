@@ -379,6 +379,7 @@ test "recovery: each of the four entries that end a dispatch resolves it, once (
     {
         var wal = try f.start();
         defer wal.deinit();
+
         for (&ops) |*op| op.* = f.dispatch(&wal);
         open = f.dispatch(&wal);
         for (kinds, ops) |flags, op| f.resolve(&wal, op, flags);
@@ -405,6 +406,7 @@ test "recovery: a second resolve of one dispatch, and one of none, are counted (
     {
         var wal = try f.start();
         defer wal.deinit();
+
         const op = f.dispatch(&wal);
         f.resolve(&wal, op, .dead_dispatch);
         // The same dispatch again: a server that resolved it twice.

@@ -246,6 +246,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     if (opts.sidecar_argv) |argv| {
         var env_requests = try sidecar_env_init(allocator, &server, sidecar_path.?, .requests);
         defer env_requests.deinit();
+
         var env_workers = try sidecar_env_init(allocator, &server, sidecar_path.?, .worker);
         defer env_workers.deinit();
 

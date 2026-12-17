@@ -497,8 +497,10 @@ test "process_of_group: the process that started the group, and only it" {
 test "init: the processes that answer requests, then the workers, each in its role's environment" {
     var env_requests = std.process.EnvMap.init(std.testing.allocator);
     defer env_requests.deinit();
+
     var env_workers = std.process.EnvMap.init(std.testing.allocator);
     defer env_workers.deinit();
+
     try env_role_put(&env_requests, .requests);
     try env_role_put(&env_workers, .worker);
 
@@ -537,6 +539,7 @@ test "init: the processes that answer requests, then the workers, each in its ro
 test "init: no worker processes for a project with no worker" {
     var env_requests = std.process.EnvMap.init(std.testing.allocator);
     defer env_requests.deinit();
+
     var env_workers = std.process.EnvMap.init(std.testing.allocator);
     defer env_workers.deinit();
 
@@ -557,6 +560,7 @@ test "init: no worker processes for a project with no worker" {
 test "env_role_put: the role's name, written over one the server's environment had" {
     var env = std.process.EnvMap.init(std.testing.allocator);
     defer env.deinit();
+
     try env.put(env_role_name, "requests");
     try env_role_put(&env, .worker);
     try std.testing.expectEqualStrings("worker", env.get(env_role_name).?);

@@ -582,6 +582,7 @@ test "worker: the operation a run names reads the rows as they are, and its entr
 
     var declarations = try Declarations.init(1);
     defer declarations.deinit();
+
     declarations.query(Declarations.sql, "changed");
     declarations.keys(1);
     h.sidecar.submitted_declarations = declarations.data();
