@@ -2,11 +2,16 @@
 //
 // This project as its server is compiled with it: operations,
 // statuses, routes, the queries the server runs itself, the
-// workers' timeouts, the crons' intervals, the live operations,
-// and the native handlers. The framework supplies the table
-// types.
+// workers' timeouts, failure operations and the operations they
+// name, the crons' intervals, the live operations, and the native
+// handlers. The framework supplies the table types.
 
 const std = @import("std");
+
+/// `body_max` in `.tigerweb`: the most bytes of a request's body,
+/// and of the body `route` returns.
+pub const request_body_max = 8192;
+pub const body_max = 8192;
 
 /// The project's operations, from operations.json. A value stands for
 /// its operation on the wire and in every WAL entry, so it never
@@ -45,6 +50,14 @@ pub const Operation = enum(u16) {
     create_item = 29,
     purge_login_codes = 30,
     logout_everywhere = 31,
+    image_failed = 32,
+    image_processed = 33,
+    order_email_failed = 34,
+    order_email_sent = 35,
+    payment_charged = 36,
+    payment_declined = 37,
+    payment_failed = 38,
+    retry_payment = 39,
 
     /// Derived by the scanner from each [handle]: an operation is a
     /// read only when its handler cannot write or dispatch. An
@@ -84,13 +97,21 @@ pub const Operation = enum(u16) {
             .create_item,
             .purge_login_codes,
             .logout_everywhere,
+            .image_failed,
+            .image_processed,
+            .order_email_failed,
+            .order_email_sent,
+            .payment_charged,
+            .payment_declined,
+            .payment_failed,
+            .retry_payment,
             => true,
         };
     }
 
-    /// The operation completes a worker dispatch: it has a [worker]
-    /// phase, and no route. A request never runs it. An operation
-    /// with no handler in the scan is not known to be one.
+    /// The operation is a worker: it has a [worker] phase, and is run
+    /// for a dispatch. A request never runs it. An operation with no
+    /// handler in the scan is not known to be one.
     pub fn is_worker(op: Operation) bool {
         return switch (op) {
             .charge_payment,
@@ -126,6 +147,14 @@ pub const Operation = enum(u16) {
             .create_item,
             .purge_login_codes,
             .logout_everywhere,
+            .image_failed,
+            .image_processed,
+            .order_email_failed,
+            .order_email_sent,
+            .payment_charged,
+            .payment_declined,
+            .payment_failed,
+            .retry_payment,
             => false,
         };
     }
@@ -145,14 +174,15 @@ pub const Status = enum(u8) {
     ok = 1,
     storage_error = 2,
     code_expired = 3,
-    failed = 4,
+    ignored = 4,
     insufficient_inventory = 5,
     invalid_code = 6,
     not_found = 7,
-    not_signed_in = 8,
-    order_not_pending = 9,
-    too_many_products = 10,
-    version_conflict = 11,
+    not_retryable = 8,
+    not_signed_in = 9,
+    order_not_pending = 10,
+    too_many_products = 11,
+    version_conflict = 12,
 
     pub fn from_string(name: []const u8) ?Status {
         inline for (@typeInfo(Status).@"enum".fields) |f| {
@@ -166,7 +196,7 @@ pub const Status = enum(u8) {
 /// operations.json. A sidecar reports the checksum of its registry
 /// in READY and the server refuses a different one. protocol.zig
 /// asserts at comptime that this equals the enum's own checksum.
-pub const registry_checksum: u32 = 0x19ae8567;
+pub const registry_checksum: u32 = 0x761a777e;
 
 /// The routes, from the handlers' `// match` directives, most specific
 /// pattern first. `Route` is the framework's route type for this
@@ -179,6 +209,7 @@ pub fn routes(comptime Route: type) []const Route {
         .{ .operation = .cancel_order, .method = .post, .pattern = "/orders/:id/cancel", .query_params = &.{} },
         .{ .operation = .complete_order, .method = .post, .pattern = "/orders/:id/complete", .query_params = &.{} },
         .{ .operation = .get_product_inventory, .method = .get, .pattern = "/products/:id/inventory", .query_params = &.{} },
+        .{ .operation = .retry_payment, .method = .post, .pattern = "/orders/:id/retry_payment", .query_params = &.{} },
         .{ .operation = .logout_everywhere, .method = .post, .pattern = "/logout/everywhere", .query_params = &.{} },
         .{ .operation = .request_login_code, .method = .post, .pattern = "/login/request", .query_params = &.{} },
         .{ .operation = .verify_login_code, .method = .post, .pattern = "/login/verify", .query_params = &.{} },
@@ -206,7 +237,7 @@ pub fn routes(comptime Route: type) []const Route {
 /// [prefetch], and where each parameter is found in the request.
 /// Indexed by operation value. Null: two round trips, or a native
 /// handler. `PrefetchSpec` is the framework's type.
-pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
+pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
     return .{
         null, // .root
         .{ .queries = &.{
@@ -411,14 +442,28 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [32]?PrefetchSpec {
             },
         } }, // .purge_login_codes
         .{ .queries = &.{} }, // .logout_everywhere — no SQL
+        null, // .image_failed — 2-RT
+        null, // .image_processed — 2-RT
+        null, // .order_email_failed — 2-RT
+        null, // .order_email_sent — 2-RT
+        null, // .payment_charged — 2-RT
+        null, // .payment_declined — 2-RT
+        null, // .payment_failed — 2-RT
+        .{ .queries = &.{
+            .{
+                .sql = "SELECT id, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
+                .mode = .query,
+                .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
+                .key = "order",
+            },
+        } }, // .retry_payment
     };
 }
 
 /// Each worker's timeout in milliseconds: how long the server waits
-/// for a run of it to answer. Its `// timeout` directive's, or the
-/// default for a worker that declares none. Indexed by operation
-/// value. Null: not a worker.
-pub const worker_timeouts_ms = [32]?u32{
+/// for a run of it to answer. Its `// timeout` directive's. Indexed
+/// by operation value. Null: not a worker.
+pub const worker_timeouts_ms = [40]?u32{
     null, // not a worker: .root
     null, // not a worker: .create_product
     null, // not a worker: .get_product
@@ -444,19 +489,119 @@ pub const worker_timeouts_ms = [32]?u32{
     null, // not a worker: .verify_login_code
     null, // not a worker: .logout
     null, // not a worker: .page_load_login
-    30000, // .charge_payment (the default)
+    30000, // .charge_payment
     120000, // .process_image
-    30000, // .send_order_email (the default)
+    30000, // .send_order_email
     null, // not a worker: .list_items
     null, // not a worker: .create_item
     null, // not a worker: .purge_login_codes
     null, // not a worker: .logout_everywhere
+    null, // not a worker: .image_failed
+    null, // not a worker: .image_processed
+    null, // not a worker: .order_email_failed
+    null, // not a worker: .order_email_sent
+    null, // not a worker: .payment_charged
+    null, // not a worker: .payment_declined
+    null, // not a worker: .payment_failed
+    null, // not a worker: .retry_payment
+};
+
+/// Each worker's failure operation: its `// failed` directive's, the
+/// operation the framework submits when a run of it fails. Indexed
+/// by operation value. Null: not a worker.
+pub const worker_failures = [40]?Operation{
+    null, // not a worker: .root
+    null, // not a worker: .create_product
+    null, // not a worker: .get_product
+    null, // not a worker: .list_products
+    null, // not a worker: .update_product
+    null, // not a worker: .delete_product
+    null, // not a worker: .get_product_inventory
+    null, // not a worker: .create_collection
+    null, // not a worker: .get_collection
+    null, // not a worker: .list_collections
+    null, // not a worker: .delete_collection
+    null, // not a worker: .add_collection_member
+    null, // not a worker: .remove_collection_member
+    null, // not a worker: .transfer_inventory
+    null, // not a worker: .create_order
+    null, // not a worker: .get_order
+    null, // not a worker: .list_orders
+    null, // not a worker: .complete_order
+    null, // not a worker: .cancel_order
+    null, // not a worker: .search_products
+    null, // not a worker: .page_load_dashboard
+    null, // not a worker: .request_login_code
+    null, // not a worker: .verify_login_code
+    null, // not a worker: .logout
+    null, // not a worker: .page_load_login
+    .payment_failed, // .charge_payment
+    .image_failed, // .process_image
+    .order_email_failed, // .send_order_email
+    null, // not a worker: .list_items
+    null, // not a worker: .create_item
+    null, // not a worker: .purge_login_codes
+    null, // not a worker: .logout_everywhere
+    null, // not a worker: .image_failed
+    null, // not a worker: .image_processed
+    null, // not a worker: .order_email_failed
+    null, // not a worker: .order_email_sent
+    null, // not a worker: .payment_charged
+    null, // not a worker: .payment_declined
+    null, // not a worker: .payment_failed
+    null, // not a worker: .retry_payment
+};
+
+/// The operations each worker's body names, `operation.<name>(`, in
+/// operation value order: the ones a run of it may submit. Indexed
+/// by operation value. Empty: not a worker, or one that names none.
+pub const worker_operations = [40][]const Operation{
+    &.{}, // not a worker: .root
+    &.{}, // not a worker: .create_product
+    &.{}, // not a worker: .get_product
+    &.{}, // not a worker: .list_products
+    &.{}, // not a worker: .update_product
+    &.{}, // not a worker: .delete_product
+    &.{}, // not a worker: .get_product_inventory
+    &.{}, // not a worker: .create_collection
+    &.{}, // not a worker: .get_collection
+    &.{}, // not a worker: .list_collections
+    &.{}, // not a worker: .delete_collection
+    &.{}, // not a worker: .add_collection_member
+    &.{}, // not a worker: .remove_collection_member
+    &.{}, // not a worker: .transfer_inventory
+    &.{}, // not a worker: .create_order
+    &.{}, // not a worker: .get_order
+    &.{}, // not a worker: .list_orders
+    &.{}, // not a worker: .complete_order
+    &.{}, // not a worker: .cancel_order
+    &.{}, // not a worker: .search_products
+    &.{}, // not a worker: .page_load_dashboard
+    &.{}, // not a worker: .request_login_code
+    &.{}, // not a worker: .verify_login_code
+    &.{}, // not a worker: .logout
+    &.{}, // not a worker: .page_load_login
+    &.{ .payment_charged, .payment_declined }, // .charge_payment
+    &.{.image_processed}, // .process_image
+    &.{.order_email_sent}, // .send_order_email
+    &.{}, // not a worker: .list_items
+    &.{}, // not a worker: .create_item
+    &.{}, // not a worker: .purge_login_codes
+    &.{}, // not a worker: .logout_everywhere
+    &.{}, // not a worker: .image_failed
+    &.{}, // not a worker: .image_processed
+    &.{}, // not a worker: .order_email_failed
+    &.{}, // not a worker: .order_email_sent
+    &.{}, // not a worker: .payment_charged
+    &.{}, // not a worker: .payment_declined
+    &.{}, // not a worker: .payment_failed
+    &.{}, // not a worker: .retry_payment
 };
 
 /// Each cron's interval in milliseconds: its `// every` directive's,
 /// from the end of one run to the start of the next. Indexed by
 /// operation value. Null: not a cron.
-pub const cron_intervals_ms = [32]?u32{
+pub const cron_intervals_ms = [40]?u32{
     null, // not a cron: .root
     null, // not a cron: .create_product
     null, // not a cron: .get_product
@@ -489,12 +634,20 @@ pub const cron_intervals_ms = [32]?u32{
     null, // not a cron: .create_item
     60000, // .purge_login_codes
     null, // not a cron: .logout_everywhere
+    null, // not a cron: .image_failed
+    null, // not a cron: .image_processed
+    null, // not a cron: .order_email_failed
+    null, // not a cron: .order_email_sent
+    null, // not a cron: .payment_charged
+    null, // not a cron: .payment_declined
+    null, // not a cron: .payment_failed
+    null, // not a cron: .retry_payment
 };
 
 /// Whether each operation is live: its `[route]` has `// live`, and a
 /// page of it that a browser holds open is sent again when a table
 /// it read is written. Indexed by operation value.
-pub const live_operations = [32]bool{
+pub const live_operations = [40]bool{
     false, // .root
     false, // .create_product
     false, // .get_product
@@ -527,12 +680,20 @@ pub const live_operations = [32]bool{
     false, // .create_item
     false, // .purge_login_codes
     false, // .logout_everywhere
+    false, // .image_failed
+    false, // .image_processed
+    false, // .order_email_failed
+    false, // .order_email_sent
+    false, // .payment_charged
+    false, // .payment_declined
+    false, // .payment_failed
+    false, // .retry_payment
 };
 
 /// The names each operation's prefetch returns its queries under, in
 /// the order it makes them: the names its handlers give the row sets
 /// of a CALL. Indexed by operation value.
-pub const prefetch_keys = [32][]const []const u8{
+pub const prefetch_keys = [40][]const []const u8{
     &.{}, // .root
     &.{"existing"}, // .create_product
     &.{"product"}, // .get_product
@@ -565,6 +726,14 @@ pub const prefetch_keys = [32][]const []const u8{
     &.{}, // .create_item
     &.{"expired"}, // .purge_login_codes
     &.{}, // .logout_everywhere
+    &.{"product"}, // .image_failed
+    &.{"product"}, // .image_processed
+    &.{"order"}, // .order_email_failed
+    &.{"order"}, // .order_email_sent
+    &.{"order"}, // .payment_charged
+    &.{"order"}, // .payment_declined
+    &.{"order"}, // .payment_failed
+    &.{"order"}, // .retry_payment
 };
 
 /// The project's native (Zig) handlers, by operation: each phase is the
@@ -576,4 +745,4 @@ pub const handlers = struct {};
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x7bc1f40b866a0f075d88fe3ea82bbb03;
+pub const build_digest: u128 = 0x95f5179e52d5424e7cfc7e14dd9643e7;

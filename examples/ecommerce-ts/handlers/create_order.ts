@@ -100,9 +100,12 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     );
   }
 
-  // Create order, as whoever placed it (get_order.ts).
+  // Create order, as whoever placed it (get_order.ts). Its first
+  // charge's idempotency key is the order's id: the key of an attempt,
+  // which a retry of an attempt whose outcome is not known sends again
+  // (retry_payment.ts).
   db.execute(
-    "INSERT INTO orders (id, total_cents, items_len, status, timeout_at, payment_status, visitor, user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    "INSERT INTO orders (id, total_cents, items_len, status, timeout_at, payment_status, charge_key, visitor, user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?1, ?7, ?8)",
     ctx.id, total, items.length, "pending", 0, "charging", ctx.visitor, ctx.user,
   );
 
@@ -124,7 +127,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   // says so at its next start
   // (docs/internal/decision-wal-dispatch-crash.md). The charge itself
   // runs afterwards, in the charge_payment worker (charge_payment.ts).
-  worker.charge_payment(ctx.id, { amount: total });
+  worker.charge_payment(ctx.id, { amount: total, key: ctx.id });
 
   return "ok";
 }

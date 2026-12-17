@@ -13,7 +13,6 @@ import { prefetch as prefetch__cancel_order } from "../handlers/cancel_order.ts"
 import { handle as handle__cancel_order } from "../handlers/cancel_order.ts";
 import { render as render__cancel_order } from "../handlers/cancel_order.ts";
 import { charge_payment as worker__charge_payment } from "../handlers/charge_payment.ts";
-import { handle as handle__charge_payment } from "../handlers/charge_payment.ts";
 import { route as route__complete_order } from "../handlers/complete_order.ts";
 import { prefetch as prefetch__complete_order } from "../handlers/complete_order.ts";
 import { handle as handle__complete_order } from "../handlers/complete_order.ts";
@@ -54,6 +53,10 @@ import { route as route__get_product_inventory } from "../handlers/get_product_i
 import { prefetch as prefetch__get_product_inventory } from "../handlers/get_product_inventory.ts";
 import { handle as handle__get_product_inventory } from "../handlers/get_product_inventory.ts";
 import { render as render__get_product_inventory } from "../handlers/get_product_inventory.ts";
+import { prefetch as prefetch__image_failed } from "../handlers/image_failed.ts";
+import { handle as handle__image_failed } from "../handlers/image_failed.ts";
+import { prefetch as prefetch__image_processed } from "../handlers/image_processed.ts";
+import { handle as handle__image_processed } from "../handlers/image_processed.ts";
 import { route as route__list_collections } from "../handlers/list_collections.ts";
 import { prefetch as prefetch__list_collections } from "../handlers/list_collections.ts";
 import { handle as handle__list_collections } from "../handlers/list_collections.ts";
@@ -74,6 +77,10 @@ import { route as route__logout_everywhere } from "../handlers/logout_everywhere
 import { prefetch as prefetch__logout_everywhere } from "../handlers/logout_everywhere.ts";
 import { handle as handle__logout_everywhere } from "../handlers/logout_everywhere.ts";
 import { render as render__logout_everywhere } from "../handlers/logout_everywhere.ts";
+import { prefetch as prefetch__order_email_failed } from "../handlers/order_email_failed.ts";
+import { handle as handle__order_email_failed } from "../handlers/order_email_failed.ts";
+import { prefetch as prefetch__order_email_sent } from "../handlers/order_email_sent.ts";
+import { handle as handle__order_email_sent } from "../handlers/order_email_sent.ts";
 import { route as route__page_load_dashboard } from "../handlers/page_load_dashboard.ts";
 import { prefetch as prefetch__page_load_dashboard } from "../handlers/page_load_dashboard.ts";
 import { handle as handle__page_load_dashboard } from "../handlers/page_load_dashboard.ts";
@@ -82,8 +89,13 @@ import { route as route__page_load_login } from "../handlers/page_load_login.ts"
 import { prefetch as prefetch__page_load_login } from "../handlers/page_load_login.ts";
 import { handle as handle__page_load_login } from "../handlers/page_load_login.ts";
 import { render as render__page_load_login } from "../handlers/page_load_login.ts";
+import { prefetch as prefetch__payment_charged } from "../handlers/payment_charged.ts";
+import { handle as handle__payment_charged } from "../handlers/payment_charged.ts";
+import { prefetch as prefetch__payment_declined } from "../handlers/payment_declined.ts";
+import { handle as handle__payment_declined } from "../handlers/payment_declined.ts";
+import { prefetch as prefetch__payment_failed } from "../handlers/payment_failed.ts";
+import { handle as handle__payment_failed } from "../handlers/payment_failed.ts";
 import { process_image as worker__process_image } from "../handlers/process_image.ts";
-import { handle as handle__process_image } from "../handlers/process_image.ts";
 import { prefetch as prefetch__purge_login_codes } from "../handlers/purge_login_codes.ts";
 import { handle as handle__purge_login_codes } from "../handlers/purge_login_codes.ts";
 import { route as route__remove_collection_member } from "../handlers/remove_collection_member.ts";
@@ -94,12 +106,15 @@ import { route as route__request_login_code } from "../handlers/request_login_co
 import { prefetch as prefetch__request_login_code } from "../handlers/request_login_code.ts";
 import { handle as handle__request_login_code } from "../handlers/request_login_code.ts";
 import { render as render__request_login_code } from "../handlers/request_login_code.ts";
+import { route as route__retry_payment } from "../handlers/retry_payment.ts";
+import { prefetch as prefetch__retry_payment } from "../handlers/retry_payment.ts";
+import { handle as handle__retry_payment } from "../handlers/retry_payment.ts";
+import { render as render__retry_payment } from "../handlers/retry_payment.ts";
 import { route as route__search_products } from "../handlers/search_products.ts";
 import { prefetch as prefetch__search_products } from "../handlers/search_products.ts";
 import { handle as handle__search_products } from "../handlers/search_products.ts";
 import { render as render__search_products } from "../handlers/search_products.ts";
 import { send_order_email as worker__send_order_email } from "../handlers/send_order_email.ts";
-import { handle as handle__send_order_email } from "../handlers/send_order_email.ts";
 import { route as route__transfer_inventory } from "../handlers/transfer_inventory.ts";
 import { prefetch as prefetch__transfer_inventory } from "../handlers/transfer_inventory.ts";
 import { handle as handle__transfer_inventory } from "../handlers/transfer_inventory.ts";
@@ -130,7 +145,7 @@ export interface OperationPhases {
 export const phases = table<OperationPhases>({
   "add_collection_member": { route: route__add_collection_member, prefetch: prefetch__add_collection_member, handle: handle__add_collection_member, render: render__add_collection_member },
   "cancel_order": { route: route__cancel_order, prefetch: prefetch__cancel_order, handle: handle__cancel_order, render: render__cancel_order },
-  "charge_payment": { handle: handle__charge_payment },
+  "charge_payment": {},
   "complete_order": { route: route__complete_order, prefetch: prefetch__complete_order, handle: handle__complete_order, render: render__complete_order },
   "create_collection": { route: route__create_collection, prefetch: prefetch__create_collection, handle: handle__create_collection, render: render__create_collection },
   "create_order": { route: route__create_order, prefetch: prefetch__create_order, handle: handle__create_order, render: render__create_order },
@@ -141,19 +156,27 @@ export const phases = table<OperationPhases>({
   "get_order": { route: route__get_order, prefetch: prefetch__get_order, handle: handle__get_order, render: render__get_order },
   "get_product": { route: route__get_product, prefetch: prefetch__get_product, handle: handle__get_product, render: render__get_product },
   "get_product_inventory": { route: route__get_product_inventory, prefetch: prefetch__get_product_inventory, handle: handle__get_product_inventory, render: render__get_product_inventory },
+  "image_failed": { prefetch: prefetch__image_failed, handle: handle__image_failed },
+  "image_processed": { prefetch: prefetch__image_processed, handle: handle__image_processed },
   "list_collections": { route: route__list_collections, prefetch: prefetch__list_collections, handle: handle__list_collections, render: render__list_collections },
   "list_orders": { route: route__list_orders, prefetch: prefetch__list_orders, handle: handle__list_orders, render: render__list_orders },
   "list_products": { route: route__list_products, prefetch: prefetch__list_products, handle: handle__list_products, render: render__list_products },
   "logout": { route: route__logout, prefetch: prefetch__logout, handle: handle__logout, render: render__logout },
   "logout_everywhere": { route: route__logout_everywhere, prefetch: prefetch__logout_everywhere, handle: handle__logout_everywhere, render: render__logout_everywhere },
+  "order_email_failed": { prefetch: prefetch__order_email_failed, handle: handle__order_email_failed },
+  "order_email_sent": { prefetch: prefetch__order_email_sent, handle: handle__order_email_sent },
   "page_load_dashboard": { route: route__page_load_dashboard, prefetch: prefetch__page_load_dashboard, handle: handle__page_load_dashboard, render: render__page_load_dashboard },
   "page_load_login": { route: route__page_load_login, prefetch: prefetch__page_load_login, handle: handle__page_load_login, render: render__page_load_login },
-  "process_image": { handle: handle__process_image },
+  "payment_charged": { prefetch: prefetch__payment_charged, handle: handle__payment_charged },
+  "payment_declined": { prefetch: prefetch__payment_declined, handle: handle__payment_declined },
+  "payment_failed": { prefetch: prefetch__payment_failed, handle: handle__payment_failed },
+  "process_image": {},
   "purge_login_codes": { prefetch: prefetch__purge_login_codes, handle: handle__purge_login_codes },
   "remove_collection_member": { route: route__remove_collection_member, prefetch: prefetch__remove_collection_member, handle: handle__remove_collection_member, render: render__remove_collection_member },
   "request_login_code": { route: route__request_login_code, prefetch: prefetch__request_login_code, handle: handle__request_login_code, render: render__request_login_code },
+  "retry_payment": { route: route__retry_payment, prefetch: prefetch__retry_payment, handle: handle__retry_payment, render: render__retry_payment },
   "search_products": { route: route__search_products, prefetch: prefetch__search_products, handle: handle__search_products, render: render__search_products },
-  "send_order_email": { handle: handle__send_order_email },
+  "send_order_email": {},
   "transfer_inventory": { route: route__transfer_inventory, prefetch: prefetch__transfer_inventory, handle: handle__transfer_inventory, render: render__transfer_inventory },
   "update_product": { route: route__update_product, prefetch: prefetch__update_product, handle: handle__update_product, render: render__update_product },
   "verify_login_code": { route: route__verify_login_code, prefetch: prefetch__verify_login_code, handle: handle__verify_login_code, render: render__verify_login_code },
@@ -184,6 +207,7 @@ export const routeTable: RouteTableEntry[] = [
   {"operation":"add_collection_member","method":"post","pattern":"/collections/:id/members","query_params":[]},
   {"operation":"cancel_order","method":"post","pattern":"/orders/:id/cancel","query_params":[]},
   {"operation":"complete_order","method":"post","pattern":"/orders/:id/complete","query_params":[]},
+  {"operation":"retry_payment","method":"post","pattern":"/orders/:id/retry_payment","query_params":[]},
   {"operation":"logout_everywhere","method":"post","pattern":"/logout/everywhere","query_params":[]},
   {"operation":"request_login_code","method":"post","pattern":"/login/request","query_params":[]},
   {"operation":"verify_login_code","method":"post","pattern":"/login/verify","query_params":[]},
@@ -194,23 +218,31 @@ export const routeTable: RouteTableEntry[] = [
   {"operation":"update_product","method":"put","pattern":"/products/:id","query_params":[]},
 ];
 
+/** `body_max` in .tigerweb: the most bytes of JSON a `route` may return. */
+export const bodyMax = 8192;
+
 export interface PrefetchKeyInfo { key: string; mode: "query" | "queryAll"; }
-export const prefetchKeyMap = table<PrefetchKeyInfo[]>({"add_collection_member":[{"key":"collection","mode":"query"}],"cancel_order":[{"key":"order","mode":"query"}],"complete_order":[{"key":"order","mode":"query"}],"create_collection":[{"key":"existing","mode":"query"}],"create_order":[{"key":"products","mode":"queryAll"}],"create_product":[{"key":"existing","mode":"query"}],"delete_collection":[{"key":"collection","mode":"query"}],"delete_product":[{"key":"product","mode":"query"}],"get_collection":[{"key":"collection","mode":"query"}],"get_order":[{"key":"order","mode":"query"}],"get_product":[{"key":"product","mode":"query"}],"get_product_inventory":[{"key":"product","mode":"query"}],"list_collections":[{"key":"collections","mode":"queryAll"}],"list_orders":[{"key":"orders","mode":"queryAll"}],"list_products":[{"key":"products","mode":"queryAll"}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"key":"products","mode":"queryAll"},{"key":"collections","mode":"queryAll"},{"key":"orders","mode":"queryAll"}],"page_load_login":[{"key":"account","mode":"query"}],"purge_login_codes":[{"key":"expired","mode":"queryAll"}],"remove_collection_member":[{"key":"collection","mode":"query"}],"request_login_code":[],"search_products":[{"key":"results","mode":"queryAll"}],"transfer_inventory":[{"key":"source","mode":"query"},{"key":"target","mode":"query"}],"update_product":[{"key":"product","mode":"query"}],"verify_login_code":[{"key":"login_code","mode":"query"},{"key":"user","mode":"query"}]});
-export const prefetchParams = table<Array<{ params: any[] }>>({"add_collection_member":[{"params":[{"source":"id"}]}],"cancel_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"complete_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"create_collection":[{"params":[{"source":"id"}]}],"create_product":[{"params":[{"source":"id"}]}],"delete_collection":[{"params":[{"source":"id"}]}],"delete_product":[{"params":[{"source":"id"}]}],"get_collection":[{"params":[{"source":"id"}]}],"get_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"get_product":[{"params":[{"source":"id"}]}],"get_product_inventory":[{"params":[{"source":"id"}]}],"list_collections":[{"params":[{"source":"literal_int","value":50}]}],"list_orders":[{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"list_products":[{"params":[{"source":"literal_int","value":50}]}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"page_load_login":[{"params":[{"source":"user"}]}],"purge_login_codes":[{"params":[{"source":"now"}]}],"remove_collection_member":[{"params":[{"source":"id"}]}],"request_login_code":[],"transfer_inventory":[{"params":[{"source":"id"}]},{"params":[{"source":"body_field","field":"target_id"}]}],"update_product":[{"params":[{"source":"id"}]}],"verify_login_code":[{"params":[{"source":"body_field","field":"email"}]},{"params":[{"source":"body_field","field":"email"}]}]});
+export const prefetchKeyMap = table<PrefetchKeyInfo[]>({"add_collection_member":[{"key":"collection","mode":"query"}],"cancel_order":[{"key":"order","mode":"query"}],"complete_order":[{"key":"order","mode":"query"}],"create_collection":[{"key":"existing","mode":"query"}],"create_order":[{"key":"products","mode":"queryAll"}],"create_product":[{"key":"existing","mode":"query"}],"delete_collection":[{"key":"collection","mode":"query"}],"delete_product":[{"key":"product","mode":"query"}],"get_collection":[{"key":"collection","mode":"query"}],"get_order":[{"key":"order","mode":"query"}],"get_product":[{"key":"product","mode":"query"}],"get_product_inventory":[{"key":"product","mode":"query"}],"image_failed":[{"key":"product","mode":"query"}],"image_processed":[{"key":"product","mode":"query"}],"list_collections":[{"key":"collections","mode":"queryAll"}],"list_orders":[{"key":"orders","mode":"queryAll"}],"list_products":[{"key":"products","mode":"queryAll"}],"logout":[],"logout_everywhere":[],"order_email_failed":[{"key":"order","mode":"query"}],"order_email_sent":[{"key":"order","mode":"query"}],"page_load_dashboard":[{"key":"products","mode":"queryAll"},{"key":"collections","mode":"queryAll"},{"key":"orders","mode":"queryAll"}],"page_load_login":[{"key":"account","mode":"query"}],"payment_charged":[{"key":"order","mode":"query"}],"payment_declined":[{"key":"order","mode":"query"}],"payment_failed":[{"key":"order","mode":"query"}],"purge_login_codes":[{"key":"expired","mode":"queryAll"}],"remove_collection_member":[{"key":"collection","mode":"query"}],"request_login_code":[],"retry_payment":[{"key":"order","mode":"query"}],"search_products":[{"key":"results","mode":"queryAll"}],"transfer_inventory":[{"key":"source","mode":"query"},{"key":"target","mode":"query"}],"update_product":[{"key":"product","mode":"query"}],"verify_login_code":[{"key":"login_code","mode":"query"},{"key":"user","mode":"query"}]});
+export const prefetchParams = table<Array<{ params: any[] }>>({"add_collection_member":[{"params":[{"source":"id"}]}],"cancel_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"complete_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"create_collection":[{"params":[{"source":"id"}]}],"create_product":[{"params":[{"source":"id"}]}],"delete_collection":[{"params":[{"source":"id"}]}],"delete_product":[{"params":[{"source":"id"}]}],"get_collection":[{"params":[{"source":"id"}]}],"get_order":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"get_product":[{"params":[{"source":"id"}]}],"get_product_inventory":[{"params":[{"source":"id"}]}],"list_collections":[{"params":[{"source":"literal_int","value":50}]}],"list_orders":[{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"list_products":[{"params":[{"source":"literal_int","value":50}]}],"logout":[],"logout_everywhere":[],"page_load_dashboard":[{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"literal_int","value":50}]},{"params":[{"source":"visitor"},{"source":"user"},{"source":"literal_int","value":50}]}],"page_load_login":[{"params":[{"source":"user"}]}],"purge_login_codes":[{"params":[{"source":"now"}]}],"remove_collection_member":[{"params":[{"source":"id"}]}],"request_login_code":[],"retry_payment":[{"params":[{"source":"id"},{"source":"visitor"},{"source":"user"}]}],"transfer_inventory":[{"params":[{"source":"id"}]},{"params":[{"source":"body_field","field":"target_id"}]}],"update_product":[{"params":[{"source":"id"}]}],"verify_login_code":[{"params":[{"source":"body_field","field":"email"}]},{"params":[{"source":"body_field","field":"email"}]}]});
 
 // Generated from operations.json — always includes new operations.
-export const OperationValues = table<number>({"root":0,"create_product":1,"get_product":2,"list_products":3,"update_product":4,"delete_product":5,"get_product_inventory":6,"create_collection":7,"get_collection":8,"list_collections":9,"delete_collection":10,"add_collection_member":11,"remove_collection_member":12,"transfer_inventory":13,"create_order":14,"get_order":15,"list_orders":16,"complete_order":17,"cancel_order":18,"search_products":19,"page_load_dashboard":20,"request_login_code":21,"verify_login_code":22,"logout":23,"page_load_login":24,"charge_payment":25,"process_image":26,"send_order_email":27,"list_items":28,"create_item":29,"purge_login_codes":30,"logout_everywhere":31});
-export type Operation = "create_product" | "get_product" | "list_products" | "update_product" | "delete_product" | "get_product_inventory" | "create_collection" | "get_collection" | "list_collections" | "delete_collection" | "add_collection_member" | "remove_collection_member" | "transfer_inventory" | "create_order" | "get_order" | "list_orders" | "complete_order" | "cancel_order" | "search_products" | "page_load_dashboard" | "request_login_code" | "verify_login_code" | "logout" | "page_load_login" | "charge_payment" | "process_image" | "send_order_email" | "list_items" | "create_item" | "purge_login_codes" | "logout_everywhere";
+export const OperationValues = table<number>({"root":0,"create_product":1,"get_product":2,"list_products":3,"update_product":4,"delete_product":5,"get_product_inventory":6,"create_collection":7,"get_collection":8,"list_collections":9,"delete_collection":10,"add_collection_member":11,"remove_collection_member":12,"transfer_inventory":13,"create_order":14,"get_order":15,"list_orders":16,"complete_order":17,"cancel_order":18,"search_products":19,"page_load_dashboard":20,"request_login_code":21,"verify_login_code":22,"logout":23,"page_load_login":24,"charge_payment":25,"process_image":26,"send_order_email":27,"list_items":28,"create_item":29,"purge_login_codes":30,"logout_everywhere":31,"image_failed":32,"image_processed":33,"order_email_failed":34,"order_email_sent":35,"payment_charged":36,"payment_declined":37,"payment_failed":38,"retry_payment":39});
+export type Operation = "create_product" | "get_product" | "list_products" | "update_product" | "delete_product" | "get_product_inventory" | "create_collection" | "get_collection" | "list_collections" | "delete_collection" | "add_collection_member" | "remove_collection_member" | "transfer_inventory" | "create_order" | "get_order" | "list_orders" | "complete_order" | "cancel_order" | "search_products" | "page_load_dashboard" | "request_login_code" | "verify_login_code" | "logout" | "page_load_login" | "charge_payment" | "process_image" | "send_order_email" | "list_items" | "create_item" | "purge_login_codes" | "logout_everywhere" | "image_failed" | "image_processed" | "order_email_failed" | "order_email_sent" | "payment_charged" | "payment_declined" | "payment_failed" | "retry_payment";
 
 export interface WorkerFunction {
   fn: (...args: any[]) => Promise<any>;
-  returns: string;
+  /** How long a run may take, in milliseconds: `// timeout`. */
+  timeout_ms: number;
+  /** The operation submitted when a run fails: `// failed`. */
+  failed: string;
+  /** The operations its body names, `operation.<name>(`. */
+  operations: readonly string[];
 }
 
 export const workerFunctions = table<WorkerFunction>({
-  "charge_payment": { fn: worker__charge_payment, returns: "" },
-  "process_image": { fn: worker__process_image, returns: "" },
-  "send_order_email": { fn: worker__send_order_email, returns: "" },
+  "charge_payment": { fn: worker__charge_payment, timeout_ms: 30000, failed: "payment_failed", operations: ["payment_charged","payment_declined"] },
+  "process_image": { fn: worker__process_image, timeout_ms: 120000, failed: "image_failed", operations: ["image_processed"] },
+  "send_order_email": { fn: worker__send_order_email, timeout_ms: 30000, failed: "order_email_failed", operations: ["order_email_sent"] },
 });
 
 /** The crons, by operation: each one's interval in milliseconds. */
@@ -219,4 +251,4 @@ export const crons = table<number>({"purge_login_codes":60000});
 /** The build this table was generated in: the scanner's digest of the
  *  project file the server is compiled with and of the manifest. The
  *  sidecar states it in READY; a server of another build refuses it. */
-export const buildDigest = 0x7bc1f40b866a0f075d88fe3ea82bbb03n;
+export const buildDigest = 0x95f5179e52d5424e7cfc7e14dd9643e7n;

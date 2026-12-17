@@ -1,66 +1,53 @@
 // Charge payment for an order.
-// Dispatched by create_order: worker.charge_payment(order_id, { amount }).
+// Dispatched by create_order and retry_payment:
+// worker.charge_payment(order_id, { amount, key }).
 
-import type { CompletionContext, WriteDb, WorkerContext, ReadDb } from "tigerweb-node";
+import type { WorkerContext, ReadDb } from "tigerweb-node";
+import { operation } from "tigerweb-node";
 
-// The worker: runs after the order is committed. It may wait and may
-// call other services; it reads the database and writes nothing. What
-// it returns is given to the handler below.
+// Stands in for the payment provider. It charges once per idempotency
+// key: asked again with a key it has charged, a real provider answers
+// with that charge, so the charge's id here is made from the key. It
+// declines an amount over the card's limit. It stops when the signal is
+// aborted, as a provider's client given the signal does.
+const card_limit_cents = 100_000;
+
+type Charge =
+  | { status: "succeeded"; id: string }
+  | { status: "declined"; reason: string };
+
+const provider = {
+  async charge(amount: number, options: { key: string; signal: AbortSignal }): Promise<Charge> {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    options.signal.throwIfAborted();
+    if (amount > card_limit_cents) return { status: "declined", reason: "over the card's limit" };
+    return { status: "succeeded", id: `ch_${options.key}` };
+  },
+};
+
+// The worker: runs after the order is committed, at most once for each
+// dispatch. It may wait and may call other services; it reads the
+// database and writes nothing. It ends by naming what happened, an
+// operation the server then runs: payment_charged or payment_declined.
 //
-// A worker can run more than once for one dispatch (the server
-// restarted before its result was recorded), so the call it makes has
-// to be safe to repeat: here the order id is the payment's
-// idempotency key.
+// If it throws, does not answer within its timeout, or the operation it
+// names does not commit, payment_failed runs instead. None of those
+// means the card was not charged, which is why the key is the
+// attempt's, decided by the handle that dispatched it and saved in the
+// order (`charge_key`): a person's retry of an attempt whose outcome is
+// not known sends the same key again (retry_payment.ts).
 
 // [worker] .charge_payment
-export async function charge_payment(ctx: WorkerContext<{ amount: number }>, db: ReadDb) {
+// timeout 30s
+// failed .payment_failed
+export async function charge_payment(
+  ctx: WorkerContext<{ amount: number; key: string }>, db: ReadDb,
+) {
   const order = await db.query("SELECT total_cents FROM orders WHERE id = ?1", ctx.id);
   if (!order) throw new Error(`order ${ctx.id} does not exist`);
-  if (order.total_cents !== ctx.body.amount) throw new Error("the amount is not the order's total");
+  if (order.total_cents !== ctx.data.amount) throw new Error("the amount is not the order's total");
 
-  // Stands in for the payment provider.
-  const charge = await (async () => {
-    await new Promise(resolve => setTimeout(resolve, 10));
-    // One charge per order: its id is the order's whole id, so no two
-    // orders are given the same one (schema.sql, `order_charge_once`).
-    return { id: `ch_${ctx.id}`, status: "succeeded" };
-  })();
-
-  return { charge_id: charge.id };
+  const charge = await provider.charge(ctx.data.amount, { key: ctx.data.key, signal: ctx.signal });
+  if (charge.status === "succeeded") operation.payment_charged(ctx.id, { charge_id: charge.id });
+  else operation.payment_declined(ctx.id, { reason: charge.reason });
 }
-
-// The handler: runs when the worker has ended, however it ended.
-// `ctx.id` is the order id that was dispatched. `ctx.outcome` says how
-// the worker ended: "returned" (and `ctx.body` is what it returned),
-// "failed" (it threw), or "no_answer" (it did not answer in time).
-//
-// Neither "failed" nor "no_answer" means the card was not charged. One
-// that ran out of time may still be running, and its charge may still
-// go through; one that threw may have thrown after the provider took
-// the money. So the order is marked `unknown`, not `failed`: a real
-// shop asks the provider about it by its idempotency key (the order
-// id), for example from a cron that looks for orders left `unknown`,
-// and only then marks it paid or failed.
-//
-// Only an order still `charging` is marked: the worker can run again
-// after its charge was recorded (a machine failure that lost the log's
-// record of the completion: docs/internal/decision-wal-dispatch-crash.md),
-// and a second run that fails must not overwrite `paid`.
-
-// [handle] .charge_payment
-export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteDb): string {
-  switch (ctx.outcome) {
-    case "returned":
-      db.execute(
-        "UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1 AND payment_status != 'paid'",
-        ctx.id, ctx.body.charge_id);
-      return "ok";
-    case "failed":
-    case "no_answer":
-      db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'", ctx.id);
-      return "failed";
-  }
-}
-
-// No render: a completion answers no browser. A page that shows the
-// payment shows it because these writes committed.

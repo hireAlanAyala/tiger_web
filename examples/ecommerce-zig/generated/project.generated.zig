@@ -2,9 +2,9 @@
 //
 // This project as its server is compiled with it: operations,
 // statuses, routes, the queries the server runs itself, the
-// workers' timeouts, the crons' intervals, the live operations,
-// and the native handlers. The framework supplies the table
-// types.
+// workers' timeouts, failure operations and the operations they
+// name, the crons' intervals, the live operations, and the native
+// handlers. The framework supplies the table types.
 
 const std = @import("std");
 
@@ -84,9 +84,9 @@ pub const Operation = enum(u16) {
         };
     }
 
-    /// The operation completes a worker dispatch: it has a [worker]
-    /// phase, and no route. A request never runs it. An operation
-    /// with no handler in the scan is not known to be one.
+    /// The operation is a worker: it has a [worker] phase, and is run
+    /// for a dispatch. A request never runs it. An operation with no
+    /// handler in the scan is not known to be one.
     pub fn is_worker(op: Operation) bool {
         return switch (op) {
             .root,
@@ -230,9 +230,8 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
 }
 
 /// Each worker's timeout in milliseconds: how long the server waits
-/// for a run of it to answer. Its `// timeout` directive's, or the
-/// default for a worker that declares none. Indexed by operation
-/// value. Null: not a worker.
+/// for a run of it to answer. Its `// timeout` directive's. Indexed
+/// by operation value. Null: not a worker.
 pub const worker_timeouts_ms = [30]?u32{
     null, // not a worker: .root
     null, // not a worker: .create_product
@@ -264,6 +263,78 @@ pub const worker_timeouts_ms = [30]?u32{
     null, // not a worker: .send_order_email
     null, // not a worker: .list_items
     null, // not a worker: .create_item
+};
+
+/// Each worker's failure operation: its `// failed` directive's, the
+/// operation the framework submits when a run of it fails. Indexed
+/// by operation value. Null: not a worker.
+pub const worker_failures = [30]?Operation{
+    null, // not a worker: .root
+    null, // not a worker: .create_product
+    null, // not a worker: .get_product
+    null, // not a worker: .list_products
+    null, // not a worker: .update_product
+    null, // not a worker: .delete_product
+    null, // not a worker: .get_product_inventory
+    null, // not a worker: .create_collection
+    null, // not a worker: .get_collection
+    null, // not a worker: .list_collections
+    null, // not a worker: .delete_collection
+    null, // not a worker: .add_collection_member
+    null, // not a worker: .remove_collection_member
+    null, // not a worker: .transfer_inventory
+    null, // not a worker: .create_order
+    null, // not a worker: .get_order
+    null, // not a worker: .list_orders
+    null, // not a worker: .complete_order
+    null, // not a worker: .cancel_order
+    null, // not a worker: .search_products
+    null, // not a worker: .page_load_dashboard
+    null, // not a worker: .request_login_code
+    null, // not a worker: .verify_login_code
+    null, // not a worker: .logout
+    null, // not a worker: .page_load_login
+    null, // not a worker: .charge_payment
+    null, // not a worker: .process_image
+    null, // not a worker: .send_order_email
+    null, // not a worker: .list_items
+    null, // not a worker: .create_item
+};
+
+/// The operations each worker's body names, `operation.<name>(`, in
+/// operation value order: the ones a run of it may submit. Indexed
+/// by operation value. Empty: not a worker, or one that names none.
+pub const worker_operations = [30][]const Operation{
+    &.{}, // not a worker: .root
+    &.{}, // not a worker: .create_product
+    &.{}, // not a worker: .get_product
+    &.{}, // not a worker: .list_products
+    &.{}, // not a worker: .update_product
+    &.{}, // not a worker: .delete_product
+    &.{}, // not a worker: .get_product_inventory
+    &.{}, // not a worker: .create_collection
+    &.{}, // not a worker: .get_collection
+    &.{}, // not a worker: .list_collections
+    &.{}, // not a worker: .delete_collection
+    &.{}, // not a worker: .add_collection_member
+    &.{}, // not a worker: .remove_collection_member
+    &.{}, // not a worker: .transfer_inventory
+    &.{}, // not a worker: .create_order
+    &.{}, // not a worker: .get_order
+    &.{}, // not a worker: .list_orders
+    &.{}, // not a worker: .complete_order
+    &.{}, // not a worker: .cancel_order
+    &.{}, // not a worker: .search_products
+    &.{}, // not a worker: .page_load_dashboard
+    &.{}, // not a worker: .request_login_code
+    &.{}, // not a worker: .verify_login_code
+    &.{}, // not a worker: .logout
+    &.{}, // not a worker: .page_load_login
+    &.{}, // not a worker: .charge_payment
+    &.{}, // not a worker: .process_image
+    &.{}, // not a worker: .send_order_email
+    &.{}, // not a worker: .list_items
+    &.{}, // not a worker: .create_item
 };
 
 /// Each cron's interval in milliseconds: its `// every` directive's,
@@ -528,4 +599,4 @@ pub const handlers = struct {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x67c9de62c2ae8f708408d68af09a951e;
+pub const build_digest: u128 = 0x507089714e1d93350b3a9173f1fa1861;

@@ -44,8 +44,12 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     ctx.id, ctx.body.name, ctx.body.description || "", ctx.body.price_cents || 0, ctx.body.inventory || 0, (ctx.prefetched.product.version as number) + 1, true,
   );
   // A new image is made into a thumbnail afterwards (process_image.ts).
+  // The product names the image it asks for: the worker's operation
+  // records the thumbnail only of that one, so an edit that gives
+  // another image before the first is done is not undone by it.
   if (ctx.body.image_url) {
-    db.execute("UPDATE products SET image_status = 'processing' WHERE id = ?1", ctx.id);
+    db.execute("UPDATE products SET image_url = ?2, image_status = 'processing' WHERE id = ?1",
+      ctx.id, ctx.body.image_url);
     worker.process_image(ctx.id, { url: ctx.body.image_url });
   }
   return "ok";

@@ -1,3 +1,6 @@
 # Tiger Web project hooks.
 build = npx tigerweb-codegen tigerweb/manifest.json tigerweb/handlers.generated.ts tigerweb/operations.json tigerweb/operations.ts
 start = npx tigerweb-sidecar $SHM $SOCK
+# The shop has workers: a worker's failure operation is given up to
+# 4,208 bytes (docs/guide/workers.md), over the default limit of 4,096.
+body_max = 8192

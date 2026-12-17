@@ -2,36 +2,25 @@
 // Dispatched by update_product when it is given an image:
 // worker.process_image(product_id, { url }).
 
-import type { CompletionContext, WriteDb, WorkerContext, ReadDb } from "tigerweb-node";
+import type { WorkerContext, ReadDb } from "tigerweb-node";
+import { operation } from "tigerweb-node";
+
+// Stands in for the image service. It stops when the signal is aborted,
+// as a client given the signal does.
+const images = {
+  async thumbnail(product_id: string, _url: string, options: { signal: AbortSignal }) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    options.signal.throwIfAborted();
+    return `https://cdn.example.com/${product_id}/thumb.jpg`;
+  },
+};
 
 // [worker] .process_image
 // timeout 2m
+// failed .image_failed
 export async function process_image(ctx: WorkerContext<{ url: string }>, db: ReadDb) {
   const product = await db.query("SELECT id FROM products WHERE id = ?1", ctx.id);
   if (!product) throw new Error(`product ${ctx.id} does not exist`);
-
-  // Stands in for the image service.
-  await new Promise(resolve => setTimeout(resolve, 10));
-
-  return {
-    thumbnail_url: `https://cdn.example.com/${ctx.id}/thumb.jpg`,
-    full_url: ctx.body.url,
-  };
-}
-
-// [handle] .process_image
-export function handle(
-  ctx: CompletionContext<{ thumbnail_url: string; full_url: string }>, db: WriteDb,
-): string {
-  switch (ctx.outcome) {
-    case "returned":
-      db.execute(
-        "UPDATE products SET thumbnail_url = ?2, image_url = ?3, image_status = 'ready' WHERE id = ?1",
-        ctx.id, ctx.body.thumbnail_url, ctx.body.full_url);
-      return "ok";
-    case "failed":
-    case "no_answer":
-      db.execute("UPDATE products SET image_status = 'failed' WHERE id = ?1 AND image_status != 'failed'", ctx.id);
-      return "failed";
-  }
+  const thumbnail_url = await images.thumbnail(ctx.id, ctx.data.url, { signal: ctx.signal });
+  operation.image_processed(ctx.id, { thumbnail_url, full_url: ctx.data.url });
 }
