@@ -2138,8 +2138,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // --- A worker's reads ---
     //
-    // A worker reads one query after another, with SQL written out
-    // (`worker_reads_check`): the rule a prefetch's SQL holds to.
+    // A worker reads one query after another, through `db`, with SQL
+    // written out (`worker_reads_check`): the rule a prefetch's SQL
+    // holds to.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
         // A [worker] binds its function, or was refused (`file_scan`).
@@ -2152,6 +2153,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         errors += try worker_reads_check(
             stderr,
             ann,
+            function.header.text(content),
             function.body.text(content),
             adapter.comment_prefix,
         );

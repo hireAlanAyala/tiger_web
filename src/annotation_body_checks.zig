@@ -1351,7 +1351,10 @@ pub fn prefetch_keys_agree(queries: []const PrefetchQuery, keys: []const Prefetc
     return true;
 }
 
-/// A `db.query(` or `db.queryAll(` that starts at `pos`.
+/// A `db.query(` or `db.queryAll(` that starts at `pos`, written so:
+/// the parenthesis right after the name. A worker's `db` is held to it
+/// (`worker_reads_check`), so a read written another way is refused
+/// there, not missed.
 fn prefetch_call_site(body: []const u8, pos: usize) ?PrefetchCallSite {
     assert(pos <= body.len);
     const rest = body[pos..];
@@ -1473,55 +1476,137 @@ fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const
 // What a worker reads, and what it names
 //
 // A worker reads one query after another, each with `db.query` or
-// `db.queryAll`, and names the operation that records its run with
-// `operation.<name>(id, data)`. Its reads hold to a prefetch's rule on
-// SQL: each is a SELECT written out as one string literal, so that the
-// build reads every statement a worker can run. Its names are written
-// out (`operation_uses_check`), so that the build reads every operation
-// a worker can name.
+// `db.queryAll` of its parameter `db`, and names the operation that
+// records its run with `operation.<name>(id, data)`. Its reads hold to
+// a prefetch's rule on SQL: each is a SELECT written out as one string
+// literal, so that the build reads every statement a worker can run.
+// Its names are written out (`operation_uses_check`), so that the build
+// reads every operation a worker can name.
 // =====================================================================
 
 /// How a worker's read departs from what a read may be.
-pub const WorkerReadError = error{ SqlNotLiteral, SqlNotSelect };
+pub const WorkerReadError = error{
+    DbNotNamed,
+    DbNotACall,
+    SqlNotLiteral,
+    SqlNotSelect,
+    Unread,
+};
 
-/// Each `db.query(` and `db.queryAll(` of a worker's `body`, its first
-/// argument against one string literal in single or double quotes,
-/// closed, and followed by `,` or `)`: not a template, a name, a call or
-/// a concatenation; and its SQL a SELECT. One error per read, at the
+/// A worker's reads. It reads through its second parameter, named `db`,
+/// and `db` in its body is a primitive, as `operation` is: it is only
+/// called, `db.query(` or `db.queryAll(`, so every read is one this
+/// check finds. A `db` given another name, passed on, stored or reached
+/// through something else would read SQL the build never sees, and the
+/// server would hold it to read-only but not to the ruling. A member,
+/// `<x>.db`, is a field of something else. Each read's first argument
+/// is one string literal in single or double quotes, closed, and
+/// followed by `,` or `)`: not a template, a name, a call or a
+/// concatenation; and its SQL a SELECT. The `${...}` parts of a
+/// template are code, and read. One error per departure, at the
 /// worker's annotation. Returns the errors found, each reported to
 /// `writer`.
 pub fn worker_reads_check(
     writer: anytype,
     worker: Annotation,
+    header: []const u8,
     body: []const u8,
     line_comment: []const u8,
 ) !u32 {
     assert(worker.phase == .worker);
     assert(line_comment.len > 0);
     var errors: u32 = 0;
-    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    if (!worker_db_named(header, line_comment)) {
+        try worker_read_report(writer, worker, error.DbNotNamed);
+        errors += 1;
+    }
+    var tokens = CodeTokenIterator{
+        .body = body,
+        .line_comment = line_comment,
+        .template_parts = true,
+    };
     while (tokens.next()) |token| {
-        const site = prefetch_call_site(body, token.start) orelse continue;
+        if (!std.mem.eql(u8, body[token.start..token.end], "db")) continue;
+        if (is_member(body, token.start)) continue;
+        const site = prefetch_call_site(body, token.start) orelse {
+            try worker_read_report(writer, worker, error.DbNotACall);
+            errors += 1;
+            continue;
+        };
         const open = std.mem.indexOfScalarPos(u8, body, site.pos, '(').?;
         worker_read_sql(body, open, line_comment) catch |err| {
-            try writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
-                worker.file, worker.line, worker.operation, worker_read_message(err),
-            });
+            try worker_read_report(writer, worker, err);
             errors += 1;
         };
+    }
+    if (tokens.template_overflow != null) {
+        try worker_read_report(writer, worker, error.Unread);
+        errors += 1;
     }
     return errors;
 }
 
+fn worker_read_report(writer: anytype, worker: Annotation, err: WorkerReadError) !void {
+    try writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
+        worker.file, worker.line, worker.operation, worker_read_message(err),
+    });
+}
+
 pub fn worker_read_message(err: WorkerReadError) []const u8 {
     return switch (err) {
+        error.DbNotNamed => "takes a second parameter that is not named `db`: a worker " ++
+            "reads through db, (ctx, db), so that the build reads every query it makes",
+        error.DbNotACall => "uses `db` other than as db.query(sql, ...) or " ++
+            "db.queryAll(sql, ...): db cannot be renamed, passed on, stored or reached " ++
+            "through something else, so that the build reads every query it makes",
         error.SqlNotLiteral => "reads with SQL that is not written out: the first " ++
             "argument of db.query and db.queryAll is one string literal, not a template, a " ++
             "name or a concatenation. A value goes in as a parameter: " ++
             "db.query(\"SELECT ... WHERE id = ?1\", ctx.id)",
         error.SqlNotSelect => "reads with SQL that is not a SELECT: a worker reads, and " ++
             "what it does is recorded by the operation it names",
+        error.Unread => "nests template literals deeper than the build reads: nest them less",
     };
+}
+
+/// Whether a worker's second parameter, if it takes one, is named `db`.
+/// `header` is the bound function's (`Function.header`): its parameters
+/// are in the first parentheses (`function name(`, `= async (`). An
+/// arrow with one parameter and no parentheses takes no second. A
+/// parameter list this does not read to its end (a `<` or a closing
+/// bracket of a default value) is refused, never passed.
+fn worker_db_named(header: []const u8, line_comment: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, header, '(') orelse return true;
+    var depth: u32 = 0;
+    var pos = open + 1;
+    while (true) {
+        pos = skip_space_and_comments(header, pos, line_comment);
+        if (pos == header.len) return false;
+        const char = header[pos];
+        if (char == '"' or char == '\'' or char == '`') {
+            pos = skip_string_literal(header, pos);
+            continue;
+        }
+        if (std.mem.startsWith(u8, header[pos..], "=>")) {
+            pos += 2; // A function type's arrow, not a bracket.
+            continue;
+        }
+        if (char == ',' and depth == 0) {
+            const second = skip_space_and_comments(header, pos + 1, line_comment);
+            // A comma after the only parameter.
+            if (second < header.len and header[second] == ')') return true;
+            return word_at(header, second, "db");
+        }
+        switch (char) {
+            '(', '[', '{', '<' => depth += 1,
+            ')', ']', '}', '>' => {
+                if (depth == 0) return char == ')'; // One parameter, or none.
+                depth -= 1;
+            },
+            else => {},
+        }
+        pos += 1;
+    }
 }
 
 /// The first argument of the call whose `(` is at `open`.

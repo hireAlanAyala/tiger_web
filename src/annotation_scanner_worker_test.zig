@@ -540,9 +540,13 @@ fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) 
 }
 
 fn test_reads(body: []const u8, report: *std.ArrayList(u8)) !u32 {
+    return test_reads_of("export async function charge(ctx, db)", body, report);
+}
+
+fn test_reads_of(header: []const u8, body: []const u8, report: *std.ArrayList(u8)) !u32 {
     report.clearRetainingCapacity();
     const worker = test_phase(.worker, "charge", "src/charge.ts", 3);
-    const errors = try worker_reads_check(report.writer(), worker, body, "//");
+    const errors = try worker_reads_check(report.writer(), worker, header, body, "//");
     try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
     return errors;
 }
@@ -594,6 +598,72 @@ test "worker reads: each a SELECT written out as one string literal" {
         "{ await db.query(a); await db.query(\"SELECT 1\"); await db.query(\"INSERT 1\"); }",
         &report,
     ));
+
+    // A read in a template's `${...}` is code, and read.
+    try std.testing.expectEqual(@as(u32, 1), try test_reads(
+        "{ log(`deleted ${await db.query(\"DELETE FROM orders\")}`); }",
+        &report,
+    ));
+    try std.testing.expectEqualStrings(not_select, report.items);
+}
+
+test "worker reads: through a second parameter named db" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const body = "{ await db.query(\"SELECT 1\"); }";
+    for ([_][]const u8{
+        // A worker that reads nothing may take its context alone.
+        "export async function charge(ctx)",
+        "export const charge = async ctx =>",
+        "export async function charge(ctx: WorkerContext<{ a: number, b: string }>, db: ReadDb)",
+        "export async function charge(\n  ctx: WorkerContext,\n  db: ReadDb,\n)",
+        "export const charge = async (ctx: (a: number, b: number) => void, db) =>",
+        "export async function charge(ctx, /* reads */ db?: ReadDb): Promise<void>",
+    }) |header| {
+        try std.testing.expectEqual(@as(u32, 0), try test_reads_of(header, body, &report));
+    }
+
+    const not_named = "error: src/charge.ts:3: [worker] .charge " ++
+        comptime worker_read_message(error.DbNotNamed) ++ "\n";
+    for ([_][]const u8{
+        "export async function charge(ctx, reader)",
+        "export async function charge(ctx, { query })",
+        "export async function charge(ctx, ...rest)",
+        "export async function charge(ctx: WorkerContext<{ a: number }>, database: ReadDb)",
+        "export const charge = async (ctx, dbx) =>",
+    }) |header| {
+        try std.testing.expectEqual(@as(u32, 1), try test_reads_of(header, "{}", &report));
+        try std.testing.expectEqualStrings(not_named, report.items);
+    }
+}
+
+test "worker reads: db is only called, so every read is one the build sees" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // A member is a field of something else.
+    try std.testing.expectEqual(@as(u32, 0), try test_reads(
+        "{ const a = ctx.data.db; const b = ctx\n  .db; const c = ctx?.db; }",
+        &report,
+    ));
+
+    const not_a_call = "error: src/charge.ts:3: [worker] .charge " ++
+        comptime worker_read_message(error.DbNotACall) ++ "\n";
+    for ([_][]const u8{
+        "{ const read = db.query; await read(sql); }",
+        "{ await helper(db); }",
+        "{ const reader = db; }",
+        "{ await db[\"query\"](sql); }",
+        "{ await db.query (sql); }",
+        "{ await db?.query(sql); }",
+        "{ const { query } = db; }",
+        "{ const more = { ...db }; }",
+        "{ log(`${db.query}`); }",
+    }) |body| {
+        try std.testing.expectEqual(@as(u32, 1), try test_reads(body, &report));
+        try std.testing.expectEqualStrings(not_a_call, report.items);
+    }
 }
 
 // --- The operations workers name ---
