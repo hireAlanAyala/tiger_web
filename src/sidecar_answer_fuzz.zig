@@ -1327,11 +1327,12 @@ fn worker_answer_maybe(env: *Env) void {
             },
             .stopping => {
                 assert(@atomicLoad(u64, &slot.header.owner, .acquire) == 0);
+                const stopped = entry.dispatch_id();
                 slot.header.response_len = 0;
                 slot.header.response_crc = shm_layout.crc_frame(0, &slot.response);
                 @atomicStore(u32, &slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
                 env.server.poll();
-                assert(entry.state == .free);
+                entry_released(entry, stopped);
                 env.stats.runs_stopped += 1;
             },
             .free, .completed => unreachable,
@@ -1374,7 +1375,7 @@ fn worker_answer_run(env: *Env, index: u8) void {
     _ = kills_take(env);
     const after = snapshot_after(env, before);
     const appended = entry_appended(env, before, after);
-    assert(entry.state == .free);
+    entry_released(entry, id);
     assert(after.rows == before.rows);
     // Nothing but entries 3: a RESULT of a run commits nothing.
     assert(appended == null);
@@ -1398,6 +1399,21 @@ fn worker_answer_run(env: *Env, index: u8) void {
         .none => env.stats.runs_none += 1,
         .named => env.stats.runs_named += 1,
         .threw => env.stats.runs_threw += 1,
+    }
+}
+
+/// The entry of a run that answered, after the poll that took the
+/// answer: released, and free, or taken in the same poll by another
+/// dispatch that waited for a process (`Workers.dispatch_pending_workers`
+/// runs after the answers are taken), never by the run that answered.
+fn entry_released(
+    entry: anytype,
+    answered: @import("framework/pending_dispatch.zig").DispatchId,
+) void {
+    switch (entry.state) {
+        .free => {},
+        .in_flight => assert(!entry.dispatch_id().eql(answered)),
+        .stopping, .completed => unreachable,
     }
 }
 
