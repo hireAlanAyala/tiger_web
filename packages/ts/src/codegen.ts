@@ -1,29 +1,45 @@
-// Tiger Web codegen — reads the annotation manifest from the scanner,
-// extracts handler module info, and generates handlers.generated.ts.
+// Tiger Web codegen — reads the annotation manifest from the scanner
+// and generates handlers.generated.ts.
 //
 // Library function — called by bin/tigerweb-codegen.ts.
-// Generates: handler imports, modules registry, route table,
-// prefetch key map, OperationValues, worker functions, crons.
+// Generates: one import per function an annotation binds, the phases
+// table, route table, prefetch key map, OperationValues, worker
+// functions, crons.
+//
+// An annotation binds the function under it, by the name the scanner
+// read there (the manifest's `function`): `// [handle] .save_item` above
+// `export function save(` makes `save` the handle of save_item. Nothing
+// here looks a phase up by a fixed name, so two operations can share a
+// file and one operation's phases can be in several.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
+// The keys of the phases table, in the order it lists them: the ones
+// the sidecar reads it by.
+import { phaseNames, type PhaseName } from "./types.ts";
 
 export interface CodegenArgs {
   manifestPath: string;
   outputPath: string;
   opsRegistryPath?: string;
   opsOutputPath?: string;
+  /** The directory the manifest's `file`s are relative to: the
+   *  project's, where the build runs. Default: the process's. */
+  projectDir?: string;
 }
 
-export function runCodegen(args: CodegenArgs): void {
+export type ManifestPhase = "translate" | "prefetch" | "execute" | "render" | "worker" | "cron";
 
-const { manifestPath, outputPath, opsRegistryPath, opsOutputPath } = args;
-
-interface ManifestAnnotation {
-  phase: "translate" | "prefetch" | "execute" | "render" | "worker" | "cron";
+export interface ManifestAnnotation {
+  phase: ManifestPhase;
   operation: string;
   file: string;
-  has_body?: boolean;
+  /** Whether a function is under the annotation: false for a `[cron]`,
+   *  which annotates none, and for a `[handle]` the project skipped. */
+  has_body: boolean;
+  /** The name of the function under the annotation; there exactly when
+   *  `has_body` is true. */
+  function?: string;
   route_match?: { method: string; pattern: string; query_params?: string[] };
   returns?: string;
   /** Prefetch only: the queries the server runs itself (one round trip). */
@@ -34,27 +50,132 @@ interface ManifestAnnotation {
   every_ms?: number;
 }
 
+/** Each manifest phase's key in the phases table; `worker` and `cron`
+ *  are not phases of a request. */
+const manifestPhaseKeys: Record<ManifestPhase, PhaseName | null> = {
+  translate: "route",
+  prefetch: "prefetch",
+  execute: "handle",
+  render: "render",
+  worker: null,
+  cron: null,
+};
+
+/** The annotation as the source writes it: `[route]` for `translate`,
+ *  `[handle]` for `execute`. */
+function annotationName(phase: ManifestPhase): string {
+  return phase === "translate" ? "route" : phase === "execute" ? "handle" : phase;
+}
+
+const functionNamePattern = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const operationPattern = /^[a-z_][a-z0-9_]*$/;
+
+/** Refuse a manifest the generated module could not be built from: one
+ *  from a scanner that names no functions, an annotation twice, an
+ *  operation that is not a name. The scanner refuses all of these; this
+ *  is the codegen's check of what it was given. */
+export function manifestAnnotationsCheck(annotations: ManifestAnnotation[]): void {
+  const seen = new Set<string>();
+  for (const ann of annotations) {
+    const where = `[${annotationName(ann.phase)}] .${ann.operation} in ${ann.file}`;
+    if (!Object.hasOwn(manifestPhaseKeys, ann.phase)) {
+      throw new Error(`manifest: ${where}: \`${ann.phase}\` is not a phase`);
+    }
+    if (typeof ann.operation !== "string" || !operationPattern.test(ann.operation)) {
+      throw new Error(`manifest: ${where}: the operation is not a name of lower-case letters, ` +
+        "digits and underscores");
+    }
+    if (typeof ann.has_body !== "boolean") {
+      throw new Error(`manifest: ${where}: has_body is not true or false`);
+    }
+    if (ann.has_body) {
+      if (typeof ann.function !== "string" || !functionNamePattern.test(ann.function)) {
+        throw new Error(`manifest: ${where} has a function and no name for it: ` +
+          "the manifest is from an older tiger-web. Build again with this one");
+      }
+    } else if (ann.function !== undefined) {
+      throw new Error(`manifest: ${where} has no function, and names one, \`${ann.function}\``);
+    }
+    // A worker is the function under its annotation; a cron annotates
+    // none (the scanner's worker_check and cron_take).
+    if (ann.phase === "worker" && !ann.has_body) {
+      throw new Error(`manifest: ${where} has no function, and a worker is one`);
+    }
+    if (ann.phase === "cron" && ann.has_body) {
+      throw new Error(`manifest: ${where} has a function, and a cron annotates none`);
+    }
+    const key = `${ann.phase} ${ann.operation}`;
+    if (seen.has(key)) throw new Error(`manifest: ${where}: the annotation is there twice`);
+    seen.add(key);
+  }
+}
+
+/** The name the generated module imports an annotation's function
+ *  under: its phase's and its operation's, `handle__save_item`, so no
+ *  two clash whatever the functions are called. */
+function bindingAlias(ann: ManifestAnnotation): string {
+  const prefix = ann.phase === "worker" ? "worker" : manifestPhaseKeys[ann.phase];
+  if (prefix === null) throw new Error(`manifest: [${ann.phase}] binds no function`);
+  return `${prefix}__${ann.operation}`;
+}
+
+/** One import per annotation that binds a function, in the manifest's
+ *  order: `import { save as handle__save_item } from "<path>";`, the
+ *  path of src/save_item.ts relative to the generated file. */
+function bindingImports(
+  annotations: ManifestAnnotation[], projectDir: string, outputPath: string,
+): string {
+  const outputDir = dirname(resolve(outputPath));
+  let out = "";
+  for (const ann of annotations) {
+    if (!ann.has_body) continue;
+    let path = relative(outputDir, resolve(projectDir, ann.file));
+    if (!path.startsWith(".")) path = "./" + path;
+    out += `import { ${ann.function} as ${bindingAlias(ann)} } from ${JSON.stringify(path)};\n`;
+  }
+  return out;
+}
+
+/** The phases table: every operation the manifest names, by name, with
+ *  the functions its annotations bind, in the order of `phaseNames`. A
+ *  skipped handle has no `handle` key. */
+function phasesTable(annotations: ManifestAnnotation[]): string {
+  const operations = [...new Set(annotations.map((ann) => ann.operation))].sort();
+  let out = `
+export interface OperationPhases {
+  route?: (req: any) => any | null;
+  prefetch?: (msg: any, db: any) => any;
+  handle?: (ctx: any, db: any) => string;
+  render?: (ctx: any, db?: any) => string;
+}
+
+export const phases: Record<string, OperationPhases> = {\n`;
+  for (const operation of operations) {
+    const bound: string[] = [];
+    for (const phase of phaseNames) {
+      const ann = annotations.find((candidate) => candidate.operation === operation &&
+        candidate.has_body && manifestPhaseKeys[candidate.phase] === phase);
+      if (ann !== undefined) bound.push(`${phase}: ${bindingAlias(ann)}`);
+    }
+    out += `  ${JSON.stringify(operation)}: { ${bound.join(", ")} },\n`;
+  }
+  return out + "};\n";
+}
+
+export function runCodegen(args: CodegenArgs): void {
+
+const { manifestPath, outputPath, opsRegistryPath, opsOutputPath } = args;
+const projectDir = args.projectDir ?? process.cwd();
+
 // Read manifest. `body_max` is there only when the project sets it
 // (`body_max` in .tigerweb).
 const manifest: { body_max?: number; annotations: ManifestAnnotation[] } = JSON.parse(
   readFileSync(manifestPath, "utf-8")
 );
-
-// Build per-operation module map: operation → { file, namespace }.
-const operationModules = new Map<string, { file: string; namespace: string }>();
-
-function toCamelCase(op: string): string {
-  return op.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+if (!Array.isArray(manifest.annotations)) {
+  throw new Error(`manifest: ${manifestPath} has no annotations`);
 }
-
-for (const ann of manifest.annotations) {
-  if (!operationModules.has(ann.operation)) {
-    operationModules.set(ann.operation, {
-      file: ann.file,
-      namespace: toCamelCase(ann.operation),
-    });
-  }
-}
+manifestAnnotationsCheck(manifest.annotations);
 
 // Build route table from match directives.
 interface RouteEntry { operation: string; method: string; pattern: string; query_params: string[]; }
@@ -92,35 +213,14 @@ routeTable.sort((a, b) => {
 // Generate output.
 let out = `// Auto-generated by the TypeScript adapter — do not edit.
 //
-// Handler imports, modules registry, and route table for the
-// CALL/RESULT sidecar runtime. Generated from the annotation
-// scanner's manifest.json.
+// The functions the annotations bind, the phases table, and the route
+// table for the CALL/RESULT sidecar runtime. Generated from the
+// annotation scanner's manifest.json.
 
 `;
-
-// Namespace imports — compute paths relative to output file location.
-const outputDir = dirname(resolve(outputPath));
-for (const [_op, mod] of operationModules) {
-  const absHandler = resolve(mod.file);
-  let rel = relative(outputDir, absHandler);
-  if (!rel.startsWith(".")) rel = "./" + rel;
-  out += `import * as ${mod.namespace} from '${rel}';\n`;
-}
-
+out += bindingImports(manifest.annotations, projectDir, outputPath);
+out += phasesTable(manifest.annotations);
 out += `
-export interface HandlerModule {
-  route?: (req: any) => any | null;
-  prefetch?: (msg: any, db: any) => any;
-  handle?: (ctx: any, db: any) => string;
-  render?: (ctx: any, db?: any) => string;
-}
-
-export const modules: Record<string, HandlerModule> = {\n`;
-for (const [op, mod] of operationModules) {
-  out += `  ${op}: ${mod.namespace},\n`;
-}
-out += `};
-
 export interface RouteTableEntry {
   operation: string;
   method: string;
@@ -200,25 +300,6 @@ export type Operation = ${opType};
 // Worker functions — one entry per [worker] annotation.
 const workerAnnotations = manifest.annotations.filter(a => a.phase === "worker");
 if (workerAnnotations.length > 0) {
-  // Ensure worker modules are imported.
-  for (const ann of workerAnnotations) {
-    if (!operationModules.has(ann.operation)) {
-      operationModules.set(ann.operation, {
-        file: ann.file,
-        namespace: toCamelCase(ann.operation),
-      });
-      const relative = "../" + ann.file;
-      // Import already emitted above if the file has other phases.
-      // Check if we need to add it.
-      if (!out.includes(`import * as ${toCamelCase(ann.operation)}`)) {
-        // Prepend import (insert after the first newline in the generated section).
-        const importLine = `import * as ${toCamelCase(ann.operation)} from '${relative}';\n`;
-        const insertPos = out.indexOf('\n') + 1;
-        out = out.slice(0, insertPos) + importLine + out.slice(insertPos);
-      }
-    }
-  }
-
   out += `
 export interface WorkerFunction {
   fn: (...args: any[]) => Promise<any>;
@@ -227,8 +308,8 @@ export interface WorkerFunction {
 
 export const workerFunctions: Record<string, WorkerFunction> = {\n`;
   for (const ann of workerAnnotations) {
-    const ns = toCamelCase(ann.operation);
-    out += `  ${ann.operation}: { fn: ${ns}.${ann.operation}, returns: '${ann.returns || ''}' },\n`;
+    out += `  ${JSON.stringify(ann.operation)}: { fn: ${bindingAlias(ann)}, ` +
+      `returns: '${ann.returns || ''}' },\n`;
   }
   out += `};\n`;
 }

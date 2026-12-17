@@ -90,6 +90,11 @@ const parse_live_directive = scanner.parse_live_directive;
 const live_check = scanner.live_check;
 const emit_live_section = scanner.emit_live_section;
 const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
+const function_declared = scanner.function_declared;
+const function_bind = scanner.function_bind;
+const duplicate_check = scanner.duplicate_check;
+const native_binding_check = scanner.native_binding_check;
+const emit_manifest_function = scanner.emit_manifest_function;
 const protocol = @import("framework/protocol.zig");
 
 test "parse_annotation valid" {
@@ -4355,4 +4360,385 @@ test "sql_names_reserved: a word that begins with the framework's prefix, outsid
     try std.testing.expect(!names_reserved("SELECT id FROM my_tiger_web_log"));
     try std.testing.expect(!names_reserved("SELECT 'it''s', name FROM tiger_web"));
     try std.testing.expect(names_reserved("SELECT 'it''s' FROM tiger_web_log"));
+}
+
+// --- The function under an annotation: `function_bind` ---
+
+const TestDeclared = struct { line: []const u8, name: []const u8, exported: bool };
+
+fn test_function_declared(adapter: @TypeOf(ts_adapter), cases: []const TestDeclared) !void {
+    for (cases) |expected| {
+        const declared = try function_declared(expected.line, adapter);
+        try std.testing.expectEqualStrings(expected.name, declared.name);
+        try std.testing.expectEqual(expected.exported, declared.exported);
+    }
+}
+
+test "function_declared: a TypeScript function, named on its line, exported or not" {
+    try test_function_declared(ts_adapter, &.{
+        .{ .line = "export function save(ctx): string {", .name = "save", .exported = true },
+        .{ .line = "export function page<T>(ctx: T) {", .name = "page", .exported = true },
+        .{ .line = "export async function deliver(input) {", .name = "deliver", .exported = true },
+        .{ .line = "export const accept = (req) => {", .name = "accept", .exported = true },
+        .{ .line = "export const reads: Prefetch = (m) => ({", .name = "reads", .exported = true },
+        .{ .line = "  export\tfunction  spaced (req) {", .name = "spaced", .exported = true },
+        .{ .line = "export function $dollar_1(", .name = "$dollar_1", .exported = true },
+        // A constant that is not a function: the build names it, and
+        // the sidecar refuses it when it loads the handlers.
+        .{ .line = "export const handle = 5;", .name = "handle", .exported = true },
+        .{ .line = "function save(ctx) {", .name = "save", .exported = false },
+        .{ .line = "async function deliver() {", .name = "deliver", .exported = false },
+        .{ .line = "const accept = (req) => {", .name = "accept", .exported = false },
+    });
+    for ([_][]const u8{
+        "",
+        "export default function (req) {",
+        "export default function save(req) {",
+        "export let save = () => {",
+        "export var save = () => {",
+        "export function* save() {",
+        "export function *save() {",
+        "export class Save {",
+        "export { save };",
+        "export function",
+        "export function\r",
+        "export function save",
+        "export function save {",
+        "export function 1save() {",
+        "export async const save = () => {",
+        "export const save;",
+        "@decorated export function save() {",
+        "/** The handle. */ export function save() {",
+        "import { save } from \"./save.ts\";",
+        "exportfunction save() {",
+        "pub fn save() void {",
+    }) |line| {
+        try std.testing.expectError(error.NotAFunction, function_declared(line, ts_adapter));
+    }
+}
+
+test "function_declared: a Zig function is `pub fn name(`" {
+    try test_function_declared(zig_adapter, &.{
+        .{ .line = "pub fn route(ctx: t.Context) ?t.Message {", .name = "route", .exported = true },
+        .{ .line = "pub fn handle(ctx: Context) void {", .name = "handle", .exported = true },
+        .{ .line = "fn render(ctx: Context) []const u8 {", .name = "render", .exported = false },
+    });
+    for ([_][]const u8{
+        "pub const handle = other.handle;",
+        "pub inline fn handle() void {",
+        "export fn handle() void {",
+        "pub async fn handle() void {",
+        "pub fn",
+        "pub fn handle",
+        "export function handle() {",
+    }) |line| {
+        try std.testing.expectError(error.NotAFunction, function_declared(line, zig_adapter));
+    }
+}
+
+/// `scan_file_content` and then `function_bind` on one file, as `scan`
+/// runs them: what `function_bind` reports goes to `report`, and its
+/// count is the result's `errors`.
+fn test_bind(content: []const u8, path: []const u8, report: *std.ArrayList(u8)) !TestScan {
+    var result = try test_scan_path(content, path);
+    errdefer free_test_scan(&result.annotations);
+
+    try std.testing.expectEqual(@as(u32, 0), result.errors);
+    const files = [_]FileRecord{.{ .path = path, .content = content }};
+    result.errors = try function_bind(report.writer(), result.annotations.items, &files);
+    return result;
+}
+
+const TestBound = struct { phase: Phase, line: u32, function_line: u32, name: []const u8 };
+
+fn test_bound_expect(annotations: []const Annotation, expected: []const TestBound) !void {
+    try std.testing.expectEqual(expected.len, annotations.len);
+    for (annotations, expected) |ann, bound| {
+        try std.testing.expectEqual(bound.phase, ann.phase);
+        try std.testing.expectEqual(bound.line, ann.line);
+        try std.testing.expectEqual(bound.function_line, ann.function_line);
+        try std.testing.expectEqualStrings(bound.name, ann.function_name);
+        try std.testing.expectEqual(bound.name.len > 0, ann.has_body);
+    }
+}
+
+test "function_bind: the name under the annotation, past its directives and blank lines" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    var ts = try test_bind(
+        \\// [route] .save_note
+        \\// match GET /notes
+        \\// query q
+        \\
+        \\export function accept(req: RouteRequest): RouteResult | null {
+        \\  return { id: "", body: {} };
+        \\}
+        \\
+        \\// [prefetch] .save_note
+        \\
+        \\export const reads = (msg: PrefetchMessage, db: PrefetchDb) => ({});
+        \\
+        \\// [handle] .save_note
+        \\export function save(ctx: HandleContext, db: WriteDb): string {
+        \\  return "ok";
+        \\}
+        \\
+        \\// [render] .save_note
+        \\export function page(ctx: RenderContext): string {
+        \\  return "";
+        \\}
+        \\
+        \\// [worker] .deliver_note
+        \\// timeout 2m
+        \\
+        \\export async function deliver(input: unknown) {
+        \\  return input;
+        \\}
+    , "t.ts", &report);
+    defer free_test_scan(&ts.annotations);
+
+    try std.testing.expectEqual(@as(u32, 0), ts.errors);
+    try test_bound_expect(ts.annotations.items, &.{
+        .{ .phase = .translate, .line = 1, .function_line = 5, .name = "accept" },
+        .{ .phase = .prefetch, .line = 9, .function_line = 11, .name = "reads" },
+        .{ .phase = .execute, .line = 13, .function_line = 14, .name = "save" },
+        .{ .phase = .render, .line = 18, .function_line = 19, .name = "page" },
+        .{ .phase = .worker, .line = 23, .function_line = 26, .name = "deliver" },
+    });
+
+    // In Zig, and a skipped handle, which binds none.
+    var zig = try test_bind(
+        \\const t = @import("../prelude.zig");
+        \\
+        \\// [route] .get_note
+        \\// match GET /notes/:id
+        \\pub fn route(ctx: t.Context) ?t.Message {
+        \\    return null;
+        \\}
+        \\
+        \\// [prefetch] .get_note
+        \\
+        \\pub fn prefetch(msg: t.Message) t.Prefetch {
+        \\    return .{};
+        \\}
+        \\
+        \\// [handle] .get_note
+        \\
+        \\// [render] .get_note
+        \\pub fn render(ctx: t.Context) []const u8 {
+        \\    return "";
+        \\}
+    , "test.zig", &report);
+    defer free_test_scan(&zig.annotations);
+
+    try std.testing.expectEqual(@as(u32, 0), zig.errors);
+    try test_bound_expect(zig.annotations.items, &.{
+        .{ .phase = .translate, .line = 3, .function_line = 5, .name = "route" },
+        .{ .phase = .prefetch, .line = 9, .function_line = 11, .name = "prefetch" },
+        .{ .phase = .execute, .line = 15, .function_line = 0, .name = "" },
+        .{ .phase = .render, .line = 17, .function_line = 18, .name = "render" },
+    });
+    try std.testing.expectEqualStrings("", report.items);
+}
+
+test "function_bind: two operations in one TypeScript file, each phase its own function" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    var result = try test_bind(
+        \\// [route] .pair_first
+        \\// match POST /pair/first
+        \\export function first_accept(req: RouteRequest): RouteResult | null { return null; }
+        \\// [prefetch] .pair_first
+        \\export function first_reads() { return {}; }
+        \\// [handle] .pair_first
+        \\export function first_save(): string { return "ok"; }
+        \\// [render] .pair_first
+        \\export function first_page(): string { return "first"; }
+        \\
+        \\// [route] .pair_second
+        \\// match POST /pair/second
+        \\export function second_accept(req: RouteRequest): RouteResult | null { return null; }
+        \\// [prefetch] .pair_second
+        \\export function second_reads() { return {}; }
+        \\// [handle] .pair_second
+        \\export function second_save(): string { return "ok"; }
+        \\// [render] .pair_second
+        \\export function second_page(): string { return "second"; }
+    , "t.ts", &report);
+    defer free_test_scan(&result.annotations);
+
+    try std.testing.expectEqual(@as(u32, 0), result.errors);
+    try std.testing.expectEqualStrings("", report.items);
+    const expected = [_]struct { operation: []const u8, name: []const u8 }{
+        .{ .operation = "pair_first", .name = "first_accept" },
+        .{ .operation = "pair_first", .name = "first_reads" },
+        .{ .operation = "pair_first", .name = "first_save" },
+        .{ .operation = "pair_first", .name = "first_page" },
+        .{ .operation = "pair_second", .name = "second_accept" },
+        .{ .operation = "pair_second", .name = "second_reads" },
+        .{ .operation = "pair_second", .name = "second_save" },
+        .{ .operation = "pair_second", .name = "second_page" },
+    };
+    try std.testing.expectEqual(@as(usize, expected.len), result.annotations.items.len);
+    for (result.annotations.items, expected) |ann, bound| {
+        try std.testing.expectEqualStrings(bound.operation, ann.operation);
+        try std.testing.expectEqualStrings(bound.name, ann.function_name);
+    }
+}
+
+/// What `function_bind` says of one file, which it refuses once.
+fn test_bind_refused(content: []const u8, path: []const u8, expected: []const u8) !void {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    var result = try test_bind(content, path, &report);
+    defer free_test_scan(&result.annotations);
+
+    try std.testing.expectEqual(@as(u32, 1), result.errors);
+    try std.testing.expectEqualStrings(expected, report.items);
+}
+
+test "function_bind: code it cannot name, a function not exported, each says what to write" {
+    const unnamed_ts = "error: t.ts:1: [handle] .save_note is above code that is not a " ++
+        "function the build can name. Write the function on the first line under the " ++
+        "annotation and its directives, as `export function name(`, " ++
+        "`export async function name(` or `export const name =`\n";
+    try test_bind_refused(
+        \\// [handle] .save_note
+        \\export default function (ctx: HandleContext): string {
+        \\  return "ok";
+        \\}
+    , "t.ts", unnamed_ts);
+
+    const unnamed_zig = "error: test.zig:1: [route] .get_note is above code that is not a " ++
+        "function the build can name. Write the function on the first line under the " ++
+        "annotation and its directives, as `pub fn name(`\n";
+    try test_bind_refused(
+        \\// [route] .get_note
+        \\// match GET /notes/:id
+        \\pub const route = other.route;
+    , "test.zig", unnamed_zig);
+
+    const unexported_ts = "error: t.ts:1: [render] .save_note is above `page`, which is not " ++
+        "exported: the build imports the function by its name. Write `export` before it\n";
+    try test_bind_refused(
+        \\// [render] .save_note
+        \\function page(ctx: RenderContext): string {
+        \\  return "";
+        \\}
+    , "t.ts", unexported_ts);
+
+    const unexported_zig = "error: test.zig:1: [handle] .get_note is above `handle`, which " ++
+        "is not exported: the build imports the function by its name. Write `pub` before it\n";
+    try test_bind_refused(
+        \\// [handle] .get_note
+        \\fn handle(ctx: Context) void {}
+    , "test.zig", unexported_zig);
+}
+
+test "function_bind: a skipped handle, then a comment, then code is refused" {
+    const refused = "error: t.ts:3: [handle] .save_note is followed by a comment and then " ++
+        "code: the build cannot tell whether that code is its function. Write the function " ++
+        "directly under the annotation and its directives, or, to skip the handle, write the " ++
+        "operation's next annotation under it\n";
+    try test_bind_refused(
+        \\// [prefetch] .save_note
+        \\export function prefetch() { return {}; }
+        \\// [handle] .save_note
+        \\// saves the note
+        \\
+        \\export function handle(): string { return "ok"; }
+    , "t.ts", refused);
+
+    // Followed by the operation's next annotation, by a comment and
+    // then an annotation, or by the end of the file: skipped.
+    const render = "// [render] .list_notes\nexport function page() {}\n";
+    for ([_][]const u8{
+        "// [handle] .list_notes\n" ++ render,
+        "// [handle] .list_notes\n// nothing to write\n\n" ++ render,
+        "// [handle] .list_notes\n",
+        "// [handle] .list_notes\n// nothing to write\n\n",
+    }) |content| {
+        var report = std.ArrayList(u8).init(std.testing.allocator);
+        defer report.deinit();
+
+        var result = try test_bind(content, "t.ts", &report);
+        defer free_test_scan(&result.annotations);
+
+        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try std.testing.expectEqualStrings("", report.items);
+        const handle = result.annotations.items[0];
+        try std.testing.expectEqual(Phase.execute, handle.phase);
+        try std.testing.expect(!handle.has_body);
+        try std.testing.expectEqualStrings("", handle.function_name);
+    }
+}
+
+test "duplicate_check: a phase of an operation twice, in one file or in two" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // One operation's phases in two files, each once.
+    try std.testing.expectEqual(@as(u32, 0), try duplicate_check(report.writer(), &.{
+        test_phase(.translate, "save_note", "src/a.ts", 1),
+        test_phase(.execute, "save_note", "src/b.ts", 4),
+        test_phase(.execute, "list_notes", "src/a.ts", 9),
+    }));
+    try std.testing.expectEqualStrings("", report.items);
+
+    try std.testing.expectEqual(@as(u32, 1), try duplicate_check(report.writer(), &.{
+        test_phase(.execute, "save_note", "src/a.ts", 3),
+        test_phase(.render, "save_note", "src/a.ts", 9),
+        test_phase(.execute, "save_note", "src/a.ts", 14),
+    }));
+    try std.testing.expectEqualStrings("error: duplicate handler for [handle] .save_note\n" ++
+        "  --> src/a.ts:3\n  --> src/a.ts:14\n", report.items);
+
+    report.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u32, 1), try duplicate_check(report.writer(), &.{
+        test_phase(.render, "save_note", "src/a.ts", 9),
+        test_phase(.render, "save_note", "src/b.ts", 2),
+    }));
+    try std.testing.expectEqualStrings("error: duplicate handler for [render] .save_note\n" ++
+        "  --> src/a.ts:9\n  --> src/b.ts:2\n", report.items);
+}
+
+test "native_binding_check: a Zig handler file holds one operation" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(u32, 1), try native_binding_check(report.writer(), &.{
+        test_phase(.translate, "get_note", "handlers/notes.zig", 1),
+        test_phase(.execute, "get_note", "handlers/notes.zig", 5),
+        test_phase(.translate, "list_notes", "handlers/notes.zig", 10),
+        test_phase(.execute, "list_notes", "handlers/notes.zig", 14),
+        test_phase(.translate, "save_note", "handlers/save_note.zig", 1),
+        test_phase(.execute, "save_note", "handlers/save_note.zig", 5),
+        // A TypeScript file may hold two.
+        test_phase(.translate, "pair_first", "src/pair.ts", 1),
+        test_phase(.translate, "pair_second", "src/pair.ts", 9),
+    }));
+    try std.testing.expectEqualStrings("error: handlers/notes.zig:10: [route] .list_notes " ++
+        "shares handlers/notes.zig with .get_note: a Zig handler file holds one operation, " ++
+        "because its phases are called by their names in that file. Move .list_notes to a " ++
+        "file of its own\n", report.items);
+}
+
+test "emit_manifest_function: the bound name after has_body, nothing for a skipped handle" {
+    var buf: [128]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+
+    var bound = test_phase(.execute, "save_note", "src/save_note.ts", 3);
+    bound.function_line = 4;
+    bound.function_name = "save";
+    try emit_manifest_function(stream.writer(), bound);
+    try std.testing.expectEqualStrings(", \"function\": \"save\"", stream.getWritten());
+
+    stream.reset();
+    var skipped = test_phase(.execute, "list_notes", "src/list_notes.ts", 3);
+    skipped.has_body = false;
+    try emit_manifest_function(stream.writer(), skipped);
+    try std.testing.expectEqualStrings("", stream.getWritten());
 }

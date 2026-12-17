@@ -39,8 +39,10 @@
 //! ## Manifest
 //!
 //! Outputs a JSON manifest for language-specific adapters to consume.
-//! The adapter reads the manifest, extracts function names from the
-//! source files, and generates the dispatch file in the target language.
+//! Each annotation over a function names it (`function`): the scanner
+//! reads the name from the declaration under the annotation
+//! (`function_bind`), and the adapter imports each function by that
+//! name to generate the dispatch file in the target language.
 //!
 //! ## Usage
 //!
@@ -167,6 +169,14 @@ pub const Annotation = struct {
     file: []const u8,
     line: u32,
     has_body: bool,
+    /// The line of the function the annotation binds: the first line
+    /// under the annotation and its directives that is not blank and
+    /// not a comment. 0 when it binds none (a skipped handle, a cron).
+    function_line: u32 = 0,
+    /// The name that function is declared under on `function_line`, a
+    /// slice of the file's content, set by `function_bind`: what the
+    /// adapter imports it by. Empty when it binds none, and until bound.
+    function_name: []const u8 = "",
     route_match: ?RouteMatch = null,
     /// A prefetch the server cannot run ahead of the sidecar, and why:
     /// its operation takes two round trips. Null: one, or not a
@@ -970,6 +980,23 @@ const LanguageAdapter = struct {
     /// manifest per operation; used by the server's
     /// per-operation fork to route each request to the right runtime.
     runtime: Runtime,
+    /// The declaration an annotation binds, as `function_declared`
+    /// reads it: `[export] [modifier] function name(` or
+    /// `[export] constant name =`. The adapter imports the function by
+    /// its name, so the name must be on the line and exported.
+    ///
+    /// The word that exports a declaration (`export`, `pub`).
+    export_keyword: []const u8,
+    /// The word that declares a function (`function`, `fn`).
+    function_keyword: []const u8,
+    /// A word that may stand between the export and the function
+    /// keyword (`async`). Empty: the language has none.
+    modifier_keyword: []const u8,
+    /// The word that declares a constant whose value is the function
+    /// (`const`). Empty: a function is declared only as a function.
+    constant_keyword: []const u8,
+    /// The forms accepted, as the refusal of any other names them.
+    declaration_forms: []const u8,
 };
 
 /// Zig adapter.
@@ -990,6 +1017,11 @@ pub const zig_adapter = LanguageAdapter{
         .{ .prefix = ".", .terminators = " \t\n=>,)", .suffix = "=>" },
     },
     .runtime = .native,
+    .export_keyword = "pub",
+    .function_keyword = "fn",
+    .modifier_keyword = "",
+    .constant_keyword = "",
+    .declaration_forms = "`pub fn name(`",
 };
 
 /// TypeScript adapter.
@@ -1015,6 +1047,12 @@ pub const ts_adapter = LanguageAdapter{
         .{ .prefix = "=== \"", .terminators = "\"" },
     },
     .runtime = .sidecar,
+    .export_keyword = "export",
+    .function_keyword = "function",
+    .modifier_keyword = "async",
+    .constant_keyword = "const",
+    .declaration_forms = "`export function name(`, `export async function name(` or " ++
+        "`export const name =`",
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -1029,6 +1067,12 @@ comptime {
         // that it's a valid variant. No length check needed.
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
         for (a.render_patterns) |p| assert(p.prefix.len > 0);
+        // Every language exports and declares a function by a word;
+        // a modifier and a constant are optional.
+        assert(a.export_keyword.len > 0);
+        assert(a.function_keyword.len > 0);
+        assert(a.declaration_forms.len > 0);
+        assert(!std.mem.eql(u8, a.export_keyword, a.function_keyword));
     }
 }
 
@@ -1358,6 +1402,7 @@ pub fn scan_file_content(
                             .file = try allocator.dupe(u8, path),
                             .line = ann.line,
                             .has_body = true,
+                            .function_line = line_num,
                             .route_match = pending_match,
                             .param_hints = pending_params,
                             .param_hint_count = pending_param_count,
@@ -1420,6 +1465,264 @@ pub fn scan_file_content(
         pending_match = null;
     }
 
+    return errors;
+}
+
+// =====================================================================
+// Binding: the function under an annotation
+//
+// An annotation binds the function declared on the first line under it
+// and its directives that is not blank and not a comment
+// (`Annotation.function_line`, where `scan_file_content` registers it).
+// The name must be on that line, and exported: the adapter imports the
+// function by that name, from whichever file the phase is in, so that
+// two operations may share a file and one operation's phases may be in
+// several. The name is not checked against the phase's: a handler file
+// names its functions as it likes.
+// =====================================================================
+
+/// What a declaration line says of the function on it.
+pub const FunctionDeclared = struct {
+    /// A slice of the line.
+    name: []const u8,
+    /// Whether the declaration begins with the adapter's export keyword.
+    exported: bool,
+};
+
+/// The function declared on `line`, as `adapter` writes one:
+/// `[export] [modifier] function name(` (or `name<`), or
+/// `[export] constant name =` (or `name:`). Anything else (a default
+/// export, `let`, a generator, a class, a decorator, a doc comment, an
+/// export list, a name on a later line) is not a function the build can
+/// name, and is refused as one.
+pub fn function_declared(
+    line: []const u8,
+    adapter: LanguageAdapter,
+) error{NotAFunction}!FunctionDeclared {
+    assert(adapter.export_keyword.len > 0);
+    assert(adapter.function_keyword.len > 0);
+    var pos: usize = 0;
+    var word = declaration_word(line, &pos);
+    const exported = std.mem.eql(u8, word, adapter.export_keyword);
+    if (exported) word = declaration_word(line, &pos);
+    // A modifier (`async`) is of a function only: `async const` is not
+    // a declaration.
+    const modified = adapter.modifier_keyword.len > 0 and
+        std.mem.eql(u8, word, adapter.modifier_keyword);
+    if (modified) word = declaration_word(line, &pos);
+    const function = std.mem.eql(u8, word, adapter.function_keyword);
+    const constant = !modified and adapter.constant_keyword.len > 0 and
+        std.mem.eql(u8, word, adapter.constant_keyword);
+    if (!function and !constant) return error.NotAFunction;
+    assert(function != constant);
+
+    // The keyword, a space or a tab, then the name: `function*` and
+    // `function` at the end of the line are not.
+    if (pos == line.len) return error.NotAFunction;
+    if (line[pos] != ' ' and line[pos] != '\t') return error.NotAFunction;
+    const name = declaration_word(line, &pos);
+    if (name.len == 0) return error.NotAFunction;
+    if (std.ascii.isDigit(name[0])) return error.NotAFunction;
+
+    while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) pos += 1;
+    if (pos == line.len) return error.NotAFunction;
+    const follows: []const u8 = if (function) "(<" else "=:";
+    if (std.mem.indexOfScalar(u8, follows, line[pos]) == null) return error.NotAFunction;
+
+    assert(name.len > 0);
+    assert(is_identifier_char(name[0]));
+    return .{ .name = name, .exported = exported };
+}
+
+/// The word at `pos.*` in a declaration line, past the spaces and tabs
+/// before it: its identifier characters, empty where there are none.
+/// `pos.*` is left past the word.
+fn declaration_word(line: []const u8, pos: *usize) []const u8 {
+    assert(pos.* <= line.len);
+    while (pos.* < line.len and (line[pos.*] == ' ' or line[pos.*] == '\t')) pos.* += 1;
+    const start = pos.*;
+    while (pos.* < line.len and is_identifier_char(line[pos.*])) pos.* += 1;
+    assert(start <= pos.*);
+    assert(pos.* <= line.len);
+    return line[start..pos.*];
+}
+
+/// Line `line_number` (1-based) of `content`, as `scan_file_content`
+/// counts lines. Empty past the last line.
+fn content_line(content: []const u8, line_number: u32) []const u8 {
+    assert(line_number > 0);
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var line_count: u32 = 0;
+    while (lines.next()) |line| {
+        line_count += 1;
+        if (line_count == line_number) return line;
+    }
+    return "";
+}
+
+/// Bind each annotation to the function under it: set its
+/// `function_name` from the declaration on its `function_line`, or say
+/// why it cannot be. A skipped handle (`[handle]` with no function)
+/// binds none and is checked by `handle_skipped_check`. Returns the
+/// number of errors written to `writer`.
+pub fn function_bind(
+    writer: anytype,
+    annotations: []Annotation,
+    files: []const FileRecord,
+) !u32 {
+    var errors: u32 = 0;
+    for (annotations) |*ann| {
+        assert(ann.function_name.len == 0);
+        // find_adapter null is unreachable: every annotation came
+        // through `scan_file_content`, from a file an adapter claims.
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        // Every annotation's file was kept by the pass that read it.
+        const content = for (files) |file| {
+            if (std.mem.eql(u8, file.path, ann.file)) break file.content;
+        } else unreachable;
+
+        if (!ann.has_body) {
+            assert(ann.function_line == 0);
+            if (ann.phase == .execute) {
+                errors += try handle_skipped_check(writer, ann.*, content, adapter);
+            }
+            continue;
+        }
+        assert(ann.function_line > ann.line);
+        const line = content_line(content, ann.function_line);
+        assert(!is_empty(line));
+        assert(!is_comment(line, adapter.comment_prefix));
+
+        const declared = function_declared(line, adapter) catch |err| switch (err) {
+            error.NotAFunction => {
+                try writer.print("error: {s}:{d}: [{s}] .{s} is above code that is not a " ++
+                    "function the build can name. Write the function on the first line " ++
+                    "under the annotation and its directives, as {s}\n", .{
+                    ann.file,
+                    ann.line,
+                    user_phase_name(ann.phase),
+                    ann.operation,
+                    adapter.declaration_forms,
+                });
+                errors += 1;
+                continue;
+            },
+        };
+        if (!declared.exported) {
+            try writer.print("error: {s}:{d}: [{s}] .{s} is above `{s}`, which is not " ++
+                "exported: the build imports the function by its name. Write `{s}` " ++
+                "before it\n", .{
+                ann.file,
+                ann.line,
+                user_phase_name(ann.phase),
+                ann.operation,
+                declared.name,
+                adapter.export_keyword,
+            });
+            errors += 1;
+            continue;
+        }
+        ann.function_name = declared.name;
+        assert(ann.function_name.len > 0);
+    }
+    return errors;
+}
+
+/// A skipped handle (`[handle]` with no function: the operation has
+/// nothing to write) is followed by the operation's next annotation, or
+/// by the end of the file. One followed by a comment and then code is
+/// refused: the code may be its function under a comment, or the next
+/// thing in the file, and either guess is wrong somewhere (a handle's
+/// writes dropped, or a function bound that is not its).
+fn handle_skipped_check(
+    writer: anytype,
+    ann: Annotation,
+    content: []const u8,
+    adapter: LanguageAdapter,
+) !u32 {
+    assert(ann.phase == .execute);
+    assert(!ann.has_body);
+    const prefix = adapter.comment_prefix;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var line_number: u32 = 0;
+    while (lines.next()) |line| {
+        line_number += 1;
+        if (line_number < ann.line) continue;
+        if (line_number == ann.line) {
+            assert(parse_annotation(line, prefix) != null);
+            continue;
+        }
+        if (is_empty(line)) continue;
+        if (parse_annotation(line, prefix) != null) return 0;
+        if (is_comment(line, prefix)) continue;
+        try writer.print("error: {s}:{d}: [handle] .{s} is followed by a comment and then " ++
+            "code: the build cannot tell whether that code is its function. Write the " ++
+            "function directly under the annotation and its directives, or, to skip the " ++
+            "handle, write the operation's next annotation under it\n", .{
+            ann.file, ann.line, ann.operation,
+        });
+        return 1;
+    }
+    return 0;
+}
+
+/// Each phase of an operation is written once: of two, the build could
+/// not say which runs.
+pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
+    var errors: u32 = 0;
+    for (annotations, 0..) |a, i| {
+        for (annotations[i + 1 ..]) |b| {
+            if (a.phase == b.phase and std.mem.eql(u8, a.operation, b.operation)) {
+                try writer.print("error: duplicate handler for [{s}] .{s}\n" ++
+                    "  --> {s}:{d}\n  --> {s}:{d}\n", .{
+                    user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
+                });
+                errors += 1;
+            }
+        }
+    }
+    return errors;
+}
+
+/// A Zig handler file holds one operation. The server imports the file
+/// of each operation's `[handle]` (`handler_imports_collect`) and calls
+/// its phases by their names there (`handler_dispatch.zig`), so a second
+/// operation in the file would be run with the first one's phases, and
+/// nothing would say so. Each operation after a file's first is refused
+/// once, at its first annotation in the file.
+pub fn native_binding_check(writer: anytype, annotations: []const Annotation) !u32 {
+    var errors: u32 = 0;
+    for (annotations, 0..) |ann, index| {
+        // find_adapter null is unreachable, as in `function_bind`.
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        if (adapter.runtime != .native) continue;
+
+        const earlier = annotations[0..index];
+        // The file's first annotation names the operation it holds.
+        const first = for (earlier) |other| {
+            if (std.mem.eql(u8, other.file, ann.file)) break other;
+        } else continue;
+        if (std.mem.eql(u8, first.operation, ann.operation)) continue;
+        const reported = for (earlier) |other| {
+            const same_file = std.mem.eql(u8, other.file, ann.file);
+            if (same_file and std.mem.eql(u8, other.operation, ann.operation)) break true;
+        } else false;
+        if (reported) continue;
+
+        assert(!std.mem.eql(u8, first.operation, ann.operation));
+        try writer.print("error: {s}:{d}: [{s}] .{s} shares {s} with .{s}: a Zig handler " ++
+            "file holds one operation, because its phases are called by their names in " ++
+            "that file. Move .{s} to a file of its own\n", .{
+            ann.file,
+            ann.line,
+            user_phase_name(ann.phase),
+            ann.operation,
+            ann.file,
+            first.operation,
+            ann.operation,
+        });
+        errors += 1;
+    }
     return errors;
 }
 
@@ -1531,25 +1834,19 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
-    // Check for duplicates.
-    for (annotations.items, 0..) |a, i| {
-        for (annotations.items[i + 1 ..]) |b| {
-            if (a.phase == b.phase and std.mem.eql(u8, a.operation, b.operation)) {
-                try stderr.print("error: duplicate handler for [{s}] .{s}\n" ++
-                    "  --> {s}:{d}\n  --> {s}:{d}\n", .{
-                    user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
-                });
-                errors += 1;
-            }
-        }
-    }
+    // Each annotation binds the function under it, by its name: the
+    // adapter imports that name, whichever file the phase is in. Then
+    // what annotations may not share: a phase of an operation, and a
+    // Zig handler file.
+    errors += try function_bind(stderr, annotations.items, files.items);
+    errors += try duplicate_check(stderr, annotations.items);
+    errors += try native_binding_check(stderr, annotations.items);
 
     // Cross-handler runtime consistency: all phases of one operation must
-    // share a runtime. Today this holds by construction (route/prefetch/
-    // handle/render must live in one source file, so they share an
-    // adapter), but the assumption is implicit and could silently break
-    // if the scanner ever permits cross-file phase splitting. Validate
-    // explicitly so Phase 2's dispatcher table can rely on the invariant.
+    // share a runtime. An operation's phases may be in several files
+    // (each annotation binds the function under it, `function_bind`),
+    // and nothing else keeps those files in one language, so this check
+    // is what does: the dispatcher table relies on the invariant.
     for (annotations.items, 0..) |a, i| {
         const a_adapter = find_adapter(a.file) orelse unreachable;
         for (annotations.items[i + 1 ..]) |b| {
@@ -3918,6 +4215,7 @@ fn emit_manifest(
             @tagName(adapter.runtime),
             if (ann.has_body) "true" else "false",
         });
+        try emit_manifest_function(w, ann);
 
         // Include route match for translate (route) phase annotations.
         if (ann.route_match) |rm| {
@@ -3993,6 +4291,20 @@ fn emit_manifest(
     defer file.close();
 
     try file.writeAll(buf.items);
+}
+
+/// The name of the function an annotation binds, in its manifest
+/// entry, right after `has_body`: the name the adapter imports it by
+/// (`function_bind`). Only an annotation that binds a function has one;
+/// a skipped handle and a cron have none.
+pub fn emit_manifest_function(w: anytype, ann: Annotation) !void {
+    assert(ann.has_body == (ann.function_name.len > 0));
+    if (!ann.has_body) {
+        assert(ann.function_line == 0);
+        return;
+    }
+    assert(ann.function_line > ann.line);
+    try w.print(", \"function\": \"{s}\"", .{ann.function_name});
 }
 
 /// A worker's timeout in its manifest entry, its directive's or the

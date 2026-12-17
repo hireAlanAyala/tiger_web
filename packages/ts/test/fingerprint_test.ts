@@ -35,17 +35,18 @@ function relative(path: string): string {
 
 const scratch = mkdtempSync(join(tmpdir(), "tigerweb-fingerprint-test-"));
 
-/** A project: a registry importing two handlers, one of which imports a
- *  helper, with a lockfile and a file nothing imports. */
+/** A project: a registry importing two handlers' functions by name, as
+ *  the generated one does, one of which imports a helper, with a
+ *  lockfile and a file nothing imports. */
 function project(name: string): string {
   const root = join(scratch, name);
   mkdirSync(join(root, "tigerweb"), { recursive: true });
   mkdirSync(join(root, "handlers"), { recursive: true });
   mkdirSync(join(root, "node_modules/left"), { recursive: true });
   writeFileSync(join(root, "tigerweb/handlers.generated.ts"),
-    `import * as a from '.${relative("handlers/a.ts")}';\n` +
-    `import * as b from ".${relative("handlers/b")}";\n` +
-    `export const modules = { a, b };\n`);
+    `import { render as render__a } from '.${relative("handlers/a.ts")}';\n` +
+    `import { load as handle__b } from ".${relative("handlers/b")}";\n` +
+    `export const phases = { a: { render: render__a }, b: { handle: handle__b } };\n`);
   writeFileSync(join(root, "handlers/a.ts"),
     `import { greet } from "${relative("lib/greet.js")}";\n` +
     `import { pad } from "${".." + "/node_modules/left/index.ts"}";\n` +

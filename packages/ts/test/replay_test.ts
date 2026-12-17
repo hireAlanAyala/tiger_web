@@ -43,7 +43,7 @@ const thisFile = "replay_test.ts";
 
 // State kept at the top of a module: what replay exists to catch.
 let seen = 0;
-const modules: Record<string, any> = {
+const phases: Record<string, any> = {
   echo: {
     handle: (ctx: any, db: any) => {
       db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
@@ -62,7 +62,7 @@ const modules: Record<string, any> = {
 };
 const OperationValues = { echo: 1, counter: 2, thrower: 3 };
 const registry: SidecarRegistry = {
-  modules, routeTable: [], prefetchKeyMap: {}, prefetchParams: {}, OperationValues,
+  phases, routeTable: [], prefetchKeyMap: {}, prefetchParams: {}, OperationValues,
 };
 
 /** A handle_render CALL frame of `operation`, the route already run:
@@ -166,7 +166,7 @@ export const OperationValues = ${JSON.stringify(OperationValues)};`;
   writeFileSync(join(project, "tigerweb/handlers.generated.ts"), `${shared}
 let seen = 0;
 function helper(): number { return Date.now(); }
-export const modules: Record<string, any> = {
+export const phases: Record<string, any> = {
   echo: {
     handle: (ctx: any) => { console.log("handle saw", ctx.body.name); return "ok"; },
     render: (ctx: any) => \`<p>\${ctx.body.name}</p>\`,

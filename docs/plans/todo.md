@@ -5,7 +5,7 @@
 Defects that lose or misdirect a developer's code without a word. Fixed
 before anyone outside is handed the framework.
 
-- [ ] **The TypeScript adapter runs a phase by a fixed function name in
+- [x] **The TypeScript adapter runs a phase by a fixed function name in
   one file per operation, not the function its annotation is above**
   (found in the syntax audit, 2026-12-13; read from the code, not yet
   reproduced in a test). The scanner records an annotation's phase,
@@ -35,6 +35,13 @@ before anyone outside is handed the framework.
   This binding, an annotation to a callable, is the first adapter
   primitive every language needs (`multi-language-adapters.md`): the
   Zig side already binds by the scanner's table.
+  **Done** (2026-12-17, branch `fix-phase-binding`). The lost write was
+  reproduced first (`packages/ts/test/binding_test.ts`: 0 writes, no
+  page). The manifest now carries each annotation's `"function"`, and
+  the generated `phases` table holds exactly those functions. The Zig
+  side binds by module and fixed name, not by the table: a misnamed or
+  moved Zig phase is a compile error, and a Zig file with two operations
+  is refused by the scanner until Zig handlers bind per function.
 
 **A worker's result does not run an ordinary operation.** Owner,
 2026-12-13: "a major problem and a miss. If we do anything we should

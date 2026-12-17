@@ -93,7 +93,7 @@ function stampedAt(): number {
   return Date.now();
 }
 
-const modules: Record<string, any> = {
+const phases: Record<string, any> = {
   ctx_writes_over: {
     handle: (ctx: any) => {
       for (let i = 0; i <= writes_max; i++) ctx.write([insert, id, `item ${i}`]);
@@ -314,10 +314,10 @@ const modules: Record<string, any> = {
 };
 
 const OperationValues: Record<string, number> = {};
-Object.keys(modules).forEach((name, index) => { OperationValues[name] = index + 1; });
+Object.keys(phases).forEach((name, index) => { OperationValues[name] = index + 1; });
 
 const registry: SidecarRegistry = {
-  modules,
+  phases,
   routeTable: [
     { method: "post", pattern: "/body/:n", operation: "route_body", query_params: [] },
     { method: "post", pattern: "/sql", operation: "prefetch_sql_over", query_params: [] },
@@ -1173,7 +1173,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     let refused = "";
     try {
       createSidecar(`${shmName}-never`, "", {
-        ...registry, modules: { load_cron: mod }, crons: { load_cron: 60_000 },
+        ...registry, phases: { load_cron: mod }, crons: { load_cron: 60_000 },
       }, 1n);
     } catch (e: any) {
       refused = String(e?.message ?? e);
@@ -1183,7 +1183,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   let named = "";
   try {
     createSidecar(`${shmName}-never`, "", {
-      ...registry, modules: { load_cron: { prefetch, handle } }, crons: { load_cron: 60_000 },
+      ...registry, phases: { load_cron: { prefetch, handle } }, crons: { load_cron: 60_000 },
       routeTable: [{ method: "get", pattern: "/c", operation: "load_cron", query_params: [] }],
     }, 1n);
   } catch (e: any) {
@@ -1200,7 +1200,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   try {
     createSidecar(`${shmName}-never`, "", {
       ...registry,
-      modules: { load_worker: { handle: () => "ok" } }, crons: {},
+      phases: { load_worker: { handle: () => "ok" } }, crons: {},
       workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
       routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
     }, 1n);
@@ -1232,7 +1232,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     let refused = "";
     try {
       createSidecar(`${shmName}-never`, "", {
-        ...registry, modules: { load_worker: mod }, crons: {},
+        ...registry, phases: { load_worker: mod }, crons: {},
         workerFunctions: { load_worker: { fn: async () => ({}), returns: "" } },
       }, 1n);
     } catch (e: any) {
@@ -1248,7 +1248,7 @@ for (const phase of ["route", "prefetch", "handle", "render"]) {
   let refused = "";
   try {
     createSidecar(`${shmName}-never`, "", {
-      ...registry, modules: { load_async: { [phase]: async () => ({}) } },
+      ...registry, phases: { load_async: { [phase]: async () => ({}) } },
     }, 1n);
   } catch (e: any) {
     refused = String(e?.message ?? e);

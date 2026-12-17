@@ -116,21 +116,24 @@ under another name never runs and its writes are never made, and two
 operations in one file run the first one's functions, both without a
 word from the build.
 
-- **The TypeScript adapter finds a phase by a fixed name in one module
-  per operation**, not by its annotation. `codegen.ts` keeps one file
-  per operation and the sidecar calls `mod.route`, `mod.prefetch`,
-  `mod.handle`, `mod.render` (`dispatch.ts`). So today a `[handle]`
-  above a function of another name, or a phase in a second file, is not
-  the function that runs; a phase the module does not export under its
-  fixed name is treated as absent. The verdict needs the scanner to
-  record the function each annotation is above (its name and file) and
-  the adapter to call exactly that. This is also the adapter primitive
-  every language needs: an annotation bound to a callable.
+- ~~**The TypeScript adapter finds a phase by a fixed name in one module
+  per operation**, not by its annotation.~~ **Done** (2026-12-17, branch
+  `fix-phase-binding`): the scanner records the function under each
+  annotation (`function_bind`) and the manifest carries its name
+  (`"function"`); `codegen.ts` imports exactly that function for that
+  phase of that operation into a `phases` table, and the sidecar calls
+  the table. The build refuses an annotation above code it cannot name,
+  above a function that is not exported, and a skipped handle followed
+  by a comment and then code. A Zig handler file holding two operations
+  is refused for now, because Zig handlers are still called by their
+  names in their file (`handler_dispatch.zig`). Tests:
+  `packages/ts/test/binding_test.ts`, `src/project_tests_binding.zig`.
 - **Only a handle may be skipped today**; a route, prefetch or render
   annotation with no function is an error. Whether any other phase may
   be skipped is for the piece that owns it (2, 3, 6).
-- What the build says for two operations in one file was not checked;
-  under the verdict it must simply work.
+- ~~What the build says for two operations in one file was not checked;
+  under the verdict it must simply work.~~ **Done** with the item above,
+  for TypeScript (tested end to end).
 
 ## 2. Route
 

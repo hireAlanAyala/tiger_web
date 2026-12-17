@@ -323,3 +323,10 @@ export function price(cents: number): string {
 export function shortId(id: string): string {
   return id.slice(0, 8);
 }
+
+/** The phases a request runs: the keys of an operation's entry in the
+ *  generated phases table (codegen.ts writes them in this order). Here,
+ *  in a module that imports nothing, so codegen.ts and dispatch.ts share
+ *  one list. */
+export const phaseNames = ["route", "prefetch", "handle", "render"] as const;
+export type PhaseName = (typeof phaseNames)[number];

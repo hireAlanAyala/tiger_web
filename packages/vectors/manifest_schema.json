@@ -27,6 +27,10 @@
             "type": "boolean",
             "description": "Whether the function has a non-empty body"
           },
+          "function": {
+            "type": "string",
+            "description": "The name of the function under the annotation, which the adapter imports for this phase of this operation. Present exactly when has_body is true"
+          },
           "route_match": {
             "type": "object",
             "description": "Present only on translate (route) phase annotations",
