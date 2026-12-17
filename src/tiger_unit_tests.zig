@@ -61,6 +61,9 @@ comptime {
     _ = @import("framework/bench.zig");
     _ = @import("framework/failure_page.zig");
     _ = @import("framework/handler.zig");
+    // Over the fixture in framework/testdata/binding/, inside this
+    // module's root (src/), as every file it imports.
+    _ = @import("framework/handler_dispatch_test.zig");
     _ = @import("framework/handler_random.zig");
     _ = @import("framework/http.zig");
     _ = @import("framework/io.zig");

@@ -99,7 +99,7 @@ comptime {
     }
 }
 
-pub const Message = fw_message.MessageType(Operation, body_max, project.handler_imports);
+pub const Message = fw_message.MessageType(Operation, body_max, project.handlers);
 pub const SessionAction = fw_message.SessionAction;
 pub const Identity = fw_message.Identity;
 pub const PipelineResponse = fw_message.PipelineResponseType(Status);
@@ -112,7 +112,7 @@ pub const handler_dispatch = HandlerDispatchType(
     Message,
     Status,
     state_machine.HandleResult,
-    project.handler_imports,
+    project.handlers,
 );
 pub const PrefetchCache = handler_dispatch.PrefetchCache;
 
@@ -375,9 +375,11 @@ pub fn HandlersType(comptime StorageParam: type) type {
 
                         // A route is data; the native handler, if the
                         // operation has one, is found through the
-                        // dispatch table. A sidecar operation's route
-                        // function runs in the sidecar, not here.
-                        const Handler = handler_dispatch.HandlerModuleType(route.operation);
+                        // dispatch table: its `route` is the function
+                        // under the operation's `[route]`. A sidecar
+                        // operation's route function runs in the
+                        // sidecar, not here.
+                        const Handler = handler_dispatch.HandlerType(route.operation);
                         if (Handler != void) {
                             if (Handler.route(params, body)) |msg| {
                                 if (!constants.verify) return msg;

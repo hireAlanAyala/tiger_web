@@ -4,12 +4,14 @@
 //! was built from the app's operation list and sized by its largest
 //! request. Here those are parameters. Which type a message's body
 //! holds was a table kept beside the operation list; it is now read
-//! from the project's native handlers, which already declare it.
+//! from the project's native handlers, which already declare it: the
+//! Context their render takes (`handler.ContextType`).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const protocol = @import("protocol.zig");
+const handler = @import("handler.zig");
 
 /// What a handle answers about sessions, beside its status: nothing,
 /// sign this browser in as a user, sign it out, revoke a user (every
@@ -95,7 +97,7 @@ pub const Identity = struct {
 ///
 /// `body_max`: the largest body of any operation, in bytes. Any number:
 /// the body's buffer is rounded up to a multiple of 16 (`body_size`).
-/// `handler_imports`: the project's table of native handler modules
+/// `handlers`: the project's table of native handlers, by operation
 /// (see `handler_dispatch.zig`).
 ///
 /// Fields ordered largest-to-smallest alignment to avoid padding gaps.
@@ -104,7 +106,7 @@ pub const Identity = struct {
 pub fn MessageType(
     comptime Operation: type,
     comptime body_max: u32,
-    comptime handler_imports: type,
+    comptime handlers: type,
 ) type {
     return extern struct {
         const Message = @This();
@@ -126,12 +128,15 @@ pub fn MessageType(
         pub const body_offset = @offsetOf(Message, "body");
 
         /// What the body of each operation's message is: the body type
-        /// its native handler declares (`Context.BodyType`), and nothing
-        /// for an operation the sidecar handles (its body is the request's
-        /// bytes, which no Zig code reads as a type).
+        /// of the Context its native render takes (`ContextType`), and
+        /// nothing for an operation the sidecar handles (its body is the
+        /// request's bytes, which no Zig code reads as a type). Read from
+        /// render, not handle: this is asked while the project's binding
+        /// builds this type, and handle's signature names the binding's
+        /// `HandleResult`.
         pub fn BodyType(comptime operation: Operation) type {
-            if (!@hasDecl(handler_imports, @tagName(operation))) return void;
-            return @field(handler_imports, @tagName(operation)).Context.BodyType;
+            if (!@hasDecl(handlers, @tagName(operation))) return void;
+            return handler.ContextType(@field(handlers, @tagName(operation))).BodyType;
         }
 
         comptime {
@@ -182,17 +187,25 @@ pub fn MessageType(
 
 test "MessageType: a project's own operations, body limit and body types" {
     // Not the reference app: two operations, one native handler with a
-    // 32-byte body, one operation the sidecar handles.
+    // 32-byte body, one operation the sidecar handles. The body type is
+    // read from the Context the function under `[render] .put` takes,
+    // whatever it is called; its table entry holds only render, the one
+    // phase read here.
     const Entry = extern struct { key: u128, value: u128 };
     const Operation = enum(u16) { root = 0, put = 1, get = 2 };
-    const handler_imports = struct {
+    const PutContext = handler.HandlerContextType(struct {}, Entry, Identity, enum { ok });
+    const put_page = struct {
+        pub fn page(ctx: PutContext) []const u8 {
+            _ = ctx;
+            return "";
+        }
+    }.page;
+    const handlers = struct {
         pub const put = struct {
-            pub const Context = struct {
-                pub const BodyType = Entry;
-            };
+            pub const render = put_page;
         };
     };
-    const Message = MessageType(Operation, 32, handler_imports);
+    const Message = MessageType(Operation, 32, handlers);
 
     try std.testing.expectEqual(@as(usize, 32 + 32), @sizeOf(Message));
     try std.testing.expect(Message.BodyType(.put) == Entry);

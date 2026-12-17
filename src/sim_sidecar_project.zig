@@ -101,8 +101,19 @@ pub fn prefetch_specs(
     return specs;
 }
 
-pub const handler_imports = struct {
-    pub const cancel_order = native_handler;
+/// The native operation's entry in the table of native handlers,
+/// written as the scanner writes one (`handlers` in a project file):
+/// each phase is the function under its annotation, wherever it is and
+/// whatever it is called. `native_handler` also has a `handle`, bound to
+/// nothing, which would end every native test of the simulation if the
+/// framework ever called a phase by its name.
+pub const handlers = struct {
+    pub const cancel_order = struct {
+        pub const route = native_handler.cancel_accept;
+        pub const prefetch = native_handler.cancel_load;
+        pub const handle = native_handler.cancel_commit;
+        pub const render = native_handler.cancel_page;
+    };
 };
 
 /// What the next runs of the native handle do. Set by a test, which
@@ -213,20 +224,14 @@ const native_handler = struct {
         enum { ok },
     );
 
-    /// Asked of every native handler; nothing fuzzes this project.
-    pub fn gen_fuzz_message(prng: *stdx.PRNG, pools: anytype) ?Message {
-        _ = pools;
-        return Message.init(native_operation, prng.int(u128) | 1, {});
-    }
-
-    pub fn route(params: tiger_web.parse.RouteParams, body: []const u8) ?Message {
+    pub fn cancel_accept(params: tiger_web.parse.RouteParams, body: []const u8) ?Message {
         _ = body;
         const id = stdx.parse_uuid(params.get("id") orelse return null) orelse
             return null;
         return Message.init(native_operation, id, {});
     }
 
-    pub fn prefetch(storage: anytype, msg: *const Message) ?Prefetch {
+    pub fn cancel_load(storage: anytype, msg: *const Message) ?Prefetch {
         if (!native_script.read_modify_write) return .{};
         const account_id = msg.id & ~native_rmw_tag_mask;
         const tag: u64 = @intCast(msg.id & native_rmw_tag_mask);
@@ -277,7 +282,7 @@ const native_handler = struct {
         return page;
     }
 
-    pub fn handle(ctx: Context, db: anytype) tiger_web.state_machine.HandleResult {
+    pub fn cancel_commit(ctx: Context, db: anytype) tiger_web.state_machine.HandleResult {
         if (native_script.read_modify_write) return handle_read_modify_write(ctx, db);
         // One row per run: the write the dispatches are committed with.
         native_run += 1;
@@ -309,7 +314,7 @@ const native_handler = struct {
         return .{ .session = native_script.session };
     }
 
-    pub fn render(ctx: Context) []const u8 {
+    pub fn cancel_page(ctx: Context) []const u8 {
         if (native_script.read_modify_write) return render_read_modify_write(ctx);
         native_script.random_id_render = ctx.fw.random.id("native");
         if (native_script.render_page) |page| {
@@ -321,6 +326,15 @@ const native_handler = struct {
         assert(native_script.render_len <= ctx.render_buf.len);
         @memset(ctx.render_buf[0..native_script.render_len], 'p');
         return ctx.render_buf[0..native_script.render_len];
+    }
+
+    /// A decoy: named as the phase, and bound to nothing (`handlers`
+    /// binds `cancel_commit`). The framework calls the function the
+    /// table binds, never one by its name.
+    pub fn handle(ctx: Context, db: anytype) tiger_web.state_machine.HandleResult {
+        _ = ctx;
+        _ = db;
+        @panic("native_handler.handle is bound to no phase, and was called");
     }
 };
 

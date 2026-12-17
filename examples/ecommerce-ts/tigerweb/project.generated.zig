@@ -567,7 +567,7 @@ pub const prefetch_keys = [32][]const []const u8{
     &.{}, // .logout_everywhere
 };
 
-/// The project's native (Zig) handlers, by operation. An operation
-/// that is not here runs in the sidecar. The framework derives
-/// dispatch from this table.
-pub const handler_imports = struct {};
+/// The project's native (Zig) handlers, by operation: each phase is the
+/// function under its annotation. An operation that is not here runs in
+/// the sidecar. The framework derives dispatch from this table.
+pub const handlers = struct {};
