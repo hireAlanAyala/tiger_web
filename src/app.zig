@@ -241,7 +241,9 @@ comptime {
     // worker's, up to `worker_result_max`, or the failure operation's,
     // `{ "worker", "ended", "data" }` around the data the worker was
     // dispatched with, up to `worker_failure_body_max`. A project with
-    // a worker holds both.
+    // a worker holds both. The scanner refuses the same sooner, in
+    // `.tigerweb`'s terms (`body_max_check`); this holds a project file
+    // to it whoever wrote it.
     if (has_workers and body_max < protocol.worker_failure_body_max) {
         @compileError(std.fmt.comptimePrint(
             "body_max ({d}) is less than {d}, the most a worker's failure operation is " ++
