@@ -8,7 +8,8 @@
 //! file, and one operation across two files each answer with their own
 //! page and make their own write. A handle that is not run writes
 //! nothing and says nothing, so each write is waited for in the list.
-//! And the build refuses, saying why, what it cannot bind.
+//! And the build refuses, saying why, what it cannot bind, and leaves
+//! what it generated before as it was.
 //!
 //! In a file of its own (`project_tests.zig` is near the size past which
 //! a file is split), imported by that file: it uses its helpers, and so
@@ -54,7 +55,8 @@ const save_note_source =
     \\
 ;
 
-/// Two operations in one file.
+/// Two operations in one file, the second's page an arrow whose body
+/// is the page it returns.
 const pair_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
     \\
@@ -100,9 +102,7 @@ const pair_source =
     \\}
     \\
     \\// [render] .pair_second
-    \\export function second_page(): string {
-    \\  return "<p>second page</p>";
-    \\}
+    \\export const second_page = (): string => "<p>second page</p>";
     \\
 ;
 
@@ -223,10 +223,75 @@ const refused_comment_source =
     \\}
     \\
 ;
-const refused_comment_said = "error: src/refused_comment.ts:1: [handle] .refused_comment " ++
-    "is followed by a comment and then code: the build cannot tell whether that code is its " ++
-    "function. Write the function directly under the annotation and its directives, or, to " ++
-    "skip the handle, write the operation's next annotation under it\n";
+const refused_comment_said = "error: src/refused_comment.ts:2: a comment between [handle] " ++
+    ".refused_comment (line 1) and its function. Under [handle] comes only its function: " ++
+    "write the comment above the annotation\n";
+
+/// A comment under a route's directives that is none of them.
+const refused_route_comment_source =
+    \\// [route] .refused_route_comment
+    \\// match POST /refused
+    \\// the route
+    \\export function route(): null {
+    \\  return null;
+    \\}
+    \\
+;
+const refused_route_comment_said = "error: src/refused_route_comment.ts:3: a comment between " ++
+    "[route] .refused_route_comment (line 1) and its function. Under an annotation come only " ++
+    "its directives (`// match`, `// query`, `// live`) and then its function: write the " ++
+    "comment above the annotation\n";
+
+/// An overload signature, its function after it.
+const refused_overload_source =
+    \\// [handle] .refused_overload
+    \\export function handle(): string;
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+;
+const refused_overload_said = "error: src/refused_overload.ts:1: [handle] .refused_overload " ++
+    "is above a declaration of `handle` that has no body (an overload signature). Write the " ++
+    "annotation above the function that has the body\n";
+
+/// A constant whose value is what a call returns.
+const refused_wrap_source =
+    \\// [handle] .refused_wrap
+    \\export const handle = wrap((): string => "ok");
+    \\
+;
+const refused_wrap_said = "error: src/refused_wrap.ts:1: [handle] .refused_wrap is above " ++
+    "`handle`, whose value is not a function written there. The build checks the function's " ++
+    "body: write it as a function declaration or as an arrow function\n";
+
+/// An arrow with no `;`, a function after it.
+const refused_arrow_source =
+    \\// [handle] .refused_arrow
+    \\export const handle = (): string => "ok"
+    \\
+    \\export function other(): string {
+    \\  return "other";
+    \\}
+    \\
+;
+const refused_arrow_said = "error: src/refused_arrow.ts:1: [handle] .refused_arrow is above " ++
+    "`handle`, an arrow function with no `;` at its end: the build cannot tell where it " ++
+    "stops. End it with `;`\n";
+
+/// A worker's handle with no function.
+const refused_skip_source =
+    \\// [worker] .refused_skip
+    \\export async function refused_skip(input: unknown) {
+    \\  return input;
+    \\}
+    \\
+    \\// [handle] .refused_skip
+    \\
+;
+const refused_skip_said = "error: src/refused_skip.ts:6: [handle] .refused_skip has no " ++
+    "function under it: a worker's [handle] commits what the worker returned, so it cannot " ++
+    "be skipped\n";
 
 /// One phase of an operation in two files.
 const refused_twice_source =
@@ -242,6 +307,11 @@ const refused_files = [_]SourceFile{
     .{ .path = "src/refused_name.ts", .source = refused_name_source },
     .{ .path = "src/refused_export.ts", .source = refused_export_source },
     .{ .path = "src/refused_comment.ts", .source = refused_comment_source },
+    .{ .path = "src/refused_route_comment.ts", .source = refused_route_comment_source },
+    .{ .path = "src/refused_overload.ts", .source = refused_overload_source },
+    .{ .path = "src/refused_wrap.ts", .source = refused_wrap_source },
+    .{ .path = "src/refused_arrow.ts", .source = refused_arrow_source },
+    .{ .path = "src/refused_skip.ts", .source = refused_skip_source },
     .{ .path = "src/refused_twice_a.ts", .source = refused_twice_source },
     .{ .path = "src/refused_twice_b.ts", .source = refused_twice_source },
 };
@@ -250,6 +320,11 @@ const refused_said = [_][]const u8{
     refused_name_said,
     refused_export_said,
     refused_comment_said,
+    refused_route_comment_said,
+    refused_overload_said,
+    refused_wrap_said,
+    refused_arrow_said,
+    refused_skip_said,
     refused_twice_said,
 };
 
@@ -290,9 +365,31 @@ test "scaffolded project: each annotation binds the function under it, by its na
     }
 }
 
+/// What the build writes for the server and the sidecar: a refused
+/// build leaves each as it was, or absent.
+const generated_paths = [_][]const u8{
+    "tigerweb/manifest.json",
+    "tigerweb/project.generated.zig",
+    "tigerweb/handlers.generated.ts",
+};
+
+/// The file at `path` in `dir`, or null where there is none.
+fn generated_read(shell: *Shell, dir: std.fs.Dir, path: []const u8) !?[]const u8 {
+    return dir.readFileAlloc(shell.arena.allocator(), path, 64 << 20) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+}
+
 /// `tiger-web build` of the project with `refused_files` added fails,
-/// and says each of `refused_said`. The files are removed after.
+/// says each of `refused_said`, and leaves what it generates as it
+/// was. The files are removed after.
 fn build_refused_expect(shell: *Shell, project: []const u8, dir: std.fs.Dir) !void {
+    var generated: [generated_paths.len]?[]const u8 = undefined;
+    for (generated_paths, &generated) |path, *before| {
+        before.* = try generated_read(shell, dir, path);
+    }
+
     for (refused_files) |file| {
         try dir.writeFile(.{ .sub_path = file.path, .data = file.source });
     }
@@ -314,6 +411,15 @@ fn build_refused_expect(shell: *Shell, project: []const u8, dir: std.fs.Dir) !vo
         if (std.mem.indexOf(u8, build.stderr, said) == null) {
             std.debug.print("not said: {s}\nstderr: {s}\n", .{ said, build.stderr });
             return error.TestUnexpectedResult;
+        }
+    }
+    for (generated_paths, generated) |path, before| {
+        const after = try generated_read(shell, dir, path);
+        if (before) |bytes| {
+            try std.testing.expect(after != null);
+            try std.testing.expectEqualStrings(bytes, after.?);
+        } else {
+            try std.testing.expect(after == null);
         }
     }
 }

@@ -1,8 +1,10 @@
 //! The annotation scanner's checks that read a handler function's body
-//! as code (`annotation_scanner.zig` reads the annotations; this file
-//! reads what they annotate): the token reader they share
-//! (`CodeTokenIterator`) and the body and header it is given
-//! (`function_body`, `function_header`); a worker's `[handle]` against
+//! as code (`annotation_scanner.zig` reads the annotations, and
+//! `annotation_binding.zig` the function each binds; this file reads
+//! that function's body and header): the token reader they share
+//! (`CodeTokenIterator`) and how the body and header were read before
+//! there was one binding (`function_body`, `function_header`, which the
+//! walk checks its spans against); a worker's `[handle]` against
 //! the outcomes (`worker_outcome_check`) and every use of `worker`
 //! (`worker_uses_check`); whether a `[handle]` may write
 //! (`handle_may_write`); what a sidecar handler may not be or call
@@ -10,9 +12,8 @@
 //! `prefetch` may be (`prefetch_declared`). Its own file because the
 //! scanner was near the 256 KiB a file may have (tidy, "tidy no large
 //! blobs"). It takes from the scanner only the types of what it reads
-//! (`Phase`, `Annotation`, `FileRecord`, `PrefetchQuery`), the body
-//! reader of SQL (`SqlStringIterator`), the language adapters
-//! (`find_adapter`) and a phase's name (`user_phase_name`).
+//! (`Phase`, `Annotation`, `FileRecord`, `PrefetchQuery`), the language
+//! adapters (`find_adapter`) and a phase's name (`user_phase_name`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,7 +23,6 @@ const Phase = scanner.Phase;
 const Annotation = scanner.Annotation;
 const FileRecord = scanner.FileRecord;
 const PrefetchQuery = scanner.PrefetchQuery;
-const SqlStringIterator = scanner.SqlStringIterator;
 const find_adapter = scanner.find_adapter;
 const user_phase_name = scanner.user_phase_name;
 
@@ -511,14 +511,13 @@ fn in_handle_body(file: FileRecord, annotations: []const Annotation, at: usize) 
     assert(at < file.content.len);
     for (annotations) |ann| {
         if (ann.phase != .execute) continue;
-        if (!ann.has_body) continue;
+        const body = switch (ann.binding) {
+            .function => |function| function.body,
+            .none, .skipped => continue,
+        };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
-        const body = SqlStringIterator.init(file.content, ann.line, '`').body;
-        if (body.len == 0) continue;
-        // The body is a part of the content: its place in it.
-        const start = @intFromPtr(body.ptr) - @intFromPtr(file.content.ptr);
-        assert(start + body.len <= file.content.len);
-        if (at >= start and at < start + body.len) return true;
+        assert(body.end <= file.content.len);
+        if (at >= body.start and at < body.end) return true;
     }
     return false;
 }
@@ -629,7 +628,7 @@ pub fn arrow_returns_literal(header: []const u8) bool {
 /// matches it, or null if there is none. Brackets in string literals
 /// and comments (`//` to the end of the line, `/* */`, and a Zig
 /// multiline string line) are text, not brackets.
-fn skip_balanced(content: []const u8, start: usize, open: u8, close: u8) ?usize {
+pub fn skip_balanced(content: []const u8, start: usize, open: u8, close: u8) ?usize {
     assert(start < content.len);
     assert(content[start] == open);
     assert(open != close);
@@ -999,16 +998,19 @@ pub fn nondeterminism_check(
 
     var errors: u32 = 0;
     for (annotations) |ann| {
-        if (!ann.has_body) continue;
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped => continue,
+        };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
         switch (ann.phase) {
             .translate, .prefetch, .execute, .render => {},
             .worker, .cron => continue,
         }
 
-        const body = function_body(file.content, ann.line);
+        const body = function.body.text(file.content);
         if (body.len == 0) continue;
-        const body_offset = @intFromPtr(body.ptr) - @intFromPtr(file.content.ptr);
+        const body_offset: usize = function.body.start;
         assert(body_offset + body.len <= file.content.len);
         var found = NondeterminismIterator.init(body, adapter.comment_prefix);
         while (found.next()) |use| {
