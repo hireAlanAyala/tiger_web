@@ -1,7 +1,8 @@
-//! Worker integration test — exercises the full dispatch → completion lifecycle.
+//! Worker integration test — exercises the full dispatch → run → end lifecycle.
 //!
 //! Tests the path: pending dispatch → WorkerDispatch CALL → simulated RESULT
-//! → tick takes completion → WAL completion entry → pending index resolved.
+//! (protocol 16: what the run names, or nothing) → tick takes the end → WAL
+//! entry that resolves it → pending index resolved.
 //!
 //! Uses anonymous mmap (no /dev/shm) for the worker SHM and a temp WAL file.
 //! No sidecar, no SimIO — tests the worker infrastructure in isolation.
@@ -33,8 +34,8 @@ const Operation = enum(u16) {
         return std.meta.stringToEnum(Operation, name);
     }
 
-    /// Everything here writes: a handler that dispatches, and a
-    /// worker's completion.
+    /// Everything here writes: a handler that dispatches, and an
+    /// operation a run submits.
     pub fn is_mutation(operation: Operation) bool {
         return operation != .root;
     }
@@ -84,10 +85,18 @@ fn build_dispatch(name: []const u8, args: []const u8) struct { data: [256]u8, le
     return .{ .data = buf, .len = pos };
 }
 
-/// The sidecar process these tests give their workers to.
+/// The worker process these tests give their runs to.
 const test_owner: u64 = 0x51DE;
 
-test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pending resolved" {
+/// A worker's own timeout, 30 seconds: any in range would do.
+const timeout_ticks: u32 = 30_000 / constants.tick_ms;
+
+comptime {
+    assert(timeout_ticks >= constants.worker_timeout_min_ms / constants.tick_ms);
+    assert(timeout_ticks <= constants.worker_timeout_max_ticks);
+}
+
+test "worker lifecycle: dispatch → CALL → RESULT naming an operation → WAL → resolved" {
     cleanup_wal();
     defer cleanup_wal();
 
@@ -133,7 +142,6 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
     var worker_dispatch = WorkerDispatch.init_test();
     defer worker_dispatch.deinit_test();
 
-    // Scan pending index for .pending entries, dispatch via SHM.
     const slot = worker_dispatch.acquire_slot().?;
     const pd_mut = pending.find_mut(dispatch_id).?;
     worker_dispatch.dispatch(
@@ -143,39 +151,60 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         dispatch_id,
         test_owner,
         100, // tick
-        constants.worker_timeout_default_ticks,
+        timeout_ticks,
     );
-    pd_mut.state = .in_flight;
+    pd_mut.state = .running;
+    try testing.expect(!worker_dispatch.idle(test_owner));
 
-    try testing.expectEqual(pd.PendingDispatch.State.in_flight, pd_mut.state);
-
-    // --- Phase 3: Simulate sidecar worker RESULT ---
+    // --- Phase 3: The worker process answers: it names one operation ---
+    const named_id: u128 = 0x0f0e0d0c0b0a09080706050403020100;
+    var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
+    const payload_len = protocol.build_worker_result(&payload_buf, .{ .named = .{
+        .operation = @intFromEnum(Operation.create_product),
+        .id = named_id,
+        .data = "{\"charge_id\":\"ch_1\"}",
+    } });
     simulate_worker_result(
         &worker_dispatch,
         slot,
         worker_dispatch.entries[slot].request_id,
-        .success,
-        "result_json",
+        payload_buf[0..payload_len],
     );
 
-    // Poll for completions.
-    worker_dispatch.poll_completions(&DummyStorage{}, 0);
+    worker_dispatch.poll_completions(&DummyStorage{}, 101);
     try testing.expectEqual(
         WorkerDispatch.Entry.State.completed,
         worker_dispatch.entries[slot].state,
     );
+    // The slot no longer names the process: its run is over.
+    try testing.expectEqual(@as(u64, 0), worker_dispatch.region.?.slots[slot].header.owner);
 
-    // --- Phase 4: Process completion — WAL entry + pending resolve ---
+    // --- Phase 4: Take the end; the named operation commits ---
     const completed = worker_dispatch.take_completed().?;
     try testing.expect(dispatch_id.eql(completed.dispatch_id()));
+    try testing.expectEqual(WorkerDispatch.Entry.ResultKind.named, completed.result_kind);
+    try testing.expectEqual(
+        @as(protocol.OperationValue, @intFromEnum(Operation.create_product)),
+        completed.result_operation,
+    );
+    try testing.expectEqual(named_id, completed.result_id);
+    try testing.expectEqualStrings("{\"charge_id\":\"ch_1\"}", completed.result_data_slice());
 
-    // Record WAL completion entry.
+    pd_mut.end_set(.{ .named = .{
+        .operation = completed.result_operation,
+        .id = completed.result_id,
+    } }, completed.result_data_slice());
+    worker_dispatch.release(completed);
+    try testing.expect(worker_dispatch.idle(test_owner));
+
+    // The named operation commits with the entry that resolves the
+    // dispatch: kind 1.
     wt.append_completion(
         &wal,
         &marker,
-        .create_order, // operation (would be completion op in real code)
+        .create_product,
         1001, // timestamp
-        "", // no writes (completion handler writes come from sidecar)
+        "", // no writes here (the named operation's come from its handle)
         0,
         "", // and dispatches nothing further
         0,
@@ -183,10 +212,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         .completion,
         &scratch,
     );
-
-    // Resolve pending index.
-    pending.resolve(dispatch_id, .completed);
-    worker_dispatch.release(completed);
+    pending.resolve(dispatch_id);
 
     // --- Phase 5: Verify final state ---
     try testing.expectEqual(@as(u8, 0), pending.pending_count());
@@ -199,12 +225,12 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         var wal2 = try Wal.init(test_wal_path(), &recovered_pending, marker.identity());
         defer wal2.deinit();
 
-        // The dispatch was completed — recovery should find zero pending.
+        // The dispatch was resolved — recovery should find zero pending.
         try testing.expectEqual(@as(u8, 0), recovered_pending.pending_count());
     }
 }
 
-test "worker lifecycle: dispatch → deadline → no completion commits → WAL dead" {
+test "worker lifecycle: dispatch → deadline → stopped → its failure operation fails → dead" {
     cleanup_wal();
     defer cleanup_wal();
 
@@ -242,23 +268,44 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
     const slot = worker_dispatch.acquire_slot().?;
     const pd_mut = pending.find_mut(dispatch_id).?;
     const name = pd_mut.name[0..pd_mut.name_len];
-    const timeout_ticks = constants.worker_timeout_default_ticks;
-    worker_dispatch.dispatch(slot, name, "", dispatch_id, test_owner, 100, timeout_ticks);
-    pd_mut.state = .in_flight;
+    worker_dispatch.dispatch(slot, name, test_args, dispatch_id, test_owner, 100, timeout_ticks);
+    pd_mut.state = .running;
 
-    // No RESULT: past the deadline the dispatch ends as dead, and
-    // waits for its completion handler like an answered one.
-    const expired = worker_dispatch.expire_past_deadline(100 + timeout_ticks + 1).?;
+    // No RESULT: not before its deadline, and at it the run ends,
+    // unanswered, and is stopped.
+    try testing.expect(worker_dispatch.expire_past_deadline(100 + timeout_ticks - 1) == null);
+    const expired = worker_dispatch.expire_past_deadline(100 + timeout_ticks).?;
     try testing.expect(dispatch_id.eql(expired.dispatch_id()));
-    try testing.expectEqual(protocol.WorkerOutcome.no_answer, expired.outcome);
-    const entry = worker_dispatch.take_completed().?;
-    try testing.expect(entry == expired);
+    pd_mut.end_set(.{ .failed = .no_answer }, "");
+    const grace_ticks: u32 = 500;
+    worker_dispatch.stop(expired, 100 + timeout_ticks, grace_ticks);
+    try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
+    try testing.expectEqual(@as(u64, 0), worker_dispatch.region.?.slots[slot].header.owner);
+    // The process is not idle until it says it is free.
+    try testing.expect(!worker_dispatch.idle(test_owner));
 
-    // That handler never commits (the server gives up after a fixed
-    // number of deliveries): the dispatch's end is a dead entry.
-    wal.append_dead_dispatch(.create_order, 2100, dispatch_id, &scratch);
-    pending.resolve(dispatch_id, .dead);
-    worker_dispatch.release(entry);
+    // An answer that comes after the stop is not read, and does not
+    // free the slot: only the empty answer does.
+    var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
+    const payload_len = protocol.build_worker_result(&payload_buf, .none);
+    simulate_worker_result(
+        &worker_dispatch,
+        slot,
+        expired.request_id,
+        payload_buf[0..payload_len],
+    );
+    worker_dispatch.poll_completions(&DummyStorage{}, 100 + timeout_ticks + 1);
+    try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
+    try testing.expect(worker_dispatch.take_completed() == null);
+    simulate_worker_result(&worker_dispatch, slot, expired.request_id, "");
+    worker_dispatch.poll_completions(&DummyStorage{}, 100 + timeout_ticks + 2);
+    try testing.expect(worker_dispatch.idle(test_owner));
+    try testing.expect(worker_dispatch.stop_overdue(100 + timeout_ticks + grace_ticks) == null);
+
+    // Its failure operation does not commit either: the dispatch's end
+    // is a dead entry, kind 2, and nothing else is submitted for it.
+    wal.append_dispatch_end(.create_order, 2100, dispatch_id, .dead_dispatch, &scratch);
+    pending.resolve(dispatch_id);
 
     try testing.expectEqual(@as(u8, 0), pending.pending_count());
 
@@ -276,24 +323,26 @@ test "worker lifecycle: dispatch → deadline → no completion commits → WAL 
 // Test helpers
 // =========================================================================
 
+/// The worker process writes `payload` as its RESULT for `request_id`:
+/// `[tag][request_id u64 BE][payload]`. An empty `payload` writes the
+/// empty answer a stopped run's process gives (`response_len` 0).
 fn simulate_worker_result(
     dispatch: *WorkerDispatch,
     slot_idx: u8,
     request_id: u64,
-    flag: wd_mod.ResultFlag,
-    data: []const u8,
+    payload: []const u8,
 ) void {
     const region = dispatch.region.?;
     var s = &region.slots[slot_idx];
 
-    const pos = protocol.build_result(
-        &s.response,
-        request_id,
-        @enumFromInt(@intFromEnum(flag)),
-        data,
-    ).?;
-
-    const response_len: u32 = @intCast(pos);
+    var response_len: u32 = 0;
+    if (payload.len > 0) {
+        assert(1 + 8 + payload.len <= s.response.len);
+        s.response[0] = @intFromEnum(protocol.CallTag.result);
+        std.mem.writeInt(u64, s.response[1..9], request_id, .big);
+        stdx.copy_disjoint(.exact, u8, s.response[9..][0..payload.len], payload);
+        response_len = @intCast(1 + 8 + payload.len);
+    }
     s.header.response_len = response_len;
 
     var crc = std.hash.crc.Crc32.init();

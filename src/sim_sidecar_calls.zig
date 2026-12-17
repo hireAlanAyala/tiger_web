@@ -2,7 +2,7 @@
 //! dev` keeps). Every CALL the sidecar answered and the server took is
 //! recorded once, with its frames, under its operation's reference: a
 //! request's one CALL, or both of two round trips or of a reroute; a
-//! completion's, a cron's run's, a stream's re-render's. A CALL whose
+//! submitted operation's two, a cron's run's, a stream's re-render's. A CALL whose
 //! operation failed is in the failure's record and in no other. Without
 //! the flag no call is recorded. Each record names the fingerprint of
 //! the code of the process that answered it, as its READY stated.
@@ -233,7 +233,7 @@ test "calls: a request rerouted leaves its guessed CALL and the handle's" {
     try std.testing.expectEqual(@intFromEnum(App.Operation.list_products), records[1].operation);
 }
 
-test "calls: a worker's completion is recorded, its run is not" {
+test "calls: an operation a run submitted is recorded, its run is not" {
     var h: TestHarness = undefined;
     try harness_init(&h, true);
     defer h.deinit();
@@ -244,21 +244,42 @@ test "calls: a worker's completion is recorded, its run is not" {
     const request = h.failure_newest().?;
     try std.testing.expectEqual(dispatch_op, request.applied_op);
 
-    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = sidecar_harness.worker_dispatch_id,
+        .data = "{\"charge_id\":\"ch_1\"}",
+    } });
     try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(@as(u32, 2), h.failures_count());
-    const completion = h.failure_newest().?;
-    try std.testing.expect(completion.reference != request.reference);
-    try expect_call(&h, &completion, .{
-        .slot_kind = .worker_completion,
-        .stage = .handle_pending,
+    // Its two trips, under a reference of its own: its prefetch, then
+    // its handle.
+    try std.testing.expectEqual(@as(u32, 3), h.failures_count());
+    const submitted = h.failure_newest().?;
+    try std.testing.expect(submitted.reference != request.reference);
+    var headers: [4]SlotHeader = undefined;
+    const records = try records_of(&h, submitted.reference, &headers);
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try expect_call(&h, &records[0], .{
+        .slot_kind = .submitted,
+        .stage = .route_prefetch_pending,
         .call_number = 1,
+        .seen = seen_last(&h) - 1,
+    });
+    try expect_call(&h, &records[1], .{
+        .slot_kind = .submitted,
+        .stage = .handle_pending,
+        .call_number = 2,
         .seen = seen_last(&h),
     });
-    try std.testing.expectEqual(dispatch_op, completion.dispatch_op);
-    try std.testing.expectEqual(@as(u32, 1), completion.attempt);
-    // Its entry: a completion is written to the log.
-    try std.testing.expectEqual(h.wal.?.op - 1, completion.applied_op);
+    for (records) |*record| {
+        try std.testing.expectEqual(
+            @intFromEnum(sidecar_harness.worker_named),
+            record.operation,
+        );
+        try std.testing.expectEqual(dispatch_op, record.dispatch_op);
+        try std.testing.expectEqual(@as(u32, 1), record.attempt);
+    }
+    // Its entry: the named operation's commit is written to the log.
+    try std.testing.expectEqual(h.wal.?.op - 1, records[1].applied_op);
 }
 
 test "calls: a cron's run is recorded" {
@@ -340,7 +361,7 @@ test "calls: without --failures-calls no call is recorded" {
     try two.expect_ok();
     h.prepare_next_request();
     _ = try h.dispatch_worker();
-    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.worker_answer(.none);
     try std.testing.expect(h.worker_lifecycle_settles());
     try std.testing.expectEqual(@as(u32, 0), h.failures_count());
     try std.testing.expectEqual(@as(u64, 0), h.failures.?.written);

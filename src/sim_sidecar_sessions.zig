@@ -265,7 +265,7 @@ test "sessions: a sign-in as user zero is refused whole, as a violation" {
     try std.testing.expectEqual(@as(usize, 1), h.kills().len);
 }
 
-test "sessions: a worker's completion that signs in is refused, its dispatch dead" {
+test "sessions: an operation a run submitted that signs in is refused; its failure one commits" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -274,15 +274,31 @@ test "sessions: a worker's completion that signs in is refused, its dispatch dea
     h.connect_http();
     const wal_op_dispatched = try h.dispatch_worker();
 
-    h.sidecar.completion_session = .{ .sign_in = user_signed_in };
-    const mark = marks.check("has no browser (a worker's completion or a cron)");
-    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
+    h.sidecar.submitted_session = .{ .sign_in = user_signed_in };
+    const mark = marks.check("has no browser (submitted by a worker, or a cron)");
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = sidecar_harness.worker_dispatch_id,
+        .data = "{\"charge_id\":\"ch_1\"}",
+    } });
     h.run_until(TestHarness.sidecar_disconnected);
     try mark.expect_hit();
-    // Refused, it ends as dead in the log.
+    try std.testing.expectEqual(
+        sidecar_harness.worker_named,
+        h.sidecar.submitted_handle_last.?.operation,
+    );
+    try std.testing.expectEqual(wal_op_dispatched, h.wal.?.op);
+
+    // Refused, the run's failure operation is submitted in its place,
+    // told the operation failed, and resolves the dispatch.
+    h.sidecar.submitted_session = .none;
+    h.sidecar_replace_closed();
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expectEqual(
+        App.worker_failure(sidecar_harness.worker_operation),
+        h.sidecar.submitted_handle_last.?.operation,
+    );
     try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
-    const seen = &h.sidecar.completion_last.?;
-    try std.testing.expectEqual(sidecar_harness.worker_operation, seen.operation);
 }
 
 test "sessions: a cron's run that signs out is refused as a failure of the run" {
@@ -293,7 +309,7 @@ test "sessions: a cron's run that signs out is refused as a failure of the run" 
     h.connect_sidecar_unsettled();
     h.sidecar.cron_operation = .purge_login_codes;
     h.sidecar.cron_session = .sign_out;
-    const mark = marks.check("has no browser (a worker's completion or a cron)");
+    const mark = marks.check("has no browser (submitted by a worker, or a cron)");
     h.run_until(TestHarness.sidecar_disconnected);
     try mark.expect_hit();
     const purge_index = for (App.crons, 0..) |operation, index| {
@@ -645,7 +661,7 @@ test "sessions: a revoke with no writes has its log entry, which records it" {
     try std.testing.expectEqual(h.storage.revoked_read(user_signed_in).?, recorded.before_ms);
 }
 
-test "sessions: a worker's completion may revoke" {
+test "sessions: an operation a run submitted may revoke" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -653,8 +669,12 @@ test "sessions: a worker's completion may revoke" {
     h.connect_sidecar();
     h.connect_http();
     _ = try h.dispatch_worker();
-    h.sidecar.completion_session = .{ .revoke = user_signed_in };
-    h.complete_worker(.success, "{}");
+    h.sidecar.submitted_session = .{ .revoke = user_signed_in };
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = sidecar_harness.worker_dispatch_id,
+        .data = "{}",
+    } });
     h.run_until(TestHarness.worker_lifecycle_settled);
     try std.testing.expect(h.server.sidecar_any_ready());
     const recorded = (try h.wal_revocation_last()) orelse return error.TestUnexpectedResult;

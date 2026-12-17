@@ -1,9 +1,24 @@
-//! Worker dispatch boundary fuzzer — exercises WorkerDispatch with
-//! malformed RESULT frames, unknown request_ids, truncated data,
-//! QUERY frames, and duplicate completions.
+//! Worker dispatch boundary fuzzer — drives WorkerDispatch through runs
+//! given to a few worker processes, against a model of what each slot
+//! holds. The processes answer with every kind of protocol-16 RESULT
+//! (none, named, threw), with RESULTs that are not a worker's, with
+//! frames that are not an answer at all (another request id, a bad
+//! checksum, cut short, another tag, a QUERY that does not parse), and
+//! with QUERYs the server refuses up to and past the query limit. Time
+//! passes; runs past their deadline are stopped; a stopped run's
+//! process answers late (not read) or with the empty answer (freed);
+//! one past its grace is to be killed; and processes close.
 //!
-//! Verifies: every malformed result is rejected (no state corruption),
-//! valid results are accepted, and invariants hold throughout.
+//! Verifies, after every event, that the slots are what the model says,
+//! and:
+//! - every run comes to exactly one end: its RESULT, its deadline, or
+//!   its process's close while it was out (I3);
+//! - a process holds at most one run, and is idle exactly when it holds
+//!   none (I7);
+//! - a stopped run's slot names no process, nothing its process writes
+//!   after the stop is read, and only the empty answer, its close or
+//!   its kill frees it (I8);
+//! - the kill of a stopped run's process is asked for once (I9).
 //!
 //! Follows TigerBeetle's fuzz pattern: library called by fuzz_tests.zig.
 
@@ -17,30 +32,67 @@ const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 const PRNG = @import("stdx").PRNG;
 
-const WorkerDispatch = wd_mod.WorkerDispatchType(8);
+const slot_count = 8;
+const WorkerDispatch = wd_mod.WorkerDispatchType(slot_count);
+const Entry = WorkerDispatch.Entry;
 const Crc32 = std.hash.crc.Crc32;
 const log = std.log.scoped(.fuzz);
 
-/// Per-slot tracking — replaces parallel arrays.
-const SlotInfo = struct {
-    op: u64 = 0,
-    request_id: u64 = 0,
-    /// When its CALL was sent and its timeout: the model of when the
-    /// dispatch ends (`fuzz_deadline`).
-    dispatched_tick: u32 = 0,
-    timeout_ticks: u32 = 0,
-};
+/// The worker processes runs are given to: fewer than the slots, so
+/// that a dispatch often finds no idle process.
+const owners = [_]u64{ 0xF021, 0xF022, 0xF023, 0xF024, 0xF025 };
+comptime {
+    assert(owners.len < slot_count);
+}
 
 const timeout_min_ticks = constants.worker_timeout_min_ms / constants.tick_ms;
 const timeout_max_ticks = constants.worker_timeout_max_ticks;
+const grace_ticks = constants.worker_stop_grace_ticks;
 
-/// Fuzz counters for summary assertion.
+/// What the model knows of the run in one slot. A run whose answer
+/// came is taken at once (`end_take`), so the model has no `completed`.
+const Run = struct {
+    state: State = .free,
+    owner: u64 = 0,
+    request_id: u64 = 0,
+    dispatched_tick: u32 = 0,
+    timeout_ticks: u32 = 0,
+    stop_tick: u32 = 0,
+    kill_asked: bool = false,
+    /// The run has come to its end: never twice (I3).
+    ended: bool = false,
+    queries: u8 = 0,
+
+    const State = enum { free, in_flight, stopping };
+};
+
 const Counters = struct {
-    valid_completions: u64 = 0,
-    rejected_completions: u64 = 0,
-    dispatches_total: u64 = 0,
-    deadlines_detected: u64 = 0,
+    dispatches: u64 = 0,
+    dispatches_no_process: u64 = 0,
+    ends_none: u64 = 0,
+    ends_named: u64 = 0,
+    ends_threw: u64 = 0,
+    ends_malformed: u64 = 0,
+    ends_queries: u64 = 0,
+    ends_deadline: u64 = 0,
+    ends_process: u64 = 0,
+    rejected: u64 = 0,
     refused_queries: u64 = 0,
+    late_answers: u64 = 0,
+    stops_freed: u64 = 0,
+    stops_closed: u64 = 0,
+    kills: u64 = 0,
+};
+
+const Fuzz = struct {
+    wd: *WorkerDispatch,
+    models: [slot_count]Run = [_]Run{.{}} ** slot_count,
+    counters: Counters = .{},
+    prng: *PRNG,
+    tick: u32 = 1,
+    /// The last dispatch's entry: each dispatch's is later, so that no
+    /// two runs out are of one dispatch.
+    op_last: u64 = 0,
 };
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
@@ -51,323 +103,654 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var wd = WorkerDispatch.init_test();
     defer wd.deinit_test();
 
-    var slots: [8]SlotInfo = [_]SlotInfo{.{}} ** 8;
-    var dispatched_count: u8 = 0;
-    var counters = Counters{};
-    var tick: u32 = 0;
+    var fuzz: Fuzz = .{ .wd = &wd, .prng = &prng };
 
     for (0..events_max) |_| {
-        tick +%= 1;
+        fuzz.tick +%= 1;
         const action = prng.range_inclusive(u32, 0, 99);
-
-        if (action < 30 and dispatched_count < 8) {
-            dispatched_count += fuzz_dispatch(&wd, &slots, &counters, &prng, tick);
-        } else if (action < 50 and dispatched_count > 0) {
-            dispatched_count -%= fuzz_valid_result(&wd, &slots, &counters, &prng);
-        } else if (action < 65 and dispatched_count > 0) {
-            fuzz_wrong_request_id(&wd, &slots, &counters, &prng);
-        } else if (action < 75 and dispatched_count > 0) {
-            fuzz_bad_crc(&wd, &slots, &counters, &prng);
-        } else if (action < 82 and dispatched_count > 0) {
-            fuzz_truncated_result(&wd, &slots, &counters);
-        } else if (action < 88 and dispatched_count > 0) {
-            fuzz_wrong_tag(&wd, &slots, &counters, &prng);
-        } else if (action < 90 and dispatched_count > 0) {
-            fuzz_truncated_query(&wd, &slots, &counters);
-        } else if (action < 92 and dispatched_count > 0) {
-            fuzz_invalid_query_mode(&wd, &slots, &counters);
-        } else if (action < 94 and dispatched_count > 0) {
-            fuzz_refused_query_sql(&wd, &counters, &prng);
-        } else if (action < 96) {
-            fuzz_deadline(&wd, &slots, &dispatched_count, &counters, &prng, tick);
+        if (action < 18) {
+            fuzz_dispatch(&fuzz);
+        } else if (action < 32) {
+            fuzz_answer(&fuzz);
+        } else if (action < 37) {
+            fuzz_answer_malformed(&fuzz);
+        } else if (action < 48) {
+            fuzz_not_an_answer(&fuzz);
+        } else if (action < 54) {
+            fuzz_refused_queries(&fuzz);
+        } else if (action < 62) {
+            fuzz_time_passes(&fuzz);
+        } else if (action < 70) {
+            fuzz_deadlines(&fuzz);
+        } else if (action < 78) {
+            fuzz_stopped_answer(&fuzz);
+        } else if (action < 84) {
+            fuzz_stops_overdue(&fuzz);
+        } else if (action < 90) {
+            fuzz_process_closes(&fuzz);
         } else {
-            wd.poll_completions(&DummyStorage{}, 0);
+            // Nothing written since: nothing changes.
+            wd.poll_completions(&DummyStorage{}, fuzz.tick);
+            assert(wd.take_completed() == null);
         }
 
         wd.invariants();
+        model_check(&fuzz);
     }
 
-    log.info("Worker dispatch fuzz: dispatches={d} valid={d} rejected={d} deadlines={d} " ++
-        "refused_queries={d}", .{
-        counters.dispatches_total,     counters.valid_completions,
-        counters.rejected_completions, counters.deadlines_detected,
-        counters.refused_queries,
+    const c = &fuzz.counters;
+    log.info("Worker dispatch fuzz: dispatches={d} (no process {d}) " ++
+        "ends none={d} named={d} threw={d} malformed={d} queries={d} " ++
+        "deadline={d} process={d} rejected={d} refused_queries={d} " ++
+        "late={d} freed={d} closed={d} kills={d}", .{
+        c.dispatches,   c.dispatches_no_process, c.ends_none,
+        c.ends_named,   c.ends_threw,            c.ends_malformed,
+        c.ends_queries, c.ends_deadline,         c.ends_process,
+        c.rejected,     c.refused_queries,       c.late_answers,
+        c.stops_freed,  c.stops_closed,          c.kills,
     });
-    assert(counters.dispatches_total > 0);
-    assert(counters.valid_completions > 0);
-    assert(counters.rejected_completions > 0);
+    assert(c.dispatches > 0);
+    assert(c.ends_none + c.ends_named + c.ends_threw > 0);
+    assert(c.ends_malformed > 0);
+    assert(c.ends_deadline > 0);
+    assert(c.rejected > 0);
 }
 
 // =========================================================================
-// Action functions — each exercises one fuzz scenario.
+// The model
 // =========================================================================
 
-fn fuzz_dispatch(
-    wd: *WorkerDispatch,
-    slots: *[8]SlotInfo,
-    counters: *Counters,
-    prng: *PRNG,
-    tick: u32,
-) u8 {
-    const slot = wd.acquire_slot() orelse return 0;
-    assert(slot < 8);
-    const op: u64 = prng.range_inclusive(u64, 1, 1_000_000);
-    const index = prng.range_inclusive(u8, 0, constants.dispatches_per_handle_max - 1);
+/// The slots are what the model says, and each process holds at most
+/// one run (I7).
+fn model_check(fuzz: *const Fuzz) void {
+    const wd = fuzz.wd;
+    for (&wd.entries, &fuzz.models, 0..) |*entry, *run, index| {
+        const header = &wd.region.?.slots[index].header;
+        switch (run.state) {
+            .free => {
+                assert(entry.state == .free);
+                assert(header.owner == 0);
+                continue;
+            },
+            .in_flight => {
+                assert(entry.state == .in_flight);
+                assert(!run.ended);
+                assert(header.owner == run.owner);
+                assert(entry.queries == run.queries);
+                assert(!entry.kill_asked);
+            },
+            .stopping => {
+                assert(entry.state == .stopping);
+                assert(run.ended);
+                // I8: the slot no longer names the process, and nothing
+                // it wrote since was read.
+                assert(header.owner == 0);
+                assert(entry.result_len == 0);
+                assert(entry.result_kind == .none);
+                assert(entry.stop_tick == run.stop_tick);
+                assert(entry.kill_asked == run.kill_asked);
+            },
+        }
+        assert(entry.owner == run.owner);
+        assert(entry.request_id == run.request_id);
+        assert(entry.dispatched_tick == run.dispatched_tick);
+        assert(entry.timeout_ticks == run.timeout_ticks);
+    }
+    for (owners) |owner| {
+        var held: u8 = 0;
+        for (&fuzz.models) |*run| {
+            if (run.state != .free and run.owner == owner) held += 1;
+        }
+        assert(held <= 1);
+        assert(wd.idle(owner) == (held == 0));
+    }
+}
+
+/// The run in `slot` comes to its end, once (I3).
+fn run_end(fuzz: *Fuzz, slot: u8) void {
+    const run = &fuzz.models[slot];
+    assert(run.state != .free);
+    assert(!run.ended);
+    run.ended = true;
+}
+
+/// A slot the model holds in `state`, picked at random, or null.
+fn pick(fuzz: *Fuzz, state: Run.State) ?u8 {
+    var indices: [slot_count]u8 = undefined;
+    var count: u8 = 0;
+    for (&fuzz.models, 0..) |*run, index| {
+        if (run.state != state) continue;
+        indices[count] = @intCast(index);
+        count += 1;
+    }
+    if (count == 0) return null;
+    return indices[fuzz.prng.range_inclusive(u8, 0, count - 1)];
+}
+
+/// The answer the process wrote to `slot` was read: the run is
+/// `completed`, its slot no longer names the process, and the server
+/// takes it (the only one completed). `end_release` frees the slot.
+fn end_take(fuzz: *Fuzz, slot: u8) *const Entry {
+    const wd = fuzz.wd;
+    const entry = &wd.entries[slot];
+    assert(entry.state == .completed);
+    assert(entry.answered_tick == fuzz.tick);
+    assert(wd.region.?.slots[slot].header.owner == 0);
+    assert(wd.take_completed().? == entry);
+    // A process whose answer waits to be taken is not idle (I7).
+    assert(!wd.idle(fuzz.models[slot].owner));
+    run_end(fuzz, slot);
+    return entry;
+}
+
+fn end_release(fuzz: *Fuzz, slot: u8) void {
+    fuzz.wd.release(&fuzz.wd.entries[slot]);
+    fuzz.models[slot] = .{};
+    assert(fuzz.wd.take_completed() == null);
+}
+
+// =========================================================================
+// Actions
+// =========================================================================
+
+/// A dispatch is given to an idle process, in the first free slot.
+fn fuzz_dispatch(fuzz: *Fuzz) void {
+    const wd = fuzz.wd;
+    var idle: [owners.len]u64 = undefined;
+    var idle_count: u8 = 0;
+    for (owners) |owner| {
+        if (!wd.idle(owner)) continue;
+        idle[idle_count] = owner;
+        idle_count += 1;
+    }
+    if (idle_count == 0) {
+        fuzz.counters.dispatches_no_process += 1;
+        return;
+    }
+    const owner = idle[fuzz.prng.range_inclusive(u8, 0, idle_count - 1)];
+    const slot = wd.acquire_slot() orelse return;
+    for (fuzz.models[0..slot]) |*run| assert(run.state != .free);
+    assert(fuzz.models[slot].state == .free);
+
+    fuzz.op_last += fuzz.prng.range_inclusive(u64, 1, 1_000);
+    const op = fuzz.op_last;
+    const index = fuzz.prng.range_inclusive(u8, 0, constants.dispatches_per_handle_max - 1);
     // Each worker has its own timeout, anywhere in the range.
-    const timeout_ticks = prng.range_inclusive(u32, timeout_min_ticks, timeout_max_ticks);
+    const timeout_ticks = fuzz.prng.range_inclusive(u32, timeout_min_ticks, timeout_max_ticks);
     wd.dispatch(
         slot,
         "fuzz_worker",
         "fuzz_args",
         .{ .op = op, .index = index },
-        0xF022,
-        tick,
+        owner,
+        fuzz.tick,
         timeout_ticks,
     );
-    slots[slot] = .{
-        .op = op,
+    fuzz.models[slot] = .{
+        .state = .in_flight,
+        .owner = owner,
         .request_id = wd.entries[slot].request_id,
-        .dispatched_tick = tick,
+        .dispatched_tick = fuzz.tick,
         .timeout_ticks = timeout_ticks,
     };
-    counters.dispatches_total += 1;
-    return 1;
+    fuzz.counters.dispatches += 1;
 }
 
-fn fuzz_valid_result(
-    wd: *WorkerDispatch,
-    slots: *[8]SlotInfo,
-    counters: *Counters,
-    prng: *PRNG,
-) u8 {
-    const slot = pick_in_flight_slot(wd, prng) orelse return 0;
-    const flag: u8 = if (prng.boolean()) 0x00 else 0x01;
-    write_result(wd, slot, slots[slot].request_id, flag, "valid_data");
-    wd.poll_completions(&DummyStorage{}, 0);
-    if (wd.entries[slot].state == .completed) {
-        counters.valid_completions += 1;
-        wd.release(&wd.entries[slot]);
-        return 1;
+/// Random bytes of `len`, in a buffer of this function's.
+fn data_random(fuzz: *Fuzz, len: usize) []const u8 {
+    const Data = struct {
+        var bytes: [constants.frame_max]u8 = undefined;
+    };
+    assert(len <= Data.bytes.len);
+    fuzz.prng.fill(Data.bytes[0..len]);
+    return Data.bytes[0..len];
+}
+
+/// A length in `min..max`, often at one end.
+fn len_random(fuzz: *Fuzz, min: usize, max: usize) usize {
+    assert(min <= max);
+    return switch (fuzz.prng.range_inclusive(u8, 0, 3)) {
+        0 => min,
+        1 => max,
+        else => fuzz.prng.range_inclusive(usize, min, max),
+    };
+}
+
+fn named_random(fuzz: *Fuzz) protocol.WorkerResult {
+    return .{ .named = .{
+        .operation = fuzz.prng.range_inclusive(protocol.OperationValue, 1, 0xFFFF),
+        .id = fuzz.prng.int(u128),
+        .data = data_random(fuzz, len_random(fuzz, 2, constants.worker_result_max)),
+    } };
+}
+
+/// A run's process answers with a RESULT that is a worker's: it named
+/// nothing, it named one operation, or it threw.
+fn fuzz_answer(fuzz: *Fuzz) void {
+    const slot = pick(fuzz, .in_flight) orelse return;
+    var payload: [protocol.worker_result_payload_max]u8 = undefined;
+    const Kind = enum { none, named, threw };
+    const result: protocol.WorkerResult = switch (fuzz.prng.enum_uniform(Kind)) {
+        .none => .none,
+        .named => named_random(fuzz),
+        .threw => .{
+            .threw = data_random(fuzz, len_random(fuzz, 0, constants.worker_result_max)),
+        },
+    };
+    const payload_len = protocol.build_worker_result(&payload, result);
+    write_result(fuzz.wd, slot, fuzz.models[slot].request_id, payload[0..payload_len]);
+    fuzz.wd.poll_completions(&DummyStorage{}, fuzz.tick);
+
+    const entry = end_take(fuzz, slot);
+    switch (result) {
+        .none => {
+            assert(entry.result_kind == .none);
+            assert(entry.run_failure == .none);
+            assert(entry.result_len == 0);
+            fuzz.counters.ends_none += 1;
+        },
+        .named => |named| {
+            assert(entry.result_kind == .named);
+            assert(entry.run_failure == .none);
+            assert(entry.result_operation == named.operation);
+            assert(entry.result_id == named.id);
+            assert(std.mem.eql(u8, entry.result_data_slice(), named.data));
+            fuzz.counters.ends_named += 1;
+        },
+        .threw => |text| {
+            assert(entry.result_kind == .threw);
+            assert(entry.run_failure == .threw);
+            assert(std.mem.eql(u8, entry.result_data_slice(), text));
+            fuzz.counters.ends_threw += 1;
+        },
     }
-    return 0;
+    end_release(fuzz, slot);
 }
 
-fn fuzz_wrong_request_id(
-    wd: *WorkerDispatch,
-    slots: *[8]SlotInfo,
-    counters: *Counters,
-    prng: *PRNG,
-) void {
-    _ = slots;
-    const slot = pick_in_flight_slot(wd, prng) orelse return;
-    write_result(wd, slot, prng.range_inclusive(u32, 100_000, 200_000), 0x00, "wrong_id");
-    wd.poll_completions(&DummyStorage{}, 0);
+/// A run's process answers with a RESULT that is not a worker's
+/// (`protocol.parse_worker_result` refuses it): an answer came, and
+/// the run has failed.
+fn fuzz_answer_malformed(fuzz: *Fuzz) void {
+    const slot = pick(fuzz, .in_flight) orelse return;
+    const Buffer = struct {
+        var bytes: [constants.frame_max - 9]u8 = undefined;
+    };
+    const buf = &Buffer.bytes;
+    const Malformed = enum {
+        empty,
+        flag_handler,
+        flag_unknown,
+        success_short,
+        none_with_bytes,
+        named_id_short,
+        named_data_short,
+        named_data_over,
+        threw_text_over,
+    };
+    const payload: []const u8 = switch (fuzz.prng.enum_uniform(Malformed)) {
+        .empty => buf[0..0],
+        // A handler's flags (a worker cannot give them), or no flag.
+        .flag_handler, .flag_unknown => |malformed| payload: {
+            buf[0] = if (malformed == .flag_handler)
+                fuzz.prng.range_inclusive(u8, 2, 3)
+            else
+                fuzz.prng.range_inclusive(u8, 4, 0xFF);
+            const len = len_random(fuzz, 0, 64);
+            stdx.copy_disjoint(.exact, u8, buf[1..][0..len], data_random(fuzz, len));
+            break :payload buf[0 .. 1 + len];
+        },
+        .success_short => payload: {
+            buf[0] = 0;
+            buf[1] = fuzz.prng.int(u8);
+            break :payload buf[0..fuzz.prng.range_inclusive(usize, 1, 2)];
+        },
+        .none_with_bytes => payload: {
+            @memset(buf[0..3], 0);
+            const len = len_random(fuzz, 1, 64);
+            stdx.copy_disjoint(.exact, u8, buf[3..][0..len], data_random(fuzz, len));
+            break :payload buf[0 .. 3 + len];
+        },
+        .named_id_short, .named_data_short, .named_data_over => |malformed| payload: {
+            buf[0] = 0;
+            const operation = fuzz.prng.range_inclusive(protocol.OperationValue, 1, 0xFFFF);
+            std.mem.writeInt(protocol.OperationValue, buf[1..3], operation, .big);
+            // After the operation: the id (16 bytes) and the data.
+            const len: usize = switch (malformed) {
+                .named_id_short => fuzz.prng.range_inclusive(usize, 0, 15),
+                .named_data_short => 16 + fuzz.prng.range_inclusive(usize, 0, 1),
+                .named_data_over => 16 + len_random(
+                    fuzz,
+                    constants.worker_result_max + 1,
+                    buf.len - 3 - 16,
+                ),
+                else => unreachable,
+            };
+            stdx.copy_disjoint(.exact, u8, buf[3..][0..len], data_random(fuzz, len));
+            break :payload buf[0 .. 3 + len];
+        },
+        .threw_text_over => payload: {
+            buf[0] = 1;
+            const len = len_random(fuzz, constants.worker_result_max + 1, buf.len - 1);
+            stdx.copy_disjoint(.exact, u8, buf[1..][0..len], data_random(fuzz, len));
+            break :payload buf[0 .. 1 + len];
+        },
+    };
+    assert(protocol.parse_worker_result(payload) == null);
+    write_result(fuzz.wd, slot, fuzz.models[slot].request_id, payload);
+    fuzz.wd.poll_completions(&DummyStorage{}, fuzz.tick);
+
+    const entry = end_take(fuzz, slot);
+    assert(entry.run_failure == .answer_malformed);
+    assert(entry.result_len == 0);
+    fuzz.counters.ends_malformed += 1;
+    end_release(fuzz, slot);
+}
+
+/// A run's process writes something that is not an answer to its CALL:
+/// not read as one, not answered, and the run is still out.
+fn fuzz_not_an_answer(fuzz: *Fuzz) void {
+    const slot = pick(fuzz, .in_flight) orelse return;
+    const wd = fuzz.wd;
+    const request_id = fuzz.models[slot].request_id;
+    var none: [3]u8 = undefined;
+    const none_len = protocol.build_worker_result(&none, .none);
+    const NotAnAnswer = enum {
+        request_id_other,
+        checksum_bad,
+        frame_short,
+        tag_other,
+        query_short,
+        query_mode_unknown,
+    };
+    switch (fuzz.prng.enum_uniform(NotAnAnswer)) {
+        .request_id_other => {
+            const other = request_id +% fuzz.prng.range_inclusive(u64, 1, 1_000_000);
+            write_result(wd, slot, other, none[0..none_len]);
+        },
+        .checksum_bad => {
+            write_result(wd, slot, request_id, none[0..none_len]);
+            wd.region.?.slots[slot].header.response_crc +%= 1;
+        },
+        .frame_short => {
+            var frame = [_]u8{0} ** 8;
+            frame[0] = @intFromEnum(protocol.CallTag.result);
+            const len = fuzz.prng.range_inclusive(usize, 1, frame.len);
+            write_raw_frame(wd, slot, frame[0..len]);
+        },
+        .tag_other => {
+            const tags = [_]protocol.CallTag{ .call, .query_result, .ready };
+            const tag = tags[fuzz.prng.index(&tags)];
+            write_frame(wd, slot, @intFromEnum(tag), request_id, none[0..none_len]);
+        },
+        // A QUERY is at least its query id and SQL length: tag and
+        // request id only.
+        .query_short => {
+            write_frame(wd, slot, @intFromEnum(protocol.CallTag.query), request_id, "");
+        },
+        .query_mode_unknown => {
+            var payload: [6]u8 = undefined;
+            std.mem.writeInt(u16, payload[0..2], 0, .big); // query_id.
+            std.mem.writeInt(u16, payload[2..4], 0, .big); // sql_len = 0.
+            payload[4] = 0xFF; // Invalid mode byte.
+            payload[5] = 0; // param_count = 0.
+            write_frame(wd, slot, @intFromEnum(protocol.CallTag.query), request_id, &payload);
+        },
+    }
+    const server_seq = wd.server_seqs[slot];
+    wd.poll_completions(&DummyStorage{}, fuzz.tick);
     assert(wd.entries[slot].state == .in_flight);
-    counters.rejected_completions += 1;
+    assert(wd.server_seqs[slot] == server_seq);
+    assert(wd.take_completed() == null);
+    fuzz.counters.rejected += 1;
 }
 
-fn fuzz_bad_crc(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, prng: *PRNG) void {
-    const slot = pick_in_flight_slot(wd, prng) orelse return;
-    write_result(wd, slot, slots[slot].request_id, 0x00, "bad_crc");
-    wd.region.?.slots[slot].header.response_crc +%= 1;
-    wd.poll_completions(&DummyStorage{}, 0);
-    assert(wd.entries[slot].state == .in_flight);
-    counters.rejected_completions += 1;
+/// QUERYs that parse, whose SQL is empty or longer than
+/// `protocol.sql_max`: one, or a run of them past the query limit.
+fn fuzz_refused_queries(fuzz: *Fuzz) void {
+    const slot = pick(fuzz, .in_flight) orelse return;
+    const count: u32 = if (fuzz.prng.range_inclusive(u8, 0, 7) == 0)
+        constants.worker_queries_max + 1
+    else
+        1;
+    for (0..count) |_| {
+        if (fuzz.models[slot].state != .in_flight) break;
+        refused_query(fuzz, slot);
+    }
 }
 
-fn fuzz_truncated_result(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters) void {
-    _ = slots;
-    const slot = first_in_flight_slot(wd) orelse return;
-    write_raw_frame(wd, slot, &.{ 0x11, 0, 0 });
-    wd.poll_completions(&DummyStorage{}, 0);
-    assert(wd.entries[slot].state == .in_flight);
-    counters.rejected_completions += 1;
-}
-
-fn fuzz_wrong_tag(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters, prng: *PRNG) void {
-    const slot = pick_in_flight_slot(wd, prng) orelse return;
-    write_result_with_tag(wd, slot, 0x10, slots[slot].request_id, 0x00, "wrong_tag");
-    wd.poll_completions(&DummyStorage{}, 0);
-    assert(wd.entries[slot].state == .in_flight);
-    counters.rejected_completions += 1;
-}
-
-fn fuzz_truncated_query(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters) void {
-    const slot = first_in_flight_slot(wd) orelse return;
-    // A QUERY is at least tag, request id, query id and SQL length;
-    // write only tag and request id to trigger rejection.
-    var frame: [9]u8 = undefined;
-    frame[0] = @intFromEnum(protocol.CallTag.query);
-    std.mem.writeInt(u64, frame[1..9], slots[slot].request_id, .big);
-    write_raw_frame(wd, slot, &frame);
-    wd.poll_completions(&DummyStorage{}, 0);
-    assert(wd.entries[slot].state == .in_flight);
-    counters.rejected_completions += 1;
-}
-
-fn fuzz_invalid_query_mode(wd: *WorkerDispatch, slots: *[8]SlotInfo, counters: *Counters) void {
-    const slot = first_in_flight_slot(wd) orelse return;
-    var frame: [15]u8 = undefined;
-    frame[0] = @intFromEnum(protocol.CallTag.query);
-    std.mem.writeInt(u64, frame[1..9], slots[slot].request_id, .big);
-    std.mem.writeInt(u16, frame[9..11], 0, .big); // query_id.
-    std.mem.writeInt(u16, frame[11..13], 0, .big); // sql_len = 0.
-    frame[13] = 0xFF; // Invalid mode byte.
-    frame[14] = 0; // param_count = 0.
-    write_raw_frame(wd, slot, &frame);
-    wd.poll_completions(&DummyStorage{}, 0);
-    assert(wd.entries[slot].state == .in_flight);
-    counters.rejected_completions += 1;
-}
-
-/// A QUERY that parses, whose SQL is empty or longer than
-/// `protocol.sql_max`: answered as a failed query (no row set), and
-/// the database never asked (`DummyStorage` stops the fuzzer if it is).
-fn fuzz_refused_query_sql(wd: *WorkerDispatch, counters: *Counters, prng: *PRNG) void {
-    const slot = pick_in_flight_slot(wd, prng) orelse return;
-    // At the query limit the QUERY ends the worker: another path.
-    if (wd.entries[slot].queries == constants.worker_queries_max) return;
-    const sql_len: u16 = if (prng.boolean())
+/// A QUERY answered as a failed query (no row set), the database never
+/// asked (`DummyStorage` stops the fuzzer if it is). One past the query
+/// limit is answered so too, and ends the run, failed.
+fn refused_query(fuzz: *Fuzz, slot: u8) void {
+    const wd = fuzz.wd;
+    assert(fuzz.models[slot].state == .in_flight);
+    const sql_len: u16 = if (fuzz.prng.boolean())
         0
     else
-        prng.range_inclusive(u16, protocol.sql_max + 1, std.math.maxInt(u16));
-    const Frame = struct {
-        var bytes: [15 + std.math.maxInt(u16)]u8 = undefined;
+        fuzz.prng.range_inclusive(u16, protocol.sql_max + 1, std.math.maxInt(u16));
+    const Payload = struct {
+        var bytes: [6 + std.math.maxInt(u16)]u8 = undefined;
     };
-    const frame = Frame.bytes[0 .. 15 + @as(usize, sql_len)];
-    frame[0] = @intFromEnum(protocol.CallTag.query);
-    std.mem.writeInt(u64, frame[1..9], wd.entries[slot].request_id, .big);
-    std.mem.writeInt(u16, frame[9..11], prng.int(u16), .big); // query_id.
-    std.mem.writeInt(u16, frame[11..13], sql_len, .big);
-    @memset(frame[13..][0..sql_len], ' ');
-    frame[13 + @as(usize, sql_len)] = prng.range_inclusive(u8, 0, 1); // mode.
-    frame[14 + @as(usize, sql_len)] = 0; // param_count.
-    write_raw_frame(wd, slot, frame);
-    const queries_before = wd.entries[slot].queries;
-    wd.poll_completions(&DummyStorage{}, 0);
-    assert(wd.entries[slot].state == .in_flight);
-    assert(wd.entries[slot].queries == queries_before + 1);
-    // The answer: [tag][request_id][query_id], no row set.
+    const payload = Payload.bytes[0 .. 6 + @as(usize, sql_len)];
+    std.mem.writeInt(u16, payload[0..2], fuzz.prng.int(u16), .big); // query_id.
+    std.mem.writeInt(u16, payload[2..4], sql_len, .big);
+    @memset(payload[4..][0..sql_len], ' ');
+    payload[4 + @as(usize, sql_len)] = fuzz.prng.range_inclusive(u8, 0, 1); // mode.
+    payload[5 + @as(usize, sql_len)] = 0; // param_count.
+    const request_id = fuzz.models[slot].request_id;
+    write_frame(wd, slot, @intFromEnum(protocol.CallTag.query), request_id, payload);
+
+    const over_limit = fuzz.models[slot].queries == constants.worker_queries_max;
+    const server_seq = wd.server_seqs[slot];
+    wd.poll_completions(&DummyStorage{}, fuzz.tick);
+    // Answered either way: [tag][request_id][query_id], no row set.
+    assert(wd.server_seqs[slot] == server_seq +% 1);
     const answer = &wd.region.?.slots[slot];
     assert(answer.header.request_len == 1 + 8 + 2);
     assert(answer.request[0] == @intFromEnum(protocol.CallTag.query_result));
-    counters.refused_queries += 1;
+    if (over_limit) {
+        const entry = end_take(fuzz, slot);
+        assert(entry.run_failure == .queries_too_many);
+        assert(entry.result_len == 0);
+        fuzz.counters.ends_queries += 1;
+        end_release(fuzz, slot);
+    } else {
+        fuzz.models[slot].queries += 1;
+        assert(wd.entries[slot].state == .in_flight);
+        fuzz.counters.refused_queries += 1;
+    }
 }
 
-/// Ask which dispatch has run out of time at a moment ahead: often
-/// one tick either side of some dispatch's own deadline. The model is
-/// exact: the first in flight, in slot order, whose own timeout has
-/// passed, or none.
-fn fuzz_deadline(
-    wd: *WorkerDispatch,
-    slots: *const [8]SlotInfo,
-    dispatched_count: *u8,
-    counters: *Counters,
-    prng: *PRNG,
-    tick: u32,
-) void {
-    var now = tick +% prng.range_inclusive(u32, 0, 2 * timeout_max_ticks);
+/// Time passes: a little, or to one tick either side of a run's
+/// deadline or of a stopped run's grace. Never back.
+fn fuzz_time_passes(fuzz: *Fuzz) void {
+    const prng = fuzz.prng;
+    var target = fuzz.tick +% prng.range_inclusive(u32, 0, timeout_min_ticks);
     if (prng.boolean()) {
-        if (pick_in_flight_slot(wd, prng)) |slot| {
-            const deadline = slots[slot].dispatched_tick +% slots[slot].timeout_ticks;
-            now = @max(tick, deadline - prng.range_inclusive(u32, 0, 1));
+        if (pick(fuzz, .in_flight)) |slot| {
+            const run = &fuzz.models[slot];
+            target = run.dispatched_tick +% run.timeout_ticks;
+        }
+    } else if (prng.boolean()) {
+        if (pick(fuzz, .stopping)) |slot| {
+            target = fuzz.models[slot].stop_tick +% grace_ticks;
         }
     }
+    target -%= prng.range_inclusive(u32, 0, 1);
+    if (target -% fuzz.tick < std.math.maxInt(u32) / 2) fuzz.tick = target;
+}
 
+/// Each run past its own deadline, in slot order, ends unanswered and
+/// is stopped: its slot no longer names its process, which has the
+/// grace to say it is free.
+fn fuzz_deadlines(fuzz: *Fuzz) void {
+    const wd = fuzz.wd;
+    for (0..slot_count + 1) |_| {
+        var expected: ?u8 = null;
+        for (&fuzz.models, 0..) |*run, index| {
+            if (run.state != .in_flight) continue;
+            if (fuzz.tick -% run.dispatched_tick >= run.timeout_ticks) {
+                expected = @intCast(index);
+                break;
+            }
+        }
+        const expired = wd.expire_past_deadline(fuzz.tick) orelse {
+            assert(expected == null);
+            return;
+        };
+        const slot = wd.entry_index(expired);
+        assert(slot == expected.?);
+        assert(expired.state == .in_flight);
+        run_end(fuzz, slot);
+        wd.stop(expired, fuzz.tick, grace_ticks);
+        fuzz.models[slot].state = .stopping;
+        fuzz.models[slot].stop_tick = fuzz.tick;
+        fuzz.counters.ends_deadline += 1;
+    } else unreachable;
+}
+
+/// A stopped run's process writes: a frame it wrote before it saw the
+/// stop (a late RESULT or a QUERY), which is not read and frees
+/// nothing (I8); or the empty answer, which frees the slot.
+fn fuzz_stopped_answer(fuzz: *Fuzz) void {
+    const slot = pick(fuzz, .stopping) orelse return;
+    const wd = fuzz.wd;
+    const request_id = fuzz.models[slot].request_id;
+    if (fuzz.prng.boolean()) {
+        var payload: [protocol.worker_result_payload_max]u8 = undefined;
+        if (fuzz.prng.boolean()) {
+            const payload_len = protocol.build_worker_result(&payload, named_random(fuzz));
+            write_result(wd, slot, request_id, payload[0..payload_len]);
+        } else {
+            // A QUERY: [query_id][sql_len][sql][mode][param_count].
+            const sql = "SELECT 1";
+            std.mem.writeInt(u16, payload[0..2], 0, .big);
+            std.mem.writeInt(u16, payload[2..4], sql.len, .big);
+            stdx.copy_disjoint(.exact, u8, payload[4..][0..sql.len], sql);
+            payload[4 + sql.len] = 0;
+            payload[5 + sql.len] = 0;
+            const tag = @intFromEnum(protocol.CallTag.query);
+            write_frame(wd, slot, tag, request_id, payload[0 .. 6 + sql.len]);
+        }
+        const server_seq = wd.server_seqs[slot];
+        wd.poll_completions(&DummyStorage{}, fuzz.tick);
+        assert(wd.entries[slot].state == .stopping);
+        assert(wd.server_seqs[slot] == server_seq);
+        assert(wd.take_completed() == null);
+        fuzz.counters.late_answers += 1;
+    } else {
+        write_empty(wd, slot);
+        wd.poll_completions(&DummyStorage{}, fuzz.tick);
+        assert(wd.entries[slot].state == .free);
+        fuzz.models[slot] = .{};
+        fuzz.counters.stops_freed += 1;
+    }
+}
+
+/// Each stopped run past its grace whose process the server has not
+/// yet been asked to kill, in slot order: asked for once (I9). The run
+/// keeps its slot until the process's connection closes.
+fn fuzz_stops_overdue(fuzz: *Fuzz) void {
+    const wd = fuzz.wd;
+    for (0..slot_count + 1) |_| {
+        var expected: ?u8 = null;
+        for (&fuzz.models, 0..) |*run, index| {
+            if (run.state != .stopping or run.kill_asked) continue;
+            if (fuzz.tick -% run.stop_tick >= grace_ticks) {
+                expected = @intCast(index);
+                break;
+            }
+        }
+        const overdue = wd.stop_overdue(fuzz.tick) orelse {
+            assert(expected == null);
+            return;
+        };
+        const slot = wd.entry_index(overdue);
+        assert(slot == expected.?);
+        assert(overdue.state == .stopping);
+        assert(overdue.kill_asked);
+        fuzz.models[slot].kill_asked = true;
+        fuzz.counters.kills += 1;
+    } else unreachable;
+}
+
+/// A worker process's connection closes (it ended, or was killed): the
+/// run out to it ends now, unanswered; a run of its being stopped had
+/// ended already. Either way its slot is given back.
+fn fuzz_process_closes(fuzz: *Fuzz) void {
+    const wd = fuzz.wd;
+    const owner = owners[fuzz.prng.index(&owners)];
     var expected: ?u8 = null;
-    for (&wd.entries, slots, 0..) |*entry, *info, index| {
-        if (entry.state != .in_flight) continue;
-        assert(entry.timeout_ticks == info.timeout_ticks);
-        assert(entry.dispatched_tick == info.dispatched_tick);
-        if (now -% info.dispatched_tick >= info.timeout_ticks) {
-            expected = @intCast(index);
-            break;
-        }
+    for (&fuzz.models, 0..) |*run, index| {
+        if (run.state == .free or run.owner != owner) continue;
+        assert(expected == null); // I7.
+        expected = @intCast(index);
     }
-
-    const expired = wd.expire_past_deadline(now) orelse {
+    const entry = wd.entry_of(owner) orelse {
         assert(expected == null);
+        assert(wd.idle(owner));
         return;
     };
-    assert(wd.entry_index(expired) == expected.?);
-    // It waits for its completion handler like an answered one.
-    assert(expired.state == .completed);
-    assert(expired.outcome == .no_answer);
-    assert(expired.result_len == 0);
-    wd.release(&wd.entries[wd.entry_index(expired)]);
-    dispatched_count.* -%= 1;
-    counters.deadlines_detected += 1;
+    const slot = wd.entry_index(entry);
+    assert(slot == expected.?);
+    switch (fuzz.models[slot].state) {
+        .free => unreachable,
+        .in_flight => {
+            run_end(fuzz, slot);
+            fuzz.counters.ends_process += 1;
+        },
+        .stopping => fuzz.counters.stops_closed += 1,
+    }
+    wd.end_lost(entry);
+    fuzz.models[slot] = .{};
+    assert(wd.idle(owner));
 }
 
 // =========================================================================
-// Helpers.
+// What a worker process writes
 // =========================================================================
 
-fn pick_in_flight_slot(wd: *WorkerDispatch, prng: *PRNG) ?u8 {
-    var indices: [8]u8 = undefined;
-    var count: u8 = 0;
-    for (&wd.entries, 0..) |*entry, i| {
-        if (entry.state == .in_flight) {
-            indices[count] = @intCast(i);
-            count += 1;
-        }
-    }
-    if (count == 0) return null;
-    return indices[prng.range_inclusive(u8, 0, count - 1)];
+/// A RESULT for `request_id`: `[tag][request_id u64 BE][payload]`.
+fn write_result(wd: *WorkerDispatch, slot: u8, request_id: u64, payload: []const u8) void {
+    write_frame(wd, slot, @intFromEnum(protocol.CallTag.result), request_id, payload);
 }
 
-fn first_in_flight_slot(wd: *WorkerDispatch) ?u8 {
-    for (&wd.entries, 0..) |*entry, i| {
-        if (entry.state == .in_flight) return @intCast(i);
-    }
-    return null;
-}
-
-fn write_result(wd: *WorkerDispatch, slot: u8, request_id: u64, flag: u8, data: []const u8) void {
-    write_result_with_tag(wd, slot, @intFromEnum(protocol.CallTag.result), request_id, flag, data);
-}
-
-fn write_result_with_tag(
+fn write_frame(
     wd: *WorkerDispatch,
     slot: u8,
     tag: u8,
     request_id: u64,
-    flag: u8,
-    data: []const u8,
+    payload: []const u8,
 ) void {
-    assert(slot < 8);
-    assert(wd.region != null);
-    const region = wd.region.?;
-    var response = &region.slots[slot];
-
-    var pos: usize = 0;
-    response.response[pos] = tag;
-    pos += 1;
-    std.mem.writeInt(u64, response.response[pos..][0..8], request_id, .big);
-    pos += 8;
-    response.response[pos] = flag;
-    pos += 1;
-    if (data.len > 0) {
-        stdx.copy_disjoint(.exact, u8, response.response[pos..][0..data.len], data);
-        pos += data.len;
+    assert(slot < slot_count);
+    const pair = &wd.region.?.slots[slot];
+    assert(1 + 8 + payload.len <= pair.response.len);
+    pair.response[0] = tag;
+    std.mem.writeInt(u64, pair.response[1..9], request_id, .big);
+    if (payload.len > 0) {
+        stdx.copy_disjoint(.exact, u8, pair.response[9..][0..payload.len], payload);
     }
-
-    finalize_response(response, @intCast(pos), wd.server_seqs[slot]);
+    finalize_response(pair, @intCast(1 + 8 + payload.len), wd.server_seqs[slot]);
 }
 
 fn write_raw_frame(wd: *WorkerDispatch, slot: u8, frame: []const u8) void {
-    assert(slot < 8);
-    const region = wd.region.?;
-    var response = &region.slots[slot];
-    stdx.copy_disjoint(.exact, u8, response.response[0..frame.len], frame);
-    finalize_response(response, @intCast(frame.len), wd.server_seqs[slot]);
+    assert(slot < slot_count);
+    const pair = &wd.region.?.slots[slot];
+    stdx.copy_disjoint(.exact, u8, pair.response[0..frame.len], frame);
+    finalize_response(pair, @intCast(frame.len), wd.server_seqs[slot]);
 }
 
-fn finalize_response(slot: *WorkerDispatch.SlotPair, length: u32, server_seq: u32) void {
-    slot.header.response_len = length;
+/// The empty answer a stopped run's process gives when it is free: no
+/// bytes, the checksum of none, at the server's sequence number.
+fn write_empty(wd: *WorkerDispatch, slot: u8) void {
+    finalize_response(&wd.region.?.slots[slot], 0, wd.server_seqs[slot]);
+}
+
+fn finalize_response(pair: *WorkerDispatch.SlotPair, length: u32, server_seq: u32) void {
+    pair.header.response_len = length;
     var crc = Crc32.init();
     crc.update(std.mem.asBytes(&length));
-    crc.update(slot.response[0..length]);
-    slot.header.response_crc = crc.final();
-    @atomicStore(u32, &slot.header.sidecar_seq, server_seq, .release);
+    crc.update(pair.response[0..length]);
+    pair.header.response_crc = crc.final();
+    @atomicStore(u32, &pair.header.sidecar_seq, server_seq, .release);
 }

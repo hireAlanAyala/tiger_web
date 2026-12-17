@@ -6,7 +6,6 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
-const shm_layout = @import("framework/shm_layout.zig");
 const marks = @import("framework/marks.zig");
 const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
@@ -224,21 +223,14 @@ test "worker: a query whose SQL cannot be run as given is answered as a failed q
     // The worker's next query runs.
     try std.testing.expect(worker_query(&h, cases.len, "SELECT 1"));
 
-    // It ends as any worker does, and the server serves the next
-    // request. Its RESULT is written here: `complete_worker` reads the
-    // CALL back from the request area, which now holds the last
-    // QUERY_RESULT.
-    const index = h.worker_unanswered_index().?;
-    const dispatch = &h.server.worker_dispatch;
-    const shm_slot = &dispatch.region.?.slots[index];
-    const request_id = dispatch.entries[index].request_id;
-    const response_len: u32 =
-        @intCast(protocol.build_result(&shm_slot.response, request_id, .success, "{}").?);
-    shm_slot.header.response_len = response_len;
-    shm_slot.header.response_crc = shm_layout.crc_frame(response_len, &shm_slot.response);
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+    // It ends as any run does, naming nothing (`worker_answer` writes
+    // its RESULT whatever the request area holds now: the last
+    // QUERY_RESULT), and the server serves the next request.
+    const op_before = h.wal.?.op;
+    h.worker_answer(.none);
     h.run_until(TestHarness.worker_lifecycle_settled);
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.submitted_handle_calls);
     h.prepare_next_request();
     h.inject_post();
     const next = h.wait_response() orelse return error.TestUnexpectedResult;

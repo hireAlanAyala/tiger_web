@@ -16,11 +16,15 @@
 //! its own, so "did it commit" is read from SQLite, not assumed.
 //! After every start:
 //!
-//! - no entry that dispatches or completes a worker is in the log
-//!   unless its transaction is in the database;
+//! - no entry that dispatches, or commits the operation that resolves a
+//!   dispatch, is in the log unless its transaction is in the database;
+//! - every dispatch is resolved by one terminal entry at most, of one
+//!   of the four kinds (I1: recovery finds no resolve of a dispatch
+//!   already resolved);
 //! - the dispatches held pending are exactly those of the entries the
-//!   log holds: no worker runs for a transaction that is not in the
-//!   database, and none counts as done unless its completion is;
+//!   log holds that no terminal entry the log holds resolves: no worker
+//!   runs for a transaction that is not in the database, and none
+//!   counts as done unless its terminal entry is in the log;
 //! - a committed worker transaction whose entry the log lacks is
 //!   reported (the marker's entry is missing, or the numbering jumps);
 //! - files of one history are never refused, and a log of another
@@ -71,18 +75,49 @@ const snapshots_max = 3;
 
 /// One thing the schedule did that could be in the log.
 const Tx = struct {
-    /// Its row in the database, when it committed. Never reused.
+    /// Its row in the database, when it committed. Never reused. 0 for
+    /// an entry of no transaction (`dead_dispatch`, `run_named_none`).
     txid: u64,
     op: u64,
-    kind: enum { plain, dispatch, completion, dead },
-    /// The dispatch it ends (completion, dead).
+    kind: Kind,
+    /// The dispatch it resolves (any kind but `plain` and `dispatch`).
     completes: u64,
+    /// It dispatches a worker of its own: `dispatch` always; the two
+    /// kinds that commit an operation for a dispatch, sometimes (the
+    /// operation a run named may dispatch the next worker).
+    dispatches: bool,
     /// Where its entry ends in the log file; 0 when the log does not
     /// hold it (never written, cut, or lost).
     log_end: u64,
 
+    /// The four terminal kinds, by `wal.EntryFlags`: 1 and 4 are written
+    /// in the transaction of the operation submitted for the dispatch;
+    /// 2 and 3 belong to no transaction.
+    const Kind = enum {
+        plain,
+        dispatch,
+        /// 1: the operation the run named committed.
+        completion,
+        /// 2: neither the operation the run named nor its failure
+        /// operation committed.
+        dead_dispatch,
+        /// 3: the run named nothing.
+        run_named_none,
+        /// 4: the worker's failure operation committed.
+        completion_failure,
+    };
+
+    fn in_transaction(kind: Kind) bool {
+        return kind != .dead_dispatch and kind != .run_named_none;
+    }
+
+    fn terminal(kind: Kind) bool {
+        return kind != .plain and kind != .dispatch;
+    }
+
     fn worker(tx: *const Tx) bool {
-        return tx.kind == .dispatch or tx.kind == .completion;
+        return tx.kind == .dispatch or tx.kind == .completion or
+            tx.kind == .completion_failure;
     }
 };
 
@@ -92,7 +127,9 @@ const Event = enum {
     plain,
     dispatch,
     complete,
+    complete_failure,
     dead,
+    named_none,
     death,
     log_breaks,
     machine_fails,
@@ -233,8 +270,10 @@ fn event(env: *Env) !void {
     switch (prng.enum_weighted(Event, .{
         .plain = 30,
         .dispatch = 25,
-        .complete = 20,
+        .complete = 14,
+        .complete_failure = 6,
         .dead = 3,
+        .named_none = 3,
         .death = 8,
         .log_breaks = 2,
         .machine_fails = 4,
@@ -246,11 +285,13 @@ fn event(env: *Env) !void {
         .plain => try transact(env, .plain, .none),
         .dispatch => try transact(env, .dispatch, .none),
         .complete => try transact(env, .completion, .none),
-        .dead => try dead(env),
+        .complete_failure => try transact(env, .completion_failure, .none),
+        .dead => try dispatch_end(env, .dead_dispatch),
+        .named_none => try dispatch_end(env, .run_named_none),
         .death => {
-            const kind = prng.enum_uniform(@FieldType(Tx, "kind"));
+            const kind = prng.enum_uniform(Tx.Kind);
             const death = prng.enum_uniform(Death);
-            if (kind == .dead or death == .none) return;
+            if (!Tx.in_transaction(kind) or death == .none) return;
             try transact(env, kind, death);
         },
         .log_breaks => {
@@ -277,15 +318,19 @@ fn event(env: *Env) !void {
 
 /// One transaction, in the order a server makes it: the SQL, the
 /// entry (the marker first, when it is a worker's), the COMMIT.
-fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
-    assert(kind != .dead);
+fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
+    assert(Tx.in_transaction(kind));
+    const terminal = Tx.terminal(kind);
+    if (terminal and env.pending_len == 0) return;
+    // An operation submitted for a dispatch takes its place in the
+    // index when it dispatches: there is room for it.
+    const dispatches = kind == .dispatch or (terminal and env.prng.boolean());
     if (kind == .dispatch and env.pending_len == pending_max) return;
     // The server refuses a handle that dispatches once its log is off
     // (`dispatches_have_log` in `server.zig`): no such transaction is
     // made. The one whose own write turns the log off still is.
-    if (kind == .dispatch and env.wal.disabled) return;
-    if (kind == .completion and env.pending_len == 0) return;
-    const completes: u64 = if (kind == .completion)
+    if (dispatches and env.wal.disabled) return;
+    const completes: u64 = if (terminal)
         env.pending[env.prng.index(env.pending[0..env.pending_len])]
     else
         0;
@@ -317,18 +362,19 @@ fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
             null,
             &env.scratch,
         ),
-        .completion => env.wal.prepare_completion(
-            .fuzz_worker,
+        .completion, .completion_failure => env.wal.prepare_completion(
+            .fuzz_write,
             1,
             "",
             0,
-            "",
-            0,
+            if (dispatches) &dispatch else "",
+            @intFromBool(dispatches),
             .{ .op = completes, .index = 0 },
+            if (kind == .completion) .completion else .completion_failure,
             null,
             &env.scratch,
         ),
-        .dead => unreachable,
+        .dead_dispatch, .run_named_none => unreachable,
     }
     assert(env.wal.commit_prepared(&env.storage, &env.scratch));
     try env.txs.append(.{
@@ -336,6 +382,7 @@ fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
         .op = op,
         .kind = kind,
         .completes = completes,
+        .dispatches = dispatches,
         .log_end = if (env.wal.disabled) 0 else env.log_size(),
     });
     env.stats.transactions += 1;
@@ -348,8 +395,9 @@ fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
     }
     env.storage.commit();
     env.wal.transaction_committed();
-    if (kind == .completion) env.pending_remove(completes);
-    if (kind == .dispatch) {
+    if (terminal) env.pending_remove(completes);
+    if (dispatches) {
+        assert(env.pending_len < pending_max);
         env.pending[env.pending_len] = op;
         env.pending_len += 1;
     }
@@ -359,17 +407,32 @@ fn transact(env: *Env, kind: @FieldType(Tx, "kind"), death: Death) !void {
     }
 }
 
-/// A dispatch is given up: an entry outside any transaction.
-fn dead(env: *Env) !void {
+/// A dispatch's end with no operation committed for it: its run named
+/// none, or what it named and its failure operation both failed. An
+/// entry outside any transaction.
+fn dispatch_end(env: *Env, kind: Tx.Kind) !void {
+    assert(!Tx.in_transaction(kind));
     if (env.pending_len == 0) return;
     const completes = env.pending[env.prng.index(env.pending[0..env.pending_len])];
     const op = env.wal.op;
-    env.wal.append_dead_dispatch(.fuzz_worker, 1, .{ .op = completes, .index = 0 }, &env.scratch);
+    const flags: wal_mod.EntryFlags = switch (kind) {
+        .dead_dispatch => .dead_dispatch,
+        .run_named_none => .run_named_none,
+        else => unreachable,
+    };
+    env.wal.append_dispatch_end(
+        .fuzz_worker,
+        1,
+        .{ .op = completes, .index = 0 },
+        flags,
+        &env.scratch,
+    );
     try env.txs.append(.{
         .txid = 0,
         .op = op,
-        .kind = .dead,
+        .kind = kind,
         .completes = completes,
+        .dispatches = false,
         .log_end = if (env.wal.disabled) 0 else env.log_size(),
     });
     env.pending_remove(completes);
@@ -548,7 +611,7 @@ fn verify(env: *Env) void {
     var missing = false;
     for (env.txs.items) |*tx| {
         const in_log = tx.log_end != 0;
-        const in_db = tx.kind != .dead and env.db_has(tx.txid);
+        const in_db = Tx.in_transaction(tx.kind) and env.db_has(tx.txid);
         // No worker entry is in the log unless the database holds
         // its transaction.
         if (in_log and tx.worker()) assert(in_db);
@@ -556,24 +619,29 @@ fn verify(env: *Env) void {
         if (!in_log) continue;
 
         assert(env.wal.op > tx.op);
-        if (tx.kind == .completion or tx.kind == .dead) {
-            for (expected[0..expected_len], 0..) |held, at| {
-                if (held != tx.completes) continue;
-                expected_len -= 1;
-                expected[at] = expected[expected_len];
-                break;
-            }
+        if (Tx.terminal(tx.kind)) {
+            // I1: what it resolves is unresolved, its dispatch's entry
+            // in the log before it.
+            const at = std.mem.indexOfScalar(u64, expected[0..expected_len], tx.completes).?;
+            expected_len -= 1;
+            expected[at] = expected[expected_len];
         }
-        if (tx.kind == .dispatch) {
+        if (tx.dispatches) {
+            assert(expected_len < pending_max);
             expected[expected_len] = tx.op;
             expected_len += 1;
         }
     }
+    assert(env.wal.recovery.resolves_unmatched == 0);
 
-    // Pending is exactly what those entries say.
+    // Pending is exactly what those entries say: the dispatches with
+    // no terminal entry.
     assert(env.pending_len == expected_len);
     for (expected[0..expected_len]) |op| {
         assert(std.mem.indexOfScalar(u64, env.pending[0..env.pending_len], op) != null);
+    }
+    for (env.pending[0..env.pending_len]) |op| {
+        assert(std.mem.indexOfScalar(u64, expected[0..expected_len], op) != null);
     }
 
     // Committed worker work the log lacks is said, at every start.
