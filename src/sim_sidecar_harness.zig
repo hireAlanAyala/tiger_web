@@ -20,7 +20,6 @@ const SimIO = @import("sim_io.zig").SimIO;
 pub const FailureOutcome = @import("framework/failure_page.zig").Outcome;
 const build_wire_frame = @import("sim_io.zig").build_wire_frame;
 const shm_layout = @import("framework/shm_layout.zig");
-const ResultFlag = @import("framework/worker_dispatch.zig").ResultFlag;
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
 const sse = @import("framework/sse.zig");
@@ -32,6 +31,7 @@ const failure_page = @import("framework/failure_page.zig");
 const call_text = @import("call_text.zig");
 const CallText = call_text.CallTextType(call_text.ProjectType(App));
 const checksum = @import("framework/checksum.zig").checksum;
+const pd = @import("framework/pending_dispatch.zig");
 
 /// The example's tables. A project without Zig code gives the server
 /// no schema: `tiger-web schema apply` creates its tables in the
@@ -63,6 +63,9 @@ pub const ReadyOptions = struct {
     registry_checksum: u32 = registry_checksum_compiled,
     build_digest: u128 = build_digest_compiled,
     version: u16 = protocol.protocol_version,
+    /// What the process runs: a request process, unless it is one of
+    /// the harness's worker processes (`SimWorkerProcess`).
+    role: protocol.ProcessRole = .requests,
 };
 
 pub const Server = ServerType(App, SimIO, Storage);
@@ -80,25 +83,56 @@ const ShmBus = @import("framework/shm_bus.zig").SharedMemoryBusType(.{
     .slot_count = @import("build_options").pipeline_slots,
 });
 
-/// The worker the lifecycle tests dispatch. Its completion runs as the
-/// operation of the same name, so the SimSidecar recognises a
-/// completion CALL by this operation.
+/// The worker the lifecycle tests dispatch. Its run is played by the
+/// test, in the worker region (`TestHarness.worker_answer`); what its
+/// end submits runs in the simulated request process.
 pub const worker_operation: App.Operation = .charge_payment;
 pub const worker_name = @tagName(worker_operation);
 /// A second worker, for a handler that dispatches two and for a
-/// completion handler that dispatches another.
+/// submitted operation that dispatches another. Its failure operation
+/// is the first's (`sim_sidecar_project.zig`, `worker_failures`).
 pub const worker_operation_second: App.Operation = .send_order_email;
 pub const worker_name_second = @tagName(worker_operation_second);
+
+/// What a run of the worker submits when it fails: its `// failed`
+/// operation, given `{ "worker", "ended", "data" }`.
+pub const worker_failure_operation: App.Operation = App.worker_failure(worker_operation);
+/// An operation the worker's body names, that no request reaches.
+pub const worker_named: App.Operation = named: {
+    for (App.worker_operations[@intFromEnum(worker_operation)]) |operation| {
+        if (operation != worker_named_routed) break :named operation;
+    }
+    @compileError("the simulation's worker names no operation but its routed one");
+};
+/// An operation the worker's body names that a request also reaches,
+/// by `POST /products` (`sim_sidecar_project.zig`).
+pub const worker_named_routed: App.Operation = native_project.worker_named_routed;
 
 comptime {
     assert(worker_operation.is_worker());
     assert(worker_operation_second.is_worker());
     assert(worker_operation != worker_operation_second);
+    assert(App.worker_names(worker_operation, worker_named));
+    assert(App.worker_names(worker_operation, worker_named_routed));
+    assert(worker_named != worker_named_routed);
+    assert(!App.worker_names(worker_operation, worker_failure_operation));
+    // Two workers, one failure operation (rule 4).
+    assert(App.worker_failure(worker_operation_second) == worker_failure_operation);
+    for ([_]App.Operation{ worker_named, worker_named_routed, worker_failure_operation }) |op| {
+        assert(App.is_submitted(op));
+        assert(op.is_mutation());
+    }
 }
+
+/// How many worker processes the harness starts beside its request
+/// process, when it has a log (`TestHarness.connect_sidecar`): two, so
+/// that one run can be out while another process is idle, and a test
+/// of the processes being full needs only two runs.
+pub const sim_worker_processes = 2;
 /// What the simulated handler dispatches: an id and a JSON body
 /// (`pending_dispatch.dispatch_args_id_size`).
 pub const worker_dispatch_id: u128 = 0x0f0e0d0c0b0a09080706050403020100;
-const worker_dispatch_body = "{\"amount\":1299}";
+pub const worker_dispatch_body = "{\"amount\":1299}";
 pub const worker_dispatch_args =
     std.mem.toBytes(std.mem.nativeToLittle(u128, worker_dispatch_id)) ++ worker_dispatch_body;
 
@@ -119,16 +153,27 @@ comptime {
     ));
 }
 
-/// A worker_completion CALL as the simulated sidecar received it.
-const CompletionSeen = struct {
+/// A CALL of an operation a worker's end submitted, as the simulated
+/// request process received it: its `submitted_prefetch` (no rows), or
+/// its `handle_render` (no route, no visitor; the rows of its
+/// prefetch's queries).
+pub const SubmittedSeen = struct {
     operation: App.Operation,
     id: u128,
-    outcome: protocol.WorkerOutcome,
-    body_buf: [constants.worker_result_max]u8,
+    body_buf: [App.body_max]u8,
     body_len: u16,
+    row_set_count: u8,
+    rows_buf: [rows_max]u8,
+    rows_len: u16,
 
-    pub fn body(seen: *const CompletionSeen) []const u8 {
+    const rows_max = 1024;
+
+    pub fn body(seen: *const SubmittedSeen) []const u8 {
         return seen.body_buf[0..seen.body_len];
+    }
+
+    pub fn rows(seen: *const SubmittedSeen) []const u8 {
+        return seen.rows_buf[0..seen.rows_len];
     }
 };
 
@@ -168,7 +213,7 @@ pub const CronAnswer = enum {
     silent,
 };
 
-const SimSidecar = struct {
+pub const SimSidecar = struct {
     io: *SimIO,
     shm_bus: *ShmBus,
     slot: usize,
@@ -186,18 +231,18 @@ const SimSidecar = struct {
     /// injecting a fault during render).
     calls_processed: u32,
 
-    /// When set, a handle_render RESULT for a request (not for a worker
-    /// completion) carries one worker dispatch with this name.
+    /// When set, a handle_render RESULT for a request (not for a
+    /// submitted operation) carries one worker dispatch with this name.
     dispatch_worker_name: ?[]const u8,
 
     /// When set along with `dispatch_worker_name`, the RESULT carries a
     /// second dispatch, after the first.
     dispatch_worker_name_second: ?[]const u8,
 
-    /// When set, the next worker completion's RESULT dispatches this
-    /// worker. Once: cleared when used, or two workers that dispatch
-    /// each other would never end.
-    completion_dispatch_name: ?[]const u8,
+    /// When set, the next submitted operation's handle RESULT
+    /// dispatches this worker. Once: cleared when used, or two workers
+    /// whose operations dispatch each other would never end.
+    submitted_dispatch_name: ?[]const u8,
 
     /// When set, every handle_render RESULT carries this one SQL write,
     /// whatever the operation.
@@ -260,8 +305,8 @@ const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
-    /// When set, a handle_render RESULT (for a request, not a worker
-    /// completion) carries exactly these bytes as its data, in place
+    /// When set, a handle_render RESULT (for a request, not a submitted
+    /// operation) carries exactly these bytes as its data, in place
     /// of the answer this sidecar builds: a test's own answer, correct
     /// or not (`Answer`).
     handle_result_data: ?[]const u8,
@@ -296,8 +341,19 @@ const SimSidecar = struct {
     frames_seen: [frames_seen_max]FramesSeen,
     frames_seen_count: u32,
 
-    /// As `handle_fails`, for a worker_completion RESULT.
-    completion_fails: bool,
+    /// As `handle_fails`, for a submitted operation's handle RESULT.
+    submitted_fails: bool,
+    /// When set, a submitted_prefetch RESULT is flagged a failure, as
+    /// when the operation's prefetch threw.
+    submitted_prefetch_fails: bool,
+    /// When set, a submitted_prefetch RESULT carries exactly these
+    /// bytes as its declarations (queries and keys); otherwise none
+    /// (`[0][0]`): a test's own, correct or not (`Declarations`).
+    submitted_declarations: ?[]const u8,
+    /// When set, a submitted operation's handle_render CALL is taken
+    /// and never answered, as a handle that never returns: the
+    /// server's time limit ends it. Counted in `submitted_handle_calls`.
+    submitted_silent: bool,
 
     /// When set, a route_prefetch RESULT is flagged a failure, as when
     /// a prefetch threw, and still carries the route result. The
@@ -309,13 +365,16 @@ const SimSidecar = struct {
     /// without an id.
     dispatch_args_override: ?[]const u8,
 
-    /// Count of worker_completion CALLs. Tests use this to prove the
-    /// completion handler ran.
-    completion_calls_processed: u32,
-    /// The last of them.
-    completion_last: ?CompletionSeen,
-    /// The operations of those CALLs, in order (the first few).
-    completion_operations: [4]App.Operation,
+    /// Count of submitted_prefetch CALLs: operations a worker's end
+    /// submitted, at their first trip. The last of them, and the
+    /// operations of the first few, in order.
+    submitted_prefetch_calls: u32,
+    submitted_prefetch_last: ?SubmittedSeen,
+    submitted_operations: [submitted_operations_max]App.Operation,
+    /// Count of the handle_render CALLs of submitted operations (no
+    /// route, no visitor), answered or not, and the last of them.
+    submitted_handle_calls: u32,
+    submitted_handle_last: ?SubmittedSeen,
 
     /// Which CALLs this sidecar answers with `route_declined`, as a
     /// handler whose `route` returned null would.
@@ -333,7 +392,7 @@ const SimSidecar = struct {
     call_times: [call_times_max]CallTime,
     call_times_count: u32,
 
-    /// When set, a request's CALL (not a completion's or a cron's) from
+    /// When set, a request's CALL (not a submitted one's or a cron's) from
     /// this visitor is taken and never answered, as a handler that
     /// never returns: the server's time limit ends it. Counted in
     /// `hang_calls`. Other CALLs are answered: the simulation's sidecar
@@ -367,25 +426,27 @@ const SimSidecar = struct {
     calls_order_count: u32,
 
     /// The session change a request's handle answer carries
-    /// (`build_handle_result`); a completion's and a cron's carry
-    /// their own, which no correct sidecar sends.
+    /// (`build_handle_result`); a submitted operation's and a cron's
+    /// carry their own, which no correct sidecar sends.
     session: App.SessionAction,
-    completion_session: App.SessionAction,
+    submitted_session: App.SessionAction,
     cron_session: App.SessionAction,
 
     /// The page a request's handle answer carries (`build_handle_result`):
     /// a stream's test changes it to see a re-render sent.
     page: []const u8,
-    /// The page a completion's answer and a scripted cron's carry: none,
-    /// as a correct sidecar sends. A test sets one to see it refused.
-    completion_page: []const u8,
+    /// The page a submitted operation's answer and a scripted cron's
+    /// carry: none, as a correct sidecar sends. A test sets one to see
+    /// it refused.
+    submitted_page: []const u8,
     cron_page: []const u8,
 
     const call_times_max = 32;
     const cron_seen_max = 8;
     const calls_order_max = 32;
+    const submitted_operations_max = 4;
 
-    pub const CallFor = enum { request, completion, cron };
+    pub const CallFor = enum { request, submitted, cron };
 
     pub const CallTime = struct {
         function: Function,
@@ -397,7 +458,7 @@ const SimSidecar = struct {
         seed: [32]u8,
     };
 
-    pub const Function = enum { handle_render, route_prefetch, worker_completion };
+    pub const Function = enum { handle_render, route_prefetch, submitted_prefetch };
 
     const process_first: u64 = 0x5100;
     const process_step: u64 = 0x1_0000;
@@ -456,7 +517,7 @@ const SimSidecar = struct {
             .calls_processed = 0,
             .dispatch_worker_name = null,
             .dispatch_worker_name_second = null,
-            .completion_dispatch_name = null,
+            .submitted_dispatch_name = null,
             .write_sql = null,
             .write_sql_second = null,
             .writes_mutations_only = false,
@@ -473,7 +534,10 @@ const SimSidecar = struct {
             .handle_result_cut_short = false,
             .handle_result_data = null,
             .handle_fails = false,
-            .completion_fails = false,
+            .submitted_fails = false,
+            .submitted_prefetch_fails = false,
+            .submitted_declarations = null,
+            .submitted_silent = false,
             .route_prefetch_fails = false,
             .fail_text = null,
             .call_last_checksum = 0,
@@ -485,9 +549,11 @@ const SimSidecar = struct {
             .process = process_first + slot,
             .handlers_fingerprint = handlers_fingerprint_first + slot,
             .dispatch_args_override = null,
-            .completion_calls_processed = 0,
-            .completion_last = null,
-            .completion_operations = undefined,
+            .submitted_prefetch_calls = 0,
+            .submitted_prefetch_last = null,
+            .submitted_operations = undefined,
+            .submitted_handle_calls = 0,
+            .submitted_handle_last = null,
             .route_decline = .never,
             .route_seen = null,
             .call_times = undefined,
@@ -504,10 +570,10 @@ const SimSidecar = struct {
             .calls_order = undefined,
             .calls_order_count = 0,
             .session = .none,
-            .completion_session = .none,
+            .submitted_session = .none,
             .cron_session = .none,
             .page = "<div>sim</div>",
-            .completion_page = "",
+            .submitted_page = "",
             .cron_page = "",
         };
     }
@@ -543,6 +609,7 @@ const SimSidecar = struct {
             self.process,
             self.handlers_fingerprint,
             options.build_digest,
+            options.role,
         );
         std.mem.writeInt(u16, ready_payload[1..3], options.version, .big);
         var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
@@ -652,17 +719,30 @@ const SimSidecar = struct {
                 @enumFromInt(std.mem.readInt(protocol.OperationValue, call_args[0..2], .big));
             break :cron App.is_cron(operation);
         } else false;
+        // An operation a worker's end submitted: its first trip, or its
+        // handle_render, which names no visitor. One operation can be
+        // both requested and submitted (`worker_named_routed`): the
+        // visitor tells the two apart, as the SDK tells them.
+        const submitted = !cron and
+            (function == .submitted_prefetch or (function == .handle_render and
+                context.visitor == 0));
         if (self.calls_order_count < calls_order_max) {
             self.calls_order[self.calls_order_count] = if (cron)
                 .cron
-            else if (function == .worker_completion) .completion else .request;
+            else if (submitted) .submitted else .request;
         }
         self.calls_order_count += 1;
-        // A request has a visitor; a completion and a cron have no
-        // browser, and name nobody.
-        const request = !cron and function != .worker_completion;
+        // A request has a visitor; a submitted operation and a cron
+        // have no browser, and name nobody.
+        const request = !cron and !submitted;
         assert((context.visitor != 0) == request);
         if (!request) assert(context.user == 0);
+        if (submitted) {
+            const operation: App.Operation =
+                @enumFromInt(std.mem.readInt(protocol.OperationValue, call_args[0..2], .big));
+            assert(App.is_submitted(operation));
+            assert(operation.is_mutation());
+        }
         if (cron) {
             self.process_cron_call(request_id, call_args, &context, shm_slot, slot_idx);
             return;
@@ -684,6 +764,10 @@ const SimSidecar = struct {
                 return;
             }
         }
+        if (submitted) {
+            self.process_submitted_call(function, request_id, call_args, shm_slot);
+            return;
+        }
         const args = call_args;
 
         // Build RESULT data based on function name. As large as a
@@ -695,7 +779,7 @@ const SimSidecar = struct {
         if (function == .handle_render) {
             // 1-RT combined: [status][session][writes][dispatches][html]
             // Args start with the operation. A worker's operation is
-            // never run by this CALL: it has worker_completion.
+            // never run by this CALL: it runs in a worker process.
             assert(args.len >= 2);
             const operation: App.Operation =
                 @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
@@ -753,32 +837,6 @@ const SimSidecar = struct {
                 data_pos += html.len;
                 if (self.handle_result_cut_short) data_pos = 1;
             }
-        } else if (function == .worker_completion) {
-            // Args: [operation: u16 BE][id: 16 LE][outcome: u8]
-            //   [body_len: u16 BE][body]. The RESULT is a handle_render
-            // RESULT.
-            self.completion_last = completion_parse(args);
-            const seen = &self.completion_last.?;
-            if (self.completion_calls_processed < self.completion_operations.len) {
-                self.completion_operations[self.completion_calls_processed] = seen.operation;
-            }
-            self.completion_calls_processed += 1;
-
-            const dispatch_names = [2]?[]const u8{ self.completion_dispatch_name, null };
-            self.completion_dispatch_name = null;
-            data_pos += build_handle_result(
-                data_buf[data_pos..],
-                self.completion_session,
-                dispatch_names,
-                worker_dispatch_args,
-                self.write_sql,
-                self.write_sql_second,
-            );
-            const html = self.completion_page;
-            stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
-            data_pos += html.len;
-            if (self.handle_result_cut_short) data_pos = 1;
-            if (self.completion_fails) flag = .failure;
         } else {
             assert(function == .route_prefetch);
             // Args: [method: u8][path_len: u16 BE][path][body_len: u16 BE][body]
@@ -962,23 +1020,109 @@ const SimSidecar = struct {
         @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
     }
 
-    fn completion_parse(args: []const u8) CompletionSeen {
-        const fixed = 2 + 16 + 1 + 2;
+    /// The CALLs of an operation a worker's end submitted: its first
+    /// trip, answered with its prefetch's declarations
+    /// (`submitted_declarations`, none by default), and its
+    /// handle_render, answered as a request's handle is, with what the
+    /// `submitted_*` fields say. Recorded apart from a request's.
+    fn process_submitted_call(
+        self: *SimSidecar,
+        function: Function,
+        request_id: u64,
+        args: []const u8,
+        shm_slot: *ShmBus.SlotPair,
+    ) void {
+        var data_buf: [protocol.frame_max]u8 = undefined;
+        var data_pos: usize = 0;
+        var flag: protocol.ResultFlag = .success;
+        switch (function) {
+            .submitted_prefetch => {
+                const seen = submitted_prefetch_parse(args);
+                self.submitted_prefetch_last = seen;
+                if (self.submitted_prefetch_calls < submitted_operations_max) {
+                    self.submitted_operations[self.submitted_prefetch_calls] = seen.operation;
+                }
+                self.submitted_prefetch_calls += 1;
+                const declarations = self.submitted_declarations orelse "\x00\x00";
+                stdx.copy_disjoint(.exact, u8, data_buf[0..declarations.len], declarations);
+                data_pos = declarations.len;
+                if (self.submitted_prefetch_fails) flag = .failure;
+            },
+            .handle_render => {
+                // No route: the server chose the operation, id and body.
+                assert(route_section(args) == null);
+                self.submitted_handle_last = submitted_handle_parse(args);
+                self.submitted_handle_calls += 1;
+                if (self.submitted_silent) return;
+                const dispatch_names = [2]?[]const u8{ self.submitted_dispatch_name, null };
+                self.submitted_dispatch_name = null;
+                data_pos += build_handle_result(
+                    &data_buf,
+                    self.submitted_session,
+                    dispatch_names,
+                    worker_dispatch_args,
+                    self.write_sql,
+                    self.write_sql_second,
+                );
+                const html = self.submitted_page;
+                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
+                data_pos += html.len;
+                if (self.handle_result_cut_short) data_pos = 1;
+                if (self.submitted_fails) flag = .failure;
+            },
+            .route_prefetch => unreachable, // A request's: it has a visitor.
+        }
+        const data = if (flag == .failure and self.fail_text != null)
+            self.fail_text.?
+        else
+            data_buf[0..data_pos];
+        result_write(shm_slot, request_id, flag, data);
+        const response_len = shm_slot.header.response_len;
+        self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
+        self.answer_last_len = response_len;
+        self.calls_processed += 1;
+    }
+
+    /// submitted_prefetch args, after the context:
+    ///   [operation: u16 BE][id: 16 LE][body_len: u16 BE][body]
+    /// and nothing after: no route, no rows.
+    fn submitted_prefetch_parse(args: []const u8) SubmittedSeen {
+        const fixed = 2 + 16 + 2;
         assert(args.len >= fixed);
-        const operation: App.Operation =
-            @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big));
-        assert(operation.is_worker());
-        const body_len = std.mem.readInt(u16, args[19..21], .big);
-        // Nothing after the body: no route, no rows.
+        const body_len = std.mem.readInt(u16, args[18..20], .big);
         assert(args.len == fixed + body_len);
-        var seen: CompletionSeen = .{
-            .operation = operation,
+        assert(body_len <= App.body_max);
+        var seen: SubmittedSeen = .{
+            .operation = @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big)),
             .id = std.mem.readInt(u128, args[2..18], .little),
-            .outcome = @enumFromInt(args[18]),
             .body_buf = undefined,
             .body_len = body_len,
+            .row_set_count = 0,
+            .rows_buf = undefined,
+            .rows_len = 0,
         };
         stdx.copy_disjoint(.exact, u8, seen.body_buf[0..body_len], args[fixed..]);
+        return seen;
+    }
+
+    /// A submitted operation's handle_render args: its operation, id
+    /// and body, and the rows of its prefetch's queries.
+    fn submitted_handle_parse(args: []const u8) SubmittedSeen {
+        const body = handle_render_body(args);
+        const rows = handle_render_rows(args);
+        assert(body.len <= App.body_max);
+        assert(rows.len <= SubmittedSeen.rows_max);
+        var seen: SubmittedSeen = .{
+            .operation = @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big)),
+            .id = std.mem.readInt(u128, args[2..18], .little),
+            .body_buf = undefined,
+            .body_len = @intCast(body.len),
+            .row_set_count = handle_render_row_set_count(args),
+            .rows_buf = undefined,
+            .rows_len = @intCast(rows.len),
+        };
+        stdx.copy_disjoint(.exact, u8, seen.body_buf[0..body.len], body);
+        stdx.copy_disjoint(.exact, u8, seen.rows_buf[0..rows.len], rows);
         return seen;
     }
 
@@ -1242,6 +1386,75 @@ const SimSidecar = struct {
     }
 };
 
+/// A worker process of the simulation: it connects, says READY as a
+/// worker (`protocol.ProcessRole.worker`), and ends. What it runs is
+/// played by the test in the worker region (`TestHarness.worker_answer`,
+/// `worker_query`, `worker_stopped_answer`), as a worker host answers:
+/// the bytes there are the test's. On a small client of the simulated
+/// IO, from the last down: it reads and writes one frame, READY.
+const SimWorkerProcess = struct {
+    io: *SimIO,
+    client: usize,
+    listen_fd: SimIO.fd_t,
+    /// The id it gives in READY: its own, another each time it is
+    /// started again (`restart_as_new_process`), and none a request
+    /// process has (`SimSidecar.process_first`).
+    process: u64,
+
+    const process_first: u64 = 0x7700;
+    const process_step: u64 = 0x1_0000;
+    const handlers_fingerprint: u128 = 0xf1f2_0000_0000_0000_0000_0000_0000_7700;
+
+    comptime {
+        assert(process_first > SimSidecar.process_first + TestHarness.sidecar_slot_b);
+        assert(process_first + sim_worker_processes < SimSidecar.process_step);
+    }
+
+    fn init(io: *SimIO, index: usize, listen_fd: SimIO.fd_t) SimWorkerProcess {
+        assert(index < sim_worker_processes);
+        comptime assert(SimIO.max_clients - sim_worker_processes >= SimIO.client_small_first);
+        return .{
+            .io = io,
+            .client = SimIO.max_clients - 1 - index,
+            .listen_fd = listen_fd,
+            .process = process_first + index,
+        };
+    }
+
+    fn connected(self: *const SimWorkerProcess) bool {
+        return self.io.clients[self.client].connected;
+    }
+
+    fn connect(self: *SimWorkerProcess) void {
+        assert(!self.connected());
+        self.io.connect_client(self.client, self.listen_fd);
+    }
+
+    fn inject_ready(self: *SimWorkerProcess) void {
+        var ready_payload: [protocol.ready_frame_size]u8 = undefined;
+        protocol.build_ready_frame(
+            &ready_payload,
+            registry_checksum_compiled,
+            self.process,
+            handlers_fingerprint,
+            build_digest_compiled,
+            .worker,
+        );
+        var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
+        self.io.inject_bytes(self.client, build_wire_frame(&wire_buf, &ready_payload));
+    }
+
+    fn disconnect(self: *SimWorkerProcess) void {
+        self.io.disconnect_client(self.client);
+    }
+
+    /// The process ended and its supervisor started another: a new id.
+    fn restart_as_new_process(self: *SimWorkerProcess) void {
+        assert(!self.connected());
+        self.process += process_step;
+    }
+};
+
 // =====================================================================
 // Test harness — shared setup/teardown for all sidecar sim tests
 // =====================================================================
@@ -1257,11 +1470,35 @@ pub const TestHarness = struct {
     server: Server,
     sidecar: SimSidecar,
     sidecar_b: SimSidecar, // standby (hot standby tests)
+    /// The worker processes, connected when the harness has a log
+    /// (`connect_sidecar`).
+    workers: [sim_worker_processes]SimWorkerProcess,
+    /// Every worker CALL the server has sent, by the dispatch it is a
+    /// run of (`worker_calls_take`): a worker's function is started at
+    /// most once per dispatch (I2), across restarts too.
+    worker_calls: [worker_calls_max]WorkerCall,
+    worker_calls_count: u32,
+    /// Which server of the harness this is: a request id is a server's
+    /// own, and starts again with the next (`restart`).
+    server_generation: u32,
+    /// The standby's connection on the sidecar bus, once accepted
+    /// (`standby_accepted`).
+    standby_connection: ?usize,
     allocator: std.mem.Allocator,
     post_count: u8,
     /// Present only for worker tests: dispatches are recorded in the
     /// WAL, so without one the server never queues a worker.
     wal: ?App.Wal,
+    /// Where the log is: the tests' one path, or a fuzzer's own, as
+    /// seeds of a fuzzer run side by side (`init_with`).
+    wal_path: [:0]const u8,
+    /// The seed every server of the harness starts from: the test
+    /// runner's, or a fuzzer's.
+    seed: u64,
+    /// Called after every tick, of the server alone or of everything:
+    /// a fuzzer's model checks the server between any two ticks,
+    /// those the harness's helpers run included. None in the tests.
+    tick_observer: ?*const fn (h: *TestHarness) void,
     /// The sidecar processes the server asked to kill, by pid, in the
     /// order it asked: taken after every call into the server, as
     /// main.zig takes them. The simulation has no processes to kill.
@@ -1274,9 +1511,18 @@ pub const TestHarness = struct {
     /// Failure pages that show their record (`failures_on_page`).
     failure_development: failure_page.Development,
 
-    const killed_max = 8;
+    /// A worker process is killed after each run that did not end
+    /// cleanly (`worker_killed`): a test of several has several.
+    const killed_max = 32;
+    const worker_calls_max = 64;
 
-    const wal_path = "/tmp/tiger_sim_sidecar_worker_test.wal";
+    const WorkerCall = struct {
+        server_generation: u32,
+        request_id: u64,
+        dispatch: pd.DispatchId,
+    };
+
+    const wal_path_test: [:0]const u8 = "/tmp/tiger_sim_sidecar_worker_test.wal";
     pub const http_listen_fd: SimIO.fd_t = 1;
     const sidecar_listen_fd: SimIO.fd_t = 2;
     const sidecar_slot: usize = 0;
@@ -1296,7 +1542,25 @@ pub const TestHarness = struct {
     }
 
     pub fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
-        h.allocator = std.testing.allocator;
+        try h.init_with(std.testing.allocator, .{
+            .wal = options.wal,
+            .wal_path = wal_path_test,
+            .seed = std.testing.random_seed,
+        });
+    }
+
+    /// `init_options` outside the test runner: a fuzzer gives its own
+    /// allocator, its own log path (a test's is shared by every test),
+    /// and its seed.
+    pub fn init_with(
+        h: *TestHarness,
+        allocator: std.mem.Allocator,
+        options: struct { wal: bool, wal_path: [:0]const u8, seed: u64 },
+    ) !void {
+        h.allocator = allocator;
+        h.wal_path = options.wal_path;
+        h.seed = options.seed;
+        h.tick_observer = null;
         h.storage = try Storage.init(":memory:");
         h.storage.script_execute(project_schema);
         h.post_count = 0;
@@ -1304,8 +1568,10 @@ pub const TestHarness = struct {
         h.killed_count = 0;
         h.failures = null;
         h.failures_memory = null;
+        h.worker_calls_count = 0;
+        h.server_generation = 0;
         // A stale file from a crashed run would be recovered as state.
-        if (options.wal) std.posix.unlink(wal_path) catch {};
+        if (options.wal) std.posix.unlink(h.wal_path) catch {};
         try h.server_start(options.wal);
         assert(h.server.pending_index.len == 0);
     }
@@ -1314,8 +1580,10 @@ pub const TestHarness = struct {
     /// `wal` is set: whatever the log holds is recovered, as at any
     /// start.
     fn server_start(h: *TestHarness, wal: bool) !void {
-        var seed_prng = PRNG.from_seed_testing();
-        h.io = SimIO.init(seed_prng.int(u64));
+        var seed_prng = PRNG.from_seed(h.seed);
+        // In place: a SimIO is megabytes, too large for a fuzzer's stack
+        // to build by value (`SimIO.init_in_place`).
+        h.io.init_in_place(seed_prng.int(u64));
 
         h.time_sim = init_time(.{});
         h.sm = StateMachine.init(&h.storage, 0, test_key);
@@ -1324,7 +1592,8 @@ pub const TestHarness = struct {
         var pending_index = App.Wal.PendingIndex{};
         assert(h.wal == null);
         if (wal) {
-            h.wal = try App.Wal.open(wal_path, &pending_index, &h.storage, seed_prng.int(u128) | 1);
+            const lineage = seed_prng.int(u128) | 1;
+            h.wal = try App.Wal.open(h.wal_path, &pending_index, &h.storage, lineage);
         }
 
         h.server = try Server.init(
@@ -1344,6 +1613,11 @@ pub const TestHarness = struct {
 
         h.sidecar = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot, sidecar_listen_fd);
         h.sidecar_b = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot_b, sidecar_listen_fd);
+        for (&h.workers, 0..) |*worker, index| {
+            worker.* = SimWorkerProcess.init(&h.io, index, sidecar_listen_fd);
+        }
+        h.server_generation += 1;
+        h.standby_connection = null;
     }
 
     /// Everything of the running server but its database and the log
@@ -1355,6 +1629,9 @@ pub const TestHarness = struct {
         }
         if (h.io.clients[sidecar_slot_b].connected) {
             h.sidecar_b.disconnect();
+        }
+        for (&h.workers) |*worker| {
+            if (worker.connected()) worker.disconnect();
         }
         if (!all_bus_connections_closed(h)) {
             h.run_server_until(all_bus_connections_closed);
@@ -1381,7 +1658,7 @@ pub const TestHarness = struct {
         h.storage.deinit();
         if (h.failures != null) h.calls_as_text_check();
         if (h.failures_memory) |memory| h.allocator.free(memory);
-        if (wal) std.posix.unlink(wal_path) catch {};
+        if (wal) std.posix.unlink(h.wal_path) catch {};
     }
 
     /// Every CALL the record kept, written as text (`call_text.zig`):
@@ -1517,11 +1794,118 @@ pub const TestHarness = struct {
     /// starts, and runs once its sidecar is ready. A test that is not
     /// about crons starts after them; the next are an interval away
     /// (`App.cron_intervals_ms`: a minute or more in this project).
+    ///
+    /// With a log, its worker processes too (`connect_workers`): only a
+    /// server with a log records a dispatch, so only it runs workers.
     pub fn connect_sidecar(h: *TestHarness) void {
         h.connect_sidecar_unsettled();
+        if (h.wal != null) h.connect_workers();
         // Not a tick more than the crons need: the sidecar answers
         // whatever else is out on every tick.
         if (!h.crons_settled()) h.run_until(crons_settled);
+    }
+
+    /// Connect every worker process that is not connected, each with
+    /// its READY as a worker, and wait until the server has it ready.
+    pub fn connect_workers(h: *TestHarness) void {
+        for (&h.workers, 0..) |*worker, index| {
+            if (worker.connected()) continue;
+            h.worker_connect_ready_sent(index);
+            for (0..max_wait_ticks) |_| {
+                h.tick_all();
+                if (h.worker_channel_index(worker.process) != null) break;
+            } else @panic("connect_workers: the worker process was not made ready");
+        }
+    }
+
+    /// Connect the worker process `index` and send its READY, and no
+    /// more: whether the server makes it ready is the caller's to see.
+    pub fn worker_connect_ready_sent(h: *TestHarness, index: usize) void {
+        const worker = &h.workers[index];
+        worker.connect();
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (h.io.clients[worker.client].accepted) break;
+        } else @panic("worker_connect_ready_sent: the worker process was not accepted");
+        worker.inject_ready();
+    }
+
+    /// The worker process `process` sends `payload` as a frame on its
+    /// socket, where after its READY it has nothing to say.
+    pub fn worker_socket_frame(h: *TestHarness, process: u64, payload: []const u8) void {
+        assert(payload.len > 0);
+        const worker = for (&h.workers) |*worker| {
+            if (worker.process == process) break worker;
+        } else unreachable;
+        assert(worker.connected());
+        var wire_buf: [8 + 64]u8 = undefined;
+        h.io.inject_bytes(worker.client, build_wire_frame(&wire_buf, payload));
+    }
+
+    /// How a worker process's socket is broken so that the bus closes
+    /// the connection on its own, the server asking nothing
+    /// (`Connection.CloseReason`): a frame whose checksum is wrong, or
+    /// one longer than any frame.
+    pub const SocketBreak = enum { crc_error, oversized };
+
+    /// The worker process `process` writes on its socket bytes the bus
+    /// refuses as it reads them: it closes the connection itself, and
+    /// the process, which wrote them, runs on until it is killed.
+    pub fn worker_socket_break(h: *TestHarness, process: u64, how: SocketBreak) void {
+        const worker = for (&h.workers) |*worker| {
+            if (worker.process == process) break worker;
+        } else unreachable;
+        assert(worker.connected());
+        var wire_buf: [8 + 64]u8 = undefined;
+        const wire: []const u8 = switch (how) {
+            .crc_error => wire: {
+                const total = @import("sim_io.zig").build_wire_frame_into(
+                    &wire_buf,
+                    "\x01not a frame of this checksum",
+                );
+                // The checksum is the second word of the header.
+                wire_buf[4] ^= 0xff;
+                break :wire wire_buf[0..total];
+            },
+            .oversized => wire: {
+                std.mem.writeInt(u32, wire_buf[0..4], protocol.frame_max + 1, .big);
+                std.mem.writeInt(u32, wire_buf[4..8], 0, .little);
+                break :wire wire_buf[0..8];
+            },
+        };
+        h.io.inject_bytes(worker.client, wire);
+    }
+
+    /// The index of the ready channel of the worker process `process`.
+    pub fn worker_channel_index(h: *const TestHarness, process: u64) ?usize {
+        assert(process != 0);
+        for (&h.server.sidecar_channels, 0..) |*channel, index| {
+            if (!channel.ready or channel.process != process) continue;
+            assert(channel.role == .worker);
+            return index;
+        }
+        return null;
+    }
+
+    /// The worker process `process` ends, and the server sees it end.
+    /// Its supervisor starts another, with a new id: connected by the
+    /// next `connect_workers`. One the server had killed has ended
+    /// already (`worker_killed`): no worker has its id, and the server
+    /// is only waited for.
+    pub fn worker_process_close(h: *TestHarness, process: u64) void {
+        assert(process != 0);
+        const live: ?*SimWorkerProcess = for (&h.workers) |*worker| {
+            if (worker.process == process) break worker;
+        } else null;
+        if (live) |worker| {
+            if (worker.connected()) worker.disconnect();
+        }
+        for (0..max_wait_ticks) |_| {
+            if (h.worker_channel_index(process) == null and
+                h.server.worker_dispatch.entry_of(process) == null) break;
+            h.tick_server();
+        } else @panic("worker_process_close: the server did not see the process end");
+        if (live) |worker| worker.restart_as_new_process();
     }
 
     /// Connect primary sidecar and complete READY handshake: the crons
@@ -1555,18 +1939,28 @@ pub const TestHarness = struct {
         return h.io.clients[sidecar_slot].accepted;
     }
 
+    /// The standby's connection is accepted, and which of the bus's it
+    /// is known (`standby_connection`): the first free when it
+    /// connected, after the primary's and the worker processes'.
     pub fn standby_accepted(h: *TestHarness) bool {
-        return h.io.clients[sidecar_slot_b].accepted;
+        const client = &h.io.clients[sidecar_slot_b];
+        if (!client.accepted) return false;
+        for (&h.server.sidecar_bus.connections, 0..) |*connection, index| {
+            if (connection.state == .closed or connection.fd != client.fd) continue;
+            h.standby_connection = index;
+            return true;
+        }
+        return false;
     }
 
     fn standby_ready(h: *TestHarness) bool {
         // Standby is ready when its slot has completed READY.
         // It won't be active (primary was first).
-        return h.server.sidecar_channels[1].ready;
+        return h.server.sidecar_channels[h.standby_connection.?].ready;
     }
 
     pub fn standby_closed(h: *TestHarness) bool {
-        return h.server.sidecar_bus.connections[1].state == .closed;
+        return h.server.sidecar_bus.connections[h.standby_connection.?].state == .closed;
     }
 
     pub fn primary_closed(h: *TestHarness) bool {
@@ -1684,28 +2078,88 @@ pub const TestHarness = struct {
     /// One tick of the server and its IO: the sidecars do nothing.
     pub fn tick_server(h: *TestHarness) void {
         h.server.tick();
+        h.worker_calls_take();
         h.kills_take();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
+        if (h.tick_observer) |observe| observe(h);
     }
 
     /// One tick of everything.
     pub fn tick_all(h: *TestHarness) void {
         h.server.tick();
+        h.worker_calls_take();
         h.kills_take();
         h.sidecar.tick();
         h.sidecar_b.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
+        if (h.tick_observer) |observe| observe(h);
+    }
+
+    /// Record the worker CALLs the server sent since the last look:
+    /// one is sent only in a tick (`dispatch_pending_workers`), and its
+    /// entry stays until the test answers it or the server ends it, so
+    /// a look after each tick sees every one.
+    fn worker_calls_take(h: *TestHarness) void {
+        for (&h.server.worker_dispatch.entries) |*entry| {
+            if (entry.state == .free) continue;
+            const seen = for (h.worker_calls[0..h.worker_calls_count]) |*call| {
+                if (call.server_generation == h.server_generation and
+                    call.request_id == entry.request_id) break true;
+            } else false;
+            if (seen) continue;
+            assert(h.worker_calls_count < worker_calls_max);
+            h.worker_calls[h.worker_calls_count] = .{
+                .server_generation = h.server_generation,
+                .request_id = entry.request_id,
+                .dispatch = entry.dispatch_id(),
+            };
+            h.worker_calls_count += 1;
+        }
+    }
+
+    /// How many worker CALLs were sent for the dispatch `id`, by any
+    /// server of the harness: a worker's function is started at most
+    /// once per dispatch (I2).
+    pub fn worker_calls_of(h: *const TestHarness, id: pd.DispatchId) u8 {
+        var count: u8 = 0;
+        for (h.worker_calls[0..h.worker_calls_count]) |*call| {
+            if (call.dispatch.eql(id)) count += 1;
+        }
+        return count;
     }
 
     /// Take the kills the server asked for, as main.zig does after each
-    /// call into the server, and record them.
+    /// call into the server, and record them. A worker process killed
+    /// ends (`worker_killed`); a request process is the test's to end.
     pub fn kills_take(h: *TestHarness) void {
         while (h.server.sidecar_kill_take()) |pid| {
             assert(h.killed_count < killed_max);
             h.killed[h.killed_count] = pid;
             h.killed_count += 1;
+            h.worker_killed(pid);
+        }
+    }
+
+    /// The worker process with `pid`, if one is, is killed: its socket
+    /// closes with it, and its supervisor starts another, with a new id
+    /// (`restart_as_new_process`), connected by the next
+    /// `connect_workers`. The server asks a worker's kill after its run
+    /// did not end cleanly, to replace it
+    /// (`Server.worker_process_replace`), after it did not stop within
+    /// the grace, or at a close of its connection it did not ask for,
+    /// which leaves the process running until then (the bus refused
+    /// what it wrote: `worker_socket_break`): the test does not end it
+    /// by hand. One whose socket the test closed has ended already, and
+    /// is connected to no client: its kill reaches none.
+    fn worker_killed(h: *TestHarness, pid: std.posix.pid_t) void {
+        for (&h.workers) |*worker| {
+            if (!worker.connected()) continue;
+            if (h.io.client_peer_pid(worker.client) != pid) continue;
+            worker.disconnect();
+            worker.restart_as_new_process();
+            return;
         }
     }
 
@@ -1739,7 +2193,20 @@ pub const TestHarness = struct {
         return h.worker_in_flight_index() != null;
     }
 
-    /// A worker CALL that is out and that `complete_worker` has not
+    /// Index of the worker slot whose run is being stopped: past its
+    /// deadline, its process not yet free (`WorkerDispatch.stop`).
+    pub fn worker_stopping_index(h: *TestHarness) ?u8 {
+        for (&h.server.worker_dispatch.entries, 0..) |*entry, index| {
+            if (entry.state == .stopping) return @intCast(index);
+        }
+        return null;
+    }
+
+    pub fn worker_stopping(h: *TestHarness) bool {
+        return h.worker_stopping_index() != null;
+    }
+
+    /// A worker CALL that is out and that `worker_answer` has not
     /// answered yet: an answered one stays in flight until the server
     /// next looks.
     pub fn worker_unanswered_index(h: *TestHarness) ?u8 {
@@ -1753,49 +2220,84 @@ pub const TestHarness = struct {
         return null;
     }
 
-    /// Play the worker: check the CALL the server wrote names our
-    /// worker, then write its RESULT into the worker SHM slot.
-    pub fn complete_worker(h: *TestHarness, flag: ResultFlag, data: []const u8) void {
+    /// Play the worker process the unanswered run was given to: write
+    /// its RESULT into its worker slot.
+    pub fn worker_answer(h: *TestHarness, answer: WorkerAnswer) void {
         const index = h.worker_unanswered_index().?;
         const request_id = h.server.worker_dispatch.entries[index].request_id;
-        h.complete_worker_call(index, request_id, flag, data);
+        h.worker_answer_call(index, request_id, answer);
     }
 
     /// The RESULT of the CALL `request_id`, which the worker slot
-    /// `index` holds: the server may have given up on it since.
-    pub fn complete_worker_call(
+    /// `index` holds: the server may have ended the run since, and then
+    /// reads none of it (I8).
+    pub fn worker_answer_call(
         h: *TestHarness,
         index: u8,
         request_id: u64,
-        flag: ResultFlag,
-        data: []const u8,
+        answer: WorkerAnswer,
     ) void {
         const dispatch = &h.server.worker_dispatch;
         const shm_slot = &dispatch.region.?.slots[index];
 
-        // CALL: [tag][request_id: u64 BE][name_len: u16 BE][name][args]
+        // The request area holds the CALL, unless a QUERY was answered
+        // since: [tag][request_id: u64 BE][name_len: u16 BE][name][args].
         const call = shm_slot.request[0..shm_slot.header.request_len];
-        assert(call[0] == @intFromEnum(protocol.CallTag.call));
-        assert(std.mem.readInt(u64, call[1..9], .big) == request_id);
-        const call_name_len = std.mem.readInt(u16, call[9..11], .big);
-        const call_name = call[11..][0..call_name_len];
-        assert(App.Operation.from_string(call_name).?.is_worker());
-        // The worker is given what the handler dispatched: id and body.
-        assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
+        if (call[0] == @intFromEnum(protocol.CallTag.call)) {
+            assert(std.mem.readInt(u64, call[1..9], .big) == request_id);
+            const call_name_len = std.mem.readInt(u16, call[9..11], .big);
+            const call_name = call[11..][0..call_name_len];
+            assert(App.Operation.from_string(call_name).?.is_worker());
+            // The worker is given what the handler dispatched: id and body.
+            assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
+        }
 
-        // RESULT: [tag][request_id: u64 BE][flag][data]
-        const pos = protocol.build_result(
-            &shm_slot.response,
-            request_id,
-            @enumFromInt(@intFromEnum(flag)),
-            data,
-        ).?;
+        var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
+        const payload: []const u8 = switch (answer) {
+            .none => payload_buf[0..protocol.build_worker_result(&payload_buf, .none)],
+            .named => |named| payload_buf[0..protocol.build_worker_result(&payload_buf, .{
+                .named = .{
+                    .operation = @intFromEnum(named.operation),
+                    .id = named.id,
+                    .data = named.data,
+                },
+            })],
+            .threw => |text| payload_buf[0..protocol.build_worker_result(
+                &payload_buf,
+                .{ .threw = text },
+            )],
+            .raw => |bytes| bytes,
+        };
+        worker_frame_write(shm_slot, request_id, payload, dispatch.server_seqs[index]);
+    }
 
-        const response_len: u32 = @intCast(pos);
+    /// RESULT: [tag][request_id: u64 BE][payload: flag and after].
+    fn worker_frame_write(
+        shm_slot: anytype,
+        request_id: u64,
+        payload: []const u8,
+        server_seq: u32,
+    ) void {
+        assert(1 + 8 + payload.len <= shm_slot.response.len);
+        shm_slot.response[0] = @intFromEnum(protocol.CallTag.result);
+        std.mem.writeInt(u64, shm_slot.response[1..9], request_id, .big);
+        stdx.copy_disjoint(.exact, u8, shm_slot.response[9..][0..payload.len], payload);
+        const response_len: u32 = @intCast(1 + 8 + payload.len);
         shm_slot.header.response_len = response_len;
         shm_slot.header.response_crc = shm_layout.crc_frame(response_len, &shm_slot.response);
-        const server_seq = dispatch.server_seqs[index];
         @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
+    }
+
+    /// Play a worker process whose run was stopped (its slot no longer
+    /// names it): its function has settled, and it says it is free with
+    /// the empty answer (`workerSlotAnswered`, `worker_slot.ts`): no bytes,
+    /// the checksum of none, at the server's sequence number.
+    pub fn worker_stopped_answer(h: *TestHarness, index: u8) void {
+        const dispatch = &h.server.worker_dispatch;
+        const shm_slot = &dispatch.region.?.slots[index];
+        shm_slot.header.response_len = 0;
+        shm_slot.header.response_crc = shm_layout.crc_frame(0, &shm_slot.response);
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
     }
 
     /// The dispatch is resolved and nothing of it is left behind: no
@@ -1814,6 +2316,8 @@ pub const TestHarness = struct {
     /// The request whose handler dispatches the worker, up to the
     /// worker's CALL being out. Returns the log's next op.
     pub fn dispatch_worker(h: *TestHarness) !u64 {
+        // Those killed since are started again (`worker_killed`).
+        h.connect_workers();
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -1834,9 +2338,9 @@ pub const TestHarness = struct {
     pub fn restart_after_death(h: *TestHarness) !void {
         assert(h.wal != null);
         assert(h.storage.test_died);
-        const size_at_death = (try std.fs.cwd().statFile(wal_path)).size;
+        const size_at_death = (try std.fs.cwd().statFile(h.wal_path)).size;
         h.server_stop();
-        try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(wal_path)).size);
+        try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(h.wal_path)).size);
         h.storage.test_died = false;
         try h.server_start(true);
     }
@@ -1860,7 +2364,7 @@ pub const TestHarness = struct {
         // A test's log holds a few dozen entries of at most `entry_max`
         // bytes; one that holds more than this has gone wrong.
         const log_size_max = 64 * wal_framework.entry_max;
-        const bytes = try std.fs.cwd().readFileAlloc(h.allocator, wal_path, log_size_max);
+        const bytes = try std.fs.cwd().readFileAlloc(h.allocator, h.wal_path, log_size_max);
         defer h.allocator.free(bytes);
 
         var header: EntryHeader = undefined;
@@ -1961,25 +2465,33 @@ pub const TestHarness = struct {
         return count == 2;
     }
 
-    pub fn one_completion_processed(h: *TestHarness) bool {
-        return h.sidecar.completion_calls_processed == 1 and h.pipeline_idle();
+    /// One submitted operation's handle has run, and nothing is in a
+    /// pipeline slot.
+    pub fn one_submitted_handled(h: *TestHarness) bool {
+        return h.sidecar.submitted_handle_calls == 1 and h.pipeline_idle();
     }
 
-    /// The first worker's completion has run and the worker it
-    /// dispatched is out.
-    pub fn first_completed_second_in_flight(h: *TestHarness) bool {
-        return h.sidecar.completion_calls_processed == 1 and
+    /// The operation the first worker's end submitted has run, and the
+    /// worker its handle dispatched is out.
+    pub fn first_submitted_second_in_flight(h: *TestHarness) bool {
+        return h.sidecar.submitted_handle_calls == 1 and
             h.server.pending_index.len == 1 and
             h.worker_in_flight() and
             h.pipeline_idle();
     }
 
-    /// A completion CALL is out and not yet answered.
-    pub fn completion_in_flight(h: *TestHarness) bool {
+    /// A submitted operation's handle CALL is out and not yet answered.
+    pub fn submitted_handle_pending(h: *TestHarness) bool {
         for (h.server.pipeline_slots) |*slot| {
-            if (slot.stage == .handle_pending and slot.sidecar.worker_completes_op != 0) {
-                return true;
-            }
+            if (slot.stage == .handle_pending and slot.kind == .submitted) return true;
+        }
+        return false;
+    }
+
+    /// A pipeline slot serves a submitted operation, at any stage.
+    pub fn submitted_in_slot(h: *TestHarness) bool {
+        for (h.server.pipeline_slots) |*slot| {
+            if (slot.stage != .idle and slot.kind == .submitted) return true;
         }
         return false;
     }
@@ -2002,31 +2514,39 @@ pub const TestHarness = struct {
     }
 
     /// One full lifecycle: a request whose handler dispatches the
-    /// worker, the worker's RESULT, then the completion handler.
-    pub fn run_worker_lifecycle(h: *TestHarness, flag: ResultFlag, data: []const u8) !void {
-        const completions_before = h.sidecar.completion_calls_processed;
+    /// worker, the run's answer, then what its end submits: the named
+    /// operation or the failure operation, whose commit resolves the
+    /// dispatch; for a run that named none, entry 3 and no operation.
+    pub fn run_worker_lifecycle(h: *TestHarness, answer: WorkerAnswer) !void {
+        const submitted_before = h.sidecar.submitted_prefetch_calls;
+        const handled_before = h.sidecar.submitted_handle_calls;
 
+        // Those killed since are started again (`worker_killed`).
+        h.connect_workers();
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
         try resp.expect_ok();
         h.sidecar.dispatch_worker_name = null;
 
-        // The dispatch is recorded and the worker CALL goes out. The
-        // completion must not run before the worker answers.
+        // The dispatch is recorded and the worker CALL goes out.
+        // Nothing is submitted before the run ends.
         h.run_until(worker_in_flight);
         try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
-        try std.testing.expectEqual(completions_before, h.sidecar.completion_calls_processed);
+        try std.testing.expectEqual(submitted_before, h.sidecar.submitted_prefetch_calls);
         const wal_op_dispatched = h.wal.?.op;
 
-        h.complete_worker(flag, data);
+        h.worker_answer(answer);
         h.run_until(worker_lifecycle_settled);
 
-        // The completion handler ran once and committed one WAL entry.
+        // One terminal entry resolved it: the submitted operation's
+        // commit, or entry 3 for a run that named none.
+        const submitted: u32 = if (answer == .none) 0 else 1;
         try std.testing.expectEqual(
-            completions_before + 1,
-            h.sidecar.completion_calls_processed,
+            submitted_before + submitted,
+            h.sidecar.submitted_prefetch_calls,
         );
+        try std.testing.expectEqual(handled_before + submitted, h.sidecar.submitted_handle_calls);
         try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
         h.prepare_next_request();
     }
@@ -2081,6 +2601,20 @@ pub const TestHarness = struct {
     }
 };
 
+/// What the test, playing a worker process, answers a run with.
+pub const WorkerAnswer = union(enum) {
+    /// It returned having named no operation.
+    none,
+    /// It returned after `operation.<operation>(id, data)`.
+    named: struct { operation: App.Operation, id: u128, data: []const u8 },
+    /// It threw: its text.
+    threw: []const u8,
+    /// A RESULT's payload, from its flag on, as it is: an answer no
+    /// correct worker host gives (`protocol.parse_worker_result`
+    /// refuses it, or it names what the worker may not).
+    raw: []const u8,
+};
+
 pub fn two_slots_handle_pending(h: *TestHarness) bool {
     comptime assert(@import("build_options").pipeline_slots == 2);
     assert(h.server.pipeline_slots.len == 2);
@@ -2110,6 +2644,29 @@ pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
     const dispatch = &h.server.worker_dispatch;
     const shm_slot = &dispatch.region.?.slots[index];
     const server_seq = dispatch.server_seqs[index];
+    worker_query_write(h, index, query_id, sql);
+
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (dispatch.server_seqs[index] != server_seq) break;
+    } else @panic("worker_query: the server did not answer");
+
+    // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
+    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
+    assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
+    return answer.len > 1 + 8 + 2;
+}
+
+/// Play the process of the run in worker slot `index` writing a QUERY
+/// of `sql`, with no parameters, at the server's sequence number, and
+/// nothing more: whether and when the server answers is the test's to
+/// look at. A stopped run's process may write one it began before it
+/// saw the stop.
+pub fn worker_query_write(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) void {
+    const dispatch = &h.server.worker_dispatch;
+    assert(dispatch.entries[index].state != .free);
+    const shm_slot = &dispatch.region.?.slots[index];
 
     // QUERY: [tag][request_id: u64 BE][query_id: u16 BE][sql_len: u16 BE]
     //   [sql][mode][param_count]
@@ -2124,18 +2681,7 @@ pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
     const response_len: u32 = @intCast(15 + sql.len);
     shm_slot.header.response_len = response_len;
     shm_slot.header.response_crc = shm_layout.crc_frame(response_len, frame);
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
-
-    for (0..TestHarness.max_wait_ticks) |_| {
-        h.tick_all();
-        if (dispatch.server_seqs[index] != server_seq) break;
-    } else @panic("worker_query: the server did not answer");
-
-    // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
-    const answer = shm_slot.request[0..shm_slot.header.request_len];
-    assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
-    assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
-    return answer.len > 1 + 8 + 2;
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
 }
 
 /// Tick the server alone: the sidecar answers nothing meanwhile.
@@ -2336,7 +2882,7 @@ pub fn expect_datastar_page(body: []const u8, page: []const u8) !void {
 
 /// What the server gave up on, as its metrics count it
 /// (`trace_event.zig`, `requests_by_failure` and its two siblings).
-pub const FailureCounter = enum { requests, worker_completions, cron_runs };
+pub const FailureCounter = enum { requests, submitted, cron_runs };
 pub const CancelOutcome = @import("framework/server.zig").CancelOutcome;
 const outcome_count = std.meta.fields(CancelOutcome).len;
 
@@ -2349,9 +2895,7 @@ pub fn failures_counted(h: *const TestHarness) Failures {
         for (std.enums.values(CancelOutcome), 0..) |outcome, outcome_index| {
             const event: Trace.EventMetric = switch (counter) {
                 .requests => .{ .requests_by_failure = .{ .outcome = outcome } },
-                .worker_completions => .{
-                    .worker_completions_by_failure = .{ .outcome = outcome },
-                },
+                .submitted => .{ .submitted_by_failure = .{ .outcome = outcome } },
                 .cron_runs => .{ .cron_runs_by_failure = .{ .outcome = outcome } },
             };
             const aggregate = h.tracer.events_metric[event.slot()];

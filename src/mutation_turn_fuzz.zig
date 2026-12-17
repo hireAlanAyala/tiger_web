@@ -997,7 +997,8 @@ fn commit_apply(env: *Env, entry: []const u8) void {
     const header = std.mem.bytesToValue(EntryHeader, entry[0..@sizeOf(EntryHeader)]);
     assert(header.entry_len == entry.len);
     // Nothing this fuzzer answers dispatches a worker: every entry is
-    // a request's commit.
+    // a request's commit. Workers' dispatches, runs and the entries that
+    // resolve them are `worker_lifecycle_fuzz.zig`'s.
     assert(header.entry_flags == .normal);
     assert(header.dispatch_count == 0);
     assert(header.completes_op == 0);
@@ -1715,7 +1716,14 @@ fn sidecar_connect(env: *Env) void {
     } else @panic("mutation turn fuzz: the sidecar's connection was not accepted");
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
-    protocol.build_ready_frame(&ready, registry_checksum, env.process, 0, App.build_digest);
+    protocol.build_ready_frame(
+        &ready,
+        registry_checksum,
+        env.process,
+        0,
+        App.build_digest,
+        .requests,
+    );
     var wire: [8 + protocol.ready_frame_size]u8 = undefined;
     env.io.inject_bytes(sidecar_client, sim_io.build_wire_frame(&wire, &ready));
     for (0..request_ticks_max) |_| {
@@ -1794,7 +1802,7 @@ const Call = struct {
     visitor: u128,
     args: []const u8,
 
-    const Function = enum { handle_render, route_prefetch, worker_completion };
+    const Function = enum { handle_render, route_prefetch, submitted_prefetch };
 };
 
 fn call_answer(env: *Env, slot_index: u8, server_seq: u32) void {
@@ -1822,8 +1830,10 @@ fn call_answer(env: *Env, slot_index: u8, server_seq: u32) void {
     switch (call.function) {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
-        // Nothing this fuzzer answers dispatches a worker.
-        .worker_completion => unreachable,
+        // Nothing this fuzzer answers dispatches a worker: no
+        // operation is ever submitted (`worker_lifecycle_fuzz.zig`
+        // submits them).
+        .submitted_prefetch => unreachable,
     }
 }
 

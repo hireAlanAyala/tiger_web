@@ -4,7 +4,8 @@ import { esc, price } from "tigerweb-node";
 // An order's page, live: a browser that has it open is sent it again
 // when the order changes. The order is charged after it is placed (the
 // charge_payment worker), so a page opened at once shows "charging",
-// and then "paid" with no reload.
+// and then "paid" with no reload. A payment that ends `unknown` or
+// `declined` shows a button to try it again (`retry_button`).
 //
 // `// live` is all the handler says. The page opens its stream itself:
 // the element with `data-init` asks for this same route with Datastar,
@@ -56,11 +57,22 @@ export function render(ctx: RenderContext): string {
         (o.payment_status ? ` &mdash; payment: ${esc(o.payment_status)}` : ``) +
         (o.charge_id ? ` (${esc(o.charge_id)})` : ``) +
         (o.email_status ? ` &mdash; email: ${esc(o.email_status)}` : ``) +
-        `</div>`);
+        `</div>` + retry_button(ctx.id, o.payment_status));
     }
     case "not_found": return page(ctx.id, '<div id="order-line" class="error">Order not found</div>');
   }
   throw new Error("unreachable: " + ctx.status);
+}
+
+// A payment the worker could not settle (`unknown`: payment_failed.ts)
+// or the provider declined (payment_declined.ts) is tried again by a
+// person: this button posts to retry_payment.ts, which dispatches the
+// charge again. Its answer takes the button's place, and the stream
+// then sends the page with the payment `charging`, and no button.
+function retry_button(id: string, payment_status: string): string {
+  if (payment_status !== "unknown" && payment_status !== "declined") return ``;
+  return `<div id="retry-payment"><button data-on:click="@post('/orders/${id}/retry_payment')">` +
+    `Try the payment again</button></div>`;
 }
 
 // `id` is the order's id: 32 hex digits, which `route` checked.

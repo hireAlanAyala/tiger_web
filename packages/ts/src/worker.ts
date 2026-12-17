@@ -20,6 +20,8 @@
 // in. There is no list a second handle could add to, and a call made
 // anywhere else (in a worker, a render, a route, at import, or in a
 // callback that outlives its handle) has no open scope and throws.
+// `operation` (operation.ts), a worker's own call, is built the same
+// way.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
@@ -32,7 +34,7 @@ export interface Dispatch {
   name: Uint8Array;
   /** 16 bytes, little-endian: the encoding of a CALL's id. */
   id: Uint8Array;
-  /** JSON. */
+  /** A JSON object (`bodyJson`). */
   body: Uint8Array;
 }
 
@@ -77,16 +79,55 @@ export function runHandle<C, D, R>(
 }
 
 const encoder = new TextEncoder();
-const idPattern = /^[0-9a-fA-F]{32}$/;
+/** An id as a handler writes one: 32 hex characters. */
+export const idPattern = /^[0-9a-fA-F]{32}$/;
 const idSize = 16;
 
-/** An id as the wire carries it: 16 bytes, little-endian. */
-function idBytes(id: string): Uint8Array {
+/** An id as the wire carries it: 16 bytes, little-endian. For a string
+ *  `idPattern` accepts. Shared with `operation` (operation.ts). */
+export function idBytes(id: string): Uint8Array {
   const bytes = new Uint8Array(idSize);
   for (let i = 0; i < idSize; i++) {
     bytes[i] = parseInt(id.substring((idSize - 1 - i) * 2, (idSize - i) * 2), 16);
   }
   return bytes;
+}
+
+/**
+ * The JSON of a body a call carries: what `worker.<name>(id, body)`
+ * dispatches, and what `operation.<name>(id, data)` names. The server
+ * gives it to a function as its `ctx.data`, so it is a JSON object,
+ * and none is `{}`. `noun` names it as the call's caller wrote it,
+ * and `given` says what it is for. Returns the JSON, or why `body` is
+ * not one: an object that writes as something else (a `toJSON` that
+ * returns an array) is refused as well, since the rule is on what is
+ * sent.
+ */
+export function bodyJson(
+  body: unknown, noun: string, given: string,
+): { json: string } | { refused: string } {
+  if (body !== undefined && (body === null || typeof body !== "object" || Array.isArray(body))) {
+    return { refused: `${noun} is an object, ${given}; got ${shown(body)}` };
+  }
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(body ?? {});
+  } catch (e: any) {
+    return { refused: `${noun} cannot be written as JSON: ${e?.message ?? e}` };
+  }
+  if (json === undefined || !json.startsWith("{")) {
+    return { refused: `${noun} is an object, ${given}; written as JSON it is ${String(json)}` };
+  }
+  return { json };
+}
+
+/** A value, for what a refusal says: its JSON where it has one. */
+function shown(value: unknown): string {
+  try {
+    return String(JSON.stringify(value));
+  } catch {
+    return `a ${typeof value}`;
+  }
 }
 
 function dispatch(name: string, id: unknown, body: unknown): void {
@@ -116,7 +157,9 @@ function dispatch(name: string, id: unknown, body: unknown): void {
   if (nameBytes.length === 0 || nameBytes.length > worker_name_max) {
     throw new Error(`worker.${name}: a worker name is 1 to ${worker_name_max} bytes`);
   }
-  const bodyBytes = encoder.encode(JSON.stringify(body ?? {}));
+  const checked = bodyJson(body, "the body", "the data the worker is given");
+  if ("refused" in checked) throw new Error(`worker.${name}: ${checked.refused}`);
+  const bodyBytes = encoder.encode(checked.json);
   if (idSize + bodyBytes.length > worker_args_max) {
     throw new Error(
       `worker.${name}: the body is ${bodyBytes.length} bytes of JSON; ` +

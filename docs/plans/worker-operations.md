@@ -1,10 +1,120 @@
 # Workers name ordinary operations
 
-A plan, not built. The owner's rulings of 2026-12-13 are recorded in
-`syntax-audit.md` ("Workers and crons: the owner's direction"); this
-page turns them into the work. The inventory of the code was read on
+Built on 2026-12-17 by the worker change, sidecar protocol 16 (the
+plan said 15; main was already at 15). The owner's rulings of
+2026-12-13 are recorded in `syntax-audit.md` ("Workers and crons: the
+owner's direction"), and those of 2026-12-16 in its piece 10; this page
+turned them into the work. The inventory of the code was read on
 2026-12-13 by an agent and spot-checked; statements about the code
-below are from it.
+below, outside "What was built", are from it and describe the code
+before the change. The worker as built: `docs/internal/lifecycles.md`
+("A worker"), `docs/guide/workers.md`.
+
+## What was built, and where it differs from this plan
+
+- **Two trips for a submitted operation, not one.** The plan's
+  server-run prefetch with a trace of its own and a second prefetch
+  spec is not built. The server sends `submitted_prefetch` (function
+  index 6, which `worker_completion` held): the sidecar runs the
+  operation's `prefetch` on the id and data and answers with its
+  declarations; the server runs them and sends `handle_render` with no
+  route section and no visitor. One path for every operation, no
+  second trace, no fallback. The cost is one more round trip on a road
+  that runs once per worker run.
+- **Four log entry kinds, format version 4.** `completion` (1, the
+  named operation committed), `dead_dispatch` (2, neither the named nor
+  the failure operation committed), `run_named_none` (3), and
+  `completion_failure` (4, the failure operation committed). 1 and 4
+  are written in the transaction of the operation's writes; 2 and 3
+  belong to none. The entry says which road it came by, as "What
+  stands in the way" below asks. The design kept version 3; review
+  (S6) found that a server of version 3 skips kinds it does not know
+  and runs their workers again, so the version went to 4. A server of
+  version 3 refuses a log begun in 4. A log of version 3 is read (its
+  kinds are 0 to 2, and recovery reads 1 and 2 as in 4), and what is
+  appended to it is of version 4; a server of version 3 sets such
+  entries aside, so a downgrade after an upgrade is not supported. An
+  entry of a kind its version does not have refuses the start
+  (`EntryKindUnknown`); it used to be skipped with a warning.
+- **Worker processes.** Workers run in processes of their own, one run
+  per process and no request handler in them, 4 by default
+  (`--workers`, at most 16), 2 under `dev`, none for a project with no
+  worker. At a run's timeout the server ends the run `no_answer`, the
+  process aborts `ctx.signal`, and after a grace period
+  (`sidecar_response_timeout_ms`, 5 seconds) the server kills the
+  process. Piece 10's ruling 4 asked for a way to end a run that
+  ignores its signal; killing a shared sidecar would have failed every
+  request in it, so the run got a process of its own
+  (`decision-worker-architecture.md`). It also closes the race in which
+  a late answer could land in a slot given to another run.
+- **Protocol 16**: READY carries the process's role (48 bytes), a
+  worker's RESULT names the operation (or none) with its id and data,
+  `worker_completion` is gone, `submitted_prefetch` is new
+  (`docs/guide/sidecar-protocol.md`).
+- **`ctx.signal`** in the worker's `ctx`, and `ctx.data` (below, Q2).
+- Decisions 1 to 6 are built as ruled: a restart ends an unresolved
+  dispatch `no_answer` and runs its failure operation (cause
+  `worker_server_restarted`); a named operation is submitted once, the
+  failure operation after it if it does not commit, and the dispatch
+  ends after that (`dead_dispatch`); `operation` is bound by
+  `AsyncLocalStorage`; no identity and no render on the submitted road;
+  the build refuses a project with a worker whose `body_max` is under
+  4,208 (`worker_failure_body_max`). `worker_runs_max`,
+  `worker_completion_deliveries_max` and the 30-second default timeout
+  went.
+
+### Decided in building, not ruled
+
+Each was built as recommended, and each is one line or one name to
+change if the owner decides otherwise.
+
+- **What `ended` is when the worker returned and the operation it
+  named did not commit.** The ruling of 2026-12-16 lists `"threw"` and
+  `"no_answer"`, and neither is true of a worker that returned. Built:
+  a third value, `"operation_failed"`, so the failure operation knows
+  the outside effect happened and only its recording failed. **Waiting
+  on the owner's word** (asked 2026-12-17). Refused, it becomes
+  `"threw"` (`protocol.WorkerEnded`, the type in `types.ts`, a row of
+  the guide).
+- **`ctx.data` in the worker.** The plan writes `ctx.data`; every other
+  handler keeps `ctx.body` until piece 2's rename. Built: `ctx.data` in
+  the worker, the named and failure operations reading `ctx.body` (a
+  failure operation `ctx.body.worker`, `.ended`, `.data`) until then.
+- **A worker may not name a failure operation.** `operation.x(...)` on
+  an operation that is some worker's `// failed` target is a build
+  error ("to fail, throw"): it would run the failure operation with a
+  body that is not `{ worker, ended, data }`, and entries 1 and 4 would
+  overlap.
+- **The body limit.** Decision 6 as ruled: a project with a worker must
+  set `body_max` to at least 4,208, so the default project (4,096) is
+  affected; the scaffold and the example set 8,192. The other choice,
+  not counting the envelope against the project's limit, needs no
+  setting.
+- **`operation` is imported**, as `worker` is (`import { operation }
+  from "tigerweb-node"`), not a true global: TypeScript needs a
+  declaration either way and the build's check is the same.
+- **Worker processes** (above): 4, `--workers`, the cost in memory.
+- **The name `operation` is taken in handler files**, as `worker` is: a
+  bare `operation` that is not the import or a call in a worker's body
+  does not build. `ctx.operation` and `"operation"` stay writable.
+- **A worker that returns a value fails its run**, so that a worker
+  written for the old shape fails loudly.
+- **Nothing checks the shape of the data** a worker passes before the
+  named operation reads it (both ends are the project's), and a
+  submitted operation does not carry the request that first caused it
+  (the dispatching handle passes what is needed in the data). The
+  guide says both.
+- **What still waits without bound**: a dispatch with no worker process
+  connected stays `pending`; the index fills and dispatching handles
+  are refused with `no_room`.
+- **`dev` and a running worker**: a handler edit restarts the worker
+  processes; a run in one ends `no_answer`, and its failure operation
+  runs.
+- **Smaller**: a submitted operation with no route may not have a
+  `[render]`; no target's `[handle]` may be skipped; failure-record
+  kind 2 is renamed `submitted` without a format change; the role
+  reaches the bin as `TIGERWEB_ROLE` in the environment, so no `start` line
+  changes.
 
 ## Why
 
@@ -27,6 +137,7 @@ export function handle(ctx, db) {
 }
 
 // [worker] .charge_payment
+// timeout 30s
 // failed .payment_failed
 export async function charge_payment(ctx, db) {
   const charge = await provider.charge(ctx.id, ctx.data.amount);
@@ -38,7 +149,7 @@ export async function charge_payment(ctx, db) {
 // [handle] .payment_charged
 
 // [prefetch] .payment_failed        an ordinary operation
-// [handle] .payment_failed          ctx.data: what was dispatched, and how the run ended
+// [handle] .payment_failed          ctx.body: { worker, ended, data }
 ```
 
 ## The rules (ruled by the owner unless marked)
@@ -53,8 +164,11 @@ export async function charge_payment(ctx, db) {
    route runs and nothing is rendered. It may also have an address.
 4. Every worker says `// failed .operation`. The build refuses a worker
    without it. A run that threw, passed its timeout or lost its process
-   runs that operation, given the id and data that were dispatched and,
-   in its data, whether the worker threw or did not answer. There is no
+   runs that operation, given the id that was dispatched and, as its
+   data, `{ worker, ended, data }`: which worker, how the run ended
+   (`"threw"`, `"no_answer"`, and, built and not ruled,
+   `"operation_failed"`), and the data that was dispatched (piece 10,
+   ruling 2). There is no
    opting out: "all workers must handle failure and also all failures
    must communicate back."
    The owner confirmed the line itself on 2026-12-13 ("I like this"),
@@ -79,8 +193,9 @@ export async function charge_payment(ctx, db) {
    without the hidden retries.
 5. No automatic retries. The server never runs a worker again by
    itself; a retry is a person's, a new request and a new dispatch.
-6. (The session's, to confirm) One named operation per run. A second
-   call in one run fails the run.
+6. One named operation per run. A second call in one run fails the
+   run, and so does a throw after the call (confirmed by the owner,
+   2026-12-16, piece 10, ruling 3).
 
 ### Where a named operation enters: the evidence
 
@@ -237,7 +352,7 @@ the manifest.
 `sidecar_dispatch.zig`): a worker's RESULT carries the named operation
 (or none), its id and its data; the worker_completion CALL
 (`build_worker_completion_frame`, function index 6) goes; protocol 15;
-the vectors regenerate. Zig, TypeScript and the simulated sidecar in
+the vectors regenerate. (Built as protocol 16.) Zig, TypeScript and the simulated sidecar in
 one commit (the wire-widening lesson).
 
 **Server** (`server_workers.zig`, `server.zig`, `server_failures.zig`,
@@ -303,6 +418,13 @@ architecture.md` (the three runs); `decision-wal-dispatch-crash.md`
 5. The flip: wire, SDK, simulated sidecar, example, removal of
    completions and of the three runs, in one commit; then the guide
    and the decision documents.
+
+As built: 1 and 2 as written (the lifecycles page was the first
+commit). Steps 3 and 4 were not taken as additive steps: each would
+have been code written to be deleted in the next commit, so the
+scanner, the server, the wire, the SDK, the simulation and the example
+changed in one commit, the generated files as CI printed them in the
+next, and the guide and the decision documents last.
 
 Crons are not changed by this plan: a cron is already an annotation on
 an ordinary prefetch and handle. Whether it should be reshaped is

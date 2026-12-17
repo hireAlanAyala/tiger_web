@@ -31,6 +31,8 @@ const assert = std.debug.assert;
 const scanner = @import("src/annotation_scanner.zig");
 const http = @import("src/framework/http.zig");
 const failure_record = @import("src/framework/failure_record.zig");
+const protocol = @import("src/framework/protocol.zig");
+const supervisor = @import("src/framework/supervisor.zig");
 const toolchain = @import("src/toolchain.zig");
 
 /// The source a project's server is built from, packed by
@@ -45,6 +47,11 @@ const git_commit: [40]u8 = @import("build_options").git_commit;
 
 /// What the scanner writes for a project and the compiler reads.
 const project_file_path = "tigerweb/project.generated.zig";
+
+/// What the scanner writes for a project and the SDK's codegen reads:
+/// every annotation, by phase. `dev` reads it for whether the project
+/// has a worker (`manifest_has_worker`).
+const manifest_path = "tigerweb/manifest.json";
 
 const CLIArgs = union(enum) {
     new: NewArgs,
@@ -381,7 +388,7 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
     // Step 1: Run the annotation scanner (linked in-process — no subprocess).
     try scanner.scan(allocator, .{
         .scan_dir = path,
-        .manifest_path = "tigerweb/manifest.json",
+        .manifest_path = manifest_path,
         .registry_path = "tigerweb/operations.json",
         .registry_check = registry_check,
         .project_zig_path = project_file_path,
@@ -471,8 +478,10 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
         .db_name = hooks.db_name,
         .start_hook = hooks.start_hook,
         .port = args.port,
+        .workers_run = try manifest_has_worker(gpa),
         .server = null,
         .sidecar = null,
+        .workers = [_]?SidecarChild{null} ** dev_worker_processes,
     };
     defer dev.stop();
 
@@ -525,10 +534,27 @@ fn schema_apply(gpa: std.mem.Allocator, db_name: []const u8) !void {
     });
 }
 
-/// The two processes `dev` runs: the project's server and its sidecar.
-/// They are started and stopped as a pair, server first, because the
-/// sidecar attaches to shared memory the server creates and names
-/// after its own process id.
+/// The worker processes `dev` starts for a project with a worker: two,
+/// so that one run past its deadline does not hold up every other while
+/// the server waits out its grace, and fewer than a server's default
+/// (`--workers`), as a developer's machine runs a run or two at once.
+const dev_worker_processes = 2;
+
+comptime {
+    assert(dev_worker_processes >= 1);
+    assert(dev_worker_processes <= protocol.worker_processes_max);
+}
+
+/// How long `dev` waits after it kills a sidecar or worker process for
+/// the server to have read its connection's close (the bus deadline):
+/// before the next is killed, or a new one connects in its place.
+const bus_deadline_ms = 500;
+
+/// The processes `dev` runs: the project's server, its sidecar, and,
+/// for a project with a worker, its worker processes, each of which runs
+/// one worker's run at a time (`TIGERWEB_ROLE=worker`). They are started and
+/// stopped together, server first, because the sidecars attach to shared
+/// memory the server creates and names after its port.
 const DevProcesses = struct {
     gpa: std.mem.Allocator,
     db_name: []const u8,
@@ -537,16 +563,22 @@ const DevProcesses = struct {
     /// got. Later servers are started on that same port, so the address
     /// printed at the start stays true across rebuilds.
     port: u16,
+    /// The project has a worker (`manifest_has_worker`), as of the last
+    /// scan: its worker processes are started.
+    workers_run: bool,
     server: ?ServerChild,
     sidecar: ?SidecarChild,
+    workers: [dev_worker_processes]?SidecarChild,
 
     fn start(dev: *DevProcesses) !void {
         assert(dev.server == null);
         assert(dev.sidecar == null);
+        for (dev.workers) |worker| assert(worker == null);
 
         dev.server = try ServerChild.spawn(dev.gpa, dev.port, dev.db_name);
         dev.port = dev.server.?.port;
         try dev.sidecar_start();
+        try dev.workers_start();
     }
 
     /// A server that stopped on its own has found something wrong, and
@@ -564,41 +596,139 @@ const DevProcesses = struct {
     fn sidecar_start(dev: *DevProcesses) !void {
         assert(dev.server != null);
         assert(dev.sidecar == null);
+        dev.sidecar = try dev.process_spawn(.requests);
+    }
+
+    /// The project's worker processes, when it has a worker. A worker
+    /// runs only in one: the sidecar that answers requests runs none.
+    fn workers_start(dev: *DevProcesses) !void {
+        assert(dev.server != null);
+        for (dev.workers) |worker| assert(worker == null);
+        if (!dev.workers_run) return;
+        for (&dev.workers) |*worker| worker.* = try dev.process_spawn(.worker);
+    }
+
+    /// Start the project's `start` hook as a sidecar of `role`.
+    fn process_spawn(dev: *DevProcesses, role: protocol.ProcessRole) !SidecarChild {
+        assert(dev.server != null);
+        assert(role != .worker or dev.workers_run);
         const server = &dev.server.?;
 
-        // Bake $SHM and $SOCK into the shell command prefix so the sidecar
-        // inherits the full parent environment (PATH, HOME, …) plus these two.
+        // Bake $SHM, $SOCK and $TIGERWEB_ROLE into the shell command prefix so the
+        // sidecar inherits the full parent environment (PATH, HOME, …)
+        // plus these three: the names a supervised server gives the
+        // sidecars it starts. The `.tigerweb` `start` line is the same
+        // for both roles.
         var start_cmd_buf: [1024]u8 = undefined;
-        const start_cmd = std.fmt.bufPrint(&start_cmd_buf, "export SHM={s} SOCK={s}; {s}", .{
-            server.shm_name(),
-            server.sock_path(),
-            dev.start_hook,
-        }) catch {
+        const start_cmd = std.fmt.bufPrint(
+            &start_cmd_buf,
+            "export SHM={s} SOCK={s} " ++ supervisor.env_role_name ++ "={s}; {s}",
+            .{ server.shm_name(), server.sock_path(), @tagName(role), dev.start_hook },
+        ) catch {
             stderr.print("error: start hook too long\n", .{}) catch {};
             return error.StartHookTooLong;
         };
-        dev.sidecar = SidecarChild.spawn(dev.gpa, &.{ "sh", "-c", start_cmd }) catch |err| {
-            stderr.print("error: failed to start sidecar: {}\n", .{err}) catch {};
+        return SidecarChild.spawn(dev.gpa, &.{ "sh", "-c", start_cmd }) catch |err| {
+            stderr.print("error: failed to start sidecar ({s}): {}\n", .{
+                @tagName(role),
+                err,
+            }) catch {};
             return err;
         };
     }
 
+    /// Restart the sidecar and the worker processes: a handler changed,
+    /// and every process that runs handlers takes the new code. A run in
+    /// a worker process ends `no_answer` and its failure operation runs,
+    /// as for any lost process (`docs/guide/workers.md`).
+    ///
+    /// The sidecar first, and its close read by the server (the bus
+    /// deadline) before a worker process is killed: that failure
+    /// operation is submitted to a request process in the poll after
+    /// the server sees the worker process gone. Were the old sidecar
+    /// still up, or gone with its close not yet read, it would take the
+    /// CALL and fail under it, and a failure operation that does not
+    /// commit is not submitted again (`submitted_not_committed`): the
+    /// dispatch would end dead. With no request process ready the
+    /// operation waits, and the new sidecar runs it.
     fn sidecar_restart(dev: *DevProcesses) !void {
         if (dev.sidecar) |*sidecar| sidecar.kill();
         dev.sidecar = null;
-        std.time.sleep(500 * std.time.ns_per_ms); // bus deadline
+        std.time.sleep(bus_deadline_ms * std.time.ns_per_ms);
+        dev.workers_stop();
+        std.time.sleep(bus_deadline_ms * std.time.ns_per_ms);
         try dev.sidecar_start();
+        try dev.workers_start();
     }
 
-    /// Sidecar first: it holds the server's shared memory mapped.
-    /// Idempotent.
+    /// Every worker process that runs, whatever `workers_run` says now:
+    /// a scan may have just changed it. Idempotent.
+    fn workers_stop(dev: *DevProcesses) void {
+        for (&dev.workers) |*worker| {
+            if (worker.*) |*child| child.kill();
+            worker.* = null;
+        }
+    }
+
+    /// Start again each sidecar that exited on its own (`check_exited`
+    /// waits 5 s after a start before it says so).
+    fn sidecars_check(dev: *DevProcesses) !void {
+        const stdout = std.io.getStdOut().writer();
+        if (dev.sidecar.?.check_exited()) |exit_code| {
+            try stdout.print("{s}[watch]{s}   sidecar exited (code {d}) — restarting...\n", .{
+                color("\x1b[33m"), color("\x1b[0m"), exit_code,
+            });
+            dev.sidecar = null;
+            try dev.sidecar_start();
+        }
+        for (&dev.workers, 0..) |*worker, index| {
+            assert((worker.* != null) == dev.workers_run);
+            if (worker.* == null) continue;
+            const exit_code = worker.*.?.check_exited() orelse continue;
+            try stdout.print("{s}[watch]{s}   worker process {d} exited (code {d}) — " ++
+                "restarting...\n", .{ color("\x1b[33m"), color("\x1b[0m"), index, exit_code });
+            worker.* = try dev.process_spawn(.worker);
+        }
+    }
+
+    /// The worker processes and the sidecar first: they hold the
+    /// server's shared memory mapped. Idempotent.
     fn stop(dev: *DevProcesses) void {
+        dev.workers_stop();
         if (dev.sidecar) |*sidecar| sidecar.kill();
         dev.sidecar = null;
         if (dev.server) |*server| server.stop();
         dev.server = null;
     }
 };
+
+/// Whether the project has a worker: an annotation of phase `worker` in
+/// the manifest the last scan wrote. `dev` starts no worker process for
+/// a project with none, as a supervised server starts none for it
+/// (`App.has_workers`, compiled from the same scan).
+fn manifest_has_worker(gpa: std.mem.Allocator) !bool {
+    const size_max = 16 * 1024 * 1024;
+    const content = try std.fs.cwd().readFileAlloc(gpa, manifest_path, size_max);
+    defer gpa.free(content);
+
+    // Only the phases are read; the scanner wrote and checked the rest.
+    const Manifest = struct { annotations: []const struct { phase: []const u8 } };
+    const parsed = std.json.parseFromSlice(Manifest, gpa, content, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| {
+        stderr.print("error: {s}: not a manifest the scanner wrote: {}\n", .{
+            manifest_path,
+            err,
+        }) catch {};
+        return error.ManifestInvalid;
+    };
+    defer parsed.deinit();
+
+    for (parsed.value.annotations) |annotation| {
+        if (std.mem.eql(u8, annotation.phase, @tagName(scanner.Phase.worker))) return true;
+    }
+    return false;
+}
 
 /// The project's server, running as a child process.
 const ServerChild = struct {
@@ -747,14 +877,7 @@ fn dev_watch_loop(
         }
 
         try dev.server_check();
-
-        if (dev.sidecar.?.check_exited()) |exit_code| {
-            try stdout.print("{s}[watch]{s}   sidecar exited (code {d}) — restarting...\n", .{
-                color("\x1b[33m"), color("\x1b[0m"), exit_code,
-            });
-            dev.sidecar = null;
-            try dev.sidecar_start();
-        }
+        try dev.sidecars_check();
 
         // Poll in 1s slices so we re-check signals, child liveness,
         // and the optional deadline between waits.
@@ -809,8 +932,14 @@ fn dev_watch_loop(
             color("\x1b[33m"),
             color("\x1b[0m"),
             switch (reloaded) {
-                .sidecar => "sidecar restarted",
-                .server_and_sidecar => "server rebuilt, server and sidecar restarted",
+                .sidecar => if (dev.workers_run)
+                    "sidecar and worker processes restarted"
+                else
+                    "sidecar restarted",
+                .server_and_sidecar => if (dev.workers_run)
+                    "server rebuilt, server, sidecar and worker processes restarted"
+                else
+                    "server rebuilt, server and sidecar restarted",
             },
         });
     }
@@ -839,17 +968,25 @@ fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Rel
     defer gpa.free(before);
 
     project_generate(gpa, path, false) catch return error.ScanFailed;
+    // Read now, taken when the processes are restarted: a compile that
+    // fails leaves the processes, and what they were started for, as
+    // they are.
+    const workers_run = try manifest_has_worker(gpa);
 
     const after = try std.fs.cwd().readFileAlloc(gpa, project_file_path, size_max);
     defer gpa.free(after);
 
     if (std.mem.eql(u8, before, after)) {
+        // The project file ends with the digest of the manifest too: the
+        // same bytes are the same annotations, a worker's among them.
+        assert(workers_run == dev.workers_run);
         try dev.sidecar_restart();
         return .sidecar;
     }
 
     try server_compile(gpa, .Debug, .baseline);
     dev.stop();
+    dev.workers_run = workers_run;
     try dev.start();
     return .server_and_sidecar;
 }
@@ -1074,6 +1211,14 @@ const package_files = .{
         @embedFile("packages/ts/src/worker_slot.ts"),
     },
     .{
+        "node_modules/tigerweb-node/src/worker_host.ts",
+        @embedFile("packages/ts/src/worker_host.ts"),
+    },
+    .{
+        "node_modules/tigerweb-node/src/operation.ts",
+        @embedFile("packages/ts/src/operation.ts"),
+    },
+    .{
         "node_modules/tigerweb-node/src/route_request.ts",
         @embedFile("packages/ts/src/route_request.ts"),
     },
@@ -1200,7 +1345,12 @@ fn ensure_package() void {
 
 /// Wraps std.process.Child with explicit lifecycle tracking.
 /// States: .running (pid valid) or .exited (already reaped).
-/// Prevents double-wait and kill-after-reap bugs.
+/// Prevents double-wait and kill-after-reap bugs. The child leads a
+/// process group of its own, and is killed with it, as the server's
+/// supervisor kills a sidecar (`framework/supervisor.zig`): the `start`
+/// hook runs under `sh -c`, and `npx` starts node under it, so a kill of
+/// the direct child alone leaves the process that runs handlers alive,
+/// still paired with the server, beside the one started in its place.
 const SidecarChild = struct {
     child: std.process.Child,
     state: State,
@@ -1212,7 +1362,9 @@ const SidecarChild = struct {
         var child = std.process.Child.init(argv, allocator);
         child.stderr_behavior = .Inherit;
         child.stdout_behavior = .Inherit;
+        child.pgid = 0; // A group of its own: its pid is the group's id.
         try child.spawn();
+        assert(child.id > 0);
         return .{
             .child = child,
             .state = .running,
@@ -1239,10 +1391,14 @@ const SidecarChild = struct {
         return null;
     }
 
-    /// Kill the process and wait for exit. Safe to call in any state.
+    /// Kill the process's group and wait for the process to exit. Safe
+    /// to call in any state. A child that exited on its own may have left
+    /// processes of its group: they are not waited for.
     fn kill(self: *SidecarChild) void {
         if (self.state == .exited) return;
-        _ = self.child.kill() catch {};
+        assert(self.child.id > 0);
+        // kill(-pgid): every process of the group, not the shell alone.
+        std.posix.kill(-self.child.id, std.posix.SIG.TERM) catch {};
         _ = self.child.wait() catch {};
         self.state = .exited;
     }

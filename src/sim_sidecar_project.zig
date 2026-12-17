@@ -7,8 +7,11 @@
 //! that has a sidecar to run it, a log, and a harness that can end the
 //! process at a COMMIT. Every other operation has no native handler,
 //! so the per-operation fork still sends it to the simulated sidecar,
-//! and the worker the native handle dispatches is run and completed
-//! there, as the same worker dispatched from TypeScript is.
+//! and the operation submitted for the end of the worker the native
+//! handle dispatches is run there, as for the same worker dispatched
+//! from TypeScript. Two of the workers' tables are changed too
+//! (`worker_failures`, `worker_operations`), each for a test that says
+//! why.
 //!
 //! `cancel_order` is the operation taken: no test of the
 //! simulation sends it to the sidecar.
@@ -26,6 +29,52 @@ pub const build_digest = generated.build_digest;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
 pub const prefetch_keys = generated.prefetch_keys;
+
+/// The workers' failure operations: the example's, but that
+/// `send_order_email` fails to the operation `charge_payment` fails
+/// to, for the test of two workers with one failure operation
+/// (`sim_sidecar_workers.zig`): rule 4 lets several name one.
+pub const worker_failure_shared_by: Operation = .send_order_email;
+pub const worker_failures = failures: {
+    var failures = generated.worker_failures;
+    const shared = failures[@intFromEnum(native_worker_operation)].?;
+    assert(failures[@intFromEnum(worker_failure_shared_by)] != null);
+    failures[@intFromEnum(worker_failure_shared_by)] = shared;
+    break :failures failures;
+};
+
+/// What each worker may name: the example's, and `charge_payment`
+/// names `create_product` too, an operation a request also reaches by
+/// its route (`POST /products`, the harness's own request), for the
+/// test of one operation in both roles: requested, it renders for its
+/// visitor; submitted, it has none and does not render. In value
+/// order, each once (`worker_operations_check`).
+pub const worker_named_routed: Operation = .create_product;
+pub const worker_operations = operations: {
+    var operations = generated.worker_operations;
+    const named = operations[@intFromEnum(native_worker_operation)];
+    var with: [named.len + 1]Operation = undefined;
+    var count: usize = 0;
+    var placed = false;
+    for (named) |operation| {
+        assert(operation != worker_named_routed);
+        if (!placed and @intFromEnum(worker_named_routed) < @intFromEnum(operation)) {
+            with[count] = worker_named_routed;
+            count += 1;
+            placed = true;
+        }
+        with[count] = operation;
+        count += 1;
+    }
+    if (!placed) {
+        with[count] = worker_named_routed;
+        count += 1;
+    }
+    assert(count == with.len);
+    const final = with;
+    operations[@intFromEnum(native_worker_operation)] = &final;
+    break :operations operations;
+};
 
 /// The live operations, for the tests of streams
 /// (`sim_sidecar_streams.zig`): the example's own live page, the order's,

@@ -30,5 +30,13 @@
   "list_items": 28,
   "create_item": 29,
   "purge_login_codes": 30,
-  "logout_everywhere": 31
+  "logout_everywhere": 31,
+  "image_failed": 32,
+  "image_processed": 33,
+  "order_email_failed": 34,
+  "order_email_sent": 35,
+  "payment_charged": 36,
+  "payment_declined": 37,
+  "payment_failed": 38,
+  "retry_payment": 39
 }

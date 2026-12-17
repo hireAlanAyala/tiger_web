@@ -3,9 +3,20 @@
 //
 // Usage: tigerweb-sidecar <shm-name> <socket-path>
 // Called by the .tigerweb start hook: start = npx tigerweb-sidecar $SHM $SOCK
+//
+// What the process is, the server says in the environment, beside SHM
+// and SOCK, so the start line is the same for both: TIGERWEB_ROLE=requests
+// runs the request sidecar, TIGERWEB_ROLE=worker the worker host
+// (worker_host.ts), which runs one worker's run at a time. The server
+// always sets it (supervisor.zig, `tiger-web dev`), so unset is an
+// error: a start wrapper that dropped the environment would otherwise
+// make every worker process a request process the server refuses, and
+// its runs would wait without a word. The name is the framework's own,
+// not one a developer's wrapper uses for something else.
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
+import { createWorkerHost } from "../worker_host.ts";
 import { generatedLoad } from "../dispatch.ts";
 import { ambientInstall } from "../ambient.ts";
 import { handlersFingerprint } from "../fingerprint.ts";
@@ -15,6 +26,18 @@ const sockPath = process.argv[3];
 
 if (!shmName) {
   console.error("Usage: tigerweb-sidecar <shm-name> <socket-path>");
+  process.exit(1);
+}
+
+const role = process.env.TIGERWEB_ROLE;
+if (role === undefined) {
+  console.error("error: TIGERWEB_ROLE is not set; the server sets it to \"requests\" or " +
+    "\"worker\" when it starts this process. A start hook that clears the environment must " +
+    "pass it on, as it passes on SHM and SOCK.");
+  process.exit(1);
+}
+if (role !== "requests" && role !== "worker") {
+  console.error(`error: TIGERWEB_ROLE is ${JSON.stringify(role)}; it is "requests" or "worker"`);
   process.exit(1);
 }
 
@@ -37,7 +60,8 @@ try {
   // What is wrong with the generated module, if anything, is said by
   // `generatedLoad` in the line it throws.
   const registry = await generatedLoad(genPath);
-  createSidecar(shmName, sockPath, registry, fingerprint);
+  if (role === "worker") createWorkerHost(shmName, sockPath, registry, fingerprint);
+  else createSidecar(shmName, sockPath, registry, fingerprint);
 } catch (e: any) {
   const message = String(e?.message ?? e);
   console.error(message.startsWith("error: ") ? message : `error: failed to load handlers: ${message}`);

@@ -7,9 +7,15 @@ that take input and return output. The framework sends it work via
 CALL/RESULT over a CRC-framed connection. The sidecar doesn't know
 or care what triggered the work.
 
-There is no "worker" as a separate concept. Background work is a
-CALL to a sidecar, same as a request-path handler. The difference
-is dispatch policy (server concern), not the primitive.
+There is no "worker" as a separate primitive. Background work is a
+CALL to a sidecar process, same as a request-path handler; the
+difference is dispatch policy (server concern). Since protocol 16 a
+process says its role in READY, `requests` or `worker`: a worker's run
+goes to a worker process, which runs one run at a time and no request,
+so that the server can stop exactly that run by killing its process
+(`decision-worker-architecture.md`). The operation a worker names, or
+its failure operation, is a CALL to a request process like any other
+(`submitted_prefetch`, then `handle_render`).
 
 ## Architecture
 
@@ -74,17 +80,18 @@ invariants() catches violations. See decision-no-cross-component-state-machine.m
 
 ## More than one sidecar process
 
-With -Dsidecar-count=2, two sidecar processes connect, and both are
-used. Each gives itself an id in READY; a request goes to the ready
-process with the fewest requests, a worker to the one with the fewest
-workers, and its slot names that process: no other runs it
+With -Dsidecar-count=2, two request processes connect, and both are
+used, beside the worker processes (`--workers`). Each gives itself an
+id and its role in READY; a request goes to the ready request process
+with the fewest requests, a worker to an idle worker process, and its
+slot names that process: no other runs it
 (`decision-worker-architecture.md`, "The server owns which worker runs
 where"). When a process ends:
 
 1. Bus connection closes → `sidecar_on_close` fires for its channel.
 2. Requests bound to that channel are given up (the client is told);
-   workers that were running in it are given to a ready process again,
-   up to `worker_runs_max` runs.
+   a run in a worker process that ended ends `no_answer`, and its
+   failure operation is submitted. Nothing is run again.
 3. The next request goes to the process that is left: no failure
    page.
 4. Supervisor reaps the dead process and respawns it; the new process

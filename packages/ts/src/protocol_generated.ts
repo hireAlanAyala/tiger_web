@@ -35,6 +35,17 @@ export const QueryMode = {
   query_all: 1,
 } as const;
 
+export const WorkerEnded = {
+  threw: 1,
+  no_answer: 2,
+  operation_failed: 3,
+} as const;
+
+export const ProcessRole = {
+  requests: 1,
+  worker: 2,
+} as const;
+
 export const SlotState = {
   free: 0,
   call_written: 1,
@@ -48,8 +59,8 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 15;
-export const ready_frame_size = 47;
+export const protocol_version = 16;
+export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const worker_name_max = 64;
 export const worker_args_max = 4096;
@@ -61,6 +72,8 @@ export const declarations_max = 131072;
 export const body_max_default = 4096;
 export const page_max = 130688;
 export const operation_context_size = 72;
+export const worker_processes_max = 16;
+export const worker_failure_body_max = 4208;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {
@@ -116,10 +129,10 @@ export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: numbe
 }
 
 /** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
- *  [handlers_fingerprint: u128 BE][build_digest: u128 BE] */
+ *  [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8] */
 export function buildReadyFrame(
   buf: Uint8Array, registryChecksumValue: number, processId: bigint, handlersFingerprint: bigint,
-  buildDigest: bigint,
+  buildDigest: bigint, role: (typeof ProcessRole)[keyof typeof ProcessRole],
 ): number {
   if (buf.length < ready_frame_size) {
     throw new RangeError(`READY frame requires ${ready_frame_size} bytes`);
@@ -143,6 +156,11 @@ export function buildReadyFrame(
   if (typeof buildDigest !== "bigint" || buildDigest < 0n || buildDigest >= 1n << 128n) {
     throw new RangeError(`READY build digest must be a u128, got ${buildDigest}`);
   }
+  // What the process runs (ProcessRole): the server refuses any other
+  // byte.
+  if (role !== ProcessRole.requests && role !== ProcessRole.worker) {
+    throw new RangeError(`READY role must be a ProcessRole, got ${role}`);
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.ready; pos += 1;
@@ -153,6 +171,7 @@ export function buildReadyFrame(
   dv.setBigUint64(pos, handlersFingerprint & 0xffff_ffff_ffff_ffffn, false); pos += 8;
   dv.setBigUint64(pos, buildDigest >> 64n, false); pos += 8;
   dv.setBigUint64(pos, buildDigest & 0xffff_ffff_ffff_ffffn, false); pos += 8;
+  buf[pos] = role; pos += 1;
   return pos;
 }
 

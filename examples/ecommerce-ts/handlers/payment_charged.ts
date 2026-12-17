@@ -1,0 +1,27 @@
+// The charge went through: named by the charge_payment worker,
+// operation.payment_charged(order_id, { charge_id }). The server runs it
+// once the worker has returned, with no visitor and no user, and
+// renders nothing: a page that shows the order shows it because these
+// writes committed (get_order.ts is live).
+
+import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+
+// [prefetch] .payment_charged
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", msg.id) };
+}
+
+// The order as it is now, after whatever happened while the worker
+// ran. Only an order still waiting for its charge is marked: `charging`,
+// or `unknown` (an earlier attempt that did not answer, whose retry this
+// is). Anything else was decided since, and is left as it is.
+
+// [handle] .payment_charged
+export function handle(ctx: HandleContext, db: WriteDb): string {
+  const order = ctx.prefetched.order;
+  if (!order) return "not_found";
+  if (order.payment_status !== "charging" && order.payment_status !== "unknown") return "ignored";
+  db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",
+    ctx.id, ctx.body.charge_id);
+  return "ok";
+}

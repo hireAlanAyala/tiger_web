@@ -43,7 +43,7 @@ recorded the order but nothing waited on them; they are gone.
 | Sidecar, one trip | before the server runs the predicted queries (`try_dispatch_1rt_slot`, set in `send_combined_for_slot`) | the slot is given back, the connection joins `mutation_waiting` |
 | Sidecar, two trips or rerouted | before the declared queries run (`commit_execute_route_prefetch`) | the slot stays in `.execute_route_prefetch` |
 | Zig handler | before the handler's prefetch (`commit_prefetch`) | the slot is given back, the connection joins `mutation_waiting` |
-| Worker completion | before its CALL goes out (`process_worker_completions`) | left completed, retried |
+| An operation a worker submitted (named or failure) | before its declared queries run (`commit_execute_route_prefetch`), as a request of two trips | the slot stays in `.execute_route_prefetch` |
 | Cron that writes | when its CALL goes out (`cron_try_start`, set in `send_combined_for_slot`) | stays due, nothing taken |
 
 Given back in `pipeline_reset` (written, cancelled, or the connection
@@ -54,18 +54,24 @@ closed), and in `shm_on_rerouted` when the guessed operation is dropped.
 `resume_mutation_waiter`, run after every dispatch that finishes a
 request and on every tick:
 
-1. a worker completion, if one is ready;
+1. an operation for a worker's end, if one is ready (`submitted_start`):
+   it is started, and takes the turn later, before its queries, as
+   above;
 2. a cron that is due (`cron_try_start`; since the crons, 4111954);
 3. the waiting slot that reached the sidecar first;
 4. the head of `mutation_waiting`.
 
 A poll (`poll_sidecar`) tries the same first two, in the same order:
-completions, then a due cron.
+a worker's end, then a due cron.
 
-Completions are first because they are only looked for on a poll, and
-under load the turn passes from waiter to waiter without being seen
-free on a poll. They cannot hold requests up for long: each completes a
-dispatch that an earlier committed request made. A cron comes before
+A worker's end is first because runs are only looked for on a poll,
+and under load the turn passes from waiter to waiter without being
+seen free on a poll. It cannot hold requests up for long: each resolves
+a dispatch that an earlier committed request made. Until 2026-12-17 a
+worker's completion took the turn before its CALL went out; an
+operation submitted for a worker's end now goes the two-trip road, and
+every one of them is a mutation, so its commit always appends the log
+entry that resolves its dispatch. A cron comes before
 the requests for the same reason: one that writes would otherwise wait
 for as long as requests keep coming.
 
@@ -89,13 +95,13 @@ to get that back, and is not done.
 
 ## Tests
 
-`sim_sidecar_concurrency.zig` (the worker completion's in
+`sim_sidecar_concurrency.zig` (a submitted operation's in
 `sim_sidecar_workers.zig`), "mutation turn: ...": the second mutation waits
 without a slot (one trip) or in its slot (two trips); a read does not
 wait; a closing sidecar answers both, on one trip or two, and so does
 the response timeout (the slot waiting is answered whichever slot is
 found first: no slot is woken until every slot on the closing sidecar
-is reset); a worker completion waits, then goes first. Each was run against the server with the corresponding part
+is reset); a worker's submitted operation waits, then goes first. Each was run against the server with the corresponding part
 of the fix removed.
 
 ## How it is held

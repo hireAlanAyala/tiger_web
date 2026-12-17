@@ -336,32 +336,37 @@ const stamp_request_source =
     \\
 ;
 
-/// The worker, and the handler that completes it. The worker reads the
-/// item it was given the id of and returns a new name; its handler
-/// writes what it was told into the item, so that the test can read
-/// back exactly what a completion handler receives: the id, the
-/// worker's result, and whether the worker failed.
+/// The worker and the two operations beside it. The worker reads the
+/// item it was given the id of and names `.item_stamped` with a new
+/// name; that operation writes what it was given into the item, so that
+/// the test can read back exactly what an operation a worker names
+/// receives. When the worker fails, `.stamp_failed` runs instead, given
+/// how it ended and the data it was dispatched with, and writes both.
 ///
 /// Every run of the worker leaves a line in `worker-runs.log`, as a
 /// worker that calls another service leaves its call there: what the
 /// test counts to know how often a worker really ran. In the mode
-/// `slow` the worker waits four seconds after its query.
+/// `slow` the worker waits ten seconds after its query, its signal
+/// unheeded: a run that the test ends before that.
 ///
 /// In the mode `types` the worker runs a query that cannot work, which
 /// has to throw, passes a boolean and a fraction as parameters, and
-/// asks for one query more than a worker has; its handler writes a
-/// fraction and a boolean.
+/// asks for one query more than a worker has; the operation it names
+/// writes a fraction and a boolean.
 const stamp_item_source =
     \\import type {
-    \\  CompletionContext, WriteDb, WorkerContext, ReadDb,
+    \\  HandleContext, WriteDb, WorkerContext, ReadDb, WorkerFailure,
     \\} from "tigerweb-node";
+    \\import { operation } from "tigerweb-node";
     \\import { appendFileSync } from "node:fs";
     \\
     \\// [worker] .stamp_item
+    \\// timeout 30s
+    \\// failed .stamp_failed
     \\export async function stamp_item(ctx: WorkerContext, db: ReadDb) {
-    \\  appendFileSync("worker-runs.log", `${ctx.body.mode || "stamp"}\n`);
-    \\  if (ctx.body.mode === "fail") throw new Error("stamp refused");
-    \\  if (ctx.body.mode === "types") {
+    \\  appendFileSync("worker-runs.log", `${ctx.data.mode || "stamp"}\n`);
+    \\  if (ctx.data.mode === "fail") throw new Error("stamp refused");
+    \\  if (ctx.data.mode === "types") {
     \\    let threw = "no-error";
     \\    try {
     \\      await db.query("SELECT name FROM no_such_table WHERE id = ?1", ctx.id);
@@ -377,46 +382,46 @@ const stamp_item_source =
     \\    } catch {
     \\      last = "limit";
     \\    }
-    \\    return { name: `${threw}:${row.flag}:${row.ratio}:${last}`, types: true };
+    \\    operation.item_stamped(ctx.id, { name: `${threw}:${row.flag}:${row.ratio}:${last}`,
+    \\      types: true });
+    \\    return;
     \\  }
     \\  const item = await db.query("SELECT name FROM items WHERE id = ?1", ctx.id);
-    \\  if (ctx.body.mode === "slow") await new Promise((resolve) => setTimeout(resolve, 4000));
-    \\  return { name: item.name + ctx.body.suffix };
+    \\  if (ctx.data.mode === "slow") await new Promise((resolve) => setTimeout(resolve, 10000));
+    \\  operation.item_stamped(ctx.id, { name: item.name + ctx.data.suffix });
     \\}
     \\
-    \\// [handle] .stamp_item
-    \\export function handle(ctx: CompletionContext, db: WriteDb): string {
-    \\  switch (ctx.outcome) {
-    \\    case "returned": {
-    \\      if (ctx.body.types) {
-    \\        const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
-    \\        const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
-    \\        db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
-    \\        return "ok";
-    \\      }
-    \\      const seen = `${ctx.outcome}:${JSON.stringify(ctx.body)}`;
-    \\      db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `done:${seen}`, ctx.id);
-    \\      return "ok";
-    \\    }
-    \\    case "failed":
-    \\    case "no_answer": {
-    \\      let body = "body-read";
-    \\      try {
-    \\        JSON.stringify(ctx.body);
-    \\      } catch {
-    \\        body = "body-threw";
-    \\      }
-    \\      const name = `failed:${ctx.outcome}:${body}`;
-    \\      db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
-    \\      return "failed";
-    \\    }
+    \\// [prefetch] .item_stamped
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .item_stamped
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  if (ctx.body.types) {
+    \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
+    \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
+    \\    db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
+    \\    return "ok";
     \\  }
+    \\  const seen = `done:${JSON.stringify(ctx.body)}`;
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [prefetch] .stamp_failed
+    \\export function prefetch_failed() { return {}; }
+    \\
+    \\// [handle] .stamp_failed
+    \\export function handle_failed(ctx: HandleContext, db: WriteDb): string {
+    \\  const failure = ctx.body as WorkerFailure<{ mode?: string }>;
+    \\  const name = `failed:${failure.ended}:${failure.data.mode || "stamp"}`;
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
+    \\  return "ok";
     \\}
     \\
 ;
 
 /// A request handler that dispatches a worker with a timeout of its
-/// own (below).
+/// own (below), or, in the mode `stuck`, one that never ends.
 const late_request_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
@@ -427,7 +432,7 @@ const late_request_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id } };
+    \\  return { id, body: { id, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .request_late
@@ -435,7 +440,11 @@ const late_request_source =
     \\
     \\// [handle] .request_late
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
-    \\  worker.stamp_late(ctx.body.id, {});
+    \\  if (ctx.body.mode === "stuck") {
+    \\    worker.stamp_stuck(ctx.body.id, {});
+    \\  } else {
+    \\    worker.stamp_late(ctx.body.id, {});
+    \\  }
     \\  return "ok";
     \\}
     \\
@@ -447,28 +456,46 @@ const late_request_source =
 ;
 
 /// A worker with a timeout of its own, 2 seconds, whose function takes
-/// longer (6 seconds). Its completion handler writes into the item
-/// the outcome it was told, `no_answer`: at its timeout, 2 seconds
-/// after the dispatch, not at the default's 30.
+/// longer (6 seconds) and stops when its signal says the time is up.
+/// The operation that runs when it fails writes into the item how it
+/// ended, `no_answer`: at its timeout, 2 seconds after the dispatch,
+/// not at 6.
+///
+/// Beside it, a worker that heeds no signal and never ends: its process
+/// is killed when the grace after its timeout is up, and started again.
 const stamp_late_source =
-    \\import type { CompletionContext, WriteDb, WorkerContext } from "tigerweb-node";
+    \\import type { HandleContext, WriteDb, WorkerContext, WorkerFailure } from "tigerweb-node";
+    \\import { operation } from "tigerweb-node";
     \\
     \\// [worker] .stamp_late
     \\// timeout 2s
-    \\export async function stamp_late(_ctx: WorkerContext) {
-    \\  await new Promise((resolve) => setTimeout(resolve, 6000));
-    \\  return { name: "in-time" };
+    \\// failed .late_failed
+    \\export async function stamp_late(ctx: WorkerContext) {
+    \\  await new Promise((resolve, reject) => {
+    \\    const timer = setTimeout(resolve, 6000);
+    \\    ctx.signal.addEventListener("abort", () => {
+    \\      clearTimeout(timer);
+    \\      reject(ctx.signal.reason);
+    \\    });
+    \\  });
+    \\  operation.item_stamped(ctx.id, { name: "in-time" });
     \\}
     \\
-    \\// [handle] .stamp_late
-    \\export function handle(ctx: CompletionContext, db: WriteDb): string {
-    \\  switch (ctx.outcome) {
-    \\    case "returned":
-    \\    case "failed":
-    \\    case "no_answer":
-    \\      db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${ctx.outcome}`, ctx.id);
-    \\      return "ok";
-    \\  }
+    \\// [worker] .stamp_stuck
+    \\// timeout 1s
+    \\// failed .late_failed
+    \\export async function stamp_stuck(_ctx: WorkerContext) {
+    \\  await new Promise(() => {});
+    \\}
+    \\
+    \\// [prefetch] .late_failed
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .late_failed
+    \\export function handle(ctx: HandleContext, db: WriteDb): string {
+    \\  const failure = ctx.body as WorkerFailure;
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${failure.ended}`, ctx.id);
+    \\  return "ok";
     \\}
     \\
 ;
@@ -638,8 +665,8 @@ const ping_source =
 /// A cron, every second. Each run reads its time back through its
 /// prefetch (`msg.now`, the one parameter a cron's query may take as it
 /// is), writes an item named by that time and the handle's, and
-/// dispatches the fixture's worker for the item: its completion writes
-/// the item again, with the worker's result. The item's id is the time
+/// dispatches the fixture's worker for the item: the operation it names
+/// writes the item again, with the worker's result. The item's id is the time
 /// in hex, so that the list (ordered by id) is in the order of the runs.
 const tick_items_source =
     \\import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
@@ -725,7 +752,7 @@ test "scaffolded project: its own operations are executed and recorded" {
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const said = "src/stamp_late.ts:4: [worker] .stamp_late timeout `11m` is over the " ++
+        const said = "src/stamp_late.ts:5: [worker] .stamp_late timeout `11m` is over the " ++
             "most a worker may have, 10 minutes.";
         if (std.mem.indexOf(u8, build.stderr, said) == null) {
             std.debug.print("stderr: {s}\n", .{build.stderr});
@@ -772,49 +799,65 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expect(std.mem.indexOf(u8, found.body, " total=1<") != null);
 
     // A handler dispatches a worker. The worker is given the item's id
-    // and the body, reads the item, and returns; its handler is given
-    // the same id and what the worker returned, and writes it.
+    // and the data, reads the item, and names an operation; that one is
+    // given the same id and the data the worker named it with, and
+    // writes it.
     const stamp = "{\"id\":\"" ++ item_id ++ "\"}";
     const stamped = try dev.request(.POST, "/stamp", stamp);
     try stamped.expect_ok();
     try dev.wait_until_body(
         .GET,
         "/",
-        "done:returned:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
     );
 
     // What a worker and a handler pass to SQL arrives as it was given
     // (a fraction, a boolean), and a worker's query that fails throws:
-    // it read as "no rows".
+    // it is not read as "no rows".
     const stamp_types = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"types\"}";
     const typed = try dev.request(.POST, "/stamp", stamp_types);
     try typed.expect_ok();
     try dev.wait_until_body(.GET, "/", "types:2.5:1:query-threw:1:1.5:limit");
 
-    // A worker that throws: its handler is told so, and has no body to
-    // read: reading it throws.
+    // A worker that throws: its failure operation runs, told that it
+    // threw and given the data it was dispatched with. The log says why,
+    // in the worker's own words.
     const stamp_fail = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}";
     const refused = try dev.request(.POST, "/stamp", stamp_fail);
     try refused.expect_ok();
-    try dev.wait_until_body(.GET, "/", "failed:failed:body-threw");
+    try dev.wait_until_body(.GET, "/", "failed:threw:fail");
+    try dev.wait_until_log_count("worker failed: .stamp_item (dispatch op=", 1);
+    try dev.wait_until_log_count("it threw: stamp refused. Its failure operation " ++
+        ".stamp_failed is submitted", 1);
 
     // A worker past its own timeout (2 s; its function takes 6): its
-    // handler is told no answer came when the 2 seconds are up, not 30.
+    // failure operation is told no answer came when the 2 seconds are
+    // up, not 6.
+    //
+    // The 2 s count from when the run is given to a worker process, not
+    // from the POST: a run waits for a ready process first. The process
+    // that ran the failing run exits (a run that threw ends its process)
+    // and `dev` starts another; on a slow machine the first two may not
+    // both be ready yet either. So the clock starts once every process
+    // has said READY: the request process, the two worker processes and
+    // the one started after the failing run.
+    try dev.wait_until_log_count("[shm] READY sent", 1 + 2 + 1);
     const late_start_ms = std.time.milliTimestamp();
     const late = try dev.request(.POST, "/late", "{\"id\":\"" ++ item_id ++ "\"}");
     try late.expect_ok();
     try dev.wait_until_body(.GET, "/", "late:no_answer");
     const late_ms = std.time.milliTimestamp() - late_start_ms;
     if (late_ms < 2_000 or late_ms > 5_000) {
-        std.debug.print("the late worker's handler ran after {d} ms\n", .{late_ms});
+        std.debug.print("the late worker's failure operation ran after {d} ms\n", .{late_ms});
         return error.TestUnexpectedResult;
     }
-    try dev.wait_until_log_count("worker missed its deadline: .stamp_late ran past " ++
-        "its timeout of 2 s", 1);
+    try dev.wait_until_log_count("worker failed: .stamp_late (dispatch op=", 1);
+    try dev.wait_until_log_count("it ran past its timeout, and is stopped. Its failure " ++
+        "operation .late_failed is submitted", 1);
 
     // A handle that throws after it dispatched: the request fails and
     // its dispatch is discarded. The worker is not run (the log, read
-    // below, holds neither the request nor a completion for it).
+    // below, holds neither the request nor an operation it named).
     const stamp_throw = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"throw\"}";
     const thrown = try dev.request(.POST, "/stamp", stamp_throw);
     // A throw reaches the server as the sidecar's failure flag: the
@@ -902,17 +945,21 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expectEqual(@as(u32, 1), created_count);
     try std.testing.expectEqual(@as(u32, 1), archived_count);
 
-    // Three requests dispatched and were answered; each has its entry
-    // and its worker's completion. The fourth and the fifth threw (the
-    // fifth refused the clock): nothing.
-    // (A request's entry holds its dispatch and no write; a completion
-    // holds its handler's one write.)
+    // Three requests dispatched and were answered; each has its entry,
+    // and its worker's run the entry of the operation it ended in: two
+    // named `.item_stamped`, one threw and `.stamp_failed` ran. The
+    // fourth and the fifth threw (the fifth refused the clock): nothing.
+    // (A request's entry holds its dispatch and no write; each submitted
+    // operation's holds its handle's one write.)
     const request_stamp = try registry_value(shell, project, "request_stamp");
-    const stamp_item = try registry_value(shell, project, "stamp_item");
+    const item_stamped = try registry_value(shell, project, "item_stamped");
+    const stamp_failed = try registry_value(shell, project, "stamp_failed");
     const requests = try wal_entries_count(shell, project, request_stamp, 0);
-    const completions = try wal_entries_count(shell, project, stamp_item, 1);
+    const named = try wal_entries_count(shell, project, item_stamped, 1);
+    const failed = try wal_entries_count(shell, project, stamp_failed, 1);
     try std.testing.expectEqual(@as(u32, 3), requests);
-    try std.testing.expectEqual(@as(u32, 3), completions);
+    try std.testing.expectEqual(@as(u32, 2), named);
+    try std.testing.expectEqual(@as(u32, 1), failed);
 
     // Of the two pages, the one sent: its request's write.
     const big_page = try registry_value(shell, project, "big_page");
@@ -1180,7 +1227,7 @@ test "scaffolded project: a recorded call is replayed, compared, and applies not
         "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}",
     );
     try failed.expect_ok();
-    try dev.wait_until_body(.GET, "/", "failed:failed:body-threw");
+    try dev.wait_until_body(.GET, "/", "failed:threw:fail");
     const seen_first = try dev.request(.GET, "/seen", null);
     try std.testing.expect(std.mem.indexOf(u8, seen_first.body, "<p>seen=1</p>") != null);
     const seen_second = try dev.request(.GET, "/seen", null);
@@ -1381,7 +1428,7 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
 
     // A session: one trip, a write; two trips; a dispatch; a handle that
     // throws; a worker that throws, whose run is skipped and whose
-    // completion is replayed; the counter, once.
+    // failure operation is replayed; the counter, once.
     const created = try dev.request(
         .POST,
         "/",
@@ -1405,7 +1452,7 @@ test "scaffolded project: replay --all gives every recorded call again, each alo
         "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"fail\"}",
     );
     try failed.expect_ok();
-    try dev.wait_until_body(.GET, "/", "failed:failed:body-threw");
+    try dev.wait_until_body(.GET, "/", "failed:threw:fail");
     const seen_first = try dev.request(.GET, "/seen", null);
     try std.testing.expect(std.mem.indexOf(u8, seen_first.body, "<p>seen=1</p>") != null);
 
@@ -1829,7 +1876,7 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     try dev.wait_until_serving();
     const serving_ms = std.time.milliTimestamp();
 
-    // Two runs, each with its worker's completion.
+    // Two runs, each with the operation its worker named.
     const completed = "-cron&quot;}";
     const page = for (0..ready_poll_count_max) |_| {
         const list = dev.request(.GET, "/", null) catch null;
@@ -1856,11 +1903,11 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     dev.stop();
 
     // Each run is in the log with its write and its dispatch, and each
-    // completion with its handler's write.
+    // operation its worker named with its handle's write.
     const tick_items = try registry_value(shell, project, "tick_items");
-    const stamp_item = try registry_value(shell, project, "stamp_item");
+    const item_stamped = try registry_value(shell, project, "item_stamped");
     try std.testing.expect(try wal_entries_count(shell, project, tick_items, 1) >= 2);
-    try std.testing.expect(try wal_entries_count(shell, project, stamp_item, 1) >= 2);
+    try std.testing.expect(try wal_entries_count(shell, project, item_stamped, 1) >= 2);
 }
 
 /// Write `refused` at `path` in the project, build, and expect the build
@@ -1973,10 +2020,12 @@ test "scaffolded project: a value of 60,000 bytes is written and read back whole
 }
 
 test "scaffolded project: body_max in .tigerweb sets the body limits" {
-    // A body of 15,000 bytes is over the default limit (4,096): the
-    // server closes the connection unread. With `body_max = 20000` in
-    // .tigerweb it is read, and the handler gets all of it. A value
-    // that is not a number of bytes in the range stops the build.
+    // A body of 15,000 bytes is over the scaffold's limit (8,192, which
+    // its worker needs): the server closes the connection unread. With
+    // `body_max = 20000` in .tigerweb it is read, and the handler gets
+    // all of it. A value that is not a number of bytes in the range
+    // stops the build, and so does the default (4,096) in a project
+    // with a worker.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -1990,6 +2039,9 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
 
     try dir.writeFile(.{ .sub_path = "src/echo_body.ts", .data = echo_body_source });
     const dot_tigerweb = try dir.readFileAlloc(shell.arena.allocator(), ".tigerweb", 4096);
+    // The file as `tiger-web new` wrote it, with no body_max.
+    assert(std.mem.endsWith(u8, dot_tigerweb, scaffold_body_max));
+    const dot_tigerweb_new = dot_tigerweb[0 .. dot_tigerweb.len - scaffold_body_max.len];
 
     const text_len = 15_000 - "{\"text\":\"\"}".len;
     const body = try shell.fmt("{{\"text\":\"{s}\"}}", .{"e" ** text_len});
@@ -2002,7 +2054,7 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
     for ([_][]const u8{ "banana", "70000", "1023" }) |value| {
         try dir.writeFile(.{
             .sub_path = ".tigerweb",
-            .data = try shell.fmt("{s}body_max = {s}\n", .{ dot_tigerweb, value }),
+            .data = try shell.fmt("{s}body_max = {s}\n", .{ dot_tigerweb_new, value }),
         });
         try shell.pushd(project);
         defer shell.popd();
@@ -2020,7 +2072,7 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
     {
         try dir.writeFile(.{
             .sub_path = ".tigerweb",
-            .data = try shell.fmt("{s}body_mx = 20000\n", .{dot_tigerweb}),
+            .data = try shell.fmt("{s}body_mx = 20000\n", .{dot_tigerweb_new}),
         });
         try shell.pushd(project);
         defer shell.popd();
@@ -2028,7 +2080,7 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const line = std.mem.count(u8, dot_tigerweb, "\n") + 1;
+        const line = std.mem.count(u8, dot_tigerweb_new, "\n") + 1;
         const said = try shell.fmt(
             ".tigerweb:{d}: unknown key `body_mx`; did you mean `body_max`? " ++
                 "The keys are: build, start, db, body_max",
@@ -2040,7 +2092,27 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         }
     }
 
-    // The default: the connection is closed, nothing answered.
+    // The default is less than a worker's failure operation is given:
+    // the build stops, saying what to set.
+    {
+        try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb_new });
+        try shell.pushd(project);
+        defer shell.popd();
+
+        const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try std.testing.expect(build.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
+        const said = "body_max (4096) is less than 4208, the most a worker's failure " ++
+            "operation is given";
+        for ([_][]const u8{ said, "set `body_max = 8192` in .tigerweb" }) |expected| {
+            if (std.mem.indexOf(u8, build.stderr, expected) == null) {
+                std.debug.print("stderr: {s}\n", .{build.stderr});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+
+    // The scaffold's 8,192: the connection is closed, nothing answered.
     try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb });
     {
         var dev = try ProjectServer.start(shell, project);
@@ -2063,7 +2135,7 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
     // `body_max = 20000`: read, and the handler sees the whole body.
     try dir.writeFile(.{
         .sub_path = ".tigerweb",
-        .data = try shell.fmt("{s}body_max = 20000\n", .{dot_tigerweb}),
+        .data = try shell.fmt("{s}body_max = 20000\n", .{dot_tigerweb_new}),
     });
     {
         var dev = try ProjectServer.start(shell, project);
@@ -2139,8 +2211,10 @@ fn prefetch_request(allocator: std.mem.Allocator, port: u16, path: []const u8) !
 test "example shop: workers charge an order, send its email and make a product's thumbnail" {
     // The example's handlers (examples/ecommerce-ts) as a user's
     // project: the three workers it has, each from the request that
-    // dispatches it to the row its completion handler writes, through
-    // the real server and the real sidecar.
+    // dispatches it to the row the operation it names writes, through
+    // the real server, the real sidecar and its worker processes. And a
+    // declined charge, tried again by the order's owner: a new request,
+    // and a new dispatch.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -2165,8 +2239,9 @@ test "example shop: workers charge an order, send its email and make a product's
     const cookie = created.set_cookie orelse return error.TestUnexpectedResult;
 
     // create_order dispatches charge_payment. The worker reads the
-    // order, "charges" it, and its handler marks the order paid with
-    // the charge's id (which the worker made from the order's).
+    // order, "charges" it, and names payment_charged, which marks the
+    // order paid with the charge's id (made from the attempt's key, the
+    // order's id).
     const order = "{\"id\":\"" ++ order_id ++
         "\",\"items\":[{\"product_id\":\"" ++ product_id ++ "\",\"quantity\":2}]}";
     const ordered = try dev.request_with_cookie(.POST, "/orders", order, cookie);
@@ -2238,16 +2313,62 @@ test "example shop: workers charge an order, send its email and make a product's
         "https://cdn.example.com/" ++ product_id ++ "/thumb.jpg",
     );
 
+    // An order over the stand-in card's limit (100,000 cents): the
+    // worker names payment_declined, and the page offers to try again.
+    const pricey_id = "000000000000000000000000000000a2";
+    const declined_id = "000000000000000000000000000000b3";
+    const pricey = "{\"id\":\"" ++ pricey_id ++
+        "\",\"name\":\"Gadget\",\"price_cents\":60000,\"inventory\":5}";
+    const pricey_created = try dev.request_with_cookie(.POST, "/products", pricey, cookie);
+    try pricey_created.response.expect_ok();
+    const declined_order = "{\"id\":\"" ++ declined_id ++
+        "\",\"items\":[{\"product_id\":\"" ++ pricey_id ++ "\",\"quantity\":2}]}";
+    const declined = try dev.request_with_cookie(.POST, "/orders", declined_order, cookie);
+    try declined.response.expect_ok();
+    const declined_path = "/orders/" ++ declined_id;
+    try dev.wait_until_body_as(.GET, declined_path, cookie, "payment: declined");
+    try dev.wait_until_body_as(.GET, declined_path, cookie, "Try the payment again");
+
+    // The owner tries again: its handle sets the payment charging and
+    // dispatches the worker anew, under a new key. Declined again: the
+    // card's limit did not change. (The page read after the retry's
+    // answer shows `charging` until the second decline commits.)
+    const retried = try dev.request_with_cookie(
+        .POST,
+        declined_path ++ "/retry_payment",
+        null,
+        cookie,
+    );
+    try retried.response.expect_ok();
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        retried.response.body,
+        "Trying the payment again",
+    ) != null);
+    try dev.wait_until_body_as(.GET, declined_path, cookie, "payment: declined");
+
     dev.stop();
 
-    // Each worker's completion is in the log once, with its one write.
-    inline for (.{ "charge_payment", "send_order_email", "process_image" }) |worker| {
-        const operation = try registry_value(shell, project, worker);
+    // The operation each worker named is in the log once, with its one
+    // write; the declined order's twice, once for each attempt; the
+    // retry once, with its two (the new key, and `charging`).
+    inline for (.{ "payment_charged", "order_email_sent", "image_processed" }) |named| {
+        const operation = try registry_value(shell, project, named);
         try std.testing.expectEqual(
             @as(u32, 1),
             try wal_entries_count(shell, project, operation, 1),
         );
     }
+    const payment_declined = try registry_value(shell, project, "payment_declined");
+    const retry_payment = try registry_value(shell, project, "retry_payment");
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        try wal_entries_count(shell, project, payment_declined, 1),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        try wal_entries_count(shell, project, retry_payment, 2),
+    );
 }
 
 test "example shop: an order is checked before it is placed" {
@@ -2513,8 +2634,8 @@ test "example shop: signed in on two browsers, one signs out the other and stays
 test "example shop: an open order page is sent again when its order is written" {
     // The example's live page (examples/ecommerce-ts/handlers/get_order.ts)
     // through the real server and the real sidecar, opened over a socket
-    // as Datastar opens it: a write by a worker's completion and by a
-    // request is sent on the open stream; a write to a table the page
+    // as Datastar opens it: a write by the operation a worker names and
+    // by a request is sent on the open stream; a write to a table the page
     // did not read sends nothing; a visitor's places are bounded, and a
     // place is given back when its client goes.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -2558,10 +2679,10 @@ test "example shop: an open order page is sent again when its order is written" 
     try std.testing.expect(std.mem.indexOf(u8, first, "<p id=\"reconnecting\" hidden>") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "<p id=\"stale\" hidden>") != null);
 
-    // A worker's completion: the order is placed (one write to the
-    // table the page read) and charged afterwards (charge_payment's
-    // handler, another). Events come until the page shows the charge;
-    // the two writes may come as one event.
+    // A worker's operation: the order is placed (one write to the
+    // table the page read) and charged afterwards (payment_charged,
+    // which charge_payment names, another). Events come until the page
+    // shows the charge; the two writes may come as one event.
     // Placed by the stream's own browser: an order is shown only to
     // whoever placed it (get_order.ts).
     const ordered = try dev.request_with_cookie(
@@ -3036,14 +3157,16 @@ test "scaffolded project: dev reloads an edited handler and rebuilds for a new o
     try std.testing.expect(std.mem.indexOf(u8, log_text, "[server]  exited") == null);
 }
 
-test "scaffolded project: a sidecar restart reruns a running worker, not a finished one" {
-    // The server owns what a worker's state is; a sidecar process only
-    // runs what it is given. So when the process is replaced (here by
-    // `dev`, after a handler was edited):
-    //   - a worker that finished is not run again. Its effect outside
-    //     the database would happen twice, for nothing;
-    //   - a worker that was running is run again by the new process,
-    //     by the server's decision, and completes.
+test "scaffolded project: a sidecar restart fails a running worker and reruns none" {
+    // A worker's run may reach outside the database (a charge, an
+    // email), so the server never runs one again by itself: whether it
+    // got that far is not known. When `dev` replaces the processes that
+    // run handlers (here, after a handler was edited):
+    //   - a worker that finished is not run again: its effect outside
+    //     the database would happen twice;
+    //   - a worker that was running ends `no_answer`, its process gone,
+    //     and its failure operation runs. It is not run again either:
+    //     running it again is a person's decision, a new dispatch.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -3073,18 +3196,14 @@ test "scaffolded project: a sidecar restart reruns a running worker, not a finis
     try dev.wait_until_body(.GET, "/", "-stamped&quot;}");
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
 
-    // A second is started and is still running when the sidecar is
-    // replaced. It stamps the name the first one left, which is JSON
-    // by now: its own stamp follows that JSON's closing brace.
-    const slow_done = "}-stamped&quot;}";
+    // A second is started and is still running (it waits ten seconds)
+    // when the processes are replaced.
     const slow = "{\"id\":\"" ++ item_id ++ "\",\"mode\":\"slow\"}";
     const slow_response = try dev.request(.POST, "/stamp", slow);
     try slow_response.expect_ok();
     try worker_runs_wait(shell, dir, "slow", 1);
 
-    // A third runs beside it and finishes, without a query: its slot
-    // is left holding its CALL, whole, as the process that takes over
-    // finds it.
+    // A third runs beside it and fails: it finished too.
     const other_id = "00000000000000000000000000000b0b";
     const other = try dev.request(
         .POST,
@@ -3095,26 +3214,115 @@ test "scaffolded project: a sidecar restart reruns a running worker, not a finis
     const failing = "{\"id\":\"" ++ other_id ++ "\",\"mode\":\"fail\"}";
     const failing_response = try dev.request(.POST, "/stamp", failing);
     try failing_response.expect_ok();
-    try dev.wait_until_body(.GET, "/", "failed:");
+    try dev.wait_until_body(.GET, "/", "failed:threw:fail");
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
 
+    // The slow one's process ends under it: no answer, and its failure
+    // operation says so.
+    const slow_failed = "failed:no_answer:slow";
     try handler_edit(shell, dir, "src/list_items.ts", "No items yet", "Nothing here yet");
     try dev.wait_until_log_count("[shm] polling started", 2);
-    try dev.wait_until_body(.GET, "/", slow_done);
+    try dev.wait_until_log_count("sidecar and worker processes restarted", 1);
+    try dev.wait_until_body(.GET, "/", slow_failed);
 
-    // The finished ones ran once; the interrupted one, twice.
-    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
-    try std.testing.expectEqual(@as(u32, 2), try worker_runs_count(shell, dir, "slow"));
-    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
-
-    // And a restart with nothing running reruns nothing.
-    try handler_edit(shell, dir, "src/list_items.ts", "Nothing here yet", "Empty");
-    try dev.wait_until_log_count("[shm] polling started", 3);
-    try dev.wait_until_body(.GET, "/", slow_done);
+    // Each ran once, the one cut off too, and none runs again after it.
     std.time.sleep(sidecar_settle_ms * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
-    try std.testing.expectEqual(@as(u32, 2), try worker_runs_count(shell, dir, "slow"));
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "slow"));
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
+
+    // And a restart with nothing running ends nothing and runs nothing.
+    try handler_edit(shell, dir, "src/list_items.ts", "Nothing here yet", "Empty");
+    try dev.wait_until_log_count("[shm] polling started", 3);
+    try dev.wait_until_log_count("sidecar and worker processes restarted", 2);
+    try dev.wait_until_body(.GET, "/", slow_failed);
+    std.time.sleep(sidecar_settle_ms * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "slow"));
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "fail"));
+    // The log says why, once. (Were the server restarted too, it would
+    // find the run unfinished in its log at start, and say that.)
+    const log_text = try dev.log_read();
+    const process_ended = "its process ended while it ran. Its failure operation " ++
+        ".stamp_failed is submitted";
+    const ended = std.mem.count(u8, log_text, process_ended);
+    const unfinished = std.mem.count(u8, log_text, "unfinished in the log at start");
+    try std.testing.expectEqual(@as(usize, 1), ended + unfinished);
+}
+
+test "scaffolded project: dev restarts a worker process the server killed at a timeout" {
+    // A worker that heeds no signal and never ends. At its timeout (1 s)
+    // the server ends its run `no_answer` and its failure operation runs;
+    // 5 s on, its process has not stopped, and the server has it killed.
+    // `dev` starts the process again: a later worker still runs. Both of
+    // dev's two worker processes are taken this way, so the later one
+    // runs in a process started again.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    const stuck_ids = [_][]const u8{
+        "000000000000000000000000000005c1",
+        "000000000000000000000000000005c2",
+    };
+    for (stuck_ids) |id| {
+        const stuck_created = try dev.request(
+            .POST,
+            "/",
+            try shell.fmt("{{\"id\":\"{s}\",\"name\":\"stuck\"}}", .{id}),
+        );
+        try stuck_created.expect_ok();
+        const stuck = try dev.request(
+            .POST,
+            "/late",
+            try shell.fmt("{{\"id\":\"{s}\",\"mode\":\"stuck\"}}", .{id}),
+        );
+        try stuck.expect_ok();
+    }
+
+    // Each run's failure operation, at its timeout.
+    for (0..ready_poll_count_max) |_| {
+        const list = try dev.request(.GET, "/", null);
+        if (std.mem.count(u8, list.body, "late:no_answer") >= stuck_ids.len) break;
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else {
+        dev.log_print();
+        return error.FailureOperationNeverRan;
+    }
+    try dev.wait_until_log_count("worker failed: .stamp_stuck (dispatch op=", stuck_ids.len);
+
+    // Each process, killed after the grace, and started again by dev.
+    try dev.wait_until_log_count("of its run's deadline: it is killed", stuck_ids.len);
+    try dev.wait_until_log_count("worker process 0 exited (code ", 1);
+    try dev.wait_until_log_count("worker process 1 exited (code ", 1);
+
+    // A later worker runs, in a process started again.
+    const created = try dev.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
+    );
+    try created.expect_ok();
+    const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
+    try stamped.expect_ok();
+    try dev.wait_until_body(
+        .GET,
+        "/",
+        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+    );
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
 }
 
 /// Replace `before` by `after` in a handler file of the project.
@@ -3204,7 +3412,7 @@ test "scaffolded project: the CLI passes the server's commands on to the built s
     try std.testing.expect(unknown.term.Exited != 0);
 }
 
-test "scaffolded project: the built server runs its sidecar, and restarts it" {
+test "scaffolded project: the built server runs and restarts its sidecar and its worker processes" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -3237,6 +3445,10 @@ test "scaffolded project: the built server runs its sidecar, and restarts it" {
 
     try server.wait_until_body(.GET, "/", "No items yet");
 
+    // The project has a worker: beside its sidecar, the server runs its
+    // worker processes, four unless told otherwise.
+    const workers_first = try worker_pids_wait(&server, null);
+
     // The sidecar dies. The server starts another, which attaches to
     // the same shared memory and serves.
     const sidecar_first = (try server.sidecar_pid()).?;
@@ -3249,22 +3461,56 @@ test "scaffolded project: the built server runs its sidecar, and restarts it" {
     } else return error.SidecarNeverRestarted;
     try server.wait_until_body(.GET, "/", "No items yet");
 
-    // The server dies. Its sidecar notices and exits: nothing is left
-    // running.
+    // A worker process dies. The server starts another in its place;
+    // the others go on.
+    try std.posix.kill(-workers_first[0], std.posix.SIG.KILL);
+    const workers_second = try worker_pids_wait(&server, workers_first[0]);
+    for (workers_first[1..]) |pid| {
+        const kept = std.mem.indexOfScalar(std.posix.pid_t, workers_second, pid);
+        try std.testing.expect(kept != null);
+    }
+
+    // A worker still runs, and the operation it names commits.
+    const created = try server.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
+    );
+    try created.expect_ok();
+    const stamped = try server.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
+    try stamped.expect_ok();
+    try server.wait_until_body(
+        .GET,
+        "/",
+        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+    );
+
+    // The server dies. Its sidecar and its worker processes notice and
+    // exit: nothing is left running.
     server.stop();
-    for (0..ready_poll_count_max) |_| {
-        std.posix.kill(sidecar_second, 0) catch |err| switch (err) {
-            error.ProcessNotFound => break,
-            else => return err,
-        };
-        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
-    } else return error.SidecarOutlivedServer;
+    const sidecars = [_]std.posix.pid_t{sidecar_second};
+    for ([_][]const std.posix.pid_t{ &sidecars, workers_second }) |pids| {
+        for (pids) |pid| {
+            for (0..ready_poll_count_max) |_| {
+                std.posix.kill(pid, 0) catch |err| switch (err) {
+                    error.ProcessNotFound => break,
+                    else => return err,
+                };
+                std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+            } else return error.SidecarOutlivedServer;
+        }
+    }
 
     // A second server on the same port takes over the first one's
-    // shared memory instead of adding its own to it.
+    // shared memory instead of adding its own to it, and serves the
+    // database the first one left: the item, stamped.
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
     server = try ProjectServer.start_built(shell, project, socket_path, port);
-    try server.wait_until_body(.GET, "/", "No items yet");
+    try server.wait_until_body(
+        .GET,
+        "/",
+        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+    );
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count_all());
 
@@ -3376,6 +3622,44 @@ test "scaffolded project: dev kills a sidecar stuck in a handler and starts anot
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
 }
 
+/// How many worker processes a supervised server starts when it is
+/// given no `--workers` (`constants.worker_processes_default`).
+const built_worker_processes = 4;
+
+/// Until the built server runs all its worker processes, none of them
+/// `gone` (one killed, whose place another takes). Returns their pids.
+fn worker_pids_wait(
+    server: *const ProjectServer,
+    gone: ?std.posix.pid_t,
+) ![]const std.posix.pid_t {
+    for (0..ready_poll_count_max) |_| {
+        const pids = try server.children_of_role("worker");
+        const replaced = if (gone) |pid|
+            std.mem.indexOfScalar(std.posix.pid_t, pids, pid) == null
+        else
+            true;
+        if (pids.len == built_worker_processes and replaced) return pids;
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    }
+    server.log_print();
+    return error.WorkerProcessesNeverRan;
+}
+
+/// Whether process `pid` was started with `TIGERWEB_ROLE=<role>` in its
+/// environment. False for one that ended (or ends while it is read).
+fn process_role_is(shell: *Shell, pid: std.posix.pid_t, role: []const u8) !bool {
+    assert(role.len > 0);
+    const path = try shell.fmt("/proc/{d}/environ", .{pid});
+    const environ = std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, 1 << 20) catch
+        return false;
+    const wanted = try shell.fmt("TIGERWEB_ROLE={s}", .{role});
+    var variables = std.mem.splitScalar(u8, environ, 0);
+    while (variables.next()) |variable| {
+        if (std.mem.eql(u8, variable, wanted)) return true;
+    }
+    return false;
+}
+
 /// The regions of shared memory of the server on `port`: one for
 /// requests, one for workers.
 fn shared_memory_count(shell: *Shell, port: u16) !u32 {
@@ -3442,6 +3726,7 @@ pub fn project_scaffold(shell: *Shell) ![]const u8 {
     try dir.writeFile(.{ .sub_path = "src/read_long.ts", .data = read_long_source });
     try dir.writeFile(.{ .sub_path = "src/clock_item.ts", .data = clock_item_source });
     try dir.writeFile(.{ .sub_path = "src/clock_back.ts", .data = clock_back_source });
+    try body_max_append(shell, dir);
 
     try shell.pushd(project);
     defer shell.popd();
@@ -3456,6 +3741,20 @@ pub fn project_scaffold(shell: *Shell) ![]const u8 {
     // hashes check it either way.
     try shell.exec("npm ci --prefer-offline --no-audit --no-fund", .{});
     return project;
+}
+
+/// What the scaffold adds to `.tigerweb`: its worker's failure operation
+/// is given more than the default body_max (4,096) holds.
+const scaffold_body_max = "body_max = 8192\n";
+
+fn body_max_append(shell: *Shell, dir: std.fs.Dir) !void {
+    const dot_tigerweb = try dir.readFileAlloc(shell.arena.allocator(), ".tigerweb", 4096);
+    assert(std.mem.indexOf(u8, dot_tigerweb, "\nbody_max") == null);
+    assert(std.mem.endsWith(u8, dot_tigerweb, "\n"));
+    try dir.writeFile(.{
+        .sub_path = ".tigerweb",
+        .data = try shell.fmt("{s}{s}", .{ dot_tigerweb, scaffold_body_max }),
+    });
 }
 
 /// A scaffolded project whose handlers and schema are the example
@@ -3691,21 +3990,42 @@ pub const ProjectServer = struct {
         return server;
     }
 
-    /// The process the server runs as its sidecar: its one child.
-    /// Null between two sidecars.
+    /// The process the server runs as its sidecar that answers
+    /// requests: its one child started with `TIGERWEB_ROLE=requests`. Null
+    /// between two sidecars.
     fn sidecar_pid(server: *const ProjectServer) !?std.posix.pid_t {
-        const pid = server.child.?.id;
-        const path = try server.shell.fmt("/proc/{d}/task/{d}/children", .{ pid, pid });
-        const text = try std.fs.cwd().readFileAlloc(server.shell.arena.allocator(), path, 256);
-        var pids = std.mem.tokenizeScalar(u8, text, ' ');
-        const first = pids.next() orelse return null;
-        assert(pids.next() == null);
-        return try std.fmt.parseInt(std.posix.pid_t, first, 10);
+        const pids = try server.children_of_role("requests");
+        if (pids.len == 0) return null;
+        assert(pids.len == 1);
+        return pids[0];
     }
 
-    /// The processes of the sidecar now running: those whose command
-    /// line names `tigerweb-sidecar` and that run in the project's
-    /// directory (the `sh` of the start hook, `npx`, `node`).
+    /// The server's children started with `TIGERWEB_ROLE=<role>`: its sidecar
+    /// (`requests`) or its worker processes (`worker`). A child forked
+    /// and not yet started, or one that ends while it is read, is not
+    /// among them.
+    fn children_of_role(
+        server: *const ProjectServer,
+        role: []const u8,
+    ) ![]const std.posix.pid_t {
+        const arena = server.shell.arena.allocator();
+        const pid = server.child.?.id;
+        const path = try server.shell.fmt("/proc/{d}/task/{d}/children", .{ pid, pid });
+        const text = try std.fs.cwd().readFileAlloc(arena, path, 4096);
+        var children = std.ArrayList(std.posix.pid_t).init(arena);
+        var pids = std.mem.tokenizeScalar(u8, text, ' ');
+        while (pids.next()) |child_text| {
+            const child = try std.fmt.parseInt(std.posix.pid_t, child_text, 10);
+            if (try process_role_is(server.shell, child, role)) try children.append(child);
+        }
+        return children.items;
+    }
+
+    /// The processes of the sidecar that answers requests, now running:
+    /// those whose command line names `tigerweb-sidecar`, that run in the
+    /// project's directory (the `sh` of the start hook, `npx`, `node`),
+    /// and that `dev` started with `TIGERWEB_ROLE=requests` (not its worker
+    /// processes, started the same way with `TIGERWEB_ROLE=worker`).
     fn sidecar_processes(dev: *const ProjectServer) ![]const std.posix.pid_t {
         const arena = dev.shell.arena.allocator();
         var pids = std.ArrayList(std.posix.pid_t).init(arena);
@@ -3724,6 +4044,11 @@ pub const ProjectServer = struct {
             const cwd_path = try dev.shell.fmt("/proc/{d}/cwd", .{pid});
             const cwd = std.fs.readLinkAbsolute(cwd_path, &cwd_buffer) catch continue;
             if (!std.mem.eql(u8, cwd, dev.project)) continue;
+            // `dev` exports TIGERWEB_ROLE in the start hook's `sh -c` line: the
+            // `sh` has it in its command line, what it starts in its
+            // environment.
+            const role_in_cmdline = std.mem.indexOf(u8, cmdline, "TIGERWEB_ROLE=requests;") != null;
+            if (!role_in_cmdline and !try process_role_is(dev.shell, pid, "requests")) continue;
             try pids.append(pid);
         }
         return pids.items;

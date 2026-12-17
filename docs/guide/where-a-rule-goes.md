@@ -35,7 +35,7 @@ CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '
 ```
 
 The database then checks it on every write, whoever makes it: every
-handler, a worker's completion, a cron, you in the `sqlite3` tool. A
+handler, the operation a worker names, a cron, you in the `sqlite3` tool. A
 `CHECK` can say anything about the row being written: a range, a list of
 allowed values (`status IN ('pending', 'confirmed', 'failed',
 'cancelled')`), or how two of its columns agree (`line_total_cents =
@@ -80,8 +80,10 @@ your users' data, and are in the record only with `--failures-inputs`
 it answers as it did: the refusal came after your handler, in the
 database. See [When something fails](failures.md).
 
-The server goes on serving. A worker's completion whose write is
-refused is not delivered again: its dispatch ends there, recorded. A
+The server goes on serving. When the operation a worker named has a
+write refused, the worker's failure operation runs, with `ended:
+"operation_failed"`; when the failure operation's write is refused,
+the dispatch ends there, recorded ([workers](workers.md)). A
 cron's run that is refused counts as a failed run and waits longer
 before the next ([crons](cron.md)).
 

@@ -752,8 +752,8 @@ test "body limits: a two-trip route body of body_max is served, one more is refu
 }
 
 test "2-RT: a route result that names a worker's operation is a violation" {
-    // Taken, it would run the worker's completion handler for a
-    // request, with no worker behind it.
+    // A worker's operation names a run's function, not a handler a
+    // request may take.
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();

@@ -6,7 +6,7 @@
 //
 // Every phase is given `now`, the operation's time: `req.now` in route,
 // `msg.now` in prefetch, `ctx.now` in handle and render, and in the
-// handle that completes a worker. Use it, not `Date.now()`: see `Now`.
+// phases of an operation a worker submits. Use it, not `Date.now()`: see `Now`.
 // They are given `random` beside it, the operation's randomness: use it,
 // not `Math.random()` or `crypto`: see `Random`.
 
@@ -16,8 +16,8 @@
  *  starts, and every phase of it is given the same value: route,
  *  prefetch, handle and render agree, over one round trip or two,
  *  however long the operation waits. Its log entry is stamped with it.
- *  A worker's completion is an operation of its own and has its own
- *  `now`, not its dispatch's.
+ *  An operation a worker submits is an operation of its own and has its
+ *  own `now`, not its dispatch's.
  *
  *  It is the wall clock, as it is: not an ordering. Two operations may
  *  have the same `now`, and if the machine's clock is set back, a later
@@ -81,8 +81,8 @@ export interface Random {
 // its 30 days end. A revoke is a write: from a handle of a read it
 // fails the request.
 //
-// A cron's run and a worker's completion have no browser: both are
-// null there. They may revoke a user; signing in or out from them
+// A cron's run and an operation a worker submits have no browser: both
+// are null there. They may revoke a user; signing in or out from them
 // fails the operation.
 //
 // A prefetch may pass `msg.visitor` or `msg.user` to a query as it is,
@@ -159,7 +159,8 @@ export interface HandleContext<P = any> {
   id: string;
   /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
-  /** The browser's id (see "Who is asking" above); null for a cron's run. */
+  /** The browser's id (see "Who is asking" above); null for a cron's run
+   *  and for an operation a worker submits. */
   visitor: string | null;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
@@ -171,97 +172,100 @@ export interface HandleContext<P = any> {
 
 // --- Workers ---
 //
-//   import { worker } from "tigerweb-node";
+//   import { operation, worker } from "tigerweb-node";
 //
 //   // [handle] .create_order
 //   export function handle(ctx: HandleContext, db: WriteDb): string {
 //     db.execute("INSERT INTO orders ...", ctx.id);
-//     worker.charge_payment(ctx.id, { amount: 500 });
+//     worker.charge_payment(ctx.id, { amount: 500, key: ctx.id });
 //     return "ok";
 //   }
 //
 //   // [worker] .charge_payment — runs afterwards; may await, may call out
+//   // timeout 30s
+//   // failed .payment_failed
 //   export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
-//     return { charge_id: "..." };
+//     const charge = await provider.charge(ctx.data.amount, { signal: ctx.signal });
+//     operation.payment_charged(ctx.id, { charge_id: charge.id });
 //   }
 //
-//   // [handle] .charge_payment — runs when the worker has ended
-//   export function handle(ctx: CompletionContext, db: WriteDb): string {
-//     switch (ctx.outcome) {
-//       case "returned":
-//         db.execute("UPDATE orders SET charge_id = ?1 WHERE id = ?2", ctx.body.charge_id, ctx.id);
-//         return "ok";
-//       case "failed":
-//       case "no_answer":
-//         ...; return "failed";
-//     }
-//   }
-//
-// A worker's operation is these two, and no `render`: its completion
-// answers no browser (the build refuses a `[render]`, and the sidecar a
-// module that exports one). A page that shows what the worker did
-// updates because the completion's writes committed.
+// A worker is one function. What it did is the one operation it names,
+// `operation.<name>(id, data)`, which the server then runs: its
+// `[prefetch]` and its `[handle]`, as any operation's, and no `render`
+// (nobody asked for a page). A worker that names none has done what
+// it was for, and nothing runs. One that throws, does not answer
+// within its timeout, or whose named operation does not commit has its
+// `// failed` operation run instead, given a `WorkerFailure`.
 
 /** The type of `worker` (worker.ts): `worker.<name>(id, body)` asks for
  *  the worker `<name>` to run after the calling handle's writes are
  *  committed. It records the request and returns nothing: the worker
- *  runs later, and the `[handle]` of the same name is given its
- *  result. `id` is the 32 hex characters of the entity the work is
- *  about. At most 4 calls per handle, and 4080 bytes of body as JSON;
- *  past either the call throws. Only a `[handle]` can call it. */
+ *  runs later, in a process of its own. `id` is the 32 hex characters
+ *  of the entity the work is about. At most 4 calls per handle, and
+ *  4080 bytes of body as JSON; past either the call throws. Only a
+ *  `[handle]` can call it. */
 export type Workers = {
   readonly [name: string]: (id: string, body?: Record<string, unknown>) => void;
 };
 
-/** What a `[worker]` function is given: the id and body of the
- *  `worker.<name>(id, body)` call that asked for it. No `now` and no
- *  `random`: a worker runs outside any operation, and may read the real
- *  clock and use the platform's randomness. */
-export interface WorkerContext<B = Record<string, any>> {
+/** The type of `operation` (operation.ts): `operation.<name>(id, data)`
+ *  names the operation the server runs for this worker's run, once the
+ *  worker has returned. It records the call and returns nothing. Only a
+ *  `[worker]` function calls it, once per run, and only an operation
+ *  its own body names (the build reads the names there); `id` is 32 hex
+ *  characters, `data` an object of at most 4096 bytes as JSON. Past any
+ *  of these the call throws, and the run fails even if the throw is
+ *  caught. */
+export type Operations = {
+  readonly [name: string]: (id: string, data?: Record<string, unknown>) => void;
+};
+
+/** What a `[worker]` function is given: the id and the data of the
+ *  `worker.<name>(id, body)` call that asked for it, and the signal of
+ *  its run. No `now` and no `random`: a worker runs outside any
+ *  operation, and may read the real clock and use the platform's
+ *  randomness. */
+export interface WorkerContext<D = Record<string, any>> {
   id: string;
-  body: B;
+  data: D;
+  /** Aborted when the run has passed its `// timeout`: the server has
+   *  ended the run as `"no_answer"` and is running its failure
+   *  operation. Pass it to what the worker waits on (`fetch`, a
+   *  provider's client) so the work stops too. A worker that goes on
+   *  regardless is stopped: its process is killed. */
+  signal: AbortSignal;
+}
+
+/** How a worker's run ended without its operation committing, as its
+ *  failure operation is told: `"threw"`, the worker threw (or broke
+ *  a rule of `operation`, or returned a value); `"no_answer"`, it did not
+ *  answer within its timeout, or its process ended, or the server
+ *  stopped before it ran; `"operation_failed"`, it returned and named an
+ *  operation, and that operation did not commit. None of them says that
+ *  nothing happened outside: the work may have been done. */
+export type WorkerEnded = "threw" | "no_answer" | "operation_failed";
+
+/** The body a worker's failure operation (`// failed .name`) is given,
+ *  as `ctx.body` and `msg.body`. */
+export interface WorkerFailure<D = Record<string, any>> {
+  /** The worker's name. Several workers may share one failure operation. */
+  worker: string;
+  ended: WorkerEnded;
+  /** The data the worker was dispatched with. */
+  data: D;
 }
 
 /** Read-only database of a `[worker]` function. A query that fails
- *  (SQL that does not compile, a write) rejects. */
+ *  (SQL that does not compile, a write) rejects, and so does every query
+ *  after the run's signal is aborted. Each read is its own: two reads
+ *  are not one snapshot. */
 export interface ReadDb {
-  /** The first row, or null. */
+  /** The one row, or null. A second row fails the read: `query` is for
+   *  a query that finds at most one (`queryAll` for more), as in a
+   *  prefetch. */
   query(sql: string, ...params: unknown[]): Promise<any | null>;
   /** Every row. */
   queryAll(sql: string, ...params: unknown[]): Promise<any[]>;
-}
-
-/** The context of the `[handle]` that completes a worker. There is no
- *  render after it, and no `RenderContext` for a completion: its status
- *  and writes are all it answers. */
-export interface CompletionContext<R = Record<string, any>> {
-  operation: string;
-  /** The id the worker was dispatched with. */
-  id: string;
-  /** This completion's time, in milliseconds since the Unix epoch
-   *  (`Now`): its own, taken when the worker had ended, not the time of
-   *  the operation that dispatched the worker. */
-  now: Now;
-  /** A completion has no browser: null (see "Who is asking" above). */
-  visitor: null;
-  user: null;
-  /** This completion's randomness (`Random`): its own, not its
-   *  dispatch's, as its `now` is. */
-  random: Random;
-  /** How the worker ended. `"returned"`: it returned, and `body` is
-   *  what it returned. `"failed"`: it threw, or returned something the
-   *  framework could not take (a result too large, too many queries).
-   *  `"no_answer"`: it did not answer within its timeout, or its process
-   *  died on every run the server gave it. Neither of the last two says
-   *  that nothing happened outside: a worker that ran out of time may
-   *  still be running. The build requires this handler to name all
-   *  three. */
-  outcome: "returned" | "failed" | "no_answer";
-  /** What the worker returned. Only when `outcome` is `"returned"`:
-   *  read otherwise, it throws, and the completion fails with nothing
-   *  written. */
-  readonly body: R;
-  prefetched: Record<string, never>;
 }
 
 /** Write-only database — handle calls db.execute() to queue SQL writes. */
@@ -331,24 +335,28 @@ export function shortId(id: string): string {
 export const phaseNames = ["route", "prefetch", "handle", "render"] as const;
 export type PhaseName = (typeof phaseNames)[number];
 
-/** What an operation is: a request (a browser's), a worker (its
- *  completion is the operation) or a cron (run on the server's
- *  schedule). */
-export type OperationKind = "request" | "worker" | "cron";
+/** What an operation is: a request (a browser's), a worker (one
+ *  function, run in a worker process), a cron (run on the server's
+ *  schedule) or submitted (named by a worker, as a call or as its
+ *  `// failed`, and with no `[route]`: the server alone runs it). An
+ *  operation a worker names that has a `[route]` is a request. */
+export type OperationKind = "request" | "worker" | "cron" | "submitted";
 
-const workerPhases = Object.freeze(["handle"] as const);
-const cronPhases = Object.freeze(["prefetch", "handle"] as const);
+const workerPhases = Object.freeze([] as const);
+const prefetchHandlePhases = Object.freeze(["prefetch", "handle"] as const);
 
 /** The keys an operation of each kind has in the generated phases
  *  table, exactly, in the order codegen.ts writes them. A request runs
- *  all four (its `handle` may be skipped: `handle: null`); a worker's
- *  operation is its completion's handle; a cron is a prefetch and a
- *  handle. The one list codegen.ts writes by and dispatch.ts checks. */
+ *  all four (its `handle` may be skipped: `handle: null`); a worker has
+ *  none (its function is in the workers table); a cron and a submitted
+ *  operation are a prefetch and a handle. The one list codegen.ts
+ *  writes by and dispatch.ts checks. */
 export function phasesRequired(kind: OperationKind): readonly PhaseName[] {
   switch (kind) {
     case "request": return phaseNames;
     case "worker": return workerPhases;
-    case "cron": return cronPhases;
+    case "cron": return prefetchHandlePhases;
+    case "submitted": return prefetchHandlePhases;
   }
 }
 

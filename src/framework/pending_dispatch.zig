@@ -1,12 +1,22 @@
 //! In-memory pending dispatch index — tracks unresolved worker dispatches.
 //!
-//! Rebuilt from WAL on startup. Updated on dispatch commit, completion
-//! commit, and dead-dispatch resolution. Bounded by in_flight_workers_max
-//! (comptime constant, static allocation).
+//! Rebuilt from WAL on startup. Updated on dispatch commit and on the
+//! one terminal entry that resolves a dispatch (`wal.EntryFlags`: the
+//! named operation committed, the failure operation committed, the run
+//! named none, or neither operation committed). Bounded by
+//! in_flight_workers_max (comptime constant, static allocation).
 //!
 //! The WAL is the source of truth. This index is derived state — it can
 //! always be rebuilt by replaying the WAL. The server owns the index;
 //! the WAL populates it during recovery.
+//!
+//! A dispatch's life here (`PendingDispatch.State`): `pending` until a
+//! worker process runs it, `running` while it runs, `ended` once the run
+//! has come to its end (`End`), which waits here until the operation
+//! submitted for it commits, or the dispatch ends without one. A
+//! dispatch read from the log at start was not resolved before the
+//! server stopped: it is `recovered`, and goes from `pending` straight
+//! to `ended` with `no_answer` (its worker is never run again).
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -33,7 +43,7 @@ pub const DispatchId = struct {
 
 pub const PendingDispatch = struct {
     id: DispatchId,
-    /// The operation that completes it: the worker's.
+    /// The worker's operation.
     operation: protocol.OperationValue,
     name: [constants.worker_name_max]u8, // worker name (ASCII)
     name_len: u8, // length of name
@@ -41,24 +51,44 @@ pub const PendingDispatch = struct {
     args_len: u16, // length of args
     dispatched_at: i64, // timestamp from WAL entry
     state: State,
-    /// How many times its worker has been started by this server
-    /// process (`constants.worker_runs_max`). Not in the log: a server
-    /// that restarts counts again.
-    runs: u8 = 0,
+    /// Read from the log at start: its run, if it had one, ended with
+    /// the server that started it. Never run here.
+    recovered: bool = false,
+    /// Valid when `state == .ended`.
+    end: End = .none,
+    /// A named operation's data. `end_data_len` is 0 for other ends.
+    end_data: [constants.worker_result_max]u8 = undefined,
+    end_data_len: u16 = 0,
+    /// A pipeline slot is running the operation submitted for it.
+    in_slot: bool = false,
+    /// The run's reference, for the failure record of what follows it.
+    reference: u128 = 0,
 
     pub const State = enum(u8) {
-        pending = 0, // dispatch recorded, no completion
-        in_flight = 1, // CALL sent to sidecar, awaiting RESULT
-        completed = 2, // completion entry committed
-        failed = 3, // completion entry committed (a worker that did not return)
-        dead = 4, // dead-dispatch entry committed
+        /// Recorded; no worker process runs it yet.
+        pending = 0,
+        /// Its CALL is with a worker process.
+        running = 1,
+        /// Its run has ended (`end`); the operation submitted for it
+        /// has not committed yet.
+        ended = 2,
+    };
+
+    /// What a run comes to: it returned having named one operation,
+    /// or none, or it failed. Exactly one per dispatch; only `named`
+    /// is ever changed, to `failed(operation_failed)`, when the named
+    /// operation does not commit (`end_fail_named`).
+    pub const End = union(enum) {
+        none,
+        named: struct { operation: protocol.OperationValue, id: u128 },
+        failed: protocol.WorkerEnded,
     };
 
     /// The entry for one dispatch read from a handler's RESULT or from
     /// the log. The only place one is made, so that a dispatch means
-    /// the same before and after a restart: `operation` is the one
-    /// that completes it (`completion_operation`). Null when the name
-    /// is not one of the project's workers.
+    /// the same before and after a restart: `operation` is the
+    /// worker's own (`worker_operation`). Null when the name is not
+    /// one of the project's workers.
     pub fn init(
         comptime Operation: type,
         id: DispatchId,
@@ -70,7 +100,7 @@ pub const PendingDispatch = struct {
         assert(parsed.name.len <= constants.worker_name_max);
         assert(parsed.args.len <= constants.worker_args_max);
         assert(parsed.args.len >= dispatch_args_id_size);
-        const operation = completion_operation(Operation, parsed.name) orelse return null;
+        const operation = worker_operation(Operation, parsed.name) orelse return null;
         var dispatch = PendingDispatch{
             .id = id,
             .operation = @intFromEnum(operation),
@@ -86,6 +116,62 @@ pub const PendingDispatch = struct {
         return dispatch;
     }
 
+    /// The run has come to its end: a RESULT, its deadline, its
+    /// process's close; or, for a dispatch read from the log at start,
+    /// the server that ran it stopping (`no_answer`). `data` is a
+    /// named operation's, and empty for any other end. Set once (I3):
+    /// only `end_fail_named` changes it afterwards.
+    pub fn end_set(self: *PendingDispatch, end: End, data: []const u8) void {
+        assert(!self.in_slot);
+        assert(self.end_data_len == 0);
+        if (self.recovered) {
+            assert(self.state == .pending);
+            assert(end == .failed);
+            assert(end.failed == .no_answer);
+        } else {
+            assert(self.state == .running);
+        }
+        assert(data.len <= constants.worker_result_max);
+        switch (end) {
+            .named => |named| {
+                assert(named.operation != 0);
+                assert(data.len > 0);
+            },
+            .none => assert(data.len == 0),
+            .failed => |ended| {
+                assert(data.len == 0);
+                // Only a named operation that did not commit is
+                // `operation_failed` (`end_fail_named`): a run never
+                // ends so.
+                assert(ended != .operation_failed);
+            },
+        }
+        self.state = .ended;
+        self.end = end;
+        stdx.copy_disjoint(.exact, u8, self.end_data[0..data.len], data);
+        self.end_data_len = @intCast(data.len);
+    }
+
+    /// The named operation was submitted and did not commit: the
+    /// dispatch is to be submitted again, once, as its worker's failure
+    /// operation, which is given the dispatched data and not the
+    /// worker's (rule 4).
+    pub fn end_fail_named(self: *PendingDispatch) void {
+        assert(self.state == .ended);
+        assert(self.end == .named);
+        assert(!self.in_slot);
+        assert(!self.recovered);
+        self.end = .{ .failed = .operation_failed };
+        self.end_data_len = 0;
+    }
+
+    pub fn end_data_slice(self: *const PendingDispatch) []const u8 {
+        assert(self.state == .ended);
+        assert(self.end_data_len <= constants.worker_result_max);
+        if (self.end != .named) assert(self.end_data_len == 0);
+        return self.end_data[0..self.end_data_len];
+    }
+
     pub fn name_slice(self: *const PendingDispatch) []const u8 {
         assert(self.name_len > 0);
         assert(self.name_len <= constants.worker_name_max);
@@ -97,11 +183,85 @@ pub const PendingDispatch = struct {
         return self.args[0..self.args_len];
     }
 
-    /// The id the handler dispatched: the completion handler's `ctx.id`.
+    /// The dispatched data: the args after the id.
+    pub fn body_slice(self: *const PendingDispatch) []const u8 {
+        assert(self.args_len >= dispatch_args_id_size);
+        return self.args_slice()[dispatch_args_id_size..];
+    }
+
+    /// The id the handler dispatched: the failure operation's `ctx.id`.
     pub fn entity_id(self: *const PendingDispatch) u128 {
         return args_entity_id(self.args_slice());
     }
+
+    /// What holds of one entry whatever its state: the pair
+    /// assertions of `end_set`, `end_fail_named` and the server's
+    /// submission (`in_slot`).
+    pub fn invariants(self: *const PendingDispatch) void {
+        assert(self.id.valid());
+        assert(self.name_len > 0);
+        assert(self.name_len <= constants.worker_name_max);
+        assert(self.args_len <= constants.worker_args_max);
+        assert(self.end_data_len <= constants.worker_result_max);
+        if (self.in_slot) assert(self.state == .ended);
+        if (self.recovered) assert(self.state != .running);
+        if (self.state != .ended) {
+            assert(self.end_data_len == 0);
+            assert(!self.in_slot);
+        }
+        if (self.state == .ended and self.end != .named) assert(self.end_data_len == 0);
+        if (self.state == .ended and self.end == .named) assert(self.end_data_len > 0);
+        if (self.recovered and self.state == .ended) {
+            assert(self.end == .failed);
+            assert(self.end.failed == .no_answer);
+        }
+    }
 };
+
+/// {"worker":"<name>","ended":"<tag>","data":<body>} into `buf`: the
+/// body of a worker's failure operation. `body` is the dispatched
+/// JSON, copied as it is: the server never parses it. Were it not JSON
+/// the failure operation's sidecar would fail to parse its body, and
+/// the dispatch would end by entry 2: contained, and recorded. `name`
+/// is an operation's name (`worker_operation`), so it needs no
+/// escaping.
+pub fn failure_body_build(
+    buf: []u8,
+    name: []const u8,
+    ended: protocol.WorkerEnded,
+    body: []const u8,
+) usize {
+    assert(buf.len >= protocol.worker_failure_body_max);
+    assert(name.len > 0);
+    assert(name.len <= constants.worker_name_max);
+    assert(body.len <= constants.worker_args_max - dispatch_args_id_size);
+    if (constants.verify) {
+        for (name) |byte| assert(byte != '"' and byte != '\\');
+    }
+    const tag = @tagName(ended);
+    const parts = [_][]const u8{
+        "{\"worker\":\"", name, "\",\"ended\":\"", tag, "\",\"data\":", body, "}",
+    };
+    var pos: usize = 0;
+    for (parts) |part| {
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
+        pos += part.len;
+    }
+    assert(pos <= protocol.worker_failure_body_max);
+    assert(pos == name.len + tag.len + body.len + failure_body_envelope_size);
+    return pos;
+}
+
+/// The bytes `failure_body_build` adds to a name, a tag and a body.
+const failure_body_envelope_size = "{\"worker\":\"\",\"ended\":\"\",\"data\":}".len;
+
+comptime {
+    var longest: usize = 0;
+    for (std.enums.values(protocol.WorkerEnded)) |ended| {
+        longest = @max(longest, @tagName(ended).len);
+    }
+    assert(failure_body_envelope_size + longest <= protocol.worker_failure_envelope_max);
+}
 
 pub fn PendingIndexType(comptime max_in_flight: u8) type {
     return struct {
@@ -128,28 +288,48 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             return true;
         }
 
-        /// Resolve a dispatch — transition to completed, failed, or dead.
-        /// Removes the entry from the active set by swapping with the last.
-        pub fn resolve(self: *PendingIndex, id: DispatchId, state: PendingDispatch.State) void {
+        /// Resolve a dispatch: its terminal entry was written (or, with
+        /// the log off, would have been). Removes the entry by swapping
+        /// with the last. Outside recovery the dispatch is here, and has
+        /// ended (I1): a dispatch is resolved once, after its run.
+        pub fn resolve(self: *PendingIndex, id: DispatchId) void {
             assert(id.valid());
-            assert(state == .completed or state == .failed or state == .dead);
-            // Note: self.len may be 0 during WAL recovery (resolve for
-            // a dispatch that was already resolved in a prior entry).
+            assert(self.len > 0);
+            const index = self.index_of(id).?;
+            assert(self.entries[index].state == .ended);
+            self.remove_at(index);
+        }
 
+        /// Resolve a dispatch as recovery reads its terminal entry back.
+        /// Read from disk, so tolerant: false when no unresolved
+        /// dispatch has the id (resolved by an earlier entry, or one
+        /// recovery skipped: not a worker of this project, or no room),
+        /// which the log's recovery counts (`Recovery.resolves_unmatched`,
+        /// I1).
+        pub fn resolve_recovered(self: *PendingIndex, id: DispatchId) bool {
+            assert(id.valid());
+            // Note: self.len may be 0 during WAL recovery.
+            const index = self.index_of(id) orelse return false;
+            // Recovery adds dispatches as they were recorded, and runs
+            // none of them.
+            assert(self.entries[index].state == .pending);
+            assert(!self.entries[index].recovered);
+            self.remove_at(index);
+            return true;
+        }
+
+        fn index_of(self: *const PendingIndex, id: DispatchId) ?u8 {
+            assert(self.len <= max_in_flight);
             for (self.entries[0..self.len], 0..) |*e, i| {
-                if (e.id.eql(id)) {
-                    // Swap-remove: replace with last entry.
-                    self.len -= 1;
-                    if (i < self.len) {
-                        self.entries[i] = self.entries[self.len];
-                    }
-                    return;
-                }
+                if (e.id.eql(id)) return @intCast(i);
             }
-            // Dispatch not found — WAL has a completion for an already-resolved
-            // or unknown dispatch. This can happen during recovery if the WAL
-            // contains entries from before a crash that already resolved.
-            // Not an error — skip silently.
+            return null;
+        }
+
+        fn remove_at(self: *PendingIndex, index: u8) void {
+            assert(index < self.len);
+            self.len -= 1;
+            if (index < self.len) self.entries[index] = self.entries[self.len];
         }
 
         /// Find a dispatch. Returns null if not found.
@@ -197,13 +377,7 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
         pub fn invariants(self: *const PendingIndex) void {
             assert(self.len <= max_in_flight);
 
-            // All active entries have valid ids.
-            for (self.entries[0..self.len]) |*e| {
-                assert(e.id.valid());
-                assert(e.name_len > 0);
-                assert(e.name_len <= constants.worker_name_max);
-                assert(e.args_len <= constants.worker_args_max);
-            }
+            for (self.entries[0..self.len]) |*e| e.invariants();
 
             // No duplicates.
             for (self.entries[0..self.len], 0..) |*a, i| {
@@ -219,12 +393,12 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
 // Dispatch section parser — shared by WAL recovery and replay tool.
 // =========================================================================
 
-/// Which operation completes a dispatch: the worker's own. A worker is
-/// an operation of the project (its `[worker]` phase runs outside the
-/// server, its `[handle]` and `[render]` run when it has answered), and
-/// a dispatch names it. Null when the name is no operation, or an
-/// operation that is not a worker.
-pub fn completion_operation(comptime Operation: type, name: []const u8) ?Operation {
+/// The worker a dispatch names, as an operation. A worker is an
+/// operation of the project whose one phase, `[worker]`, runs in a
+/// worker process; what its run names (or its failure operation) is
+/// what runs in the server afterwards. Null when the name is no
+/// operation, or an operation that is not a worker.
+pub fn worker_operation(comptime Operation: type, name: []const u8) ?Operation {
     assert(name.len > 0);
     const operation = Operation.from_string(name) orelse return null;
     if (!operation.is_worker()) return null;
@@ -237,14 +411,14 @@ pub fn completion_operation(comptime Operation: type, name: []const u8) ?Operati
 ///
 /// the id in the encoding of a handle_render CALL's. Known at design
 /// time, so it is a layout and not a list of tagged values: the server
-/// reads the id to give the completion handler, and never the body.
+/// reads the id to give the failure operation, and never the body.
 pub const dispatch_args_id_size = @sizeOf(u128);
 
 pub const ParsedDispatch = struct {
     name: []const u8,
     args: []const u8,
 
-    /// The id the handler dispatched: the completion handler's `ctx.id`.
+    /// The id the handler dispatched: the worker's `ctx.id`.
     pub fn entity_id(dispatch: ParsedDispatch) u128 {
         return args_entity_id(dispatch.args);
     }
@@ -313,8 +487,11 @@ test "PendingIndex: resolve removes entry" {
     assert(index.add(make_test_dispatch(30, "c")));
     try std.testing.expectEqual(@as(u8, 3), index.len);
 
-    // Resolve middle entry.
-    index.resolve(.{ .op = 20, .index = 0 }, .completed);
+    // Resolve the middle entry, once its run has ended.
+    const middle = index.find_mut(.{ .op = 20, .index = 0 }).?;
+    middle.state = .running;
+    middle.end_set(.none, "");
+    index.resolve(.{ .op = 20, .index = 0 });
     try std.testing.expectEqual(@as(u8, 2), index.len);
     try std.testing.expect(index.find(.{ .op = 20, .index = 0 }) == null);
     try std.testing.expect(index.find(.{ .op = 10, .index = 0 }) != null);
@@ -323,14 +500,103 @@ test "PendingIndex: resolve removes entry" {
     index.invariants();
 }
 
-test "PendingIndex: resolve unknown op is silent" {
+test "PendingIndex: resolve_recovered of an unknown dispatch is counted, not fatal" {
     const PendingIndex = PendingIndexType(4);
     var index = PendingIndex{};
     assert(index.add(make_test_dispatch(10, "a")));
 
-    // Resolving an unknown op should not crash.
-    index.resolve(.{ .op = 999, .index = 0 }, .dead);
+    // A terminal entry read back for a dispatch that is not here.
+    try std.testing.expect(!index.resolve_recovered(.{ .op = 999, .index = 0 }));
     try std.testing.expectEqual(@as(u8, 1), index.len);
+
+    // Its own terminal entry resolves it; a second one is unmatched (I1).
+    try std.testing.expect(index.resolve_recovered(.{ .op = 10, .index = 0 }));
+    try std.testing.expectEqual(@as(u8, 0), index.len);
+    try std.testing.expect(!index.resolve_recovered(.{ .op = 10, .index = 0 }));
+    index.invariants();
+}
+
+test "PendingDispatch: a run's end, and a named operation that did not commit" {
+    var dispatch = make_test_dispatch(10, "charge_payment");
+    dispatch.invariants();
+    try std.testing.expectEqual(PendingDispatch.State.pending, dispatch.state);
+
+    dispatch.state = .running;
+    dispatch.invariants();
+    dispatch.end_set(.{ .named = .{ .operation = 7, .id = 42 } }, "{\"ok\":true}");
+    dispatch.invariants();
+    try std.testing.expectEqual(PendingDispatch.State.ended, dispatch.state);
+    try std.testing.expectEqualSlices(u8, "{\"ok\":true}", dispatch.end_data_slice());
+
+    // Submitted and not committed: its failure operation is next, with
+    // the dispatched data and not the worker's.
+    dispatch.in_slot = true;
+    dispatch.invariants();
+    dispatch.in_slot = false;
+    dispatch.end_fail_named();
+    dispatch.invariants();
+    try std.testing.expectEqual(
+        PendingDispatch.End{ .failed = .operation_failed },
+        dispatch.end,
+    );
+    try std.testing.expectEqual(@as(usize, 0), dispatch.end_data_slice().len);
+
+    // A run that threw, or never answered, carries no data.
+    for ([_]protocol.WorkerEnded{ .threw, .no_answer }) |ended| {
+        var failed = make_test_dispatch(11, "charge_payment");
+        failed.state = .running;
+        failed.end_set(.{ .failed = ended }, "");
+        failed.invariants();
+        try std.testing.expectEqual(PendingDispatch.End{ .failed = ended }, failed.end);
+    }
+}
+
+test "PendingDispatch: a recovered dispatch ends with no answer, from pending" {
+    var dispatch = make_test_dispatch(10, "charge_payment");
+    dispatch.recovered = true;
+    dispatch.invariants();
+    dispatch.end_set(.{ .failed = .no_answer }, "");
+    dispatch.invariants();
+    try std.testing.expectEqual(PendingDispatch.State.ended, dispatch.state);
+
+    const PendingIndex = PendingIndexType(2);
+    var index = PendingIndex{};
+    assert(index.add(make_test_dispatch(10, "charge_payment")));
+    const entry = index.find_mut(.{ .op = 10, .index = 0 }).?;
+    entry.recovered = true;
+    entry.end_set(.{ .failed = .no_answer }, "");
+    index.invariants();
+    index.resolve(.{ .op = 10, .index = 0 });
+    try std.testing.expectEqual(@as(u8, 0), index.len);
+}
+
+test "failure_body_build: the body at its largest fits" {
+    var buf: [protocol.worker_failure_body_max]u8 = undefined;
+    const name = [_]u8{'w'} ** constants.worker_name_max;
+    const body_max = constants.worker_args_max - dispatch_args_id_size;
+    const body = [_]u8{'1'} ** body_max;
+
+    // Every tag at the largest name and body.
+    for (std.enums.values(protocol.WorkerEnded)) |ended| {
+        const len = failure_body_build(&buf, &name, ended, &body);
+        try std.testing.expect(len <= protocol.worker_failure_body_max);
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..len], "{\"worker\":\"www"));
+        try std.testing.expect(std.mem.endsWith(u8, buf[0..len], "111}"));
+    }
+
+    // The layout, at its smallest.
+    const small = failure_body_build(&buf, "charge_payment", .threw, "{}");
+    try std.testing.expectEqualSlices(
+        u8,
+        "{\"worker\":\"charge_payment\",\"ended\":\"threw\",\"data\":{}}",
+        buf[0..small],
+    );
+    const failed = failure_body_build(&buf, "a", .operation_failed, "[1]");
+    try std.testing.expectEqualSlices(
+        u8,
+        "{\"worker\":\"a\",\"ended\":\"operation_failed\",\"data\":[1]}",
+        buf[0..failed],
+    );
 }
 
 test "PendingIndex: the dispatches of one entry are separate" {
@@ -348,7 +614,10 @@ test "PendingIndex: the dispatches of one entry are separate" {
     assert(!index.add(first));
     try std.testing.expectEqual(@as(u8, 2), index.len);
 
-    index.resolve(.{ .op = 10, .index = 0 }, .completed);
+    const resolved = index.find_mut(.{ .op = 10, .index = 0 }).?;
+    resolved.state = .running;
+    resolved.end_set(.{ .failed = .threw }, "");
+    index.resolve(.{ .op = 10, .index = 0 });
     try std.testing.expectEqual(@as(u8, 1), index.len);
     try std.testing.expect(index.find(.{ .op = 10, .index = 0 }) == null);
     try std.testing.expectEqualSlices(

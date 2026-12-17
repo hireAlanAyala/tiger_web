@@ -149,7 +149,7 @@ comptime {
 }
 
 /// Each worker's timeout in milliseconds, by operation value: its
-/// `// timeout` directive's, or the default (see `framework/project.zig`).
+/// `// timeout` directive's (see `framework/project.zig`).
 pub const worker_timeouts_ms = project.worker_timeouts_ms;
 
 comptime {
@@ -163,6 +163,154 @@ pub fn worker_timeout_ticks(operation: Operation) u32 {
     const timeout_ms = worker_timeouts_ms[@intFromEnum(operation)].?;
     // Whole ticks, in range: `worker_timeouts_check`.
     return timeout_ms / constants.tick_ms;
+}
+
+/// Each worker's failure operation, by operation value: its `// failed`
+/// directive's, what the framework submits when a run of it fails; null
+/// for what is not a worker (see `framework/project.zig`).
+pub const worker_failures = project.worker_failures;
+
+/// The operations each worker's body names, by operation value, in
+/// value order: what a run of it may submit; empty for what is not a
+/// worker (see `framework/project.zig`).
+pub const worker_operations = project.worker_operations;
+
+comptime {
+    project_shapes.worker_failures_check(
+        Operation,
+        &worker_failures,
+        &cron_intervals_ms,
+        &live_operations,
+    );
+    project_shapes.worker_operations_check(
+        Operation,
+        &worker_operations,
+        &cron_intervals_ms,
+        &live_operations,
+    );
+    // One entry per operation value in each table (the checks above and
+    // `worker_timeouts_check`), so the tables are as long as one another.
+    assert(worker_failures.len == worker_operations.len);
+    assert(worker_failures.len == worker_timeouts_ms.len);
+}
+
+/// Whether each operation, by value, is a worker's failure operation.
+const failure_operations: [worker_failures.len]bool = failures: {
+    @setEvalBranchQuota(1_000 + worker_failures.len * 10);
+    var failures = [_]bool{false} ** worker_failures.len;
+    for (worker_failures) |failure_maybe| {
+        if (failure_maybe) |failure| failures[@intFromEnum(failure)] = true;
+    }
+    break :failures failures;
+};
+
+comptime {
+    @setEvalBranchQuota(1_000 + worker_operations.len * 10);
+    // An operation a worker names is not a worker's failure operation:
+    // to fail, a worker throws, and the framework submits that one. So
+    // the operation a run named and the one its failure runs are never
+    // the same, and the log's entries for each say which it was.
+    for (worker_operations) |named| {
+        for (named) |target| {
+            if (failure_operations[@intFromEnum(target)]) {
+                @compileError("operation " ++ @tagName(target) ++ " is named by a worker " ++
+                    "and is a worker's failure operation: to fail, a worker throws");
+            }
+        }
+    }
+}
+
+/// Whether the project has a worker: a server with none starts no
+/// worker process, and holds its bodies to no worker's sizes.
+pub const has_workers: bool = has: {
+    @setEvalBranchQuota(1_000 + worker_timeouts_ms.len * 10);
+    for (worker_timeouts_ms) |timeout_ms| {
+        if (timeout_ms != null) break :has true;
+    }
+    break :has false;
+};
+
+comptime {
+    @setEvalBranchQuota(1_000 + worker_timeouts_ms.len * 10);
+    // Pair assertion: the two tables that say which operations are
+    // workers agree (`worker_timeouts_check`, `worker_failures_check`).
+    for (worker_timeouts_ms, worker_failures) |timeout_ms, failure| {
+        assert((timeout_ms == null) == (failure == null));
+    }
+    // A submitted operation is given its data as its message's body: a
+    // worker's, up to `worker_result_max`, or the failure operation's,
+    // `{ "worker", "ended", "data" }` around the data the worker was
+    // dispatched with, up to `worker_failure_body_max`. A project with
+    // a worker holds both. The scanner refuses the same sooner, in
+    // `.tigerweb`'s terms (`body_max_check`); this holds a project file
+    // to it whoever wrote it.
+    if (has_workers and body_max < protocol.worker_failure_body_max) {
+        @compileError(std.fmt.comptimePrint(
+            "body_max ({d}) is less than {d}, the most a worker's failure operation is " ++
+                "given (the data it was dispatched with, its name and how it ended): set " ++
+                "`body_max = 8192` in .tigerweb",
+            .{ body_max, protocol.worker_failure_body_max },
+        ));
+    }
+    if (has_workers and body_max < protocol.worker_result_max) {
+        @compileError(std.fmt.comptimePrint(
+            "body_max ({d}) is less than {d}, the most data a worker passes to the " ++
+                "operation it names: set `body_max = 8192` in .tigerweb",
+            .{ body_max, protocol.worker_result_max },
+        ));
+    }
+}
+
+/// The operation the framework submits when a run of `worker_operation`
+/// fails.
+pub fn worker_failure(worker_operation: Operation) Operation {
+    assert(worker_operation.is_worker());
+    const failure = worker_failures[@intFromEnum(worker_operation)].?;
+    // A worker's failure operation is submitted (`worker_failures_check`).
+    assert(!failure.is_worker());
+    assert(is_submitted(failure));
+    return failure;
+}
+
+/// Whether `worker_operation`'s body names `target`, `operation.<target>(`:
+/// what a run of it may submit. A target that is no operation, a worker or
+/// a failure operation is named by none, so this is false for it.
+pub fn worker_names(worker_operation: Operation, target: Operation) bool {
+    assert(worker_operation.is_worker());
+    const named = worker_operations[@intFromEnum(worker_operation)];
+    assert(named.len < worker_operations.len);
+    for (named) |candidate| {
+        if (candidate == target) return true;
+    }
+    return false;
+}
+
+/// Whether the framework may submit `operation` for a run: a worker
+/// names it, or it is a worker's failure operation.
+pub fn is_submitted(operation: Operation) bool {
+    return submitted_operations[@intFromEnum(operation)];
+}
+
+const submitted_operations: [worker_failures.len]bool = submitted: {
+    @setEvalBranchQuota(1_000 + worker_operations.len * 10);
+    var submitted = failure_operations;
+    for (worker_operations) |named| {
+        for (named) |target| submitted[@intFromEnum(target)] = true;
+    }
+    break :submitted submitted;
+};
+
+comptime {
+    @setEvalBranchQuota(1_000 + submitted_operations.len * 10);
+    // Every operation has an entry in each table (`worker_failures_check`,
+    // `worker_operations_check`), so `is_submitted` reads every operation;
+    // each it says yes of is one the framework can submit.
+    for (submitted_operations, 0..) |submitted, value| {
+        if (!submitted) continue;
+        const operation: Operation = @enumFromInt(value);
+        assert(!operation.is_worker());
+        assert(operation.is_mutation());
+    }
 }
 
 /// Each cron's interval in milliseconds, by operation value: its

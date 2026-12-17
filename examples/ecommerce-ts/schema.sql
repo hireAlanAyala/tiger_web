@@ -6,7 +6,8 @@
 -- the backstop for a handler that is wrong.
 --
 -- A database made from an earlier schema.sql is brought up to this one
--- by migrations/2026-12-13-constraints.sql.
+-- by migrations/2026-12-13-constraints.sql, then
+-- migrations/2026-12-17-workers.sql.
 
 CREATE TABLE products (
     id BLOB(16) PRIMARY KEY,
@@ -22,7 +23,9 @@ CREATE TABLE products (
         CONSTRAINT product_active_boolean CHECK (active IN (0, 1)),
     weight_grams INTEGER NOT NULL DEFAULT 0
         CONSTRAINT product_weight_not_negative CHECK (weight_grams >= 0),
-    -- Written by the process_image worker's handler.
+    -- The image update_product asked for, and how making its thumbnail
+    -- went: written by the operations the process_image worker names
+    -- (image_processed, image_failed).
     image_status TEXT NOT NULL DEFAULT ''
         CONSTRAINT product_image_status_known
         CHECK (image_status IN ('', 'processing', 'ready', 'failed')),
@@ -56,15 +59,26 @@ CREATE TABLE orders (
         CHECK (status IN ('pending', 'confirmed', 'failed', 'cancelled')),
     timeout_at INTEGER NOT NULL DEFAULT 0,
     payment_ref TEXT NOT NULL DEFAULT '',
-    -- Written by the charge_payment and send_order_email workers' handlers.
+    -- Written by create_order and retry_payment, and by the operations
+    -- the charge_payment worker names (payment_charged,
+    -- payment_declined, payment_failed).
     payment_status TEXT NOT NULL DEFAULT ''
         CONSTRAINT order_payment_status_known
-        CHECK (payment_status IN ('', 'charging', 'paid', 'unknown')),
+        CHECK (payment_status IN ('', 'charging', 'paid', 'declined', 'unknown')),
+    -- The idempotency key of the charge being attempted: the order's id
+    -- for the first, kept by a retry of an attempt whose outcome is not
+    -- known, and new for a retry after a decline (retry_payment.ts).
+    charge_key TEXT NOT NULL
+        CONSTRAINT order_has_charge_key CHECK (charge_key != ''),
     -- The provider's charge: an order is paid by one charge, and one
     -- charge pays one order (the partial index below).
     charge_id TEXT NOT NULL DEFAULT '',
+    -- Written by complete_order, and by the operations the
+    -- send_order_email worker names (order_email_sent,
+    -- order_email_failed).
     email_status TEXT NOT NULL DEFAULT ''
-        CONSTRAINT order_email_status_known CHECK (email_status IN ('', 'sent', 'failed')),
+        CONSTRAINT order_email_status_known
+        CHECK (email_status IN ('', 'sending', 'sent', 'failed')),
     -- Whose order it is: the browser that placed it, and the user
     -- signed in there, if any (create_order.ts). Only they see it.
     visitor TEXT NOT NULL DEFAULT '',

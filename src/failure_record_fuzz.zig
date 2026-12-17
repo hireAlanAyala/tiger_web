@@ -238,7 +238,7 @@ fn record_random(run: *Run, index: u32) failure_record.Record {
     const answered = run.calls and prng.boolean();
     const slot_kinds_answered = [_]failure_record.SlotKind{
         .request,
-        .worker_completion,
+        .submitted,
         .cron,
         .stream,
     };
@@ -260,7 +260,7 @@ fn record_random(run: *Run, index: u32) failure_record.Record {
     else
         prng.enum_uniform(failure_record.Stage);
     const names_dispatch = slot_kind == .worker_run or
-        (slot_kind == .worker_completion and prng.boolean());
+        (slot_kind == .submitted and prng.boolean());
     const dispatch_op: u64 = if (names_dispatch) prng.range_inclusive(u64, 1, 1 << 40) else 0;
 
     const text_len = if (answered) 0 else prng.int_inclusive(usize, protocol.failure_text_max);

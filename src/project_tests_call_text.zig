@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const project_tests = @import("project_tests.zig");
 const failure_record = @import("framework/failure_record.zig");
+const http = @import("framework/http.zig");
 const Shell = @import("shell.zig");
 
 const ProjectServer = project_tests.ProjectServer;
@@ -90,7 +91,8 @@ test "scaffolded project: a recorded CALL is written as text, edited and run" {
 
     // A CALL of each kind: one trip with a write, one trip with rows,
     // two trips (a route_prefetch, then a handle_render), a dispatch and
-    // its worker's completion.
+    // the operation its worker named, submitted (a submitted_prefetch,
+    // then a handle_render with no request and no visitor).
     const graded = try dev.request(.POST, "/grade", "{\"score\":80}");
     try graded.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, graded.body, "<p>grade=passed</p>") != null);
@@ -102,9 +104,16 @@ test "scaffolded project: a recorded CALL is written as text, edited and run" {
     try found.expect_ok();
     const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
     try stamped.expect_ok();
-    const stamp_item = try project_tests.registry_value(shell, project, "stamp_item");
-    try completion_wait(shell, project, stamp_item);
+    const item_stamped = try project_tests.registry_value(shell, project, "item_stamped");
+    try submitted_wait(shell, project, item_stamped);
     dev.stop();
+    const stamped_record = try project_tests.record_newest(
+        shell,
+        project,
+        item_stamped,
+        .submitted,
+        true,
+    );
 
     const grade_item = try project_tests.registry_value(shell, project, "grade_item");
     const list_items = try project_tests.registry_value(shell, project, "list_items");
@@ -206,8 +215,41 @@ test "scaffolded project: a recorded CALL is written as text, edited and run" {
         try replay_expect(replay, 0, &.{"<li>edited by hand</li>"}, &.{"<li>kept</li>"});
     }
 
+    try submitted_expect(shell, dir, stamped_record.reference);
     try refusals_expect(shell, dir, grade_text, grade_hex);
     try session_export_all(shell, project);
+}
+
+/// The first trip of the operation the worker named, as text: no
+/// request, no visitor; run again, its recorded answer. With a visitor
+/// it is refused: one operation has two roles, told apart by the
+/// visitor, and a submitted_prefetch is the one with none.
+fn submitted_expect(shell: *Shell, dir: std.fs.Dir, reference: u128) !void {
+    const arena = shell.arena.allocator();
+    try shell.exec("{cli} failures --export=stamped.json --call=1 tiger_web.db {reference}", .{
+        .cli = cli_exe,
+        .reference = try shell.fmt("{x:0>32}", .{reference}),
+    });
+    const text = try dir.readFileAlloc(arena, "stamped.json", 1 << 20);
+    for ([_][]const u8{
+        "\"kind\": \"submitted_prefetch\"",
+        "\"operation\": \"item_stamped\"",
+        "\"id\": \"" ++ item_id ++ "\"",
+        "\"visitor\": null",
+        "\"user\": null",
+    }) |expected| try text_expect(text, expected);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"route\"") == null);
+
+    const replay = try shell.exec_raw("{cli} replay stamped.json", .{ .cli = cli_exe });
+    try replay_expect(replay, 0, &.{"call function     submitted_prefetch"}, &.{});
+
+    const visitor = "\"visitor\": \"" ++ item_id ++ "\"";
+    const edited = try replace_one(arena, text, "\"visitor\": null", visitor);
+    try dir.writeFile(.{ .sub_path = "stamped_visitor.json", .data = edited });
+    const refused = try shell.exec_raw("{cli} replay stamped_visitor.json", .{ .cli = cli_exe });
+    try replay_expect(refused, 2, &.{
+        "context.visitor: a submitted_prefetch is of an operation the server submits",
+    }, &.{"--- the handlers' output ---"});
 }
 
 /// Each refusal: exit 2, the field and the reason said, nothing run.
@@ -218,11 +260,20 @@ fn refusals_expect(
     grade_hex: []const u8,
 ) !void {
     const arena = shell.arena.allocator();
+    // Past the highest limit a project can set (`http.body_max_ceiling`),
+    // so past this one's, whatever its `.tigerweb` says: a project with a
+    // worker sets one (`protocol.worker_failure_body_max`).
     const body_long = try std.mem.concat(arena, u8, &.{
         "\"body_text\": \"",
-        "x" ** 4097,
+        "x" ** (http.body_max_ceiling + 1),
         "\"",
     });
+    comptime assert(http.body_max_ceiling + 1 == 65_536); // The 65536 the case expects.
+    // The request's visitor, 32 hex digits: written null, the operation
+    // would be a submitted one's, and no worker names it.
+    const visitor_start = std.mem.indexOf(u8, grade_text, "\"visitor\": \"").?;
+    const visitor_field = grade_text[visitor_start..][0 .. "\"visitor\": \"".len + 32 + 1];
+    assert(visitor_field[visitor_field.len - 1] == '"');
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{
             "\"operation\": \"grade_item\"",
@@ -232,11 +283,16 @@ fn refusals_expect(
         .{
             "\"operation\": \"grade_item\"",
             "\"operation\": \"stamp_item\"",
-            "kind: .stamp_item is a worker's operation",
+            "operation: .stamp_item is a worker: its function runs in a worker process",
+        },
+        .{
+            visitor_field,
+            "\"visitor\": null",
+            "context.visitor: .grade_item is a request's operation, and a request has a visitor",
         },
         .{ "\"kind\": \"handle_render\"", "\"kind\": \"handle\"", "kind: \"handle\": one of" },
         .{ "\"request_id\"", "\"extra\": 1, \"request_id\"", "extra: not a field of this CALL" },
-        .{ "\"body\": {\"score\":80}", body_long, "body: 4097 bytes; the most is 4096" },
+        .{ "\"body\": {\"score\":80}", body_long, "body: 65536 bytes; the most is" },
         .{ "\"seed\": \"", "\"seed\": \"0", "context.seed: 64 hex digits" },
         .{ "\"method\": \"POST\"", "\"method\": \"post\"", "route.method: \"post\"" },
         .{ "\"tiger_web_call\": 1,", "\"tiger_web_call\": 1", "not JSON, at line 3" },
@@ -304,20 +360,20 @@ fn session_export_all(shell: *Shell, project: []const u8) !void {
         exported += 1;
     }
     try std.testing.expect(exported >= 6);
-    for ([_][]const u8{ "route_prefetch", "handle_render", "worker_completion" }) |kind| {
+    for ([_][]const u8{ "route_prefetch", "handle_render", "submitted_prefetch" }) |kind| {
         try std.testing.expect((kinds.get(kind) orelse 0) > 0);
     }
 }
 
-/// Until the worker's completion of `operation` is recorded.
-fn completion_wait(shell: *Shell, project: []const u8, operation: u16) !void {
+/// Until `operation`, submitted for a worker's run, is recorded answered.
+fn submitted_wait(shell: *Shell, project: []const u8, operation: u16) !void {
     for (0..1200) |_| {
-        if (project_tests.record_newest(shell, project, operation, .worker_completion, true)) |_| {
+        if (project_tests.record_newest(shell, project, operation, .submitted, true)) |_| {
             return;
         } else |_| {}
         std.time.sleep(100 * std.time.ns_per_ms);
     }
-    return error.CompletionNeverRecorded;
+    return error.SubmittedNeverRecorded;
 }
 
 fn replace_one(

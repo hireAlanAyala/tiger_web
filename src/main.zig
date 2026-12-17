@@ -96,6 +96,7 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
         .failures_inputs = cli.failures_inputs,
         .failures_calls = cli.failures_calls,
         .failures_on_page = cli.failures_on_page,
+        .workers = cli.workers,
     }) catch |err| {
         log.err("server failed: {}", .{err});
         std.process.exit(1);
@@ -125,6 +126,8 @@ pub const ServerOptions = struct {
     /// The failure page shows the failure's record
     /// (`failure_page.write_development`): for development only.
     failures_on_page: bool = false,
+    /// Worker processes the supervisor starts (`StartArgs.workers`).
+    workers: u8 = constants.worker_processes_default,
 };
 
 /// Run the server. Returns errors instead of calling process.exit.
@@ -241,16 +244,20 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     if (sidecar_path) |path| try server.wire_sidecar(allocator, path, actual_port);
 
     if (opts.sidecar_argv) |argv| {
-        // What tells the sidecar which server it belongs to. The same
-        // two names a project's `start` hook is given by `tiger-web dev`.
-        var sidecar_env = try std.process.getEnvMap(allocator);
-        defer sidecar_env.deinit();
+        var env_requests = try sidecar_env_init(allocator, &server, sidecar_path.?, .requests);
+        defer env_requests.deinit();
 
-        const shm_bus = &server.shm_bus;
-        try sidecar_env.put("SHM", shm_bus.shm_name[0..shm_bus.shm_name_len]);
-        try sidecar_env.put("SOCK", sidecar_path.?);
+        var env_workers = try sidecar_env_init(allocator, &server, sidecar_path.?, .worker);
+        defer env_workers.deinit();
 
-        var sup = try Supervisor.init(allocator, argv, &sidecar_env, App.sidecar_count);
+        var sup = try Supervisor.init(
+            allocator,
+            argv,
+            &env_requests,
+            &env_workers,
+            App.sidecar_count,
+            worker_processes_count(opts),
+        );
         try sup.spawn_all();
         var state = RunState{
             .server = &server,
@@ -282,6 +289,41 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         emit_readiness_signal(actual_port);
         run_loop(&state);
     }
+}
+
+/// The environment the supervisor starts a sidecar of `role` in: the
+/// server's own, plus what tells the sidecar which server it belongs to
+/// (`SHM`, `SOCK`) and what it is started for (`TIGERWEB_ROLE`,
+/// `supervisor.env_role_put`). The same three names a project's `start`
+/// hook is given by `tiger-web dev`.
+fn sidecar_env_init(
+    allocator: std.mem.Allocator,
+    server: *const Server,
+    sock: []const u8,
+    role: protocol.ProcessRole,
+) !std.process.EnvMap {
+    assert(sock.len > 0);
+    var env = try std.process.getEnvMap(allocator);
+    errdefer env.deinit();
+
+    const shm_bus = &server.shm_bus;
+    assert(shm_bus.shm_name_len > 0);
+    try env.put("SHM", shm_bus.shm_name[0..shm_bus.shm_name_len]);
+    try env.put("SOCK", sock);
+    try supervisor.env_role_put(&env, role);
+    return env;
+}
+
+/// How many worker processes the supervisor starts: `--workers`, or none
+/// for a project with no worker, whatever the flag says. A worker
+/// process runs one run at a time and no request handler, so a project
+/// with workers has at least one (`validate_config_opts`).
+fn worker_processes_count(opts: ServerOptions) u8 {
+    assert(opts.sidecar_argv != null);
+    assert(opts.workers <= constants.worker_processes_max);
+    if (!App.has_workers) return 0;
+    assert(opts.workers >= 1);
+    return opts.workers;
 }
 
 fn cmd_trace(cli: TraceArgs) void {
@@ -943,14 +985,33 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
         // Not "paired": that is when one connects and passes the
         // handshake, which the server logs then.
         log.info("sidecar: expected on {s}", .{opts.sidecar orelse sidecar_path_default});
-    } else if (App.crons.len > 0) {
-        // A cron runs in the sidecar, as its handlers do: without one,
-        // none runs, and nothing else would say so.
-        log.warn("{d} cron{s} and no sidecar: none runs. A cron runs in the sidecar; " ++
-            "start the server with its command after `--`", .{
-            App.crons.len,
-            if (App.crons.len == 1) "" else "s",
-        });
+        if (App.has_workers) {
+            if (opts.sidecar_argv != null) {
+                log.info("worker processes: {d} (--workers), each runs one run at a time", .{
+                    worker_processes_count(opts),
+                });
+            } else {
+                log.info(
+                    "worker processes: those that connect with TIGERWEB_ROLE=worker, at most {d}",
+                    .{constants.worker_processes_max},
+                );
+            }
+        }
+    } else {
+        // A cron and a worker run in sidecar processes, as handlers do:
+        // without them, none runs, and nothing else would say so.
+        if (App.crons.len > 0) {
+            log.warn("{d} cron{s} and no sidecar: none runs. A cron runs in the sidecar; " ++
+                "start the server with its command after `--`", .{
+                App.crons.len,
+                if (App.crons.len == 1) "" else "s",
+            });
+        }
+        if (App.has_workers) {
+            log.warn("this project has workers and no sidecar: none runs, and their " ++
+                "dispatches wait. A worker runs in a worker process; start the server " ++
+                "with its command after `--`", .{});
+        }
     }
     log.info("listening on port {d}", .{actual_port});
 }
@@ -984,10 +1045,19 @@ fn log_open_refused(err: App.Wal.OpenError, wal_path: []const u8, db: []const u8
             "the log of --db={s} is kept. Nothing was changed: move the file away to " ++
             "begin a new log, or give the database it belongs to", .{ wal_path, db }),
         error.LogVersionUnsupported => log.err("{s} is a write-ahead log in a format this " ++
-            "server does not read (it reads version {d}; the version found is in the " ++
-            "warning above). Another version of the server wrote it. Nothing was " ++
+            "server does not read (it reads versions {d} to {d}; the version found is in " ++
+            "the warning above). Another version of the server wrote it. Nothing was " ++
             "changed: start that version on it, or move the file away to begin a new " ++
-            "log for --db={s}", .{ wal_path, App.Wal.entry_format_version, db }),
+            "log for --db={s}", .{
+            wal_path,
+            App.Wal.entry_format_version_oldest_read,
+            App.Wal.entry_format_version,
+            db,
+        }),
+        error.EntryKindUnknown => log.err("{s} holds an entry of a kind its format version " ++
+            "does not have (named in the warning above): a server of another build, or " ++
+            "one with a fault, wrote it. Nothing was changed: start the server that wrote " ++
+            "it, or move the file away to begin a new log for --db={s}", .{ wal_path, db }),
         error.LineageMismatch => log.err("{s} is the log of another database than " ++
             "--db={s}. {s}", .{ wal_path, db, resolve }),
         error.DatabaseNotOfThisLog => log.err("{s} is a log, and --db={s} has never had " ++
@@ -1065,6 +1135,21 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
     if (opts.failures_calls and opts.failures == 0) {
         log.err("--failures-calls keeps every call in the failure record, and --failures=0 " ++
             "keeps none", .{});
+        return error.InvalidConfig;
+    }
+    if (opts.workers > constants.worker_processes_max) {
+        log.err("--workers: at most {d} worker processes, given {d}", .{
+            constants.worker_processes_max,
+            opts.workers,
+        });
+        return error.InvalidConfig;
+    }
+    // A worker runs only in a worker process: with none, every dispatch
+    // would wait for good (`docs/internal/lifecycles.md`).
+    if (App.has_workers and opts.sidecar_argv != null and opts.workers == 0) {
+        log.err("this project has workers: --workers is 1 to {d}", .{
+            constants.worker_processes_max,
+        });
         return error.InvalidConfig;
     }
     if (opts.log_trace and !opts.log_debug) {
@@ -1370,12 +1455,14 @@ fn run_loop(state: *RunState) void {
 }
 
 /// Kill the sidecar processes the server gave up on (a response
-/// timeout, a protocol violation): it names them, by pid, and kills
-/// none itself (`Server.sidecar_kills`). Called after every call into
-/// the server, so that each kill follows its request in the same turn
-/// of the loop: the server sends no worker while one is not taken, and
-/// `tick` asserts all were taken. Who is killed, and why SIGKILL:
-/// `supervisor.kill_sidecar`.
+/// timeout, a protocol violation, a worker process whose run the server
+/// ended and that did not stop in the grace after it) or replaces (a
+/// worker process whose run did not end cleanly): it names them, by
+/// pid, and kills none itself (`Server.sidecar_kills`). Called after
+/// every call into the server, so that each kill follows its request in
+/// the same turn of the loop, while the pid still names that process
+/// (why that matters: `supervisor.kill_sidecar`); `tick` asserts all
+/// were taken. Who is killed, and why SIGKILL: `supervisor.kill_sidecar`.
 fn sidecar_kills_carry_out(state: *RunState) void {
     while (state.server.sidecar_kill_take()) |pid| {
         supervisor.kill_sidecar(if (state.supervisor) |*sup| sup else null, pid);
@@ -1479,6 +1566,14 @@ pub const StartArgs = struct {
     /// other flag implies it. Without it the page says only what is
     /// known and the reference (`docs/internal/decision-teapot.md`).
     failures_on_page: bool = false,
+    /// Worker processes the supervisor starts with the command after
+    /// `--`, beside the `sidecar_count` processes that answer requests:
+    /// how many workers' runs go at once, since one runs one run at a
+    /// time and no request handler. 1 to `worker_processes_max`; none is
+    /// started for a project with no worker, whatever this says. Without
+    /// `--` the server starts no process, and the worker processes are
+    /// whichever connect with `TIGERWEB_ROLE=worker` (`tiger-web dev` starts two).
+    workers: u8 = constants.worker_processes_default,
     /// Extended args after `--` are the sidecar command argv.
     @"--": void,
 };

@@ -234,9 +234,9 @@ return { due: db.queryAll("SELECT id FROM reminders WHERE send_at <= ?1", msg.no
 
 Arithmetic on it (`msg.now - 86_400_000`) gives the right value too,
 but the build does not read it, so the operation takes two round trips.
-A worker's completion handler is given its own `ctx.now`, the time it
-runs; the worker function itself is not given one
-([workers](workers.md)).
+The operation a worker names, and its failure operation, are given
+their own `ctx.now`, the time they run; the worker function itself is
+not given one ([workers](workers.md)).
 
 ## Randomness: `random`
 

@@ -5,12 +5,11 @@
 //! The text names what a CALL holds in a developer's terms: the kind of
 //! CALL, the operation by name, its id, the operation's context (time,
 //! visitor, user, seed), the request a route runs on, the body, the
-//! rows each query returned under the key its prefetch gave it, and a
-//! completion's outcome. It is not a second wire format: a frame is
-//! encoded from it by the builders the server sends CALLs with
-//! (`framework/sidecar_dispatch.zig`), and nothing in TypeScript writes
-//! a CALL. The handlers answer it through the dispatch the live sidecar
-//! and replay answer with.
+//! rows each query returned under the key its prefetch gave it. It is
+//! not a second wire format: a frame is encoded from it by the builders
+//! the server sends CALLs with (`framework/sidecar_dispatch.zig`), and
+//! nothing in TypeScript writes a CALL. The handlers answer it through
+//! the dispatch the live sidecar and replay answer with.
 //!
 //! The property that makes it trustworthy: a CALL written as text and
 //! encoded again is the same bytes. `export_text` asserts it for every
@@ -69,19 +68,26 @@ pub const Kind = enum {
     route_prefetch,
     /// `handle` and `render`, on the rows the prefetch's queries
     /// returned; `route` first when the CALL carries the request (a
-    /// request of one trip). A cron's run is one, with no request.
+    /// request of one trip). A cron's run is one, with no request, and
+    /// so is the second trip of an operation a worker submitted.
     handle_render,
-    /// A worker's completion: its operation's `handle`, given what the
-    /// worker returned.
-    worker_completion,
+    /// The first trip of an operation a worker submitted: its
+    /// `prefetch`, given the id and the data the server submits it
+    /// with, which declares its queries. No route, no visitor.
+    submitted_prefetch,
 };
 
 /// What the handlers of an operation are given by the server.
 pub const Role = enum {
     /// A request's (and a live page's): `route_prefetch` and
-    /// `handle_render`, with a visitor.
+    /// `handle_render`, with a visitor. One a worker submits
+    /// (`ProjectType.submitted`) is also given, with no visitor and no
+    /// request, `submitted_prefetch` and then `handle_render`: one
+    /// operation, two roles, told apart by the visitor.
     request,
-    /// A worker's: completed by `worker_completion`, with no visitor.
+    /// A worker's: none. Its function runs in a worker process, which
+    /// is given no CALL of these kinds; what it names, or its failure
+    /// operation, is submitted as an operation of its own.
     worker,
     /// A cron's: `handle_render` with no request and no visitor.
     cron,
@@ -108,6 +114,12 @@ pub fn ProjectType(comptime App: type) type {
             if (operation.is_worker()) return .worker;
             if (App.is_cron(operation)) return .cron;
             return .request;
+        }
+
+        /// Whether a worker names `operation`, or has it as its failure
+        /// operation: then the server submits it, with no visitor.
+        pub fn submitted(operation: Operation) bool {
+            return App.is_submitted(operation);
         }
     };
 }
@@ -154,8 +166,6 @@ pub fn CallTextType(comptime Project: type) type {
             /// A handle_render's, one per key of its operation's
             /// prefetch, in order; empty for the others.
             rows: []const RowSet,
-            /// A worker_completion's; null for the others.
-            outcome: ?protocol.WorkerOutcome,
         };
 
         pub const Route = struct {
@@ -307,10 +317,9 @@ pub fn CallTextType(comptime Project: type) type {
             switch (Project.role(operation)) {
                 .native => return refuse(arena, d, "operation: .{s} has a native Zig handler: " ++
                     "the server calls it with no CALL", .{name}),
-                .worker => if (call.kind != .worker_completion) {
-                    return refuse(arena, d, "kind: .{s} is a worker's operation: its handlers " ++
-                        "are given a worker_completion", .{name});
-                },
+                .worker => return refuse(arena, d, "operation: .{s} is a worker: its function " ++
+                    "runs in a worker process, which is given no CALL; the operation it " ++
+                    "names, or its failure operation, has CALLs of its own", .{name}),
                 .cron => {
                     if (call.kind != .handle_render) {
                         return refuse(arena, d, "kind: .{s} is a cron: its run is a " ++
@@ -325,20 +334,48 @@ pub fn CallTextType(comptime Project: type) type {
                             "cron's run has no browser: null", .{name});
                     }
                 },
-                .request => {
-                    if (call.kind == .worker_completion) {
-                        return refuse(arena, d, "kind: .{s} is not a worker's operation: only " ++
-                            "a worker's is completed", .{name});
-                    }
-                    if (!browser) {
-                        return refuse(arena, d, "context.visitor: .{s} is a request's " ++
-                            "operation, and a request has a visitor", .{name});
-                    }
-                },
+                .request => try request_check(arena, call, d),
             }
-            if (call.kind == .worker_completion and browser) {
-                return refuse(arena, d, "context.visitor: a completion has no browser: null", .{});
+        }
+
+        /// An operation of the role `.request` has two, told apart by the
+        /// visitor. With one, it is a request's: `handle_render` (a
+        /// `submitted_prefetch` is refused). With none, it is submitted
+        /// by the server for a worker: only an operation a worker names
+        /// (`Project.submitted`), only `submitted_prefetch` or a
+        /// `handle_render` with no request.
+        fn request_check(arena: std.mem.Allocator, call: *const Call, d: *Diagnostic) Error!void {
+            const operation = call.operation.?;
+            const name = @tagName(operation);
+            assert(Project.role(operation) == .request);
+            assert(call.kind != .route_prefetch);
+            if (call.context.visitor != 0) {
+                if (call.kind == .submitted_prefetch) {
+                    return refuse(arena, d, "context.visitor: a submitted_prefetch is of an " ++
+                        "operation the server submits for a worker, which has no browser: " ++
+                        "null (with a visitor, .{s} is a request's, and its first trip is a " ++
+                        "route_prefetch)", .{name});
+                }
+                return;
             }
+            if (!Project.submitted(operation)) {
+                if (call.kind == .submitted_prefetch) {
+                    return refuse(arena, d, "kind: .{s} is named by no worker: only an " ++
+                        "operation a worker submits is given a submitted_prefetch", .{name});
+                }
+                return refuse(arena, d, "context.visitor: .{s} is a request's " ++
+                    "operation, and a request has a visitor", .{name});
+            }
+            // A submitted_prefetch's request, which none has, is
+            // `route_check`'s to refuse.
+            if (call.kind == .handle_render and call.route != null) {
+                return refuse(arena, d, "context.visitor: .{s} carries a request here, and a " ++
+                    "request has a visitor (submitted by a worker, it has no request: " ++
+                    "route null)", .{name});
+            }
+            assert(Project.submitted(operation));
+            assert(call.context.visitor == 0);
+            assert(call.context.user == 0); // `context_check`: no user with no visitor.
         }
 
         fn route_check(arena: std.mem.Allocator, call: *const Call, d: *Diagnostic) Error!void {
@@ -349,8 +386,8 @@ pub fn CallTextType(comptime Project: type) type {
                 }
                 return;
             };
-            if (call.kind == .worker_completion) {
-                return refuse(arena, d, "route: a completion has no request", .{});
+            if (call.kind == .submitted_prefetch) {
+                return refuse(arena, d, "route: a submitted operation has no request", .{});
             }
             if (route.path.len == 0 or route.path[0] != '/') {
                 return refuse(arena, d, "route.path: a path begins with /", .{});
@@ -415,14 +452,17 @@ pub fn CallTextType(comptime Project: type) type {
             const max: usize, const name: []const u8 = switch (call.kind) {
                 .route_prefetch => .{ Project.request_body_max, "request_body_max" },
                 // A request's own body on one trip, which the message
-                // carries too; the body `route` returned on two, or a
-                // cron's.
+                // carries too; the body `route` returned on two, a
+                // cron's, or a submitted operation's.
                 .handle_render => if (call.route != null and
                     Project.request_body_max <= Project.body_max)
                     .{ Project.request_body_max, "request_body_max" }
                 else
                     .{ Project.body_max, "body_max" },
-                .worker_completion => .{ protocol.worker_result_max, "worker_result_max" },
+                // The data a worker named, or its failure's
+                // `{worker, ended, data}`: the build holds `body_max` to
+                // both (`protocol.worker_failure_body_max`).
+                .submitted_prefetch => .{ Project.body_max, "body_max" },
             };
             if (call.body.len > max) {
                 return refuse(arena, d, "body: {d} bytes; the most is {d} ({s})", .{
@@ -430,18 +470,6 @@ pub fn CallTextType(comptime Project: type) type {
                     max,
                     name,
                 });
-            }
-            if (call.kind != .worker_completion) {
-                if (call.outcome != null) {
-                    return refuse(arena, d, "outcome: only a completion has one", .{});
-                }
-                return;
-            }
-            const outcome = call.outcome orelse
-                return refuse(arena, d, "outcome: a completion has one", .{});
-            if (outcome != .returned and call.body.len > 0) {
-                return refuse(arena, d, "body: a worker that did not return gives no body " ++
-                    "(outcome {s})", .{@tagName(outcome)});
             }
         }
 
@@ -625,21 +653,28 @@ pub fn CallTextType(comptime Project: type) type {
                         .row_set_count = @intCast(call.rows.len),
                     });
                 },
-                .worker_completion => {
+                .submitted_prefetch => {
                     assert(call.context.visitor == 0);
                     assert(call.context.user == 0);
-                    return sidecar_dispatch.build_worker_completion_frame(
+                    assert(call.route == null);
+                    assert(call.rows.len == 0);
+                    var args: [
+                        sidecar_dispatch.submitted_prefetch_args_max(
+                            Project.body_max,
+                        )
+                    ]u8 = undefined;
+                    const args_len = sidecar_dispatch.build_submitted_prefetch_args(&args, &.{
+                        .context = call.context,
+                        .operation = @intFromEnum(call.operation.?),
+                        .id = call.id,
+                        .body = call.body,
+                    });
+                    return protocol.build_call(
                         buffer,
                         call.request_id,
-                        &.{
-                            .now_ms = call.context.now_ms,
-                            .seed = call.context.seed,
-                            .operation = @intFromEnum(call.operation.?),
-                            .id = call.id,
-                            .outcome = call.outcome.?,
-                            .body = call.body,
-                        },
-                    );
+                        "submitted_prefetch",
+                        args[0..args_len],
+                    ).?;
                 },
             }
         }
@@ -715,12 +750,11 @@ pub fn CallTextType(comptime Project: type) type {
                 .route = null,
                 .body = "",
                 .rows = &.{},
-                .outcome = null,
             };
             switch (kind) {
                 .route_prefetch => try route_prefetch_decode(arena, d, &reader, &call),
                 .handle_render => try handle_render_decode(arena, d, &reader, &call),
-                .worker_completion => try worker_completion_decode(arena, d, &reader, &call),
+                .submitted_prefetch => try submitted_prefetch_decode(arena, d, &reader, &call),
             }
             if (reader.pos != frame.len) {
                 return refuse(arena, d, "frame: {d} bytes after its args, which the handlers " ++
@@ -882,8 +916,9 @@ pub fn CallTextType(comptime Project: type) type {
             return .{ .key = key, .columns = columns, .rows = rows };
         }
 
-        /// `[operation:2][id:16 LE][outcome:1][body_len:2][body]`.
-        fn worker_completion_decode(
+        /// `[operation:2][id:16 LE][body_len:2][body]`
+        /// (`sidecar_dispatch.build_submitted_prefetch_args`).
+        fn submitted_prefetch_decode(
             arena: std.mem.Allocator,
             d: *Diagnostic,
             reader: *Reader,
@@ -892,12 +927,6 @@ pub fn CallTextType(comptime Project: type) type {
             const operation_value = reader.int(u16) orelse return cut(arena, d, reader);
             call.operation = try operation_decode(arena, d, operation_value);
             call.id = reader.int_little(u128) orelse return cut(arena, d, reader);
-            const outcome = reader.int(u8) orelse return cut(arena, d, reader);
-            call.outcome = std.meta.intToEnum(protocol.WorkerOutcome, outcome) catch {
-                return refuse(arena, d, "frame: outcome {d}: not returned, failed or no_answer", .{
-                    outcome,
-                });
-            };
             const body_len = reader.int(u16) orelse return cut(arena, d, reader);
             call.body = reader.take(body_len) orelse return cut(arena, d, reader);
         }
@@ -960,7 +989,7 @@ pub fn CallTextType(comptime Project: type) type {
             const kind_name = try string_of(arena, d, kind_field, "kind");
             const kind = std.meta.stringToEnum(Kind, kind_name) orelse {
                 return refuse(arena, d, "kind: \"{s}\": one of route_prefetch, handle_render, " ++
-                    "worker_completion", .{kind_name});
+                    "submitted_prefetch", .{kind_name});
             };
             const fields: []const []const u8 = switch (kind) {
                 .route_prefetch => &.{ "tiger_web_call", "kind", "context", "route" },
@@ -968,9 +997,7 @@ pub fn CallTextType(comptime Project: type) type {
                     "tiger_web_call", "kind", "operation", "id", "context", "route",
                     "rows",
                 },
-                .worker_completion => &.{
-                    "tiger_web_call", "kind", "operation", "id", "context", "outcome",
-                },
+                .submitted_prefetch => &.{ "tiger_web_call", "kind", "operation", "id", "context" },
             };
             try fields_known(arena, d, top, "", fields, &.{
                 "request_id",
@@ -989,7 +1016,6 @@ pub fn CallTextType(comptime Project: type) type {
                 .route = null,
                 .body = try body_read(arena, d, top),
                 .rows = &.{},
-                .outcome = null,
             };
             if (top.get("request_id")) |value| {
                 call.request_id = try integer_of(arena, d, u64, value, "request_id");
@@ -1009,12 +1035,8 @@ pub fn CallTextType(comptime Project: type) type {
                     const route = top.get("route").?;
                     if (route != .null) call.route = try route_read(arena, d, kind, route);
                 },
-                .worker_completion => {
-                    const name = try string_of(arena, d, top.get("outcome").?, "outcome");
-                    call.outcome = std.meta.stringToEnum(protocol.WorkerOutcome, name) orelse
-                        return refuse(arena, d, "outcome: \"{s}\": one of returned, failed, " ++
-                            "no_answer", .{name});
-                },
+                // No request: not a field of its text (`fields_known`).
+                .submitted_prefetch => assert(top.get("route") == null),
             }
             if (kind == .handle_render) {
                 call.rows = try rows_read(arena, d, top.get("rows").?);
@@ -1069,7 +1091,7 @@ pub fn CallTextType(comptime Project: type) type {
             const fields: []const []const u8 = switch (kind) {
                 .route_prefetch => &.{ "method", "path" },
                 .handle_render => &.{ "method", "path", "params" },
-                .worker_completion => unreachable,
+                .submitted_prefetch => unreachable,
             };
             try fields_known(arena, d, object, "route.", fields, &.{});
             const method_text = try string_of(arena, d, object.get("method").?, "route.method");
@@ -1429,9 +1451,7 @@ pub fn CallTextType(comptime Project: type) type {
             try context_write(w, &call.context);
             switch (call.kind) {
                 .route_prefetch, .handle_render => try route_write(w, call.route),
-                .worker_completion => try w.print("  \"outcome\": \"{s}\",\n", .{
-                    @tagName(call.outcome.?),
-                }),
+                .submitted_prefetch => assert(call.route == null),
             }
             try body_write(arena, w, call.body);
             if (call.kind == .handle_render) {
@@ -1645,8 +1665,10 @@ pub fn time_parse(text: []const u8) ?i64 {
 // =====================================================================
 
 /// A project of every role, for the tests here and `call_text_fuzz.zig`:
-/// reads of none, one and two queries, a worker's operation, a cron and
-/// a native one.
+/// reads of none, one and two queries, a worker, a cron, a native one,
+/// and two operations the worker submits: `thing_made`, which it names
+/// and which has no address, and `add_thing`, its failure operation,
+/// which is a request's too.
 pub const TestProject = struct {
     pub const Operation = enum(protocol.OperationValue) {
         root = 0,
@@ -1656,6 +1678,7 @@ pub const TestProject = struct {
         sweep = 4,
         native_thing = 5,
         add_thing = 6,
+        thing_made = 7,
     };
     pub const request_body_max: u32 = 64;
     pub const body_max: u32 = 128;
@@ -1667,14 +1690,22 @@ pub const TestProject = struct {
         &.{"stale"},
         &.{},
         &.{},
+        &.{"thing"},
     };
 
     pub fn role(operation: Operation) Role {
         return switch (operation) {
-            .root, .get_thing, .list_things, .add_thing => .request,
+            .root, .get_thing, .list_things, .add_thing, .thing_made => .request,
             .make_thing => .worker,
             .sweep => .cron,
             .native_thing => .native,
+        };
+    }
+
+    pub fn submitted(operation: Operation) bool {
+        return switch (operation) {
+            .thing_made, .add_thing => true,
+            .root, .get_thing, .list_things, .make_thing, .sweep, .native_thing => false,
         };
     }
 };
@@ -1693,8 +1724,9 @@ const test_seed: handler_random.Seed = .{0x5e} ** handler_random.seed_size;
 const test_visitor: u128 = 0x0123456789abcdef0123456789abcdef;
 
 /// A CALL of each kind, as a server sends them: one trip with
-/// parameters and every type of cell, two trips, a cron's, a completion
-/// that returned and one that failed, and a route_prefetch.
+/// parameters and every type of cell, two trips, a cron's, the two trips
+/// of an operation a worker named, its failure operation's first trip,
+/// and a route_prefetch.
 fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
     const nan_payload: f64 = @bitCast(@as(u64, 0x7ff8_0000_dead_beef));
     const thing_rows = try arena.dupe([]const protocol.Value, &.{
@@ -1731,7 +1763,6 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
             .columns = &.{ "id", "name", "\xffprice" },
             .rows = thing_rows,
         }}),
-        .outcome = null,
     };
     const two_trips: TestText.Call = .{
         .kind = .handle_render,
@@ -1745,7 +1776,6 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
             .{ .key = "things", .columns = &.{}, .rows = &.{} },
             .{ .key = "count", .columns = &.{"n"}, .rows = &.{&.{.{ .integer = 2 }}} },
         },
-        .outcome = null,
     };
     const cron: TestText.Call = .{
         .kind = .handle_render,
@@ -1756,22 +1786,24 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .route = null,
         .body = "\x00not text\xff",
         .rows = &.{.{ .key = "stale", .columns = &.{"id"}, .rows = &.{} }},
-        .outcome = null,
     };
-    const returned: TestText.Call = .{
-        .kind = .worker_completion,
+    const named: TestText.Call = .{
+        .kind = .submitted_prefetch,
         .request_id = 1,
         .context = .{ .now_ms = 1_765_000_000_000, .visitor = 0, .user = 0, .seed = test_seed },
-        .operation = .make_thing,
+        .operation = .thing_made,
         .id = std.math.maxInt(u128),
         .route = null,
         .body = "{ \"spaced\": true }",
         .rows = &.{},
-        .outcome = .returned,
     };
-    var failed = returned;
-    failed.outcome = .failed;
-    failed.body = "";
+    var named_handle = named;
+    named_handle.kind = .handle_render;
+    named_handle.request_id = 2;
+    named_handle.rows = &.{.{ .key = "thing", .columns = &.{"id"}, .rows = &.{&.{.null}} }};
+    var failure = named;
+    failure.operation = .add_thing;
+    failure.body = "{\"worker\":\"make_thing\",\"ended\":\"no_answer\",\"data\":{\"n\":1}}";
     const route_prefetch: TestText.Call = .{
         .kind = .route_prefetch,
         .request_id = 3,
@@ -1786,14 +1818,14 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .route = .{ .method = .post, .path = "/things", .params = null },
         .body = "{\"name\":\"x\"}",
         .rows = &.{},
-        .outcome = null,
     };
     return arena.dupe(TestText.Call, &.{
         one_trip,
         two_trips,
         cron,
-        returned,
-        failed,
+        named,
+        named_handle,
+        failure,
         route_prefetch,
     });
 }
@@ -1855,10 +1887,19 @@ test "call text: the text names its fields in a developer's terms" {
     text = try TestText.export_text(arena, frame[0..len], &diagnostic);
     try test_contains(text, "\"body_hex\": \"006e6f742074657874ff\"");
     try test_contains(text, "\"route\": null");
+    // A submitted operation's first trip: no request, no browser.
     len = try TestText.call_encode(arena, frame, &calls[3]);
     text = try TestText.export_text(arena, frame[0..len], &diagnostic);
+    try test_contains(text, "\"kind\": \"submitted_prefetch\"");
+    try test_contains(text, "\"operation\": \"thing_made\"");
+    try test_contains(text, "\"id\": \"ffffffffffffffffffffffffffffffff\"");
+    try test_contains(text, "\"visitor\": null");
     try test_contains(text, "\"body_text\": \"{ \\\"spaced\\\": true }\"");
-    try test_contains(text, "\"outcome\": \"returned\"");
+    try testing.expect(std.mem.indexOf(u8, text, "\"route\"") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"rows\"") == null);
+    len = try TestText.call_encode(arena, frame, &calls[5]);
+    text = try TestText.export_text(arena, frame[0..len], &diagnostic);
+    try test_contains(text, "\"body\": {\"worker\":\"make_thing\",\"ended\":\"no_answer\",");
 }
 
 test "call text: an edited text is encoded as edited" {
@@ -1920,11 +1961,15 @@ test "call text: what is not a CALL is refused, naming the field" {
         .{
             "\"operation\": \"list_things\"",
             "\"operation\": \"make_thing\"",
-            "kind: .make_thing is a worker's",
+            "operation: .make_thing is a worker: its function runs in a worker process",
         },
         .{ "\"operation\": \"list_things\"", "\"operation\": \"root\"", "never given" },
         .{ "\"kind\": \"handle_render\"", "\"kind\": \"handle\"", "kind: \"handle\"" },
-        .{ "\"kind\": \"handle_render\"", "\"kind\": \"worker_completion\"", "route: not a field" },
+        .{
+            "\"kind\": \"handle_render\"",
+            "\"kind\": \"submitted_prefetch\"",
+            "route: not a field",
+        },
         .{ "\"tiger_web_call\": 1", "\"tiger_web_call\": 2", "tiger_web_call:" },
         .{ "\"request_id\": 7", "\"request_id\": 7, \"extra\": 1", "extra: not a field" },
         .{ "\"request_id\": 7", "\"request_id\": -7", "request_id: -7" },
@@ -2000,6 +2045,80 @@ test "call text: what is not a CALL is refused, naming the field" {
     }
 }
 
+test "call text: a submitted operation has no visitor; with one, it is a request's" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var diagnostic: Diagnostic = .{};
+    const calls = try test_calls(arena);
+    const named = calls[3];
+    const named_handle = calls[4];
+    const visitor = test_visitor;
+
+    // Accepted: each road an operation is given, by its visitor.
+    var accepted: [5]TestText.Call = .{ named, calls[5], named_handle, calls[1], calls[0] };
+    accepted[3].operation = .add_thing; // A request's two trips, with a visitor.
+    accepted[3].rows = &.{};
+    for (accepted) |call| try TestText.call_check(arena, &call, &diagnostic);
+
+    const Case = struct { call: TestText.Call, message: []const u8 };
+    var cases: [11]Case = undefined;
+    for (&cases) |*case| case.call = named;
+    cases[0].call.context.visitor = visitor;
+    cases[0].message = "context.visitor: a submitted_prefetch is of an operation the server " ++
+        "submits for a worker, which has no browser";
+    cases[1].call.operation = .get_thing;
+    cases[1].message = "kind: .get_thing is named by no worker";
+    cases[2].call = calls[0];
+    cases[2].call.context.visitor = 0;
+    cases[2].call.context.user = 0;
+    cases[2].message = "context.visitor: .get_thing is a request's operation, and a request " ++
+        "has a visitor";
+    cases[3].call = calls[1];
+    cases[3].call.operation = .add_thing;
+    cases[3].call.rows = &.{};
+    cases[3].call.context.visitor = 0;
+    cases[3].call.route = .{ .method = .post, .path = "/things", .params = &.{} };
+    cases[3].message = "context.visitor: .add_thing carries a request here";
+    cases[4].call.operation = .make_thing;
+    cases[4].message = "operation: .make_thing is a worker";
+    cases[5].call = named_handle;
+    cases[5].call.operation = .make_thing;
+    cases[5].call.rows = &.{};
+    cases[5].message = "operation: .make_thing is a worker";
+    cases[6].call.operation = .sweep;
+    cases[6].message = "kind: .sweep is a cron";
+    cases[7].call.operation = .native_thing;
+    cases[7].message = "native Zig handler";
+    cases[8].call.operation = .root;
+    cases[8].message = "never given";
+    cases[9].call.route = .{ .method = .get, .path = "/x", .params = null };
+    cases[9].message = "route: a submitted operation has no request";
+    cases[10].call.rows = named_handle.rows;
+    cases[10].message = "rows: only a handle_render carries rows";
+    for (cases) |case| {
+        diagnostic = .{};
+        try testing.expectError(error.Refused, TestText.call_check(arena, &case.call, &diagnostic));
+        if (std.mem.indexOf(u8, diagnostic.message, case.message) == null) {
+            std.debug.print("expected \"{s}\" in \"{s}\"\n", .{ case.message, diagnostic.message });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // And from a text: the first trip given a visitor.
+    const frame = try arena.create([protocol.frame_max]u8);
+    const len = try TestText.call_encode(arena, frame, &named);
+    const text = try TestText.export_text(arena, frame[0..len], &diagnostic);
+    const given = try std.fmt.allocPrint(arena, "\"visitor\": \"{x:0>32}\"", .{visitor});
+    const edited = try std.mem.replaceOwned(u8, arena, text, "\"visitor\": null", given);
+    try testing.expect(!std.mem.eql(u8, edited, text));
+    diagnostic = .{};
+    const imported = TestText.import_frame(arena, edited, frame, &diagnostic);
+    try testing.expectError(error.Refused, imported);
+    try test_contains(diagnostic.message, "a submitted_prefetch is of an operation");
+}
+
 test "call text: the limits a server holds its CALLs to" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2039,8 +2158,8 @@ test "call text: the limits a server holds its CALLs to" {
     });
     cases[5].message = "route.path: 8193 bytes; the most is 8192";
     cases[6].call = calls[3];
-    cases[6].call.body = long[0 .. protocol.worker_result_max + 1];
-    cases[6].message = "body: 4097 bytes; the most is 4096 (worker_result_max)";
+    cases[6].call.body = long[0 .. TestProject.body_max + 1];
+    cases[6].message = "body: 129 bytes; the most is 128 (body_max)";
     for (cases) |case| {
         diagnostic = .{};
         try testing.expectError(error.Refused, TestText.call_check(arena, &case.call, &diagnostic));

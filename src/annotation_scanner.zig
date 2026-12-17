@@ -72,9 +72,13 @@ const prefetch_declared = body_checks.prefetch_declared;
 const prefetch_keys_agree = body_checks.prefetch_keys_agree;
 const skip_string_literal = body_checks.skip_string_literal;
 const synchronous_message = body_checks.synchronous_message;
-const WorkerCallIterator = body_checks.WorkerCallIterator;
-const worker_outcome_check = body_checks.worker_outcome_check;
+const PrimitiveCallIterator = body_checks.PrimitiveCallIterator;
+const primitive_worker = body_checks.primitive_worker;
+const operation_uses_check = body_checks.operation_uses_check;
+const worker_reads_check = body_checks.worker_reads_check;
+const worker_targets = body_checks.worker_targets;
 const worker_uses_check = body_checks.worker_uses_check;
+const sdk_imports_check = body_checks.sdk_imports_check;
 
 // What an annotation binds, read once (`annotation_binding.zig` says
 // how), and the phases an operation needs.
@@ -193,9 +197,13 @@ pub const Annotation = struct {
     prefetch_keys: []const PrefetchKey = &.{},
     param_hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_hint_count: u8 = 0,
-    /// A worker's `// timeout` directive, in milliseconds. Null: none,
-    /// and the worker has the default (`worker_timeout_ms`).
+    /// A worker's `// timeout` directive, in milliseconds. Null on every
+    /// other phase; a worker without one is refused when it is read.
     timeout_ms: ?u32 = null,
+    /// A worker's `// failed` directive: the operation the framework
+    /// submits when a run of it fails. Null on every other phase; a
+    /// worker without one is refused when it is read.
+    failed: ?[]const u8 = null,
     /// A cron's `// every` directive, in milliseconds. Null on every
     /// other phase; a cron without one is refused when it is read.
     every_ms: ?u32 = null,
@@ -205,11 +213,23 @@ pub const Annotation = struct {
     live: bool = false,
 };
 
-/// A worker's timeout: its directive's, or the default.
+/// A worker's timeout: its directive's. A worker that has none is
+/// refused when it is read (`file_scan`), and nothing is emitted for a
+/// scan with an error.
 pub fn worker_timeout_ms(ann: Annotation) u32 {
     assert(ann.phase == .worker);
-    return ann.timeout_ms orelse protocol.worker_timeout_default_ms;
+    return ann.timeout_ms.?;
 }
+
+/// An operation a worker names, and how: `failure` for its `// failed`
+/// directive, else an `operation.<name>(` of its body
+/// (`worker_targets`). The framework submits it for a run of the worker
+/// (`worker_targets_check` says what it may be).
+pub const WorkerTarget = struct {
+    worker: []const u8,
+    operation: []const u8,
+    failure: bool,
+};
 
 pub const max_annotation_param_hints = 4;
 pub const ParamHint = struct {
@@ -451,7 +471,7 @@ fn parse_param_directive(
 // On the line(s) after a worker's `[worker]` annotation: a whole
 // number and its unit, `s` (seconds) or `m` (minutes), with no space
 // between them, from 1 second to 10 minutes (`protocol.zig` says why
-// those). At most one per worker; none gives the default, 30 seconds.
+// those). Exactly one per worker: there is no default.
 // Nothing else is a duration: no `ms` or `h`, no fraction, no number
 // without its unit.
 // =====================================================================
@@ -573,6 +593,120 @@ pub fn timeout_directive_take(
 pub const PendingTimeout = struct {
     seen: bool = false,
     timeout_ms: ?u32 = null,
+};
+
+/// What the build says of a `[worker]` with no `timeout`, after
+/// "[worker] .name ".
+pub const timeout_missing_message = "has no timeout: say how long it may run, " ++
+    "`// timeout 30s`";
+
+// =====================================================================
+// What runs when a worker fails: `// failed .payment_failed`
+//
+// On the line(s) after a worker's `[worker]` annotation: the operation
+// the framework submits when a run of the worker throws, does not
+// answer by its timeout, or names an operation that does not commit.
+// One name, with its dot, and nothing after it. Exactly one per worker;
+// several workers may name the same one.
+// =====================================================================
+
+pub const FailedError = error{ NoName, NotOneName };
+
+/// What a `failed` directive says: its text, and the operation it names
+/// or how the text is not one name.
+pub const FailedDirective = struct {
+    text: []const u8,
+    operation: FailedError![]const u8,
+};
+
+/// Parse a `failed` directive: a comment whose first word is `failed`.
+/// Null if the line is not one.
+pub fn parse_failed_directive(line: []const u8, prefix: []const u8) ?FailedDirective {
+    const trimmed = std.mem.trimLeft(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const after_prefix = std.mem.trimLeft(u8, trimmed[prefix.len..], " \t");
+    const word = "failed";
+    if (!std.mem.startsWith(u8, after_prefix, word)) return null;
+    const rest = after_prefix[word.len..];
+    // `failed_count`, `failedOver`: another word, a comment.
+    if (rest.len > 0 and is_identifier_char(rest[0])) return null;
+    const text = std.mem.trim(u8, rest, " \t\r");
+    return .{ .text = text, .operation = failed_parse(text) };
+}
+
+/// `.name`: a dot, then the letters, digits and underscores of an
+/// operation's name, as an annotation writes it (`parse_annotation`).
+fn failed_parse(text: []const u8) FailedError![]const u8 {
+    if (text.len == 0 or text[0] != '.') return error.NoName;
+    var end: usize = 1;
+    while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) {
+        end += 1;
+    }
+    if (end == 1) return error.NoName;
+    if (end != text.len) return error.NotOneName;
+    assert(end > 1);
+    return text[1..end];
+}
+
+/// What the build says of a `failed` directive it refuses, after
+/// "[worker] .name failed `text` ".
+pub fn failed_message(err: FailedError) []const u8 {
+    return switch (err) {
+        error.NoName => "names no operation. Write the operation's name with its dot: " ++
+            "`// failed .payment_failed`",
+        error.NotOneName => "is not one operation's name. A worker has one operation that " ++
+            "runs when it fails: `// failed .payment_failed`",
+    };
+}
+
+/// What the build says of a `failed` directive after an annotation that
+/// is not a `[worker]`, after "[phase] .name ".
+pub const failed_not_worker_message = "cannot have a `failed`: only a [worker] can. What " ++
+    "a request's or a cron's [handle] does when it fails is its own status";
+
+/// What the build says of a `[worker]` with no `failed`, after
+/// "[worker] .name ".
+pub const failed_missing_message = "does not say what runs when it fails: " ++
+    "`// failed .operation`";
+
+/// Take a `failed` directive read after the annotation `ann` into
+/// `pending`, or report why it is refused. Returns the errors found.
+pub fn failed_directive_take(
+    writer: anytype,
+    path: []const u8,
+    line: u32,
+    ann_phase: Phase,
+    ann_operation: []const u8,
+    directive: FailedDirective,
+    pending: *PendingFailed,
+) !u32 {
+    if (ann_phase != .worker) {
+        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
+            path, line, user_phase_name(ann_phase), ann_operation, failed_not_worker_message,
+        });
+        return 1;
+    }
+    if (pending.seen) {
+        try writer.print("error: {s}:{d}: [worker] .{s} has a second `failed`. " ++
+            "A worker has one\n", .{ path, line, ann_operation });
+        return 1;
+    }
+    pending.seen = true;
+    pending.operation = directive.operation catch |err| {
+        try writer.print("error: {s}:{d}: [worker] .{s} failed `{s}` {s}\n", .{
+            path, line, ann_operation, directive.text, failed_message(err),
+        });
+        return 1;
+    };
+    assert(pending.operation.?.len > 0);
+    return 0;
+}
+
+/// The `failed` directive read since a `[worker]` annotation: whether
+/// there was one (also one refused), and the operation it named.
+pub const PendingFailed = struct {
+    seen: bool = false,
+    operation: ?[]const u8 = null,
 };
 
 // =====================================================================
@@ -844,8 +978,8 @@ pub fn live_check(
         const refusal: ?[]const u8 = refusal: {
             if (cron_declared(annotations, route.operation)) break :refusal "is a cron: it has " ++
                 "no request and no page";
-            if (worker_declared(annotations, route.operation)) break :refusal "is a worker: its " ++
-                "completion is not a page a browser holds open";
+            if (worker_declared(annotations, route.operation)) break :refusal "is a worker: it " ++
+                "has no page a browser holds open";
             const match = route.route_match orelse break :refusal "has no `// match`: the " ++
                 "server must know from its route table that the request is a GET";
             if (match.method != .get) break :refusal "does not match a GET: a stream is " ++
@@ -992,6 +1126,11 @@ pub const LanguageAdapter = struct {
     /// before it (TypeScript's `): {` and `Promise<{`), or by the
     /// keyword (Zig's `error{`, `struct {`).
     type_braces: enum { after_type_punctuation, after_type_keyword },
+    /// The module a handler imports the SDK from, `worker` and
+    /// `operation` among it (`sdk_imports_check`): the package's own
+    /// name. Empty: the language's handlers are native and take the
+    /// project's `worker` by its name (`const worker = t.worker;`).
+    sdk_specifier: []const u8,
 };
 
 /// Zig adapter.
@@ -1018,6 +1157,7 @@ pub const zig_adapter = LanguageAdapter{
     .constant_keyword = "",
     .declaration_forms = "`pub fn name(`",
     .type_braces = .after_type_keyword,
+    .sdk_specifier = "",
 };
 
 /// TypeScript adapter.
@@ -1050,6 +1190,8 @@ pub const ts_adapter = LanguageAdapter{
     .declaration_forms = "`export function name(`, `export async function name(` or " ++
         "`export const name =`",
     .type_braces = .after_type_punctuation,
+    // `packages/ts/package.json`'s name, which exports only ".".
+    .sdk_specifier = "tigerweb-node",
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -1070,6 +1212,9 @@ comptime {
         assert(a.function_keyword.len > 0);
         assert(a.declaration_forms.len > 0);
         assert(!std.mem.eql(u8, a.export_keyword, a.function_keyword));
+        // A sidecar's handlers import the SDK; native ones are given it.
+        assert((a.runtime == .sidecar) == (a.sdk_specifier.len > 0));
+        for (a.sdk_specifier) |char| assert(char != '"' and char != '\'' and char != '/');
     }
 }
 
@@ -1224,6 +1369,7 @@ const Pending = struct {
     params: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_count: u8 = 0,
     timeout: PendingTimeout = .{},
+    failed: PendingFailed = .{},
     every: PendingEvery = .{},
     live: PendingLive = .{},
 };
@@ -1349,6 +1495,15 @@ const Walk = struct {
                 pending.operation,
                 parse_timeout_directive(line, prefix).?,
                 &pending.timeout,
+            ),
+            .failed => return failed_directive_take(
+                writer,
+                path,
+                line_number,
+                pending.phase,
+                pending.operation,
+                parse_failed_directive(line, prefix).?,
+                &pending.failed,
             ),
             .every => return every_directive_take(
                 writer,
@@ -1504,6 +1659,11 @@ const Walk = struct {
             .skipped => assert(pending.phase == .execute),
             .function => assert(pending.phase != .cron),
         }
+        if (pending.phase == .worker) try walk.worker_directives_check(pending);
+        const failed: ?[]const u8 = if (pending.failed.operation) |operation|
+            try walk.allocator.dupe(u8, operation)
+        else
+            null;
         try walk.annotations.append(.{
             .phase = pending.phase,
             .operation = try walk.allocator.dupe(u8, pending.operation),
@@ -1514,9 +1674,33 @@ const Walk = struct {
             .param_hints = pending.params,
             .param_hint_count = pending.param_count,
             .timeout_ms = pending.timeout.timeout_ms,
+            .failed = failed,
             .live = pending.live.live,
         });
         walk.pending = null;
+    }
+
+    /// A `[worker]` says how long a run of it may take and what runs
+    /// when one fails: neither has a default. One refused was reported
+    /// when it was read (`directive_take`). The worker is registered
+    /// either way, so that what names it is checked against it, and
+    /// nothing is emitted for a scan with an error.
+    fn worker_directives_check(walk: *Walk, pending: Pending) !void {
+        assert(pending.phase == .worker);
+        if (pending.timeout.timeout_ms != null) assert(pending.timeout.seen);
+        if (pending.failed.operation != null) assert(pending.failed.seen);
+        if (!pending.timeout.seen) {
+            try walk.writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
+                walk.path, pending.line, pending.operation, timeout_missing_message,
+            });
+            walk.errors += 1;
+        }
+        if (!pending.failed.seen) {
+            try walk.writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
+                walk.path, pending.line, pending.operation, failed_missing_message,
+            });
+            walk.errors += 1;
+        }
     }
 
     /// The pending annotation is refused: what was duped for it is freed.
@@ -1630,6 +1814,41 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
         }
     }
     return errors;
+}
+
+/// Refuses a body limit too small for the project's workers, in
+/// `.tigerweb`'s terms, before the project file is written. A worker's
+/// failure operation is given the data the worker was dispatched with,
+/// its name and how it ended, up to `protocol.worker_failure_body_max`
+/// bytes; an operation a worker names, the worker's data, up to
+/// `protocol.worker_result_max`. Each is a message body, at most the
+/// project's limit (`body_max`; `http.body_max` when `.tigerweb` sets
+/// none). Pair: `src/app.zig` refuses the same when the project file is
+/// compiled, whoever wrote it. Returns the errors reported.
+pub fn body_max_check(writer: anytype, annotations: []const Annotation, body_max: ?u32) !u32 {
+    comptime assert(protocol.worker_result_max <= protocol.worker_failure_body_max);
+    comptime assert(http.body_max < protocol.worker_failure_body_max);
+    if (body_max) |given| assert(given >= http.body_max_floor and given <= http.body_max_ceiling);
+
+    const worker = for (annotations) |ann| {
+        if (ann.phase == .worker) break ann;
+    } else return 0;
+    const limit = body_max orelse http.body_max;
+    if (limit >= protocol.worker_failure_body_max) return 0;
+    try writer.print("error: .tigerweb: body_max ({d}) is less than {d}, the most a worker's " ++
+        "failure operation is given (the data it was dispatched with, its name and how it " ++
+        "ended), and {s}:{d} has [worker] .{s}: set `body_max = 8192` in .tigerweb", .{
+        limit,
+        protocol.worker_failure_body_max,
+        worker.file,
+        worker.line,
+        worker.operation,
+    });
+    if (body_max == null) {
+        try writer.print(", which sets none (the default is {d})", .{http.body_max});
+    }
+    try writer.writeAll("\n");
+    return 1;
 }
 
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
@@ -1806,15 +2025,23 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
-    // Check exhaustiveness — three handler patterns:
+    // What the workers name: each one's `// failed`, and each
+    // `operation.<name>(` of its body. An operation a worker names that
+    // has no route is submitted, which is a kind of its own.
+    const targets = try worker_targets(allocator, annotations.items, files.items);
+
+    // Check exhaustiveness — four handler patterns:
     // HTTP operations: [route] + [prefetch] + [handle] + [render]
-    // Worker operations: [worker] + [handle]
+    // Workers: [worker]
     // Cron operations: [cron] + [prefetch] + [handle]
+    // Submitted operations (a worker names them, no route): [prefetch] + [handle]
     //
     // The scanner discovers operations from annotations, so the check is
     // per operation, of what its kind needs (`phases_check`). Where a
-    // cron's phases are written, and how many crons, is `cron_check`'s.
-    errors += try annotation_binding.phases_check(stderr, annotations.items);
+    // cron's phases are written, and how many crons, is `cron_check`'s;
+    // what a worker may name, `worker_targets_check`'s.
+    errors += try annotation_binding.phases_check(stderr, annotations.items, targets);
+    errors += try annotation_binding.worker_targets_check(stderr, annotations.items, targets);
     errors += try cron_check(stderr, annotations.items);
 
     // --- Status exhaustiveness check ---
@@ -1900,35 +2127,6 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
-    // --- Worker handler validation ---
-    //
-    // Worker operations have two phases: [worker] + [handle].
-    // The [handle] must test each way a worker can end, as the string
-    // `ctx.outcome` holds (`worker_outcome_check`): a completion handler
-    // that never tests one treats it as another.
-    for (annotations.items) |ann| {
-        if (ann.phase != .worker) continue;
-
-        // Find the [handle] annotation for this worker operation.
-        const handle_ann = for (annotations.items) |h| {
-            if (h.phase == .execute and std.mem.eql(u8, h.operation, ann.operation)) break h;
-        } else continue;
-
-        // A worker's [handle] with none is refused (`phases_check`).
-        const handle_function = switch (handle_ann.binding) {
-            .function => |function| function,
-            .none, .skipped => continue,
-        };
-
-        const handle_content = for (files.items) |f| {
-            if (std.mem.eql(u8, f.path, handle_ann.file)) break f.content;
-        } else continue;
-
-        const line_comment = comment_prefix(handle_ann.file) orelse continue;
-        const body = handle_function.body.text(handle_content);
-        errors += try worker_outcome_check(stderr, handle_ann, body, line_comment);
-    }
-
     // --- Dispatch validation ---
     //
     // A [handle] that calls `worker.<name>(` names a worker: there has
@@ -1936,9 +2134,15 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // no second list to keep in step with it. Only a [handle] can
     // dispatch: what it dispatches is committed with its writes, and no
     // other phase has writes. Where else the name `worker` appears in
-    // a file is `worker_uses_check`'s.
+    // a file is `worker_uses_check`'s; where `operation` does,
+    // `operation_uses_check`'s, which keeps every operation a worker
+    // names one the build reads (`worker_targets`). Both read a bare
+    // word as the SDK's because its module is imported only by name
+    // (`sdk_imports_check`).
     for (files.items) |file| {
+        errors += try sdk_imports_check(file, stderr);
         errors += try worker_uses_check(file, annotations.items, stderr);
+        errors += try operation_uses_check(file, annotations.items, stderr);
     }
     for (annotations.items) |ann| {
         if (ann.phase != .execute) continue;
@@ -1953,8 +2157,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         const line_comment = comment_prefix(ann.file) orelse continue;
         const body = function.body.text(content);
-        var calls = WorkerCallIterator{
+        var calls = PrimitiveCallIterator{
             .tokens = .{ .body = body, .line_comment = line_comment },
+            .word = primitive_worker,
         };
         while (calls.next()) |name| {
             if (worker_declared(annotations.items, name)) continue;
@@ -1964,6 +2169,29 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             );
             errors += 1;
         }
+    }
+
+    // --- A worker's reads ---
+    //
+    // A worker reads one query after another, through `db`, with SQL
+    // written out (`worker_reads_check`): the rule a prefetch's SQL
+    // holds to.
+    for (annotations.items) |ann| {
+        if (ann.phase != .worker) continue;
+        // A [worker] binds its function, or was refused (`file_scan`).
+        const function = ann.binding.function;
+        const content = for (files.items) |f| {
+            if (std.mem.eql(u8, f.path, ann.file)) break f.content;
+        } else unreachable;
+        // find_adapter null is unreachable, as in the SQL validation.
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        errors += try worker_reads_check(
+            stderr,
+            ann,
+            function.header.text(content),
+            function.body.text(content),
+            adapter.comment_prefix,
+        );
     }
 
     // --- Synchronous phases ---
@@ -2184,6 +2412,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // the queries are extracted, above.
     errors += try cron_prefetch_check(stderr, annotations.items);
     errors += try live_check(stderr, annotations.items, files.items);
+    // The body limit the project file is written with, against its
+    // workers. A scan that writes no project file is given no limit.
+    if (project_zig_path != null) {
+        errors += try body_max_check(stderr, annotations.items, opts.body_max);
+    }
 
     // Summary.
     const stdout = std.io.getStdOut().writer();
@@ -2221,7 +2454,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 "--check and commit the registry.\n", .{ path, added });
             std.process.exit(1);
         }
-        registry_derive_mutations(registry.items, annotations.items, files.items);
+        registry_derive_mutations(registry.items, annotations.items, files.items, targets);
         // Rewritten only when it grew: an unchanged registry is left
         // byte for byte as it was committed.
         if (added > 0) try registry_write(allocator, path, registry.items);
@@ -2245,6 +2478,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             manifest_path.?,
             annotations.items,
             registry.items,
+            targets,
             statuses.items,
             op_statuses.items,
             opts.body_max,
@@ -3420,9 +3654,13 @@ pub const OperationEntry = struct {
     /// operation with no scanned handler (deleted, or served by another
     /// handler set) has nothing to prove it, so it stays a write.
     mutation: bool = true,
-    /// The scan holds a `[worker]` phase for it: it is run to complete
-    /// a worker dispatch, never by a request.
+    /// The scan holds a `[worker]` phase for it: it is run for a
+    /// worker dispatch, never by a request.
     worker: bool = false,
+    /// A worker names it (`WorkerTarget`): the framework submits it for
+    /// a run of that worker, and it is a mutation whatever its handle
+    /// writes, so its commit is in the log with the run it records.
+    submitted: bool = false,
 };
 
 const registry_file_size_max = 64 * 1024;
@@ -3717,22 +3955,30 @@ pub fn cron_prefetch_check(writer: anytype, annotations: []const Annotation) !u3
 }
 
 /// Mark as reads the operations whose scanned `[handle]` cannot write,
-/// and as workers those with a `[worker]` phase.
+/// as workers those with a `[worker]` phase, and as submitted those a
+/// worker names (`targets`).
 pub fn registry_derive_mutations(
     registry: []OperationEntry,
     annotations: []const Annotation,
     files: []const FileRecord,
+    targets: []const WorkerTarget,
 ) void {
     for (registry) |*entry| {
         assert(entry.mutation);
         assert(!entry.worker);
+        assert(!entry.submitted);
         if (entry.value == registry_value_root) {
             entry.mutation = false;
             continue;
         }
         entry.worker = worker_declared(annotations, entry.name);
-        // A worker completion is recorded in the WAL whatever it writes.
-        if (entry.worker) continue;
+        entry.submitted = annotation_binding.worker_target_find(targets, entry.name) != null;
+        // `worker_targets_check` refused a worker a worker names.
+        if (entry.worker) assert(!entry.submitted);
+        // A worker has no [handle]: a mutation keeps it out of the
+        // reads. A submitted operation's commit is in the log, with the
+        // end of the run it records, whatever it writes.
+        if (entry.worker or entry.submitted) continue;
         entry.mutation = operation_may_write(annotations, files, entry.name);
     }
 }
@@ -3850,9 +4096,9 @@ pub fn emit_is_worker(w: anytype, registry: []const OperationEntry) !void {
     assert(registry.len > 0);
     assert(!registry[0].worker);
     try w.writeAll(
-        \\    /// The operation completes a worker dispatch: it has a [worker]
-        \\    /// phase, and no route. A request never runs it. An operation
-        \\    /// with no handler in the scan is not known to be one.
+        \\    /// The operation is a worker: it has a [worker] phase, and is run
+        \\    /// for a dispatch. A request never runs it. An operation with no
+        \\    /// handler in the scan is not known to be one.
         \\    pub fn is_worker(op: Operation) bool {
         \\        return switch (op) {
         \\
@@ -3983,6 +4229,7 @@ fn registry_write(
 pub fn manifest_text(
     arena: std.mem.Allocator,
     annotations: []const Annotation,
+    targets: []const WorkerTarget,
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
 ) ![]const u8 {
@@ -4080,7 +4327,7 @@ pub fn manifest_text(
             try w.writeAll("]");
         }
 
-        if (ann.phase == .worker) try emit_manifest_worker(w, ann);
+        if (ann.phase == .worker) try emit_manifest_worker(w, ann, targets);
         if (ann.phase == .cron) try emit_manifest_cron(w, ann);
 
         // Include statuses for execute (handle) phase annotations.
@@ -4121,12 +4368,25 @@ pub fn emit_manifest_function(w: anytype, ann: Annotation) !void {
     }
 }
 
-/// A worker's timeout in its manifest entry, its directive's or the
-/// default: what the server allows a run of it (the project file holds
-/// the same, `worker_timeouts_ms`).
-pub fn emit_manifest_worker(w: anytype, ann: Annotation) !void {
+/// A worker in its manifest entry: its timeout, what the server allows
+/// a run of it; the operation that runs when it fails; and the
+/// operations its body names, in the order it names them (`targets`).
+/// The project file holds the same (`worker_timeouts_ms`,
+/// `worker_failures`, `worker_operations`).
+pub fn emit_manifest_worker(w: anytype, ann: Annotation, targets: []const WorkerTarget) !void {
     assert(ann.phase == .worker);
     try w.print(", \"timeout_ms\": {d}", .{worker_timeout_ms(ann)});
+    try w.print(", \"failed\": \"{s}\"", .{ann.failed.?});
+    try w.writeAll(", \"operations\": [");
+    var count: u32 = 0;
+    for (targets) |target| {
+        if (target.failure) continue;
+        if (!std.mem.eql(u8, target.worker, ann.operation)) continue;
+        if (count > 0) try w.writeAll(", ");
+        try w.print("\"{s}\"", .{target.operation});
+        count += 1;
+    }
+    try w.writeAll("]");
 }
 
 /// A cron's interval in its manifest entry: what the server waits from
@@ -4320,6 +4580,7 @@ pub fn handler_bindings_collect(
     arena: std.mem.Allocator,
     annotations: []const Annotation,
     registry: []const OperationEntry,
+    targets: []const WorkerTarget,
     out_dir: []const u8,
 ) ![]const HandlerBinding {
     var bindings = std.ArrayList(HandlerBinding).init(arena);
@@ -4333,8 +4594,9 @@ pub fn handler_bindings_collect(
         if (adapter.runtime != .native) continue;
 
         // A native operation is a request: a `[worker]` and a `[cron]`
-        // in a Zig file are refused (`phases_check`, `cron_check`).
-        const kind = annotation_binding.operation_kind(annotations, entry.name);
+        // in a Zig file are refused (`phases_check`, `cron_check`), and
+        // so is a worker that names one (`worker_targets_check`).
+        const kind = annotation_binding.operation_kind(annotations, targets, entry.name);
         assert(kind == .request);
         const name = entry.name;
         const route = try handler_phase_bound(arena, annotations, name, .translate, out_dir);
@@ -4444,6 +4706,7 @@ fn generated_write(
     manifest_path: []const u8,
     annotations: []const Annotation,
     registry: []const OperationEntry,
+    targets: []const WorkerTarget,
     statuses: []const []const u8,
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
@@ -4453,9 +4716,16 @@ fn generated_write(
 
     const arena = arena_state.allocator();
     const out_dir = std.fs.path.dirname(project_zig_path) orelse ".";
-    const project_text =
-        try project_zig_text(arena, annotations, registry, statuses, body_max, out_dir);
-    const manifest = try manifest_text(arena, annotations, op_statuses, body_max);
+    const project_text = try project_zig_text(
+        arena,
+        annotations,
+        registry,
+        targets,
+        statuses,
+        body_max,
+        out_dir,
+    );
+    const manifest = try manifest_text(arena, annotations, targets, op_statuses, body_max);
     const digest = build_digest(project_text, manifest);
 
     var project_file = std.ArrayList(u8).init(arena);
@@ -4545,6 +4815,7 @@ pub fn project_zig_text(
     arena: std.mem.Allocator,
     annotations: []const Annotation,
     registry: []const OperationEntry,
+    targets: []const WorkerTarget,
     statuses: []const []const u8,
     body_max: ?u32,
     out_dir: []const u8,
@@ -4561,9 +4832,9 @@ pub fn project_zig_text(
         \\//
         \\// This project as its server is compiled with it: operations,
         \\// statuses, routes, the queries the server runs itself, the
-        \\// workers' timeouts, the crons' intervals, the live operations,
-        \\// and the native handlers. The framework supplies the table
-        \\// types.
+        \\// workers' timeouts, failure operations and the operations they
+        \\// name, the crons' intervals, the live operations, and the native
+        \\// handlers. The framework supplies the table types.
         \\
         \\const std = @import("std");
         \\
@@ -4589,6 +4860,10 @@ pub fn project_zig_text(
     try w.writeAll("\n");
     try emit_worker_timeouts_section(w, annotations, registry);
     try w.writeAll("\n");
+    try emit_worker_failures_section(w, annotations, registry);
+    try w.writeAll("\n");
+    try emit_worker_operations_section(w, registry, targets);
+    try w.writeAll("\n");
     try emit_cron_intervals_section(w, annotations, registry);
     try w.writeAll("\n");
     try emit_live_section(w, annotations, registry);
@@ -4597,15 +4872,14 @@ pub fn project_zig_text(
     try w.writeAll("\n");
     try emit_handlers(
         w,
-        try handler_bindings_collect(arena, annotations, registry, out_dir),
+        try handler_bindings_collect(arena, annotations, registry, targets, out_dir),
     );
     return buf.items;
 }
 
-/// Each worker's timeout, in milliseconds: its directive's, or the
-/// default written out, so that the file states every worker's. One
-/// entry per operation value, as the prefetch table; null for an
-/// operation that is not a worker, or a value no operation has.
+/// Each worker's timeout, in milliseconds: its directive's. One entry
+/// per operation value, as the prefetch table; null for an operation
+/// that is not a worker, or a value no operation has.
 pub fn emit_worker_timeouts_section(
     w: anytype,
     annotations: []const Annotation,
@@ -4616,9 +4890,8 @@ pub fn emit_worker_timeouts_section(
 
     try w.writeAll(
         \\/// Each worker's timeout in milliseconds: how long the server waits
-        \\/// for a run of it to answer. Its `// timeout` directive's, or the
-        \\/// default for a worker that declares none. Indexed by operation
-        \\/// value. Null: not a worker.
+        \\/// for a run of it to answer. Its `// timeout` directive's. Indexed
+        \\/// by operation value. Null: not a worker.
         \\
     );
     try w.print("pub const worker_timeouts_ms = [{d}]?u32{{\n", .{value_count});
@@ -4640,11 +4913,138 @@ pub fn emit_worker_timeouts_section(
         const worker = for (annotations) |ann| {
             if (ann.phase == .worker and std.mem.eql(u8, ann.operation, entry.name)) break ann;
         } else unreachable; // `registry_derive_mutations` found it.
-        const default = if (worker.timeout_ms == null) " (the default)" else "";
-        try w.print("    {d}, // .{s}{s}\n", .{ worker_timeout_ms(worker), entry.name, default });
+        try w.print("    {d}, // .{s}\n", .{ worker_timeout_ms(worker), entry.name });
     }
     assert(registry_next == registry.len);
     try w.writeAll("};\n");
+}
+
+/// Each worker's failure operation: its `// failed` directive's, the
+/// operation the framework submits when a run of the worker fails. One
+/// entry per operation value, as the worker timeouts; null for an
+/// operation that is not a worker, or a value no operation has.
+pub fn emit_worker_failures_section(
+    w: anytype,
+    annotations: []const Annotation,
+    registry: []const OperationEntry,
+) !void {
+    assert(registry.len > 0);
+    const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+
+    try w.writeAll(
+        \\/// Each worker's failure operation: its `// failed` directive's, the
+        \\/// operation the framework submits when a run of it fails. Indexed
+        \\/// by operation value. Null: not a worker.
+        \\
+    );
+    try w.print("pub const worker_failures = [{d}]?Operation{{\n", .{value_count});
+    var registry_next: usize = 0;
+    for (0..value_count) |value| {
+        // Sorted by value, no value twice (`registry_parse`).
+        if (registry[registry_next].value != value) {
+            try w.print("    null, // unused value {d}\n", .{value});
+            continue;
+        }
+        const entry = registry[registry_next];
+        registry_next += 1;
+        if (!entry.worker) {
+            try w.print("    null, // not a worker: .{s}\n", .{entry.name});
+            continue;
+        }
+        const worker = for (annotations) |ann| {
+            if (ann.phase == .worker and std.mem.eql(u8, ann.operation, entry.name)) break ann;
+        } else unreachable; // `registry_derive_mutations` found it.
+        const failure = worker.failed.?;
+        // An operation of the scan (`worker_targets_check`), so of the
+        // registry (`registry_assign`), and submitted.
+        const failure_entry = for (registry) |candidate| {
+            if (std.mem.eql(u8, candidate.name, failure)) break candidate;
+        } else unreachable;
+        assert(failure_entry.submitted);
+        assert(!failure_entry.worker);
+        try w.print("    .{s}, // .{s}\n", .{ failure, entry.name });
+    }
+    assert(registry_next == registry.len);
+    try w.writeAll("};\n");
+}
+
+/// The operations each worker's body names (`operation.<name>(`), in
+/// operation value order: the ones a run of it may submit. One entry
+/// per operation value, as the worker failures; empty for an operation
+/// that is not a worker, a worker that names none, or a value no
+/// operation has.
+pub fn emit_worker_operations_section(
+    w: anytype,
+    registry: []const OperationEntry,
+    targets: []const WorkerTarget,
+) !void {
+    assert(registry.len > 0);
+    const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
+
+    try w.writeAll(
+        \\/// The operations each worker's body names, `operation.<name>(`, in
+        \\/// operation value order: the ones a run of it may submit. Indexed
+        \\/// by operation value. Empty: not a worker, or one that names none.
+        \\
+    );
+    try w.print("pub const worker_operations = [{d}][]const Operation{{\n", .{value_count});
+    var registry_next: usize = 0;
+    for (0..value_count) |value| {
+        // Sorted by value, no value twice (`registry_parse`).
+        if (registry[registry_next].value != value) {
+            try w.print("    &.{{}}, // unused value {d}\n", .{value});
+            continue;
+        }
+        const entry = registry[registry_next];
+        registry_next += 1;
+        if (!entry.worker) {
+            try w.print("    &.{{}}, // not a worker: .{s}\n", .{entry.name});
+            continue;
+        }
+        const count = worker_operations_count(entry.name, targets);
+        // As `zig fmt` writes it: no spaces inside the braces of none or
+        // one, a space inside those of several.
+        const padding = if (count > 1) " " else "";
+        try w.print("    &.{{{s}", .{padding});
+        // In value order: the registry's.
+        var written: u32 = 0;
+        for (registry) |named| {
+            if (!worker_names_operation(entry.name, named.name, targets)) continue;
+            assert(named.submitted);
+            assert(!named.worker);
+            try w.print("{s}.{s}", .{ if (written == 0) "" else ", ", named.name });
+            written += 1;
+        }
+        assert(written == count);
+        try w.print("{s}}}, // .{s}\n", .{ padding, entry.name });
+    }
+    assert(registry_next == registry.len);
+    try w.writeAll("};\n");
+}
+
+/// How many operations `worker`'s body names: `worker_targets` holds
+/// each once per worker.
+fn worker_operations_count(worker: []const u8, targets: []const WorkerTarget) u32 {
+    var count: u32 = 0;
+    for (targets) |target| {
+        if (target.failure) continue;
+        if (std.mem.eql(u8, target.worker, worker)) count += 1;
+    }
+    return count;
+}
+
+/// Whether `worker`'s body names `operation` (`operation.<name>(`).
+fn worker_names_operation(
+    worker: []const u8,
+    operation: []const u8,
+    targets: []const WorkerTarget,
+) bool {
+    for (targets) |target| {
+        if (target.failure) continue;
+        if (!std.mem.eql(u8, target.worker, worker)) continue;
+        if (std.mem.eql(u8, target.operation, operation)) return true;
+    }
+    return false;
 }
 
 /// Each cron's interval, in milliseconds: its `// every` directive's.

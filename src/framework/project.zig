@@ -11,7 +11,9 @@
 //!     project.prefetch_specs(PrefetchSpec)
 //!
 //! A table of plain values is a constant: `worker_timeouts_ms`,
-//! `cron_intervals_ms`, `live_operations`.
+//! `cron_intervals_ms`, `live_operations`. So is a table of operations,
+//! which the generated file's own `Operation` types: `worker_failures`,
+//! `worker_operations`.
 
 const std = @import("std");
 const http = @import("http.zig");
@@ -185,6 +187,137 @@ pub fn worker_timeouts_check(comptime Operation: type, comptime timeouts_ms: any
         for (@typeInfo(Operation).@"enum".fields) |field| {
             if (field.value >= timeouts_ms.len) {
                 @compileError("operation " ++ field.name ++ " has no entry in worker_timeouts_ms");
+            }
+        }
+    }
+}
+
+/// The operation of `Operation` whose value is `value`, or null when no
+/// operation has it.
+fn operation_at(comptime Operation: type, comptime value: usize) ?Operation {
+    for (@typeInfo(Operation).@"enum".fields) |field| {
+        if (field.value == value) return @enumFromInt(value);
+    }
+    return null;
+}
+
+/// What the framework submits for a run of `worker` (`target`, its
+/// failure operation or one its body names), against what it can
+/// submit: an operation of the project, not `root`, not a worker, not a
+/// cron, not live, and a mutation, so that its commit is in the log
+/// with the end of the run it records. Each pairs a refusal of the
+/// scanner's (`worker_target_refusal`). Not live is also implied by a
+/// mutation (`live_operations_check`), and is checked on its own all
+/// the same: a page sent again would run the operation again.
+fn worker_target_check(
+    comptime Operation: type,
+    comptime worker: Operation,
+    comptime target: Operation,
+    comptime cron_intervals_ms: anytype,
+    comptime live_operations: anytype,
+) void {
+    const said = "worker " ++ @tagName(worker) ++ " names " ++ @tagName(target) ++ ", ";
+    if (@intFromEnum(target) == 0) @compileError(said ++ "the root, which is no operation");
+    if (target.is_worker()) @compileError(said ++ "a worker");
+    const value = @intFromEnum(target);
+    if (value < cron_intervals_ms.len and cron_intervals_ms[value] != null) {
+        @compileError(said ++ "a cron");
+    }
+    if (value < live_operations.len and live_operations[value]) {
+        @compileError(said ++ "which is live");
+    }
+    if (!target.is_mutation()) @compileError(said ++ "which is not a mutation");
+}
+
+/// Validate a project's failure operations at compile time
+/// (`worker_failures` in the project file, by operation value): every
+/// worker has a failure operation, and nothing else has one; each is
+/// what the framework can submit (`worker_target_check`). Several
+/// workers may have the same one. The scanner refuses each of these
+/// (`worker_targets_check`); this holds the file to them whoever wrote
+/// it, and is what the server relies on when a run fails.
+pub fn worker_failures_check(
+    comptime Operation: type,
+    comptime failures: anytype,
+    comptime cron_intervals_ms: anytype,
+    comptime live_operations: anytype,
+) void {
+    comptime {
+        @setEvalBranchQuota(1_000 + failures.len * failures.len * 4);
+        for (failures, 0..) |failure_maybe, value| {
+            const operation = operation_at(Operation, value);
+            const worker = if (operation) |op| op.is_worker() else false;
+            if (worker != (failure_maybe != null)) {
+                @compileError(std.fmt.comptimePrint(
+                    "operation {d}: every worker has a failure operation, and only a worker does",
+                    .{value},
+                ));
+            }
+            const failure = failure_maybe orelse continue;
+            worker_target_check(
+                Operation,
+                operation.?,
+                failure,
+                cron_intervals_ms,
+                live_operations,
+            );
+        }
+        // Every operation has an entry: the table is as long as the
+        // highest operation value.
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= failures.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in worker_failures");
+            }
+        }
+    }
+}
+
+/// Validate the operations each worker's body names at compile time
+/// (`worker_operations` in the project file, by operation value): only
+/// a worker names any; each is what the framework can submit
+/// (`worker_target_check`); a worker's are in operation value order,
+/// each once. The scanner refuses each of these (`worker_targets_check`,
+/// `emit_worker_operations_section`); this holds the file to them
+/// whoever wrote it, and is what the server checks a worker's answer
+/// against (`App.worker_names`).
+pub fn worker_operations_check(
+    comptime Operation: type,
+    comptime operations: anytype,
+    comptime cron_intervals_ms: anytype,
+    comptime live_operations: anytype,
+) void {
+    comptime {
+        @setEvalBranchQuota(1_000 + operations.len * operations.len * 4);
+        for (operations, 0..) |named, value| {
+            if (named.len == 0) continue;
+            const worker = operation_at(Operation, value) orelse @compileError(
+                std.fmt.comptimePrint("value {d}: no operation has it, and it names " ++
+                    "operations", .{value}),
+            );
+            if (!worker.is_worker()) {
+                @compileError("operation " ++ @tagName(worker) ++ " names operations, and " ++
+                    "only a worker does");
+            }
+            for (named, 0..) |target, index| {
+                worker_target_check(
+                    Operation,
+                    worker,
+                    target,
+                    cron_intervals_ms,
+                    live_operations,
+                );
+                if (index == 0) continue;
+                if (@intFromEnum(named[index - 1]) >= @intFromEnum(target)) {
+                    @compileError("worker " ++ @tagName(worker) ++ ": the operations it " ++
+                        "names are not in value order, each once");
+                }
+            }
+        }
+        // Every operation has an entry: the table is as long as the
+        // highest operation value.
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= operations.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in worker_operations");
             }
         }
     }

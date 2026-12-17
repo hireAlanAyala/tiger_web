@@ -60,7 +60,15 @@ export interface ManifestAnnotation {
    *  `has_body` is true. */
   function?: string;
   route_match?: { method: string; pattern: string; query_params?: string[] };
-  returns?: string;
+  /** Worker only: how long a run of it may take, in milliseconds, its
+   *  `// timeout` directive's. */
+  timeout_ms?: number;
+  /** Worker only: the operation the framework submits when a run of it
+   *  fails, its `// failed` directive's. */
+  failed?: string;
+  /** Worker only: the operations its body names, `operation.<name>(`,
+   *  in the order it first names them. */
+  operations?: string[];
   /** Prefetch only: the queries the server runs itself (one round trip). */
   queries?: Array<{ params: unknown[] }>;
   /** Prefetch only: the names its queries are returned under, in order. */
@@ -177,12 +185,72 @@ export function manifestAnnotationsCheck(
     if (ann.phase === "cron" && ann.has_body) {
       throw new Error(`manifest: ${where} has a function, and a cron annotates none`);
     }
+    if (ann.phase === "worker") workerDirectivesCheck(ann, where);
     const key = `${ann.phase} ${ann.operation}`;
     if (seen.has(key)) throw new Error(`manifest: ${where}: the annotation is there twice`);
     seen.add(key);
   });
-  for (const operation of operationsOf(annotations as ManifestAnnotation[])) {
-    operationShapeCheck(operation);
+  const operations = operationsOf(annotations as ManifestAnnotation[]);
+  for (const operation of operations) operationShapeCheck(operation);
+  workerTargetsCheck(annotations as ManifestAnnotation[], operations);
+}
+
+/** A worker's `timeout_ms`, `failed` and `operations`, as the scanner
+ *  writes them: each worker says how long it may run and what runs
+ *  when it fails (the scanner's `worker_directives_check`), and names
+ *  operations by their names. */
+function workerDirectivesCheck(ann: ManifestAnnotation, where: string): void {
+  if (!Number.isInteger(ann.timeout_ms) || (ann.timeout_ms as number) <= 0) {
+    throw new Error(`manifest: ${where} has no timeout_ms: a worker says how long it may run`);
+  }
+  if (typeof ann.failed !== "string" || !operationPattern.test(ann.failed)) {
+    throw new Error(`manifest: ${where} has no failed: a worker says what runs when it fails`);
+  }
+  operationNameRefuse("manifest.json", ann.failed);
+  if (!Array.isArray(ann.operations)) {
+    throw new Error(`manifest: ${where} has no operations: the manifest is from an older ` +
+      "tiger-web. Build again with this one");
+  }
+  const named = new Set<string>();
+  for (const name of ann.operations) {
+    if (typeof name !== "string" || !operationPattern.test(name)) {
+      throw new Error(`manifest: ${where}: \`${name}\` in its operations is not an ` +
+        "operation's name");
+    }
+    operationNameRefuse("manifest.json", name);
+    if (named.has(name)) throw new Error(`manifest: ${where} names .${name} twice`);
+    named.add(name);
+  }
+}
+
+/** The operations a worker names, `failed` first and then its body's
+ *  `operations`: each one the sidecar's, and one the framework can
+ *  submit (the scanner's `worker_targets_check`). */
+function workerTargetsCheck(
+  annotations: ManifestAnnotation[], operations: OperationShape[],
+): void {
+  const byName = new Map(operations.map((operation) => [operation.name, operation]));
+  const failures = new Set<string>();
+  for (const ann of annotations) {
+    if (ann.phase === "worker") failures.add(ann.failed as string);
+  }
+  for (const ann of annotations) {
+    if (ann.phase !== "worker") continue;
+    const targets = [ann.failed as string, ...(ann.operations as string[])];
+    targets.forEach((name, i) => {
+      const says = i === 0 ? `says \`// failed .${name}\`` : `calls operation.${name}`;
+      const where = `manifest.json: [worker] .${ann.operation} ${says}`;
+      const target = byName.get(name);
+      if (target === undefined) {
+        throw new Error(`${where}, and .${name} is no operation of the sidecar's`);
+      }
+      if (target.kind === "worker" || target.kind === "cron") {
+        throw new Error(`${where}, and .${name} is a ${target.kind}`);
+      }
+      if (i > 0 && failures.has(name)) {
+        throw new Error(`${where}, and .${name} is what runs when a worker fails`);
+      }
+    });
   }
 }
 
@@ -196,8 +264,18 @@ interface OperationShape {
   phases: Partial<Record<PhaseName, ManifestAnnotation>>;
 }
 
-/** The sidecar's operations, by name: a native one is the server's. */
+/** The sidecar's operations, by name: a native one is the server's.
+ *  An operation is a cron or a worker by its annotation; one with a
+ *  [route] is a request; one with none that a worker names (`failed`
+ *  or `operations`) is submitted, by the framework, for a worker's
+ *  run: the scanner's `operation_kind`. */
 function operationsOf(annotations: ManifestAnnotation[]): OperationShape[] {
+  const targets = new Set<string>();
+  for (const ann of annotations) {
+    if (ann.phase !== "worker") continue;
+    if (typeof ann.failed === "string") targets.add(ann.failed);
+    for (const name of ann.operations ?? []) targets.add(name);
+  }
   const byName = new Map<string, OperationShape>();
   for (const ann of annotations) {
     if (ann.runtime !== "sidecar") continue;
@@ -217,6 +295,11 @@ function operationsOf(annotations: ManifestAnnotation[]): OperationShape[] {
       operation.cronAndWorker ||= operation.kind === "cron";
       if (operation.kind !== "cron") operation.kind = "worker";
     }
+  }
+  for (const operation of byName.values()) {
+    if (operation.kind !== "request") continue;
+    if (operation.phases.route !== undefined) continue;
+    if (targets.has(operation.name)) operation.kind = "submitted";
   }
   return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
@@ -303,7 +386,10 @@ export const phases = table<OperationPhases>({\n`;
     }
     assert(keys.join() === phasesRequired(operation.kind).join(),
       `${operation.name}: its keys are its kind's`);
-    out += `  ${JSON.stringify(operation.name)}: { ${bound.join(", ")} },\n`;
+    // A worker has no phase here: it is the one function of
+    // `workerFunctions`.
+    const entry = bound.length === 0 ? "{}" : `{ ${bound.join(", ")} }`;
+    out += `  ${JSON.stringify(operation.name)}: ${entry},\n`;
   }
   return out + "});\n";
 }
@@ -462,18 +548,27 @@ export type Operation = ${opType};
 `;
 
 // Worker functions — one entry per [worker] annotation, the table
-// written whether or not there is one.
+// written whether or not there is one: the function, how long a run
+// of it may take, the operation the framework submits when a run
+// fails, and the operations its body names (each checked by
+// `manifestAnnotationsCheck`).
 out += `
 export interface WorkerFunction {
   fn: (...args: any[]) => Promise<any>;
-  returns: string;
+  /** How long a run may take, in milliseconds: \`// timeout\`. */
+  timeout_ms: number;
+  /** The operation submitted when a run fails: \`// failed\`. */
+  failed: string;
+  /** The operations its body names, \`operation.<name>(\`. */
+  operations: readonly string[];
 }
 
 export const workerFunctions = table<WorkerFunction>({\n`;
 for (const ann of sidecarAnnotations) {
   if (ann.phase !== "worker") continue;
   out += `  ${JSON.stringify(ann.operation)}: { fn: ${bindingAlias(ann)}, ` +
-    `returns: ${JSON.stringify(String(ann.returns ?? ""))} },\n`;
+    `timeout_ms: ${ann.timeout_ms}, failed: ${JSON.stringify(ann.failed)}, ` +
+    `operations: ${JSON.stringify(ann.operations)} },\n`;
 }
 out += `});\n`;
 

@@ -88,7 +88,7 @@ ref=3f9a0c51d27e4b8890a1c6d2e5f70b13: given up: request .create_order at handle_
 
 It names the operation, the step it was in, the cause and what the user
 was told. When your handler threw, a line before it holds what it threw.
-A worker that did not return has a line of its own, with its dispatch
+A worker's run that failed has a line of its own, with its dispatch
 and why:
 
 ```
@@ -125,8 +125,8 @@ tiger-web failures app.db
 ```
 
 Each line is the time (UTC), the reference, the cause's kind and cause,
-the operation, what kind of work it was (a request, a worker's run or
-completion, a cron, a live page's update), what the user was told, and
+the operation, what kind of work it was (a request, a worker's run, an
+operation a worker submitted, a cron, a live page's update), what the user was told, and
 how long its call to your handlers took:
 
 ```
@@ -184,11 +184,15 @@ what is shown.
 The command only reads. Run it while the server runs, or on a copy.
 
 What is recorded: a request answered with the failure page, a live
-page that could not be sent or updated, a worker that did not return
-(once per run, however often its outcome is delivered), its completion
-when that failed, and a cron's run that failed. A worker or cron put
-off because the server had no room is not a failure, and is not
-recorded.
+page that could not be sent or updated, a worker's run that failed
+(once per run), an operation a worker submitted (the one it named, or
+its failure operation) that did not commit, a dispatch the server
+found unfinished at a start (cause `worker_server_restarted`: its
+worker was not run again, and its failure operation runs with
+`no_answer`), and a cron's run that failed. A worker or cron put off
+because the server had no room is not a failure, and is not recorded.
+A worker's run that named an operation the worker does not name is
+`answer_violation`, a protocol cause: the SDK should have refused it.
 
 ## The flags
 
@@ -504,17 +508,16 @@ NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
 | Field | What it is |
 |---|---|
 | `tiger_web_call` | The text's version: `1` |
-| `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `worker_completion` |
+| `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `submitted_prefetch` (the first trip of an operation a worker submitted: its `prefetch`) |
 | `request_id` | The trip's number on the wire. Optional: 1 when left out |
 | `operation` | The operation's name. Not in a `route_prefetch`: its `route` decides |
 | `id` | The operation's id, 32 hex digits |
 | `context.time_ms`, `context.time` | The operation's time, in milliseconds and as `2026-12-13T00:03:00.077Z` (UTC). Give either, or both alike |
-| `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and a completion have neither |
+| `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and an operation a worker submitted have neither. One operation can be both a request and a submitted one: the visitor tells which |
 | `context.seed` | The seed of the handlers' `random`, 64 hex digits |
-| `route` | The request `route` is run on: `method`, `path` (with its query string) and, in a `handle_render`, `params`, the values the server gave each query. `null` when `route` already ran (the second trip) or for a cron |
+| `route` | The request `route` is run on: `method`, `path` (with its query string) and, in a `handle_render`, `params`, the values the server gave each query. `null` when `route` already ran (the second trip), for a cron, or for an operation a worker submitted. Not in a `submitted_prefetch` |
 | `body`, `body_text`, `body_hex` | The body, exactly one of them: JSON (sent as `JSON.stringify` writes it, with no spaces), text, or bytes as hex |
 | `rows` | In a `handle_render`: one row set per query of the operation's prefetch, in order, each named by its `key` (the name your prefetch returns it under), with its `columns` and `rows` |
-| `outcome` | In a `worker_completion`: `returned`, `failed` or `no_answer`. Only `returned` has a body |
 
 A cell is an integer, a string (text), `null`, `{"real": 2.5}`,
 `{"blob": "00ff"}` (bytes as hex), `{"text_hex": "fffe"}` (text that is
@@ -641,7 +644,7 @@ full ring of 4,096 about nine.
 | `no record has this reference` | The reference is not in the file, or has been written over |
 | `its inputs were not kept` | A production record without `--failures-inputs`: the request is not in it |
 | `no CALL was sent for it` | It failed before your handlers were asked anything |
-| `a worker's run is never replayed` | A worker reaches outside the server. Its record says why it did not return; its completion handler is replayed |
+| `a worker's run is never replayed` | A worker reaches outside the server. Its record says why its run failed; the operation it named, or its failure operation, is replayed |
 | `recorded in another protocol version` | Recorded by another version of the framework |
 | `recorded with another registry of operations` | The project has gained or lost an operation since: its numbers name other operations now |
 | `its handler is native Zig` | A Zig handler is called with no request to record |

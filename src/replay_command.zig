@@ -761,7 +761,7 @@ pub const Unreplayable = enum {
     pub fn reason(unreplayable: Unreplayable) []const u8 {
         return switch (unreplayable) {
             .worker_run => "a worker's run is never replayed: it reaches outside the server. " ++
-                "Its record says why it did not return",
+                "Its record says how it ended; the operation submitted for it replays",
             .protocol_other => "recorded in another protocol version: replay it with a " ++
                 "server of the version that recorded it",
             .registry_other => "recorded with another registry of operations: its operation " ++
@@ -812,7 +812,7 @@ fn refusal(record: *const Replayed, project: Project) ?Unreplayable {
     const function = command.call_function(record.call);
     if (!std.mem.eql(u8, function, "handle_render") and
         !std.mem.eql(u8, function, "route_prefetch") and
-        !std.mem.eql(u8, function, "worker_completion"))
+        !std.mem.eql(u8, function, "submitted_prefetch"))
     {
         return .call_not_sidecar;
     }
@@ -1057,7 +1057,10 @@ fn term_write(out: anytype, term: std.process.Child.Term) !void {
 /// given. The build's digest is not compared: replay gives a CALL as it
 /// was recorded to the handlers as they are now and uses none of this
 /// server's rules, so the registry is what must agree; either of the
-/// project's servers replays.
+/// project's servers replays. Nor is the role (protocol 16): replay's
+/// process is a request one (`packages/ts/src/replay.ts`), and what its
+/// READY states there changes nothing replay sends; either role that
+/// `parse_ready_frame` reads is taken.
 fn ready_check(
     out: anytype,
     process: *HandlersProcess,
@@ -1323,6 +1326,30 @@ test "replay: a record that cannot be replayed is refused, saying why" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "replay: a submitted operation's first trip is replayed, and a completion is no CALL" {
+    // Protocol 16: a worker's run is answered in a worker process and
+    // never replayed; the operation it names, or its failure operation,
+    // is submitted, and its first trip is a `submitted_prefetch`.
+    var call: [64]u8 = undefined;
+    const header = SlotHeader{
+        .reference = 0xabc,
+        .registry_checksum = test_registry,
+        .protocol_version = protocol.protocol_version,
+        .operation = 7,
+        .slot_kind = @intFromEnum(failure_record.SlotKind.submitted),
+        .call_number = 1,
+        .call_len = 11 + "submitted_prefetch".len,
+        .answer_len = 10,
+    };
+    const submitted_len = protocol.build_call(&call, 1, "submitted_prefetch", "").?;
+    var record = Replayed{ .header = header, .call = call[0..submitted_len], .answer = "" };
+    try testing.expectEqual(@as(?Unreplayable, null), refusal(&record, test_project));
+
+    const completion_len = protocol.build_call(&call, 1, "worker_completion", "").?;
+    record.call = call[0..completion_len];
+    try testing.expectEqual(@as(?Unreplayable, .call_not_sidecar), refusal(&record, test_project));
 }
 
 test "replay: a record of protocol 14 is refused, saying its version" {

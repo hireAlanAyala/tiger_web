@@ -2126,7 +2126,14 @@ fn sidecar_connect(env: *Env) void {
     } else @panic("streams fuzz: the sidecar's connection was not accepted");
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
-    protocol.build_ready_frame(&ready, registry_checksum, env.process, 0, App.build_digest);
+    protocol.build_ready_frame(
+        &ready,
+        registry_checksum,
+        env.process,
+        0,
+        App.build_digest,
+        .requests,
+    );
     var wire: [8 + protocol.ready_frame_size]u8 = undefined;
     env.io.inject_bytes(sidecar_client, sim_io.build_wire_frame(&wire, &ready));
     for (0..request_ticks_max) |_| {
@@ -2221,7 +2228,7 @@ const Call = struct {
     user: u128,
     args: []const u8,
 
-    const Function = enum { handle_render, route_prefetch, worker_completion };
+    const Function = enum { handle_render, route_prefetch, submitted_prefetch };
 };
 
 fn call_read(env: *Env, slot_index: u8) Call {
@@ -2299,8 +2306,9 @@ fn call_answer(env: *Env, slot_index: usize, server_seq: u32) void {
     switch (call.function) {
         .handle_render => handle_render_answer(env, call),
         // A transfer and a stream's page both run their queries on one
-        // trip; nothing this fuzzer answers dispatches a worker.
-        .route_prefetch, .worker_completion => unreachable,
+        // trip; nothing this fuzzer answers dispatches a worker, so no
+        // operation is ever submitted.
+        .route_prefetch, .submitted_prefetch => unreachable,
     }
 }
 

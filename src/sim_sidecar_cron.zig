@@ -20,6 +20,7 @@ const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
 const run_server_ticks = sidecar_harness.run_server_ticks;
 const fill_pending_index = sidecar_harness.fill_pending_index;
+const CallFor = sidecar_harness.SimSidecar.CallFor;
 
 const purge: App.Operation = .purge_login_codes;
 const second: App.Operation = project.cron_second;
@@ -212,7 +213,7 @@ test "cron: a run's writes are committed with a log entry stamped with its time"
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
 }
 
-test "cron: a run's worker is dispatched with it, and its completion runs" {
+test "cron: a run's worker is dispatched with it, and what its run names runs" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -228,12 +229,18 @@ test "cron: a run's worker is dispatched with it, and its completion runs" {
     try std.testing.expectEqual(@intFromEnum(purge), header.operation);
     try std.testing.expectEqual(@as(u8, 1), header.dispatch_count);
 
+    // Its run waits for a worker process.
+    h.connect_workers();
     h.run_until(TestHarness.worker_in_flight);
-    h.complete_worker(.success, "{\"charge_id\":\"ch_cron\"}");
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = sidecar_harness.worker_dispatch_id,
+        .data = "{\"charge_id\":\"ch_cron\"}",
+    } });
     try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
-    const completed = h.sidecar.completion_last.?.operation;
-    try std.testing.expectEqual(sidecar_harness.worker_operation, completed);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
+    const submitted = h.sidecar.submitted_handle_last.?.operation;
+    try std.testing.expectEqual(sidecar_harness.worker_named, submitted);
 }
 
 test "cron: a run waits for the mutation turn, and takes no slot while it waits" {
@@ -287,7 +294,7 @@ test "cron: a run waits for a free slot, and takes none while it waits" {
     _ = try cron_run_next(&h, purge);
 }
 
-test "cron: when the turn is given back, a completion goes first, then a cron, then a request" {
+test "cron: when the turn is given back, a submitted operation, then a cron, then a request" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -299,16 +306,20 @@ test "cron: when the turn is given back, a completion goes first, then a cron, t
     _ = try h.dispatch_worker();
     h.prepare_next_request();
 
-    // A mutation holds the turn, unanswered. Meanwhile the worker
-    // answers, another mutation arrives, and the cron comes due: all
-    // three wait for the turn.
+    // A mutation holds the turn, unanswered. Meanwhile the worker's
+    // run ends naming an operation, whose prefetch takes the other
+    // slot; another mutation arrives, and the cron comes due: they wait.
     h.inject_post();
     h.run_server_until(one_slot_handle_pending);
-    h.complete_worker(.success, "{\"charge_id\":\"ch_order\"}");
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = sidecar_harness.worker_dispatch_id,
+        .data = "{\"charge_id\":\"ch_order\"}",
+    } });
     h.inject_post_b();
     h.run_server_until(purge_due);
     run_server_ticks(&h, 10);
-    try std.testing.expect(h.server.mutation_waiting_head != null);
+    try std.testing.expect(h.submitted_in_slot());
     try std.testing.expect(purge_due(&h));
 
     const calls_before = h.sidecar.calls_order_count;
@@ -316,12 +327,21 @@ test "cron: when the turn is given back, a completion goes first, then a cron, t
     try both.a.expect_ok();
     try both.b.expect_ok();
     try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expect(h.sidecar.calls_order_count >= calls_before + 4);
-    const order = h.sidecar.calls_order[calls_before..][0..4];
+    // The first request's CALL; the submitted operation's two (its
+    // prefetch takes a slot without the turn, its handle waits for
+    // it); the cron's; the second request's.
+    try std.testing.expect(h.sidecar.calls_order_count >= calls_before + 5);
+    const order = h.sidecar.calls_order[calls_before..][0..5];
     try std.testing.expect(order[0] == .request);
-    try std.testing.expect(order[1] == .completion);
-    try std.testing.expect(order[2] == .cron);
-    try std.testing.expect(order[3] == .request);
+    const cron_at = std.mem.indexOfScalar(CallFor, order, .cron).?;
+    const request_last = std.mem.lastIndexOfScalar(CallFor, order, .request).?;
+    const submitted_last = std.mem.lastIndexOfScalar(CallFor, order, .submitted).?;
+    try std.testing.expect(submitted_last < cron_at);
+    try std.testing.expect(cron_at < request_last);
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        std.mem.count(CallFor, order, &.{.submitted}),
+    );
 }
 
 test "cron: a run does not disturb a request on another slot" {

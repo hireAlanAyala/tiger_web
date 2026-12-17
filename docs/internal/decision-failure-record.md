@@ -9,8 +9,8 @@ users: `docs/guide/failures.md`. Code: `src/framework/failure_record.zig`
 ## Why
 
 The failure page tells a user nothing on purpose (`decision-teapot.md`),
-and a worker's completion is told only that its worker did not return
-(`ctx.outcome`), never why. Both are sound only if the why is kept for
+and a worker's failure operation is told only how its worker ended
+(`ended`: `threw`, `no_answer`, `operation_failed`), never why. Both are sound only if the why is kept for
 the developer. Before this, it was one line in the server's log and one
 in the sidecar's output, kept as long as the operator kept them.
 
@@ -36,8 +36,10 @@ KiB). Record `sequence` goes to slot `sequence % N`, over the oldest.
 
 A slot header holds the reference, the sequence, the operation's time,
 its wire value and the registry checksum it belongs to, the protocol
-version, the kind of operation (request, worker completion, cron,
-stream, worker run), the stage it was given up in, the cause and its
+version, the kind of operation (request, submitted, cron, stream,
+worker run; kind 2 was "worker completion" until 2026-12-17, renamed
+without a format change: a record written before reads as what it
+was, a slot that resolved a dispatch), the stage it was given up in, the cause and its
 kind, what the user was told (nothing applied, failed, saved but not
 shown) and, when saved, the log entry that holds what was applied,
 and which of its operation's CALLs the frames are (`call_number`, from
@@ -45,8 +47,9 @@ and which of its operation's CALLs the frames are (`call_number`, from
 answered that CALL (`handlers_fingerprint`, below; format version 3),
 and how long the CALL took (`call_ticks` and `call_tick_ms`, below;
 format version 4). A
-worker's run or completion adds its dispatch (log entry and index) and
-attempt. The failure text follows, at most 1,024 bytes: the sidecar's
+worker's run or a submitted operation adds its dispatch (log entry and
+index) and attempt: 1 for a run and for the named operation, 2 for the
+failure operation that followed a named one. The failure text follows, at most 1,024 bytes: the sidecar's
 (what a handler threw), or, for `write_failed`, the database's
 (`Storage.write_failure`: SQLite's message, which write, its SQL, never
 its parameters; added 2026-12-13, `decision-application-rules.md`). Two
@@ -72,12 +75,11 @@ seed, so a run is the same for its seed.
 A worker's run holds no slot. It takes a reference of its own when its
 CALL is sent, kept in memory beside the run
 (`WorkerDispatch.Entry.reference`), so the lines about its deadline or
-its process ending, which come before any completion, carry it. It is
-not in the log of writes or on the wire: a run sent again after a
-restart takes a new one. This was the smallest choice that needs no log
-or wire change. The completion that follows has its own reference, as
-every slot does; the two are joined by the dispatch and attempt both
-records name.
+its process ending, which come before any submitted operation, carry
+it. It is not in the log of writes or on the wire. This was the
+smallest choice that needs no log or wire change. The operation
+submitted after it has its own reference, as every slot does; the two
+are joined by the dispatch both records name.
 
 ## What production keeps, and why
 
@@ -205,6 +207,11 @@ gives up names a cause; `kind_of` maps each to its kind.
 | `sidecar_closed` | infrastructure | the sidecar's connection closed with the CALL unanswered |
 | `time_limit` | infrastructure | no answer in time; the process killed |
 | `worker_process_ended` | infrastructure | a worker's run cut off by its process ending |
+| `worker_server_restarted` | infrastructure | a dispatch the log held unresolved at start, ended `no_answer` without its worker running (added 2026-12-17) |
+
+A RESULT that names an operation that does not exist, or one the
+worker's source does not name, is `answer_violation`, the run's
+failure: no cause of its own was needed.
 
 ## What is recorded
 
@@ -214,19 +221,18 @@ a record:
 - A request answered with the failure page, and a stream's first render
   that fails (its client is told to ask again and shown nothing).
 - A stream's re-render that fails.
-- A worker's completion that does not commit.
+- An operation a worker submitted (named or failure) that does not
+  commit.
 - A cron's run that fails, including one whose CALL never went out (its
   query failed, or the send failed).
-- A worker's run that did not return: one record per run, never per
-  delivery of its outcome.
+- A worker's run that failed: one record per run.
 
 Not recorded, each on purpose:
 
-- A worker's completion or a cron's run refused for room the server
-  lacks now: not a failure. The completion is delivered again; the cron
-  runs again without counting a failure. Its line says so.
-- A completion whose CALL could not be sent: its outcome is still
-  pending and is delivered again.
+- A cron's run refused for room the server lacks now: not a failure.
+  The cron runs again without counting a failure. Its line says so.
+- A worker's end waiting for a pipeline slot or a request sidecar: it
+  stays in the pending index and is submitted when one is free.
 - A request answered without a slot (no sidecar ready, every slot
   stuck): it has no reference, its page none, and no record. In
   development its page says so (below).
@@ -234,10 +240,14 @@ Not recorded, each on purpose:
 ## Workers
 
 A worker talks to the outside, so it is never replayed; its record
-explains. A run that threw, returned too much, asked too many queries,
-passed its deadline or lost its process leaves one record, with its
-dispatch, its attempt (the runs started so far), the cause, and, when
-it threw, its text. A run's record keeps no frames: deferred below.
+explains. A run that threw, gave an answer the server refused, asked
+too many queries, passed its deadline or lost its process leaves one
+record, with its dispatch, its attempt, the cause, and, when it threw,
+its text. A run has one attempt since 2026-12-17: no worker is run
+again, so `attempt` is always 1 for a run (it counted the runs started,
+up to three, before). A dispatch found unresolved at start leaves one
+record of its own (`worker_server_restarted`). A run's record keeps no
+frames: deferred below.
 
 ## Every call, in development (decided 2026-12-12)
 
@@ -262,8 +272,8 @@ successes recorded too, not only failures.
   reference, numbered 1 and 2, so the route and prefetch trip can be
   replayed as well as the handle and render trip. Only the slot's last
   CALL survives in shared memory, so the first is recorded before the
-  second is written over it. Completions, crons' runs and streams'
-  re-renders are recorded the same way. A worker's run is not: it is
+  second is written over it. Submitted operations, crons' runs and
+  streams' re-renders are recorded the same way. A worker's run is not: it is
   never replayed. Format version 2; a file of version 1 is moved aside.
 - **When.** Not when the answer is taken: the operation can still fail
   after it (its writes, its queries, the mutation turn's wait), and its
@@ -617,8 +627,9 @@ is `docs/guide/failures.md`, "Editing a request and running it").
 - **One encoder, in Zig.** The text is read by the server binary, which
   knows the project's operations, its body limits and its prefetch
   keys, and encodes the frame with the builders it sends CALLs with:
-  `HandleRenderType.build_frame`, `build_worker_completion_frame`, and
-  `build_route_prefetch_args`, taken out of `server.zig` for it. The
+  `HandleRenderType.build_frame`, `build_route_prefetch_args`, taken
+  out of `server.zig` for it, and `build_submitted_prefetch_args`
+  (`build_worker_completion_frame` until 2026-12-17). The
   frame then goes through the replay path that exists
   (`replay_command.run_text`): the same pipes, the SDK's
   `sidecarDispatch` and its guard. No CALL is written in TypeScript, no
@@ -635,7 +646,7 @@ is `docs/guide/failures.md`, "Editing a request and running it").
   unit test per kind with every cell type; the sim harness exports
   every CALL its records keep at the end of each test
   (`sim_sidecar_harness.zig`, `calls_as_text_check`: route_prefetch,
-  handle_render and worker_completion; it skips the two-trip CALLs
+  handle_render and submitted_prefetch; it skips the two-trip CALLs
   whose simulated declarations are not the operation's keys); the
   end-to-end test exports every CALL of a session; `call_text_fuzz.zig`
   (a fuzzer of its own, in `tiger-fuzz`, on a test project of every
@@ -644,15 +655,17 @@ is `docs/guide/failures.md`, "Editing a request and running it").
 - **Outside input.** Every limit the server holds its own CALLs to is
   checked, with a message that names the field and the limit: the body
   (`request_body_max` for a request's own bytes, `body_max` for a body
-  `route` returned or a cron's, `worker_result_max` for a completion),
+  `route` returned, a cron's or a submitted operation's),
   the path (`http.max_header_size`), the parameters (one list per
   query, `parameters_max`, `handle_render_params_max`), the columns
   (`columns_max`, `column_name_max`), a cell (`cell_value_max`), the
   room for rows (`rows_max`), and the context's rules (a time of 1 to
   2^53, no user without a visitor, a seed not all zeros). An operation
   of another build, root, a native one, a kind its role is not given
-  (a worker's operation only completed, a cron's run with no request
-  and no browser, a request with a visitor), a field that does not
+  (a worker's operation never: it runs in a worker process; a cron's
+  run with no request and no browser; a submitted operation with no
+  visitor, by `submitted_prefetch` or a `handle_render` with no route;
+  a request with a visitor), a field that does not
   belong and a field given twice are refused. A text is at most
   `text_size_max` (16 frames, with its reasoning).
 - **Exit.** 0 when the handlers answered (success, a route declined, a
@@ -694,7 +707,7 @@ from the slot header's padding.
   and every worker's run, and nothing else: the writer asserts it. A
   run is timed from `Entry.dispatched_tick` to `Entry.answered_tick`
   (set by `poll_completions` when its RESULT or its last query arrived,
-  not when its completion was taken, which may wait for a slot), or to
+  not when its end was taken), or to
   its deadline or its process's end.
 - **Ticks, not the monotonic clock.** The tick is the server's unit of
   time and the one its limits count in; it is the same under the

@@ -21,8 +21,8 @@ ctx.random.bytes("token", 32)          // n bytes, 1 <= n <= 256 (a Uint8Array)
 ```
 
 `req.random` in `route`, `msg.random` in `prefetch` (as `msg.now`),
-`ctx.random` in `handle` and `render`, and in the `handle` of a
-worker's completion and of a cron's run. A native Zig handler has
+`ctx.random` in `handle` and `render`, and in the `handle` of an
+operation a worker's run submitted and of a cron's run. A native Zig handler has
 `ctx.fw.random` in `handle` and `render` (beside `ctx.fw.now`), with
 `id(name) u128`, `int(name, n) u32` and `bytes(name, buffer)`.
 
@@ -48,8 +48,9 @@ Taken when the slot takes its reference (`slot_reference_take` in
 is calibrated at 2.1 to 2.7 µs). Held on the slot beside the reference
 (`PipelineSlot.random`) and cleared with it in `pipeline_reset`. Every
 CALL of the operation carries it, after the user, in the operation's
-context (`protocol.operation_context_size`, 72 bytes; protocol 13). A
-worker's completion and a cron's run are operations of their own and
+context (`protocol.operation_context_size`, 72 bytes; protocol 13). An
+operation a worker's run submitted (since 2026-12-17; a worker's
+completion before) and a cron's run are operations of their own and
 have their own, as they have their own time and reference.
 
 **Why the key.** The reference is shown: on the failure page, at the

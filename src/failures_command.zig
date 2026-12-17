@@ -463,6 +463,8 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
     try fields.append(.{ .label = "flag", .value = enum_name(protocol.ResultFlag, flag) });
     var page: ?[]const u8 = null;
     const route = std.mem.eql(u8, function, "route_prefetch");
+    const submitted = std.mem.eql(u8, function, "submitted_prefetch");
+    assert(!(route and submitted));
     const decoded = switch (std.meta.intToEnum(protocol.ResultFlag, flag) catch {
         try fields.append(.{ .label = "data", .value = try bytes_text(arena, reader.bytes) });
         return .{ .fields = fields.items, .page = null };
@@ -472,6 +474,8 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
         .rerouted => route_answer_decode(arena, &fields, &reader),
         .success => if (route)
             route_answer_decode(arena, &fields, &reader)
+        else if (submitted)
+            declarations_decode(arena, &fields, &reader)
         else
             handle_answer_decode(arena, &fields, &reader, &page),
     };
@@ -574,6 +578,16 @@ fn route_answer_decode(
     }) });
     const body = try reader.take(try reader.int(u16, .big));
     try fields.append(.{ .label = "body", .value = try bytes_text(arena, body) });
+    try declarations_decode(arena, fields, reader);
+}
+
+/// A prefetch's declarations: the end of a route's answer, and the
+/// whole of a submitted_prefetch's (`declarationsEncode`, `answer.ts`).
+fn declarations_decode(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    reader: *Reader,
+) !void {
     const query_count = (try reader.take(1))[0];
     try fields.append(.{
         .label = "queries",
@@ -746,8 +760,8 @@ pub fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !
         handle_render_write(out, &reader, names, registry)
     else if (std.mem.eql(u8, function, "route_prefetch"))
         route_prefetch_write(out, &reader)
-    else if (std.mem.eql(u8, function, "worker_completion"))
-        worker_completion_write(out, &reader, names, registry)
+    else if (std.mem.eql(u8, function, "submitted_prefetch"))
+        submitted_prefetch_write(out, &reader, names, registry)
     else
         out.writeAll("call args         not read: an unknown function\n");
     decoded catch |err| switch (err) {
@@ -825,11 +839,12 @@ fn route_prefetch_write(out: anytype, reader: *Reader) !void {
     try body_write(out, try reader.take(try reader.int(u16, .big)));
 }
 
-/// `[operation][id][outcome][body_len][body]`.
-fn worker_completion_write(out: anytype, reader: *Reader, names: Names, registry: u32) !void {
+/// `[operation][id][body_len][body]` (`sidecar_dispatch.zig`): the
+/// operation the server submitted for a worker's run, and what it gave
+/// it. A file of a server before protocol 16 may hold a
+/// `worker_completion`, which is not read (an unknown function).
+fn submitted_prefetch_write(out: anytype, reader: *Reader, names: Names, registry: u32) !void {
     try operation_value_write(out, reader, names, registry);
-    const outcome = (try reader.take(1))[0];
-    try out.print("call outcome      {s}\n", .{enum_name(protocol.WorkerOutcome, outcome)});
     try body_write(out, try reader.take(try reader.int(u16, .big)));
 }
 

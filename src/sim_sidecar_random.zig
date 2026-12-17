@@ -1,7 +1,7 @@
 //! Sidecar sim tests: the handlers' randomness. Every CALL of one
-//! operation carries the same seed; every operation (a request, a
-//! worker's completion, a cron's run) has its own; and the seed is the
-//! HMAC of the operation's reference under the server's key
+//! operation carries the same seed; every operation (a request, one a
+//! worker's run submitted, a cron's run) has its own; and the seed is
+//! the HMAC of the operation's reference under the server's key
 //! (`framework/handler_random.zig`, `docs/internal/decision-handler-random.md`).
 
 const std = @import("std");
@@ -131,7 +131,7 @@ test "random: a native handle and render draw from the operation's seed, the sam
     try std.testing.expectEqual(expected, native_script.random_id_render);
 }
 
-test "random: a worker's completion and a cron's run each carry a seed of their own" {
+test "random: an operation a run submitted and a cron's run each carry a seed of their own" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -147,17 +147,24 @@ test "random: a worker's completion and a cron's run each carry a seed of their 
 
     h.connect_http();
     _ = try h.dispatch_worker();
-    h.complete_worker(.success, "{}");
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = sidecar_harness.worker_dispatch_id,
+        .data = "{}",
+    } });
     h.run_until(TestHarness.worker_lifecycle_settled);
-    // The request's CALL, then its worker's completion.
-    try std.testing.expectEqual(@as(u32, 2), h.sidecar.call_times_count);
-    try std.testing.expect(h.sidecar.call_times[1].function == .worker_completion);
+    // The request's CALL, then the submitted operation's two, which
+    // share one seed: one operation's.
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.call_times_count);
+    try std.testing.expect(h.sidecar.call_times[1].function == .submitted_prefetch);
+    try std.testing.expect(h.sidecar.call_times[2].function == .handle_render);
     const request = call_seed(&h, 0);
-    const completion = call_seed(&h, 1);
-    try std.testing.expect(!std.mem.allEqual(u8, &completion, 0));
-    try std.testing.expect(!seeds_equal(request, completion));
-    try std.testing.expect(!seeds_equal(completion, cron_first));
-    try std.testing.expect(!seeds_equal(completion, cron_second));
+    const submitted = call_seed(&h, 1);
+    try std.testing.expect(seeds_equal(submitted, call_seed(&h, 2)));
+    try std.testing.expect(!std.mem.allEqual(u8, &submitted, 0));
+    try std.testing.expect(!seeds_equal(request, submitted));
+    try std.testing.expect(!seeds_equal(submitted, cron_first));
+    try std.testing.expect(!seeds_equal(submitted, cron_second));
 }
 
 test "random: a request that waits for the mutation turn before its slot takes a new seed" {

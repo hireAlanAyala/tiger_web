@@ -55,8 +55,9 @@ else.
   and with one run at a time 16 due together means the last waits for
   15 others.
 - **Status and session action.** The status is only logged. The
-  session action is read from the answer and dropped, as a worker
-  completion's is: both have no connection, so no cookie is written
+  session action is read from the answer and dropped, as that of an
+  operation a worker submitted is: both have no connection, so no
+  cookie is written
   (`commit_render_sidecar`, the branch with no connection).
 - **TypeScript only.** A `[cron]` in a Zig file is refused by the build.
 
@@ -87,20 +88,22 @@ starts (`start`) and how it ended (`finish`).
 
 ### The server's side (`src/framework/server.zig`)
 
-- **Where a run is tried.** In `resume_mutation_waiter`, after worker
-  completions and before the requests that wait for the turn, and in
-  `poll_sidecar`, after completions. Completions go first because they
-  free places for workers; crons go before waiting requests because a
+- **Where a run is tried.** In `resume_mutation_waiter`, after the
+  operations for workers' ends (`submitted_start`; worker completions
+  until 2026-12-17) and before the requests that wait for the turn, and
+  in `poll_sidecar`, after them. They go first because they free places
+  for workers; crons go before waiting requests because a
   cron that writes would otherwise wait as long as requests keep
   coming. Conditions, all required, else the cron stays due and nothing
   is taken: a sidecar ready, no cron running, an idle slot, and for a
   cron that writes the mutation turn free.
 - **Slot kinds are explicit.** `PipelineSlot.kind` is `request`,
-  `worker_completion` or `cron` (`none` when idle), set where the slot
-  is taken. `invariants` pairs each with its field (a connection, the
-  worker's entry, the cron's index), checks at most one cron slot, and
-  that it is the one the schedule says is running. The branches that
-  read "no connection" as "a completion" now name the kind.
+  `submitted` (`worker_completion` until 2026-12-17), `cron` or
+  `stream` (`none` when idle), set where the slot is taken. `invariants`
+  pairs each with its field (a connection, the dispatch it resolves,
+  the cron's index), checks at most one cron slot, and that it is the
+  one the schedule says is running. The branches that read "no
+  connection" as "a completion" now name the kind.
 - **The run reuses the handle_render CALL with no route**, the frame
   the second half of two trips already sends: operation, an id of
   zeros, an empty body, the rows the server read, and the run's time.

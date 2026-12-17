@@ -279,19 +279,23 @@ const refused_arrow_said = "error: src/refused_arrow.ts:1: [handle] .refused_arr
     "`handle`, an arrow function with no `;` at its end: the build cannot tell where it " ++
     "stops. End it with `;`\n";
 
-/// A worker's handle with no function.
+/// A worker's failure operation, its [handle] with no function.
 const refused_skip_source =
     \\// [worker] .refused_skip
-    \\export async function refused_skip(input: unknown) {
-    \\  return input;
+    \\// timeout 1s
+    \\// failed .refused_skip_failed
+    \\export async function refused_skip() {}
+    \\
+    \\// [prefetch] .refused_skip_failed
+    \\export function prefetch() {
+    \\  return {};
     \\}
     \\
-    \\// [handle] .refused_skip
+    \\// [handle] .refused_skip_failed
     \\
 ;
-const refused_skip_said = "error: src/refused_skip.ts:6: [handle] .refused_skip has no " ++
-    "function under it: a worker's [handle] commits what the worker returned, so it cannot " ++
-    "be skipped\n";
+const refused_skip_said = "error: src/refused_skip.ts:11: [handle] .refused_skip_failed has " ++
+    "no function under it: an operation a worker submits has a [handle] with a function\n";
 
 /// One phase of an operation in two files.
 const refused_twice_source =

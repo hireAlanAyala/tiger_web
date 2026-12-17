@@ -19,11 +19,12 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { submittedOf } from "../src/dispatch.ts";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
   buildCallFrame, cell_value_max, declarations_max, frame_max, operation_context_size, page_max,
-  queries_max, ResultFlag, sql_max, writes_max,
+  ProcessRole, queries_max, ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -58,9 +59,6 @@ const whoSeen: Record<string, unknown> = {};
 const randomSeen: Record<string, unknown> = {};
 // What `session_answer`'s handle returns.
 let sessionReturned: unknown = "ok";
-// What `outcome_*`'s handles were given: the outcome, and what reading
-// `ctx.body` gave or threw.
-let outcomeSaw: { outcome: unknown; body: string } | null = null;
 // What the cron's handle was given, and the session it answers.
 let cronSaw: any = null;
 let cronSession: unknown = null;
@@ -103,8 +101,12 @@ function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
  *  handle, an empty page. */
 const requestPhases = { route: () => null, prefetch: () => ({}), handle: null, render: () => "" };
 
-/** The operations whose completions these tests send: workers. */
-const workerOperations = ["time_completion", "outcome_switch", "outcome_body", "session_completion"];
+/** The worker these tests' submitted operations are named by: a worker
+ *  is one function, and has no phases. */
+const workerName = "notify";
+/** The operations it submits: its failure operation first. Each is a
+ *  prefetch and a handle, run with no browser. */
+const submittedOperations = ["time_submitted", "session_submitted"];
 /** A cron is a prefetch and a handle. */
 const cronOperations = ["cron_sweep"];
 
@@ -259,40 +261,14 @@ const handlers: Record<string, any> = {
       return "t";
     },
   },
-  time_completion: {
+  // A worker: one function, run in a worker process, never here.
+  [workerName]: {},
+  time_submitted: {
+    prefetch: () => ({}),
     handle: (ctx: any) => {
-      timeSeen.completion = ctx.now;
-      whoSeen.completion = [ctx.visitor, ctx.user];
-      randomSeen.completion = ctx.random.id("order");
-      return "ok";
-    },
-  },
-  // A completion that switches on its outcome, as the guide's do, and
-  // writes the worker's body only when it returned. Its context is
-  // passed to a helper whatever the outcome: that is not a read.
-  outcome_switch: {
-    handle: (ctx: any, db: any) => {
-      const helper = (c: any) => c.id;
-      helper(ctx);
-      switch (ctx.outcome) {
-        case "returned":
-          outcomeSaw = { outcome: ctx.outcome, body: JSON.stringify(ctx.body) };
-          db.execute("UPDATE t SET a = ?1", ctx.body.a);
-          return "ok";
-        case "failed":
-        case "no_answer":
-          outcomeSaw = { outcome: ctx.outcome, body: "(not read)" };
-          return "ok";
-      }
-      throw new Error(`outcome ${ctx.outcome}`);
-    },
-  },
-  // A completion that reads the body whatever the outcome.
-  outcome_body: {
-    handle: (ctx: any, db: any) => {
-      outcomeSaw = { outcome: ctx.outcome, body: "(reading)" };
-      db.execute("UPDATE t SET a = ?1", ctx.body.a);
-      outcomeSaw.body = JSON.stringify(ctx.body);
+      timeSeen.submitted = ctx.now;
+      whoSeen.submitted = [ctx.visitor, ctx.user];
+      randomSeen.submitted = ctx.random.id("order");
       return "ok";
     },
   },
@@ -301,8 +277,9 @@ const handlers: Record<string, any> = {
     handle: () => sessionReturned,
     render: () => "s",
   },
-  // A completion that tries to change a session.
-  session_completion: {
+  // An operation a worker submits that tries to change a session.
+  session_submitted: {
+    prefetch: () => ({}),
     handle: () => ({ status: "ok", session: "signOut" }),
   },
   // A cron: a prefetch and a handle, run by the server with no request.
@@ -330,12 +307,19 @@ const handlers: Record<string, any> = {
 
 const phases = table<any>(Object.fromEntries(Object.entries(handlers).map(([name, entry]) => [
   name,
-  workerOperations.includes(name) || cronOperations.includes(name)
+  name === workerName || submittedOperations.includes(name) || cronOperations.includes(name)
     ? entry : { ...requestPhases, ...entry },
 ])));
 
 const OperationValues: Record<string, number> = {};
 Object.keys(handlers).forEach((name, index) => { OperationValues[name] = index + 1; });
+
+const workers = table({
+  [workerName]: {
+    fn: async () => {}, timeout_ms: 30_000, failed: submittedOperations[0],
+    operations: submittedOperations.slice(1),
+  },
+});
 
 const registry: SidecarRegistry = {
   phases,
@@ -382,8 +366,8 @@ const registry: SidecarRegistry = {
   // A project's own body limit (`body_max` in .tigerweb), not the default.
   bodyMax: 5_000,
   crons: table({ cron_sweep: 60_000 }),
-  workerFunctions: table(Object.fromEntries(workerOperations.map((name) =>
-    [name, { fn: async () => ({}), returns: "" }]))),
+  workerFunctions: workers,
+  submitted: submittedOf(workers),
   // The build the table is of, as the generated module gives it.
   buildDigest: 0xd16e57n << 64n | 0xb0b1dn,
 };
@@ -414,9 +398,11 @@ const processId = await new Promise<bigint>((resolve) => {
     connection.on("data", (data) => {
       received = Buffer.concat([received, data]);
       // [len:4 BE][crc:4][tag:1][version:2][checksum:4][process:8 BE]
-      // [handlers_fingerprint:16 BE][build_digest:16 BE]
-      if (received.length >= 8 + 47) {
-        check("READY is 47 bytes", received.readUInt32BE(0) === 47 && received.length === 8 + 47);
+      // [handlers_fingerprint:16 BE][build_digest:16 BE][role:1]
+      if (received.length >= 8 + 48) {
+        check("READY is 48 bytes", received.readUInt32BE(0) === 48 && received.length === 8 + 48);
+        check("READY names the process a requests process",
+          received[8 + 47] === ProcessRole.requests);
         check("READY carries the handlers' fingerprint it was given",
           received.readBigUInt64BE(8 + 15) === 0xfeedn && received.readBigUInt64BE(8 + 23) === 0xf00dn);
         check("READY carries the build's digest of its generated table",
@@ -441,7 +427,7 @@ interface Who { visitor: bigint; user: bigint }
 const requestWho: Who = { visitor: 0xf1n << 120n | 0xabn, user: 7n };
 const requestVisitorHex = "f10000000000000000000000000000ab";
 const requestUserHex = "00000000000000000000000000000007";
-/** A worker's completion's and a cron's run's: nobody. */
+/** A submitted operation's run's and a cron's run's: nobody. */
 const noBrowser: Who = { visitor: 0n, user: 0n };
 
 /** The seed `call` gives every CALL: the vectors' (random_vectors.json),
@@ -467,11 +453,10 @@ function timed(
   return out;
 }
 
-/** Give the sidecar a CALL, at `callNowMs`, and wait for its answer. A
- *  completion has no browser; anything else is a request's unless `who`
- *  says otherwise. */
+/** Give the sidecar a CALL, at `callNowMs`, and wait for its answer: a
+ *  request's unless `who` says otherwise. */
 async function call(
-  name: string, args: Uint8Array, who: Who = name === "worker_completion" ? noBrowser : requestWho,
+  name: string, args: Uint8Array, who: Who = requestWho,
 ): Promise<{ flag: number; data: Uint8Array }> {
   return callRaw(name, timed(BigInt(callNowMs), args, who));
 }
@@ -581,22 +566,23 @@ function handleRenderRoutedWith(
   return args;
 }
 
-/** The outcome byte of a worker_completion CALL (`WorkerOutcome`,
- *  src/framework/protocol.zig). */
-const outcomeByte = { returned: 0, failed: 1, no_answer: 2 } as const;
-
-/** worker_completion args: [operation:2][id:16][outcome:1][body_len:2][body]. */
-function completionArgs(
-  operation: string, body: string, outcome: number = outcomeByte.returned,
-): Uint8Array {
+/** submitted_prefetch args: [operation:2][id:16][body_len:2][body]. */
+function submittedPrefetchArgs(operation: string, body: string): Uint8Array {
   const bodyBytes = encoder.encode(body);
-  const args = Buffer.alloc(2 + 16 + 1 + 2 + bodyBytes.length);
+  const args = Buffer.alloc(2 + 16 + 2 + bodyBytes.length);
   let pos = args.writeUInt16BE(OperationValues[operation], 0);
   pos += 16; // id: zero
-  args[pos] = outcome; pos += 1;
   pos = args.writeUInt16BE(bodyBytes.length, pos);
   args.set(bodyBytes, pos);
   return args;
+}
+
+/** A submitted operation's handle_render: no route section, its prefetch's
+ *  row sets (none), and no browser. */
+async function submittedRun(
+  operation: string, who: Who = noBrowser, nowMs = BigInt(callNowMs), seed = callSeed,
+): Promise<{ flag: number; data: Uint8Array }> {
+  return callRaw("handle_render", timed(nowMs, handleRenderArgs(operation, 0, []), who, seed));
 }
 
 /** A query parameter of type integer, as the row format writes it:
@@ -829,13 +815,12 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     refused.flag === ResultFlag.rerouted && timeSeen.handle === undefined,
     `flag ${refused.flag}`);
 
-  // A worker's completion: its own CALL's time.
+  // An operation a worker submits: its own CALL's time.
   const t3 = callNowMs + 3_000;
   clear();
-  const completed = await callRaw("worker_completion",
-    timed(BigInt(t3), completionArgs("time_completion", "{}"), noBrowser));
-  check("a completion's handle is given its CALL's time", timeSeen.completion === t3,
-    `flag ${completed.flag} ${failure(completed)} ${timeSeen.completion}`);
+  const completed = await submittedRun("time_submitted", noBrowser, BigInt(t3));
+  check("a submitted operation's handle is given its CALL's time", timeSeen.submitted === t3,
+    `flag ${completed.flag} ${failure(completed)} ${timeSeen.submitted}`);
 
   // A CALL with no time, or one that is not a time, runs no phase.
   clear();
@@ -886,12 +871,14 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     typeof randomSeen.handle === "string" && randomSeen.handle !== orderId,
     JSON.stringify(randomSeen));
 
-  // A completion and a cron's run draw from their own CALL's seed.
+  // A submitted operation's run and a cron's run draw from their own
+  // CALL's seed.
   const otherId = randomSeen.handle;
   clear();
-  const completed = await call("worker_completion", completionArgs("time_completion", "{}"));
-  check("random: a completion draws from its CALL's seed", randomSeen.completion === orderId,
-    `flag ${completed.flag} ${failure(completed)} ${randomSeen.completion}`);
+  const completed = await submittedRun("time_submitted");
+  check("random: a submitted operation draws from its CALL's seed",
+    randomSeen.submitted === orderId,
+    `flag ${completed.flag} ${failure(completed)} ${randomSeen.submitted}`);
   const cron = await callRaw("handle_render", timed(BigInt(callNowMs),
     handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser, otherSeed));
   check("random: a cron's run draws from its CALL's seed",
@@ -1008,7 +995,8 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 }
 
 // --- Who is asking: every phase of a request is given the CALL's
-// visitor and user, as 32 hex characters; a completion is given null.
+// visitor and user, as 32 hex characters; an operation a worker submits
+// is given null.
 {
   for (const key of Object.keys(whoSeen)) delete whoSeen[key];
   const routed = await call("route_prefetch", routePrefetchArgs("/time"));
@@ -1029,12 +1017,13 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("nobody signed in: user is null",
     JSON.stringify(whoSeen.handle) === JSON.stringify([requestVisitorHex, null]),
     JSON.stringify(whoSeen.handle));
-  const completed = await call("worker_completion", completionArgs("time_completion", "{}"));
-  check("a completion: answered", completed.flag === ResultFlag.success, failure(completed));
-  check("a completion is given no visitor and no user",
-    JSON.stringify(whoSeen.completion) === "[null,null]", JSON.stringify(whoSeen.completion));
+  const completed = await submittedRun("time_submitted");
+  check("a submitted operation: answered", completed.flag === ResultFlag.success,
+    failure(completed));
+  check("a submitted operation is given no visitor and no user",
+    JSON.stringify(whoSeen.submitted) === "[null,null]", JSON.stringify(whoSeen.submitted));
   // What the server never sends: a user with no visitor, a request with
-  // no visitor, a completion with one.
+  // no visitor, a submitted operation's prefetch or run with one.
   const orphan = failure(await call("handle_render",
     handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]),
     { visitor: 0n, user: 7n }));
@@ -1042,45 +1031,41 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const anonymous = failure(await call("handle_render",
     handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]), noBrowser));
   check("a request with no visitor fails", anonymous.includes("has no visitor"), anonymous);
-  const visited = failure(await call("worker_completion",
-    completionArgs("time_completion", "{}"), requestWho));
-  check("a completion that names a visitor fails", visited.includes("names a visitor"), visited);
+  const visited = failure(await submittedRun("time_submitted", requestWho));
+  check("a submitted operation's run that names a visitor fails",
+    visited.includes("time_submitted: a worker submits it and it has no [route], and a " +
+      "request names a visitor"),
+    visited);
+  const prefetchVisited = failure(await call("submitted_prefetch",
+    submittedPrefetchArgs("time_submitted", "{}"), requestWho));
+  check("a submitted_prefetch that names a visitor fails",
+    prefetchVisited === "submitted_prefetch: it names a visitor or a user", prefetchVisited);
 }
 
-// --- A completion's outcome: the CALL's byte as `ctx.outcome`, and a
-// body only when the worker returned. Read after any other outcome,
-// `ctx.body` throws, and the completion fails with nothing written.
+// --- submitted_prefetch: the operation a worker named, its id and its
+// data; the declarations of its prefetch answered. Anything the server
+// never sends fails the CALL.
 {
-  outcomeSaw = null;
-  const returned = await call("worker_completion", completionArgs("outcome_switch", "{\"a\":5}"));
-  check("returned: answered, its write sent", writeCount(returned) === 1, failure(returned));
-  check("returned: ctx.outcome and the body",
-    outcomeSaw?.outcome === "returned" && outcomeSaw?.body === "{\"a\":5}",
-    JSON.stringify(outcomeSaw));
-  for (const outcome of ["failed", "no_answer"] as const) {
-    outcomeSaw = null;
-    const switched = await call("worker_completion",
-      completionArgs("outcome_switch", "", outcomeByte[outcome]));
-    check(`${outcome}: a handle that does not read the body is answered`,
-      writeCount(switched) === 0, failure(switched));
-    check(`${outcome}: ctx.outcome`, outcomeSaw?.outcome === outcome, JSON.stringify(outcomeSaw));
-
-    outcomeSaw = null;
-    const read = failure(await call("worker_completion",
-      completionArgs("outcome_body", "", outcomeByte[outcome])));
-    check(`${outcome}: reading ctx.body fails the completion, naming the operation and outcome`,
-      read.startsWith(`[handle] .outcome_body: ctx.body of .outcome_body read when ` +
-        `ctx.outcome is "${outcome}"`), read);
-    check(`${outcome}: and the handle stopped at the read`,
-      outcomeSaw?.body === "(reading)", JSON.stringify(outcomeSaw));
-  }
-  const unknown = failure(await call("worker_completion",
-    completionArgs("outcome_switch", "", 3)));
-  check("an outcome byte past no_answer fails", unknown.includes("unknown outcome 3"), unknown);
-  const bodied = failure(await call("worker_completion",
-    completionArgs("outcome_switch", "{}", outcomeByte.failed)));
-  check("a body with an outcome other than returned fails",
-    bodied.includes(`a body of 2 bytes with "failed"`), bodied);
+  const declared = await call("submitted_prefetch",
+    submittedPrefetchArgs("time_submitted", "{\"a\":1}"), noBrowser);
+  check("submitted_prefetch: answered, no queries and no keys",
+    declared.flag === ResultFlag.success && declared.data.length === 2 &&
+    declared.data[0] === 0 && declared.data[1] === 0, failure(declared));
+  const request = failure(await call("submitted_prefetch",
+    submittedPrefetchArgs("route_id", "{}"), noBrowser));
+  check("submitted_prefetch of an operation no worker names fails",
+    request.includes("submitted_prefetch: no worker names route_id"), request);
+  const worker = failure(await call("submitted_prefetch",
+    submittedPrefetchArgs(workerName, "{}"), noBrowser));
+  check("submitted_prefetch of the worker itself fails",
+    worker.includes(`submitted_prefetch: no worker names ${workerName}`), worker);
+  const notObject = failure(await call("submitted_prefetch",
+    submittedPrefetchArgs("time_submitted", "[1]"), noBrowser));
+  check("submitted_prefetch of a body that is not an object fails",
+    notObject === "submitted_prefetch of time_submitted: the body is not an object", notObject);
+  const workerRun = failure(await submittedRun(workerName));
+  check("a worker's handle_render fails: nothing is handled for it",
+    workerRun.includes(`${workerName} is a worker`), workerRun);
 }
 
 // --- A handle's session change: the byte after the status, and the
@@ -1138,9 +1123,9 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const old = failure(await answerFor({ status: "ok", sessionAction: "set_authenticated" }));
   check("the old sessionAction is refused by name", old.includes("`sessionAction` is gone"), old);
   sessionReturned = "ok";
-  const completion = failure(await call("worker_completion",
-    completionArgs("session_completion", "{}")));
-  check("a completion that signs out fails", completion.includes("has no browser"), completion);
+  const submittedSession = failure(await submittedRun("session_submitted"));
+  check("a submitted operation that signs out fails",
+    submittedSession.includes("has no browser"), submittedSession);
 }
 
 // --- A cron: a handle_render with no route. Its handle is given the
@@ -1190,7 +1175,8 @@ function loadRegistry(over: Partial<SidecarRegistry>): SidecarRegistry {
   return {
     phases: table({}), routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
     OperationValues: table({ load_cron: 1, load_worker: 2, load_async: 3 }),
-    workerFunctions: table({}), crons: table({}), buildDigest: 1n, ...over,
+    workerFunctions: table({}), submitted: new Set(), crons: table({}), buildDigest: 1n,
+    ...over,
   };
 }
 
@@ -1234,40 +1220,66 @@ function loadRefused(registry: SidecarRegistry): string {
     named === "load_cron: a route names it, and a cron has no request", named);
 }
 
-// A route that names a worker is refused when the sidecar loads it: no
-// request runs a worker's handle.
+// A worker and what it names, for the refusals at load: `load_worker`
+// fails with `load_failed`.
+const loadWorkers = table({
+  load_worker: { fn: async () => {}, timeout_ms: 1000, failed: "load_failed", operations: [] },
+});
+const loadFailed = { prefetch: () => ({}), handle: () => "ok" };
+const loadWorkerRegistry = (over: Partial<SidecarRegistry>) => loadRegistry({
+  OperationValues: table({ load_worker: 2, load_failed: 4 }),
+  workerFunctions: loadWorkers, submitted: submittedOf(loadWorkers), ...over,
+});
+
+// A route that names a worker, or an operation a worker submits that
+// has no [route], is refused when the sidecar loads it: no request runs
+// either.
 {
-  const named = loadRefused(loadRegistry({
-    phases: table({ load_worker: { handle: () => "ok" } }),
-    workerFunctions: table({ load_worker: { fn: async () => ({}), returns: "" } }),
+  const named = loadRefused(loadWorkerRegistry({
+    phases: table({ load_worker: {}, load_failed: loadFailed }),
     routeTable: [{ method: "get", pattern: "/w", operation: "load_worker", query_params: [] }],
   }));
   check("a worker a route names is refused at load",
-    named === "load_worker: a route names it, and a worker's handle runs only when its " +
-      "worker has ended, never for a request", named);
+    named === "load_worker: a route names it, and a worker is one function, run in a " +
+      "worker process, never for a request", named);
+  const submitted = loadRefused(loadWorkerRegistry({
+    phases: table({ load_worker: {}, load_failed: loadFailed }),
+    routeTable: [{ method: "get", pattern: "/f", operation: "load_failed", query_params: [] }],
+  }));
+  check("an operation a worker submits that a route names is refused at load",
+    submitted === "load_failed: a route names it, and it has no [route]", submitted);
 }
 
-// A worker's operation whose phases are not exactly a handle is refused
-// when the sidecar loads it: its completion is run for no request and
-// answers no browser.
+// A worker with phases is refused when the sidecar loads it: a worker
+// is one function, run in a worker process. An operation it submits is
+// exactly a prefetch and a handle.
 {
   const handle = () => "ok";
-  const exactly = "and a worker has exactly handle";
+  const exactly = "and a worker has exactly none";
   const shapes: Array<[string, any, string]> = [
-    ["no handle", {}, `load_worker: its phases are none, ${exactly}`],
-    ["a render", { handle, render: () => "" }, `load_worker: its phases are handle, render, ${exactly}`],
-    ["a route", { handle, route: () => null }, `load_worker: its phases are handle, route, ${exactly}`],
-    ["a prefetch", { handle, prefetch: () => ({}) },
-      `load_worker: its phases are handle, prefetch, ${exactly}`],
-    ["a skipped handle", { handle: null },
-      "load_worker: its handle is skipped, and only a request's handle may be"],
+    ["a handle", { handle }, `load_worker: its phases are handle, ${exactly}`],
+    ["a render", { render: () => "" }, `load_worker: its phases are render, ${exactly}`],
+    ["a prefetch", { prefetch: () => ({}) }, `load_worker: its phases are prefetch, ${exactly}`],
   ];
   for (const [name, mod, expected] of shapes) {
-    const refused = loadRefused(loadRegistry({
-      phases: table({ load_worker: mod }),
-      workerFunctions: table({ load_worker: { fn: async () => ({}), returns: "" } }),
+    const refused = loadRefused(loadWorkerRegistry({
+      phases: table({ load_worker: mod, load_failed: loadFailed }),
     }));
     check(`a worker with ${name} is refused at load`, refused === expected, refused);
+  }
+  const shaped = "and a submitted has exactly prefetch, handle";
+  const submittedShapes: Array<[string, any, string]> = [
+    ["no prefetch", { handle }, `load_failed: its phases are handle, ${shaped}`],
+    ["a render", { ...loadFailed, render: () => "" },
+      `load_failed: its phases are prefetch, handle, render, ${shaped}`],
+    ["a skipped handle", { prefetch: () => ({}), handle: null },
+      "load_failed: its handle is skipped, and only a request's handle may be"],
+  ];
+  for (const [name, mod, expected] of submittedShapes) {
+    const refused = loadRefused(loadWorkerRegistry({
+      phases: table({ load_worker: {}, load_failed: mod }),
+    }));
+    check(`a submitted operation with ${name} is refused at load`, refused === expected, refused);
   }
 }
 

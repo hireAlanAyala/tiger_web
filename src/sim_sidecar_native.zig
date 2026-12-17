@@ -89,9 +89,11 @@ test "native ids: a path whose :id is not an id is unmapped, and nothing runs" {
 }
 
 test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes" {
-    // The whole lifecycle: logged with the handle's write, run by the
-    // sidecar, read back from the log by a restart in the middle, and
-    // completed in the worker's own handler with the id it was given.
+    // The whole lifecycle: logged with the handle's write, given to a
+    // worker process with the id and body it was dispatched with
+    // (`worker_answer_call` asserts them), and resolved by what the run
+    // names. A restart with it out ends it unanswered, and its failure
+    // operation is what resolves it.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -115,33 +117,50 @@ test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes
     try std.testing.expectEqualStrings(worker_name, pending.name_slice());
     try std.testing.expectEqualSlices(u8, worker_dispatch_args, pending.args_slice());
 
-    // The log holds it: another process finds the same dispatch.
+    // The run is given the id and body, and what it names commits.
     h.run_until(TestHarness.worker_in_flight);
+    try std.testing.expectEqual(@as(u8, 1), h.worker_calls_of(pending.id));
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = worker_dispatch_id,
+        .data = "{\"charge_id\":\"ch_1\"}",
+    } });
+    try std.testing.expect(h.worker_lifecycle_settles());
+    const seen = &h.sidecar.submitted_handle_last.?;
+    try std.testing.expectEqual(sidecar_harness.worker_named, seen.operation);
+    try std.testing.expectEqual(worker_dispatch_id, seen.id);
+    try std.testing.expectEqualStrings("{\"charge_id\":\"ch_1\"}", seen.body());
+    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
+
+    // Again, and the log holds it: another process finds the same
+    // dispatch, and does not run it again.
+    h.prepare_next_request();
+    const op_second = h.wal.?.op;
+    const resp_second = try native_request(&h);
+    try resp_second.expect_ok();
+    h.run_until(TestHarness.worker_in_flight);
+    const live = h.server.pending_index.entries[0];
+    try std.testing.expectEqual(op_second, live.id.op);
     try h.restart();
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     const recovered = &h.server.pending_index.entries[0];
-    try std.testing.expectEqual(op_before, recovered.id.op);
+    try std.testing.expect(live.id.eql(recovered.id));
     try std.testing.expectEqualStrings(worker_name, recovered.name_slice());
     try std.testing.expectEqualSlices(u8, worker_dispatch_args, recovered.args_slice());
 
-    // The worker runs (its CALL carries the id and the body:
-    // `complete_worker_call`), and its completion handler is told.
     h.connect_sidecar();
-    h.run_until(TestHarness.worker_in_flight);
-    const result = "{\"charge_id\":\"ch_1\"}";
-    h.complete_worker(.success, result);
     try std.testing.expect(h.worker_lifecycle_settles());
-    const seen = &h.sidecar.completion_last.?;
-    try std.testing.expectEqual(worker_operation, seen.operation);
-    try std.testing.expectEqual(worker_dispatch_id, seen.id);
-    try std.testing.expectEqualStrings(result, seen.body());
-    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
+    try std.testing.expectEqual(@as(u8, 1), h.worker_calls_of(live.id));
+    const failed = &h.sidecar.submitted_handle_last.?;
+    try std.testing.expectEqual(App.worker_failure(worker_operation), failed.operation);
+    try std.testing.expectEqual(worker_dispatch_id, failed.id);
+    try std.testing.expectEqual(op_second + 2, h.wal.?.op);
 
     try h.restart();
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
-test "native worker: the server dies at the COMMIT of a Zig handle; its worker never runs" {
+test "native worker: the server dies at the COMMIT of a Zig handle; no worker runs again" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -167,15 +186,21 @@ test "native worker: the server dies at the COMMIT of a Zig handle; its worker n
     try std.testing.expectEqual(op_died, h.wal.?.recovery.aside_op);
     try std.testing.expect(!native_row_committed(&h));
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
-    try std.testing.expectEqual(op_committed, h.server.pending_index.entries[0].id.op);
+    const committed_id = h.server.pending_index.entries[0].id;
+    try std.testing.expectEqual(op_committed, committed_id.op);
 
-    // Only the committed dispatch's worker runs, and it completes.
+    // The committed dispatch's run was out when the server died: it is
+    // not run again, but ends unanswered and its failure operation
+    // commits. The dispatch of the op set aside never runs at all.
     h.connect_sidecar();
     h.connect_http();
-    h.run_until(TestHarness.worker_in_flight);
-    h.complete_worker(.success, "{}");
     h.run_until(TestHarness.worker_lifecycle_settled);
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(@as(u8, 1), h.worker_calls_of(committed_id));
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
+    try std.testing.expectEqual(
+        App.worker_failure(worker_operation),
+        h.sidecar.submitted_handle_last.?.operation,
+    );
     for (0..TestHarness.max_wait_ticks) |_| {
         h.tick_all();
         try std.testing.expect(!h.worker_in_flight());
@@ -324,7 +349,7 @@ test "native worker: a marker the database refuses fails the request, and nothin
     try resp_next.expect_ok();
     try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
     h.run_until(TestHarness.worker_in_flight);
-    h.complete_worker(.success, "{}");
+    h.worker_answer(.none);
     try std.testing.expect(h.worker_lifecycle_settles());
 }
 
@@ -356,9 +381,13 @@ test "native worker: the Zig handle whose log write fails dispatches; later ones
     try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
 
     h.run_until(TestHarness.worker_in_flight);
-    h.complete_worker(.success, "{}");
+    h.worker_answer(.{ .named = .{
+        .operation = sidecar_harness.worker_named,
+        .id = worker_dispatch_id,
+        .data = "{}",
+    } });
     try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.completion_calls_processed);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
 
     // With the log off, the next run's dispatch would be recorded
     // nowhere: the handle is refused whole, as a sidecar's is (its row

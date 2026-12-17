@@ -666,7 +666,7 @@ pub const worker_name_max: u8 = protocol.worker_name_max;
 /// Maximum serialized args size per dispatch.
 pub const worker_args_max: u16 = protocol.worker_args_max;
 
-/// Maximum worker result data size.
+/// The most bytes of data a worker gives the operation it names.
 pub const worker_result_max: u16 = protocol.worker_result_max;
 
 /// Maximum worker dispatches per handler invocation.
@@ -675,47 +675,55 @@ pub const dispatches_per_handle_max: u8 = protocol.dispatches_per_handle_max;
 /// Maximum queries one worker may make.
 pub const worker_queries_max: u8 = protocol.worker_queries_max;
 
-/// How many times a worker's result is handed to its completion
-/// handler before the dispatch is given up as dead. A delivery that
-/// does not end in a commit for a cause asking again can mend (its
-/// sidecar died, its answer never came, or the answer was refused for
-/// room the server lacks now) is tried again, because the result is
-/// the only copy; this bounds the trying
-/// (`worker_completion_abandoned` in `server.zig`). An answer that
-/// came and was refused as failed or as a protocol violation, or
-/// because it dispatches while the server has no log, is not: the
-/// same result would be refused the same way, and the dispatch ends
-/// dead at once (`cancel_slot`). Three: one sidecar crash is ordinary,
-/// a handler cut off three times running is broken.
-pub const worker_completion_deliveries_max: u8 = 3;
+/// How many worker processes the supervisor starts by default (`start
+/// --workers`; `dev` starts 2). What it bounds: the runs in progress at
+/// once, one per process (`docs/internal/decision-worker-architecture.md`:
+/// the server stops a run by killing its process, so a process runs one
+/// run). Why 4: a project's workers mostly wait on an outside service,
+/// so a few cover ordinary traffic, and each process is a Node
+/// runtime's memory. What going over gets: a dispatch with no idle
+/// process waits in the pending index, its timeout not yet counting;
+/// when the index is full, a handle that dispatches is refused with
+/// nothing applied. What it costs: a process's memory each, about the
+/// request sidecar's. Who checks: `start` refuses a count over
+/// `worker_processes_max`; a project with no worker starts none.
+pub const worker_processes_default: u8 = 4;
 
-/// How many times a worker is run when the sidecar process running it
-/// ends before it answers. The server cannot know how far it got, so
-/// it runs it again on the next process (a worker has to be safe to
-/// run twice: `docs/guide/workers.md`). Bounded, because a worker that
-/// takes its process down with it would do so for ever: after this
-/// many runs the dispatch ends as dead and its completion handler is
-/// told. Three, as `worker_completion_deliveries_max`: one process
-/// that dies is ordinary, three in a row is the worker's doing.
-pub const worker_runs_max: u8 = 3;
+/// The most worker processes: `protocol.zig` holds it and says what it
+/// bounds (the build and the SDK name it).
+pub const worker_processes_max: u8 = protocol.worker_processes_max;
 
-/// A worker's timeout: the least, the default for a worker that
-/// declares none, and the most a developer may set (`// timeout 2m`).
-/// `protocol.zig` holds them and says why each, with the worst case the
-/// most allows; the build reads them there. Each worker's own is in the
-/// project file (`App.worker_timeouts_ms`); its run is ended when it
-/// passes (`WorkerDispatch.expire_past_deadline`), counted in ticks.
+/// A worker's timeout: the least and the most a developer may set
+/// (`// timeout 2m`, required). `protocol.zig` holds them and says why
+/// each, with the worst case the most allows; the build reads them
+/// there. Each worker's own is in the project file
+/// (`App.worker_timeouts_ms`); its run is ended when it passes
+/// (`WorkerDispatch.expire_past_deadline`), counted in ticks.
 pub const worker_timeout_min_ms: u32 = protocol.worker_timeout_min_ms;
-pub const worker_timeout_default_ms: u32 = protocol.worker_timeout_default_ms;
 pub const worker_timeout_max_ms: u32 = protocol.worker_timeout_max_ms;
-pub const worker_timeout_default_ticks: u32 = worker_timeout_default_ms / tick_ms;
 pub const worker_timeout_max_ticks: u32 = worker_timeout_max_ms / tick_ms;
+
+/// How long a stopped run's process has to give its worker slot back
+/// before the server kills it. What it bounds: the time a run past its
+/// timeout can keep its process and its slot (`WorkerDispatch.stop`,
+/// `stop_overdue`). Why this number: `protocol.zig` holds it, the
+/// sidecar response timeout, one patience for handler code. What going
+/// over gets: the process's group is killed (`sidecar_kills` in
+/// `server.zig`), the supervisor starts another, and the connection's
+/// close frees the slot. What it costs: the slot and the process are
+/// held, unused, for at most this long after a timeout. Who checks:
+/// the server, at each tick, in ticks.
+pub const worker_stop_grace_ms: u32 = protocol.worker_stop_grace_ms;
+pub const worker_stop_grace_ticks: u32 = worker_stop_grace_ms / tick_ms;
 
 comptime {
     assert(in_flight_workers_max >= 1);
-    assert(worker_completion_deliveries_max >= 1);
-    assert(worker_runs_max >= 1);
     assert(in_flight_workers_max <= 64); // bounded — static allocation
+    assert(worker_processes_default >= 1);
+    assert(worker_processes_default <= worker_processes_max);
+    // A process runs one run, and a run holds a place: a process past
+    // the places could never run.
+    assert(worker_processes_max <= in_flight_workers_max);
     assert(worker_name_max >= 1);
     assert(worker_name_max <= 128);
     assert(worker_args_max >= 1);
@@ -724,12 +732,14 @@ comptime {
     // and the most are, and every one is a whole number of seconds.
     assert(worker_timeout_min_ms % tick_ms == 0);
     assert(1_000 % tick_ms == 0);
-    assert(worker_timeout_default_ticks * tick_ms == worker_timeout_default_ms);
     assert(worker_timeout_max_ticks * tick_ms == worker_timeout_max_ms);
     assert(worker_timeout_min_ms / tick_ms >= 100); // at least 1 second
+    assert(worker_stop_grace_ticks >= 1);
+    assert(worker_stop_grace_ticks * tick_ms == worker_stop_grace_ms);
+    assert(worker_stop_grace_ticks == sidecar_response_timeout_ticks);
     // A worker's timeout and a connection's are unrelated: no
-    // connection waits for a worker (its completion handler runs with
-    // none, `process_worker_completions` in `server.zig`).
+    // connection waits for a worker (the operation its end submits
+    // runs with none, `server_workers.zig`).
 
     // Cross-relation pair-assertion: connections_max must accommodate
     // every active sidecar plus per-pipeline-slot reserve. Catches

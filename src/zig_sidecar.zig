@@ -338,6 +338,8 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
         // its CALLs are never recorded for replay.
         0,
         @import("project").build_digest,
+        // It runs requests: this benchmark's handlers dispatch no worker.
+        .requests,
     );
 
     var wire_buf: [8 + payload_size]u8 = undefined;

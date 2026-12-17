@@ -2,7 +2,7 @@
 //!
 //! **One role: durable event log.** Each entry records one mutation's
 //! effects — SQL writes plus any worker dispatches it declared — along
-//! with the kind of event (normal / completion / dead_dispatch). Replay
+//! with the kind of event (`EntryFlags`). Replay
 //! re-executes the SQL; no handlers or sidecar needed.
 //!
 //! Do **not** think of this module as "a WAL plus a dispatch queue" —
@@ -14,12 +14,17 @@
 //! become durable (at log append) versus observable (at index rebuild).
 //!
 //! Entry kinds (entry_flags):
-//!   - normal        — mutation: SQL writes + optional dispatches
-//!   - completion    — a worker's completion handler committed: its SQL
-//!                     writes, the dispatches it made, and which dispatch
-//!                     it ends (completes_op, completes_index)
-//!   - dead_dispatch — a dispatch that will not complete (deadline, or
-//!                     its completion could not commit)
+//!   - normal             — mutation: SQL writes + optional dispatches
+//!   - completion         — the operation a worker's run named committed:
+//!                          its SQL writes, the dispatches it made, and
+//!                          which dispatch it ends (completes_op,
+//!                          completes_index)
+//!   - dead_dispatch      — neither the named operation nor the worker's
+//!                          failure operation committed
+//!   - run_named_none     — the run returned having named no operation
+//!   - completion_failure — the worker's failure operation committed: as
+//!                          `completion`, for the failure operation
+//! Every dispatch is resolved by exactly one entry of the last four.
 //!
 //! A dispatch is known by the entry that recorded it and its place
 //! among that entry's dispatches: (op, index). One handler can dispatch
@@ -33,15 +38,15 @@
 //!   [u64 op]              sequential counter
 //!   [i64 timestamp]       seconds since the epoch: the operation's time
 //!                         (`PipelineSlot.now_ms`), or the server's clock
-//!                         for a dead dispatch it records itself
+//!                         for a dispatch's end it records itself
 //!   [u64 completes_op]    dispatch op this entry resolves (0 = none)
 //!   [u32 entry_len]       total bytes including this header
 //!   [u16 operation]       Operation enum value
 //!   [u8 write_count]      number of SQL write statements
 //!   [u8 dispatch_count]   number of worker dispatch entries
-//!   [u8 entry_flags]      0=normal, 1=completion, 2=dead_dispatch
+//!   [u8 entry_flags]      `EntryFlags`: 0 to 4; 0 to 2 in a version-3 entry
 //!   [u8 completes_index]  with completes_op: which of that entry's dispatches
-//!   [u8 version]          `format_version`, in every entry
+//!   [u8 version]          the format version the entry was written in
 //!   [u8 revoke]           1: the body ends with a revocation; else 0
 //!   [12 bytes reserved]   zero
 //!
@@ -125,8 +130,10 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// A revocation's record (24 bytes) is logged for a RESULT whose
 /// session byte names a user (16 bytes, not logged as such): such a
 /// RESULT has 31 bytes not logged, so its body fits the bound too.
-/// A worker's completion is a RESULT of the same layout. A
-/// dead-dispatch entry has no body, the root entry 16 bytes.
+/// The operation submitted for a worker's run answers with a RESULT of
+/// the same layout. An entry that ends a dispatch outside a transaction
+/// (`dead_dispatch`, `run_named_none`) has no body, the root entry 16
+/// bytes.
 ///
 /// A native handler is held to the same bound: its writes, as they
 /// are recorded (`WriteView.writes_size_max`, this size), and its
@@ -147,19 +154,95 @@ pub const body_max = protocol.frame_max;
 /// every entry a smaller one wrote.
 pub const entry_max = @sizeOf(EntryHeader) + body_max;
 
-/// Entry flags — distinguishes normal mutations from completion/dead-dispatch entries.
+/// The kind of an entry. Every kind but `normal` resolves the dispatch
+/// `completes_op`, `completes_index` names: the log says which way each
+/// dispatch ended, explicitly. `completion` and `completion_failure`
+/// are written in the transaction of the operation's writes
+/// (`prepare_completion`) and move the marker; `dead_dispatch` and
+/// `run_named_none` belong to no transaction (`append_dispatch_end`).
 pub const EntryFlags = enum(u8) {
-    normal = 0, // regular mutation (writes only, or writes + dispatches)
-    completion = 1, // completion entry (references dispatch via completes_op)
-    dead_dispatch = 2, // deadline expiry (references dispatch via completes_op)
+    /// A mutation: writes only, or writes and dispatches.
+    normal = 0,
+    /// The operation a worker's run named committed.
+    completion = 1,
+    /// Neither the named operation nor the failure operation committed.
+    dead_dispatch = 2,
+    /// The run returned having named no operation.
+    run_named_none = 3,
+    /// The worker's failure operation committed.
+    completion_failure = 4,
+
+    /// Written in the transaction of an operation's writes.
+    pub fn in_transaction(flags: EntryFlags) bool {
+        return flags == .completion or flags == .completion_failure;
+    }
 };
 
-/// The layout of an entry: this header and the two body sections. It
-/// changes whenever a byte of either means something else. Version 1
-/// was the first to be numbered: the 80-byte header with a two-byte
-/// operation. Version 2: the root entry carries the lineage. Version 3:
-/// the `revoke` byte and the revocation that ends a body.
-pub const format_version: u8 = 3;
+/// The layout of an entry: this header, the two body sections, and the
+/// entry kinds. It changes whenever a byte of any of them means
+/// something else, a kind included: a server that read a kind it does
+/// not have would resolve a dispatch wrongly, or not at all, and run a
+/// worker again. Version 1 was the first to be numbered: the 80-byte
+/// header with a two-byte operation. Version 2: the root entry carries
+/// the lineage. Version 3: the `revoke` byte and the revocation that
+/// ends a body. Version 4: kinds 3 and 4 (`run_named_none`,
+/// `completion_failure`); kind 1 is the operation a run named, and
+/// kind 2 a dispatch whose named and failure operations did not
+/// commit, where in 3 they were a worker's completion handler and a
+/// dispatch that would not complete. To recovery both do what they
+/// did: resolve the dispatch named, and kind 1 adds its own
+/// dispatches.
+///
+/// Entries are written in this version. A log is read when its root
+/// and each of its entries are of a version from
+/// `format_version_oldest_read` to this one (`version_read`), each
+/// entry holding only the kinds of its own version
+/// (`entry_kind_known`). A log a server of version 3 began keeps its
+/// root, and the entries this server appends to it are of version 4:
+/// one log can hold both.
+///
+/// A server of version 3 refuses a log this server began: it reads a
+/// root of its own version only, and says `LogVersionUnsupported`. On
+/// a log it began and this server appended to, it reads up to the
+/// first entry of version 4, which it does not take for an entry, and
+/// sets that entry and all after it aside: a downgrade on such a log
+/// is not supported.
+pub const format_version: u8 = 4;
+
+/// The oldest version a log is read in: 3, the version of the logs
+/// written before the entry kinds of 4 (`format_version`), which a
+/// start reads as it reads its own. Their dispatches that no entry
+/// resolves are ended at the start as any others.
+pub const format_version_oldest_read: u8 = 3;
+
+/// A log, or an entry, of `version` is read.
+pub fn version_read(version: u8) bool {
+    return version >= format_version_oldest_read and version <= format_version;
+}
+
+/// `flags`, read from disk, is an entry kind of `version`. A kind past
+/// them is not skipped: a start that meets one refuses
+/// (`EntryKindUnknown`).
+pub fn entry_kind_known(version: u8, flags: u8) bool {
+    assert(version_read(version));
+    const last: EntryFlags = switch (version) {
+        3 => .dead_dispatch,
+        4 => .completion_failure,
+        else => unreachable,
+    };
+    return flags <= @intFromEnum(last);
+}
+
+comptime {
+    assert(format_version_oldest_read <= format_version);
+    // A kind added to `EntryFlags` is a kind of no version until the
+    // version that writes it is named above: bump `format_version`.
+    for (std.enums.values(EntryFlags)) |kind| {
+        assert(entry_kind_known(format_version, @intFromEnum(kind)));
+    }
+    assert(!entry_kind_known(format_version, std.enums.values(EntryFlags).len));
+    assert(!entry_kind_known(3, @intFromEnum(EntryFlags.run_named_none)));
+}
 
 /// What the database says about this log (`storage.zig`,
 /// `LogIdentity`), given to `init`.
@@ -184,10 +267,15 @@ pub const Recovery = struct {
     gaps: u32 = 0,
     gap_ops: u64 = 0,
     /// The database committed worker work whose entry is not in the
-    /// log: a dispatch that will not run again, or a completion whose
-    /// worker will. It cannot be rebuilt: what was dispatched is only
-    /// in the entry that is missing.
+    /// log: a dispatch that will not run, or the operation that ended a
+    /// dispatch, which then ends again (`no_answer`). It cannot be
+    /// rebuilt: what was dispatched is only in the entry that is
+    /// missing.
     marker_missing: bool = false,
+    /// Entries that resolve a dispatch that no entry before them left
+    /// unresolved: resolved already (I1: a dispatch is resolved once),
+    /// or skipped by recovery (not a worker of this project, no room).
+    resolves_unmatched: u32 = 0,
     /// Bytes moved from the end of the log to a file of their own.
     aside_bytes: u64 = 0,
     /// The first entry moved, when the tail began with a worker entry
@@ -255,13 +343,16 @@ pub const EntryHeader = extern struct {
     /// With `completes_op`: which of that entry's dispatches this
     /// entry resolves. Zero in a normal entry.
     completes_index: u8 = 0, // 1 byte, @65
-    /// `format_version`. The root entry carries it too, so a log in
-    /// another version's layout does not begin with this version's
-    /// root and is refused whole (`error.NotALog`), not misread.
+    /// The format version the entry was written in: `format_version`
+    /// for every entry this server writes. The root entry carries the
+    /// version the log was begun in, so a log begun in a version this
+    /// server does not read is refused whole
+    /// (`error.LogVersionUnsupported`), not misread.
     version: u8 = format_version, // 1 byte, @66
     /// 1: the handle revoked a user's sessions, and the body ends with
     /// the revocation (`revocations.record_size`); 0 otherwise. Only a
-    /// normal or completion entry has one. Read from disk as a number.
+    /// normal entry, or one in an operation's transaction, has one. Read
+    /// from disk as a number.
     revoke: u8 = 0, // 1 byte, @67
     /// Zero. Room for the header to grow without moving a field.
     reserved: [12]u8 = [_]u8{0} ** 12, // 12 bytes, @68
@@ -277,18 +368,23 @@ pub const EntryHeader = extern struct {
         assert(stdx.no_padding(EntryHeader));
     }
 
-    /// The dispatch a completion or dead-dispatch entry resolves.
+    /// The dispatch an entry of any kind but `normal` resolves.
     pub fn completes(self: *const EntryHeader) pd.DispatchId {
         assert(self.entry_flags != .normal);
         return .{ .op = self.completes_op, .index = self.completes_index };
     }
 
-    /// The entry dispatches or completes a worker: the kind whose
-    /// transaction moves the marker. Read from disk too, so the flag
-    /// is compared as a number.
+    /// The entry dispatches a worker, or ends a dispatch in its
+    /// operation's transaction: the kinds whose transaction moves the
+    /// marker. The two kinds that end a dispatch outside a transaction
+    /// do not: the database knows nothing of them, so recovery must not
+    /// hold one past the marker to be uncommitted. Read from disk too,
+    /// so the flag is compared as a number.
     pub fn worker_related(self: *const EntryHeader) bool {
         if (self.dispatch_count > 0) return true;
-        return @intFromEnum(self.entry_flags) == @intFromEnum(EntryFlags.completion);
+        const flags = @intFromEnum(self.entry_flags);
+        return flags == @intFromEnum(EntryFlags.completion) or
+            flags == @intFromEnum(EntryFlags.completion_failure);
     }
 
     /// The body's writes and dispatches: the body without the
@@ -412,7 +508,15 @@ pub fn WalType(comptime Operation: type) type {
         };
 
         pub fn root_entry(lineage: u128) RootEntry {
+            return root_entry_of_version(lineage, format_version);
+        }
+
+        /// The root entry a server of `version` begins a log with: but
+        /// for the version byte and the checksum, the same in every
+        /// version read.
+        pub fn root_entry_of_version(lineage: u128, version: u8) RootEntry {
             assert(lineage != 0);
+            assert(version_read(version));
             var root = RootEntry{
                 .header = .{
                     .entry_len = @sizeOf(RootEntry),
@@ -423,6 +527,7 @@ pub fn WalType(comptime Operation: type) type {
                     .completes_op = 0,
                     .operation = @intFromEnum(@as(Operation, .root)),
                     .write_count = 0,
+                    .version = version,
                 },
                 .lineage = lineage,
             };
@@ -437,9 +542,10 @@ pub fn WalType(comptime Operation: type) type {
 
         pub const PendingIndex = pd.PendingIndexType(constants.in_flight_workers_max);
 
-        /// The format this log reads and writes, for whoever reports
-        /// `error.NotALog`.
+        /// The format this log writes, and the oldest it reads, for
+        /// whoever reports `error.LogVersionUnsupported`.
         pub const entry_format_version = format_version;
+        pub const entry_format_version_oldest_read = format_version_oldest_read;
 
         /// Static recovery buffer — avoids heap allocation during init.
         /// Sized to entry_max. Used only during recovery scan.
@@ -456,7 +562,12 @@ pub fn WalType(comptime Operation: type) type {
         ///
         /// - `NotALog`: the file does not begin with a root entry.
         /// - `LogVersionUnsupported`: it is a log, in the format of
-        ///   another version of the server.
+        ///   another version of the server, not one this server reads.
+        /// - `EntryKindUnknown`: it is a log of a version this server
+        ///   reads, and an entry in it is of a kind its version does
+        ///   not have. What that entry did to a dispatch cannot be
+        ///   known: skipped, its dispatch would be ended wrongly, or a
+        ///   dispatch it made lost.
         /// - `LineageMismatch`: it is a log, of another database.
         /// - `HistoryMismatch`: it is this database's log, and at the
         ///   marker's place it holds another entry than the one the
@@ -467,6 +578,7 @@ pub fn WalType(comptime Operation: type) type {
         pub const InitError = error{
             NotALog,
             LogVersionUnsupported,
+            EntryKindUnknown,
             LineageMismatch,
             HistoryMismatch,
             SetAsideFailed,
@@ -545,9 +657,10 @@ pub fn WalType(comptime Operation: type) type {
         fn format_refused(path: []const u8, read_fd: std.posix.fd_t, file_size: u64) FormatError {
             if (root_version_other(read_fd, file_size)) |version| {
                 log.mark.warn("{s}: a write-ahead log in format version {d}. This server " ++
-                    "reads version {d}. The file is left as it is", .{
+                    "reads versions {d} to {d}. The file is left as it is", .{
                     path,
                     version,
+                    format_version_oldest_read,
                     format_version,
                 });
                 return error.LogVersionUnsupported;
@@ -560,13 +673,13 @@ pub fn WalType(comptime Operation: type) type {
         /// The format version of a log that another version of the
         /// server wrote: its first entry is whole and is a root entry
         /// (every version's header begins the same way, up to and
-        /// including the version byte), and says another version.
+        /// including the version byte), and says a version not read.
         fn root_version_other(read_fd: std.posix.fd_t, file_size: u64) ?u8 {
             if (file_size == 0) return null;
             const hdr = entry_read_any_version(read_fd, 0, file_size) orelse return null;
             if (hdr.op != 0) return null;
             if (hdr.operation != @intFromEnum(@as(Operation, .root))) return null;
-            if (hdr.version == format_version) return null;
+            if (version_read(hdr.version)) return null;
             return hdr.version;
         }
 
@@ -624,10 +737,14 @@ pub fn WalType(comptime Operation: type) type {
             return wal;
         }
 
+        pub const InspectError = FormatError || error{EntryKindUnknown};
+
         /// Read a log without changing it and without a database: for
         /// tools. The marker is not known, so nothing is held to be
-        /// uncommitted, and an unreadable tail is counted, not cut.
-        pub fn inspect(path: [:0]const u8, pending: ?*PendingIndex) FormatError!Recovery {
+        /// uncommitted, and an unreadable tail is counted, not cut. An
+        /// entry of a kind its version does not have is refused, as a
+        /// start refuses it.
+        pub fn inspect(path: [:0]const u8, pending: ?*PendingIndex) InspectError!Recovery {
             assert(path.len > 0);
             const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
                 return error.NotALog;
@@ -638,11 +755,16 @@ pub fn WalType(comptime Operation: type) type {
             const file_size: u64 = @intCast(stat.size);
             if (root_read(read_fd) == null) return format_refused(path, read_fd, file_size);
             const scan = scan_entries(read_fd, file_size, pending, null);
+            if (scan.kind_unknown) |unknown| {
+                kind_unknown_report(path, unknown);
+                return error.EntryKindUnknown;
+            }
             return .{
                 .entries = scan.entries,
                 .gaps = scan.gaps,
                 .gap_ops = scan.gap_ops,
                 .aside_bytes = file_size - scan.end,
+                .resolves_unmatched = scan.resolves_unmatched,
             };
         }
 
@@ -764,6 +886,10 @@ pub fn WalType(comptime Operation: type) type {
                 .op = identity.marker_op,
                 .checksum = identity.marker_checksum,
             });
+            if (scan.kind_unknown) |unknown| {
+                kind_unknown_report(path, unknown);
+                return error.EntryKindUnknown;
+            }
             if (scan.marker_conflict) {
                 log.mark.warn("{s}: at op {d} the log holds another entry than the one the " ++
                     "database committed. The two files are of one beginning and went " ++
@@ -781,12 +907,14 @@ pub fn WalType(comptime Operation: type) type {
             identity: Identity,
             scan: *const Scan,
         ) InitError!RecoveryResult {
+            assert(scan.kind_unknown == null);
             assert(!scan.marker_conflict);
             assert(scan.end <= file_size);
             var recovery = Recovery{
                 .entries = scan.entries,
                 .gaps = scan.gaps,
                 .gap_ops = scan.gap_ops,
+                .resolves_unmatched = scan.resolves_unmatched,
             };
             if (scan.end < file_size) {
                 try set_aside(path, scan.end, file_size, set_aside_steps.len);
@@ -806,16 +934,17 @@ pub fn WalType(comptime Operation: type) type {
             assert(marker_op > 0);
             log.mark.warn("the database committed worker work at op {d} that the log does " ++
                 "not hold (the log's last entry is op {d}). What is missing cannot be " ++
-                "rebuilt: a worker dispatched there will not run, and a worker whose end " ++
-                "was recorded there runs again. Look for rows left in a waiting state", .{
+                "rebuilt: a worker dispatched there will not run, and a dispatch whose end " ++
+                "was recorded there ends again, with no answer. Look for rows left in a " ++
+                "waiting state", .{
                 marker_op,
                 op_last,
             });
         }
 
         /// The file is shorter than a root entry and is the beginning
-        /// of this lineage's: a log whose creation was cut short. Any
-        /// other short file is not ours.
+        /// of this lineage's, in a version read: a log whose creation
+        /// was cut short. Any other short file is not ours.
         fn root_unfinished(read_fd: std.posix.fd_t, file_size: u64, lineage: u128) bool {
             assert(read_fd > 0);
             assert(file_size > 0);
@@ -823,26 +952,40 @@ pub fn WalType(comptime Operation: type) type {
             var prefix: [@sizeOf(RootEntry)]u8 = undefined;
             const read = std.posix.pread(read_fd, prefix[0..file_size], 0) catch return false;
             if (read != file_size) return false;
-            const expected = root_entry(lineage);
-            return std.mem.eql(u8, prefix[0..read], std.mem.asBytes(&expected)[0..read]);
+            for (format_version_oldest_read..format_version + 1) |version| {
+                const expected = root_entry_of_version(lineage, @intCast(version));
+                if (std.mem.eql(u8, prefix[0..read], std.mem.asBytes(&expected)[0..read])) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// The lineage of the log that begins this file, or null when
-        /// no log of this format does.
+        /// no log of a version read does.
         pub fn root_read(read_fd: std.posix.fd_t) ?u128 {
+            const root = root_read_entry(read_fd) orelse return null;
+            return root.lineage;
+        }
+
+        /// The root entry that begins this file, as it is there, or
+        /// null when no log of a version read begins it. Its checksum
+        /// is the parent of the first entry after it.
+        pub fn root_read_entry(read_fd: std.posix.fd_t) ?RootEntry {
             assert(read_fd > 0);
             var root_buf: [@sizeOf(RootEntry)]u8 align(@alignOf(RootEntry)) = undefined;
             const root_n = std.posix.pread(read_fd, &root_buf, 0) catch 0;
             if (root_n < @sizeOf(RootEntry)) return null;
 
-            // Every byte: but for its lineage the root entry is a
-            // constant, so anything else at the start of the file is
-            // not it.
+            // Every byte: but for its lineage and its version the root
+            // entry is a constant, so anything else at the start of the
+            // file is not it.
             const found: *const RootEntry = @ptrCast(&root_buf);
             if (found.lineage == 0) return null;
-            const expected = root_entry(found.lineage);
+            if (!version_read(found.header.version)) return null;
+            const expected = root_entry_of_version(found.lineage, found.header.version);
             if (!std.mem.eql(u8, &root_buf, std.mem.asBytes(&expected))) return null;
-            return found.lineage;
+            return found.*;
         }
 
         const Marker = struct { op: u64, checksum: u128 };
@@ -859,13 +1002,28 @@ pub fn WalType(comptime Operation: type) type {
             marker_conflict: bool = false,
             /// The worker entry past the marker that ended the scan.
             uncommitted_op: u64 = 0,
+            /// `Recovery.resolves_unmatched`.
+            resolves_unmatched: u32 = 0,
+            /// The entry of a kind its version does not have that ended
+            /// the scan: the start is refused.
+            kind_unknown: ?KindUnknown = null,
         };
 
+        const KindUnknown = struct { op: u64, version: u8, flags: u8 };
+
+        fn kind_unknown_report(path: []const u8, unknown: KindUnknown) void {
+            assert(version_read(unknown.version));
+            assert(!entry_kind_known(unknown.version, unknown.flags));
+            log.mark.warn("{s}: the entry at op {d} is of kind {d}, which format version " ++
+                "{d} does not have: what it did to a dispatch is not known. Nothing was " ++
+                "changed", .{ path, unknown.op, unknown.flags, unknown.version });
+        }
+
         /// Forward-scan the entries after the root: checksums, the
-        /// parent chain, the numbering, and, when `marker` is given,
-        /// the entry at its place and the first worker entry past it.
-        /// Rebuilds the pending dispatch index from the entries kept.
-        /// Reads only.
+        /// parent chain, the numbering, each entry's kind against its
+        /// version, and, when `marker` is given, the entry at its place
+        /// and the first worker entry past it. Rebuilds the pending
+        /// dispatch index from the entries kept. Reads only.
         fn scan_entries(
             read_fd: std.posix.fd_t,
             file_size: u64,
@@ -891,6 +1049,15 @@ pub fn WalType(comptime Operation: type) type {
                 assert(hdr.checksum != 0);
                 assert(hdr.parent != 0);
 
+                // A whole entry of this log, of a kind its version does
+                // not have: not a tail to set aside, and not one to
+                // skip. Before the marker's checks, which read the kind.
+                const flags = @intFromEnum(hdr.entry_flags);
+                if (!entry_kind_known(hdr.version, flags)) {
+                    scan.kind_unknown = .{ .op = hdr.op, .version = hdr.version, .flags = flags };
+                    return scan;
+                }
+
                 if (marker) |m| {
                     if (hdr.op == m.op and hdr.checksum != m.checksum) {
                         scan.marker_conflict = true;
@@ -904,7 +1071,9 @@ pub fn WalType(comptime Operation: type) type {
                 }
                 if (hdr.op != scan.op_last + 1) scan_gap(&scan, hdr.op);
                 if (pending) |idx| {
-                    recover_dispatches(idx, hdr, recovery_buffer[0..hdr.entry_len]);
+                    if (!recover_dispatches(idx, hdr, recovery_buffer[0..hdr.entry_len])) {
+                        scan.resolves_unmatched += 1;
+                    }
                 }
 
                 scan.checksum_last = hdr.checksum;
@@ -932,10 +1101,10 @@ pub fn WalType(comptime Operation: type) type {
 
         /// The whole entry at `offset`, in the recovery buffer, or
         /// null when what is there is not one: cut short, of a wrong
-        /// length, with a wrong checksum, or of another format.
+        /// length, with a wrong checksum, or of a format not read.
         fn entry_read(read_fd: std.posix.fd_t, offset: u64, file_size: u64) ?*const EntryHeader {
             const hdr = entry_read_any_version(read_fd, offset, file_size) orelse return null;
-            if (hdr.version != format_version) return null;
+            if (!version_read(hdr.version)) return null;
             return hdr;
         }
 
@@ -1111,43 +1280,71 @@ pub fn WalType(comptime Operation: type) type {
             try std.posix.fsync(fd);
         }
 
-        /// Parse dispatch/completion/dead entries and update the pending index.
-        /// Called during init() recovery scan for each valid entry.
+        /// Update the pending index from one entry: a normal entry adds
+        /// its dispatches; the other four resolve the dispatch they
+        /// name, and the two written in an operation's transaction add
+        /// that operation's dispatches too. Called by the recovery scan
+        /// for each entry kept. False when the entry resolves a
+        /// dispatch the index does not hold (`resolves_unmatched`, I1).
         fn recover_dispatches(
             idx: *PendingIndex,
             hdr: *const EntryHeader,
             entry_data: []const u8,
-        ) void {
+        ) bool {
             assert(entry_data.len == hdr.entry_len);
             assert(entry_data.len >= @sizeOf(EntryHeader));
             // Switch on raw u8 — entry_flags is read from disk (untrusted).
-            // Exhaustive enum switch would be UB on corrupt values outside 0/1/2.
-            switch (@intFromEnum(hdr.entry_flags)) {
+            // An exhaustive enum switch would be UB on a corrupt value.
+            // `scan_entries` refused the log before an entry of a kind
+            // its version does not have came here. A version-3 entry of
+            // kind 1 or 2 is read as one of version 4.
+            const flags = @intFromEnum(hdr.entry_flags);
+            assert(entry_kind_known(hdr.version, flags));
+            switch (flags) {
                 @intFromEnum(EntryFlags.normal) => {
                     recover_entry_dispatches(idx, hdr, entry_data);
+                    return true;
                 },
-                @intFromEnum(EntryFlags.completion) => {
-                    const completes = recover_completes(hdr) orelse return;
-                    idx.resolve(completes, .completed);
-                    // A completion handler may have dispatched the next
-                    // worker: its entry carries dispatches of its own.
+                @intFromEnum(EntryFlags.completion),
+                @intFromEnum(EntryFlags.completion_failure),
+                => {
+                    const completes = recover_completes(hdr) orelse return true;
+                    const matched = recover_resolve(idx, hdr, completes);
+                    // The operation may have dispatched the next worker:
+                    // its entry carries dispatches of its own.
                     recover_entry_dispatches(idx, hdr, entry_data);
+                    return matched;
                 },
-                @intFromEnum(EntryFlags.dead_dispatch) => {
-                    const completes = recover_completes(hdr) orelse return;
-                    idx.resolve(completes, .dead);
+                @intFromEnum(EntryFlags.dead_dispatch),
+                @intFromEnum(EntryFlags.run_named_none),
+                => {
+                    const completes = recover_completes(hdr) orelse return true;
+                    return recover_resolve(idx, hdr, completes);
                 },
-                else => {
-                    log.warn(
-                        "unknown entry_flags={d} at op={d}, skipping",
-                        .{ @intFromEnum(hdr.entry_flags), hdr.op },
-                    );
-                    return;
-                },
+                else => unreachable,
             }
         }
 
-        /// The dispatch a completion or dead-dispatch entry resolves, or
+        /// Resolve the dispatch an entry names. False, with a warning,
+        /// when no unresolved dispatch has its id.
+        fn recover_resolve(
+            idx: *PendingIndex,
+            hdr: *const EntryHeader,
+            completes: pd.DispatchId,
+        ) bool {
+            assert(completes.valid());
+            assert(completes.op < hdr.op);
+            if (idx.resolve_recovered(completes)) return true;
+            log.warn("recovery: op={d} resolves dispatch op={d} index={d}, which is not " ++
+                "unresolved (resolved before, or skipped)", .{
+                hdr.op,
+                completes.op,
+                completes.index,
+            });
+            return false;
+        }
+
+        /// The dispatch an entry of any kind but `normal` resolves, or
         /// null (with a warning) when the entry names none that can
         /// exist: read from disk, so checked and not asserted.
         fn recover_completes(hdr: *const EntryHeader) ?pd.DispatchId {
@@ -1283,9 +1480,11 @@ pub fn WalType(comptime Operation: type) type {
             wal.entry_prepare(&hdr, writes_data, dispatches_data, revoke, buf);
         }
 
-        /// Assemble a completion entry: a worker's completion handler
-        /// ran. Carries its writes, the dispatches it made, and the
-        /// dispatch it ends. It is written by `commit_prepared`.
+        /// Assemble the entry of an operation submitted for a worker's
+        /// run: the operation it named (`completion`), or its failure
+        /// operation (`completion_failure`). Carries the writes, the
+        /// dispatches it made, and the dispatch it ends. It is written
+        /// by `commit_prepared`.
         pub fn prepare_completion(
             wal: *Wal,
             operation: Operation,
@@ -1295,10 +1494,12 @@ pub fn WalType(comptime Operation: type) type {
             dispatches_data: []const u8,
             dispatch_count: u8,
             completes: pd.DispatchId,
+            flags: EntryFlags,
             revoke: ?revocations.Cutoff,
             buf: []u8,
         ) void {
             assert(operation.is_mutation());
+            assert(flags.in_transaction());
             assert(completes.valid());
             assert(completes.op < wal.op);
             assert(dispatch_count <= constants.dispatches_per_handle_max);
@@ -1313,7 +1514,7 @@ pub fn WalType(comptime Operation: type) type {
                 .operation = @intFromEnum(operation),
                 .write_count = write_count,
                 .dispatch_count = dispatch_count,
-                .entry_flags = .completion,
+                .entry_flags = flags,
             };
             wal.entry_prepare(&hdr, writes_data, dispatches_data, revoke, buf);
         }
@@ -1366,16 +1567,21 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.op_uncommitted == 0);
         }
 
-        /// Append a dead-dispatch entry — marks a dispatch resolved-dead
-        /// (deadline). It belongs to no transaction and does not move
-        /// the marker: the database knows nothing of it.
-        pub fn append_dead_dispatch(
+        /// Append the entry that ends a dispatch outside a transaction:
+        /// its run named no operation (`run_named_none`), or neither the
+        /// named nor the failure operation committed (`dead_dispatch`).
+        /// It belongs to no transaction and does not move the marker:
+        /// the database knows nothing of it.
+        pub fn append_dispatch_end(
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
             completes: pd.DispatchId,
+            flags: EntryFlags,
             buf: []u8,
         ) void {
+            assert(flags == .dead_dispatch or flags == .run_named_none);
+            assert(!flags.in_transaction());
             assert(completes.valid());
             assert(completes.op < wal.op);
             var hdr = EntryHeader{
@@ -1389,7 +1595,7 @@ pub fn WalType(comptime Operation: type) type {
                 .operation = @intFromEnum(operation),
                 .write_count = 0,
                 .dispatch_count = 0,
-                .entry_flags = .dead_dispatch,
+                .entry_flags = flags,
             };
             wal.entry_prepare(&hdr, "", "", null, buf);
             assert(!wal.prepared.?.worker);
@@ -1410,7 +1616,7 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.prepared == null);
             assert(hdr.revoke == 0);
             if (revoke) |cutoff| {
-                assert(hdr.entry_flags != .dead_dispatch);
+                assert(hdr.entry_flags == .normal or hdr.entry_flags.in_transaction());
                 assert(cutoff.user != 0);
                 assert(cutoff.before_ms > 0);
                 hdr.revoke = 1;

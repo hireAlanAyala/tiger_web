@@ -77,15 +77,54 @@ one-trip threshold).
 
 ## A worker
 
-As ruled by the owner on 2026-12-13; what is built differs, and
-`docs/plans/worker-operations.md` is the plan to close the gap.
+The worker as the worker change of December 2026 builds it (sidecar
+protocol 16), from the owner's rulings of 2026-12-13
+(`docs/plans/worker-operations.md`) and 2026-12-16 (audit, piece 10).
+This section was written before the code, and the code is checked
+against it (the plan's order, step 2).
 
 A handle records `worker.name(id, data)`. After the handle's commit the
 worker runs: one async function, outside the rules, the only place the
-application reaches another service. When it ends, the operation it
-named runs, as an ordinary operation from its prefetch on. If it threw,
-ran out of time or lost its process, the operation its `// failed` line
-names runs instead.
+application reaches another service. It may name one operation,
+`operation.x(id, data)`. When it returns, the server submits that
+operation, which runs as an ordinary operation from its prefetch on,
+with the id and data the worker gave and no visitor or user, and
+renders nothing. A run that returns having named none runs nothing.
+If it threw, ran past its `// timeout` or lost its process, the
+operation its `// failed` line names runs instead, given
+`{ worker, ended, data }`: the worker's name, how the run ended, and
+the data that was dispatched.
+
+```
+handle commits -> pending -> running -> ended -> submitted operation -> resolved
+```
+
+- **Pending**: the dispatch is in the handle's log entry and in the
+  pending index (16 places), waiting for an idle worker process.
+- **Running**: one worker process runs it, until its `// timeout`
+  counted from when it was sent.
+- **Ended**, exactly one of: it named an operation; it named none; or
+  it failed, with `ended` one of `"threw"`, `"no_answer"` (its
+  timeout passed or its process ended) and `"operation_failed"` (the
+  operation it named did not commit).
+- **Resolved** by exactly one log entry, of one of four kinds: the
+  named operation committed (1); neither the named nor the failure
+  operation committed (2); the run named none (3); the failure
+  operation committed (4). Entries 1 and 4 are written in the
+  transaction of the operation's writes.
+
+If the named operation does not commit (its handle threw, its answer
+was refused, a query or a write failed, its sidecar died), the failure
+operation is submitted with `ended: "operation_failed"`. If the
+failure operation does not commit either, the dispatch is resolved by
+entry 2, a failure record is written, an error is logged, and nothing
+more runs. So a worker's function runs at most once for a dispatch, at
+most two operations are submitted for it, and at most one of them
+commits.
+
+A dispatch the log holds unresolved at start was cut off by the server
+stopping. It ends `"no_answer"` and its failure operation runs; the
+worker is not run again.
 
 Why:
 
@@ -93,32 +132,81 @@ Why:
   may be ephemeral or trigger another operation through the inbox; it
   never affects the pipeline that dispatched it except as a new input.
   And (2026-12-13): "a worker is already a side effect", so it carries
-  no piece of the deterministic lifecycle.
+  no piece of the deterministic lifecycle. It has no handle of its
+  own.
 - **The worker chooses the operation.** The owner's note of 2026-03-19:
   "The worker decides then which operation to trigger based on the
   data."
 - **Its result runs an ordinary operation** so that the decision is
   made on the rows as they are now, and so there is one way to change
-  state whoever started it.
+  state whoever started it. It enters at its prefetch: "a worker can
+  skip the route with operation.pay_sucess and operation object is only
+  callable from a worker. So it's a special ability" (the owner,
+  2026-12-13). The build refuses `operation` anywhere but in the body
+  of a worker's function, and the SDK refuses a call outside a running
+  worker.
 - **The call is a record, submitted once when the worker ends**, as a
   handle's writes and dispatches are records. A call that took effect
-  at its line would take effect again on any second run.
+  at its line would take effect again on any second run. One call per
+  run: a second call fails the run, and so does a throw after the
+  call (audit, piece 10, ruling 3). "A run has one outcome."
+- **It has no visitor and no user, and nothing renders it**
+  (`worker-operations.md`, decisions 4 and 5): the handle that
+  dispatches passes what is needed in the data, and a live page shows
+  the change.
 - **Dispatch returns nothing** and is recorded in the handle's log
   entry: a value would have to be a promise, and the log is the queue
   because a table can be edited from outside
   (`decision-worker-api.md` 1, `decision-worker-architecture.md`).
-- **Every worker names its failure operation.** The owner: "all workers
-  must handle failure and also all failures must communicate back."
-  Neither "threw" nor "did not answer" means the outside effect did
-  not happen.
+- **Every worker names its failure operation, and says how long it may
+  run.** The owner: "all workers must handle failure and also all
+  failures must communicate back." Neither "threw" nor "did not
+  answer" means the outside effect did not happen, and
+  `"operation_failed"` means it did and only the recording failed. A
+  `// timeout` is required because it is the one limit a developer
+  sets, and it had a silent default (audit, piece 10, ruling 1).
 - **No automatic retries.** The owner's note of 2026-03-19: "one
   consistent place that owns retries"; and 2026-12-13: "We favor manual
-  retries." The failure is written into the application's state, the
-  person's page shows it, and trying again is a new request.
+  retries", and "We will remove the automatic retries." The failure is
+  written into the application's state, the person's page shows it,
+  and trying again is a new request and a new dispatch. A restart that
+  finds a dispatch unresolved ends it as a failure for the same reason
+  (`worker-operations.md`, decision 1): running it again would be a
+  retry by another road.
+- **The idempotency key of an attempt outlives a person's retry**
+  (audit, piece 10, ruling 6). A retry after an outcome that is not
+  known is a new dispatch, and must reach the other service with the
+  key of the attempt it repeats, or the customer can be charged twice.
+  The key belongs to the attempt, not to the dispatch.
+- **The framework stops a run at its timeout.** The worker's
+  `ctx.signal` is aborted, and a run that ignores it is ended by
+  killing its process (ruling 4: the signal is advisory, so the
+  framework enforces the end). So a worker process runs one run at a
+  time and no request handler: killing it stops exactly that run. A
+  kill of a process shared with requests or other runs would fail work
+  that did nothing wrong, and a thread's `terminate()` stops
+  JavaScript, not a native call or what the thread opened. One run per
+  process also means `operation` can never be bound to another live
+  run. The cost is a Node runtime's memory per process, and that a run
+  waits when every worker process is busy.
+- **A process runs a second run only after a first that ended
+  cleanly** (review of PR #19, follow-up). A run that threw or was
+  stopped may leave timers, listeners and rejections behind that would
+  fail the next run. Its process runs nothing more: it exits once the
+  server has its answer (`packages/ts/src/worker_host.ts`), and the
+  server's supervisor, or `dev`, starts a fresh one, as it does for a
+  process the server killed.
+- **A worker's reads follow prefetch's rules** (ruling 5): SQL written
+  out, a second row fails the read. They are one after another, each
+  seeing what is committed when it runs, not one snapshot: a worker is
+  not prefetch.
 - **Cleanup of a job's earlier steps is the failure operation's**: the
   note's "Server should probably own the cleanup in case the client
   never retries", done by an ordinary operation that writes and may
   dispatch.
+- **The log says which road an entry came by** (four kinds), because
+  one operation can be a request, a named result and a failure
+  operation, and the log is the one record of who caused what.
 
 Not explained anywhere: why a worker may read the database.
 
@@ -187,11 +275,6 @@ a re-render would run its writes again).
 
 ## Records this page overrules, until they are brought up to date
 
-- Worker retries (three runs after a process death):
-  `decision-worker-architecture.md`, `decision-worker-api.md` 7,
-  `docs/guide/workers.md`. Ruled out 2026-12-13.
-- The worker's own `[handle]` and `ctx.outcome`: `decision-worker-api.md`
-  6 and 7. To be replaced by named operations.
 - Shared addresses and a route choosing the operation:
   `decision-annotation-routing.md`; `docs/guide/prefetch.md` on the id
   of all zeros and "the same queries on every request".

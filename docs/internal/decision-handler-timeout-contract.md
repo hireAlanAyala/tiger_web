@@ -43,25 +43,31 @@ it after the annotation:
 ```
 
 A whole number of seconds (`s`) or minutes (`m`), from 1 second to 10
-minutes; 30 seconds when there is none. The scanner refuses anything
-else, writes every worker's limit into the project file
-(`worker_timeouts_ms`, the default written out) and the manifest
+minutes. Since 2026-12-17 the line is required: a worker without one
+is refused by the build, and there is no default (until then it was
+30 seconds). The scanner refuses anything else, writes every worker's
+limit into the project file (`worker_timeouts_ms`) and the manifest
 (`timeout_ms`), and the server's build checks the table again
 (`worker_timeouts_check`). Each in-flight worker carries its own
-limit in ticks, given with its CALL; every run gets the whole of it.
-Past it, the completion handler runs with the failure; the worker
-function is not interrupted, and what it sends afterwards is refused.
+limit in ticks, given with its CALL; the run gets the whole of it.
+Past it, the run ends `no_answer` and the worker's failure operation
+is submitted. The run's slot is withdrawn from its process, which
+aborts the run's `ctx.signal`; a process that has not answered
+within `worker_stop_grace_ms` (`sidecar_response_timeout_ms`, 5
+seconds) is killed with its process group, and what it sends after
+the deadline is not read (`docs/guide/workers.md`, "How long a worker
+may run").
 
-Why a most: a running worker holds one of the server's 16 places for
-workers for as long as it runs, and a dead outside service can hold all
-16 for the whole limit, during which no other worker runs and every
-handle that dispatches one is refused. A worker whose process ends is
-run again with its whole limit, up to three runs, so one dispatch can
-hold its place for three limits. `protocol.zig` works the worst case
-out beside the number.
+Why a most: a running worker holds one of the server's worker
+processes (4 by default) for as long as it runs, and a dead outside
+service can hold all of them for the whole limit and the grace,
+during which no other worker runs; dispatches wait in the server's 16
+places, and once those are full every handle that dispatches one is
+refused. A run is started once (owner, 2026-12-13): one whose process
+ends is not run again, so one dispatch holds a process for one limit
+at most, and the grace.
 
 ## Not decided here
 
-- Telling the sidecar a worker timed out (an abort signal), so its
-  function stops: `docs/plans/todo.md`.
-- A cap on how many places one worker may hold: `docs/plans/todo.md`.
+- A cap on how many worker processes one worker may hold:
+  `docs/plans/todo.md`.

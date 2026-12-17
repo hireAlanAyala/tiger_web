@@ -1133,29 +1133,6 @@ test "2-RT concurrent: two requests succeed" {
     try std.testing.expect(std.mem.indexOf(u8, resps.b.body, "<div>sim</div>") != null);
 }
 
-test "sidecar: a worker's completion that answers a page is refused, its dispatch dead" {
-    // A completion has no browser and no render: no correct sidecar
-    // sends a page for it. It is a violation, as a session change from
-    // it is, and nothing of the answer is applied.
-    var h: TestHarness = undefined;
-    try h.init_options(.{ .wal = true });
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    const wal_op_dispatched = try h.dispatch_worker();
-
-    h.sidecar.completion_page = "<div>nobody reads this</div>";
-    const mark = marks.check("bytes, and has no browser");
-    h.complete_worker(.success, "{\"charge_id\":\"ch_1\"}");
-    h.run_until(TestHarness.sidecar_disconnected);
-    try mark.expect_hit();
-    // Refused, it ends as dead in the log.
-    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
-    const seen = &h.sidecar.completion_last.?;
-    try std.testing.expectEqual(sidecar_harness.worker_operation, seen.operation);
-}
-
 test "sidecar: a cron's run that answers a page is refused as a failure of the run" {
     var h: TestHarness = undefined;
     try h.init();

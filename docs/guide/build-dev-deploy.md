@@ -41,7 +41,7 @@ file causes depends on what changed:
 
 | You changed | What happens | How long |
 |---|---|---|
-| The body of a handler | The sidecar is restarted. The server keeps running | under a second |
+| The body of a handler | The sidecar and the worker processes are restarted. The server keeps running. A worker that was running ends `"no_answer"` and its failure operation runs ([workers](workers.md)) | under a second |
 | An operation, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
 | Something that does not scan or compile | The error is printed. What was running keeps running | |
 | `schema.sql` | A message asks you to restart `dev` | |
@@ -106,7 +106,15 @@ arguments.
 - What follows `--` is the command that runs your sidecar. The server
   starts it, starts it again if it dies, and tells it where to attach
   through two environment variables, `SHM` and `SOCK`: the same two
-  your `.tigerweb` start hook is given by `dev`.
+  your `.tigerweb` start hook is given by `dev`. A third,
+  `TIGERWEB_ROLE`, says what the process is: `requests`, or `worker`.
+  The sidecar refuses to start without it, so a wrapper that clears
+  the environment has to pass all three on.
+- In a project with workers the server also starts worker processes,
+  4 unless `--workers=N` (1 to 16) says otherwise, each the same
+  command with `TIGERWEB_ROLE=worker`; `dev` starts 2. A worker process runs one
+  worker at a time and no request handler ([workers](workers.md),
+  "Worker processes, and what waits when they are busy").
 - A handler that never returns (a loop that does not end) is given 5
   seconds. Then the server kills that sidecar, with everything the
   command started, and starts another. The request, and any other
@@ -148,8 +156,10 @@ start picks up from the log.
   was copied.
 - A copy you run somewhere else (to test against real data) must not
   give a file back to the original. Start it without the log file: it
-  begins a log of its own, and does not run the workers the original
-  had not finished (with the log it would: the charge, the email).
+  begins a log of its own, and does nothing for the workers the
+  original had not finished. With the log it would end each of them
+  `"no_answer"` and run its failure operation, in the copy's database,
+  and whatever that operation dispatches.
 
 **When it refuses to start.** The server starts only on a database and
 a log it can show to belong together. It refuses, and changes nothing,
@@ -169,7 +179,8 @@ when:
 The message names which. The way out is the same each time: put back
 the file that belongs, or move the log away. Without a log the server
 begins a new one, and says what the database had saved for workers
-that is no longer recorded. Those workers do not run again.
+that is no longer recorded. Those workers do not run again, and no
+failure operation runs for them.
 
 It does start, and says so in its log output, when the log is only
 short: missing its end after a machine failure, or missing what it
