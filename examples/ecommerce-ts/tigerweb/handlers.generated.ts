@@ -215,3 +215,8 @@ export const workerFunctions = table<WorkerFunction>({
 
 /** The crons, by operation: each one's interval in milliseconds. */
 export const crons = table<number>({"purge_login_codes":60000});
+
+/** The build this table was generated in: the scanner's digest of the
+ *  project file the server is compiled with and of the manifest. The
+ *  sidecar states it in READY; a server of another build refuses it. */
+export const buildDigest = 0x7bc1f40b866a0f075d88fe3ea82bbb03n;

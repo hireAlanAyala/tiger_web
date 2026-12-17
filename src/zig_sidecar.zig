@@ -322,7 +322,8 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
 
     // Build READY frame: [len: u32 BE][crc: u32 LE][READY payload].
     // This sidecar is compiled with the server, from the same Operation
-    // enum, so it reports the compiled-in registry.
+    // enum and the same project file, so it reports the compiled-in
+    // registry and the build's digest.
     const payload_size = protocol.ready_frame_size;
     var ready_payload: [payload_size]u8 = undefined;
     // The id of this process: a number no other sidecar process has
@@ -336,6 +337,7 @@ fn connect_and_ready(path: []const u8) !posix.fd_t {
         // Unknown: this benchmark's handlers are compiled into it, and
         // its CALLs are never recorded for replay.
         0,
+        @import("project").build_digest,
     );
 
     var wire_buf: [8 + payload_size]u8 = undefined;

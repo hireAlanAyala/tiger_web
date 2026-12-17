@@ -2734,7 +2734,114 @@ test "project_zig_text: the project file is as zig fmt writes it" {
         try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
         const formatted = try tree.render(arena);
         try std.testing.expectEqualStrings(formatted, text);
+
+        // And the file as written: the text, then the build's digest.
+        const digest_one = try project_file_fmt_expect(arena, text, 0x1);
+        try std.testing.expect(std.mem.endsWith(
+            u8,
+            digest_one,
+            "\npub const build_digest: u128 = 0x00000000000000000000000000000001;\n",
+        ));
+        _ = try project_file_fmt_expect(arena, text, 0x0123456789abcdef0123456789abcdef);
     }
+}
+
+/// The project file as the scanner writes it, `text` and then the
+/// digest, checked to be as `zig fmt` writes it; returned.
+fn project_file_fmt_expect(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    digest: u128,
+) ![]const u8 {
+    var project_file = std.ArrayList(u8).init(arena);
+    try project_file.appendSlice(text);
+    try scanner.project_zig_digest_write(project_file.writer(), digest);
+
+    const source = try arena.dupeZ(u8, project_file.items);
+    var tree = try std.zig.Ast.parse(arena, source, .zig);
+    defer tree.deinit(arena);
+
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+    const formatted = try tree.render(arena);
+    try std.testing.expectEqualStrings(formatted, project_file.items);
+    return project_file.items;
+}
+
+test "build_digest: its vectors, and each text is framed by its length" {
+    // Computed apart from the scanner: SHA-256 in Node, framed as the
+    // scanner frames it.
+    try std.testing.expectEqual(
+        @as(u128, 0x58757dceeff028d1e96dd074ce12acf8),
+        scanner.build_digest("project", "{\nmanifest"),
+    );
+    const digest = scanner.build_digest("project", "{\nmanifest");
+    // Another split of other bytes.
+    try std.testing.expect(digest != scanner.build_digest("projectm", "{\nanifest"));
+    // The same bytes in all, split elsewhere: each text's length is
+    // hashed with it, so the digest differs.
+    const split_after = scanner.build_digest("project{\n", "{\nmanifest");
+    const split_before = scanner.build_digest("project", "{\n{\nmanifest");
+    try std.testing.expect(split_after != split_before);
+    // The two texts in the other order.
+    const forward = scanner.build_digest("{\na", "{\nb");
+    const backward = scanner.build_digest("{\nb", "{\na");
+    try std.testing.expect(forward != backward);
+}
+
+test "build digest: a bound function renamed changes the manifest and not the project text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const registry = [_]OperationEntry{
+        .{ .name = "root", .value = 0, .mutation = false },
+        .{ .name = "get_item", .value = 1, .mutation = false },
+    };
+    const statuses = [_][]const u8{ "ok", "storage_error" };
+    const sources = [_][]const u8{
+        "export function route(req) { return { id: req.params.id }; }\n",
+        "export function accept(req) { return { id: req.params.id }; }\n",
+    };
+    var project_texts: [sources.len][]const u8 = undefined;
+    var manifests: [sources.len][]const u8 = undefined;
+    for (sources, &project_texts, &manifests) |route_source, *project_text, *manifest| {
+        var annotations = std.ArrayList(Annotation).init(arena);
+        const content = try std.mem.concat(arena, u8, &.{
+            "// [route] .get_item\n// match GET /items/:id\n",
+            route_source,
+            "// [prefetch] .get_item\nexport function prefetch(msg, db) { return {}; }\n",
+            "// [handle] .get_item\nexport function handle(ctx) { return \"ok\"; }\n",
+            "// [render] .get_item\nexport function render(ctx) { return \"\"; }\n",
+        });
+        const errors = try scan_file_content(arena, content, "//", "h/items.ts", &annotations);
+        try std.testing.expectEqual(@as(u32, 0), errors);
+        project_text.* = try scanner.project_zig_text(
+            arena,
+            annotations.items,
+            &registry,
+            &statuses,
+            null,
+            "tigerweb",
+        );
+        manifest.* = try scanner.manifest_text(arena, annotations.items, &.{}, null);
+    }
+    try std.testing.expectEqualStrings(project_texts[0], project_texts[1]);
+    try std.testing.expect(!std.mem.eql(u8, manifests[0], manifests[1]));
+    try std.testing.expect(std.mem.indexOf(u8, manifests[1], "\"function\": \"accept\"") != null);
+    const digest_route = scanner.build_digest(project_texts[0], manifests[0]);
+    const digest_accept = scanner.build_digest(project_texts[1], manifests[1]);
+    try std.testing.expect(digest_route != digest_accept);
+
+    // The manifest as written: the digest on the second line, the
+    // manifest hashed once that line is taken out.
+    const manifest_file = try scanner.manifest_file_text(arena, manifests[1], digest_accept);
+    try std.testing.expect(std.mem.startsWith(u8, manifest_file, "{\n  \"build_digest\": \""));
+    const digest_line_end = std.mem.indexOfScalarPos(u8, manifest_file, 2, '\n').? + 1;
+    const manifest_hashed = try std.mem.concat(arena, u8, &.{
+        manifest_file[0..2],
+        manifest_file[digest_line_end..],
+    });
+    try std.testing.expectEqualStrings(manifests[1], manifest_hashed);
 }
 
 // --- Following `route` ---

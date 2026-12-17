@@ -4386,9 +4386,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(connection_index < App.sidecar_count);
             assert(!server.sidecar_channels[connection_index].ready);
             const protocol = @import("protocol.zig");
-            // Derived from the compiled-in enum: there is no second list
-            // of operations that could disagree with the one dispatched on.
-            const registry_checksum_expected = comptime protocol.registry_checksum(App.Operation);
 
             const ready = protocol.parse_ready_frame(frame) orelse {
                 log.warn(
@@ -4405,6 +4402,42 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.sidecar_bus.terminate_connection(connection_index);
                 return;
             }
+            if (server.sidecar_ready_refused(connection_index, ready)) {
+                server.sidecar_bus.terminate_connection(connection_index);
+                return;
+            }
+            server.sidecar_channels[connection_index] = .{
+                .ready = true,
+                .process = ready.process,
+                .handlers_fingerprint = ready.handlers_fingerprint,
+            };
+            assert(server.sidecar_channels[connection_index].ready);
+            log.info("sidecar: slot {d} ready (version={d}, registry=0x{x:0>8}, " ++
+                "process=0x{x}, build={x:0>32}, handlers={x:0>32})", .{
+                connection_index,
+                ready.version,
+                ready.registry_checksum,
+                ready.process,
+                ready.build_digest,
+                ready.handlers_fingerprint,
+            });
+        }
+
+        /// Whether a READY of this protocol version is refused, having said why
+        /// in the log: another registry, another build, or a process id that is
+        /// none or taken.
+        fn sidecar_ready_refused(
+            server: *const Server,
+            connection_index: u8,
+            ready: @import("protocol.zig").ReadyPayload,
+        ) bool {
+            const protocol = @import("protocol.zig");
+            assert(connection_index < App.sidecar_count);
+            assert(ready.version == protocol.protocol_version);
+            // Derived from the compiled-in enum: there is no second list
+            // of operations that could disagree with the one dispatched on.
+            const registry_checksum_expected = comptime protocol.registry_checksum(App.Operation);
+
             // Operations cross the wire as numbers. A sidecar numbered
             // from another registry would have every one misread, so it
             // must never be marked ready. Warn, not err: the server keeps
@@ -4419,8 +4452,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     registry_checksum_expected,
                     ready.registry_checksum,
                 });
-                server.sidecar_bus.terminate_connection(connection_index);
-                return;
+                return true;
+            }
+            // The same operations, another build: the routes, the queries the
+            // server runs itself, the prefetch names or the functions bound may
+            // differ, and nothing later would say so.
+            if (ready.build_digest != App.build_digest) {
+                log.mark.warn("sidecar: build mismatch on slot {d}: this server is of " ++
+                    "build {x:0>32}, the sidecar's generated table of build {x:0>32}. " ++
+                    "Refusing to pair; requests are answered that nothing was " ++
+                    "applied. Build the project again (tiger-web build) and start " ++
+                    "the server it builds.", .{
+                    connection_index,
+                    App.build_digest,
+                    ready.build_digest,
+                });
+                return true;
             }
             // The id is how the server tells its sidecar processes
             // apart. One that is no id, or another's, would have two
@@ -4431,22 +4478,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     connection_index,
                     ready.process,
                 });
-                server.sidecar_bus.terminate_connection(connection_index);
-                return;
+                return true;
             }
-            server.sidecar_channels[connection_index] = .{
-                .ready = true,
-                .process = ready.process,
-                .handlers_fingerprint = ready.handlers_fingerprint,
-            };
-            log.info("sidecar: slot {d} ready (version={d}, registry=0x{x:0>8}, " ++
-                "process=0x{x}, handlers={x:0>32})", .{
-                connection_index,
-                ready.version,
-                ready.registry_checksum,
-                ready.process,
-                ready.handlers_fingerprint,
-            });
+            return false;
         }
 
         fn sidecar_process_distinct(server: *const Server, process: u64) bool {

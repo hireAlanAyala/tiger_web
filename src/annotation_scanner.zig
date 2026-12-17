@@ -47,7 +47,11 @@
 //! ## Usage
 //!
 //!     zig build scan
-//!     zig build scan -- --manifest=generated/manifest.json
+//!     zig build scan -- --registry=... --project-zig=... --manifest=...
+//!
+//! The project file and the manifest are written together, each with
+//! the digest of both (`build_digest`): a sidecar states it in READY,
+//! and the server compares it with its own.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -1631,8 +1635,10 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
 pub const ScanOptions = struct {
     scan_dir: []const u8,
+    /// The manifest, written with the project file (`generated_write`).
     manifest_path: ?[]const u8 = null,
-    /// The project file (see `emit_project_zig`). Needs the registry.
+    /// The project file (see `generated_write`). Needs the registry and
+    /// the manifest's path: the two are written together.
     project_zig_path: ?[]const u8 = null,
     registry_path: ?[]const u8 = null,
     /// Fail instead of writing when the scan would add to the registry.
@@ -1655,7 +1661,8 @@ pub fn main() !void {
     _ = args.skip(); // binary name
 
     const scan_dir = args.next() orelse {
-        std.debug.print("Usage: annotation-scanner <directory> [--manifest=<output.json>]\n", .{});
+        std.debug.print("Usage: annotation-scanner <directory> [--registry=<operations.json>] " ++
+            "[--project-zig=<project.generated.zig> --manifest=<manifest.json>]\n", .{});
         std.process.exit(1);
     };
 
@@ -1682,6 +1689,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     const manifest_path = opts.manifest_path;
     const project_zig_path = opts.project_zig_path;
     const registry_path = opts.registry_path;
+    const stderr = std.io.getStdErr().writer();
+
+    if ((project_zig_path == null) != (manifest_path == null)) {
+        try stderr.print("error: --project-zig and --manifest are written together, " ++
+            "each with the digest of both: give both or neither\n", .{});
+        std.process.exit(1);
+    }
 
     var annotations = std.ArrayList(Annotation).init(allocator);
     defer annotations.deinit();
@@ -1691,7 +1705,6 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     defer files.deinit();
 
     var errors: u32 = 0;
-    const stderr = std.io.getStdErr().writer();
 
     // Scan all files recursively.
     {
@@ -2226,27 +2239,18 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         };
         defer statuses.deinit();
 
-        try emit_project_zig(
+        try generated_write(
             allocator,
             out_path,
+            manifest_path.?,
             annotations.items,
             registry.items,
             statuses.items,
-            opts.body_max,
-        );
-        try stdout.print("Project: {s}\n", .{out_path});
-    }
-
-    // Write manifest if requested.
-    if (manifest_path) |out_path| {
-        try emit_manifest(
-            allocator,
-            out_path,
-            annotations.items,
             op_statuses.items,
             opts.body_max,
         );
-        try stdout.print("Manifest: {s}\n", .{out_path});
+        try stdout.print("Project: {s}\n", .{out_path});
+        try stdout.print("Manifest: {s}\n", .{manifest_path.?});
     }
 }
 
@@ -3971,19 +3975,19 @@ fn registry_write(
     try file.writeAll(buf.items);
 }
 
-/// Write the annotation manifest as JSON.
+/// The annotation manifest as JSON, as it is hashed: the file written
+/// has the build's digest besides (`manifest_file_text`).
 /// This is the contract between the scanner and language adapters.
 /// Annotations are sorted by file + line for deterministic output
 /// regardless of filesystem directory walk order.
-fn emit_manifest(
-    allocator: std.mem.Allocator,
-    out_path: []const u8,
+pub fn manifest_text(
+    arena: std.mem.Allocator,
     annotations: []const Annotation,
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
-) !void {
+) ![]const u8 {
     // Sort for deterministic output — filesystem walk order varies.
-    const sorted = try allocator.dupe(Annotation, annotations);
+    const sorted = try arena.dupe(Annotation, annotations);
     std.mem.sort(Annotation, sorted, {}, struct {
         fn less(_: void, a: Annotation, b: Annotation) bool {
             const file_cmp = std.mem.order(u8, a.file, b.file);
@@ -3992,7 +3996,7 @@ fn emit_manifest(
         }
     }.less);
 
-    var buf = std.ArrayList(u8).init(allocator);
+    var buf = std.ArrayList(u8).init(arena);
     const w = buf.writer();
 
     // The project's body limit, for the SDK to refuse at `route` what
@@ -4097,11 +4101,7 @@ fn emit_manifest(
         try w.writeAll(" }");
     }
     try w.writeAll("\n  ]\n}\n");
-
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-
-    try file.writeAll(buf.items);
+    return buf.items;
 }
 
 /// The name of the function an annotation binds, in its manifest
@@ -4430,29 +4430,111 @@ fn emit_handler_phase(w: anytype, phase: []const u8, bound: BoundPhase) !void {
     );
 }
 
-/// Write the project file: everything about a project that is compiled
-/// into its server. It imports only `std` and the project's own native
-/// handlers, so it is the same text wherever the project lives; the
-/// framework supplies the types of its tables (`framework/project.zig`).
-fn emit_project_zig(
+/// Write the project file and the manifest, each with the digest of
+/// both (`build_digest`). The project file is everything about a project
+/// that is compiled into its server. It imports only `std` and the
+/// project's own native handlers, so it is the same text wherever the
+/// project lives; the framework supplies the types of its tables
+/// (`framework/project.zig`). The manifest is what the language adapters
+/// generate a sidecar's table from. One is never written without the
+/// other: a server and a sidecar's table are of one build, or say not.
+fn generated_write(
     allocator: std.mem.Allocator,
-    out_path: []const u8,
+    project_zig_path: []const u8,
+    manifest_path: []const u8,
     annotations: []const Annotation,
     registry: []const OperationEntry,
     statuses: []const []const u8,
+    op_statuses: []const OperationStatuses,
     body_max: ?u32,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    const out_dir = std.fs.path.dirname(out_path) orelse ".";
-    const text = try project_zig_text(arena, annotations, registry, statuses, body_max, out_dir);
+    const out_dir = std.fs.path.dirname(project_zig_path) orelse ".";
+    const project_text =
+        try project_zig_text(arena, annotations, registry, statuses, body_max, out_dir);
+    const manifest = try manifest_text(arena, annotations, op_statuses, body_max);
+    const digest = build_digest(project_text, manifest);
 
-    const file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
+    var project_file = std.ArrayList(u8).init(arena);
+    try project_file.appendSlice(project_text);
+    try project_zig_digest_write(project_file.writer(), digest);
+    const manifest_file = try manifest_file_text(arena, manifest, digest);
 
-    try file.writeAll(text);
+    // Pair assertions: each file is the text hashed and the digest, the
+    // project file's after its text, the manifest's on its second line.
+    assert(std.mem.startsWith(u8, project_file.items, project_text));
+    const digest_line_end = std.mem.indexOfScalarPos(u8, manifest_file, 2, '\n').? + 1;
+    assert(std.mem.eql(u8, manifest_file[0..2], manifest[0..2]));
+    assert(std.mem.eql(u8, manifest_file[digest_line_end..], manifest[2..]));
+
+    {
+        const file = try std.fs.cwd().createFile(project_zig_path, .{});
+        defer file.close();
+
+        try file.writeAll(project_file.items);
+    }
+    {
+        const file = try std.fs.cwd().createFile(manifest_path, .{});
+        defer file.close();
+
+        try file.writeAll(manifest_file);
+    }
+}
+
+const build_digest_domain = "tiger-web build digest 1\n";
+
+/// The digest of a build: the first 16 bytes (big-endian) of SHA-256
+/// over the domain, then each text after its length (u64, little-
+/// endian), the project file's text and the manifest's, as hashed
+/// before the digest is written into either. A sidecar states in READY
+/// the digest of the build its table was generated in, and the server
+/// refuses another build's.
+pub fn build_digest(project_text: []const u8, manifest: []const u8) u128 {
+    assert(project_text.len > 0);
+    assert(std.mem.startsWith(u8, manifest, "{\n"));
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(build_digest_domain);
+    for ([_][]const u8{ project_text, manifest }) |text| {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, @intCast(text.len), .little);
+        hasher.update(&length);
+        hasher.update(text);
+    }
+    var hash: [32]u8 = undefined;
+    hasher.final(&hash);
+    return std.mem.readInt(u128, hash[0..16], .big);
+}
+
+/// The end of the project file, after its text: the build's digest.
+/// As `zig fmt` would write it (the test of `project_zig_text`).
+pub fn project_zig_digest_write(w: anytype, digest: u128) !void {
+    try w.writeAll(
+        \\
+        \\/// The digest of this build: of this file's text above this comment
+        \\/// and of the manifest written with it, as the scanner computed it.
+        \\/// A sidecar states in READY the digest of the build its table was
+        \\/// generated in, and the server refuses a sidecar of another build.
+        \\
+    );
+    try w.print("pub const build_digest: u128 = 0x{x:0>32};\n", .{digest});
+}
+
+/// The manifest file: its text with the build's digest on the second
+/// line, first of the object's fields, where the adapter's codegen
+/// reads it.
+pub fn manifest_file_text(
+    arena: std.mem.Allocator,
+    manifest: []const u8,
+    digest: u128,
+) ![]const u8 {
+    assert(std.mem.startsWith(u8, manifest, "{\n"));
+    return std.fmt.allocPrint(arena, "{{\n  \"build_digest\": \"{x:0>32}\",\n{s}", .{
+        digest,
+        manifest[2..],
+    });
 }
 
 /// The project file's text, as `zig fmt` would write it: the file is

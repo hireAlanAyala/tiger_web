@@ -54,5 +54,6 @@ try {
 }
 
 const answer = sidecarDispatch(registry, replayReport);
-replayServe(answer, replayHello(registry.OperationValues, fingerprint), 0, fd);
+replayServe(
+  answer, replayHello(registry.OperationValues, registry.buildDigest, fingerprint), 0, fd);
 process.exit(0);

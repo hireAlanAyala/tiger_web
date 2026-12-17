@@ -1054,7 +1054,10 @@ fn term_write(out: anytype, term: std.process.Child.Term) !void {
 /// fingerprint of their code, returned (0 when it does not say), which
 /// is compared and never refused. Null when refused. `output_where`
 /// ends the line said when it never came, by `deadline` when one is
-/// given.
+/// given. The build's digest is not compared: replay gives a CALL as it
+/// was recorded to the handlers as they are now and uses none of this
+/// server's rules, so the registry is what must agree; either of the
+/// project's servers replays.
 fn ready_check(
     out: anytype,
     process: *HandlersProcess,
@@ -1320,6 +1323,30 @@ test "replay: a record that cannot be replayed is refused, saying why" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "replay: a record of protocol 14 is refused, saying its version" {
+    // Protocol 15 added the build's digest to READY: a record of 14 was
+    // answered by a sidecar that stated none.
+    comptime assert(protocol.protocol_version > 14);
+    const header = SlotHeader{
+        .reference = 0xabc,
+        .registry_checksum = test_registry,
+        .protocol_version = 14,
+        .operation = 7,
+        .slot_kind = @intFromEnum(failure_record.SlotKind.request),
+        .call_number = 1,
+        .call_len = 11 + "handle_render".len,
+        .answer_len = 10,
+    };
+    var call: [24]u8 = undefined;
+    _ = protocol.build_call(&call, 1, "handle_render", "").?;
+    const record = Replayed{ .header = header, .call = &call, .answer = "" };
+    const unreplayable = refusal(&record, test_project) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(Unreplayable.protocol_other, unreplayable);
+    const reason = unreplayable.reason();
+    try testing.expect(std.mem.indexOf(u8, reason, "another protocol version") != null);
 }
 
 test "replay: a file of one reference's records names it, and one of several is refused" {

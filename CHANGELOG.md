@@ -6,6 +6,19 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#18](https://github.com/hireAlanAyala/tiger_web/pull/18)
+
+  A server refuses a sidecar whose generated table is from another build. Before, a
+  `handlers.generated.ts` from an older build with the same operations was accepted, and the
+  server ran one build's routes and queries against another build's handlers.
+
+  - The scanner writes a digest of the build (the project file and the manifest) into both;
+    the sidecar states it in READY and the server compares it with its own.
+  - Breaking: sidecar protocol 15, READY is 47 bytes. Failure records of protocol 14 are no
+    longer replayed. `--project-zig` and `--manifest` are given together.
+  - A server left running across `tiger-web build` refuses the sidecars it starts until it is
+    restarted with the new build.
+
 - [#17](https://github.com/hireAlanAyala/tiger_web/pull/17)
 
   An annotation runs the function written under it, whatever its name and whichever file it

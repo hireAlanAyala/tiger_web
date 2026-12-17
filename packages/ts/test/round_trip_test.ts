@@ -116,9 +116,10 @@ let passed = 0;
   assert(protocol_version === primitives.constants.protocol_version, "protocol_version");
   assert(ready_frame_size === primitives.constants.ready_frame_size, "ready_frame_size");
 
-  const buf = new Uint8Array(32);
+  const buf = new Uint8Array(48);
   const fingerprint = 0x1112131415161718_191a1b1c1d1e1f20n;
-  const len = buildReadyFrame(buf, 0xDEADBEEF, 0x0102030405060708n, fingerprint);
+  const digest = 0x2122232425262728_292a2b2c2d2e2f30n;
+  const len = buildReadyFrame(buf, 0xDEADBEEF, 0x0102030405060708n, fingerprint, digest);
   assert(len === ready_frame_size, "READY frame length");
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
@@ -129,15 +130,32 @@ let passed = 0;
   assert(buf[15] === 0x11 && buf[30] === 0x20, "READY handlers fingerprint bytes");
   assert((dv.getBigUint64(15, false) << 64n | dv.getBigUint64(23, false)) === fingerprint,
     "READY handlers fingerprint");
+  // The build's digest, big-endian, after the fingerprint, as
+  // protocol.zig's test builds it.
+  assert(buf[31] === 0x21 && buf[46] === 0x30, "READY build digest bytes");
+  assert((dv.getBigUint64(31, false) << 64n | dv.getBigUint64(39, false)) === digest,
+    "READY build digest");
   let refused = false;
-  try { buildReadyFrame(buf, 1, 0n, 1n); } catch { refused = true; }
+  try { buildReadyFrame(buf, 1, 0n, 1n, 1n); } catch { refused = true; }
   assert(refused, "READY refuses the process id 0");
   refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 0n); } catch { refused = true; }
+  try { buildReadyFrame(buf, 1, 1n, 0n, 1n); } catch { refused = true; }
   assert(refused, "READY refuses the fingerprint 0: the SDK always knows its code");
   refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 1n << 128n); } catch { refused = true; }
+  try { buildReadyFrame(buf, 1, 1n, 1n << 128n, 1n); } catch { refused = true; }
   assert(refused, "READY refuses a fingerprint past 128 bits");
+  refused = false;
+  try { buildReadyFrame(buf, 1, 1n, 1n, -1n); } catch { refused = true; }
+  assert(refused, "READY refuses a negative build digest");
+  refused = false;
+  try { buildReadyFrame(buf, 1, 1n, 1n, 1n << 128n); } catch { refused = true; }
+  assert(refused, "READY refuses a build digest past 128 bits");
+  refused = false;
+  try { buildReadyFrame(buf, 1, 1n, 1n, 1 as unknown as bigint); } catch { refused = true; }
+  assert(refused, "READY refuses a build digest that is a number, not a bigint");
+  // 0 is no sentinel: a digest is any 128 bits.
+  assert(buildReadyFrame(buf, 1, 1n, 1n, 0n) === ready_frame_size, "READY takes the digest 0");
+  assert(buf.subarray(31, 47).every((byte) => byte === 0), "READY build digest 0 bytes");
 
   passed++;
   console.log("  READY frame build: OK");

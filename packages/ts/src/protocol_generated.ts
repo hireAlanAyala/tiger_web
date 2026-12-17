@@ -48,8 +48,8 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 14;
-export const ready_frame_size = 31;
+export const protocol_version = 15;
+export const ready_frame_size = 47;
 export const dispatches_per_handle_max = 4;
 export const worker_name_max = 64;
 export const worker_args_max = 4096;
@@ -116,9 +116,10 @@ export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: numbe
 }
 
 /** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
- *  [handlers_fingerprint: u128 BE] */
+ *  [handlers_fingerprint: u128 BE][build_digest: u128 BE] */
 export function buildReadyFrame(
   buf: Uint8Array, registryChecksumValue: number, processId: bigint, handlersFingerprint: bigint,
+  buildDigest: bigint,
 ): number {
   if (buf.length < ready_frame_size) {
     throw new RangeError(`READY frame requires ${ready_frame_size} bytes`);
@@ -137,6 +138,11 @@ export function buildReadyFrame(
   if (handlersFingerprint <= 0n || handlersFingerprint >= 1n << 128n) {
     throw new RangeError(`READY handlers fingerprint must be a non-zero u128, got ${handlersFingerprint}`);
   }
+  // The build this process's table was generated in (the generated
+  // module's buildDigest): the server refuses another build's.
+  if (typeof buildDigest !== "bigint" || buildDigest < 0n || buildDigest >= 1n << 128n) {
+    throw new RangeError(`READY build digest must be a u128, got ${buildDigest}`);
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.ready; pos += 1;
@@ -145,6 +151,8 @@ export function buildReadyFrame(
   dv.setBigUint64(pos, processId, false); pos += 8;
   dv.setBigUint64(pos, handlersFingerprint >> 64n, false); pos += 8;
   dv.setBigUint64(pos, handlersFingerprint & 0xffff_ffff_ffff_ffffn, false); pos += 8;
+  dv.setBigUint64(pos, buildDigest >> 64n, false); pos += 8;
+  dv.setBigUint64(pos, buildDigest & 0xffff_ffff_ffff_ffffn, false); pos += 8;
   return pos;
 }
 

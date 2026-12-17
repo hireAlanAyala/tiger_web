@@ -76,6 +76,7 @@ const OperationValues = { echo: 1, counter: 2, thrower: 3 };
 const registry: SidecarRegistry = {
   phases, routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
   OperationValues: table(OperationValues), workerFunctions: table({}), crons: table({}),
+  buildDigest: 0x5eedn,
 };
 
 /** A handle_render CALL frame of `operation`, the route already run:
@@ -160,13 +161,14 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
 
 // --- The READY replay begins with.
 {
-  const hello = replayHello(OperationValues, 0xabcn);
+  const hello = replayHello(OperationValues, 0xd16en, 0xabcn);
   const dv = new DataView(hello.buffer);
-  check("READY: its tag, version, registry and fingerprint", hello.length === 31 &&
+  check("READY: its tag, version, registry, fingerprint and build digest", hello.length === 47 &&
     hello[0] === 0x20 &&
     dv.getUint16(1, false) === protocol_version &&
     dv.getUint32(3, false) === registryChecksum(OperationValues) &&
-    dv.getBigUint64(15, false) === 0n && dv.getBigUint64(23, false) === 0xabcn);
+    dv.getBigUint64(15, false) === 0n && dv.getBigUint64(23, false) === 0xabcn &&
+    dv.getBigUint64(31, false) === 0n && dv.getBigUint64(39, false) === 0xd16en);
 }
 
 // --- The bin, as the server starts it: pipes in and out, in a project of its own.
@@ -175,7 +177,8 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
   mkdirSync(join(project, "tigerweb"));
   const shared = `const table = (e: any) => Object.freeze(Object.assign(Object.create(null), e));
 export const routeTable = []; export const prefetchKeyMap = table({}); export const prefetchParams = table({}); export const crons = table({}); export const workerFunctions = table({});
-export const OperationValues = table(${JSON.stringify(OperationValues)});`;
+export const OperationValues = table(${JSON.stringify(OperationValues)});
+export const buildDigest = 0x5eedn;`;
   writeFileSync(join(project, "tigerweb/handlers.generated.ts"), `${shared}
 let seen = 0;
 function helper(): number { return Date.now(); }
@@ -222,6 +225,9 @@ export const phases = table({
       frames[0].readUInt32BE(3) === registryChecksum(OperationValues));
     check("the READY states the fingerprint of the code it loaded",
       (frames[0].readBigUInt64BE(15) << 64n | frames[0].readBigUInt64BE(23)) === fingerprint);
+    check("the READY states the build its generated table is of",
+      frames[0].length === 47 &&
+      (frames[0].readBigUInt64BE(31) << 64n | frames[0].readBigUInt64BE(39)) === 0x5eedn);
     check("the first answer is the echo's page", frames[1][9] === ResultFlag.success &&
       frames[1].includes("<p>plum</p>"));
     check("a helper that reads the clock is refused in replay too",
@@ -230,7 +236,7 @@ export const phases = table({
       decoder.decode(frames[2].subarray(10)));
   }
   check("the refusal's whole stack is printed, at the helper's line",
-    stderr.includes("at helper (") && stderr.includes("handlers.generated.ts:5:"), stderr);
+    stderr.includes("at helper (") && stderr.includes("handlers.generated.ts:6:"), stderr);
   const unstarted = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), bin], {
     stdio: "pipe", env: { ...process.env, [replay_fd_variable]: "" },
   });

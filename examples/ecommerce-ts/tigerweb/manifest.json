@@ -1,4 +1,5 @@
 {
+  "build_digest": "7bc1f40b866a0f075d88fe3ea82bbb03",
   "annotations": [
     { "phase": "translate", "operation": "add_collection_member", "file": "handlers/add_collection_member.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/collections/:id/members" }, "live": false },
     { "phase": "prefetch", "operation": "add_collection_member", "file": "handlers/add_collection_member.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "queries": [{ "params": [{ "source": "id" }] }], "keys": [{ "key": "collection", "mode": "query" }] },

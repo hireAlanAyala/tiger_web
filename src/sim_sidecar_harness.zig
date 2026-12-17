@@ -54,6 +54,16 @@ comptime {
 
 /// What the server under test expects in READY.
 pub const registry_checksum_compiled = protocol.registry_checksum(App.Operation);
+/// The build the server under test is of: what READY must state.
+pub const build_digest_compiled: u128 = App.build_digest;
+
+/// What a simulated sidecar's READY says, where a test makes it say
+/// otherwise than the server under test expects.
+pub const ReadyOptions = struct {
+    registry_checksum: u32 = registry_checksum_compiled,
+    build_digest: u128 = build_digest_compiled,
+    version: u16 = protocol.protocol_version,
+};
 
 pub const Server = ServerType(App, SimIO, Storage);
 const constants = @import("framework/constants.zig");
@@ -514,26 +524,27 @@ const SimSidecar = struct {
     /// Inject the READY handshake frame over the Unix socket.
     /// Call after the bus has accepted the connection.
     pub fn inject_ready(self: *SimSidecar) void {
-        self.inject_ready_with_checksum(registry_checksum_compiled);
+        self.inject_ready_with(.{});
     }
 
     /// READY as sent by a sidecar built from the registry with this
     /// checksum.
     pub fn inject_ready_with_checksum(self: *SimSidecar, registry_checksum: u32) void {
-        self.inject_ready_with(registry_checksum, protocol.protocol_version);
+        self.inject_ready_with(.{ .registry_checksum = registry_checksum });
     }
 
-    /// READY as sent by a sidecar built from the registry with this
-    /// checksum, announcing this protocol version.
-    pub fn inject_ready_with(self: *SimSidecar, registry_checksum: u32, version: u16) void {
+    /// READY as sent by a sidecar built from the registry, in the build
+    /// and announcing the protocol version, that the options say.
+    pub fn inject_ready_with(self: *SimSidecar, options: ReadyOptions) void {
         var ready_payload: [protocol.ready_frame_size]u8 = undefined;
         protocol.build_ready_frame(
             &ready_payload,
-            registry_checksum,
+            options.registry_checksum,
             self.process,
             self.handlers_fingerprint,
+            options.build_digest,
         );
-        std.mem.writeInt(u16, ready_payload[1..3], version, .big);
+        std.mem.writeInt(u16, ready_payload[1..3], options.version, .big);
         var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
         const wire = build_wire_frame(&wire_buf, &ready_payload);
         self.io.inject_bytes(self.slot, wire);

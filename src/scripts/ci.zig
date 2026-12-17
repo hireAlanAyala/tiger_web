@@ -87,7 +87,14 @@ fn run_tests(shell: *Shell) !void {
             // wrote. They went stale unnoticed once (found 2026-12-04).
             const changed = try shell.exec_stdout("git status --porcelain -- tigerweb", .{});
             if (changed.len > 0) {
-                std.log.err("{s}: generated files are stale:\n{s}", .{ example, changed });
+                // The diff too: a build digest that differs says only
+                // that something did, not what.
+                const diff = try shell.exec_stdout("git diff -- tigerweb", .{});
+                std.log.err("{s}: generated files are stale:\n{s}\n{s}", .{
+                    example,
+                    changed,
+                    diff,
+                });
                 return error.GeneratedFilesStale;
             }
         }

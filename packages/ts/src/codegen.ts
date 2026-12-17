@@ -4,7 +4,12 @@
 // Library function — called by bin/tigerweb-codegen.ts.
 // Generates: one import per function an annotation binds, the phases
 // table, route table, prefetch key map, OperationValues, worker
-// functions, crons.
+// functions, crons, and the build's digest.
+//
+// The digest is the scanner's (manifest.json's `build_digest`, of the
+// project file the server is compiled with and of the manifest), copied
+// as it is: nothing here hashes. The sidecar states it in READY, and a
+// server of another build refuses the table.
 //
 // An annotation binds the function under it, by the name the scanner
 // read there (the manifest's `function`): `// [handle] .save_item` above
@@ -74,6 +79,20 @@ const manifestPhaseKeys: Record<ManifestPhase, PhaseName | null> = {
   worker: null,
   cron: null,
 };
+
+/** The manifest's `build_digest`, as the generated module writes it:
+ *  32 lower-case hex digits. Refused before anything is written: a
+ *  table without it would be refused by every server. */
+export function manifestBuildDigest(value: unknown, manifestPath: string): string {
+  if (value === undefined) {
+    throw new Error(`manifest: ${manifestPath} has no build_digest: the manifest is from an ` +
+      "older tiger-web. Build again with this one");
+  }
+  if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
+    throw new Error(`manifest: ${manifestPath}: build_digest is not 32 lower-case hex digits`);
+  }
+  return value;
+}
 
 /** The annotation as the source writes it: `[route]` for `translate`,
  *  `[handle]` for `execute`. */
@@ -306,12 +325,13 @@ const projectDir = args.projectDir ?? process.cwd();
 
 // Read manifest. `body_max` is there only when the project sets it
 // (`body_max` in .tigerweb).
-const manifest: { body_max?: number; annotations: unknown } = JSON.parse(
+const manifest: { build_digest?: unknown; body_max?: number; annotations: unknown } = JSON.parse(
   readFileSync(manifestPath, "utf-8")
 );
 if (!Array.isArray(manifest.annotations)) {
   throw new Error(`manifest: ${manifestPath} has no annotations`);
 }
+const buildDigest = manifestBuildDigest(manifest.build_digest, manifestPath);
 const annotations: unknown[] = manifest.annotations;
 manifestAnnotationsCheck(annotations);
 const operations = operationsOf(annotations);
@@ -473,6 +493,15 @@ for (const ann of sidecarAnnotations) {
 out += `
 /** The crons, by operation: each one's interval in milliseconds. */
 export const crons = table<number>(${JSON.stringify(cronsData)});
+`;
+
+// The build this table is of: the scanner's digest, as the manifest
+// gives it.
+out += `
+/** The build this table was generated in: the scanner's digest of the
+ *  project file the server is compiled with and of the manifest. The
+ *  sidecar states it in READY; a server of another build refuses it. */
+export const buildDigest = 0x${buildDigest}n;
 `;
 
 writeFileSync(outputPath, out);

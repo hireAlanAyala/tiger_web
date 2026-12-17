@@ -424,6 +424,33 @@ test "sidecar: READY from a different operation registry is refused → nothing 
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
 }
 
+test "sidecar: READY from another build of the same operations is refused → nothing applied" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const mark = marks.check("sidecar: build mismatch");
+
+    h.sidecar.connect();
+    h.run_until(TestHarness.sidecar_accepted);
+    h.sidecar.inject_ready_with(.{ .build_digest = sidecar_harness.build_digest_compiled ^ 1 });
+    h.run_server_until(TestHarness.all_bus_connections_closed);
+
+    try mark.expect_hit();
+    try std.testing.expect(!h.server.sidecar_any_ready());
+    try std.testing.expect(!h.server.sidecar_channels[0].ready);
+    // Refused, not killed, as a sidecar of another registry.
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+
+    // The refused sidecar must not serve: its table may route, prefetch
+    // or bind otherwise than this server's.
+    h.connect_http();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_failure(.nothing_applied);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+}
+
 test "sidecar: READY from a sidecar of the previous protocol version is refused → nothing applied" {
     // Version 9 lowered `queries_max` and added `declarations_max`: a
     // sidecar of version 8 would declare what the server refuses.
@@ -435,7 +462,7 @@ test "sidecar: READY from a sidecar of the previous protocol version is refused 
 
     h.sidecar.connect();
     h.run_until(TestHarness.sidecar_accepted);
-    h.sidecar.inject_ready_with(registry_checksum_compiled, protocol.protocol_version - 1);
+    h.sidecar.inject_ready_with(.{ .version = protocol.protocol_version - 1 });
     h.run_server_until(TestHarness.all_bus_connections_closed);
 
     try mark.expect_hit();
