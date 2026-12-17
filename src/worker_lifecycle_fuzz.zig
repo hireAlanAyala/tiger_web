@@ -887,13 +887,15 @@ fn log_next(env: *Env) ?EntryHeader {
 
 fn log_observe(env: *Env) void {
     while (log_next(env)) |header| {
-        // An entry's own dispatches first: a submitted operation's
-        // completion may record some, and resolves another.
+        // In the order the server applies an entry, and recovery reads
+        // it: a submitted operation's completion resolves its dispatch,
+        // then adds the ones it carries. With the index full, only that
+        // order has room for them.
+        if (header.entry_flags != .normal) dispatch_resolved(env, &header);
         for (0..header.dispatch_count) |index| {
             const id: pd.DispatchId = .{ .op = header.op, .index = @intCast(index) };
             dispatch_recorded(env, id);
         }
-        if (header.entry_flags != .normal) dispatch_resolved(env, &header);
     }
 }
 
