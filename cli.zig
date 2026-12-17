@@ -545,6 +545,11 @@ comptime {
     assert(dev_worker_processes <= protocol.worker_processes_max);
 }
 
+/// How long `dev` waits after it kills a sidecar or worker process for
+/// the server to have read its connection's close (the bus deadline):
+/// before the next is killed, or a new one connects in its place.
+const bus_deadline_ms = 500;
+
 /// The processes `dev` runs: the project's server, its sidecar, and,
 /// for a project with a worker, its worker processes, each of which runs
 /// one worker's run at a time (`TIGERWEB_ROLE=worker`). They are started and
@@ -637,18 +642,21 @@ const DevProcesses = struct {
     /// a worker process ends `no_answer` and its failure operation runs,
     /// as for any lost process (`docs/guide/workers.md`).
     ///
-    /// The sidecar first: that failure operation is submitted to a
-    /// request process the moment the worker process is seen gone. Were
-    /// the old sidecar still up, it would take the CALL and be killed
-    /// under it, and a failure operation that does not commit is not
-    /// submitted again (`submitted_not_committed`): the dispatch would
-    /// end dead. With no request process ready the operation waits, and
-    /// the new sidecar runs it.
+    /// The sidecar first, and its close read by the server (the bus
+    /// deadline) before a worker process is killed: that failure
+    /// operation is submitted to a request process in the poll after
+    /// the server sees the worker process gone. Were the old sidecar
+    /// still up, or gone with its close not yet read, it would take the
+    /// CALL and fail under it, and a failure operation that does not
+    /// commit is not submitted again (`submitted_not_committed`): the
+    /// dispatch would end dead. With no request process ready the
+    /// operation waits, and the new sidecar runs it.
     fn sidecar_restart(dev: *DevProcesses) !void {
         if (dev.sidecar) |*sidecar| sidecar.kill();
         dev.sidecar = null;
+        std.time.sleep(bus_deadline_ms * std.time.ns_per_ms);
         dev.workers_stop();
-        std.time.sleep(500 * std.time.ns_per_ms); // bus deadline
+        std.time.sleep(bus_deadline_ms * std.time.ns_per_ms);
         try dev.sidecar_start();
         try dev.workers_start();
     }
