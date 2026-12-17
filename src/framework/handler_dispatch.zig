@@ -1,15 +1,22 @@
 //! Handler dispatch and PrefetchCache for the unified pipeline, for any
 //! project.
 //!
-//! A project's native (Zig) handlers reach the framework as one table:
-//! a struct with a declaration per operation, named for the operation,
-//! whose value is the handler's module. The scanner writes that table
-//! (`handler_imports` in the project file; Zig requires string literals
-//! for an import, so it cannot be derived). Everything else is derived
-//! from it here at comptime: an operation with no entry runs in the
-//! sidecar, its slot in the cache union is `void`, and the dispatch
-//! functions use `inline else`, so there are no per-operation switch
-//! arms to maintain.
+//! A project's native (Zig) handlers reach the framework as one table,
+//! `handlers`, which the scanner writes into the project file: a struct
+//! with a declaration per native operation, named for the operation,
+//! whose value is a struct of the operation's four phases, `route`,
+//! `prefetch`, `handle` and `render`. Each is the function under that
+//! phase's annotation, wherever it is and whatever it is called (Zig
+//! requires string literals for an import, so the table cannot be
+//! derived); a `[handle]` written with no function under it is `null`
+//! (`handler.handle_skipped`).
+//!
+//! Everything else is derived from the table here at comptime: an
+//! operation with no entry runs in the sidecar, and its slot in the
+//! cache union is `void`; an operation's prefetch type and Context are
+//! read from its bound functions' signatures (`handler.PrefetchType`,
+//! `handler.ContextType`); and the dispatch functions use `inline else`,
+//! so there are no per-operation switch arms to maintain.
 //!
 //! The three kinds of project differ only in the table: every
 //! operation native, none (a TypeScript project), or some.
@@ -28,22 +35,22 @@ pub const Runtime = enum {
     // Polyglot future: `python`, `ruby`, etc. — added when adapters land.
 };
 
-/// `handler_imports`: the project's table of native handler modules.
+/// `handlers`: the project's table of native handlers, by operation.
 /// `HandleResult`: what a handler's `handle` returns.
 pub fn HandlerDispatchType(
     comptime Operation: type,
     comptime Message: type,
     comptime Status: type,
     comptime HandleResult: type,
-    comptime handler_imports: type,
+    comptime handlers: type,
 ) type {
     return struct {
         /// Returns true if the operation is handled by a sidecar runtime (not native Zig).
         /// Derived at comptime: if the operation has no entry in
-        /// handler_imports, it's sidecar-only.
+        /// `handlers`, it's sidecar-only.
         pub fn is_sidecar_operation(comptime op: Operation) bool {
             if (op == .root) return true;
-            return !@hasDecl(handler_imports, @tagName(op));
+            return !@hasDecl(handlers, @tagName(op));
         }
 
         /// True if ANY non-root operation routes to a sidecar runtime per the
@@ -73,22 +80,27 @@ pub fn HandlerDispatchType(
             return .native;
         }
 
-        /// Resolve the handler module for an operation at comptime.
-        pub fn HandlerModuleType(comptime op: Operation) type {
+        /// An operation's entry in `handlers`, its four bound phases, at
+        /// comptime; `void` for an operation the sidecar handles.
+        pub fn HandlerType(comptime op: Operation) type {
             if (comptime is_sidecar_operation(op)) return void;
-            return @field(handler_imports, @tagName(op));
+            return @field(handlers, @tagName(op));
         }
 
-        /// PrefetchCache — tagged union of handler Prefetch types.
+        /// PrefetchCache — tagged union of what each operation's prefetch
+        /// returns (`handler.PrefetchType`).
         pub const PrefetchCache = blk: {
             const fields = @typeInfo(Operation).@"enum".fields;
+            // Reading a bound prefetch's signature takes a few hundred
+            // branches (`handler.PrefetchType`).
+            @setEvalBranchQuota(1_000 + fields.len * 1_000);
             var union_fields: [fields.len]std.builtin.Type.UnionField = undefined;
             for (fields, 0..) |f, i| {
                 const op: Operation = @enumFromInt(f.value);
-                const H = HandlerModuleType(op);
+                const H = HandlerType(op);
                 union_fields[i] = .{
                     .name = f.name,
-                    .type = if (H == void) void else H.Prefetch,
+                    .type = if (H == void) void else handler.PrefetchType(H),
                     .alignment = 0,
                 };
             }
@@ -102,11 +114,12 @@ pub fn HandlerDispatchType(
             });
         };
 
-        /// Phase 1: dispatch to handler.prefetch().
+        /// Phase 1: dispatch to the function under the operation's
+        /// `[prefetch]`.
         pub fn dispatch_prefetch(ro: anytype, msg: *const Message) ?PrefetchCache {
             return switch (msg.operation) {
                 inline else => |comptime_op| {
-                    const H = comptime HandlerModuleType(comptime_op);
+                    const H = comptime HandlerType(comptime_op);
                     if (H == void) unreachable;
                     const result = H.prefetch(ro, msg) orelse return null;
                     return @unionInit(PrefetchCache, @tagName(comptime_op), result);
@@ -114,9 +127,13 @@ pub fn HandlerDispatchType(
             };
         }
 
-        /// Phase 2: dispatch to handler.handle(). The handle runs in
-        /// `dispatches`, the scope its `worker.<name>(...)` calls are
-        /// recorded in; the caller reads the scope afterwards.
+        /// Phase 2: dispatch to the function under the operation's
+        /// `[handle]`. The handle runs in `dispatches`, the scope its
+        /// `worker.<name>(...)` calls are recorded in; the caller reads
+        /// the scope afterwards. A skipped `[handle]` runs nothing and
+        /// answers `HandleResult{}` (status `ok`, no session change), in
+        /// a scope begun and ended all the same, so the caller reads an
+        /// empty one.
         pub fn dispatch_execute(
             cache: PrefetchCache,
             msg: Message,
@@ -126,25 +143,33 @@ pub fn HandlerDispatchType(
         ) HandleResult {
             return switch (msg.operation) {
                 inline else => |comptime_op| {
-                    const H = comptime HandlerModuleType(comptime_op);
+                    const H = comptime HandlerType(comptime_op);
                     if (H == void) unreachable;
-                    const prefetched = @field(cache, @tagName(comptime_op));
-                    const Body = H.Context.BodyType;
-                    const ctx = H.Context{
-                        .prefetched = prefetched,
-                        .body = if (Body == void) {} else msg.body_as(Body),
-                        .fw = fw,
-                        .render_buf = &.{},
-                    };
-                    worker.run_begin(dispatches);
-                    defer worker.run_end(dispatches);
+                    if (comptime handler.handle_skipped(H)) {
+                        worker.run_begin(dispatches);
+                        defer worker.run_end(dispatches);
 
-                    return H.handle(ctx, db);
+                        return HandleResult{};
+                    } else {
+                        const Context = comptime handler.ContextType(H);
+                        const Body = Context.BodyType;
+                        const ctx = Context{
+                            .prefetched = @field(cache, @tagName(comptime_op)),
+                            .body = if (Body == void) {} else msg.body_as(Body),
+                            .fw = fw,
+                            .render_buf = &.{},
+                        };
+                        worker.run_begin(dispatches);
+                        defer worker.run_end(dispatches);
+
+                        return H.handle(ctx, db);
+                    }
                 },
             };
         }
 
-        /// Phase 3: dispatch to handler.render().
+        /// Phase 3: dispatch to the function under the operation's
+        /// `[render]`.
         pub fn dispatch_render(
             cache: PrefetchCache,
             operation: Operation,
@@ -155,13 +180,14 @@ pub fn HandlerDispatchType(
         ) []const u8 {
             return switch (operation) {
                 inline else => |comptime_op| {
-                    const H = comptime HandlerModuleType(comptime_op);
+                    const H = comptime HandlerType(comptime_op);
                     if (H == void) unreachable;
+                    const Context = comptime handler.ContextType(H);
                     const prefetched = @field(cache, @tagName(comptime_op));
-                    const HandlerStatus = H.Context.StatusType;
-                    const ctx = H.Context{
+                    const HandlerStatus = Context.StatusType;
+                    const ctx = Context{
                         .prefetched = prefetched,
-                        .body = if (H.Context.BodyType == void) {} else undefined,
+                        .body = if (Context.BodyType == void) {} else undefined,
                         .fw = fw,
                         .render_buf = render_buf,
                         .status = map_status(HandlerStatus, status),
@@ -176,28 +202,19 @@ pub fn HandlerDispatchType(
             };
         }
 
-        // Comptime safety: every native handler has the four phases with
-        // the right signatures (`ValidateHandlerType`), and exports
-        // input_valid and gen_fuzz_message. Without these, the fuzzer silently falls through
-        // to the else arm and sends void-body messages to typed handlers.
-        // This restores the exhaustive safety that per-operation switches provided.
+        // Comptime safety: every entry of the table is the four phases
+        // with the right signatures (`ValidateHandlerType`). This restores
+        // the exhaustive safety that per-operation switches provided. What
+        // the fuzzer asks of a native operation (its message generator,
+        // and a validity check of a struct body) is the fuzzer's to ask,
+        // of the project's fuzz hooks, not the table's.
         comptime {
-            for (@typeInfo(Operation).@"enum".fields) |f| {
+            const fields = @typeInfo(Operation).@"enum".fields;
+            @setEvalBranchQuota(1_000 + fields.len * 2_000);
+            for (fields) |f| {
                 const op: Operation = @enumFromInt(f.value);
                 if (is_sidecar_operation(op)) continue;
-                const H = HandlerModuleType(op);
-                handler.ValidateHandlerType(H, op, Message, HandleResult);
-                // Handlers with struct body types need input_valid for field validation.
-                // Void and primitive bodies (u128) have nothing to validate.
-                const BT = H.Context.BodyType;
-                if (BT != void and @typeInfo(BT) == .@"struct") {
-                    if (!@hasDecl(H, "input_valid"))
-                        @compileError("native handler '" ++ f.name ++
-                            "' must export pub fn input_valid");
-                }
-                if (!@hasDecl(H, "gen_fuzz_message"))
-                    @compileError("native handler '" ++ f.name ++
-                        "' must export pub fn gen_fuzz_message");
+                handler.ValidateHandlerType(HandlerType(op), op, Message, HandleResult);
             }
         }
 
