@@ -2,16 +2,20 @@
 //! as code (`annotation_scanner.zig` reads the annotations, and
 //! `annotation_binding.zig` the function each binds; this file reads
 //! that function's body and header): the token reader they share
-//! (`CodeTokenIterator`); a worker's `[handle]` against
-//! the outcomes (`worker_outcome_check`) and every use of `worker`
-//! (`worker_uses_check`); whether a `[handle]` may write
+//! (`CodeTokenIterator`); every use of `worker` (`worker_uses_check`)
+//! and of `operation` (`operation_uses_check`), the names a body calls
+//! either with (`PrimitiveCallIterator`), a worker's reads
+//! (`worker_reads_check`) and the operations it names
+//! (`worker_targets`); whether a `[handle]` may write
 //! (`handle_may_write`); what a sidecar handler may not be or call
 //! (`declaration_async`, `nondeterminism_check`); and what a sidecar's
 //! `prefetch` may be (`prefetch_declared`). Its own file because the
 //! scanner was near the 256 KiB a file may have (tidy, "tidy no large
 //! blobs"). It takes from the scanner only the types of what it reads
-//! (`Phase`, `Annotation`, `FileRecord`, `PrefetchQuery`), the language
-//! adapters (`find_adapter`) and a phase's name (`user_phase_name`).
+//! (`Phase`, `Annotation`, `FileRecord`, `PrefetchQuery`,
+//! `WorkerTarget`), the language adapters (`find_adapter`), a phase's
+//! name (`user_phase_name`) and what a SELECT is
+//! (`sql_starts_with_select`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -23,144 +27,6 @@ const FileRecord = scanner.FileRecord;
 const PrefetchQuery = scanner.PrefetchQuery;
 const find_adapter = scanner.find_adapter;
 const user_phase_name = scanner.user_phase_name;
-
-/// The values of `ctx.outcome`, as a completion handler is given them:
-/// `protocol.WorkerOutcome`'s names, the same on the wire and in the
-/// SDK.
-pub const worker_outcomes = std.meta.fieldNames(protocol.WorkerOutcome);
-
-/// A worker's `[handle]` (`handle`, its `body`) against the ways its
-/// worker can end: it tests each value of `ctx.outcome` as a string
-/// literal of its code (`body_tests_string`: a `case`, or a comparison),
-/// and does not read `worker_failed`, the flag the outcome replaced.
-/// Returns the errors found, each reported to `writer`.
-///
-/// Like `body_uses_identifier`, this proves the handler tests every
-/// outcome, not that it does the right thing for each: a `switch` with
-/// a `case` for each is what the guide shows. A literal returned as a
-/// status (`return "failed"`) is not a test, and the error says so.
-pub fn worker_outcome_check(
-    writer: anytype,
-    handle: Annotation,
-    body: []const u8,
-    line_comment: []const u8,
-) !u32 {
-    assert(handle.phase == .execute);
-    assert(line_comment.len > 0);
-    var errors: u32 = 0;
-    if (body_uses_identifier(body, "worker_failed", line_comment)) {
-        try writer.print("error: {s}:{d}: [handle] .{s} reads ctx.worker_failed, which is " ++
-            "gone: switch on ctx.outcome, with a case for \"returned\", \"failed\" and " ++
-            "\"no_answer\"\n", .{ handle.file, handle.line, handle.operation });
-        errors += 1;
-    }
-    inline for (worker_outcomes) |outcome| {
-        if (!body_tests_string(body, outcome, line_comment)) {
-            const named = body_names_string(body, outcome, line_comment);
-            const said: []const u8 = if (named)
-                " (\"" ++ outcome ++ "\" appears, but not as a test of ctx.outcome: " ++
-                    "a returned status is not a test of the outcome)"
-            else
-                "";
-            try writer.print("error: {s}:{d}: [handle] .{s} does not handle the outcome " ++
-                "\"" ++ outcome ++ "\"{s}: a worker's [handle] tests each value of " ++
-                "ctx.outcome (\"returned\", \"failed\", \"no_answer\"), with " ++
-                "case \"x\": or a comparison\n", .{
-                handle.file, handle.line, handle.operation, said,
-            });
-            errors += 1;
-        }
-    }
-    return errors;
-}
-
-/// True when `body` tests the string `value`, a literal of its code
-/// (`body_names_string`'s rules), where it stands: `case "value":`, or a
-/// comparison with `===`, `==`, `!==` or `!=` with it on either side
-/// (`ctx.outcome === "value"`, `"value" !== ctx.outcome`), whitespace
-/// between them allowed. A literal anywhere else (returned, an argument,
-/// a value) tests nothing. Errs towards rejecting: an operator or `case`
-/// whose line holds a comment opener before it is not counted, so a
-/// comment cannot pass for a test.
-pub fn body_tests_string(
-    body: []const u8,
-    value: []const u8,
-    line_comment: []const u8,
-) bool {
-    assert(value.len > 0);
-    assert(line_comment.len > 0);
-
-    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment, .strings = true };
-    while (tokens.next()) |token| {
-        if (!string_token_is(body, token, value)) continue;
-        if (string_token_tested(body, token, line_comment)) return true;
-    }
-    return false;
-}
-
-/// The string literal `token` is closed, in single or double quotes,
-/// and its text is `value` exactly.
-fn string_token_is(body: []const u8, token: CodeTokenIterator.Token, value: []const u8) bool {
-    assert(token.start < token.end);
-    assert(token.end <= body.len);
-    const quote = body[token.start];
-    if (quote != '"' and quote != '\'') return false;
-    // An unclosed string runs to the end of its line: no value.
-    if (token.end - token.start < 2 or body[token.end - 1] != quote) return false;
-    return std.mem.eql(u8, body[token.start + 1 .. token.end - 1], value);
-}
-
-/// The string literal `token` stands where it is tested: after `case`
-/// and before `:`, or beside an equality operator.
-fn string_token_tested(
-    body: []const u8,
-    token: CodeTokenIterator.Token,
-    line_comment: []const u8,
-) bool {
-    assert(token.start < token.end);
-    assert(token.end <= body.len);
-    const whitespace = " \t\r\n";
-    const after = std.mem.trimLeft(u8, body[token.end..], whitespace);
-    if (std.mem.startsWith(u8, after, "==")) return true; // `==` and `===`.
-    if (std.mem.startsWith(u8, after, "!=")) return true; // `!=` and `!==`.
-
-    const before = std.mem.trimRight(u8, body[0..token.start], whitespace);
-    // What precedes is code only when its line opens no comment before it.
-    const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |n| n + 1 else 0;
-    const line = before[line_start..];
-    if (std.mem.indexOf(u8, line, line_comment) != null) return false;
-    if (std.mem.indexOf(u8, line, "/*") != null) return false;
-
-    if (std.mem.endsWith(u8, before, "==")) return true; // `==`, `===`, `!==`.
-    if (std.mem.endsWith(u8, before, "!=")) return true;
-    if (!std.mem.endsWith(u8, before, "case")) return false;
-    // `case` alone, not the tail of `lowercase` or a field `.case`.
-    const keyword_start = before.len - "case".len;
-    if (keyword_start > 0) {
-        const previous = before[keyword_start - 1];
-        if (is_identifier_char(previous) or previous == '.') return false;
-    }
-    return std.mem.startsWith(u8, after, ":");
-}
-
-/// True when `body` holds a string literal of code, in single or
-/// double quotes, whose text is `value` exactly: not in a comment, not
-/// a part of a longer string, and not in a template literal (which
-/// can hold `${...}`, and so is not one value).
-pub fn body_names_string(
-    body: []const u8,
-    value: []const u8,
-    line_comment: []const u8,
-) bool {
-    assert(value.len > 0);
-    for (value) |char| assert(char != '"' and char != '\'' and char != '\\');
-
-    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment, .strings = true };
-    while (tokens.next()) |token| {
-        if (string_token_is(body, token, value)) return true;
-    }
-    return false;
-}
 
 /// True when `identifier` appears in `body` as a whole token of code:
 /// not in a comment, not in a string literal, and not as part of a
@@ -201,10 +67,6 @@ pub const CodeTokenIterator = struct {
     /// set: then it is returned whole, quotes included, for the one
     /// check that has to look inside (`worker_uses_check`).
     templates: bool = false,
-    /// A string literal in single or double quotes is skipped, unless
-    /// this is set: then it is returned whole, quotes included, for the
-    /// check that reads its text (`body_names_string`).
-    strings: bool = false,
     /// A template literal's text is skipped and its `${...}` parts are
     /// read as code, when this is set, for the check that refuses a
     /// call wherever code makes it (`NondeterminismIterator`). Not with
@@ -258,9 +120,6 @@ pub const CodeTokenIterator = struct {
             } else if (body[self.pos] == '"' or body[self.pos] == '\'' or body[self.pos] == '`') {
                 self.pos = skip_string_literal(body, self.pos);
                 if (self.templates and body[pos_before] == '`') {
-                    return .{ .start = pos_before, .end = self.pos };
-                }
-                if (self.strings and body[pos_before] != '`') {
                     return .{ .start = pos_before, .end = self.pos };
                 }
             } else if (is_identifier_char(body[self.pos])) {
@@ -323,54 +182,70 @@ pub const CodeTokenIterator = struct {
     }
 };
 
-/// The workers a `[handle]` body dispatches: each `worker.<name>(`
-/// that is code, in order.
+/// The two primitives a handler names by calling them, `primitive.<name>(`:
+/// `worker`, which a `[handle]` dispatches with, and `operation`, which
+/// a `[worker]` names the operation that records its run with.
+pub const primitive_worker = "worker";
+pub const primitive_operation = "operation";
+
+/// The names a body calls a primitive with (`primitive_worker` or
+/// `primitive_operation`): each `<word>.<name>(` that is code, in order.
 ///
 /// What this finds is the call as it is written in every handler: the
-/// SDK's `worker`, a dot, a name, a parenthesis. That is the only form
-/// a dispatch can take: `worker_uses_check` refuses every other use of
-/// the name in a sidecar's files, so what this iterator does not see
-/// does not build.
-pub const WorkerCallIterator = struct {
+/// SDK's primitive, a dot, a name, a parenthesis. That is the only form
+/// a call can take: `worker_uses_check` and `operation_uses_check`
+/// refuse every other use of the word in a sidecar's files, so what
+/// this iterator does not see does not build.
+pub const PrimitiveCallIterator = struct {
     tokens: CodeTokenIterator,
+    word: []const u8,
 
-    pub fn next(self: *WorkerCallIterator) ?[]const u8 {
+    pub fn next(self: *PrimitiveCallIterator) ?[]const u8 {
+        assert(self.word.len > 0);
         const body = self.tokens.body;
         while (self.tokens.next()) |token| {
             assert(token.end <= body.len);
-            if (!std.mem.eql(u8, body[token.start..token.end], "worker")) continue;
-            // `ctx.worker`: a field of something else.
+            if (!std.mem.eql(u8, body[token.start..token.end], self.word)) continue;
+            // `ctx.worker`, `ctx.operation`: a field of something else.
             if (token.start > 0 and body[token.start - 1] == '.') continue;
-            if (token.end == body.len or body[token.end] != '.') continue;
-
-            const name_start = token.end + 1;
-            var name_end = name_start;
-            while (name_end < body.len and is_identifier_char(body[name_end])) name_end += 1;
-            if (name_end == name_start) continue;
-
-            var after = name_end;
-            while (after < body.len and (body[after] == ' ' or body[after] == '\t')) after += 1;
-            if (after == body.len or body[after] != '(') continue;
-
-            self.tokens.pos = name_end;
-            return body[name_start..name_end];
+            const name = call_name(body, token.end) orelse continue;
+            self.tokens.pos = token.end + 1 + name.len;
+            assert(self.tokens.pos <= body.len);
+            return name;
         }
         return null;
     }
 };
 
-/// What one appearance of the name `worker` in a handler file is.
-const WorkerUse = enum {
+/// The name of `.<name>(` at `end`, spaces or tabs allowed before the
+/// parenthesis; null when what follows is not that.
+fn call_name(content: []const u8, end: usize) ?[]const u8 {
+    assert(end <= content.len);
+    if (end == content.len or content[end] != '.') return null;
+    const name_start = end + 1;
+    var pos = name_start;
+    while (pos < content.len and is_identifier_char(content[pos])) pos += 1;
+    if (pos == name_start) return null;
+    const name = content[name_start..pos];
+    while (pos < content.len and (content[pos] == ' ' or content[pos] == '\t')) pos += 1;
+    if (pos == content.len or content[pos] != '(') return null;
+    return name;
+}
+
+/// What one appearance of a primitive's word in a handler file is.
+const PrimitiveUse = enum {
     /// `import { worker } from ...`: the SDK's primitive, by its name.
     import,
-    /// `worker.<name>(` in the body of a `[handle]`.
-    dispatch,
+    /// `<word>.<name>(` in the body of the phase that calls it.
+    call,
     /// Anywhere else: a helper, another phase, the top of the file.
-    outside_handle,
-    /// In a `[handle]`, but not as a call: given another name, passed
+    outside_phase,
+    /// In the phase, but not as a call: given another name, passed
     /// on, stored, reached through something else.
     not_a_call,
-    /// `worker.<name>(` inside a template literal, which no check
+    /// `<word>[`: the name computed, not written out.
+    indexed,
+    /// `<word>.<name>(` inside a template literal, which no check
     /// reads.
     in_template,
 };
@@ -405,19 +280,19 @@ pub fn worker_uses_check(file: FileRecord, annotations: []const Annotation, writ
         const text = file.content[token.start..token.end];
         defer previous = text;
 
-        const use: WorkerUse = if (text[0] == '`') use: {
-            if (!template_calls_worker(text)) continue;
+        const use: PrimitiveUse = if (text[0] == '`') use: {
+            if (!template_calls(text, primitive_worker)) continue;
             break :use .in_template;
         } else use: {
-            if (!std.mem.eql(u8, text, "worker")) continue;
+            if (!std.mem.eql(u8, text, primitive_worker)) continue;
             break :use worker_use(file, annotations, token, previous);
         };
         const reason = switch (use) {
-            .import, .dispatch => continue,
-            .outside_handle => "is used outside the body of a [handle]: only a [handle] can " ++
+            .import, .call => continue,
+            .outside_phase => "is used outside the body of a [handle]: only a [handle] can " ++
                 "dispatch, and it does so itself, as worker.<name>(id, body). A helper cannot",
-            .not_a_call => "can only be called, as worker.<name>(id, body): it cannot be " ++
-                "renamed, passed on, stored or reached through something else",
+            .not_a_call, .indexed => "can only be called, as worker.<name>(id, body): it " ++
+                "cannot be renamed, passed on, stored or reached through something else",
             .in_template => "is called inside a template literal, where the build does not " ++
                 "read it: make the call a statement of its own",
         };
@@ -436,33 +311,118 @@ fn worker_use(
     annotations: []const Annotation,
     token: CodeTokenIterator.Token,
     previous: []const u8,
-) WorkerUse {
+) PrimitiveUse {
     const content = file.content;
-    assert(std.mem.eql(u8, content[token.start..token.end], "worker"));
+    assert(std.mem.eql(u8, content[token.start..token.end], primitive_worker));
 
     // A Zig handler has no named import: it takes the project's
     // `worker` by that name, `const worker = t.worker;`.
     if (in_zig_worker_binding(content, token.start)) return .import;
-    if (in_named_import(content, token.start)) {
-        // `worker as w`, `w as worker`: the name stands for the SDK's
-        // primitive and for nothing else.
-        if (std.mem.eql(u8, previous, "as")) return .not_a_call;
-        var rest = CodeTokenIterator{ .body = content, .line_comment = "//", .pos = token.end };
-        const next = rest.next() orelse return .import;
-        if (std.mem.eql(u8, content[next.start..next.end], "as")) return .not_a_call;
-        return .import;
-    }
-    if (!in_handle_body(file, annotations, token.start)) return .outside_handle;
+    if (in_named_import(content, token.start)) return import_use(content, token, previous);
+    if (!in_phase_body(file, annotations, .execute, token.start)) return .outside_phase;
 
     if (token.start > 0 and content[token.start - 1] == '.') return .not_a_call;
-    if (token.end == content.len or content[token.end] != '.') return .not_a_call;
-    var pos = token.end + 1;
-    const name_start = pos;
-    while (pos < content.len and is_identifier_char(content[pos])) pos += 1;
-    if (pos == name_start) return .not_a_call;
-    while (pos < content.len and (content[pos] == ' ' or content[pos] == '\t')) pos += 1;
-    if (pos == content.len or content[pos] != '(') return .not_a_call;
-    return .dispatch;
+    if (call_name(content, token.end) == null) return .not_a_call;
+    return .call;
+}
+
+/// A primitive's word among the names of an `import { ... }`: the
+/// import, unless it is renamed there (`worker as w`, `w as worker`),
+/// where the name stands for the SDK's primitive and for nothing else.
+fn import_use(
+    content: []const u8,
+    token: CodeTokenIterator.Token,
+    previous: []const u8,
+) PrimitiveUse {
+    assert(token.start < token.end);
+    assert(token.end <= content.len);
+    if (std.mem.eql(u8, previous, "as")) return .not_a_call;
+    var rest = CodeTokenIterator{ .body = content, .line_comment = "//", .pos = token.end };
+    const next = rest.next() orelse return .import;
+    if (std.mem.eql(u8, content[next.start..next.end], "as")) return .not_a_call;
+    return .import;
+}
+
+/// Classifies every appearance of `operation` in a file of a sidecar
+/// language, and reports each one that is not the SDK import or a call
+/// `operation.<name>(` written in the body of a `[worker]`. Returns the
+/// number reported.
+///
+/// This is what makes the operation a worker names something the build
+/// can see (`worker_targets`), as `worker_uses_check` does for a
+/// dispatch: a helper cannot name one, a worker cannot hand `operation`
+/// on, and `operation["x"]` is not a name written out. A word after a
+/// `.` is a field of something else (`ctx.operation`) and is not this
+/// one; a string is not code. Any other bare `operation`, a variable or
+/// a parameter of that name included, is refused: the name is taken in
+/// these files, as `worker` is. A Zig file is not read: workers are
+/// written in TypeScript (`phases_check`).
+pub fn operation_uses_check(
+    file: FileRecord,
+    annotations: []const Annotation,
+    writer: anytype,
+) !u32 {
+    const adapter = find_adapter(file.path) orelse return 0;
+    if (adapter.runtime != .sidecar) return 0;
+
+    var errors: u32 = 0;
+    var tokens = CodeTokenIterator{
+        .body = file.content,
+        .line_comment = adapter.comment_prefix,
+        .templates = true,
+    };
+    var previous: []const u8 = "";
+    while (tokens.next()) |token| {
+        const text = file.content[token.start..token.end];
+        defer previous = text;
+
+        const use: PrimitiveUse = if (text[0] == '`') use: {
+            if (!template_calls(text, primitive_operation)) continue;
+            break :use .in_template;
+        } else use: {
+            if (!std.mem.eql(u8, text, primitive_operation)) continue;
+            // `ctx.operation`: a field of something else.
+            if (token.start > 0 and file.content[token.start - 1] == '.') continue;
+            break :use operation_use(file, annotations, token, previous);
+        };
+        const reason = switch (use) {
+            .import, .call => continue,
+            .outside_phase => "is used outside the body of a [worker]: only a worker names " ++
+                "the operation that records its run, and it does so itself, as " ++
+                "operation.<name>(id, data). A helper cannot",
+            .not_a_call => "can only be called, as operation.<name>(id, data): it cannot be " ++
+                "renamed, passed on, stored or reached through something else",
+            .indexed => "is indexed, and the name is written out: operation.<name>(id, data)",
+            .in_template => "is called inside a template literal, where the build does not " ++
+                "read it: make the call a statement of its own",
+        };
+        try writer.print("error: {s}:{d}: `operation` {s}\n", .{
+            file.path,
+            line_of(file.content, token.start),
+            reason,
+        });
+        errors += 1;
+    }
+    return errors;
+}
+
+fn operation_use(
+    file: FileRecord,
+    annotations: []const Annotation,
+    token: CodeTokenIterator.Token,
+    previous: []const u8,
+) PrimitiveUse {
+    const content = file.content;
+    assert(std.mem.eql(u8, content[token.start..token.end], primitive_operation));
+    assert(token.start == 0 or content[token.start - 1] != '.');
+
+    if (in_named_import(content, token.start)) return import_use(content, token, previous);
+    var after = token.end;
+    while (after < content.len and (content[after] == ' ' or content[after] == '\t')) after += 1;
+    if (after < content.len and content[after] == '[') return .indexed;
+    if (!in_phase_body(file, annotations, .worker, token.start)) return .outside_phase;
+    if (call_name(content, token.end) == null) return .not_a_call;
+    return .call;
 }
 
 /// Whether `at` is in a line that is `const worker = <path>.worker;`
@@ -504,11 +464,13 @@ fn in_named_import(content: []const u8, at: usize) bool {
     return braces == 1;
 }
 
-/// Whether `at` is in the body of one of this file's `[handle]`s.
-fn in_handle_body(file: FileRecord, annotations: []const Annotation, at: usize) bool {
+/// Whether `at` is in the body of one of this file's annotations of
+/// `phase` (a `[handle]` for `worker`, a `[worker]` for `operation`).
+fn in_phase_body(file: FileRecord, annotations: []const Annotation, phase: Phase, at: usize) bool {
     assert(at < file.content.len);
+    assert(phase == .execute or phase == .worker);
     for (annotations) |ann| {
-        if (ann.phase != .execute) continue;
+        if (ann.phase != phase) continue;
         const body = switch (ann.binding) {
             .function => |function| function.body,
             .none, .skipped => continue,
@@ -520,22 +482,17 @@ fn in_handle_body(file: FileRecord, annotations: []const Annotation, at: usize) 
     return false;
 }
 
-/// Whether a template literal holds `worker.<name>(`: text, so one
-/// pass over it, with the same shape `WorkerCallIterator` finds in
-/// code.
-fn template_calls_worker(literal: []const u8) bool {
+/// Whether a template literal holds `<word>.<name>(`: text, so one pass
+/// over it, with the same shape `PrimitiveCallIterator` finds in code.
+fn template_calls(literal: []const u8, word: []const u8) bool {
     assert(literal.len > 0);
     assert(literal[0] == '`');
-    const needle = "worker.";
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, literal, from, needle)) |at| {
-        from = at + needle.len;
+    assert(word.len > 0);
+    var from: usize = 1;
+    while (std.mem.indexOfPos(u8, literal, from, word)) |at| {
+        from = at + word.len;
         if (is_identifier_char(literal[at - 1])) continue;
-        var pos = from;
-        while (pos < literal.len and is_identifier_char(literal[pos])) pos += 1;
-        if (pos == from) continue;
-        while (pos < literal.len and (literal[pos] == ' ' or literal[pos] == '\t')) pos += 1;
-        if (pos < literal.len and literal[pos] == '(') return true;
+        if (call_name(literal, from) != null) return true;
     }
     return false;
 }
@@ -1230,4 +1187,121 @@ fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const
         }
     }
     return pos;
+}
+
+// =====================================================================
+// What a worker reads, and what it names
+//
+// A worker reads one query after another, each with `db.query` or
+// `db.queryAll`, and names the operation that records its run with
+// `operation.<name>(id, data)`. Its reads hold to a prefetch's rule on
+// SQL: each is a SELECT written out as one string literal, so that the
+// build reads every statement a worker can run. Its names are written
+// out (`operation_uses_check`), so that the build reads every operation
+// a worker can name.
+// =====================================================================
+
+/// How a worker's read departs from what a read may be.
+pub const WorkerReadError = error{ SqlNotLiteral, SqlNotSelect };
+
+/// Each `db.query(` and `db.queryAll(` of a worker's `body`, its first
+/// argument against one string literal in single or double quotes,
+/// closed, and followed by `,` or `)`: not a template, a name, a call or
+/// a concatenation; and its SQL a SELECT. One error per read, at the
+/// worker's annotation. Returns the errors found, each reported to
+/// `writer`.
+pub fn worker_reads_check(
+    writer: anytype,
+    worker: Annotation,
+    body: []const u8,
+    line_comment: []const u8,
+) !u32 {
+    assert(worker.phase == .worker);
+    assert(line_comment.len > 0);
+    var errors: u32 = 0;
+    var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
+    while (tokens.next()) |token| {
+        const site = prefetch_call_site(body, token.start) orelse continue;
+        const open = std.mem.indexOfScalarPos(u8, body, site.pos, '(').?;
+        worker_read_sql(body, open, line_comment) catch |err| {
+            try writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
+                worker.file, worker.line, worker.operation, worker_read_message(err),
+            });
+            errors += 1;
+        };
+    }
+    return errors;
+}
+
+pub fn worker_read_message(err: WorkerReadError) []const u8 {
+    return switch (err) {
+        error.SqlNotLiteral => "reads with SQL that is not written out: the first " ++
+            "argument of db.query and db.queryAll is one string literal, not a template, a " ++
+            "name or a concatenation. A value goes in as a parameter: " ++
+            "db.query(\"SELECT ... WHERE id = ?1\", ctx.id)",
+        error.SqlNotSelect => "reads with SQL that is not a SELECT: a worker reads, and " ++
+            "what it does is recorded by the operation it names",
+    };
+}
+
+/// The first argument of the call whose `(` is at `open`.
+fn worker_read_sql(body: []const u8, open: usize, line_comment: []const u8) WorkerReadError!void {
+    assert(open < body.len);
+    assert(body[open] == '(');
+    const start = skip_space_and_comments(body, open + 1, line_comment);
+    if (start == body.len) return error.SqlNotLiteral;
+    const quote = body[start];
+    if (quote != '"' and quote != '\'') return error.SqlNotLiteral;
+    const end = skip_string_literal(body, start);
+    assert(end > start);
+    // An unclosed string runs to the end of its line.
+    if (end - start < 2 or body[end - 1] != quote) return error.SqlNotLiteral;
+    const after = skip_space_and_comments(body, end, line_comment);
+    if (after == body.len) return error.SqlNotLiteral;
+    if (body[after] != ',' and body[after] != ')') return error.SqlNotLiteral;
+    if (!scanner.sql_starts_with_select(body[start + 1 .. end - 1])) return error.SqlNotSelect;
+}
+
+/// The operations the workers name: each worker's `// failed`, and each
+/// name of `operation.<name>(` in its body, in the order its body has
+/// them, once per worker. In the order of `annotations`; what each may
+/// be is `worker_targets_check`'s.
+pub fn worker_targets(
+    arena: std.mem.Allocator,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) ![]const scanner.WorkerTarget {
+    var targets = std.ArrayList(scanner.WorkerTarget).init(arena);
+    for (annotations) |ann| {
+        if (ann.phase != .worker) continue;
+        if (ann.failed) |failed| {
+            assert(failed.len > 0);
+            try targets.append(.{ .worker = ann.operation, .operation = failed, .failure = true });
+        }
+        // A [worker] binds its function, or was refused (`file_scan`).
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped => unreachable,
+        };
+        const content = for (files) |file| {
+            if (std.mem.eql(u8, file.path, ann.file)) break file.content;
+        } else unreachable; // Every annotation is from a file of the scan.
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        const named_start = targets.items.len;
+        var calls = PrimitiveCallIterator{
+            .tokens = .{
+                .body = function.body.text(content),
+                .line_comment = adapter.comment_prefix,
+            },
+            .word = primitive_operation,
+        };
+        while (calls.next()) |name| {
+            const named = for (targets.items[named_start..]) |target| {
+                if (std.mem.eql(u8, target.operation, name)) break true;
+            } else false;
+            if (named) continue;
+            try targets.append(.{ .worker = ann.operation, .operation = name, .failure = false });
+        }
+    }
+    return targets.items;
 }

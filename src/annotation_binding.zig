@@ -11,7 +11,9 @@
 //! no function where its phase needs one (`missing_refused`), and an
 //! annotation inside a bound function (`nested_refused`). The phases an
 //! operation needs are one table (`phase_need`), by the kind of the
-//! operation (`operation_kind`), checked by one loop (`phases_check`).
+//! operation (`operation_kind`), checked by one loop (`phases_check`);
+//! what a worker names is checked against what can be submitted for
+//! it (`worker_targets_check`).
 //!
 //! In a file of its own because the scanner is near the 256 KiB a file
 //! may have (tidy, "tidy no large blobs").
@@ -28,6 +30,7 @@ const find_adapter = scanner.find_adapter;
 const function_declared = scanner.function_declared;
 const parse_annotation = scanner.parse_annotation;
 const user_phase_name = scanner.user_phase_name;
+const WorkerTarget = scanner.WorkerTarget;
 const is_identifier_char = body_checks.is_identifier_char;
 const skip_balanced = body_checks.skip_balanced;
 const skip_string_literal = body_checks.skip_string_literal;
@@ -618,7 +621,7 @@ pub fn prefetch_reading(function: Function, content: []const u8) PrefetchReading
 // Directives: what may stand between an annotation and its function
 // =====================================================================
 
-pub const Directive = enum { match, query, live, param, timeout, every };
+pub const Directive = enum { match, query, live, param, timeout, failed, every };
 
 /// The word a directive's comment begins with: `// match GET /a`.
 pub fn directive_word(directive: Directive) []const u8 {
@@ -628,6 +631,7 @@ pub fn directive_word(directive: Directive) []const u8 {
         .live => "live",
         .param => "@param",
         .timeout => "timeout",
+        .failed => "failed",
         .every => "every",
     };
 }
@@ -638,7 +642,7 @@ pub fn phase_directives(phase: Phase) []const Directive {
     return switch (phase) {
         .translate => &.{ .match, .query, .live },
         .prefetch => &.{.param},
-        .worker => &.{.timeout},
+        .worker => &.{ .timeout, .failed },
         .cron => &.{.every},
         .execute, .render => &.{},
     };
@@ -794,7 +798,13 @@ pub fn refusal_print(
 // The phases an operation needs
 // =====================================================================
 
-pub const OperationKind = enum { request, worker, cron };
+/// What an operation is, by its annotations and the workers that name
+/// it: a request is routed, read, written and rendered; a worker is one
+/// function, run for a dispatch; a cron runs on its schedule, reads and
+/// writes; a submitted operation is read and written for a worker's run
+/// (the one the worker names, or its `// failed` one), which the
+/// framework submits, and nothing routes or renders it.
+pub const OperationKind = enum { request, worker, cron, submitted };
 
 pub const PhaseNeed = enum {
     /// An annotation, and the function under it.
@@ -809,23 +819,46 @@ pub const PhaseNeed = enum {
 };
 
 /// An operation with a `[cron]` is a cron; one with a `[worker]` (and
-/// no `[cron]`) a worker; any other a request.
-pub fn operation_kind(annotations: []const Annotation, operation: []const u8) OperationKind {
-    var kind: OperationKind = .request;
+/// no `[cron]`) a worker. Any other is a request when it has a
+/// `[route]`, and submitted when it has none and a worker names it
+/// (`targets`). A request a worker names stays a request: it is routed
+/// and rendered for its own requests, and also submitted for a run.
+pub fn operation_kind(
+    annotations: []const Annotation,
+    targets: []const WorkerTarget,
+    operation: []const u8,
+) OperationKind {
+    assert(operation.len > 0);
+    var worker = false;
+    var routed = false;
     for (annotations) |ann| {
         if (!std.mem.eql(u8, ann.operation, operation)) continue;
         switch (ann.phase) {
             .cron => return .cron,
-            .worker => kind = .worker,
-            .translate, .prefetch, .execute, .render => {},
+            .worker => worker = true,
+            .translate => routed = true,
+            .prefetch, .execute, .render => {},
         }
     }
-    return kind;
+    if (worker) return .worker;
+    if (routed) return .request;
+    if (worker_target_find(targets, operation) != null) return .submitted;
+    return .request;
 }
 
-/// What a phase of an operation of `kind` must be. A request is routed,
-/// read, written and rendered; a worker runs, and its `[handle]` commits
-/// what it returned; a cron runs on its schedule, reads and writes.
+/// The first of `targets` that names `operation`, as a call or as a
+/// `// failed`: the worker an error about the operation names.
+pub fn worker_target_find(targets: []const WorkerTarget, operation: []const u8) ?WorkerTarget {
+    assert(operation.len > 0);
+    for (targets) |target| {
+        assert(target.worker.len > 0);
+        if (std.mem.eql(u8, target.operation, operation)) return target;
+    }
+    return null;
+}
+
+/// What a phase of an operation of `kind` must be (`OperationKind`
+/// says what each kind is).
 pub fn phase_need(kind: OperationKind, phase: Phase) PhaseNeed {
     return switch (kind) {
         .request => switch (phase) {
@@ -834,24 +867,35 @@ pub fn phase_need(kind: OperationKind, phase: Phase) PhaseNeed {
             .worker, .cron => .forbidden,
         },
         .worker => switch (phase) {
-            .worker, .execute => .function,
-            .translate, .prefetch, .render, .cron => .forbidden,
+            .worker => .function,
+            .translate, .prefetch, .execute, .render, .cron => .forbidden,
         },
         .cron => switch (phase) {
             .prefetch, .execute => .function,
             .cron => .annotation_only,
             .translate, .render, .worker => .forbidden,
         },
+        .submitted => switch (phase) {
+            .prefetch, .execute => .function,
+            .translate, .render, .worker, .cron => .forbidden,
+        },
     };
 }
 
 /// Every operation's phases against what its kind needs (`phase_need`):
-/// each it may not have, each it must have and has not, a worker's or a
-/// cron's `[handle]` with no function, and a `[worker]` in a Zig file.
-/// Returns the errors found, each reported to `writer`. Where a cron's
-/// phases are written, its language, and how many crons there are is
-/// `cron_check`'s.
-pub fn phases_check(writer: anytype, annotations: []const Annotation) !u32 {
+/// each it may not have, each it must have and has not, a cron's or a
+/// submitted operation's `[handle]` with no function, and a `[worker]`
+/// in a Zig file. `targets` are the operations the workers name
+/// (`worker_targets`), which make an operation with no route a
+/// submitted one. Returns the errors found, each reported to `writer`.
+/// Where a cron's phases are written, its language, and how many crons
+/// there are is `cron_check`'s; what a worker may name is
+/// `worker_targets_check`'s.
+pub fn phases_check(
+    writer: anytype,
+    annotations: []const Annotation,
+    targets: []const WorkerTarget,
+) !u32 {
     var errors: u32 = 0;
     for (annotations, 0..) |ann, index| {
         if (ann.phase == .worker) {
@@ -869,7 +913,7 @@ pub fn phases_check(writer: anytype, annotations: []const Annotation) !u32 {
             if (std.mem.eql(u8, earlier.operation, ann.operation)) break true;
         } else false;
         if (checked) continue;
-        errors += try operation_phases_check(writer, annotations, ann.operation);
+        errors += try operation_phases_check(writer, annotations, targets, ann.operation);
     }
     return errors;
 }
@@ -877,15 +921,16 @@ pub fn phases_check(writer: anytype, annotations: []const Annotation) !u32 {
 fn operation_phases_check(
     writer: anytype,
     annotations: []const Annotation,
+    targets: []const WorkerTarget,
     operation: []const u8,
 ) !u32 {
-    const kind = operation_kind(annotations, operation);
+    const kind = operation_kind(annotations, targets, operation);
     var errors: u32 = 0;
     // What it may not have, in the order it is written.
     for (annotations) |ann| {
         if (!std.mem.eql(u8, ann.operation, operation)) continue;
         if (phase_need(kind, ann.phase) != .forbidden) continue;
-        try forbidden_print(writer, kind, ann);
+        try forbidden_print(writer, kind, targets, ann);
         errors += 1;
     }
     // What it must have. A second of a phase is a duplicate handler
@@ -899,34 +944,45 @@ fn operation_phases_check(
         if (found) |ann| {
             errors += try binding_need_check(writer, kind, need, ann);
         } else {
-            try missing_print(writer, kind, annotations, operation, phase);
+            try missing_print(writer, kind, annotations, targets, operation, phase);
             errors += 1;
         }
     }
     return errors;
 }
 
-fn forbidden_print(writer: anytype, kind: OperationKind, ann: Annotation) !void {
+fn forbidden_print(
+    writer: anytype,
+    kind: OperationKind,
+    targets: []const WorkerTarget,
+    ann: Annotation,
+) !void {
     assert(phase_need(kind, ann.phase) == .forbidden);
     switch (kind) {
         // A request's forbidden phases make it a worker or a cron.
         .request => unreachable,
         .worker => {
-            const why: []const u8 = switch (ann.phase) {
-                .translate, .prefetch => "Its [handle] completes the worker, given its " ++
-                    "result, and no request runs it",
-                .render => "Its completion has no browser to answer: pages update because " ++
-                    "its writes committed",
-                // A [cron] makes the operation a cron.
-                .execute, .worker, .cron => unreachable,
-            };
-            try writer.print("error: {s}:{d}: .{s} is a worker: it cannot have a [{s}]. " ++
-                "{s}\n", .{ ann.file, ann.line, ann.operation, user_phase_name(ann.phase), why });
+            // A [cron] makes the operation a cron.
+            assert(ann.phase != .cron);
+            try writer.print("error: {s}:{d}: .{s} is a worker: it cannot have a [{s}]. A " ++
+                "worker is one function: the operation it names has the [handle]\n", .{
+                ann.file, ann.line, ann.operation, user_phase_name(ann.phase),
+            });
         },
         .cron => try writer.print("error: {s}:{d}: .{s} is a cron: it cannot have a [{s}]. " ++
             "A cron has no request and no page: it has a [prefetch] and a [handle]\n", .{
             ann.file, ann.line, ann.operation, user_phase_name(ann.phase),
         }),
+        .submitted => {
+            // A [route] makes it a request, a [worker] a worker, a
+            // [cron] a cron: what is left is its page.
+            assert(ann.phase == .render);
+            const target = worker_target_find(targets, ann.operation).?;
+            try writer.print("error: {s}:{d}: .{s} is submitted by worker .{s} and has no " ++
+                "address, so nothing renders it: it has a [prefetch] and a [handle]\n", .{
+                ann.file, ann.line, ann.operation, target.worker,
+            });
+        },
     }
 }
 
@@ -934,34 +990,39 @@ fn missing_print(
     writer: anytype,
     kind: OperationKind,
     annotations: []const Annotation,
+    targets: []const WorkerTarget,
     operation: []const u8,
     phase: Phase,
 ) !void {
     assert(phase_need(kind, phase) != .forbidden);
-    if (kind == .request) {
-        try writer.print("error: missing handler for [{s}] .{s}\n", .{
-            user_phase_name(phase), operation,
-        });
-        return;
-    }
-    // A worker's [worker], a cron's [cron]: what made it one is there.
-    const kind_phase: Phase = if (kind == .worker) .worker else .cron;
-    const anchor = for (annotations) |ann| {
-        if (ann.phase == kind_phase and std.mem.eql(u8, ann.operation, operation)) break ann;
-    } else unreachable;
     switch (kind) {
-        .request => unreachable,
-        .worker => {
-            assert(phase == .execute);
-            try writer.print("error: {s}:{d}: worker .{s} missing [handle] phase: a " ++
-                "worker's [handle] commits what the worker returned\n", .{
-                anchor.file, anchor.line, operation,
+        .request => try writer.print("error: missing handler for [{s}] .{s}\n", .{
+            user_phase_name(phase), operation,
+        }),
+        // What it needs is its [worker], which made it one.
+        .worker => unreachable,
+        .cron => {
+            // Its [cron], which made it one, is there.
+            const anchor = for (annotations) |ann| {
+                if (ann.phase == .cron and std.mem.eql(u8, ann.operation, operation)) break ann;
+            } else unreachable;
+            try writer.print("error: {s}:{d}: cron .{s} missing [{s}] phase: a cron " ++
+                "has a [prefetch] and a [handle]\n", .{
+                anchor.file, anchor.line, operation, user_phase_name(phase),
             });
         },
-        .cron => try writer.print("error: {s}:{d}: cron .{s} missing [{s}] phase: a cron " ++
-            "has a [prefetch] and a [handle]\n", .{
-            anchor.file, anchor.line, operation, user_phase_name(phase),
-        }),
+        .submitted => {
+            // Checked at its first annotation (`phases_check`), so it
+            // has one.
+            const anchor = for (annotations) |ann| {
+                if (std.mem.eql(u8, ann.operation, operation)) break ann;
+            } else unreachable;
+            const target = worker_target_find(targets, operation).?;
+            try writer.print("error: {s}:{d}: .{s} is submitted by worker .{s}, and has no " ++
+                "[{s}]: an operation a worker submits has a [prefetch] and a [handle]\n", .{
+                anchor.file, anchor.line, operation, target.worker, user_phase_name(phase),
+            });
+        },
     }
 }
 
@@ -988,11 +1049,13 @@ fn binding_need_check(writer: anytype, kind: OperationKind, need: PhaseNeed, ann
                 // Only a [handle] is registered without a function.
                 assert(ann.phase == .execute);
                 const why: []const u8 = switch (kind) {
-                    .request => unreachable,
-                    .worker => "a worker's [handle] commits what the worker returned, so " ++
-                        "it cannot be skipped",
+                    // A request's [handle] may be skipped; a worker has
+                    // none.
+                    .request, .worker => unreachable,
                     .cron => "a cron's [handle] is what the cron does, so it cannot be " ++
                         "skipped",
+                    .submitted => "an operation a worker submits has a [handle] with a " ++
+                        "function",
                 };
                 try writer.print("error: {s}:{d}: [handle] .{s} has no function under it: " ++
                     "{s}\n", .{ ann.file, ann.line, ann.operation, why });
@@ -1000,4 +1063,114 @@ fn binding_need_check(writer: anytype, kind: OperationKind, need: PhaseNeed, ann
             },
         },
     }
+}
+
+// =====================================================================
+// What a worker may name
+// =====================================================================
+
+/// Every operation a worker names (`targets`: each `operation.x(` of
+/// its body, and its `// failed`) against what the framework can submit
+/// for a run of it: an operation of the scan, not a worker and not a
+/// cron, not live (what is submitted writes, and a live page is a
+/// read), with a `[handle]` that has a function (a submitted
+/// operation's is `phases_check`'s; a request's is checked here), in
+/// TypeScript (as its workers are). A worker's body does not name an
+/// operation that is a worker's `// failed`: to fail, it throws. One
+/// error per target, at its worker's annotation. Returns the errors
+/// found, each reported to `writer`.
+pub fn worker_targets_check(
+    writer: anytype,
+    annotations: []const Annotation,
+    targets: []const WorkerTarget,
+) !u32 {
+    var errors: u32 = 0;
+    for (targets) |target| {
+        assert(target.worker.len > 0);
+        assert(target.operation.len > 0);
+        const worker = for (annotations) |ann| {
+            if (ann.phase == .worker and std.mem.eql(u8, ann.operation, target.worker)) break ann;
+        } else unreachable; // `worker_targets` read it from this [worker].
+        const reason = worker_target_refusal(annotations, targets, target);
+        const said = reason orelse continue;
+        if (target.failure) {
+            try writer.print("error: {s}:{d}: [worker] .{s} says `// failed .{s}`, and ", .{
+                worker.file, worker.line, worker.operation, target.operation,
+            });
+        } else {
+            try writer.print("error: {s}:{d}: [worker] .{s} calls operation.{s}, and ", .{
+                worker.file, worker.line, worker.operation, target.operation,
+            });
+        }
+        try said.print(writer, target.operation);
+        errors += 1;
+    }
+    return errors;
+}
+
+/// Why the framework cannot submit `target.operation` for a run of
+/// `target.worker`, or null when it can (`worker_targets_check`).
+const WorkerTargetRefusal = union(enum) {
+    absent,
+    worker,
+    cron,
+    live,
+    handle_skipped,
+    native,
+    /// A call that names a worker's `// failed` operation: that worker.
+    failure_of: []const u8,
+
+    fn print(refusal: WorkerTargetRefusal, writer: anytype, operation: []const u8) !void {
+        switch (refusal) {
+            .absent => try writer.print("no operation .{s} exists\n", .{operation}),
+            .worker, .cron => try writer.print(".{s} is a {s}: a worker names an operation " ++
+                "that has a [prefetch] and a [handle]\n", .{ operation, @tagName(refusal) }),
+            .live => try writer.print("[route] .{s} is live: an operation a worker names " ++
+                "writes, and a page sent again would run it again\n", .{operation}),
+            .handle_skipped => try writer.print("[handle] .{s} has no function under it: an " ++
+                "operation a worker names has a [handle] with a function\n", .{operation}),
+            .native => try writer.print(".{s} is written in Zig: an operation a worker " ++
+                "names is written in TypeScript, as workers are, for now\n", .{operation}),
+            .failure_of => |failing| try writer.print(".{s} is what runs when [worker] .{s} " ++
+                "fails. To fail, throw: the framework submits .{s}\n", .{
+                operation, failing, operation,
+            }),
+        }
+    }
+};
+
+fn worker_target_refusal(
+    annotations: []const Annotation,
+    targets: []const WorkerTarget,
+    target: WorkerTarget,
+) ?WorkerTargetRefusal {
+    const operation = target.operation;
+    const first = for (annotations) |ann| {
+        if (std.mem.eql(u8, ann.operation, operation)) break ann;
+    } else return .absent;
+    switch (operation_kind(annotations, targets, operation)) {
+        .worker => return .worker,
+        .cron => return .cron,
+        .submitted => {},
+        .request => {
+            // A target with no [route] is submitted, so a request one
+            // has a [route]: its own requests may skip nothing it needs.
+            for (annotations) |ann| {
+                if (!std.mem.eql(u8, ann.operation, operation)) continue;
+                if (ann.phase == .translate and ann.live) return .live;
+                if (ann.phase == .execute and ann.binding == .skipped) return .handle_skipped;
+            }
+        },
+    }
+    // Every annotation came through the walk, from a file an adapter
+    // claims; an operation's phases share a runtime (`scan`).
+    const adapter = find_adapter(first.file) orelse unreachable;
+    if (adapter.runtime == .native) return .native;
+    if (target.failure) return null;
+    for (targets) |other| {
+        if (other.failure and std.mem.eql(u8, other.operation, operation)) {
+            return .{ .failure_of = other.worker };
+        }
+    }
+    return null;
 }
