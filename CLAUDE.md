@@ -245,7 +245,9 @@ back the dispatcher:
   spawned. Each carries a `ready` flag (READY-handshake state),
   the `process` id that sidecar gave in READY, and the fingerprint of
   its code it gave there (`handlers_fingerprint`, protocol 14), copied
-  into the failure record of each CALL it answers. A CALL, of a request
+  into the failure record of each CALL it answers. The build's digest
+  READY states (`build_digest`, protocol 15) is compared with the
+  server's own and not kept. A CALL, of a request
   or of a worker, names the one process it is for in its slot header;
   a process runs no other. The server decides what happens to work
   whose process ended (`decision-worker-architecture.md`).
@@ -361,7 +363,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 |---|---|
 | `src/annotation_scanner.zig` | Scans annotations (`[route]`, `[prefetch]`, `[handle]`, `[render]`, `[worker]`, `[cron]`), reads the function under each annotation once (`file_scan`, `annotation_binding.zig`), checks each operation's phases (a request: route, prefetch, handle, render; a worker: `[worker]` and handle, no render; a cron: `[cron]`, prefetch and handle: `phases_check`; a cron's file and language, `cron_check`), validates status exhaustiveness + SQL read/write, reads a worker's `// timeout`, a cron's `// every` and a route's `// live` (`live_check`: a read with a GET match and a render) |
 | `src/framework/sidecar_dispatch.zig` | Wire-format helpers — `HandleRenderType(body_max)` (`build_args`, `build_frame`, given an `Args`), `build_worker_completion_frame`, `send_call`. State machine moved to `framework/server.zig` (`PipelineSlot.sidecar` + `commit_dispatch`) in substep 2.3b. |
-| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor, user and random seed: `operation_context_size`, 72 bytes, protocol 13), READY (version, registry checksum, process, and the handlers' fingerprint: `ready_frame_size`, 31 bytes, protocol 14), the session byte of a handle answer (`SessionByte`: none, sign in, sign out, revoke, revoke and sign in), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
+| `src/framework/protocol.zig` | Self-describing binary row format, frame IO, type tags, the operation's context that begins a CALL's args (its time, visitor, user and random seed: `operation_context_size`, 72 bytes, protocol 13), READY (version, registry checksum, process, the handlers' fingerprint and the build's digest: `ready_frame_size`, 47 bytes, protocol 15), the session byte of a handle answer (`SessionByte`: none, sign in, sign out, revoke, revoke and sign in), and the limits a sidecar's answers are held to (`docs/plans/limits.md`) |
 | `packages/ts/src/codegen.ts` | Reads manifest, generates handler dispatch + workerFunctions: the `phases` table imports exactly the function under each annotation, with exactly the phases of the operation's kind (`phasesRequired`, a skipped handle `handle: null`), every operation-keyed table with no prototype |
 | `packages/ts/src/sidecar.ts` | SHM sidecar runtime — the transport (SHM client, READY, polling), worker proxy, worker SHM client; answers each CALL with `dispatch.ts` |
 | `packages/ts/src/dispatch.ts` | The function that turns a CALL into a RESULT (`sidecarDispatch`): 1-RT/2-RT, route, prefetch, handle, render, completions, under the run-time guard. The live sidecar and replay both answer with it; a failure goes to the report each gives. Loads the generated module (`generatedLoad`: not found, a handler file gone, a function no longer exported) and checks the whole registry once (`registryCheck`) |
@@ -498,6 +500,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/annotation_scanner_test.zig` | The annotation scanner's tests (and its body checks'), apart from the scanner (`state_machine_test.zig`'s shape): together they passed the 256 KiB blob limit |
 | `src/annotation_binding_test.zig` | The binding's tests: what each declaration under an annotation is bound as (its spans) or why it is refused, what the walk refuses between an annotation and its function, and the phases each kind of operation must have |
 | `src/project_tests_binding.zig` | End to end, in `test-project`'s binary: under `dev` with the real sidecar, phases named otherwise than `route`, `prefetch`, `handle`, `render`, two operations in one file and one across two files each answer with their own page and write; `build` refuses, saying why, what it cannot bind |
+| `src/project_tests_build_digest.zig` | End to end, in `test-project`'s binary: a built server refuses a sidecar whose `handlers.generated.ts` is from another build of the same operations (the log says `sidecar: build mismatch`, requests are answered that nothing was applied), and pairs once the table of its own build is back |
 | `src/state_machine_test.zig` | Hand-written state-machine scenario tests (TB-shape, ~34 tests) |
 | `src/wal_test.zig` | WAL integration tests — instantiates WalType with domain types |
 | `src/wal_recovery_test.zig` | What a start does with a log and the database's word about it: lineage, marker, entries set aside (stopped after each step), refusals. Real files, and SQLite for `Wal.open` |

@@ -111,13 +111,18 @@ console.log(`[shm] connected to ${shmName}`);
 if (socketPath) {
   const sock = net.createConnection(socketPath, () => {
     // READY frame: [tag=0x20][version: u16 BE][registry_checksum: u32 BE]
-    // [process: u64 BE][handlers_fingerprint: u128 BE].
+    // [process: u64 BE][handlers_fingerprint: u128 BE][build_digest: u128 BE].
     // The checksum is computed from the OperationValues this sidecar
     // dispatches with, not copied from a file, so it cannot go stale
     // relative to what actually runs. The fingerprint is of the code
     // this process loaded (fingerprint.ts), taken by its bin at start.
+    // The digest is the build the generated table is of, as codegen
+    // copied it from the manifest: never computed here.
     const payload = Buffer.alloc(ready_frame_size);
-    buildReadyFrame(payload, registryChecksum(OperationValues), processId, handlersFingerprint);
+    buildReadyFrame(
+      payload, registryChecksum(OperationValues), processId, handlersFingerprint,
+      registry.buildDigest,
+    );
 
     // Wire frame: [len: u32 BE][crc32: u32 LE][payload]
     // Note: the control socket frame uses a BE length prefix, while the
@@ -143,8 +148,8 @@ if (socketPath) {
   sock.on("close", () => {
     console.error(
       "[shm] control connection closed by the server: exiting. If this followed " +
-      "READY, the server refused to pair (protocol version or operation registry " +
-      "mismatch): see the server log, then rebuild the project against that binary.",
+      "READY, the server refused to pair (protocol version, operation registry or " +
+      "build mismatch): see the server log, then rebuild the project against that binary.",
     );
     process.exit(1);
   });

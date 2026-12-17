@@ -825,7 +825,10 @@ const Reloaded = enum { sidecar, server_and_sidecar };
 ///   sidecar. Restart the sidecar.
 /// - different bytes: an operation, status, route or prefetch query
 ///   changed, which are compiled into the server. Compile it, then
-///   restart both.
+///   restart both. The file ends with the build's digest, which also
+///   covers the manifest: a change the server does not read (a bound
+///   function's name, a handler's file) recompiles it too, so the
+///   server and the table are always of one build.
 ///
 /// The scanner is deterministic, so "the same bytes" is the whole test.
 /// If the scan or the compile fails, nothing is restarted: the server

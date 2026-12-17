@@ -37,14 +37,14 @@ framework's failure page, saying nothing was changed and to try again
 (`src/framework/failure_page.zig`).
 
 Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
-[CRC Convention](#crc-convention). READY payload (31 bytes):
+[CRC Convention](#crc-convention). READY payload (47 bytes):
 
 ```
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
-[handlers_fingerprint: u128 BE]
+[handlers_fingerprint: u128 BE][build_digest: u128 BE]
 ```
 
-- `version` is `protocol_version` (14, the handlers' fingerprint).
+- `version` is `protocol_version` (15, the build's digest).
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -62,6 +62,20 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
   and `tiger-web replay` compares it with its own process's to say
   whether a different answer comes from changed code. 0 means unknown;
   an SDK that cannot say sends 0.
+- `build_digest` names the build the sidecar's generated table is of.
+  The scanner computes it when it writes the project file and the
+  manifest, and writes it into both: in `tigerweb/manifest.json` it is
+  `build_digest`, 32 lower-case hex digits. The adapter's codegen copies
+  it from the manifest into the generated table, and the sidecar sends
+  it unchanged; an adapter never computes it. The server compares it
+  with the digest of the build it was compiled from and refuses another
+  build's, logging both. Two builds of the same operations have the
+  same `registry_checksum` and may still differ in their routes, the
+  queries the server runs itself or the functions bound, so the registry
+  check alone would not see it. The fix is to build the project again
+  and start the server that build makes. A server left running across
+  `tiger-web build` refuses the next sidecar it starts until it is
+  restarted. Replay does not compare it.
 
 `registry_checksum` is CRC32 (the same CRC as frames, no length
 prefix) over these bytes for each operation, in ascending value order:
@@ -76,8 +90,8 @@ expected checksum for testing an implementation.
 
 The server answers a READY it refuses by closing the connection and
 logging the reason. For a registry mismatch the log names both
-checksums; the fix is to rebuild the project against that server
-binary. Statuses are not part of the checksum: they cross the wire as
+checksums; for a build mismatch, both digests. The fix is to rebuild
+the project against that server binary. Statuses are not part of the checksum: they cross the wire as
 names.
 
 ## SHM Region Layout
@@ -684,7 +698,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 14 | Sent in READY; the server refuses any other |
+| `protocol_version` | 15 | Sent in READY; the server refuses any other |
 | `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and worker_completion |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |

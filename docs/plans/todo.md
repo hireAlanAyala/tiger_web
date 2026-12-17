@@ -88,7 +88,7 @@ before anyone outside is handed the framework.
   `src/framework/handler_dispatch_test.zig` (over
   `src/framework/testdata/binding/`).
 
-- [ ] **A stale generated table of the same shape is not noticed**
+- [x] **A stale generated table of the same shape is not noticed**
   (found in review of the binding, 2026-12-17). READY carries a
   checksum of the operations' names and numbers only
   (`registryChecksum(OperationValues)`), so a sidecar whose
@@ -99,6 +99,40 @@ before anyone outside is handed the framework.
   into `project.generated.zig` and by codegen into
   `handlers.generated.ts`, sent in READY and compared by the server and
   by replay; protocol 14 to 15, READY 31 to 47 bytes.
+  **Done** (2026-12-17, branch `stale-table-check`, PR 18). Now:
+  - **The build's digest.** The scanner computes it once, over both
+    files it writes: the first 16 bytes of the SHA-256 of the project
+    file's text and the manifest's, each framed by its length
+    (`build_digest`, `src/annotation_scanner.zig`). It writes the
+    digest into both, `build_digest` at the end of
+    `project.generated.zig` and in `manifest.json`, and writes the two
+    together or not at all (`--project-zig` and `--manifest` are given
+    together). Codegen copies it from the manifest into
+    `handlers.generated.ts` (`buildDigest`) and hashes nothing.
+  - **Stated in READY, compared by the server.** Protocol 15, READY 47
+    bytes, the digest last. The server refuses a sidecar of another
+    build, after the registry check, and logs both digests. The sidecar
+    refuses at load a generated module without a digest.
+  - A server left running across `tiger-web build` refuses the next
+    sidecar it starts until it is restarted with the new build. In
+    `tiger-web dev` a manifest-only change changes the project file too,
+    so the server is recompiled.
+  Where it differs from the plan above: the digest covers the project
+  file as well as the manifest, since the queries the server runs itself
+  and the registry are only in the project file. The registry checksum
+  stays in READY (replay needs the registry without the build). Replay
+  does not compare the digest, and failure records do not carry it: a
+  recorded CALL is given to the handlers as they are now; records of
+  protocol 14 are refused as another protocol version.
+  Tests: `packages/ts/test/{round_trip,replay,sidecar_limits,binding}_test.ts`,
+  `src/annotation_scanner_test.zig` (the digest's vectors, the project
+  file's tail as `zig fmt` writes it, a renamed function changing the
+  manifest and not the project text), `src/framework/protocol.zig`
+  (READY round trip), `src/replay_command.zig` (a protocol 14 record
+  refused), `src/sim_sidecar_lifecycle.zig` (READY of another build
+  refused, nothing applied), `src/project_tests_build_digest.zig` (a
+  scaffolded project's server refuses an older table of the same
+  operations and pairs with the new one).
 
 **A worker's result does not run an ordinary operation.** Owner,
 2026-12-13: "a major problem and a miss. If we do anything we should

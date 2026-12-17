@@ -523,3 +523,9 @@ pub const handlers = struct {
         pub const render = @import("../handlers/page_load_login.zig").render;
     };
 };
+
+/// The digest of this build: of this file's text above this comment
+/// and of the manifest written with it, as the scanner computed it.
+/// A sidecar states in READY the digest of the build its table was
+/// generated in, and the server refuses a sidecar of another build.
+pub const build_digest: u128 = 0x67c9de62c2ae8f708408d68af09a951e;

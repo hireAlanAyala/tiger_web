@@ -22,6 +22,7 @@ const generated = @import("project_generated");
 pub const Operation = generated.Operation;
 pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
+pub const build_digest = generated.build_digest;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
 pub const prefetch_keys = generated.prefetch_keys;

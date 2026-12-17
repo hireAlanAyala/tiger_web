@@ -571,3 +571,9 @@ pub const prefetch_keys = [32][]const []const u8{
 /// function under its annotation. An operation that is not here runs in
 /// the sidecar. The framework derives dispatch from this table.
 pub const handlers = struct {};
+
+/// The digest of this build: of this file's text above this comment
+/// and of the manifest written with it, as the scanner computed it.
+/// A sidecar states in READY the digest of the build its table was
+/// generated in, and the server refuses a sidecar of another build.
+pub const build_digest: u128 = 0x7bc1f40b866a0f075d88fe3ea82bbb03;

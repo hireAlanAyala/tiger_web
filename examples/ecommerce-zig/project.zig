@@ -17,6 +17,7 @@ const generated = @import("generated/project.generated.zig");
 pub const Operation = generated.Operation;
 pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
+pub const build_digest = generated.build_digest;
 pub const routes = generated.routes;
 pub const prefetch_specs = generated.prefetch_specs;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;

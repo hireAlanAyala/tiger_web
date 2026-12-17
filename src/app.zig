@@ -136,6 +136,10 @@ comptime {
     assert(project.registry_checksum == protocol.registry_checksum(Operation));
 }
 
+/// The digest of the build this server is compiled from (the scanner's,
+/// `build_digest` in the project file): what a sidecar's READY must state.
+pub const build_digest: u128 = project.build_digest;
+
 /// The queries the server runs itself before a sidecar handler, by
 /// operation value (see `framework/project.zig`).
 pub const prefetch_specs = project.prefetch_specs(project_shapes.PrefetchSpec);

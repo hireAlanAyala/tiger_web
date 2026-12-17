@@ -456,6 +456,7 @@ pub const CallTag = enum(u8) {
 //
 // Layout: [tag: 0x20][version: u16 BE][registry_checksum: u32 BE]
 //         [process: u64 BE][handlers_fingerprint: u128 BE]
+//         [build_digest: u128 BE]
 //
 // version: protocol version. Server rejects mismatches.
 //
@@ -472,6 +473,14 @@ pub const CallTag = enum(u8) {
 // each failure record of a CALL that process answered, so that replay
 // can tell changed handlers from a handler that depends on what it was
 // not given (`docs/internal/decision-failure-record.md`). 0 is unknown.
+//
+// build_digest: the digest of the build the sidecar's generated table
+// was written in, as the scanner computed it over the project file and
+// the manifest (`annotation_scanner.zig`, `build_digest`). The server
+// compares it with the digest it was compiled with and refuses a
+// sidecar of another build: the same operations, but routes, the
+// queries the server runs itself or the functions bound may differ.
+// Not kept: neither replay nor the failure record reads it.
 //
 // No pid — the supervisor owns the process and already has the pid
 // from std.process.Child.id. The server owns the connection, not
@@ -513,11 +522,18 @@ pub const CallTag = enum(u8) {
 /// Version 14 is the handlers' fingerprint: READY ends with a 128-bit
 /// hash of the code the process loaded (`handlers_fingerprint`), which
 /// the server keeps per process and copies into the failure record.
-pub const protocol_version: u16 = 14;
+/// Version 15 is the build's digest: READY ends with the digest of the
+/// build the sidecar's table was generated in (`build_digest`), and the
+/// server refuses a sidecar of another build of the same operations.
+pub const protocol_version: u16 = 15;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
-/// handlers_fingerprint(16).
-pub const ready_frame_size = 31;
+/// handlers_fingerprint(16) + build_digest(16).
+pub const ready_frame_size = 47;
+
+comptime {
+    assert(ready_frame_size == 1 + 2 + 4 + 8 + 16 + 16);
+}
 
 pub const ReadyPayload = struct {
     version: u16,
@@ -530,6 +546,10 @@ pub const ReadyPayload = struct {
     /// started; 0 when it does not say. Never refused: copied into the
     /// failure records of the CALLs it answers.
     handlers_fingerprint: u128,
+    /// The build the sidecar's generated table was written in, as the
+    /// scanner computed it (`build_digest` in the project file). The
+    /// server refuses another build's; 0 is not reserved.
+    build_digest: u128,
 };
 
 pub fn build_ready_frame(
@@ -537,12 +557,14 @@ pub fn build_ready_frame(
     checksum: u32,
     process: u64,
     handlers_fingerprint: u128,
+    build_digest: u128,
 ) void {
     buf[0] = @intFromEnum(CallTag.ready);
     std.mem.writeInt(u16, buf[1..3], protocol_version, .big);
     std.mem.writeInt(u32, buf[3..7], checksum, .big);
     std.mem.writeInt(u64, buf[7..15], process, .big);
     std.mem.writeInt(u128, buf[15..31], handlers_fingerprint, .big);
+    std.mem.writeInt(u128, buf[31..47], build_digest, .big);
 }
 
 pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
@@ -558,6 +580,7 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
             .registry_checksum = 0,
             .process = 0,
             .handlers_fingerprint = 0,
+            .build_digest = 0,
         };
     }
     if (frame.len != ready_frame_size) return null;
@@ -566,6 +589,7 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
         .registry_checksum = std.mem.readInt(u32, frame[3..7], .big),
         .process = std.mem.readInt(u64, frame[7..15], .big),
         .handlers_fingerprint = std.mem.readInt(u128, frame[15..31], .big),
+        .build_digest = std.mem.readInt(u128, frame[31..47], .big),
     };
 }
 
@@ -1634,18 +1658,23 @@ test "parse rejects truncated frame" {
 test "READY frame round-trip" {
     var frame: [ready_frame_size]u8 = undefined;
     const fingerprint: u128 = 0x1112131415161718_191a1b1c1d1e1f20;
-    build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708, fingerprint);
+    const digest: u128 = 0x2122232425262728_292a2b2c2d2e2f30;
+    build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708, fingerprint, digest);
     try std.testing.expectEqual(@intFromEnum(CallTag.ready), frame[0]);
     const ready = parse_ready_frame(&frame).?;
     try std.testing.expectEqual(protocol_version, ready.version);
     try std.testing.expectEqual(@as(u32, 0xDEADBEEF), ready.registry_checksum);
     try std.testing.expectEqual(@as(u64, 0x0102030405060708), ready.process);
     try std.testing.expectEqual(fingerprint, ready.handlers_fingerprint);
-    // Big-endian, after the checksum, then the fingerprint after it.
+    try std.testing.expectEqual(digest, ready.build_digest);
+    // Big-endian, after the checksum, then the fingerprint after it,
+    // then the build's digest last.
     try std.testing.expectEqual(@as(u8, 0x01), frame[7]);
     try std.testing.expectEqual(@as(u8, 0x08), frame[14]);
     try std.testing.expectEqual(@as(u8, 0x11), frame[15]);
     try std.testing.expectEqual(@as(u8, 0x20), frame[30]);
+    try std.testing.expectEqual(@as(u8, 0x21), frame[31]);
+    try std.testing.expectEqual(@as(u8, 0x30), frame[46]);
 }
 
 test "READY frame rejects truncated version" {
@@ -1655,7 +1684,7 @@ test "READY frame rejects truncated version" {
 
 test "READY frame rejects wrong length for the current version" {
     var frame: [ready_frame_size + 1]u8 = undefined;
-    build_ready_frame(frame[0..ready_frame_size], 1, 1, 1);
+    build_ready_frame(frame[0..ready_frame_size], 1, 1, 1, 1);
     frame[ready_frame_size] = 0;
     try std.testing.expect(parse_ready_frame(frame[0 .. ready_frame_size - 1]) == null);
     try std.testing.expect(parse_ready_frame(&frame) == null);
@@ -1671,7 +1700,7 @@ test "READY frame from another version reports that version" {
 
 test "READY frame rejects wrong tag" {
     var frame: [ready_frame_size]u8 = undefined;
-    build_ready_frame(&frame, 1, 1, 1);
+    build_ready_frame(&frame, 1, 1, 1, 1);
     frame[0] = @intFromEnum(CallTag.call);
     try std.testing.expect(parse_ready_frame(&frame) == null);
 }

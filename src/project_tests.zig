@@ -685,8 +685,9 @@ const item_id = "0123456789abcdef0123456789abcdef";
 const item_name = "project-test-item";
 
 // The handlers' fingerprint in records and replay, a CALL as text, the
-// failure page in development, and a write the schema refuses: each in
-// a file of its own, as this one is near the size past which a file is
+// failure page in development, a write the schema refuses, the function
+// an annotation binds, and a table of another build refused: each in a
+// file of its own, as this one is near the size past which a file is
 // split. Each shares this file's helpers, so each is in this binary,
 // not one of its own.
 comptime {
@@ -695,6 +696,7 @@ comptime {
     _ = @import("project_tests_failure_page.zig");
     _ = @import("project_tests_constraints.zig");
     _ = @import("project_tests_binding.zig");
+    _ = @import("project_tests_build_digest.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -3404,7 +3406,7 @@ fn shared_memory_count_all() !u32 {
     return count;
 }
 
-fn shared_memory_remove(shell: *Shell, port: u16) void {
+pub fn shared_memory_remove(shell: *Shell, port: u16) void {
     for ([_][]const u8{ "", "-workers" }) |suffix| {
         const path = shell.fmt("/dev/shm/tiger-{d}{s}", .{ port, suffix }) catch return;
         std.fs.cwd().deleteFile(path) catch {};
@@ -3589,7 +3591,7 @@ pub const Response = struct {
 
     /// The framework's failure page for `outcome`, as a navigation gets
     /// it.
-    fn expect_failure(response: Response, outcome: failure_page.Outcome) !void {
+    pub fn expect_failure(response: Response, outcome: failure_page.Outcome) !void {
         try std.testing.expectEqual(std.http.Status.ok, response.status);
         try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), response.failure());
         try std.testing.expect(std.mem.startsWith(u8, response.body, "<!DOCTYPE html>"));
@@ -3642,7 +3644,7 @@ pub const ProjectServer = struct {
     /// restart. The server tells the sidecar which shared memory and
     /// socket are its own through `SHM` and `SOCK`. `port` 0 lets the
     /// server pick.
-    fn start_built(
+    pub fn start_built(
         shell: *Shell,
         project: []const u8,
         socket_path: []const u8,

@@ -384,6 +384,8 @@ const registry: SidecarRegistry = {
   crons: table({ cron_sweep: 60_000 }),
   workerFunctions: table(Object.fromEntries(workerOperations.map((name) =>
     [name, { fn: async () => ({}), returns: "" }]))),
+  // The build the table is of, as the generated module gives it.
+  buildDigest: 0xd16e57n << 64n | 0xb0b1dn,
 };
 
 // --- The region, as the server makes it: one slot of frame_max each way.
@@ -412,10 +414,14 @@ const processId = await new Promise<bigint>((resolve) => {
     connection.on("data", (data) => {
       received = Buffer.concat([received, data]);
       // [len:4 BE][crc:4][tag:1][version:2][checksum:4][process:8 BE]
-      // [handlers_fingerprint:16 BE]
-      if (received.length >= 8 + 31) {
+      // [handlers_fingerprint:16 BE][build_digest:16 BE]
+      if (received.length >= 8 + 47) {
+        check("READY is 47 bytes", received.readUInt32BE(0) === 47 && received.length === 8 + 47);
         check("READY carries the handlers' fingerprint it was given",
           received.readBigUInt64BE(8 + 15) === 0xfeedn && received.readBigUInt64BE(8 + 23) === 0xf00dn);
+        check("READY carries the build's digest of its generated table",
+          received.readBigUInt64BE(8 + 31) === 0xd16e57n &&
+            received.readBigUInt64BE(8 + 39) === 0xb0b1dn);
         resolve(received.readBigUInt64BE(8 + 7));
       }
     });
@@ -1184,7 +1190,7 @@ function loadRegistry(over: Partial<SidecarRegistry>): SidecarRegistry {
   return {
     phases: table({}), routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
     OperationValues: table({ load_cron: 1, load_worker: 2, load_async: 3 }),
-    workerFunctions: table({}), crons: table({}), ...over,
+    workerFunctions: table({}), crons: table({}), buildDigest: 1n, ...over,
   };
 }
 
