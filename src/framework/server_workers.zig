@@ -688,7 +688,11 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                         dispatch.id.op,
                         dispatch.id.index,
                     });
-                    dispatch_end(server, dispatch.id, .run_named_none);
+                    // A copy: `dispatch.id` is in the index, which the
+                    // resolve reorders, and Zig may pass an argument by
+                    // reference.
+                    const id: pd.DispatchId = .{ .op = dispatch.id.op, .index = dispatch.id.index };
+                    dispatch_end(server, id, .run_named_none);
                     continue;
                 }
                 // On a CALL that could not be sent the dispatch is out

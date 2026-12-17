@@ -1329,7 +1329,12 @@ fn ensure_package() void {
 
 /// Wraps std.process.Child with explicit lifecycle tracking.
 /// States: .running (pid valid) or .exited (already reaped).
-/// Prevents double-wait and kill-after-reap bugs.
+/// Prevents double-wait and kill-after-reap bugs. The child leads a
+/// process group of its own, and is killed with it, as the server's
+/// supervisor kills a sidecar (`framework/supervisor.zig`): the `start`
+/// hook runs under `sh -c`, and `npx` starts node under it, so a kill of
+/// the direct child alone leaves the process that runs handlers alive,
+/// still paired with the server, beside the one started in its place.
 const SidecarChild = struct {
     child: std.process.Child,
     state: State,
@@ -1341,7 +1346,9 @@ const SidecarChild = struct {
         var child = std.process.Child.init(argv, allocator);
         child.stderr_behavior = .Inherit;
         child.stdout_behavior = .Inherit;
+        child.pgid = 0; // A group of its own: its pid is the group's id.
         try child.spawn();
+        assert(child.id > 0);
         return .{
             .child = child,
             .state = .running,
@@ -1368,10 +1375,14 @@ const SidecarChild = struct {
         return null;
     }
 
-    /// Kill the process and wait for exit. Safe to call in any state.
+    /// Kill the process's group and wait for the process to exit. Safe
+    /// to call in any state. A child that exited on its own may have left
+    /// processes of its group: they are not waited for.
     fn kill(self: *SidecarChild) void {
         if (self.state == .exited) return;
-        _ = self.child.kill() catch {};
+        assert(self.child.id > 0);
+        // kill(-pgid): every process of the group, not the shell alone.
+        std.posix.kill(-self.child.id, std.posix.SIG.TERM) catch {};
         _ = self.child.wait() catch {};
         self.state = .exited;
     }

@@ -3493,10 +3493,15 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     }
 
     // A second server on the same port takes over the first one's
-    // shared memory instead of adding its own to it.
+    // shared memory instead of adding its own to it, and serves the
+    // database the first one left: the item, stamped.
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
     server = try ProjectServer.start_built(shell, project, socket_path, port);
-    try server.wait_until_body(.GET, "/", "No items yet");
+    try server.wait_until_body(
+        .GET,
+        "/",
+        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+    );
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count_all());
 
