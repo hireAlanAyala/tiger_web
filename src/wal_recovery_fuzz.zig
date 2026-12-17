@@ -28,7 +28,8 @@
 //! - a committed worker transaction whose entry the log lacks is
 //!   reported (the marker's entry is missing, or the numbering jumps);
 //! - files of one history are never refused, and a log of another
-//!   database always is.
+//!   database always is, as is one holding an entry of a kind its
+//!   format version does not have (it is not skipped).
 //!
 //! This is `docs/internal/selective-marker-model.py` on the real
 //! implementation. It drives `wal.zig` and `storage.zig`; that the
@@ -136,6 +137,7 @@ const Event = enum {
     snapshot,
     log_foreign,
     log_deleted,
+    kind_unknown,
     restart,
 };
 
@@ -280,6 +282,7 @@ fn event(env: *Env) !void {
         .snapshot = 4,
         .log_foreign = 1,
         .log_deleted = 1,
+        .kind_unknown = 1,
         .restart = 2,
     })) {
         .plain => try transact(env, .plain, .none),
@@ -303,6 +306,7 @@ fn event(env: *Env) !void {
         .machine_fails => try machine_fails(env),
         .snapshot => try snapshot(env),
         .log_foreign => try log_foreign(env),
+        .kind_unknown => try log_kind_unknown(env),
         .log_deleted => {
             stop(env);
             wt.remove(env.wal_path);
@@ -534,6 +538,51 @@ fn log_foreign(env: *Env) !void {
 
     try std.fs.cwd().deleteFile(env.wal_path);
     if (had_log) try std.fs.cwd().rename(keep, env.wal_path);
+    try start(env);
+}
+
+/// A server of another build left the log's last entry of a kind its
+/// format version does not have: the start is refused, the entry not
+/// skipped, and neither file is changed. The log is put back.
+fn log_kind_unknown(env: *Env) !void {
+    // A start first: the log is then the whole entries it kept.
+    stop(env);
+    try start(env);
+    stop(env);
+    const size = env.log_size();
+    const last = for (env.txs.items) |*tx| {
+        if (tx.log_end == size) break tx.op;
+    } else return start(env);
+
+    var keep_buf: [200]u8 = undefined;
+    const keep = env.path(&keep_buf, "kept-{d}.wal", 1);
+    try std.fs.cwd().copyFile(env.wal_path, std.fs.cwd(), keep, .{});
+    const flags = env.prng.range_inclusive(
+        u8,
+        @intFromEnum(wal_mod.EntryFlags.completion_failure) + 1,
+        std.math.maxInt(u8),
+    );
+    // Its checksum is made to match. The marker is not this log's
+    // database's, and is not used.
+    var marker = wt.Marker{};
+    try wt.log_rewrite(env.wal_path, &marker, .{ .kind = .{ .op = last, .flags = flags } });
+    const size_unknown = env.log_size();
+
+    env.storage = try Storage.init(env.db);
+    const identity = env.storage.log_identity_read() catch unreachable;
+    if (Wal.open(env.wal_path, null, &env.storage, lineage)) |_| {
+        @panic("an entry of a kind its version does not have was read");
+    } else |err| switch (err) {
+        error.EntryKindUnknown => {},
+        else => @panic("refused, but not for the entry's kind"),
+    }
+    assert(env.log_size() == size_unknown);
+    assert(std.meta.eql(identity, env.storage.log_identity_read() catch unreachable));
+    env.storage.deinit();
+    env.stats.refused += 1;
+
+    try std.fs.cwd().deleteFile(env.wal_path);
+    try std.fs.cwd().rename(keep, env.wal_path);
     try start(env);
 }
 
