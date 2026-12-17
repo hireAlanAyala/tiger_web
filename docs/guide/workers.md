@@ -244,7 +244,8 @@ findable by its state and its time.
   errors. That is what lets the build, and you, see every operation a
   worker can name by reading it. `operation` is a taken name in
   handler files, as `worker` is: call your own variables something
-  else. `ctx.operation` and the word in a string are not affected.
+  else. A member (`ctx.operation`, `failure.worker`) and the word in a
+  string are not affected.
 - **The build knows the names.** A worker that names an operation that
   does not exist, that is a worker or a cron, that is `// live`, or
   whose `[handle]` is skipped is a build error. So is a worker that
@@ -335,7 +336,7 @@ to the most it might ever need.
 ## Worker processes, and what waits when they are busy
 
 Workers run in processes of their own, started beside the sidecar that
-answers requests, with the same `start` hook and `ROLE=worker` in their
+answers requests, with the same `start` hook and `TIGERWEB_ROLE=worker` in their
 environment. A worker process runs one worker at a time and no request
 handler. That is what lets the server stop exactly one run, by killing
 its process, without failing a request or another worker.
@@ -375,6 +376,11 @@ When every worker process is busy:
 ## A worker's reads
 
 `db.query` and `db.queryAll` follow the rules of a prefetch's queries:
+
+- **The second parameter is named `db`**, and `db` is only called:
+  `db.query(...)` or `db.queryAll(...)`. It cannot be renamed, passed
+  on, stored or destructured. That is what lets the build see every
+  query a worker makes.
 
 - **The SQL is written out**, one string literal, with `?1`, `?2` for
   its parameters. A template with `${...}`, a variable, or SQL put
@@ -485,7 +491,14 @@ attempt, on purpose: only you know what counts as "the same effect".
   and `worker` cannot be renamed, passed to a function or stored. Each
   of those is a build error. That is what lets the build, and you, see
   every worker a handler can start by reading the handler. It also
-  means `worker` is a taken name in handler files.
+  means `worker` is a taken name in handler files, except as a member
+  (`failure.worker`), and a `worker` imported from another module is
+  refused.
+- **The SDK is imported by name**, and only that way:
+  `import { worker, operation } from "tigerweb-node"`. A namespace or
+  default import, `require`, `import()`, `export ... from` and a subpath
+  are build errors, because the build could not see the names through
+  them.
 - **What you pass is taken when you call.** Changing the object
   afterwards does not change what the worker receives.
 - **A named or failure operation's handle can dispatch the next

@@ -3636,14 +3636,14 @@ fn worker_pids_wait(
     return error.WorkerProcessesNeverRan;
 }
 
-/// Whether process `pid` was started with `ROLE=<role>` in its
+/// Whether process `pid` was started with `TIGERWEB_ROLE=<role>` in its
 /// environment. False for one that ended (or ends while it is read).
 fn process_role_is(shell: *Shell, pid: std.posix.pid_t, role: []const u8) !bool {
     assert(role.len > 0);
     const path = try shell.fmt("/proc/{d}/environ", .{pid});
     const environ = std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, 1 << 20) catch
         return false;
-    const wanted = try shell.fmt("ROLE={s}", .{role});
+    const wanted = try shell.fmt("TIGERWEB_ROLE={s}", .{role});
     var variables = std.mem.splitScalar(u8, environ, 0);
     while (variables.next()) |variable| {
         if (std.mem.eql(u8, variable, wanted)) return true;
@@ -3982,7 +3982,7 @@ pub const ProjectServer = struct {
     }
 
     /// The process the server runs as its sidecar that answers
-    /// requests: its one child started with `ROLE=requests`. Null
+    /// requests: its one child started with `TIGERWEB_ROLE=requests`. Null
     /// between two sidecars.
     fn sidecar_pid(server: *const ProjectServer) !?std.posix.pid_t {
         const pids = try server.children_of_role("requests");
@@ -3991,7 +3991,7 @@ pub const ProjectServer = struct {
         return pids[0];
     }
 
-    /// The server's children started with `ROLE=<role>`: its sidecar
+    /// The server's children started with `TIGERWEB_ROLE=<role>`: its sidecar
     /// (`requests`) or its worker processes (`worker`). A child forked
     /// and not yet started, or one that ends while it is read, is not
     /// among them.
@@ -4015,8 +4015,8 @@ pub const ProjectServer = struct {
     /// The processes of the sidecar that answers requests, now running:
     /// those whose command line names `tigerweb-sidecar`, that run in the
     /// project's directory (the `sh` of the start hook, `npx`, `node`),
-    /// and that `dev` started with `ROLE=requests` (not its worker
-    /// processes, started the same way with `ROLE=worker`).
+    /// and that `dev` started with `TIGERWEB_ROLE=requests` (not its worker
+    /// processes, started the same way with `TIGERWEB_ROLE=worker`).
     fn sidecar_processes(dev: *const ProjectServer) ![]const std.posix.pid_t {
         const arena = dev.shell.arena.allocator();
         var pids = std.ArrayList(std.posix.pid_t).init(arena);
@@ -4035,10 +4035,10 @@ pub const ProjectServer = struct {
             const cwd_path = try dev.shell.fmt("/proc/{d}/cwd", .{pid});
             const cwd = std.fs.readLinkAbsolute(cwd_path, &cwd_buffer) catch continue;
             if (!std.mem.eql(u8, cwd, dev.project)) continue;
-            // `dev` exports ROLE in the start hook's `sh -c` line: the
+            // `dev` exports TIGERWEB_ROLE in the start hook's `sh -c` line: the
             // `sh` has it in its command line, what it starts in its
             // environment.
-            const role_in_cmdline = std.mem.indexOf(u8, cmdline, "ROLE=requests;") != null;
+            const role_in_cmdline = std.mem.indexOf(u8, cmdline, "TIGERWEB_ROLE=requests;") != null;
             if (!role_in_cmdline and !try process_role_is(dev.shell, pid, "requests")) continue;
             try pids.append(pid);
         }

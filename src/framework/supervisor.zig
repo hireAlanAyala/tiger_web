@@ -4,7 +4,7 @@
 //! the processes that answer requests, then the worker processes, each
 //! of which runs one worker's run at a time and no request handler
 //! (`docs/internal/lifecycles.md`). Both run the same command; the role
-//! reaches it as `ROLE` in its environment. The server owns the
+//! reaches it as `TIGERWEB_ROLE` in its environment. The server owns the
 //! connections.
 //! Neither knows the other exists. main.zig (composition root) wires
 //! them by reading public state from both:
@@ -46,7 +46,7 @@ pub const Supervisor = struct {
     /// The environments the sidecars are started with, one per role:
     /// the server's own, plus what tells a sidecar which server it
     /// belongs to (`SHM`, the name of the shared memory, and `SOCK`, the
-    /// path of the socket) and which role it has (`ROLE`, `env_role_put`;
+    /// path of the socket) and which role it has (`TIGERWEB_ROLE`, `env_role_put`;
     /// all set by main.zig). The command is run as given, with no shell
     /// in between, so the environment is how the values reach it.
     env_requests: *const std.process.EnvMap,
@@ -177,7 +177,7 @@ pub fn kill_sidecar(supervisor: ?*Supervisor, pid: posix.pid_t) void {
     log.warn("sidecar pid={d}: killed (SIGKILL), as the server asked", .{pid});
 }
 
-/// Put the role a sidecar is started in into its environment: `ROLE`,
+/// Put the role a sidecar is started in into its environment: `TIGERWEB_ROLE`,
 /// the role's name, `requests` or `worker`, which the SDK's sidecar
 /// reads (`packages/ts/src/bin/tigerweb-sidecar.ts`). The name, and not
 /// the number READY carries, because the environment is text a shell
@@ -188,7 +188,7 @@ pub fn env_role_put(env: *std.process.EnvMap, role: ProcessRole) !void {
 }
 
 /// The name of the environment variable that carries a sidecar's role.
-pub const env_role_name = "ROLE";
+pub const env_role_name = "TIGERWEB_ROLE";
 
 /// getpgid(2), which the standard library does not declare.
 extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;

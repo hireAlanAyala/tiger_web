@@ -293,7 +293,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
 
 /// The environment the supervisor starts a sidecar of `role` in: the
 /// server's own, plus what tells the sidecar which server it belongs to
-/// (`SHM`, `SOCK`) and what it is started for (`ROLE`,
+/// (`SHM`, `SOCK`) and what it is started for (`TIGERWEB_ROLE`,
 /// `supervisor.env_role_put`). The same three names a project's `start`
 /// hook is given by `tiger-web dev`.
 fn sidecar_env_init(
@@ -991,9 +991,10 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
                     worker_processes_count(opts),
                 });
             } else {
-                log.info("worker processes: those that connect with ROLE=worker, at most {d}", .{
-                    constants.worker_processes_max,
-                });
+                log.info(
+                    "worker processes: those that connect with TIGERWEB_ROLE=worker, at most {d}",
+                    .{constants.worker_processes_max},
+                );
             }
         }
     } else {
@@ -1044,10 +1045,19 @@ fn log_open_refused(err: App.Wal.OpenError, wal_path: []const u8, db: []const u8
             "the log of --db={s} is kept. Nothing was changed: move the file away to " ++
             "begin a new log, or give the database it belongs to", .{ wal_path, db }),
         error.LogVersionUnsupported => log.err("{s} is a write-ahead log in a format this " ++
-            "server does not read (it reads version {d}; the version found is in the " ++
-            "warning above). Another version of the server wrote it. Nothing was " ++
+            "server does not read (it reads versions {d} to {d}; the version found is in " ++
+            "the warning above). Another version of the server wrote it. Nothing was " ++
             "changed: start that version on it, or move the file away to begin a new " ++
-            "log for --db={s}", .{ wal_path, App.Wal.entry_format_version, db }),
+            "log for --db={s}", .{
+            wal_path,
+            App.Wal.entry_format_version_oldest_read,
+            App.Wal.entry_format_version,
+            db,
+        }),
+        error.EntryKindUnknown => log.err("{s} holds an entry of a kind its format version " ++
+            "does not have (named in the warning above): a server of another build, or " ++
+            "one with a fault, wrote it. Nothing was changed: start the server that wrote " ++
+            "it, or move the file away to begin a new log for --db={s}", .{ wal_path, db }),
         error.LineageMismatch => log.err("{s} is the log of another database than " ++
             "--db={s}. {s}", .{ wal_path, db, resolve }),
         error.DatabaseNotOfThisLog => log.err("{s} is a log, and --db={s} has never had " ++
@@ -1562,7 +1572,7 @@ pub const StartArgs = struct {
     /// time and no request handler. 1 to `worker_processes_max`; none is
     /// started for a project with no worker, whatever this says. Without
     /// `--` the server starts no process, and the worker processes are
-    /// whichever connect with `ROLE=worker` (`tiger-web dev` starts two).
+    /// whichever connect with `TIGERWEB_ROLE=worker` (`tiger-web dev` starts two).
     workers: u8 = constants.worker_processes_default,
     /// Extended args after `--` are the sidecar command argv.
     @"--": void,

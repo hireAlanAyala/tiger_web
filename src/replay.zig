@@ -128,9 +128,13 @@ fn verify(path: []const u8) void {
 
     // Verify root: it carries the lineage, the value this log shares
     // with its database.
-    const lineage = Wal.root_read(fd) orelse
-        fatal_ret("no root entry of this format: not a log, or written by another version");
-    const root_hdr = Wal.root_entry(lineage).header;
+    // As it is on disk: a log begun at an older version read keeps that
+    // version's root, and its first entry's parent is that root's checksum.
+    const root = Wal.root_read_entry(fd) orelse fatal_ret(
+        "no root entry of a format this tool reads: not a log, or written by another version",
+    );
+    const lineage = root.lineage;
+    const root_hdr = root.header;
     stdout.print("lineage: {x:0>32}\n", .{lineage}) catch {};
 
     var prev_checksum = root_hdr.checksum;
@@ -331,6 +335,13 @@ fn inspect(args: InspectArgs) void {
             error.LogVersionUnsupported => {
                 stdout.print(
                     "{s}: a write-ahead log in another format version than this tool reads\n",
+                    .{args.path},
+                ) catch {};
+                return;
+            },
+            error.EntryKindUnknown => {
+                stdout.print(
+                    "{s}: holds an entry of a kind its format version does not have\n",
                     .{args.path},
                 ) catch {};
                 return;

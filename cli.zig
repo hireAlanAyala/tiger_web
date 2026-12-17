@@ -547,7 +547,7 @@ comptime {
 
 /// The processes `dev` runs: the project's server, its sidecar, and,
 /// for a project with a worker, its worker processes, each of which runs
-/// one worker's run at a time (`ROLE=worker`). They are started and
+/// one worker's run at a time (`TIGERWEB_ROLE=worker`). They are started and
 /// stopped together, server first, because the sidecars attach to shared
 /// memory the server creates and names after its port.
 const DevProcesses = struct {
@@ -609,7 +609,7 @@ const DevProcesses = struct {
         assert(role != .worker or dev.workers_run);
         const server = &dev.server.?;
 
-        // Bake $SHM, $SOCK and $ROLE into the shell command prefix so the
+        // Bake $SHM, $SOCK and $TIGERWEB_ROLE into the shell command prefix so the
         // sidecar inherits the full parent environment (PATH, HOME, …)
         // plus these three: the names a supervised server gives the
         // sidecars it starts. The `.tigerweb` `start` line is the same

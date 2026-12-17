@@ -100,6 +100,12 @@ export interface WorkerRegion {
   frameMax: number;
 }
 
+/** Why a run's signal is aborted and its reads refused: the server
+ * withdrew its slot, at its timeout or after too many queries. */
+function runEnded(worker: string): string {
+  return `the run of .${worker} has ended: its timeout passed, or it made too many queries`;
+}
+
 const region_header_size = 64;
 const slot_header_size = 64;
 /** Slot header offsets this file writes (worker_slot.ts reads the rest). */
@@ -226,7 +232,7 @@ export class WorkerHost {
     }
     const run = this.run;
     if (run !== null && !run.controller.signal.aborted && !this.slotNamesThis(run.slot)) {
-      run.controller.abort(new Error(`the worker .${run.worker} passed its timeout`));
+      run.controller.abort(new Error(runEnded(run.worker)));
       seen = true;
     }
     return seen;
@@ -330,7 +336,7 @@ export class WorkerHost {
     // A run the server stopped sends nothing more: its slot is not a
     // place to write, and nothing would answer.
     if (run.controller.signal.aborted) {
-      return Promise.reject(new Error(`db.${mode}: the worker .${run.worker} passed its timeout`));
+      return Promise.reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
     }
     if (this.run !== run) {
       return Promise.reject(new Error(`db.${mode}: the worker .${run.worker} has already ended`));
@@ -392,7 +398,7 @@ export class WorkerHost {
     const { buf, frameMax } = this.region;
     const header = this.slotHeader(run.slot);
     if (!this.slotNamesThis(run.slot) || !workerSlotHolds(buf, header, run.requestId)) {
-      return Promise.reject(new Error(`db.${mode}: the worker .${run.worker} passed its timeout`));
+      return Promise.reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
     }
     const responseAt = header + slot_header_size + frameMax;
     buf.set(this.queryBuf.subarray(0, length), responseAt);
@@ -405,7 +411,7 @@ export class WorkerHost {
     return new Promise<any>((resolve, reject) => {
       const look = () => {
         if (run.controller.signal.aborted) {
-          reject(new Error(`db.${mode}: the worker .${run.worker} passed its timeout`));
+          reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
           return;
         }
         if (buf.readUInt32LE(header + server_seq_offset) < answeredSeq) {

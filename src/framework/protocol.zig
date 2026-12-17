@@ -507,7 +507,7 @@ pub const CallTag = enum(u8) {
 // role: what the process runs (`ProcessRole`): requests (route,
 // prefetch, handle, render, and the operations workers submit) or
 // workers (one run at a time, in the worker region). The supervisor
-// gives it in the environment (`ROLE`); the server pairs a channel
+// gives it in the environment (`TIGERWEB_ROLE`); the server pairs a channel
 // with the work of its role only, and refuses a byte that is neither.
 //
 // No pid — the supervisor owns the process and already has the pid

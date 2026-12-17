@@ -394,10 +394,11 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   host.poll();
   release();
   const settled = await pump(host, () => !host.running);
+  const ended = "the run of .waits has ended: its timeout passed, or it made too many queries";
   check("its signal is aborted, saying why", settled && seen.aborted === true &&
-    seen.reason === "the worker .waits passed its timeout", `${seen.aborted} ${seen.reason}`);
+    seen.reason === ended, `${seen.aborted} ${seen.reason}`);
   check("a query after the stop is refused",
-    seen.afterStop === "db.query: the worker .waits passed its timeout", String(seen.afterStop));
+    seen.afterStop === `db.query: ${ended}`, String(seen.afterStop));
   const answer = answerOf(buf, 0);
   check("the slot's answer: zero bytes, its checksum, the count",
     answer !== null && answer.length === 0, String(answer?.length));
