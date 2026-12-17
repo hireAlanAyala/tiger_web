@@ -1385,7 +1385,9 @@ const Walk = struct {
     fn query_take(walk: *Walk, pending: *Pending, line: []const u8, line_number: u32) !u32 {
         const name = parse_query_directive(line, walk.adapter.comment_prefix) orelse
             return walk.directive_malformed(pending.*, .query, line_number);
-        const match = if (pending.match) |*match| match else
+        const match = if (pending.match) |*match|
+            match
+        else
             return walk.directive_malformed(pending.*, .query, line_number);
         if (match.query_params.len >= RouteMatch.max_query_params) {
             try walk.writer.print("error: {s}:{d}: too many query params (max {d})\n", .{
