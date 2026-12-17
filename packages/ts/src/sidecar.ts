@@ -35,10 +35,9 @@ import {
 } from "./protocol_generated.ts";
 import { sidecarDispatch, type SidecarRegistry } from "./dispatch.ts";
 import { workerCallOwned, workerSlotAnswered } from "./worker_slot.ts";
+import { assert } from "./types.ts";
 
-export {
-  cronModulesCheck, workerModulesCheck, workerRoutesCheck, type SidecarRegistry,
-} from "./dispatch.ts";
+export { registryCheck, type SidecarRegistry } from "./dispatch.ts";
 
 /// This process, to the server: a number no other sidecar process has
 /// had, sent in READY. The server names it in the work it gives this
@@ -183,10 +182,8 @@ console.log("[shm] polling started");
 // =====================================================================
 
 // shmAddon and crcFrame imported at module level above.
-let workerFns: Record<string, { fn: (...args: any[]) => Promise<any>; returns: string }> | null = null;
-if (registry.workerFunctions && Object.keys(registry.workerFunctions).length > 0) {
-  workerFns = registry.workerFunctions;
-}
+let workerFns: SidecarRegistry["workerFunctions"] | null =
+  Object.keys(registry.workerFunctions).length > 0 ? registry.workerFunctions : null;
 
 if (workerFns && Object.keys(workerFns).length > 0) {
   const workerShmName = shmName + "-workers";
@@ -246,13 +243,13 @@ if (workerFns && Object.keys(workerFns).length > 0) {
         // bytes are the server's to write over.
         const argsRaw = Buffer.from(call.args);
 
-        // Look up worker function.
+        // The worker by its name: the server runs only a worker of its
+        // project, and this table is exactly the project's workers
+        // (`registryCheck`, dispatch.ts). It has no prototype: a name
+        // that is no worker's, as `constructor`, is not found.
         const wf = wFns[name];
-        if (!wf) {
-          console.error(`[shm] unknown worker: ${name}`);
-          writeWorkerResult(workerBuf, i, WHDR, WSLOT_PAIR, workerFrameMax, requestId, 0x01, new Uint8Array(0));
-          continue;
-        }
+        assert(wf !== undefined, `the server ran the worker ${name}, which is not one of ` +
+          "this sidecar's: its handlers are not the ones the server was built with");
 
         // Build ctx and db for the worker function.
         // args := [id:16 LE][body JSON], as the handler dispatched them.

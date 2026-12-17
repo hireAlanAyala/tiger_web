@@ -12,7 +12,7 @@
 
 import { resolve } from "node:path";
 import { ambientInstall } from "../ambient.ts";
-import { registryFrom, sidecarDispatch } from "../dispatch.ts";
+import { generatedLoad, sidecarDispatch, type SidecarRegistry } from "../dispatch.ts";
 import { replayHello, replayReport, replayServe, replay_fd_variable } from "../replay.ts";
 import { handlersFingerprint } from "../fingerprint.ts";
 
@@ -41,19 +41,18 @@ try {
 // phase (ambient.ts).
 ambientInstall();
 
-let gen: any;
+let registry: SidecarRegistry;
 try {
-  gen = await import(genPath);
+  registry = await generatedLoad(genPath);
 } catch (e: any) {
-  if (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND") {
-    console.error(`error: ${genPath} not found — run 'tiger-web build' or 'tiger-web dev' first`);
-  } else {
-    console.error(`error: failed to load handlers: ${e?.stack ?? e}`);
-  }
+  console.error(e?.message ?? e);
+  // Replay is run to read a handler's failure: the whole stack of what
+  // could not be loaded.
+  const stack = e?.cause?.stack;
+  if (typeof stack === "string") console.error(stack);
   process.exit(2);
 }
 
-const registry = registryFrom(gen);
 const answer = sidecarDispatch(registry, replayReport);
 replayServe(answer, replayHello(registry.OperationValues, fingerprint), 0, fd);
 process.exit(0);

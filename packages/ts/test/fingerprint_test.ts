@@ -46,7 +46,9 @@ function project(name: string): string {
   writeFileSync(join(root, "tigerweb/handlers.generated.ts"),
     `import { render as render__a } from '.${relative("handlers/a.ts")}';\n` +
     `import { load as handle__b } from ".${relative("handlers/b")}";\n` +
-    `export const phases = { a: { render: render__a }, b: { handle: handle__b } };\n`);
+    "function table(entries) { return Object.freeze(Object.assign(Object.create(null), " +
+    "entries)); }\n" +
+    "export const phases = table({ \"a\": { render: render__a }, \"b\": { handle: handle__b } });\n");
   writeFileSync(join(root, "handlers/a.ts"),
     `import { greet } from "${relative("lib/greet.js")}";\n` +
     `import { pad } from "${".." + "/node_modules/left/index.ts"}";\n` +
