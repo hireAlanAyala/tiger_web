@@ -1,6 +1,11 @@
 //! Sidecar process supervisor — spawn, monitor, restart.
 //!
-//! Owns N sidecar child processes. The server owns the connections.
+//! Owns N sidecar child processes, each of a role (`protocol.ProcessRole`):
+//! the processes that answer requests, then the worker processes, each
+//! of which runs one worker's run at a time and no request handler
+//! (`docs/internal/lifecycles.md`). Both run the same command; the role
+//! reaches it as `ROLE` in its environment. The server owns the
+//! connections.
 //! Neither knows the other exists. main.zig (composition root) wires
 //! them by reading public state from both:
 //!
@@ -11,7 +16,9 @@
 //! the server gave up on (no answer in time, an answer that breaks the
 //! protocol) may be stuck where it never sees the close: the server
 //! names its pid, and `kill_sidecar` kills the process group it runs
-//! in. Either way the exit is reaped here and another is started.
+//! in. Either way the exit is reaped here and another of its role is
+//! started. That is how the server stops a worker's run that is past its
+//! deadline and its grace: the run's process is killed, and nothing else.
 //!
 //! TB pattern (Vortex LoggedProcess): std.process.Child for spawn,
 //! waitpid(WNOHANG) for non-blocking reap, no signal handlers.
@@ -24,33 +31,47 @@ const std = @import("std");
 const assert = std.debug.assert;
 const posix = std.posix;
 
+const protocol = @import("protocol.zig");
+const ProcessRole = protocol.ProcessRole;
+
 const log = std.log.scoped(.supervisor);
 
 pub const Supervisor = struct {
+    /// The processes that answer requests first, then the worker
+    /// processes (`init`).
     processes: []Process,
     argv: []const []const u8,
-    /// The environment every sidecar is started with: the server's own,
-    /// plus what tells a sidecar which server it belongs to (`SHM`, the
-    /// name of the shared memory, and `SOCK`, the path of the socket;
-    /// set by main.zig). The command is run as given, with no shell in
-    /// between, so the environment is how the two values reach it.
-    env: *const std.process.EnvMap,
+    /// The environments the sidecars are started with, one per role:
+    /// the server's own, plus what tells a sidecar which server it
+    /// belongs to (`SHM`, the name of the shared memory, and `SOCK`, the
+    /// path of the socket) and which role it has (`ROLE`, `env_role_put`;
+    /// all set by main.zig). The command is run as given, with no shell
+    /// in between, so the environment is how the values reach it.
+    env_requests: *const std.process.EnvMap,
+    env_workers: *const std.process.EnvMap,
     allocator: std.mem.Allocator,
 
     pub fn init(
         allocator: std.mem.Allocator,
         argv: []const []const u8,
-        env: *const std.process.EnvMap,
-        count: u8,
+        env_requests: *const std.process.EnvMap,
+        env_workers: *const std.process.EnvMap,
+        requests: u8,
+        workers: u8,
     ) !Supervisor {
-        assert(count >= 1);
+        assert(requests >= 1);
+        assert(workers <= protocol.worker_processes_max);
         assert(argv.len > 0);
-        const processes = try allocator.alloc(Process, count);
-        for (processes) |*p| p.* = Process.init();
+        assert(env_requests != env_workers);
+        const processes = try allocator.alloc(Process, @as(usize, requests) + workers);
+        for (processes, 0..) |*p, index| {
+            p.* = Process.init(if (index < requests) .requests else .worker);
+        }
         return .{
             .processes = processes,
             .argv = argv,
-            .env = env,
+            .env_requests = env_requests,
+            .env_workers = env_workers,
             .allocator = allocator,
         };
     }
@@ -61,13 +82,24 @@ pub const Supervisor = struct {
 
     /// Spawn all processes.
     pub fn spawn_all(self: *Supervisor) !void {
-        for (self.processes) |*p| try p.spawn(self.argv, self.env, self.allocator);
+        for (self.processes) |*p| try p.spawn(self.argv, self.env_of(p), self.allocator);
     }
 
     /// One tick — reap and restart, for all processes. A process is
-    /// killed between ticks, by `kill_sidecar`, and reaped here.
+    /// killed between ticks, by `kill_sidecar`, and reaped here; the
+    /// one started in its place has its role.
     pub fn tick(self: *Supervisor, tick_count: u64) void {
-        for (self.processes) |*p| p.tick(tick_count, self.argv, self.env, self.allocator);
+        for (self.processes) |*p| p.tick(tick_count, self.argv, self.env_of(p), self.allocator);
+    }
+
+    /// The environment of a process's role. Pure: testable without
+    /// processes.
+    pub fn env_of(self: *const Supervisor, process: *const Process) *const std.process.EnvMap {
+        assert(self.env_requests != self.env_workers);
+        return switch (process.role) {
+            .requests => self.env_requests,
+            .worker => self.env_workers,
+        };
     }
 
     /// Reset backoff for all processes. Called by main.zig when
@@ -143,6 +175,19 @@ pub fn kill_sidecar(supervisor: ?*Supervisor, pid: posix.pid_t) void {
     log.warn("sidecar pid={d}: killed (SIGKILL): the server gave up on it", .{pid});
 }
 
+/// Put the role a sidecar is started in into its environment: `ROLE`,
+/// the role's name, `requests` or `worker`, which the SDK's sidecar
+/// reads (`packages/ts/src/bin/tigerweb-sidecar.ts`). The name, and not
+/// the number READY carries, because the environment is text a shell
+/// and a person read too (`tiger-web dev` writes the same line).
+pub fn env_role_put(env: *std.process.EnvMap, role: ProcessRole) !void {
+    try env.put(env_role_name, @tagName(role));
+    assert(std.mem.eql(u8, env.get(env_role_name).?, @tagName(role)));
+}
+
+/// The name of the environment variable that carries a sidecar's role.
+pub const env_role_name = "ROLE";
+
 /// getpgid(2), which the standard library does not declare.
 extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
 
@@ -150,6 +195,10 @@ extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
 pub const Process = struct {
     child: ?std.process.Child,
     state: State,
+    /// What the process is started for, every time: a process that
+    /// exits is started again in the same role, so the counts of each
+    /// stay as `Supervisor.init` set them.
+    role: ProcessRole,
     /// The process group of the last child started: its pid
     /// (`pgid = 0` at spawn). 0 before the first. Kept after the child
     /// exits: what it started may still run in the group.
@@ -168,10 +217,11 @@ pub const Process = struct {
 
     const max_backoff_ticks: u64 = 100;
 
-    pub fn init() Process {
+    pub fn init(role: ProcessRole) Process {
         return .{
             .child = null,
             .state = .idle,
+            .role = role,
             .group = 0,
             .restart_at = 0,
             .restart_count = 0,
@@ -197,7 +247,7 @@ pub const Process = struct {
 
         try child.spawn();
 
-        log.info("spawned sidecar pid={d}", .{child.id});
+        log.info("spawned sidecar pid={d} role={s}", .{ child.id, @tagName(self.role) });
         assert(child.id > 0);
         self.group = child.id;
         self.child = child;
@@ -238,7 +288,9 @@ pub const Process = struct {
         switch (self.state) {
             .running => {
                 if (child_exited) {
-                    log.info("sidecar exited, will restart after backoff", .{});
+                    log.info("sidecar exited (role={s}), will restart after backoff", .{
+                        @tagName(self.role),
+                    });
                     self.state = .exited;
                     self.restart_at = tick_count + self.backoff_ticks();
                     return .none;
@@ -311,7 +363,7 @@ pub const Process = struct {
     /// Create a Process in .running state without spawning a real
     /// process. For state machine tests only.
     fn init_running() Process {
-        var p = init();
+        var p = init(.requests);
         p.state = .running;
         return p;
     }
@@ -370,7 +422,7 @@ test "step: exited, backoff not expired → none" {
 }
 
 test "step: idle and stopped are no-ops" {
-    var p = Process.init();
+    var p = Process.init(.requests);
     try std.testing.expectEqual(Process.Action.none, p.step(0, false));
     p.state = .stopped;
     try std.testing.expectEqual(Process.Action.none, p.step(0, false));
@@ -411,23 +463,122 @@ test "backoff increases across consecutive crashes" {
 }
 
 test "process_of_group: the process that started the group, and only it" {
-    var processes = [_]Process{ Process.init_running(), Process.init_running(), Process.init() };
+    var processes = [_]Process{
+        Process.init_running(),
+        Process.init(.worker),
+        Process.init(.worker),
+        Process.init(.worker),
+    };
     processes[0].group = 4100;
+    processes[1].state = .running;
     processes[1].group = 4200;
     // Exited: what it started may still run in its group.
-    processes[1].state = .exited;
+    processes[2].state = .exited;
+    processes[2].group = 4300;
     var supervisor: Supervisor = .{
         .processes = &processes,
         .argv = &.{"sidecar"},
-        .env = undefined,
+        .env_requests = undefined,
+        .env_workers = undefined,
         .allocator = std.testing.allocator,
     };
     try std.testing.expectEqual(&processes[0], supervisor.process_of_group(4100).?);
+    // A worker's group is its own process's: the kill of a run past its
+    // deadline takes that one group, not a process that answers
+    // requests, and not another worker's.
     try std.testing.expectEqual(&processes[1], supervisor.process_of_group(4200).?);
+    try std.testing.expectEqual(&processes[2], supervisor.process_of_group(4300).?);
     // A group no process of this supervisor started: a sidecar it did
     // not start, or a process inside another group.
     try std.testing.expectEqual(@as(?*Process, null), supervisor.process_of_group(4101));
     try std.testing.expectEqual(@as(?*Process, null), supervisor.process_of_group(1));
+}
+
+test "init: the processes that answer requests, then the workers, each in its role's environment" {
+    var env_requests = std.process.EnvMap.init(std.testing.allocator);
+    defer env_requests.deinit();
+    var env_workers = std.process.EnvMap.init(std.testing.allocator);
+    defer env_workers.deinit();
+    try env_role_put(&env_requests, .requests);
+    try env_role_put(&env_workers, .worker);
+
+    var supervisor = try Supervisor.init(
+        std.testing.allocator,
+        &.{"sidecar"},
+        &env_requests,
+        &env_workers,
+        2,
+        3,
+    );
+    defer supervisor.deinit();
+
+    try std.testing.expectEqual(@as(usize, 5), supervisor.processes.len);
+    for (supervisor.processes, 0..) |*process, index| {
+        const worker = index >= 2;
+        try std.testing.expectEqual(Process.State.idle, process.state);
+        try std.testing.expectEqual(
+            if (worker) ProcessRole.worker else ProcessRole.requests,
+            process.role,
+        );
+        const env = supervisor.env_of(process);
+        try std.testing.expectEqualStrings(
+            if (worker) "worker" else "requests",
+            env.get(env_role_name).?,
+        );
+        // A worker is never started in the environment of the processes
+        // that answer requests, and the other way round.
+        const env_workers_const: *const std.process.EnvMap = &env_workers;
+        const env_requests_const: *const std.process.EnvMap = &env_requests;
+        try std.testing.expectEqual(worker, env == env_workers_const);
+        try std.testing.expectEqual(!worker, env == env_requests_const);
+    }
+}
+
+test "init: no worker processes for a project with no worker" {
+    var env_requests = std.process.EnvMap.init(std.testing.allocator);
+    defer env_requests.deinit();
+    var env_workers = std.process.EnvMap.init(std.testing.allocator);
+    defer env_workers.deinit();
+
+    var supervisor = try Supervisor.init(
+        std.testing.allocator,
+        &.{"sidecar"},
+        &env_requests,
+        &env_workers,
+        1,
+        0,
+    );
+    defer supervisor.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), supervisor.processes.len);
+    try std.testing.expectEqual(ProcessRole.requests, supervisor.processes[0].role);
+}
+
+test "env_role_put: the role's name, written over one the server's environment had" {
+    var env = std.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put(env_role_name, "requests");
+    try env_role_put(&env, .worker);
+    try std.testing.expectEqualStrings("worker", env.get(env_role_name).?);
+    try env_role_put(&env, .requests);
+    try std.testing.expectEqualStrings("requests", env.get(env_role_name).?);
+}
+
+test "a killed worker process is started again, as a worker" {
+    var p = Process.init(.worker);
+    p.state = .running;
+    p.group = 4300;
+
+    // The kill of its group (`kill_group`) is reaped as any exit.
+    try std.testing.expectEqual(Process.Action.none, p.step(200, true));
+    try std.testing.expectEqual(Process.State.exited, p.state);
+    try std.testing.expectEqual(@as(u64, 201), p.restart_at);
+    // Kept after the exit: what it started may still run in the group.
+    try std.testing.expectEqual(@as(posix.pid_t, 4300), p.group);
+
+    try std.testing.expectEqual(Process.Action.none, p.step(200, false));
+    try std.testing.expectEqual(Process.Action.do_spawn, p.step(201, false));
+    try std.testing.expectEqual(ProcessRole.worker, p.role);
 }
 
 test "notify_connected resets backoff after recovery" {
