@@ -34,7 +34,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { worker_result_max } from "./protocol_generated.ts";
-import { idBytes, idPattern } from "./worker.ts";
+import { bodyJson, idBytes, idPattern } from "./worker.ts";
 import { assert, type Operations } from "./types.ts";
 
 /** One `operation.<name>(id, data)` call, in wire form. */
@@ -152,16 +152,9 @@ function call(name: string, id: unknown, data: unknown): void {
   if (typeof id !== "string" || !idPattern.test(id)) {
     refuse(`the first argument is the id, 32 hex characters; got ${JSON.stringify(id)}`);
   }
-  if (data !== undefined && (data === null || typeof data !== "object" || Array.isArray(data))) {
-    refuse(`the data is an object, the body the operation is given; got ${JSON.stringify(data)}`);
-  }
-  let json: string;
-  try {
-    json = JSON.stringify(data ?? {});
-  } catch (e: any) {
-    return refuse(`the data cannot be written as JSON: ${e?.message ?? e}`);
-  }
-  const dataBytes = encoder.encode(json);
+  const checked = bodyJson(data, "the data", "the body the operation is given");
+  if ("refused" in checked) return refuse(checked.refused);
+  const dataBytes = encoder.encode(checked.json);
   if (dataBytes.length > worker_result_max) {
     refuse(`the data is ${dataBytes.length} bytes of JSON; the most is ${worker_result_max}`);
   }

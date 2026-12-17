@@ -137,6 +137,14 @@ function thrown(fn: () => unknown): string {
     ["data that is a string", ["payment_charged"],
       () => operation.payment_charged(id, "x" as any),
       "operation.payment_charged: the data is an object"],
+    ["data that writes as an array", ["payment_charged"],
+      () => operation.payment_charged(id, { toJSON: () => [1] }),
+      "operation.payment_charged: the data is an object, the body the operation is given; " +
+        "written as JSON it is [1]"],
+    ["data that is a bigint", ["payment_charged"],
+      () => operation.payment_charged(id, 5n as any),
+      "operation.payment_charged: the data is an object, the body the operation is given; " +
+        "got a bigint"],
     ["data JSON cannot write", ["payment_charged"],
       () => operation.payment_charged(id, { amount: 1n }),
       "operation.payment_charged: the data cannot be written as JSON"],
