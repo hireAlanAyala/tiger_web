@@ -75,6 +75,19 @@ pub const SidecarChannel = struct {
     /// time (`Workers.worker_channel_idle`). Never both: killing a
     /// worker process to stop its run must stop nothing else.
     role: @import("protocol.zig").ProcessRole = .requests,
+    /// A worker process's pid, as the kernel gave it for its connection
+    /// (`Connection.peer_pid`), kept from its READY to its close; 0 for
+    /// a request process and before READY. The bus forgets the pid as
+    /// the connection closes, and every close of a worker process's
+    /// connection asks its kill (`sidecar_on_close`): the close frees
+    /// its run's entry, which is right only for a process that is gone
+    /// (I7, I8).
+    worker_pid: std.posix.pid_t = 0,
+    /// This connection's process was asked killed (`sidecar_kill_record`),
+    /// once, whoever ended the connection: the server, which asks as it
+    /// gives up on it (`terminate_sidecar_connection`), or the bus on its
+    /// own (`sidecar_on_close`). Never while ready.
+    kill_asked: bool = false,
 };
 
 /// The server orchestrator, parameterized on the App, IO, and Storage types.
@@ -650,10 +663,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// processes. Whoever runs the server takes them
         /// (`sidecar_kill_take`) and kills (main.zig).
         ///
-        /// At most one per connection: a connection asks while it is
-        /// connected, and terminating it ends that. Its index is
-        /// accepted again only in `tick`, which asserts that every
-        /// kill was taken since the last.
+        /// At most one per connection (`SidecarChannel.kill_asked`): the
+        /// server asks as it gives up on one, and a worker process's
+        /// close asks if the server had not. Its index is accepted
+        /// again only in `tick`, which asserts that every kill was
+        /// taken since the last. No worker run is sent while one waits
+        /// (`Workers.dispatch_pending_workers`).
         sidecar_kills: [sidecar_connections_max]?std.posix.pid_t =
             .{@as(?std.posix.pid_t, null)} ** sidecar_connections_max,
 
@@ -4436,6 +4451,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .process = ready.process,
                 .handlers_fingerprint = ready.handlers_fingerprint,
                 .role = ready.role,
+                // A worker process has one (`sidecar_worker_unkillable`).
+                .worker_pid = switch (ready.role) {
+                    .requests => 0,
+                    .worker => server.sidecar_bus.connections[connection_index].peer_pid.?,
+                },
             };
             assert(server.sidecar_channels[connection_index].ready);
             // A worker process is idle until given a run: it holds no
@@ -4604,6 +4624,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const process_ended = server.sidecar_channels[connection_index].process;
             const role_ended = server.sidecar_channels[connection_index].role;
+            // A worker process's kill is asked before the reset below
+            // forgets its pid, and before its run's entry is freed.
+            if (process_ended != 0 and role_ended == .worker) {
+                server.sidecar_worker_closed(connection_index);
+            }
             // Not ready, no process; its fingerprint kept until the
             // slots below are recorded, as answered by that code.
             const handlers_fingerprint = server.sidecar_channels[connection_index]
@@ -4660,6 +4685,63 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             for (0..cancelled) |_| server.drain_suspended_after_dispatch();
         }
 
+        /// The connection of the worker process on `connection_index`
+        /// has closed, and the close is about to free the entry of the
+        /// run out to it (`Workers.workers_of_ended_process`). Freed is
+        /// right only for a process that is gone: one whose function
+        /// still runs would read and write the slot the entry gives to
+        /// another run (I7, I8). The server asked its kill if it ended
+        /// the connection itself (`terminate_sidecar_connection`). Any
+        /// other close asks it here: one the bus made on its own (a
+        /// frame it could not read: `crc_error`, `oversized`,
+        /// `buffer_full`), a socket error, or the end of the socket,
+        /// which the SDK closes only as it exits, but which proves
+        /// nothing of a process that stays (another process holding
+        /// its socket, a function that closed it). The kill is taken
+        /// before the server runs again (main.zig), and no run is sent
+        /// until it is (`Workers.dispatch_pending_workers`).
+        fn sidecar_worker_closed(server: *Server, connection_index: u8) void {
+            assert(server.sidecar_bus.connections[connection_index].state == .closed);
+            const channel = &server.sidecar_channels[connection_index];
+            assert(channel.role == .worker);
+            assert(channel.process != 0);
+            // Pair: READY pairs a worker process only with a pid
+            // (`sidecar_worker_unkillable`), kept on its channel.
+            assert(channel.worker_pid > 0);
+            if (channel.kill_asked) {
+                // Pair: the server gave up on it, and it is not ready.
+                assert(!channel.ready);
+                return;
+            }
+            log.mark.info("sidecar: worker process 0x{x} on slot {d}: its connection " ++
+                "closed with no word of the server's: it is killed, so that nothing of " ++
+                "its run runs on", .{ channel.process, connection_index });
+            server.sidecar_kill_record(connection_index, channel.worker_pid);
+        }
+
+        /// Record the kill of the process on `connection_index`, named
+        /// by `pid`, for whoever runs the server to take
+        /// (`sidecar_kill_take`). Once per connection (`kill_asked`).
+        fn sidecar_kill_record(server: *Server, connection_index: u8, pid: std.posix.pid_t) void {
+            assert(connection_index < sidecar_connections_max);
+            assert(pid > 0);
+            const channel = &server.sidecar_channels[connection_index];
+            assert(!channel.kill_asked);
+            // Pair with `tick`: a kill of the connection that held this
+            // index before was taken before the index was accepted again.
+            assert(server.sidecar_kills[connection_index] == null);
+            server.sidecar_kills[connection_index] = pid;
+            channel.kill_asked = true;
+        }
+
+        /// Whether a kill asked waits to be taken (`sidecar_kill_take`).
+        pub fn sidecar_kill_waits(server: *const Server) bool {
+            for (server.sidecar_kills) |kill| {
+                if (kill != null) return true;
+            }
+            return false;
+        }
+
         /// Give up on a live sidecar for cause (a response timeout, a
         /// protocol violation): its process is to be killed, and its
         /// connection is terminated. Not ready from now on, so no new
@@ -4676,23 +4758,28 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.sidecar_bus_wired);
             assert(connection_idx < sidecar_connections_max);
             const connection = &server.sidecar_bus.connections[connection_idx];
-            // A connection already terminating asked when it began to.
-            if (connection.state == .connected) {
+            const channel = &server.sidecar_channels[connection_idx];
+            // Asked once for a connection. One the bus is terminating on
+            // its own (a frame it could not read) is asked here too: it
+            // still has its pid, which it forgets as it closes.
+            if (!channel.kill_asked) {
                 if (connection.peer_pid) |pid| {
-                    assert(pid > 0);
-                    assert(server.sidecar_kills[connection_idx] == null);
-                    server.sidecar_kills[connection_idx] = pid;
-                } else {
+                    assert(connection.state != .closed);
+                    // Pair: kept from READY (`SidecarChannel.worker_pid`).
+                    if (channel.role == .worker and channel.process != 0) {
+                        assert(channel.worker_pid == pid);
+                    }
+                    server.sidecar_kill_record(connection_idx, pid);
+                } else if (connection.state == .connected) {
                     // Pair: a worker process is paired only with a pid
                     // (`sidecar_ready_refused`): its close frees its
                     // run's slot, which is right only for one killed.
-                    const channel = &server.sidecar_channels[connection_idx];
                     assert(!(channel.ready and channel.role == .worker));
                     log.mark.warn("sidecar: connection {d} is given up on; the kernel gave " ++
                         "no process for it, so none is killed", .{connection_idx});
                 }
             }
-            server.sidecar_channels[connection_idx].ready = false;
+            channel.ready = false;
             server.sidecar_bus.terminate_connection(connection_idx);
         }
 
@@ -4701,8 +4788,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// its connection terminated, so that its close frees the run's
         /// entry (`Workers.workers_of_ended_process`). Asked once for a
         /// process (I9): its entry is marked (`stop_overdue`), and a
-        /// connection that is terminating asks for no second kill
-        /// (`terminate_sidecar_connection`).
+        /// connection's kill is asked once (`SidecarChannel.kill_asked`),
+        /// its close asking none after this.
         pub fn sidecar_kill_ask(server: *Server, process: u64) void {
             assert(server.sidecar_bus_wired);
             assert(process != 0);
@@ -4753,8 +4840,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// A sidecar process to kill, taken off the record; null when
         /// none is left. The caller kills it (main.zig): the server
-        /// sends no worker until every kill is taken, and `tick`
-        /// asserts that all were taken before it runs again.
+        /// sends no worker run until every kill is taken
+        /// (`Workers.dispatch_pending_workers`), and `tick` asserts that
+        /// all were taken before it runs again.
         pub fn sidecar_kill_take(server: *Server) ?std.posix.pid_t {
             for (&server.sidecar_kills) |*kill| {
                 const pid = kill.* orelse continue;
@@ -5055,6 +5143,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn invariants_workers(server: *const Server) void {
             server.pending_index.invariants();
             server.worker_dispatch.invariants();
+            for (&server.sidecar_channels) |*channel| {
+                // A process given up on is not given work.
+                if (channel.kill_asked) assert(!channel.ready);
+                // A worker process's pid is kept from its READY to its
+                // close, and only a worker process's.
+                const worker = channel.role == .worker and channel.process != 0;
+                assert(worker == (channel.worker_pid > 0));
+            }
             for (server.pending_index.entries[0..server.pending_index.len]) |*dispatch| {
                 // I4: at most one slot serves a dispatch, and exactly
                 // when the dispatch says so.

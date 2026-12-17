@@ -652,7 +652,8 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
     // and it commits entry 4. The run's own failure is in the failure
     // record, its text with it, and not in what the operation is given.
     // A process whose run threw or was stopped is replaced: killed, and
-    // another started before it runs again. One that ended is gone.
+    // another started before it runs again. One whose connection closed
+    // is killed at the close, in case it has not ended.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -713,7 +714,8 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
         h.run_until(TestHarness.worker_lifecycle_settled);
         const kills: usize = switch (ending) {
             .threw => 1,
-            .deadline, .process_closed => 2,
+            .deadline => 2,
+            .process_closed => 3,
         };
         try std.testing.expectEqual(kills, h.kills().len);
         h.prepare_next_request();
@@ -1636,6 +1638,63 @@ test "worker: a frame on a worker process's socket after its READY ends its conn
     try std.testing.expectEqual(h.sidecar.process, h.server.sidecar_channels[0].process);
 }
 
+test "worker: a close the bus makes on its own asks its process's kill, then frees its run" {
+    // What the bus cannot read (a frame with a wrong checksum, one past
+    // the longest) closes the connection with no word of the server's.
+    // The process that wrote it runs on, maybe still in its run's
+    // function: the close frees the run's entry only with the process's
+    // kill asked first, once (I7, I8). The run ends as one whose process
+    // ended, and its failure operation commits.
+    for (std.enums.values(TestHarness.SocketBreak)) |how| try worker_socket_broken(how);
+}
+
+fn worker_socket_broken(how: TestHarness.SocketBreak) !void {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const op_dispatched = (try h.dispatch_worker()) - 1;
+    const index = h.worker_in_flight_index().?;
+    const entry = &h.server.worker_dispatch.entries[index];
+    const process = worker_process_of(&h, index);
+    const pid = worker_pid(&h, process);
+    const channel = h.worker_channel_index(process).?;
+
+    const asked = marks.check("closed with no word of the server's: it is killed");
+    h.worker_socket_break(process, how);
+    // The server and its IO alone, the kills left where the server puts
+    // them: no kill until the close, and the close that frees the entry
+    // has asked it.
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.server.tick();
+        try std.testing.expect(!h.server.sidecar_kill_waits());
+        try std.testing.expect(entry.state == .in_flight);
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        if (entry.state == .free) break;
+        try std.testing.expect(!h.server.sidecar_kill_waits());
+    } else return error.TestUnexpectedResult;
+    try asked.expect_hit();
+    try std.testing.expectEqual(@as(?std.posix.pid_t, pid), h.server.sidecar_kills[channel]);
+    try std.testing.expect(h.worker_channel_index(process) == null);
+
+    // Taken, as main.zig takes it: the process ends, and another starts.
+    h.kills_take();
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{pid}, h.kills());
+    for (&h.workers) |*worker| try std.testing.expect(worker.process != process);
+    h.run_until(submitted_settled);
+    try expect_failure_operation_committed(&h, worker_operation, .no_answer, op_dispatched);
+    const cause = @intFromEnum(failure_record.Cause.worker_process_ended);
+    try std.testing.expectEqual(cause, h.failure_newest().?.cause);
+    h.connect_workers();
+    try std.testing.expect(h.worker_lifecycle_settles());
+    // Asked once.
+    for (0..50) |_| h.tick_all();
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+}
+
 test "worker: a worker process whose pid the kernel does not give is refused" {
     // A run that does not stop is stopped by killing its process, named
     // by the pid the kernel gave for its connection. A process with
@@ -1648,8 +1707,11 @@ test "worker: a worker process whose pid the kernel does not give is refused" {
 
     h.connect_sidecar();
     const process = h.workers[0].process;
+    const pid = worker_pid(&h, process);
     h.worker_process_close(process);
     try std.testing.expect(h.workers[0].process != process);
+    // The close asked its kill, in case it had not ended.
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{pid}, h.kills());
 
     h.io.peer_pid_known = false;
     const refused = marks.check("Refusing to pair");
@@ -1661,7 +1723,7 @@ test "worker: a worker process whose pid the kernel does not give is refused" {
     } else return error.TestUnexpectedResult;
     try refused.expect_hit();
     try std.testing.expect(h.worker_channel_index(h.workers[0].process) == null);
-    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
 
     // The others are not disturbed.
     try std.testing.expect(h.worker_channel_index(h.workers[1].process) != null);

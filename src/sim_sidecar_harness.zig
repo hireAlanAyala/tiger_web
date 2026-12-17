@@ -1842,6 +1842,40 @@ pub const TestHarness = struct {
         h.io.inject_bytes(worker.client, build_wire_frame(&wire_buf, payload));
     }
 
+    /// How a worker process's socket is broken so that the bus closes
+    /// the connection on its own, the server asking nothing
+    /// (`Connection.CloseReason`): a frame whose checksum is wrong, or
+    /// one longer than any frame.
+    pub const SocketBreak = enum { crc_error, oversized };
+
+    /// The worker process `process` writes on its socket bytes the bus
+    /// refuses as it reads them: it closes the connection itself, and
+    /// the process, which wrote them, runs on until it is killed.
+    pub fn worker_socket_break(h: *TestHarness, process: u64, how: SocketBreak) void {
+        const worker = for (&h.workers) |*worker| {
+            if (worker.process == process) break worker;
+        } else unreachable;
+        assert(worker.connected());
+        var wire_buf: [8 + 64]u8 = undefined;
+        const wire: []const u8 = switch (how) {
+            .crc_error => wire: {
+                const total = @import("sim_io.zig").build_wire_frame_into(
+                    &wire_buf,
+                    "\x01not a frame of this checksum",
+                );
+                // The checksum is the second word of the header.
+                wire_buf[4] ^= 0xff;
+                break :wire wire_buf[0..total];
+            },
+            .oversized => wire: {
+                std.mem.writeInt(u32, wire_buf[0..4], protocol.frame_max + 1, .big);
+                std.mem.writeInt(u32, wire_buf[4..8], 0, .little);
+                break :wire wire_buf[0..8];
+            },
+        };
+        h.io.inject_bytes(worker.client, wire);
+    }
+
     /// The index of the ready channel of the worker process `process`.
     pub fn worker_channel_index(h: *const TestHarness, process: u64) ?usize {
         assert(process != 0);
@@ -2113,8 +2147,12 @@ pub const TestHarness = struct {
     /// (`restart_as_new_process`), connected by the next
     /// `connect_workers`. The server asks a worker's kill after its run
     /// did not end cleanly, to replace it
-    /// (`Server.worker_process_replace`), or after it did not stop
-    /// within the grace: the test does not end it by hand.
+    /// (`Server.worker_process_replace`), after it did not stop within
+    /// the grace, or at a close of its connection it did not ask for,
+    /// which leaves the process running until then (the bus refused
+    /// what it wrote: `worker_socket_break`): the test does not end it
+    /// by hand. One whose socket the test closed has ended already, and
+    /// is connected to no client: its kill reaches none.
     fn worker_killed(h: *TestHarness, pid: std.posix.pid_t) void {
         for (&h.workers) |*worker| {
             if (!worker.connected()) continue;

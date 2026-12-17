@@ -816,17 +816,20 @@ fn tick(env: *Env) void {
 /// of the worker process, for a stopped run it did not say it was free
 /// of within the grace, or after a run that did not end cleanly (it
 /// threw, or was stopped), which replaces it (`worker_ensure` starts
-/// another).
+/// another); or of a worker process whose connection closed with no
+/// word of the server's, which the fuzzer closed itself, at its end:
+/// gone already (`Server.sidecar_worker_closed`).
 /// True when the request process's was one.
 fn kills_take(env: *Env) bool {
     var killed = false;
     for (0..2 + 1) |_| {
         const pid = env.server.sidecar_kill_take() orelse return killed;
-        if (env.io.clients[worker_client].connected and
-            pid == env.io.client_peer_pid(worker_client))
-        {
-            env.io.disconnect_client(worker_client);
-            env.stats.worker_kills += 1;
+        const worker = &env.io.clients[worker_client];
+        if (worker.fd > 0 and pid == env.io.client_peer_pid(worker_client)) {
+            if (worker.connected) {
+                env.io.disconnect_client(worker_client);
+                env.stats.worker_kills += 1;
+            }
             continue;
         }
         assert(pid == env.io.client_peer_pid(sidecar_client));

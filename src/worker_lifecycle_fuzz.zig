@@ -24,6 +24,10 @@
 //!
 //! - a request whose handle dispatches none, one or two workers;
 //! - the worker processes that are gone connect again, or one dies;
+//! - a worker process writes on its socket what the bus cannot read (a
+//!   frame with a wrong checksum, one past the longest): the bus closes
+//!   the connection on its own, and the process runs on until the kill
+//!   the server asks at the close;
 //! - the request process dies, and another takes its place;
 //! - the next submitted operation dispatches a worker of its own;
 //! - the server restarts from its log (at a rate drawn per seed);
@@ -60,7 +64,9 @@
 //! - I7, I8: a worker process has at most one entry that is not free,
 //!   and while its run's function may still be running (it has not
 //!   answered, said it settled, or ended) its entry is not freed nor
-//!   given to another run, nor the process another run.
+//!   given to another run, nor the process another run. A close of its
+//!   connection, whoever made it, ends it (its kill is asked) before
+//!   its entry is freed.
 //!
 //! At the end the processes answer at once and nothing more is asked:
 //! every dispatch must be resolved and every slot free; a last restart
@@ -120,6 +126,7 @@ const Action = enum {
     request,
     workers_connect,
     worker_dies,
+    worker_socket_breaks,
     request_process_dies,
     submitted_dispatches,
     idle,
@@ -169,6 +176,8 @@ const Weights = struct {
         weights.action.request = @max(weights.action.request, 50);
         weights.action.workers_connect = @max(weights.action.workers_connect, 10);
         weights.action.worker_dies = @min(weights.action.worker_dies, 1);
+        // As rare as a death, and in every seed: the coverage asks for it.
+        weights.action.worker_socket_breaks = 1;
         weights.action.request_process_dies = @min(weights.action.request_process_dies, 5);
         weights.action.submitted_dispatches = @min(weights.action.submitted_dispatches, 20);
         weights.action.idle = @min(weights.action.idle, 50);
@@ -258,6 +267,7 @@ const Stats = struct {
     runs_stopped: u64 = 0,
     worker_kills: u64 = 0,
     worker_deaths: u64 = 0,
+    worker_socket_breaks: u64 = 0,
     request_process_deaths: u64 = 0,
     submitted_named: u64 = 0,
     submitted_failure: u64 = 0,
@@ -325,12 +335,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     if (events_max >= coverage_steps_min) {
         // The paths this fuzzer is for were taken: runs, the operation
-        // a run named committed, a run stopped, a process killed.
+        // a run named committed, a run stopped, a process killed, a
+        // connection the bus closed on its own.
         assert(env.stats.dispatches > 0);
         assert(env.stats.runs > 0);
         assert(env.stats.committed_named > 0);
         assert(env.stats.runs_stopped > 0);
         assert(env.stats.worker_kills > 0);
+        assert(env.stats.worker_socket_breaks > 0);
     }
 }
 
@@ -390,7 +402,8 @@ fn stats_print(env: *const Env) void {
     const stats = &env.stats;
     log.info("worker lifecycle fuzz: steps={d} requests={d} answered={d} dispatches={d} " ++
         "runs={d} queries={d} answers_none={d} answers_named={d} answers_threw={d} " ++
-        "runs_stopped={d} worker_kills={d} worker_deaths={d} request_process_deaths={d} " ++
+        "runs_stopped={d} worker_kills={d} worker_deaths={d} worker_socket_breaks={d} " ++
+        "request_process_deaths={d} " ++
         "submitted_named={d} submitted_failure={d} committed_named={d} " ++
         "committed_failure={d} dead={d} named_none={d} restarts={d} kills={d}", .{
         stats.steps,
@@ -405,6 +418,7 @@ fn stats_print(env: *const Env) void {
         stats.runs_stopped,
         stats.worker_kills,
         stats.worker_deaths,
+        stats.worker_socket_breaks,
         stats.request_process_deaths,
         stats.submitted_named,
         stats.submitted_failure,
@@ -439,6 +453,10 @@ fn step(env: *Env) void {
         .worker_dies => {
             const index = env.prng.int_inclusive(usize, harness.sim_worker_processes - 1);
             if (worker_connected(h, index)) worker_die(env, index);
+        },
+        .worker_socket_breaks => {
+            const index = env.prng.int_inclusive(usize, harness.sim_worker_processes - 1);
+            if (worker_connected(h, index)) worker_socket_break(env, index);
         },
         .request_process_dies => request_process_replace(env),
         // Once: the next submitted operation's handle dispatches it.
@@ -611,6 +629,27 @@ fn worker_die(env: *Env, index: usize) void {
     env.runs[index] = null;
     env.processes[index] = h.workers[index].process;
     env.stats.worker_deaths += 1;
+}
+
+/// The worker process `index` writes on its socket what the bus cannot
+/// read. The bus closes the connection with no word of the server's,
+/// and the process, which wrote it, runs on, in its run if it is in
+/// one: the server, seeing the close, asks its kill before it frees the
+/// run's entry, and the kill ends it (`TestHarness.worker_killed`), in
+/// the tick that read the close. Until then the process keeps its run's
+/// entry (`runs_check`, after every tick); after, the run ended with it
+/// (`kills_observe`).
+fn worker_socket_break(env: *Env, index: usize) void {
+    const h = &env.h;
+    assert(worker_connected(h, index));
+    const process = h.workers[index].process;
+    h.worker_socket_break(process, env.prng.enum_uniform(TestHarness.SocketBreak));
+    env.stats.worker_socket_breaks += 1;
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (h.workers[index].process != process) return;
+    }
+    @panic("worker lifecycle fuzz: a worker process the bus closed was not killed");
 }
 
 /// Each process in a run takes its next step, if it is its turn (the

@@ -335,13 +335,14 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             }
         }
 
-        /// The worker process `process` is gone: its connection closed.
-        /// Either the process closed it, which it does only as it exits
-        /// (`controlConnect` in the SDK's `sidecar.ts`), or the server
-        /// ended it and asked for the process's kill
-        /// (`terminate_sidecar_connection`: a worker process is paired
-        /// only with a pid to kill, `sidecar_ready_refused`). So no
-        /// function of its runs on, and its entry can be freed. A run
+        /// The worker process `process` is gone: its connection closed,
+        /// and its kill was asked, by the server as it ended the
+        /// connection (`terminate_sidecar_connection`) or at the close,
+        /// whoever made it (`sidecar_worker_closed`: a worker process is
+        /// paired only with a pid to kill, `sidecar_ready_refused`). So
+        /// no function of its runs on once the kill is taken, which is
+        /// before the slot is given to another run
+        /// (`dispatch_pending_workers`), and its entry can be freed. A run
         /// that was out to it ends `no_answer` (cause
         /// `worker_process_ended`), and is never run again: it may have
         /// done some or all of its work. A run being stopped
@@ -402,9 +403,18 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// short. Stops when no process is idle or no slot is free: the
         /// dispatch waits, pending, and its timeout counts from when it
         /// is sent.
+        ///
+        /// None is sent while a kill waits to be taken
+        /// (`Server.sidecar_kill_waits`): a close frees the entry of the
+        /// run out to its process as it asks the kill
+        /// (`workers_of_ended_process`), and the slot is given to
+        /// another run only once that process is killed, so that none
+        /// of the old run reads or writes it (I7, I8). Whoever runs the
+        /// server takes every kill before it calls it again (main.zig).
         pub fn dispatch_pending_workers(server: *Server) void {
             // Reachability: gated by `sidecar_bus_wired` in tick.
             assert(server.sidecar_bus_wired);
+            if (server.sidecar_kill_waits()) return;
             const index = &server.pending_index;
             assert(index.len <= index.entries.len);
             for (index.entries[0..index.len]) |*dispatch| {

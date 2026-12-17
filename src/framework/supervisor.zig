@@ -144,14 +144,17 @@ pub const Supervisor = struct {
 /// and a sidecar holds no state of its own to save.
 ///
 /// The pid was read from the kernel when the sidecar connected
-/// (`IO.peer_pid`), and the server asks for the kill while that
-/// connection is still open from its side; main.zig calls this in the
-/// same turn of its loop. A pid is reused only once its process has
-/// exited and been reaped. So the limit: a sidecar whose connecting
-/// process exited while another process kept the socket open could
-/// have its pid reused in between, and the kill would reach whatever
-/// took it. Through the supervisor that is narrowed to a process in a
-/// group the supervisor started.
+/// (`IO.peer_pid`). The server asks for the kill as it gives up on the
+/// connection, while it is still open from its side, or, for a worker
+/// process, as it reads the connection's close, whatever closed it
+/// (`Server.sidecar_worker_closed`); main.zig calls this in the same
+/// turn of its loop, before the supervisor's tick reaps. A pid is
+/// reused only once its process has exited and been reaped. So the
+/// limit: a sidecar whose connecting process exited, and was reaped by
+/// a parent of its own (`npx` starts `node`) before the server read the
+/// close, could have its pid reused in between, and the kill would
+/// reach whatever took it. Through the supervisor that is narrowed to a
+/// process in a group the supervisor started.
 pub fn kill_sidecar(supervisor: ?*Supervisor, pid: posix.pid_t) void {
     assert(pid > 0);
     if (supervisor) |sup| {
