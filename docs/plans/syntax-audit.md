@@ -47,6 +47,8 @@ application.
 15. The CLI and its flags.
     **Reviewed 2026-12-17.**
 16. The text form of a CALL (`failures --export`, `replay`).
+    **Reviewed 2026-12-17.** Every piece is now reviewed; the work owed
+    is listed under each.
 
 ## 1. The annotations and the file
 
@@ -1930,3 +1932,88 @@ answer. Recorded as the verdict:
   Dockerfile and the guide's tables.
 - A way for `benchmark` to run against a database it can throw away,
   so it never writes to a project's real one.
+
+## 16. The text form of a CALL
+
+As written today (`docs/guide/failures.md`, `failures` and `replay` in
+`src/main.zig`):
+
+```
+tiger-web failures --export=bug.failures tiger_web.db 3f9a0c51
+tiger-web failures --export=lamp.json tiger_web.db b629f562
+tiger-web failures --raw tiger_web.db 3f9a0c51
+tiger-web replay bug.failures
+tiger-web replay lamp.json
+```
+
+- `--export` writes the failure record's own format, with checksums,
+  holding one reference's records; replay reads it as it reads the
+  database's file.
+- The same flag writes one trip as editable JSON when the file's name
+  ends in `.json`: a version key `tiger_web_call: 1`, a `kind`
+  (`route_prefetch`, `handle_render`, `worker_completion`), the
+  context, the route, one of `body`, `body_text` or `body_hex`, and
+  the prefetch's row sets. Written and read back, it is the same
+  bytes the server sent.
+- The text is checked as the server checks its own requests: every
+  field in its place and none other, and every limit. A refusal names
+  the field and the limit.
+- Replay of a record compares the answer with the recorded one, shows
+  a difference decoded ("page differs from line 1, column 9"), passes
+  a failure that fails with the same text, and says from the handlers'
+  fingerprint whether the code changed since.
+- Replay of a text compares nothing: it exits 1 when a handler threw,
+  where replay of a record exits 1 on a difference.
+- `--raw` prints one trip's bare bytes to stdout, and nothing in the
+  framework reads them.
+
+### The review's questions, and the chat's answer
+
+The review asked three things, and ChatGPT was asked them on
+2026-12-17 before the owner ruled:
+
+1. The file's name stops choosing the format: `--export` always writes
+   the record, `--export-text` writes the text, and replay tells them
+   apart by their contents. The chat agreed.
+2. `--raw` goes. The chat agreed.
+3. The text carries the recorded answer, and replay compares it when
+   present, so that an edited text can be kept as a test. The chat
+   agreed: without an answer a text is an experiment, with one it is a
+   test.
+
+Of the gaps the chat listed, three are new and are recorded below as 4
+to 6. The rest are already built for a record and carry over to a
+text: strict checking of every field, a decoded difference, and a
+failure compared by its text, not its stack or its timing. The chat
+also drew the line this piece keeps: replaying a text checks the
+handlers alone, not that today's SQL returns those rows or that the
+writes would be accepted. That is the simulator's work, and replay does
+not grow into a second one.
+
+### The owner's verdict, 2026-12-17
+
+The owner: "Record it", to the session's account after the chat's
+answer. Recorded as the verdict:
+
+1. **`--export` writes the record, `--export-text` writes the text.**
+   Replay tells them apart by their contents and refuses a version it
+   does not know.
+2. **`--raw` goes.**
+3. **The text carries the recorded answer.** Replay compares it when
+   it is there, with a record's verdicts and exit codes; a text with
+   no answer is run and shown, as today.
+4. **The text carries the fingerprint of the handlers that answered**,
+   so that a difference says whether the code changed since, as a
+   record's does.
+5. **`tiger-web replay <folder>` runs every text in it**, in the order
+   of their names, and exits 1 if any differs. No test language of its
+   own.
+6. **Exporting a text says that the file holds the request's data**,
+   its users' data in production. Nothing is removed from it: whoever
+   commits it as a test cleans it first.
+
+### Owed
+
+- Rulings 1 to 6 in `failures`, `replay` and the guide.
+- A test that a text exported, run and compared gives `same`, and that
+  an edited one gives `different`.
