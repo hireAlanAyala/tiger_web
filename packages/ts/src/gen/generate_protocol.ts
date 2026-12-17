@@ -61,6 +61,20 @@ for (const [name, value] of Object.entries(primitives.query_modes)) {
 }
 out += `} as const;\n\n`;
 
+// How a worker's run failed, by the name its failure operation is
+// given (\`ended\`), and the byte of a process's role in READY.
+out += `export const WorkerEnded = {\n`;
+for (const [name, value] of Object.entries(primitives.worker_ended)) {
+  out += `  ${name}: ${value},\n`;
+}
+out += `} as const;\n\n`;
+
+out += `export const ProcessRole = {\n`;
+for (const [name, value] of Object.entries(primitives.process_roles)) {
+  out += `  ${name}: ${value},\n`;
+}
+out += `} as const;\n\n`;
+
 out += `export const SlotState = {\n  free: 0,\n  call_written: 1,\n  result_written: 2,\n} as const;\n\n`;
 
 // --- Constants ---
@@ -127,10 +141,10 @@ export function buildResultFrame(buf: Uint8Array, requestId: bigint, flag: numbe
 `;
 
 out += `/** Build a READY frame: [tag:0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
- *  [handlers_fingerprint: u128 BE][build_digest: u128 BE] */
+ *  [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8] */
 export function buildReadyFrame(
   buf: Uint8Array, registryChecksumValue: number, processId: bigint, handlersFingerprint: bigint,
-  buildDigest: bigint,
+  buildDigest: bigint, role: (typeof ProcessRole)[keyof typeof ProcessRole],
 ): number {
   if (buf.length < ready_frame_size) {
     throw new RangeError(\`READY frame requires \${ready_frame_size} bytes\`);
@@ -154,6 +168,11 @@ export function buildReadyFrame(
   if (typeof buildDigest !== "bigint" || buildDigest < 0n || buildDigest >= 1n << 128n) {
     throw new RangeError(\`READY build digest must be a u128, got \${buildDigest}\`);
   }
+  // What the process runs (ProcessRole): the server refuses any other
+  // byte.
+  if (role !== ProcessRole.requests && role !== ProcessRole.worker) {
+    throw new RangeError(\`READY role must be a ProcessRole, got \${role}\`);
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
   buf[pos] = CallTag.ready; pos += 1;
@@ -164,6 +183,7 @@ export function buildReadyFrame(
   dv.setBigUint64(pos, handlersFingerprint & 0xffff_ffff_ffff_ffffn, false); pos += 8;
   dv.setBigUint64(pos, buildDigest >> 64n, false); pos += 8;
   dv.setBigUint64(pos, buildDigest & 0xffff_ffff_ffff_ffffn, false); pos += 8;
+  buf[pos] = role; pos += 1;
   return pos;
 }
 

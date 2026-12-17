@@ -94,9 +94,9 @@ pub const parameters_max = std.math.maxInt(u8);
 /// Worker dispatches, as a handle RESULT carries them and the sidecar
 /// builds them: how many one handler may make, the longest worker
 /// name, the most bytes of args (a 16-byte id, then a JSON body), and
-/// the most bytes a worker may return. In the cross-language vectors,
-/// so the sidecar refuses at the call what the server would refuse at
-/// the RESULT.
+/// the most bytes of data a worker may give the operation it names
+/// (`WorkerResult`). In the cross-language vectors, so the sidecar
+/// refuses at the call what the server would refuse at the RESULT.
 pub const dispatches_per_handle_max = 4;
 pub const worker_name_max = 64;
 pub const worker_args_max = 4096;
@@ -127,66 +127,86 @@ pub const worker_queries_max = 64;
 pub const sidecar_response_timeout_ms = 5_000;
 
 /// The most worker dispatches the server holds at once, from the
-/// commit that records one to the commit of its completion handler:
-/// waiting to be sent, running, or waiting for that handler. Each holds
-/// a slot of the workers' shared memory region (its slot count, which a
-/// sidecar reads from the region's header) and a place in the pending
+/// commit that records one to the commit of the log entry that
+/// resolves it: waiting for a worker process, running, or waiting for
+/// the operation submitted for its end. Each holds a slot of the
+/// workers' shared memory region (its slot count, which a worker
+/// process reads from the region's header) and a place in the pending
 /// index. A handle whose dispatches do not fit is refused, nothing
 /// applied (`pending_has_room` in `server.zig`).
 pub const in_flight_workers_max = 16;
 
-/// A worker's timeout: how long the server waits for its answer, from
-/// the moment its CALL is sent. Then it ends the dispatch as dead and
-/// runs the completion handler with the failure; the worker function
-/// is not interrupted, and what it sends afterwards is refused. A
-/// developer sets it for one worker with `// timeout 2m` after the
-/// worker's `[worker]` annotation: a whole number of seconds (`s`) or
-/// minutes (`m`). The build refuses any other, or one outside the
-/// range below, and writes every worker's timeout into the project
-/// file (`worker_timeouts_ms`), which the server's build checks again
-/// (`worker_timeouts_check` in `project.zig`). Each run of a worker
-/// gets its whole timeout again.
+/// The most worker processes a server pairs with. What it bounds: the
+/// worker processes the supervisor starts (`--workers`, refused over
+/// it) and the control-socket channels kept for them beside the
+/// request sidecars' (`sidecar_channels` in `server.zig`); a READY
+/// with the worker role past it is refused. Why the number: a worker
+/// process runs one run at a time and a run holds one of the
+/// `in_flight_workers_max` places, so a process past that many could
+/// never run. What it costs: a Node runtime's memory per process
+/// started; the most is not the default (`constants.zig`,
+/// `worker_processes_default`).
+pub const worker_processes_max: u8 = in_flight_workers_max;
+
+/// How long a stopped run's worker process has to give its place back
+/// once the server has withdrawn the run (its timeout passed): from
+/// the withdrawal until the process writes its empty answer
+/// (`WorkerDispatch.stop`). Then the server kills its process group
+/// and the supervisor starts another (`sidecar_kills` in `server.zig`).
+/// Why this number: it is the patience the server has for any answer
+/// from handler code, `sidecar_response_timeout_ms`, one number and
+/// not a second knob. A worker that heeds `ctx.signal` gives its place
+/// back well inside it; one that ignores it costs its process.
+pub const worker_stop_grace_ms: u32 = sidecar_response_timeout_ms;
+
+/// A worker's timeout: how long its run may take, from the moment its
+/// CALL is sent to a worker process. Then the run ends `no_answer`,
+/// the worker's failure operation can be submitted at once, and the
+/// run is stopped: its `ctx.signal` is aborted, and its process is
+/// killed if it has not given the place back within
+/// `worker_stop_grace_ms`. What the process sends for it afterwards is
+/// not read. Every worker declares one, with `// timeout 2m` after its
+/// `[worker]` annotation: a whole number of seconds (`s`) or minutes
+/// (`m`). The build refuses a worker with none, any other form, or one
+/// outside the range below, and writes every worker's timeout into the
+/// project file (`worker_timeouts_ms`), which the server's build checks
+/// again (`worker_timeouts_check` in `project.zig`). A worker runs at
+/// most once per dispatch: a run that is cut short is not run again.
 ///
 /// The least: 1 second, the smallest the directive can say.
 pub const worker_timeout_min_ms = 1_000;
 
-/// The default, for a worker that declares none: 30 seconds. Long
-/// enough for an outside service that is slow but answering (a
-/// payment, an email); short enough that a worker calling one that
-/// never answers gives its place back within the minute. It was every
-/// worker's one limit before a worker could set its own.
-pub const worker_timeout_default_ms = 30_000;
-
 /// The most: 10 minutes. There is a most because a running worker
-/// holds one of the `in_flight_workers_max` (16) places for as long as
-/// it runs, and the places are shared by every worker of the project.
-/// The worst case: an outside service stops answering, and 16
-/// dispatches of workers that call it are made. All 16 places are
-/// held, each for its worker's whole timeout: up to 10 minutes at this
-/// most. Until the first ends, no other worker runs and every handle
-/// that dispatches one is refused, nothing applied. A run cut short is
-/// longer still: a worker whose sidecar process ends while it runs is
-/// run again with its whole timeout, up to `worker_runs_max` (3) runs
-/// in all, so if its process ends just before each timeout passes (a
-/// request handler on that process overrunning its 5 seconds and the
-/// process killed, say), one dispatch holds its place for up to
-/// 3 × 10 = 30 minutes, plus the time new processes take to start.
-/// Ten minutes keeps that under an hour and gives a job that is long
-/// by nature (an image, a report, an export) its room. A job longer
-/// than that is several workers, each dispatching the next.
+/// holds a worker process and one of the `in_flight_workers_max` (16)
+/// places for as long as it runs, and both are shared by every worker
+/// of the project. The worst case: an outside service stops answering,
+/// and 16 dispatches of workers that call it are made. Each run holds
+/// its process for its whole timeout and the grace after it, up to 10
+/// minutes and 5 seconds at this most, while the dispatches waiting for
+/// a process hold their places: with 4 processes the last of the 16
+/// ends after four such runs, about 40 minutes. Until the first ends,
+/// every handle that dispatches a worker is refused, nothing applied.
+/// Ten minutes gives a job that is long by nature (an image, a report,
+/// an export) its room. A job longer than that is several workers,
+/// each naming an operation that dispatches the next.
 pub const worker_timeout_max_ms = 600_000;
 
 comptime {
     assert(worker_timeout_min_ms > 0);
-    assert(worker_timeout_min_ms <= worker_timeout_default_ms);
-    assert(worker_timeout_default_ms <= worker_timeout_max_ms);
+    assert(worker_timeout_min_ms <= worker_timeout_max_ms);
     // Every timeout is a whole number of seconds (the directive's
-    // units), so the default and the most are too.
+    // units), so the most is too.
     assert(worker_timeout_min_ms % 1_000 == 0);
-    assert(worker_timeout_default_ms % 1_000 == 0);
     assert(worker_timeout_max_ms % 60_000 == 0);
     assert(sidecar_response_timeout_ms % 1_000 == 0);
     assert(in_flight_workers_max >= 1);
+    assert(worker_processes_max >= 1);
+    assert(worker_processes_max <= in_flight_workers_max);
+    assert(worker_stop_grace_ms > 0);
+    assert(worker_stop_grace_ms == sidecar_response_timeout_ms);
+    // The grace is short beside the longest timeout: a stop adds
+    // little to how long a run can hold its place.
+    assert(worker_stop_grace_ms * 100 <= worker_timeout_max_ms);
 }
 
 /// A cron's interval: how long the server waits, from the end of one
@@ -389,8 +409,10 @@ comptime {
     const writes_and_dispatches_max = writes_max * write_without_params_max +
         dispatches_per_handle_max * dispatch_max;
     assert(writes_and_dispatches_max < wal.body_max);
-    // A worker completion's body is a handle RESULT's, and a
-    // dead-dispatch entry has none: neither is larger.
+    // The entry of an operation a worker's end submitted (the one it
+    // named, or its failure operation) has a handle RESULT's body, and
+    // the entry of an end no operation committed for has none: neither
+    // is larger.
 }
 
 // =====================================================================
@@ -456,7 +478,7 @@ pub const CallTag = enum(u8) {
 //
 // Layout: [tag: 0x20][version: u16 BE][registry_checksum: u32 BE]
 //         [process: u64 BE][handlers_fingerprint: u128 BE]
-//         [build_digest: u128 BE]
+//         [build_digest: u128 BE][role: u8]
 //
 // version: protocol version. Server rejects mismatches.
 //
@@ -481,6 +503,12 @@ pub const CallTag = enum(u8) {
 // sidecar of another build: the same operations, but routes, the
 // queries the server runs itself or the functions bound may differ.
 // Not kept: neither replay nor the failure record reads it.
+//
+// role: what the process runs (`ProcessRole`): requests (route,
+// prefetch, handle, render, and the operations workers submit) or
+// workers (one run at a time, in the worker region). The supervisor
+// gives it in the environment (`ROLE`); the server pairs a channel
+// with the work of its role only, and refuses a byte that is neither.
 //
 // No pid — the supervisor owns the process and already has the pid
 // from std.process.Child.id. The server owns the connection, not
@@ -525,15 +553,32 @@ pub const CallTag = enum(u8) {
 /// Version 15 is the build's digest: READY ends with the digest of the
 /// build the sidecar's table was generated in (`build_digest`), and the
 /// server refuses a sidecar of another build of the same operations.
-pub const protocol_version: u16 = 15;
+/// Version 16 is worker processes and worker operations: READY ends
+/// with the process's role (`ProcessRole`); a worker's RESULT names the
+/// operation its run submits, or none (`WorkerResult`), and no longer
+/// carries a value for a completion handler; `worker_completion` is
+/// gone, and function 6 is `submitted_prefetch`, the first trip of an
+/// operation a worker's end submits (`sidecar_dispatch.zig`); a stopped
+/// run's process answers with nothing.
+pub const protocol_version: u16 = 16;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
-/// handlers_fingerprint(16) + build_digest(16).
-pub const ready_frame_size = 47;
+/// handlers_fingerprint(16) + build_digest(16) + role(1).
+pub const ready_frame_size = 48;
 
 comptime {
-    assert(ready_frame_size == 1 + 2 + 4 + 8 + 16 + 16);
+    assert(ready_frame_size == 1 + 2 + 4 + 8 + 16 + 16 + 1);
 }
+
+/// What a sidecar process runs, as its READY says. `requests`: the
+/// CALLs of the request region (a request's, a cron's run, a stream's
+/// render, an operation a worker's end submitted). `worker`: workers'
+/// runs, one at a time, in the worker region; never a request handler.
+/// The values start at 1 so that a zeroed byte is no role.
+pub const ProcessRole = enum(u8) {
+    requests = 1,
+    worker = 2,
+};
 
 pub const ReadyPayload = struct {
     version: u16,
@@ -550,6 +595,9 @@ pub const ReadyPayload = struct {
     /// scanner computed it (`build_digest` in the project file). The
     /// server refuses another build's; 0 is not reserved.
     build_digest: u128,
+    /// What the process runs. A frame of another version is not read
+    /// past its version, and says `requests` here, unread.
+    role: ProcessRole,
 };
 
 pub fn build_ready_frame(
@@ -558,6 +606,7 @@ pub fn build_ready_frame(
     process: u64,
     handlers_fingerprint: u128,
     build_digest: u128,
+    role: ProcessRole,
 ) void {
     buf[0] = @intFromEnum(CallTag.ready);
     std.mem.writeInt(u16, buf[1..3], protocol_version, .big);
@@ -565,6 +614,7 @@ pub fn build_ready_frame(
     std.mem.writeInt(u64, buf[7..15], process, .big);
     std.mem.writeInt(u128, buf[15..31], handlers_fingerprint, .big);
     std.mem.writeInt(u128, buf[31..47], build_digest, .big);
+    buf[47] = @intFromEnum(role);
 }
 
 pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
@@ -581,15 +631,20 @@ pub fn parse_ready_frame(frame: []const u8) ?ReadyPayload {
             .process = 0,
             .handlers_fingerprint = 0,
             .build_digest = 0,
+            .role = .requests,
         };
     }
     if (frame.len != ready_frame_size) return null;
+    // A role that is neither is not a READY of this version: refused
+    // as a wrong length is.
+    const role = std.meta.intToEnum(ProcessRole, frame[47]) catch return null;
     return .{
         .version = version,
         .registry_checksum = std.mem.readInt(u32, frame[3..7], .big),
         .process = std.mem.readInt(u64, frame[7..15], .big),
         .handlers_fingerprint = std.mem.readInt(u128, frame[15..31], .big),
         .build_digest = std.mem.readInt(u128, frame[31..47], .big),
+        .role = role,
     };
 }
 
@@ -690,20 +745,54 @@ pub const ResultFlag = enum(u8) {
     rerouted = 0x03,
 };
 
-/// How a worker dispatch ended, as its completion handler is told
-/// (the `worker_completion` CALL; the SDK's `ctx.outcome` uses the same
-/// names). `returned`: the worker returned a result the framework took,
-/// and the CALL carries it. `failed`: the worker threw, or returned
-/// something the framework could not take (a result over
-/// `worker_result_max`, more than `worker_queries_max` queries).
-/// `no_answer`: no answer came, by the worker's timeout or before its
-/// process ended the last of its `worker_runs_max` runs. Only
-/// `returned` carries a body.
-pub const WorkerOutcome = enum(u8) {
-    returned = 0x00,
-    failed = 0x01,
-    no_answer = 0x02,
+/// How a worker's run failed, as its failure operation is told: the
+/// `ended` of the data it is given, by `@tagName` (`failure_body_build`
+/// in `pending_dispatch.zig`; the SDK's `WorkerFailure.ended`).
+/// `threw`: the worker's function threw, or answered with something
+/// the server could not take (`WorkerResult` refused, an operation it
+/// does not name, more than `worker_queries_max` queries). `no_answer`:
+/// no answer came before its timeout, its process ended first, or the
+/// server stopped while it ran. `operation_failed`: it returned and
+/// named an operation, which did not commit; what the worker did
+/// outside happened, only its record failed. The values start at 1 so
+/// that a zeroed byte is no end.
+pub const WorkerEnded = enum(u8) {
+    threw = 1,
+    no_answer = 2,
+    operation_failed = 3,
 };
+
+/// The data a worker's failure operation is given, around the body
+/// that was dispatched:
+///
+///   {"worker":"<name>","ended":"<WorkerEnded tag>","data":<body>}
+///
+/// `worker_failure_envelope_max` is the room for the bytes of it that
+/// are not the name or the body: 48 with the longest `ended`, asserted
+/// below from the tags. A worker's name is ASCII the scanner checked
+/// and an `ended` is a tag, so neither is escaped.
+/// `worker_failure_body_max` is the most bytes of all of it: a
+/// dispatch's args less their 16-byte id, the longest name, the
+/// envelope. What it bounds: the body of the operation submitted for a
+/// failed run, which the server writes into a message of the project's
+/// body limit. Who checks: the build refuses a project with a worker
+/// whose body limit is under it (`src/app.zig`).
+pub const worker_failure_envelope_max = 64;
+pub const worker_failure_body_max: u32 = (worker_args_max - 16) + worker_name_max +
+    worker_failure_envelope_max;
+
+comptime {
+    var ended_longest: usize = 0;
+    for (std.meta.fieldNames(WorkerEnded)) |name| {
+        ended_longest = @max(ended_longest, name.len);
+    }
+    const envelope = "{\"worker\":\"\",\"ended\":\"\",\"data\":}".len + ended_longest;
+    assert(envelope == 48);
+    assert(envelope <= worker_failure_envelope_max);
+    assert(worker_failure_body_max == 4_208);
+    // Every tag's byte is one the wire can say and not zero.
+    for (std.enums.values(WorkerEnded)) |ended| assert(@intFromEnum(ended) != 0);
+}
 
 /// Query mode — single row or array.
 /// Named to match the PrefetchDb API: db.query() and db.queryAll().
@@ -947,7 +1036,7 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 }
 
 /// The operation's context: the CALLs that start or continue an
-/// operation (route_prefetch, handle_render, worker_completion) begin
+/// operation (route_prefetch, submitted_prefetch, handle_render) begin
 /// their args with it, the same bytes in every CALL of one operation,
 /// whether it takes one round trip or two and however long it waits
 /// for the mutation turn:
@@ -972,8 +1061,8 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// (`StateMachine.resolve_identity`), given as `visitor` and `user`.
 /// Sixteen bytes each, little-endian as every id of a CALL. The visitor
 /// of a request is never zero; its user is zero when nobody is signed
-/// in. A worker's completion and a cron's run have no browser: both are
-/// zero, and the SDK gives null for each. A visitor of zero with a user
+/// in. An operation a worker's end submitted and a cron's run have no
+/// browser: both are zero, and the SDK gives null for each. A visitor of zero with a user
 /// is never written, and the SDK refuses it.
 ///
 /// `seed`, the operation's randomness: 32 bytes, from which every
@@ -981,8 +1070,8 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// (`handler_random.zig`, `docs/internal/decision-handler-random.md`).
 /// Taken with the operation's reference (`server_failures.zig`,
 /// `slot_reference_take`), the same in every CALL of the operation; a
-/// completion and a cron's run have their own, as they have their own
-/// time. Never all zeros: a CALL with one is refused, as a time of zero
+/// submitted operation and a cron's run have their own, as they have
+/// their own time. Never all zeros: a CALL with one is refused, as a time of zero
 /// is. A recorded CALL holds it, so a kept input reproduces the values
 /// drawn from it.
 ///
@@ -1059,7 +1148,7 @@ test "operation context: written and read back; what is not one is refused" {
         try std.testing.expectEqual(@as(usize, 72), operation_context_write(&buf, &context));
         try std.testing.expectEqual(@as(?OperationContext, context), operation_context_read(&buf));
     }
-    // A worker's completion or a cron's run: no visitor, no user, and
+    // A submitted operation or a cron's run: no visitor, no user, and
     // a seed of its own.
     const none: OperationContext = .{ .now_ms = 5, .visitor = 0, .user = 0, .seed = seed };
     _ = operation_context_write(&buf, &none);
@@ -1183,6 +1272,119 @@ pub fn parse_result_payload(payload: []const u8) ?ResultPayload {
         .flag = flag,
         .data = payload[1..],
     };
+}
+
+/// A worker's RESULT, after its tag and request id (protocol 16). The
+/// run's result is the operation it names, not a value:
+///
+///   success  [flag: 0x00][operation: u16 BE]
+///            operation == 0 (root): nothing follows; the run named none.
+///            operation != 0: [id: u128 LE][data: JSON, 2 to worker_result_max bytes]
+///   failure  [flag: 0x01][text: 0 to worker_result_max bytes]
+///
+/// The operation crosses as its value, as a CALL's does; READY's
+/// registry checksum is what makes the two sides agree on the values.
+/// Whether the value names an operation, and one this worker's source
+/// names, is the server's check (`Workers.run_take`), not the wire's.
+/// A worker is never asked to route: `route_declined` and `rerouted`
+/// are not a worker's flags. The worker process writes it
+/// (`worker_host.ts`); the simulated one with `build_worker_result`.
+pub const WorkerResult = union(enum) {
+    /// The run returned having named no operation.
+    none,
+    /// The run named one operation, with the id and data it gave it.
+    named: struct { operation: OperationValue, id: u128, data: []const u8 },
+    /// The run threw: its text, for the log and the failure record.
+    threw: []const u8,
+};
+
+/// A named result's bytes before its data: flag, operation, id.
+const worker_result_named_prefix_size = 1 + 2 + 16;
+/// The least data a named result carries: `{}`.
+const worker_result_data_min = 2;
+
+/// The most bytes of a worker's RESULT payload: a named one at the
+/// most data. A failure's is shorter.
+pub const worker_result_payload_max = worker_result_named_prefix_size + worker_result_max;
+
+comptime {
+    assert(worker_result_payload_max == 4_115);
+    assert(1 + worker_result_max < worker_result_payload_max);
+    assert(worker_result_data_min <= worker_result_max);
+}
+
+/// Null: not a worker's RESULT. A flag a worker cannot give, a success
+/// shorter than its operation, bytes after an operation of 0, a named
+/// one with its id cut short, data under 2 bytes or over
+/// `worker_result_max`, a failure's text over `worker_result_max`. A
+/// result over a limit is refused, never cut: half a document is not
+/// what the worker gave.
+pub fn parse_worker_result(payload: []const u8) ?WorkerResult {
+    if (payload.len < 1) return null;
+    const flag = std.meta.intToEnum(ResultFlag, payload[0]) catch return null;
+    switch (flag) {
+        .success => {},
+        .failure => {
+            const text = payload[1..];
+            if (text.len > worker_result_max) return null;
+            return .{ .threw = text };
+        },
+        .route_declined, .rerouted => return null,
+    }
+    if (payload.len < 1 + 2) return null;
+    const operation = std.mem.readInt(OperationValue, payload[1..3], .big);
+    if (operation == 0) {
+        if (payload.len != 1 + 2) return null;
+        return .none;
+    }
+    if (payload.len < worker_result_named_prefix_size + worker_result_data_min) return null;
+    const data = payload[worker_result_named_prefix_size..];
+    assert(data.len >= worker_result_data_min);
+    if (data.len > worker_result_max) return null;
+    return .{ .named = .{
+        .operation = operation,
+        .id = std.mem.readInt(u128, payload[3..19], .little),
+        .data = data,
+    } };
+}
+
+/// Write a worker's RESULT payload (from its flag on) into `buf`, and
+/// return its length. The result must be one `parse_worker_result`
+/// takes: asserted, not refused, as the caller made it.
+pub fn build_worker_result(buf: []u8, result: WorkerResult) usize {
+    const size: usize = switch (result) {
+        .none => written: {
+            assert(buf.len >= 1 + 2);
+            buf[0] = @intFromEnum(ResultFlag.success);
+            std.mem.writeInt(OperationValue, buf[1..3], 0, .big);
+            break :written 1 + 2;
+        },
+        .named => |named| written: {
+            assert(named.operation != 0);
+            assert(named.data.len >= worker_result_data_min);
+            assert(named.data.len <= worker_result_max);
+            const named_size = worker_result_named_prefix_size + named.data.len;
+            assert(buf.len >= named_size);
+            buf[0] = @intFromEnum(ResultFlag.success);
+            std.mem.writeInt(OperationValue, buf[1..3], named.operation, .big);
+            std.mem.writeInt(u128, buf[3..19], named.id, .little);
+            const data_target = buf[worker_result_named_prefix_size..named_size];
+            stdx.copy_disjoint(.exact, u8, data_target, named.data);
+            break :written named_size;
+        },
+        .threw => |text| written: {
+            assert(text.len <= worker_result_max);
+            assert(buf.len >= 1 + text.len);
+            buf[0] = @intFromEnum(ResultFlag.failure);
+            if (text.len > 0) stdx.copy_disjoint(.exact, u8, buf[1..][0..text.len], text);
+            break :written 1 + text.len;
+        },
+    };
+    assert(size <= worker_result_payload_max);
+    // Pair assertion: what is written is read back as the same kind.
+    const parsed = parse_worker_result(buf[0..size]).?;
+    assert(std.meta.activeTag(parsed) == std.meta.activeTag(result));
+    return size;
 }
 
 /// Parse a QUERY payload — sql + params.
@@ -1497,6 +1699,31 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     }
     w.writeAll("},\n") catch unreachable;
 
+    // How a worker's run failed: the `ended` its failure operation is
+    // given, by name.
+    w.writeAll("  \"worker_ended\": {") catch unreachable;
+    {
+        var first = true;
+        inline for (@typeInfo(WorkerEnded).@"enum".fields) |f| {
+            if (!first) w.writeAll(",") catch unreachable;
+            first = false;
+            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
+        }
+    }
+    w.writeAll("},\n") catch unreachable;
+
+    // A process's role, the last byte of READY.
+    w.writeAll("  \"process_roles\": {") catch unreachable;
+    {
+        var first = true;
+        inline for (@typeInfo(ProcessRole).@"enum".fields) |f| {
+            if (!first) w.writeAll(",") catch unreachable;
+            first = false;
+            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
+        }
+    }
+    w.writeAll("},\n") catch unreachable;
+
     // Constants.
     w.writeAll("  \"constants\": {") catch unreachable;
     w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
@@ -1518,7 +1745,10 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"page_max\":{d}," ++
         // The bytes of the operation's context (time, visitor, user,
         // seed) that start the args of an operation's CALLs.
-        "\"operation_context_size\":{d}", .{
+        "\"operation_context_size\":{d}," ++
+        // The most worker processes, and the most bytes of the body a
+        // failure operation is given (`{worker, ended, data}`).
+        "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1538,6 +1768,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         @import("http.zig").body_max,
         @import("http_response.zig").page_max(.large, false),
         operation_context_size,
+        worker_processes_max,
+        worker_failure_body_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
@@ -1659,22 +1891,39 @@ test "READY frame round-trip" {
     var frame: [ready_frame_size]u8 = undefined;
     const fingerprint: u128 = 0x1112131415161718_191a1b1c1d1e1f20;
     const digest: u128 = 0x2122232425262728_292a2b2c2d2e2f30;
-    build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708, fingerprint, digest);
-    try std.testing.expectEqual(@intFromEnum(CallTag.ready), frame[0]);
-    const ready = parse_ready_frame(&frame).?;
-    try std.testing.expectEqual(protocol_version, ready.version);
-    try std.testing.expectEqual(@as(u32, 0xDEADBEEF), ready.registry_checksum);
-    try std.testing.expectEqual(@as(u64, 0x0102030405060708), ready.process);
-    try std.testing.expectEqual(fingerprint, ready.handlers_fingerprint);
-    try std.testing.expectEqual(digest, ready.build_digest);
-    // Big-endian, after the checksum, then the fingerprint after it,
-    // then the build's digest last.
-    try std.testing.expectEqual(@as(u8, 0x01), frame[7]);
-    try std.testing.expectEqual(@as(u8, 0x08), frame[14]);
-    try std.testing.expectEqual(@as(u8, 0x11), frame[15]);
-    try std.testing.expectEqual(@as(u8, 0x20), frame[30]);
-    try std.testing.expectEqual(@as(u8, 0x21), frame[31]);
-    try std.testing.expectEqual(@as(u8, 0x30), frame[46]);
+    for (std.enums.values(ProcessRole)) |role| {
+        build_ready_frame(&frame, 0xDEADBEEF, 0x0102030405060708, fingerprint, digest, role);
+        try std.testing.expectEqual(@intFromEnum(CallTag.ready), frame[0]);
+        const ready = parse_ready_frame(&frame).?;
+        try std.testing.expectEqual(protocol_version, ready.version);
+        try std.testing.expectEqual(@as(u32, 0xDEADBEEF), ready.registry_checksum);
+        try std.testing.expectEqual(@as(u64, 0x0102030405060708), ready.process);
+        try std.testing.expectEqual(fingerprint, ready.handlers_fingerprint);
+        try std.testing.expectEqual(digest, ready.build_digest);
+        try std.testing.expectEqual(role, ready.role);
+        // Big-endian, after the checksum, then the fingerprint after it,
+        // then the build's digest, then the role last.
+        try std.testing.expectEqual(@as(u8, 0x01), frame[7]);
+        try std.testing.expectEqual(@as(u8, 0x08), frame[14]);
+        try std.testing.expectEqual(@as(u8, 0x11), frame[15]);
+        try std.testing.expectEqual(@as(u8, 0x20), frame[30]);
+        try std.testing.expectEqual(@as(u8, 0x21), frame[31]);
+        try std.testing.expectEqual(@as(u8, 0x30), frame[46]);
+        try std.testing.expectEqual(@intFromEnum(role), frame[47]);
+    }
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(ProcessRole.requests));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(ProcessRole.worker));
+}
+
+test "READY frame refuses a role that is neither" {
+    var frame: [ready_frame_size]u8 = undefined;
+    build_ready_frame(&frame, 1, 1, 1, 1, .worker);
+    try std.testing.expect(parse_ready_frame(&frame) != null);
+    // 0 (a zeroed byte), 3 (the next value) and the highest byte.
+    for ([_]u8{ 0, 3, 0xFF }) |role_byte| {
+        frame[47] = role_byte;
+        try std.testing.expect(parse_ready_frame(&frame) == null);
+    }
 }
 
 test "READY frame rejects truncated version" {
@@ -1684,7 +1933,7 @@ test "READY frame rejects truncated version" {
 
 test "READY frame rejects wrong length for the current version" {
     var frame: [ready_frame_size + 1]u8 = undefined;
-    build_ready_frame(frame[0..ready_frame_size], 1, 1, 1, 1);
+    build_ready_frame(frame[0..ready_frame_size], 1, 1, 1, 1, .requests);
     frame[ready_frame_size] = 0;
     try std.testing.expect(parse_ready_frame(frame[0 .. ready_frame_size - 1]) == null);
     try std.testing.expect(parse_ready_frame(&frame) == null);
@@ -1696,11 +1945,21 @@ test "READY frame from another version reports that version" {
     const ready = parse_ready_frame(&frame).?;
     try std.testing.expectEqual(@as(u16, 1), ready.version);
     try std.testing.expect(ready.version != protocol_version);
+
+    // Version 15's frame: 47 bytes, no role. A sidecar of the SDK before
+    // worker processes is told its version is wrong, not that its
+    // frame is cut short.
+    var frame_15: [47]u8 = .{0} ** 47;
+    frame_15[0] = @intFromEnum(CallTag.ready);
+    std.mem.writeInt(u16, frame_15[1..3], 15, .big);
+    const ready_15 = parse_ready_frame(&frame_15).?;
+    try std.testing.expectEqual(@as(u16, 15), ready_15.version);
+    try std.testing.expect(ready_15.version != protocol_version);
 }
 
 test "READY frame rejects wrong tag" {
     var frame: [ready_frame_size]u8 = undefined;
-    build_ready_frame(&frame, 1, 1, 1, 1);
+    build_ready_frame(&frame, 1, 1, 1, 1, .requests);
     frame[0] = @intFromEnum(CallTag.call);
     try std.testing.expect(parse_ready_frame(&frame) == null);
 }
@@ -1867,6 +2126,180 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
     file.writeAll(file_buf[0..fpos]) catch unreachable;
 }
 
+/// A row of `packages/vectors/worker_result_vectors.json`: a worker's
+/// RESULT payload as hex, and what it is read as, or `refused`. The
+/// SDK's writer is held to the same rows
+/// (`packages/ts/test/worker_result_vectors_test.ts`).
+const WorkerResultVector = struct {
+    name: []const u8,
+    hex: []const u8,
+    result: ?Expected = null,
+    refused: bool = false,
+
+    const Expected = struct {
+        kind: []const u8,
+        operation: OperationValue = 0,
+        /// The id's value, 32 hex digits, as the SDK writes an id.
+        id: ?[]const u8 = null,
+        /// A named result's data, or a failure's text.
+        data: ?[]const u8 = null,
+    };
+
+    fn expected_result(vector: *const WorkerResultVector) !WorkerResult {
+        const expected = vector.result.?;
+        if (std.mem.eql(u8, expected.kind, "none")) {
+            try std.testing.expectEqual(@as(OperationValue, 0), expected.operation);
+            return .none;
+        }
+        if (std.mem.eql(u8, expected.kind, "named")) {
+            try std.testing.expectEqual(@as(usize, 32), expected.id.?.len);
+            return .{ .named = .{
+                .operation = expected.operation,
+                .id = try std.fmt.parseInt(u128, expected.id.?, 16),
+                .data = expected.data.?,
+            } };
+        }
+        try std.testing.expectEqualStrings("threw", expected.kind);
+        return .{ .threw = expected.data.? };
+    }
+};
+
+fn expect_worker_result(expected: WorkerResult, actual: WorkerResult) !void {
+    try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+    switch (expected) {
+        .none => {},
+        .named => |named| {
+            try std.testing.expectEqual(named.operation, actual.named.operation);
+            try std.testing.expectEqual(named.id, actual.named.id);
+            try std.testing.expectEqualStrings(named.data, actual.named.data);
+        },
+        .threw => |text| try std.testing.expectEqualStrings(text, actual.threw),
+    }
+}
+
+test "worker RESULT: every row of the cross-language vectors, read and written" {
+    const allocator = std.testing.allocator;
+    const file_bytes = try std.fs.cwd().readFileAlloc(
+        allocator,
+        "packages/vectors/worker_result_vectors.json",
+        64 * 1024,
+    );
+    defer allocator.free(file_bytes);
+
+    const vectors = try std.json.parseFromSlice(
+        []const WorkerResultVector,
+        allocator,
+        file_bytes,
+        .{},
+    );
+    defer vectors.deinit();
+
+    // One byte past the largest payload: the rows over a limit are.
+    var payload_buffer: [worker_result_payload_max + 1]u8 = undefined;
+    var written_buffer: [worker_result_payload_max]u8 = undefined;
+    var accepted_count: u32 = 0;
+    var refused_count: u32 = 0;
+    for (vectors.value) |*vector| {
+        errdefer std.debug.print("worker result vector: {s}\n", .{vector.name});
+
+        try std.testing.expect(vector.refused == (vector.result == null));
+        const payload = try std.fmt.hexToBytes(&payload_buffer, vector.hex);
+        const parsed = parse_worker_result(payload);
+        if (vector.refused) {
+            try std.testing.expect(parsed == null);
+            refused_count += 1;
+            continue;
+        }
+        const expected = try vector.expected_result();
+        try expect_worker_result(expected, parsed.?);
+        // The writer gives the same bytes: the frame has one form.
+        const written_len = build_worker_result(&written_buffer, expected);
+        try std.testing.expectEqualSlices(u8, payload, written_buffer[0..written_len]);
+        accepted_count += 1;
+    }
+    // Both spaces: results taken, of every kind, and results refused.
+    try std.testing.expect(accepted_count >= 3);
+    try std.testing.expect(refused_count >= 3);
+}
+
+test "worker RESULT: each limit, at it and one past it" {
+    var buffer: [worker_result_payload_max + 1]u8 = undefined;
+    const data_max: [worker_result_max]u8 = .{'a'} ** worker_result_max;
+    const named_len = build_worker_result(&buffer, .{ .named = .{
+        .operation = 9,
+        .id = 0,
+        .data = &data_max,
+    } });
+    try std.testing.expectEqual(@as(usize, worker_result_payload_max), named_len);
+    try std.testing.expect(parse_worker_result(buffer[0..named_len]) != null);
+    buffer[named_len] = 'a';
+    try std.testing.expect(parse_worker_result(buffer[0 .. named_len + 1]) == null);
+
+    const threw_len = build_worker_result(&buffer, .{ .threw = &data_max });
+    try std.testing.expectEqual(@as(usize, 1 + worker_result_max), threw_len);
+    try std.testing.expect(parse_worker_result(buffer[0..threw_len]) != null);
+    buffer[threw_len] = 'a';
+    try std.testing.expect(parse_worker_result(buffer[0 .. threw_len + 1]) == null);
+
+    // Every cut of a named result short of its least data is refused.
+    const least_len = build_worker_result(&buffer, .{ .named = .{
+        .operation = 1,
+        .id = 0x0102,
+        .data = "{}",
+    } });
+    try std.testing.expectEqual(@as(usize, 1 + 2 + 16 + 2), least_len);
+    for (0..least_len) |cut| {
+        try std.testing.expect(parse_worker_result(buffer[0..cut]) == null);
+    }
+    try std.testing.expect(parse_worker_result(buffer[0..least_len]) != null);
+}
+
+test "submitted_prefetch args: the layout, the context read back, the most" {
+    const sidecar_dispatch = @import("sidecar_dispatch.zig");
+    const body_max = @import("http.zig").body_max;
+    const seed: handler_random.Seed = .{0x5e} ** handler_random.seed_size;
+    var buffer: [sidecar_dispatch.submitted_prefetch_args_max(body_max)]u8 = undefined;
+    const body = "{\"worker\":\"charge\",\"ended\":\"threw\",\"data\":{}}";
+    const args_len = sidecar_dispatch.build_submitted_prefetch_args(&buffer, &.{
+        .context = .{ .now_ms = 1_765_000_000_123, .visitor = 0, .user = 0, .seed = seed },
+        .operation = 0x0114,
+        .id = 0x0102,
+        .body = body,
+    });
+    const args_len_expected: usize = operation_context_size + 2 + 16 + 2 + body.len;
+    try std.testing.expectEqual(args_len_expected, args_len);
+
+    const context = operation_context_read(&buffer).?;
+    try std.testing.expectEqual(@as(i64, 1_765_000_000_123), context.now_ms);
+    try std.testing.expectEqual(@as(u128, 0), context.visitor);
+    try std.testing.expectEqual(@as(u128, 0), context.user);
+    var pos: usize = operation_context_size;
+    // The operation big-endian, as every operation of a frame; the id
+    // little-endian, as every id of a CALL.
+    try std.testing.expectEqual(@as(u8, 0x01), buffer[pos]);
+    try std.testing.expectEqual(@as(u8, 0x14), buffer[pos + 1]);
+    pos += 2;
+    try std.testing.expectEqual(@as(u8, 0x02), buffer[pos]);
+    try std.testing.expectEqual(@as(u8, 0x01), buffer[pos + 1]);
+    const id = std.mem.readInt(u128, buffer[pos..][0..16], .little);
+    try std.testing.expectEqual(@as(u128, 0x0102), id);
+    pos += 16;
+    const body_len = std.mem.readInt(u16, buffer[pos..][0..2], .big);
+    try std.testing.expectEqual(@as(u16, body.len), body_len);
+    pos += 2;
+    try std.testing.expectEqualStrings(body, buffer[pos..args_len]);
+
+    // The longest body fills the args to their most.
+    const body_longest: [body_max]u8 = .{'a'} ** body_max;
+    const longest_len = sidecar_dispatch.build_submitted_prefetch_args(&buffer, &.{
+        .context = .{ .now_ms = 1, .visitor = 0, .user = 0, .seed = seed },
+        .operation = 1,
+        .id = 0,
+        .body = &body_longest,
+    });
+    try std.testing.expectEqual(@as(usize, buffer.len), longest_len);
+}
+
 test "cross-language CRC vector — verify CRC32 convention" {
     // Verify our CRC matches the committed crc_vectors.json values.
     // CRC convention: standard IEEE CRC32 (Crc32IsoHdlc / zlib).
@@ -1941,7 +2374,7 @@ comptime {
 /// - `revoke_sign_in`: `revoke`, then this browser is signed in as the
 ///   user, with a cookie issued after the cutoff.
 ///
-/// A worker's completion and a cron's run have no browser: they may
+/// A submitted operation and a cron's run have no browser: they may
 /// answer `none` or `revoke`, nothing else. A revoke writes, so only a
 /// mutation answers one. Anything else is refused: the answer is
 /// refused whole (`sidecar_answer.zig`), and the SDK refuses the same

@@ -55,13 +55,18 @@
             "items": { "type": "string" },
             "description": "Return statuses declared by execute (handle) phase"
           },
-          "returns": {
-            "type": "string",
-            "description": "Worker completion target operation name"
-          },
-          "timeout": {
+          "timeout_ms": {
             "type": "integer",
-            "description": "Handler timeout in milliseconds (from @timeout annotation)"
+            "description": "Present only on worker annotations: the worker's timeout in milliseconds (from its required // timeout directive)"
+          },
+          "failed": {
+            "type": "string",
+            "description": "Present only on worker annotations: the operation submitted when the worker's run fails (from its required // failed directive)"
+          },
+          "operations": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Present only on worker annotations: the operations the worker's body names with operation.x(id, data), in value order"
           }
         }
       }

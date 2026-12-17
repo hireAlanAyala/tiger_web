@@ -131,7 +131,8 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         ///
         /// `route_len` and `params_len` are 0 when `route` is null: the
         /// handler's `route` has already run (2-RT) or there is no request
-        /// (worker completion), and `id` and `body` are its results. Otherwise
+        /// (a cron's run, an operation a worker's end submitted), and `id`
+        /// and `body` are what it was given. Otherwise
         /// `id` and `body` are what the server took from the request to run
         /// prefetch, and the sidecar runs `route` on method, path and body to
         /// produce the handler's own, then checks `params` against them (see
@@ -284,71 +285,74 @@ pub fn build_route_prefetch_args(buffer: []u8, args: *const RoutePrefetch) usize
     return pos;
 }
 
-const worker_completion_name = "worker_completion";
+/// The name of the first CALL of an operation a worker's end submitted
+/// (function 6 of the SDK's `callFunctions`).
+pub const submitted_prefetch_name = "submitted_prefetch";
 
-/// What a worker_completion CALL carries: named, as two of its fields
-/// are integers a caller could swap.
-pub const WorkerCompletion = struct {
-    /// The completion's own time and seed
-    /// (`protocol.operation_context_size`): a completion is an
-    /// operation of its own, not its dispatch's.
-    now_ms: i64,
-    seed: @import("handler_random.zig").Seed,
+/// What a submitted_prefetch CALL carries: the first of the two trips
+/// of an operation a worker's end submitted, the one it named or the
+/// worker's failure operation. It enters at the operation's `prefetch`
+/// with the id and body it was given, with no route to run: the
+/// sidecar answers with the prefetch's declarations, as a
+/// route_prefetch CALL's route result holds them, and the server runs
+/// them and sends handle_render with no route section. Named, as
+/// handle_render's are: two of its fields are integers a caller could
+/// swap.
+pub const SubmittedPrefetch = struct {
+    /// The operation's own context: its time and seed, and no visitor
+    /// and no user (zeros), for it has no browser.
+    context: protocol.OperationContext,
     operation: protocol.OperationValue,
     id: u128,
-    outcome: protocol.WorkerOutcome,
+    /// The named data, or the failure operation's
+    /// `{"worker", "ended", "data"}`; at most the project's body limit.
     body: []const u8,
 };
 
-/// Build a worker_completion CALL frame directly into the SHM slot
-/// buffer: the CALL that runs a worker operation's `handle` and
-/// `render` once its worker has ended. Its RESULT is a handle_render
-/// RESULT. Returns the total frame length.
-///
-///   [now_ms:8 BE][visitor:16][user:16][seed:32][operation:2 BE][id:16 LE][outcome:1]
-///   [body_len:2 BE][body]
-///
-/// A completion has no browser: the operation's context names no
-/// visitor and no user (zeros), and its handle may not change a
-/// session.
-///
-/// A completion is not a request: it has an outcome, and no route and
-/// no prefetched rows. `id` is the id that was dispatched. `body` is
-/// the worker's result on success and empty otherwise.
-pub fn build_worker_completion_frame(
-    buffer: []u8,
-    request_id: u64,
-    completion: *const WorkerCompletion,
-) usize {
-    assert(buffer.len >= protocol.frame_max);
-    assert(completion.now_ms > 0);
-    assert(completion.operation != 0); // root (0 in every project) is never dispatched.
-    const body = completion.body;
-    assert(body.len <= std.math.maxInt(u16));
-    if (completion.outcome != .returned) assert(body.len == 0);
+/// The most bytes of submitted_prefetch args for a project whose
+/// message bodies are at most `body_max`: the context, the operation,
+/// the id and the longest body.
+pub fn submitted_prefetch_args_max(comptime body_max: u32) usize {
+    comptime assert(body_max > 0);
+    comptime assert(body_max <= std.math.maxInt(u16));
+    return protocol.operation_context_size + 2 + 16 + 2 + body_max;
+}
 
-    var pos = protocol.write_call_header(buffer, request_id, worker_completion_name);
-    pos += protocol.operation_context_write(buffer[pos..], &.{
-        .now_ms = completion.now_ms,
-        .visitor = 0,
-        .user = 0,
-        .seed = completion.seed,
-    });
-    std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], completion.operation, .big);
+/// Build submitted_prefetch args: the one definition of the layout, for
+/// the server's CALL and for a CALL encoded from text (`call_text.zig`).
+///
+///   [context:72][operation:2 BE][id:16 LE][body_len:2 BE][body]
+pub fn build_submitted_prefetch_args(buffer: []u8, args: *const SubmittedPrefetch) usize {
+    assert(args.context.now_ms > 0);
+    // No browser: a submitted operation is the server's, not a visitor's.
+    assert(args.context.visitor == 0);
+    assert(args.context.user == 0);
+    assert(args.operation != 0); // root (0 in every project) is never submitted.
+    assert(args.body.len <= std.math.maxInt(u16));
+    const args_len = protocol.operation_context_size + 2 + 16 + 2 + args.body.len;
+    assert(buffer.len >= args_len);
+
+    var pos = protocol.operation_context_write(buffer, &args.context);
+    std.mem.writeInt(protocol.OperationValue, buffer[pos..][0..2], args.operation, .big);
     pos += 2;
-    std.mem.writeInt(u128, buffer[pos..][0..16], completion.id, .little);
+    std.mem.writeInt(u128, buffer[pos..][0..16], args.id, .little);
     pos += 16;
-    buffer[pos] = @intFromEnum(completion.outcome);
-    pos += 1;
-    std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(body.len), .big);
+    std.mem.writeInt(u16, buffer[pos..][0..2], @intCast(args.body.len), .big);
     pos += 2;
-    if (body.len > 0) {
-        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..body.len], body);
-        pos += body.len;
+    if (args.body.len > 0) {
+        stdx.copy_disjoint(.exact, u8, buffer[pos..][0..args.body.len], args.body);
+        pos += args.body.len;
     }
 
-    assert(pos <= protocol.frame_max);
+    assert(pos == args_len);
     return pos;
+}
+
+comptime {
+    // At the default body limit and at the highest, the args fit a
+    // frame with room to spare: the largest body a project can have.
+    assert(submitted_prefetch_args_max(http.body_max) == 4_188);
+    assert(submitted_prefetch_args_max(http.body_max_ceiling) < protocol.frame_max);
 }
 
 /// Send a CALL frame for an arbitrary function over the bus. Used for
