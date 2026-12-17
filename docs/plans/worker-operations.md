@@ -199,14 +199,23 @@ recommended. Decision 3 the owner ruled otherwise, below.
 
 ## The work, by layer
 
-**Scanner** (`annotation_scanner.zig`, `annotation_body_checks.zig`):
-parse `// failed .op` as `// timeout` is parsed, required; the failure
-operation exists, is not a worker or a cron and has a handle; a
-`[worker]` no longer needs or may have a `[handle]`;
-`worker_outcome_check` goes; a body check finds `operation.X(` in
-worker functions (as `worker_uses_check` finds `worker.X(`) to check
-the names and to mark the targets. Two things the inventory found that
-are easy to miss:
+**Scanner** (`annotation_scanner.zig`, `annotation_binding.zig`,
+`annotation_body_checks.zig`): `// failed .op` is one more directive,
+a row of `Directive` with its word, listed for `[worker]` in
+`phase_directives` and parsed as `// timeout` is, required. Under an
+annotation only its own directives may stand before its function
+(any other comment is refused), so it is written directly under
+`[worker]`. The failure operation exists, is not a worker or a cron
+and has a handle. Which phases each kind of operation has is one
+table, `phase_need` (with `operation_kind`), and the TypeScript SDK's
+`phasesRequired`: the worker's row loses its `[handle]`, and an
+operation a worker names, submitted with no request, gains a kind of
+its own there (a prefetch and a handle; with an address of its own,
+also the route and render a request has). `worker_outcome_check` goes;
+a body check finds `operation.X(` in the worker function's body span
+(as `worker_uses_check` finds `worker.X(`) to check the names and to
+mark the targets. Two things the inventory found that are easy to
+miss:
 
 - *Every operation a worker can submit must leave a log entry even
   when it writes nothing*, or its dispatch is never resolved. Today

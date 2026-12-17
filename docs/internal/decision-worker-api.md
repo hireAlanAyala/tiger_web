@@ -396,9 +396,9 @@ dispatch comes from the sidecar.
   because the completion's writes committed, a live page that read the
   table being sent again (`decision-live-updates.md`). The render was
   required until then and nothing ran it. Now the build refuses one
-  (`worker_check` in `annotation_scanner.zig`), the sidecar refuses at
-  load a worker module that exports one (`workerModulesCheck` in
-  `sidecar.ts`), as both do for a cron, and the server takes a page in
+  (`phases_check` in `annotation_binding.zig`), the sidecar refuses at
+  load a phases table that gives a worker one (`registryCheck` in
+  `dispatch.ts`), as both do for a cron, and the server takes a page in
   a completion's or a cron's answer as a protocol violation
   (`page_refused` in `server.zig`), as it takes a session change from
   them.

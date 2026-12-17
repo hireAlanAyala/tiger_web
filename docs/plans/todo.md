@@ -33,15 +33,72 @@ before anyone outside is handed the framework.
   to end: a handle under another name makes its writes; two operations
   in one file each run their own phases; phases in two files all run.
   This binding, an annotation to a callable, is the first adapter
-  primitive every language needs (`multi-language-adapters.md`): the
-  Zig side already binds by the scanner's table.
-  **Done** (2026-12-17, branch `fix-phase-binding`). The lost write was
-  reproduced first (`packages/ts/test/binding_test.ts`: 0 writes, no
-  page). The manifest now carries each annotation's `"function"`, and
-  the generated `phases` table holds exactly those functions. The Zig
-  side binds by module and fixed name, not by the table: a misnamed or
-  moved Zig phase is a compile error, and a Zig file with two operations
-  is refused by the scanner until Zig handlers bind per function.
+  primitive every language needs (`multi-language-adapters.md`). (This
+  item said the Zig side already bound by the scanner's table. It did
+  not: the scanner wrote one module per operation, the file of its
+  `[handle]`, and the framework called `route`, `prefetch`, `handle`
+  and `render` by those names in it.)
+  **Done** (2026-12-17, branch `fix-phase-binding`). The owner, on the
+  three gaps a first round left (one binding read many times, a table
+  that was not exact, Zig not bound at all): "Do it in the most
+  fundamentally correct way." The lost write was reproduced first
+  (`packages/ts/test/binding_test.ts`: 0 writes, no page). Now:
+  - **One binding per annotation, found once.** The scanner's one walk
+    over a file reads the declaration under each annotation
+    (`declaration_parse`, `src/annotation_binding.zig`): the function's
+    name, and where its header and its body are in the file. Every
+    check of a phase's code reads those, so none reads from a line on
+    its own (an expression-bodied arrow, an overload or `= other;` gave
+    a check the next function's body). The manifest carries the name
+    (`"function"`). Which phases each kind of operation has is one
+    table, `phase_need`.
+  - **Stricter source rules**, shown to the owner and in: under an
+    annotation come only its directives and then its function, and any
+    other comment there is refused (Zig's `///` too); an arrow whose
+    body is an expression ends with `;`; a phase function takes no type
+    parameters; only a request's `[handle]` may be written with no
+    function under it; `[worker]` is TypeScript only, as `[cron]` was.
+  - **The TypeScript table is exact.** `phases` holds, for every
+    operation, exactly the keys its kind has (`phasesRequired`), a
+    skipped handle as `handle: null`, and no table keyed by operation
+    has a prototype. The sidecar checks the whole registry once when it
+    loads (`registryCheck`); a CALL for an operation with no entry
+    fails, where it answered `ok` with an empty page; and a load error
+    says whether the generated file is missing, a handler file is gone,
+    or a function is no longer exported.
+  - **Zig is bound per function.** The scanner writes `handlers` into
+    the project file: for each native operation its four phases, each
+    the function under its annotation, from any file and under any
+    name, a skipped `[handle]` as `null`. The framework reads the
+    prefetch type and the Context from the bound functions' signatures
+    (`handler.PrefetchType`, `handler.ContextType`), not from fixed
+    names. Two operations may share a Zig file (the scanner's stopgap
+    that refused that is gone), one operation's phases may be in
+    several, and a skipped Zig `[handle]` answers `ok` and writes
+    nothing. A hand-written `project.zig` names `handlers`, not
+    `handler_imports`.
+  - **Fuzz hooks by table** (the owner: "A table in fuzz_messages.zig").
+    `fuzz_hooks` in `examples/ecommerce-zig/fuzz_messages.zig` names
+    each native operation's message generator (`gen`) and, when its
+    body is a struct, its `input_valid`. `src/fuzz.zig` refuses at
+    compile time a native operation without an entry, and an entry
+    that is no native operation's.
+  Tests: `packages/ts/test/binding_test.ts`,
+  `src/project_tests_binding.zig`, `src/annotation_binding_test.zig`,
+  `src/framework/handler_dispatch_test.zig` (over
+  `src/framework/testdata/binding/`).
+
+- [ ] **A stale generated table of the same shape is not noticed**
+  (found in review of the binding, 2026-12-17). READY carries a
+  checksum of the operations' names and numbers only
+  (`registryChecksum(OperationValues)`), so a sidecar whose
+  `handlers.generated.ts` is from another build of the same operations
+  (phases, prefetch keys or routes changed since) is accepted by the
+  server it was not built with. Planned as its own PR: a digest of the
+  manifest (the first 16 bytes of its SHA-256), written by the scanner
+  into `project.generated.zig` and by codegen into
+  `handlers.generated.ts`, sent in READY and compared by the server and
+  by replay; protocol 14 to 15, READY 31 to 47 bytes.
 
 **A worker's result does not run an ordinary operation.** Owner,
 2026-12-13: "a major problem and a miss. If we do anything we should
@@ -80,8 +137,9 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
      table its writes touched is sent again.
    - [x] **A completion's render is required and never run.** Done
      (2026-12-11): a worker is `[worker]` + `[handle]`. The build
-     refuses a `[render]` on one (`worker_check`), the sidecar a module
-     that exports one (`workerModulesCheck`), and the server a
+     refuses a `[render]` on one (`phases_check`,
+     `annotation_binding.zig`), the sidecar a phases table that gives a
+     worker one (`registryCheck`, `dispatch.ts`), and the server a
      completion's or a cron's answer that carries a page (a violation,
      `page_refused`).
    - ~~**Dispatch from native Zig handlers.**~~ **Done** (2026-12-05):
@@ -110,7 +168,7 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
      completion handler with no worker behind it. Fixed (2026-12-10):
      refused as a protocol violation, with a warning naming the
      operation; the SDK refuses at load a route table that names a
-     worker (`workerRoutesCheck`, as `cronModulesCheck` for a cron).
+     worker, as one that names a cron (`registryCheck`, `dispatch.ts`).
      Held by a simulation test (`sim_sidecar_round_trips.zig`), the
      SDK's limits test and the sidecar answer fuzzer's oracle.
    - **The scanner proves a completion handler tests each value of
@@ -819,8 +877,15 @@ and `docs/internal/decision-runtime-topology.md`.
   OS randomness. The two Dec 4 failures have no output. Open: not
   explained, not shown harmless. `src/scripts/gates.sh` now keeps
   every failing gate's output, with the tree it ran on.
-- **A native handler must export `gen_fuzz_message`.** Right for the
-  shop. To decide when a user's project first has a native handler.
+- ~~**A native handler must export `gen_fuzz_message`.** Right for the
+  shop. To decide when a user's project first has a native handler.~~
+  **Decided and done** (2026-12-17, the owner: "A table in
+  fuzz_messages.zig"). A handler file need not export anything but its
+  phases: `fuzz_hooks` in `examples/ecommerce-zig/fuzz_messages.zig`
+  names each native operation's `gen` and, when its body is a struct,
+  its `input_valid`, and `src/fuzz.zig` refuses at compile time a
+  native operation with no entry. Only the fuzzer and the benchmark
+  read it, so a project with no `fuzz_messages` compiles without one.
 - **`pipeline_slots_max` is 4, measured.** Measured with the
   TypeScript sidecar across 1 to 32 slots on 2026-12-05 and 2026-12-06
   (`docs/internal/concurrency-findings.md`): the knee is 2; 4 and 8 are

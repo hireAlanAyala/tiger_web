@@ -124,6 +124,11 @@ declares one for an array of rows. Neither returns rows.
   });
   ```
 
+  End such an arrow with `;`, as above. The build reads its body up to
+  that `;`, and refuses an arrow written without one: it cannot tell
+  where the function stops. This holds for an arrow under any
+  annotation, not only a prefetch's.
+
 - **The same queries on every request.** Parameters may differ; which
   queries there are may not. No query inside an `if` or a loop. For a
   list of ids, pass them to one `IN (?1, ?2, ...)`.
@@ -175,6 +180,19 @@ build does not follow. Comments are not read: a comment anywhere in a
 Both give the same rows under the same names. One trip is faster, so
 prefer a parameter that is `msg.id` or `msg.body.<field>` as it stands,
 and let `route` put the finished value in the body.
+
+The one place a comment is refused is between an annotation and its
+function. Under an annotation come only its own directives (a route's
+`// match`, `// query` and `// live`, a worker's `// timeout`, a cron's
+`// every`) and then its function. Any other comment there, a
+mistyped directive included, stops the build, which says to write it
+above the annotation:
+
+```ts
+// Reads the order and its lines.
+// [prefetch] .get_order
+export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+```
 
 ## The time: `now`
 

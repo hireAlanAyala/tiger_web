@@ -151,7 +151,7 @@ export function manifestAnnotationsCheck(
       throw new Error(`manifest: ${where} has no function, and names one, \`${ann.function}\``);
     }
     // A worker is the function under its annotation; a cron annotates
-    // none (the scanner's worker_check and cron_take).
+    // none (the scanner's phases_check and cron_take).
     if (ann.phase === "worker" && !ann.has_body) {
       throw new Error(`manifest: ${where} has no function, and a worker is one`);
     }

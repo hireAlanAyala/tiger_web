@@ -64,14 +64,18 @@ export function handle(ctx: CompletionContext<{ charge_id: string }>, db: WriteD
    may `await`, call other services, and read the database (`db.query`,
    `db.queryAll`). It cannot write. What it returns goes to the third
    part.
-3. **Its handler**, `[handle] .charge_payment` in the same file: runs
-   when the worker has ended, and writes the outcome. It is an
-   ordinary `handle`: no `await`, writes through `db.execute`.
+3. **Its handler**, `[handle] .charge_payment`, here in the same file:
+   runs when the worker has ended, and writes the outcome. It is an
+   ordinary `handle`: no `await`, writes through `db.execute`. A
+   worker's handler cannot be skipped: a request's `[handle]` may be
+   written with no function under it, but a worker's commits what the
+   worker returned, and the build refuses one with no function.
 
-The worker's own file has no `[route]`, `[prefetch]` or `[render]`, and
-the build refuses one: nothing requests it from outside, and no
-browser waits for its handler, since the request that asked for the
-worker was answered long before. A page that shows the order sees the
+Workers are written in TypeScript; the build refuses a `[worker]` in a
+Zig file. The worker's operation has no `[route]`, `[prefetch]` or
+`[render]`, and the build refuses one: nothing requests it from
+outside, and no browser waits for its handler, since the request that
+asked for the worker was answered long before. A page that shows the order sees the
 payment because the handler's writes are saved; make that page
 [live](live-partial-updates.md) and it is sent again when they are.
 
@@ -136,7 +140,8 @@ second, failed run from overwriting `paid`.
 ## How long a worker may run
 
 A worker has 30 seconds to answer, unless it says otherwise. To give it
-more or less, write a `timeout` line right after its annotation:
+more or less, write a `timeout` line directly under its annotation,
+before the function:
 
 ```ts
 // [worker] .process_image
@@ -150,7 +155,9 @@ to 10 minutes. The build refuses anything else (`500ms`, `1.5m`, `2h`,
 `0s`, `11m`), a second `timeout` for the same worker, and a `timeout`
 on a route, prefetch, handle or render: those have one limit, 5
 seconds, which you cannot change. Work that takes longer than that
-belongs in a worker.
+belongs in a worker. Between a worker's annotation and its function
+only `// timeout` may stand: the build refuses any other comment there,
+and says to write it above the annotation.
 
 The clock starts when the server hands the worker to your process, and
 each run starts it again. When the time is up, the server stops
