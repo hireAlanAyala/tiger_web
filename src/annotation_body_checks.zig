@@ -527,8 +527,8 @@ const import_other_reason = "is imported from another module: in these files the
 /// `[handle]` that makes it. A helper cannot dispatch, and neither can
 /// a handle hand `worker` to one, because either would be a dispatch
 /// with no `[handle]` and no checked target. The price is that the
-/// name `worker` is taken in these files: a variable, a parameter or a
-/// field of that name is refused too. A member, `failure.worker`, is
+/// name `worker` is taken in these files: a variable, a parameter or an
+/// object's key of that name is refused too. A member, `failure.worker`, is
 /// something else's (`sdk_imports_check`): the SDK's `worker` is never
 /// one, because its module is imported only by name. In Zig the
 /// project's `worker` is bound from a member, `const worker =
