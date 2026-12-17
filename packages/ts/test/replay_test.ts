@@ -20,11 +20,12 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sidecarDispatch, type SidecarRegistry } from "../src/dispatch.ts";
+import { sidecarDispatch, submittedOf, type SidecarRegistry } from "../src/dispatch.ts";
 import { callFrameRead, replayAnswer, replayHello, replay_fd_variable } from "../src/replay.ts";
 import { handlersFingerprint } from "../src/fingerprint.ts";
 import {
-  buildCallFrame, operation_context_size, protocol_version, registryChecksum, ResultFlag,
+  buildCallFrame, operation_context_size, ProcessRole, protocol_version, registryChecksum,
+  ResultFlag,
 } from "../src/protocol_generated.ts";
 
 let failed = 0;
@@ -71,12 +72,27 @@ const phases = table<any>({
     handle: () => { throw new Error("boom"); },
     render: () => "",
   },
+  // A worker, and the operation the server submits when it fails.
+  send_note: {},
+  note_failed: {
+    prefetch: (msg: any, db: any) => ({
+      note: db.query("SELECT state FROM notes WHERE id = ?1 AND worker = ?2",
+        msg.id, msg.body.worker),
+    }),
+    handle: (ctx: any, db: any) => {
+      db.execute("UPDATE notes SET state = ?1 WHERE id = ?2", ctx.body.ended, ctx.id);
+      return "ok";
+    },
+  },
 });
-const OperationValues = { echo: 1, counter: 2, thrower: 3 };
+const OperationValues = { echo: 1, counter: 2, thrower: 3, send_note: 4, note_failed: 5 };
+const workerFunctions = table({
+  send_note: { fn: async () => {}, timeout_ms: 30_000, failed: "note_failed", operations: [] },
+});
 const registry: SidecarRegistry = {
-  phases, routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
-  OperationValues: table(OperationValues), workerFunctions: table({}), crons: table({}),
-  buildDigest: 0x5eedn,
+  phases, routeTable: [], prefetchKeyMap: table({ note_failed: [{ key: "note", mode: "query" }] }),
+  prefetchParams: table({}), OperationValues: table(OperationValues), workerFunctions,
+  submitted: submittedOf(workerFunctions), crons: table({}), buildDigest: 0x5eedn,
 };
 
 /** A handle_render CALL frame of `operation`, the route already run:
@@ -159,16 +175,69 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
     decoder.decode(unknown.subarray(10)) === "unknown function index -1");
 }
 
+// --- An operation a worker submitted is replayed as the server ran it:
+// its submitted_prefetch, then its handle_render with no visitor.
+{
+  reports.length = 0;
+  const answer = sidecarDispatch(registry, report);
+  const body = "{\"worker\":\"send_note\",\"ended\":\"no_answer\",\"data\":{}}";
+  const bodyBytes = encoder.encode(body);
+  const args = Buffer.alloc(operation_context_size + 2 + 16 + 2 + bodyBytes.length);
+  args.writeBigUInt64BE(1_765_000_000_123n, 0);
+  args.fill(0x5e, 40, 72); // the seed; no visitor, no user
+  let pos = operation_context_size;
+  pos = args.writeUInt16BE(OperationValues.note_failed, pos);
+  args[pos] = 0x07; pos += 16; // the id
+  pos = args.writeUInt16BE(bodyBytes.length, pos);
+  args.set(bodyBytes, pos);
+  const frame = new Uint8Array(11 + 18 + args.length);
+  const call = frame.subarray(0, buildCallFrame(frame, 11n, "submitted_prefetch", args));
+  check("submitted_prefetch is read by its index", callFrameRead(call).funcIndex === 6);
+  const first = Uint8Array.from(replayAnswer(answer, call));
+  const again = Uint8Array.from(replayAnswer(answer, call));
+  const text = decoder.decode(first);
+  check("a submitted_prefetch is answered with its declarations, read from the id and body",
+    first[9] === ResultFlag.success && first[10] === 1 &&
+    text.includes("SELECT state FROM notes") && text.includes("send_note"),
+    JSON.stringify(reports));
+  check("the same submitted_prefetch, answered again: the same bytes",
+    Buffer.compare(first, again) === 0);
+
+  // Its second trip: no route section, no visitor, the body again, and
+  // one row set (no rows) for its one query.
+  const handleArgs = Buffer.alloc(operation_context_size + 2 + 16 + 2 + 2 + 2 +
+    bodyBytes.length + 1 + 2 + 2 + 4 + 1 + 4);
+  args.copy(handleArgs, 0, 0, operation_context_size);
+  pos = operation_context_size;
+  pos = handleArgs.writeUInt16BE(OperationValues.note_failed, pos);
+  handleArgs[pos] = 0x07; pos += 16;
+  pos += 2 + 2; // no route, no parameters
+  pos = handleArgs.writeUInt16BE(bodyBytes.length, pos);
+  handleArgs.set(bodyBytes, pos); pos += bodyBytes.length;
+  handleArgs[pos] = 1; pos += 1; // one row set:
+  pos = handleArgs.writeUInt16BE(1, pos); // one column,
+  pos = handleArgs.writeUInt16BE(5, pos);
+  pos += handleArgs.write("state", pos);
+  handleArgs.writeUInt32BE(0, pos); // no rows
+  const handleFrame = new Uint8Array(11 + 13 + handleArgs.length);
+  const handled = replayAnswer(answer, handleFrame.subarray(0,
+    buildCallFrame(handleFrame, 12n, "handle_render", handleArgs)));
+  check("then its handle runs, given the failure body, and nothing renders",
+    handled[9] === ResultFlag.success && decoder.decode(handled).includes("no_answer") &&
+    decoder.decode(handled).endsWith("\u0000"), decoder.decode(handled.subarray(10)));
+}
+
 // --- The READY replay begins with.
 {
   const hello = replayHello(OperationValues, 0xd16en, 0xabcn);
   const dv = new DataView(hello.buffer);
-  check("READY: its tag, version, registry, fingerprint and build digest", hello.length === 47 &&
-    hello[0] === 0x20 &&
+  check("READY: its tag, version, registry, fingerprint, build digest and role",
+    hello.length === 48 && hello[0] === 0x20 &&
     dv.getUint16(1, false) === protocol_version &&
     dv.getUint32(3, false) === registryChecksum(OperationValues) &&
     dv.getBigUint64(15, false) === 0n && dv.getBigUint64(23, false) === 0xabcn &&
-    dv.getBigUint64(31, false) === 0n && dv.getBigUint64(39, false) === 0xd16en);
+    dv.getBigUint64(31, false) === 0n && dv.getBigUint64(39, false) === 0xd16en &&
+    hello[47] === ProcessRole.requests);
 }
 
 // --- The bin, as the server starts it: pipes in and out, in a project of its own.
@@ -226,7 +295,7 @@ export const phases = table({
     check("the READY states the fingerprint of the code it loaded",
       (frames[0].readBigUInt64BE(15) << 64n | frames[0].readBigUInt64BE(23)) === fingerprint);
     check("the READY states the build its generated table is of",
-      frames[0].length === 47 &&
+      frames[0].length === 48 &&
       (frames[0].readBigUInt64BE(31) << 64n | frames[0].readBigUInt64BE(39)) === 0x5eedn);
     check("the first answer is the echo's page", frames[1][9] === ResultFlag.success &&
       frames[1].includes("<p>plum</p>"));

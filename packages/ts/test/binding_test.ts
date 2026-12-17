@@ -9,12 +9,16 @@
 //
 // Run: npx tsx packages/ts/test/binding_test.ts
 
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runCodegen } from "../src/codegen.ts";
-import { generatedLoad, registryCheck, registryFrom, sidecarDispatch } from "../src/dispatch.ts";
+import {
+  generatedLoad, registryCheck, registryFrom, sidecarDispatch, submittedOf,
+} from "../src/dispatch.ts";
 import { replayAnswer } from "../src/replay.ts";
 import { buildCallFrame, operation_context_size, ResultFlag } from "../src/protocol_generated.ts";
 
@@ -30,6 +34,8 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+/** This package, which a project imports as "tigerweb-node". */
+const sdkRoot = fileURLToPath(new URL("..", import.meta.url));
 
 /** A project in a directory of its own: `files` by their path in it,
  *  and a package.json that makes its files modules, as a project's
@@ -123,8 +129,8 @@ async function thrown(fn: () => unknown): Promise<string> {
  *  [route_len:2][params_len:2][body_len:2][body][row_set_count:1]
  *  [row_sets]. */
 function handleRenderFrame(
-  requestId: bigint, operationValue: number, body: string, who: "request" | "cron" = "request",
-  rowSets: Buffer[] = [],
+  requestId: bigint, operationValue: number, body: string,
+  who: "request" | "cron" | "submitted" = "request", rowSets: Buffer[] = [],
 ): Uint8Array {
   const bodyBytes = encoder.encode(body);
   const rows = Buffer.concat(rowSets);
@@ -157,8 +163,9 @@ function rowSetInteger(name: string, value: number): Buffer {
 }
 
 /** The operation's context at the start of a CALL's args: its time, a
- *  visitor when it is a request's (a cron's run and a completion have
- *  none), and its seed. Returns where the args after it begin. */
+ *  visitor when it is a request's (a cron's run and a submitted
+ *  operation have none), and its seed. Returns where the args after it
+ *  begin. */
 function contextWrite(args: Buffer, visitor: boolean): number {
   args.writeBigUInt64BE(1_765_000_000_123n, 0);
   if (visitor) args[8] = 0xab;
@@ -182,20 +189,42 @@ function routePrefetchFrame(requestId: bigint, path: string, body: string): Uint
   return frame.subarray(0, buildCallFrame(frame, requestId, "route_prefetch", args));
 }
 
-/** A worker_completion CALL frame, the worker returned `body`: the
- *  context (no visitor), then [operation:2][id:16][outcome:1]
- *  [body_len:2][body]. */
-function completionFrame(requestId: bigint, operationValue: number, body: string): Uint8Array {
+/** A submitted_prefetch CALL frame: the context (no visitor), then
+ *  [operation:2][id:16][body_len:2][body]. */
+function submittedPrefetchFrame(
+  requestId: bigint, operationValue: number, body: string,
+): Uint8Array {
   const bodyBytes = encoder.encode(body);
-  const args = Buffer.alloc(operation_context_size + 2 + 16 + 1 + 2 + bodyBytes.length);
+  const args = Buffer.alloc(operation_context_size + 2 + 16 + 2 + bodyBytes.length);
   let pos = contextWrite(args, false);
   pos = args.writeUInt16BE(operationValue, pos);
-  pos += 16; // the id: zero
-  args[pos] = 0; pos += 1; // returned
+  args[pos] = 0x07; pos += 16; // the id
   pos = args.writeUInt16BE(bodyBytes.length, pos);
   args.set(bodyBytes, pos);
-  const frame = new Uint8Array(11 + 17 + args.length);
-  return frame.subarray(0, buildCallFrame(frame, requestId, "worker_completion", args));
+  const frame = new Uint8Array(11 + 18 + args.length);
+  return frame.subarray(0, buildCallFrame(frame, requestId, "submitted_prefetch", args));
+}
+
+/** A worker's annotation, with what the scanner writes of it: its
+ *  timeout, its failure operation and the operations its body names. */
+function workerAnnotation(
+  operation: string, file: string, fn: string | null, failed: string,
+  operations: string[] = [], extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return annotation("worker", operation, file, fn,
+    { timeout_ms: 30000, failed, operations, ...extra });
+}
+
+/** The prefetch and handle of an operation a worker submits, in `file`,
+ *  named after `prefix`; its prefetch makes the queries `keys` names. */
+function submitted(
+  operation: string, file: string, prefix: string, keys: string[] = [],
+): Array<Record<string, unknown>> {
+  const declared = keys.map((key) => ({ key, mode: "query" }));
+  return [
+    annotation("prefetch", operation, file, `${prefix}Reads`, { keys: declared }),
+    annotation("execute", operation, file, `${prefix}Save`),
+  ];
 }
 
 /** What a handle answer says: its flag, status, write count, and the
@@ -485,38 +514,123 @@ export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
     `${result.status} ${result.writeCount} ${result.text}`);
 }
 
-// --- A worker under another name, and the handle that completes it.
+// --- A worker under another name, and the operations it submits.
 {
   console.log("a worker that is not named after its operation:");
   const file = "src/send_note.ts";
   const project = projectMake({
     ...manifestFiles([
-      annotation("worker", "send_note", file, "deliver", { timeout_ms: 30000 }),
-      annotation("execute", "send_note", file, "complete"),
+      workerAnnotation("send_note", file, "deliver", "note_failed", ["note_sent"],
+        { timeout_ms: 45000 }),
+      ...submitted("note_sent", file, "sent", ["note"]),
+      ...submitted("note_failed", file, "failed"),
     ]),
     [file]: `
-// [worker] .send_note
-export async function deliver(id) { return { sent: true }; }
+import { operation } from "tigerweb-node";
 
-// [handle] .send_note
-export function complete(ctx, db) {
-  db.execute("UPDATE notes SET sent = ?2 WHERE id = ?1", ctx.id, ctx.body.sent ? 1 : 0);
+// [worker] .send_note
+// timeout 45s
+// failed .note_failed
+export async function deliver(ctx, db) { operation.note_sent(ctx.id, { at: 1 }); }
+
+// [prefetch] .note_sent
+export function sentReads(msg, db) {
+  return { note: db.query("SELECT id FROM notes WHERE id = ?1 AND at = ?2", msg.id, msg.body.at) };
+}
+
+// [handle] .note_sent
+export function sentSave(ctx, db) {
+  db.execute("UPDATE notes SET sent = 1 WHERE id = ?1", ctx.id);
+  return "ok";
+}
+
+// [prefetch] .note_failed
+export function failedReads(msg, db) { return {}; }
+
+// [handle] .note_failed
+export function failedSave(ctx, db) {
+  db.execute("UPDATE notes SET failed = ?2 WHERE id = ?1", ctx.id, ctx.body.ended);
   return "ok";
 }
 `,
   });
+  // The project imports the SDK by its name, as a project does.
+  mkdirSync(join(project, "node_modules"));
+  symlinkSync(sdkRoot, join(project, "node_modules/tigerweb-node"), "dir");
   const generated = await generate(project);
   const fixture = await projectImport(project, file);
   const answer = sidecarDispatch(registryFrom(generated), report);
-  const result = answerRead(replayAnswer(answer, completionFrame(9n, 1, "{\"sent\":true}")));
+  const prefetched = replayAnswer(answer, submittedPrefetchFrame(9n, 2, "{\"at\":1}"));
+  const declared = decoder.decode(prefetched);
+  const handled = answerRead(replayAnswer(answer, handleRenderFrame(10n, 2, "{\"at\":1}",
+    "submitted", [rowSetInteger("id", 7)])));
+  const failure = answerRead(replayAnswer(answer, handleRenderFrame(11n, 3,
+    "{\"worker\":\"send_note\",\"ended\":\"threw\",\"data\":{}}", "submitted")));
   rmSync(project, { recursive: true });
-  check("the worker is the function under [worker]",
-    generated.workerFunctions.send_note.fn === fixture.deliver);
-  check("its completion is the function under [handle]",
-    generated.phases.send_note.handle === fixture.complete &&
-    Object.keys(generated.phases.send_note).join() === "handle");
-  check("the completion writes", result.flag === ResultFlag.success && result.writeCount === 1,
-    `${result.flag} ${result.writeCount} ${result.text}`);
+  check("the worker is the function under [worker], and has no phases",
+    generated.workerFunctions.send_note.fn === fixture.deliver &&
+    Object.keys(generated.phases.send_note).length === 0);
+  const worker = generated.workerFunctions.send_note;
+  check("its timeout, failure operation and operations, as the manifest has them",
+    worker.timeout_ms === 45000 && worker.failed === "note_failed" &&
+    JSON.stringify(worker.operations) === "[\"note_sent\"]", JSON.stringify(worker));
+  check("an operation it names is a prefetch and a handle, the functions under them",
+    generated.phases.note_sent.prefetch === fixture.sentReads &&
+    generated.phases.note_sent.handle === fixture.sentSave &&
+    Object.keys(generated.phases.note_sent).join() === "prefetch,handle");
+  check("its failure operation too",
+    Object.keys(generated.phases.note_failed).join() === "prefetch,handle");
+  check("the submitted prefetch declares its query, from the id and data",
+    prefetched[9] === ResultFlag.success && declared.includes("AND at = ?2"), declared);
+  check("the submitted handle writes, and renders nothing",
+    handled.flag === ResultFlag.success && handled.writeCount === 1 && handled.text.endsWith("\0"),
+    `${handled.flag} ${handled.writeCount} ${handled.text}`);
+  check("the failure operation's handle is given the failure body",
+    failure.flag === ResultFlag.success && failure.writeCount === 1 &&
+    failure.text.includes("threw"), `${failure.flag} ${failure.text}`);
+}
+
+// --- An operation a worker names that has a route is a request: it is
+// asked for by a browser, and submitted by the worker.
+{
+  console.log("a worker's target that has a route:");
+  const file = "src/refund.ts";
+  const project = projectMake({
+    ...manifestFiles([
+      ...unrouted("refund", file, "refund"),
+      annotation("execute", "refund", file, "save"),
+      annotation("render", "refund", file, "page"),
+      workerAnnotation("check_refund", file, "check", "refund_failed", ["refund"]),
+      ...submitted("refund_failed", file, "failed"),
+    ]),
+    [file]: unroutedSource("refund", "refund") + `
+// [handle] .refund
+export function save(ctx, db) {
+  db.execute("UPDATE r SET done = 1 WHERE id = ?1", ctx.id);
+  return "ok";
+}
+// [render] .refund
+export function page(ctx) { return "<p>refund</p>"; }
+// [worker] .check_refund
+export async function check(ctx, db) {}
+// [prefetch] .refund_failed
+export function failedReads(msg, db) { return {}; }
+// [handle] .refund_failed
+export function failedSave(ctx, db) { return "ok"; }
+`,
+  });
+  const generated = await generate(project);
+  rmSync(project, { recursive: true });
+  const answer = sidecarDispatch(registryFrom(generated), report);
+  const asked = answerRead(replayAnswer(answer, handleRenderFrame(12n, 1, "")));
+  const submittedRun = answerRead(replayAnswer(answer,
+    handleRenderFrame(13n, 1, "", "submitted")));
+  check("it has the four phases of a request",
+    Object.keys(generated.phases.refund).join() === "route,prefetch,handle,render");
+  check("asked for by a browser, it renders", asked.flag === ResultFlag.success &&
+    asked.text.endsWith("<p>refund</p>"), asked.text);
+  check("submitted, it writes and renders nothing", submittedRun.flag === ResultFlag.success &&
+    submittedRun.writeCount === 1 && !submittedRun.text.includes("<p>"), submittedRun.text);
 }
 
 // --- A cron's prefetch and handle, bound by their annotations.
@@ -589,9 +703,10 @@ export function page(ctx) { return "<p>here</p>"; }
   check("`constructor`, an operation with no handlers: not Object's, and refused",
     generated.phases.constructor === undefined && named.flag === ResultFlag.failure &&
       named.text === "operation constructor has no handlers in this sidecar", named.text);
-  const completion = answerRead(replayAnswer(answer, completionFrame(13n, 2, "{}")));
-  check("a completion of it fails the same", completion.flag === ResultFlag.failure &&
-    completion.text === "operation native_op has no handlers in this sidecar", completion.text);
+  const submittedRun = answerRead(replayAnswer(answer, submittedPrefetchFrame(13n, 2, "{}")));
+  check("a submitted_prefetch of it fails: no worker names it",
+    submittedRun.flag === ResultFlag.failure &&
+    submittedRun.text === "submitted_prefetch: no worker names native_op", submittedRun.text);
   check("the operation it has still answers", answerRead(
     replayAnswer(answer, handleRenderFrame(14n, 1, ""))).text.endsWith("<p>here</p>"));
 }
@@ -629,7 +744,7 @@ export function page(ctx) { return "<p>here</p>"; }
       [annotation("paint", "x", file, "page")],
       "manifest: [paint] .x in src/x.ts: `paint` is not a phase"],
     ["a worker with no function",
-      [annotation("worker", "x", file, null)],
+      [workerAnnotation("x", file, null, "y")],
       "manifest: [worker] .x in src/x.ts has no function, and a worker is one"],
     ["a cron with a function",
       [annotation("cron", "x", file, "sweep", { every_ms: 1000 })],
@@ -650,12 +765,22 @@ export function page(ctx) { return "<p>here</p>"; }
       [annotation("execute", "x", file, "save"), annotation("render", "x", file, "page")],
       "manifest.json: x: its phases are handle, render, and a request has exactly route, " +
         "prefetch, handle, render"],
-    ["a worker with a render", [annotation("worker", "x", file, "run"),
-      annotation("execute", "x", file, "done"), annotation("render", "x", file, "page")],
-      "manifest.json: x: its phases are handle, render, and a worker has exactly handle"],
-    ["a worker's skipped handle",
-      [annotation("worker", "x", file, "run"), annotation("execute", "x", file, null)],
-      "manifest.json: x: its handle is skipped, and only a request's handle may be"],
+    ["a worker with a handle", [workerAnnotation("x", file, "run", "y"),
+      annotation("execute", "x", file, "done"), ...submitted("y", file, "y")],
+      "manifest.json: x: its phases are handle, and a worker has exactly none"],
+    ["a worker with a render", [workerAnnotation("x", file, "run", "y"),
+      annotation("render", "x", file, "page"), ...submitted("y", file, "y")],
+      "manifest.json: x: its phases are render, and a worker has exactly none"],
+    ["a submitted operation with a render", [workerAnnotation("x", file, "run", "y"),
+      ...submitted("y", file, "y"), annotation("render", "y", file, "page")],
+      "manifest.json: y: its phases are prefetch, handle, render, and a submitted has " +
+        "exactly prefetch, handle"],
+    ["a submitted operation with no prefetch", [workerAnnotation("x", file, "run", "y"),
+      annotation("execute", "y", file, "ySave")],
+      "manifest.json: y: its phases are handle, and a submitted has exactly prefetch, handle"],
+    ["a submitted operation's skipped handle", [workerAnnotation("x", file, "run", "y"),
+      annotation("prefetch", "y", file, "yReads"), annotation("execute", "y", file, null)],
+      "manifest.json: y: its handle is skipped, and only a request's handle may be"],
     ["a cron's skipped handle", [annotation("cron", "x", file, null, { every_ms: 1000 }),
       annotation("prefetch", "x", file, "gather"), annotation("execute", "x", file, null)],
       "manifest.json: x: its handle is skipped, and only a request's handle may be"],
@@ -669,6 +794,25 @@ export function page(ctx) { return "<p>here</p>"; }
     const written = existsSync(join(project, "tigerweb/handlers.generated.ts"));
     rmSync(project, { recursive: true });
     check(name, error.startsWith(message) && !written, `${error} (written: ${written})`);
+  }
+
+  // A worker the manifest gives without its timeout or its failure
+  // operation: the scanner refuses both, and the codegen names what is
+  // missing. (Its words are the codegen's; the worker and the word are
+  // what is checked.)
+  const workerMissing: Array<[string, Record<string, unknown>, string]> = [
+    ["a worker with no timeout", { timeout_ms: undefined }, "timeout"],
+    ["a worker with no failure operation", { failed: undefined }, "failed"],
+  ];
+  for (const [name, missing, word] of workerMissing) {
+    const project = projectMake(manifestFiles([
+      { ...workerAnnotation("x", file, "run", "y"), ...missing }, ...submitted("y", file, "y"),
+    ]));
+    const error = await thrown(() => codegen(project));
+    const written = existsSync(join(project, "tigerweb/handlers.generated.ts"));
+    rmSync(project, { recursive: true });
+    check(name, error.startsWith("manifest: [worker] .x in src/x.ts") && error.includes(word) &&
+      !written, `${error} (written: ${written})`);
   }
 
   // The build's digest, which the codegen copies and never computes: a
@@ -700,12 +844,11 @@ export function page(ctx) { return "<p>here</p>"; }
 }
 
 // --- Strings the manifest gives are the generated module's values, as
-// they are: a quote or a backslash in a pattern or a worker's returns.
+// they are: a quote or a backslash in a pattern.
 {
   console.log("strings with quotes and backslashes:");
   const file = "src/odd.ts";
   const pattern = "/it's/a\\b\"c";
-  const returns = "it's \\ \"done\"";
   const project = projectMake({
     ...manifestFiles([
       annotation("translate", "odd", file, "accept",
@@ -713,16 +856,12 @@ export function page(ctx) { return "<p>here</p>"; }
       annotation("prefetch", "odd", file, "reads", { keys: [] }),
       annotation("execute", "odd", file, "save"),
       annotation("render", "odd", file, "page"),
-      annotation("worker", "odd_work", file, "work", { returns }),
-      annotation("execute", "odd_work", file, "done"),
     ]),
     [file]: `
 export function accept(req) { return null; }
 export function reads(msg, db) { return {}; }
 export function save(ctx, db) { return "ok"; }
 export function page(ctx) { return ""; }
-export async function work(ctx, db) { return {}; }
-export function done(ctx, db) { return "ok"; }
 `,
   });
   const generated = await generate(project);
@@ -730,9 +869,6 @@ export function done(ctx, db) { return "ok"; }
   const route = generated.routeTable[0];
   check("the route's pattern and query parameter, as the manifest has them",
     route.pattern === pattern && route.query_params[0] === "q'\\", JSON.stringify(route));
-  check("the worker's returns, as the manifest has it",
-    generated.workerFunctions.odd_work.returns === returns,
-    JSON.stringify(generated.workerFunctions.odd_work.returns));
 }
 
 // --- What the sidecar refuses at load.
@@ -745,14 +881,30 @@ export function done(ctx, db) { return "ok"; }
   const handle = () => "ok";
   const render = () => "";
   const request = { route, prefetch, handle, render };
-  const worker = { fn: async () => ({}), returns: "" };
+  // A worker, and the operation it fails with: a prefetch and a handle.
+  const worker = { fn: async () => {}, timeout_ms: 1000, failed: "f", operations: [] };
+  const failure = { prefetch, handle };
   const base = {
     routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
-    OperationValues: table({ root: 0, x: 1 }), workerFunctions: table({}), crons: table({}),
-    buildDigest: 1n,
+    OperationValues: table({ root: 0, x: 1, f: 2, c: 3 }), workerFunctions: table({}),
+    crons: table({}), buildDigest: 1n,
   };
-  const load = (over: Record<string, unknown>) => () =>
-    sidecarDispatch({ ...base, phases: table({ x: request }), ...over } as any, report);
+  /** The registry of `over`, its submitted operations those its workers
+   *  name unless `over` says otherwise. */
+  const load = (over: Record<string, unknown>) => () => {
+    const registry: any = { ...base, phases: table({ x: request }), ...over };
+    const workers = operationTable(registry.workerFunctions) ? registry.workerFunctions : {};
+    registry.submitted ??= submittedOf(workers);
+    return sidecarDispatch(registry, report);
+  };
+  const operationTable = (value: unknown) =>
+    value !== null && typeof value === "object" && Object.getPrototypeOf(value) === null;
+  /** A worker `x` and its failure operation `f`, with `entry` over the
+   *  worker's entry and `phases` over the phases. */
+  const workerOf = (entry: Record<string, unknown>, phases: Record<string, unknown> = {}) => ({
+    phases: table({ x: {}, f: failure, ...phases }),
+    workerFunctions: table({ x: { ...worker, ...entry } }),
+  });
   const refusals: Array<[string, Record<string, unknown>, string]> = [
     ["a key that is not a phase", { phases: table({ x: { ...request, paint: render } }) },
       "x: its phases are route, prefetch, handle, render, paint, and a request has exactly " +
@@ -764,22 +916,52 @@ export function done(ctx, db) { return "ok"; }
       "x: its handle is not a function"],
     ["an entry that is not a table of functions", { phases: table({ x: null }) },
       "x: its phases are not a table of functions"],
-    ["a worker that is not a function", {
-      phases: table({ x: { handle } }), workerFunctions: table({ x: { fn: "deliver", returns: "" } }),
-    }, "x: its worker is not a function"],
-    ["a worker's skipped handle", {
-      phases: table({ x: { handle: null } }), workerFunctions: table({ x: worker }),
-    }, "x: its handle is skipped, and only a request's handle may be"],
+    ["a worker that is not a function", workerOf({ fn: "deliver" }),
+      "x: its worker is not a function"],
+    ["a worker with a handle", workerOf({}, { x: { handle } }),
+      "x: its phases are handle, and a worker has exactly none"],
+    ["a worker's timeout that is not one", workerOf({ timeout_ms: 0 }),
+      "x: its worker's timeout is not a positive whole number of milliseconds"],
+    ["a worker with no timeout", workerOf({ timeout_ms: undefined }),
+      "x: its worker's timeout is not a positive whole number of milliseconds"],
+    ["a failure operation with no handlers", workerOf({ failed: "gone" }),
+      "x: its failure operation, \"gone\", is not an operation with handlers"],
+    ["no failure operation", workerOf({ failed: undefined }),
+      "x: its failure operation, undefined, is not an operation with handlers"],
+    ["a failure operation that is root", workerOf({ failed: "root" }),
+      "x: its failure operation, \"root\", is not an operation with handlers"],
+    ["a failure operation that is a worker", workerOf({ failed: "x" }),
+      "x: its failure operation, .x, is a worker"],
+    ["a failure operation that is a cron", {
+      ...workerOf({ failed: "c" }, { c: { prefetch, handle } }), crons: table({ c: 1000 }),
+    }, "x: its failure operation, .c, is a cron"],
+    ["operations that are not a list", workerOf({ operations: "f" }),
+      "x: its worker's operations are not a list"],
+    ["an operation it names with no handlers", workerOf({ operations: ["gone"] }),
+      "x: an operation its body names, \"gone\", is not an operation with handlers"],
+    ["an operation it names that is a cron", {
+      ...workerOf({ operations: ["c"] }, { c: { prefetch, handle } }), crons: table({ c: 1000 }),
+    }, "x: an operation its body names, .c, is a cron"],
+    ["a worker whose body names a failure operation", workerOf({ operations: ["f"] }),
+      "x: its body names .f, a worker's failure operation: to fail, throw"],
+    ["a submitted operation with a render", workerOf({}, { f: { ...failure, render } }),
+      "f: its phases are prefetch, handle, render, and a submitted has exactly prefetch, handle"],
+    ["a submitted operation with a route", workerOf({}, { f: { ...failure, route } }),
+      "f: its phases are prefetch, handle, route, and a request has exactly route, prefetch, " +
+        "handle, render"],
+    ["a submitted operation's skipped handle", workerOf({}, { f: { prefetch, handle: null } }),
+      "f: its handle is skipped, and only a request's handle may be"],
+    ["submitted operations that are not the workers'", { ...workerOf({}), submitted: new Set() },
+      "the submitted operations are not the ones the workers name: build the registry with " +
+        "`registryFrom`"],
     ["a cron's skipped handle", {
       phases: table({ x: { prefetch, handle: null } }), crons: table({ x: 1000 }),
     }, "x: its handle is skipped, and only a request's handle may be"],
     ["a worker with no phases", { workerFunctions: table({ y: worker }) },
       "y: its worker has no phases"],
     ["a cron with no phases", { crons: table({ y: 1000 }) }, "y: its cron has no phases"],
-    ["a cron and a worker", {
-      phases: table({ x: { handle } }), workerFunctions: table({ x: worker }),
-      crons: table({ x: 1000 }),
-    }, "x: it is a cron and a worker"],
+    ["a cron and a worker", { ...workerOf({}), crons: table({ x: 1000 }) },
+      "x: it is a cron and a worker"],
     ["a cron's interval that is not one", {
       phases: table({ x: { prefetch, handle } }), crons: table({ x: 0 }),
     }, "x: its cron's interval is not a positive whole number"],
@@ -792,9 +974,17 @@ export function done(ctx, db) { return "ok"; }
       { routeTable: [{ method: "get", pattern: "/y", operation: "y", query_params: [] }] },
       "y: a route names it, and it has no handlers"],
     ["prefetch keys of an operation with no prefetch", {
-      phases: table({ x: { handle } }), workerFunctions: table({ x: worker }),
-      prefetchKeyMap: table({ x: [] }),
+      ...workerOf({}), prefetchKeyMap: table({ x: [] }),
     }, "x: prefetch keys are declared for it, and it has no prefetch"],
+    ["a route of a worker", {
+      ...workerOf({}),
+      routeTable: [{ method: "get", pattern: "/x", operation: "x", query_params: [] }],
+    }, "x: a route names it, and a worker is one function, run in a worker process, never for " +
+      "a request"],
+    ["a route of a submitted operation", {
+      ...workerOf({}),
+      routeTable: [{ method: "get", pattern: "/f", operation: "f", query_params: [] }],
+    }, "f: a route names it, and it has no [route]"],
     ["a phases table with a prototype", { phases: { x: request } },
       "the phases table is not as tiger-web build writes it. Run `tiger-web build`"],
     ["no workerFunctions table", { workerFunctions: undefined },
@@ -806,11 +996,16 @@ export function done(ctx, db) { return "ok"; }
     const error = await thrown(load(over));
     check(name, error === message, error);
   }
+  const workers = table({ w: { ...worker, operations: ["x", "s"] } });
   check("registryCheck alone, on a table that is right", await thrown(() => registryCheck({
-    ...base, OperationValues: table({ x: 1, w: 2, c: 3 }),
-    phases: table({ x: { ...request, handle: null }, w: { handle }, c: { prefetch, handle } }),
-    workerFunctions: table({ w: worker }), crons: table({ c: 1000 }),
+    ...base, OperationValues: table({ x: 1, w: 2, c: 3, f: 4, s: 5 }),
+    phases: table({
+      x: { ...request, handle: null }, w: {}, c: { prefetch, handle }, f: failure, s: failure,
+    }),
+    workerFunctions: workers, submitted: submittedOf(workers), crons: table({ c: 1000 }),
   } as any)) === "");
+  check("the operations workers submit: each one's failure operation and those it names",
+    [...submittedOf(workers)].sort().join() === "f,s,x");
   check("a generated module with no phases table",
     await thrown(() => registryFrom({ modules: {}, routeTable: [] })) ===
       "tigerweb/handlers.generated.ts has no `phases` table: it was generated by an older " +

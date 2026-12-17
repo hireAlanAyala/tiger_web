@@ -167,7 +167,7 @@ function sessionObjectRead(session: object): SessionAnswer | null {
 /// of `{ status, session }`: absent, `"signOut"`, `{ signIn: id }`,
 /// `{ signIn: id, revoke: true }` or `{ revoke: id }`, with `id` the 32
 /// hex characters of a user id that is not zero. `browser` is false for
-/// a worker's completion and a cron's run, which have none: a change of
+/// an operation a worker submits and a cron's run, which have none: a change of
 /// a browser's session from them is refused, a plain revoke is not.
 /// Throws, failing the request, for anything else, as the server would
 /// refuse the answer whole. `sessionAction`, the name before sessions,
@@ -195,7 +195,7 @@ export function sessionRead(
   }
   if (!browser && read.kind !== "revoke") {
     throw new Error(
-      `[handle] .${operation}: a worker's completion or a cron has no browser, ` +
+      `[handle] .${operation}: an operation a worker submits or a cron has no browser, ` +
       `and cannot sign in or out; it can revoke a user: { revoke: id }`);
   }
   return read;
@@ -313,6 +313,27 @@ export function routeAnswerEncode(
   dv.setUint16(pos, bodyJson.length, false); pos += 2;
   buf.set(bodyJson, pos); pos += bodyJson.length;
   assert(pos === declarationsAt, "the route result's fixed part and body");
+  return declarationsEncode(buf, dv, pos, operation, queries, keys);
+}
+
+/// Write a prefetch's declarations in `buf` at `start`:
+///   [query_count:1][queries: [mode:1][sql_len:2 BE][sql][param_count:1][params...]]
+///   [key_count:1][keys: [key_len:1][key][mode:1]...]
+/// and return where they end: the end of a route result, and the whole
+/// of a submitted_prefetch's answer. Throws, failing the CALL, when a
+/// name is longer than its length can say or the declarations are more
+/// than `declarations_max` bytes (see `routeAnswerEncode`).
+export function declarationsEncode(
+  buf: Uint8Array, dv: DataView, start: number, operation: string,
+  queries: CapturedQuery[], keys: string[],
+): number {
+  assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
+  assert(dv.buffer === buf.buffer, "dv is a view of buf");
+  assert(dv.byteOffset === buf.byteOffset, "dv is a view of buf");
+  assert(queries.length === keys.length, "every query is returned under a name");
+  assert(queries.length <= queries_max, "the queries of a prefetch are counted where declared");
+  assert(start + declarations_max <= buf.length, "declarations fit after the start");
+  let pos = start;
   try {
     dv.setUint8(pos, queries.length); pos += 1;
     for (const query of queries) {
@@ -336,9 +357,9 @@ export function routeAnswerEncode(
     // Past the end of the buffer: more than the limit, by far.
     throw new Error(
       `[prefetch] .${operation}: its declarations (queries and names) are more than ` +
-      `${buf.length - declarationsAt} bytes; the most is ${declarations_max}`);
+      `${buf.length - start} bytes; the most is ${declarations_max}`);
   }
-  const declarationsLength = pos - declarationsAt;
+  const declarationsLength = pos - start;
   if (declarationsLength > declarations_max) {
     throw new Error(
       `[prefetch] .${operation}: its declarations (queries and names) are ` +
@@ -370,7 +391,8 @@ function statementEncode(
 /// given to each phase as `now`. `visitor` and `user`: who is asking,
 /// as 32 lowercase hex characters, the way ids are given; zero is
 /// null. A request always has a visitor, and has a user when someone
-/// is signed in; a worker's completion and a cron's run have neither.
+/// is signed in; an operation a worker submits and a cron's run have
+/// neither.
 /// `seed`: the operation's randomness, 32 bytes, from which `random`
 /// draws (random.ts); a view of the args, to be copied before they are
 /// reused.

@@ -3,9 +3,15 @@
 //
 // Usage: tigerweb-sidecar <shm-name> <socket-path>
 // Called by the .tigerweb start hook: start = npx tigerweb-sidecar $SHM $SOCK
+//
+// What the process is, the server says in the environment, beside SHM
+// and SOCK, so the start line is the same for both: ROLE=requests (or
+// unset) runs the request sidecar, ROLE=worker the worker host
+// (worker_host.ts), which runs one worker's run at a time.
 
 import { resolve } from "path";
 import { createSidecar } from "../sidecar.ts";
+import { createWorkerHost } from "../worker_host.ts";
 import { generatedLoad } from "../dispatch.ts";
 import { ambientInstall } from "../ambient.ts";
 import { handlersFingerprint } from "../fingerprint.ts";
@@ -15,6 +21,12 @@ const sockPath = process.argv[3];
 
 if (!shmName) {
   console.error("Usage: tigerweb-sidecar <shm-name> <socket-path>");
+  process.exit(1);
+}
+
+const role = process.env.ROLE ?? "requests";
+if (role !== "requests" && role !== "worker") {
+  console.error(`error: ROLE is ${JSON.stringify(role)}; it is "requests" or "worker"`);
   process.exit(1);
 }
 
@@ -37,7 +49,8 @@ try {
   // What is wrong with the generated module, if anything, is said by
   // `generatedLoad` in the line it throws.
   const registry = await generatedLoad(genPath);
-  createSidecar(shmName, sockPath, registry, fingerprint);
+  if (role === "worker") createWorkerHost(shmName, sockPath, registry, fingerprint);
+  else createSidecar(shmName, sockPath, registry, fingerprint);
 } catch (e: any) {
   const message = String(e?.message ?? e);
   console.error(message.startsWith("error: ") ? message : `error: failed to load handlers: ${message}`);

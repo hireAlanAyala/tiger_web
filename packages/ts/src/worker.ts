@@ -20,6 +20,8 @@
 // in. There is no list a second handle could add to, and a call made
 // anywhere else (in a worker, a render, a route, at import, or in a
 // callback that outlives its handle) has no open scope and throws.
+// `operation` (operation.ts), a worker's own call, is built the same
+// way.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
@@ -77,11 +79,13 @@ export function runHandle<C, D, R>(
 }
 
 const encoder = new TextEncoder();
-const idPattern = /^[0-9a-fA-F]{32}$/;
+/** An id as a handler writes one: 32 hex characters. */
+export const idPattern = /^[0-9a-fA-F]{32}$/;
 const idSize = 16;
 
-/** An id as the wire carries it: 16 bytes, little-endian. */
-function idBytes(id: string): Uint8Array {
+/** An id as the wire carries it: 16 bytes, little-endian. For a string
+ *  `idPattern` accepts. Shared with `operation` (operation.ts). */
+export function idBytes(id: string): Uint8Array {
   const bytes = new Uint8Array(idSize);
   for (let i = 0; i < idSize; i++) {
     bytes[i] = parseInt(id.substring((idSize - 1 - i) * 2, (idSize - i) * 2), 16);

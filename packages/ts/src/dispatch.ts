@@ -7,7 +7,9 @@
 // Neither has a second way to run a handler: what replay runs is what
 // the server's requests ran. It holds no transport, no database and no
 // worker: a handle's writes and dispatches are data in the answer, and
-// nothing here applies or runs them.
+// nothing here applies or runs them. A worker runs in a process of its
+// own (worker_host.ts); the operation it names comes back here as a
+// submitted_prefetch CALL, then a handle_render with no visitor.
 //
 // 1-RT: the server routes and runs the prefetch's queries itself and
 // sends one handle_render CALL; handle and render run here. 2-RT: the
@@ -24,8 +26,8 @@ import {
   isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
 } from "./synchronous.ts";
 import {
-  handleAnswerEncode, operationContextRead, prefetchedRead, routeAnswerEncode, routeBodyCheck,
-  route_body_max, sessionRead, writeRecord,
+  declarationsEncode, handleAnswerEncode, operationContextRead, prefetchedRead,
+  routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, writeRecord,
   type SessionAnswer, type Write,
 } from "./answer.ts";
 import { HandlerRandom } from "./random.ts";
@@ -54,10 +56,14 @@ export interface OperationEntry {
   render?: (ctx: any, db?: any) => unknown;
 }
 
-/** A worker: its function, and what it returns. */
+/** A worker, as the generated workers table holds it: its function,
+ *  its `// timeout`, its `// failed` operation, and the operations its
+ *  body names (`operation.<name>(`), the only ones it may call. */
 export interface WorkerEntry {
-  fn: (...args: any[]) => Promise<any>;
-  returns: string;
+  fn: (ctx: any, db: any) => unknown;
+  timeout_ms: number;
+  failed: string;
+  operations: readonly string[];
 }
 
 /** Registry of the generated handlers — injected by the bin entry point.
@@ -77,6 +83,10 @@ export interface SidecarRegistry {
    *  native ones and those no handler serves any more. */
   OperationValues: Readonly<Record<string, number>>;
   workerFunctions: Readonly<Record<string, WorkerEntry>>;
+  /** The operations a worker submits: every worker's `failed` and every
+   *  operation a worker's body names (`submittedOf`). Each may be sent
+   *  as a submitted_prefetch, and a handle_render with no visitor. */
+  submitted: ReadonlySet<string>;
   /** The project's body limit, `body_max` in `.tigerweb` (codegen.ts
    *  writes it when it is set): the most bytes of JSON a `route` may
    *  return. Absent: the framework's default, `body_max_default`. */
@@ -101,10 +111,30 @@ function operationTableIs(value: unknown): boolean {
   return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === null;
 }
 
-/** An operation's kind, by the tables that name it. */
+/** The operations the workers of `workerFunctions` submit: each one's
+ *  failure operation and each operation its body names. The registry's
+ *  `submitted`, derived from the workers table and not written apart
+ *  from it, so the two cannot disagree. */
+export function submittedOf(workerFunctions: SidecarRegistry["workerFunctions"]): Set<string> {
+  const submitted = new Set<string>();
+  for (const worker of Object.values(workerFunctions)) {
+    // A worker that is not an entry is refused by `registryCheck`, after
+    // this, in its own words.
+    if (typeof worker?.failed === "string") submitted.add(worker.failed);
+    if (!Array.isArray(worker?.operations)) continue;
+    for (const operation of worker.operations) submitted.add(operation);
+  }
+  return submitted;
+}
+
+/** An operation's kind, by the tables that name it. An operation a
+ *  worker submits is a request when it has a route as well. */
 function operationKind(registry: SidecarRegistry, operation: string): OperationKind {
   if (Object.hasOwn(registry.crons, operation)) return "cron";
   if (Object.hasOwn(registry.workerFunctions, operation)) return "worker";
+  if (registry.submitted.has(operation) && !Object.hasOwn(registry.phases[operation], "route")) {
+    return "submitted";
+  }
   return "request";
 }
 
@@ -122,23 +152,10 @@ export function registryCheck(registry: SidecarRegistry): void {
     if (!operationTableIs(registry[name])) tableRefuse(name);
   }
   if (!Array.isArray(registry.routeTable)) tableRefuse("routeTable");
-  const { phases, workerFunctions, crons, OperationValues } = registry;
+  const { phases, OperationValues } = registry;
+  workersAndCronsCheck(registry);
 
-  for (const [operation, worker] of Object.entries(workerFunctions)) {
-    if (Object.hasOwn(crons, operation)) throw new Error(`${operation}: it is a cron and a worker`);
-    if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its worker has no phases`);
-    if (typeof worker?.fn !== "function") {
-      throw new Error(`${operation}: its worker is not a function`);
-    }
-  }
-  for (const [operation, every] of Object.entries(crons)) {
-    if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its cron has no phases`);
-    if (!Number.isInteger(every) || every <= 0) {
-      throw new Error(`${operation}: its cron's interval is not a positive whole number`);
-    }
-  }
-
-  const counts: Record<OperationKind, number> = { request: 0, worker: 0, cron: 0 };
+  const counts: Record<OperationKind, number> = { request: 0, worker: 0, cron: 0, submitted: 0 };
   for (const [operation, entry] of Object.entries(phases)) {
     if (entry === null || typeof entry !== "object") {
       throw new Error(`${operation}: its phases are not a table of functions`);
@@ -170,18 +187,55 @@ export function registryCheck(registry: SidecarRegistry): void {
     }
     counts[kind] += 1;
   }
+  routesCheck(registry);
+  assert(counts.request + counts.worker + counts.cron + counts.submitted ===
+    Object.keys(phases).length,
+    "every operation of the phases table is a request, a worker, a cron or submitted");
+}
 
+/** The workers and crons tables: each entry's operation has phases and
+ *  is one or the other; each worker's entry is one (`workerEntryCheck`);
+ *  the submitted operations are the ones the workers name. */
+function workersAndCronsCheck(registry: SidecarRegistry): void {
+  const { phases, workerFunctions, crons } = registry;
+  for (const [operation, worker] of Object.entries(workerFunctions)) {
+    if (Object.hasOwn(crons, operation)) throw new Error(`${operation}: it is a cron and a worker`);
+    if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its worker has no phases`);
+    workerEntryCheck(registry, operation, worker);
+  }
+  workerFailuresCheck(workerFunctions);
+  const submitted = submittedOf(workerFunctions);
+  if (!(registry.submitted instanceof Set) || registry.submitted.size !== submitted.size ||
+    ![...submitted].every((operation) => registry.submitted.has(operation))) {
+    throw new Error("the submitted operations are not the ones the workers name: build the " +
+      "registry with `registryFrom`");
+  }
+  for (const [operation, every] of Object.entries(crons)) {
+    if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its cron has no phases`);
+    if (!Number.isInteger(every) || every <= 0) {
+      throw new Error(`${operation}: its cron's interval is not a positive whole number`);
+    }
+  }
+}
+
+/** The route table and the prefetch keys: a route names a request, which
+ *  has a [route]; keys are declared only for an operation with a prefetch. */
+function routesCheck(registry: SidecarRegistry): void {
+  const { phases, workerFunctions, crons } = registry;
   for (const entry of registry.routeTable) {
     const operation = entry?.operation;
     if (typeof operation !== "string" || !Object.hasOwn(phases, operation)) {
       throw new Error(`${operation}: a route names it, and it has no handlers`);
     }
     if (Object.hasOwn(workerFunctions, operation)) {
-      throw new Error(`${operation}: a route names it, and a worker's handle runs ` +
-        "only when its worker has ended, never for a request");
+      throw new Error(`${operation}: a route names it, and a worker is one function, run in ` +
+        "a worker process, never for a request");
     }
     if (Object.hasOwn(crons, operation)) {
       throw new Error(`${operation}: a route names it, and a cron has no request`);
+    }
+    if (typeof phases[operation].route !== "function") {
+      throw new Error(`${operation}: a route names it, and it has no [route]`);
     }
   }
   for (const name of ["prefetchKeyMap", "prefetchParams"] as const) {
@@ -191,8 +245,57 @@ export function registryCheck(registry: SidecarRegistry): void {
       }
     }
   }
-  assert(counts.request + counts.worker + counts.cron === Object.keys(phases).length,
-    "every operation of the phases table is a request, a worker or a cron");
+}
+
+/** A worker's entry of the workers table: a function, a timeout, a
+ *  failure operation and the operations its body names, each one the
+ *  server can submit (`workerTargetCheck`). */
+function workerEntryCheck(registry: SidecarRegistry, operation: string, worker: WorkerEntry): void {
+  if (typeof worker?.fn !== "function") {
+    throw new Error(`${operation}: its worker is not a function`);
+  }
+  if (!Number.isInteger(worker.timeout_ms) || worker.timeout_ms <= 0) {
+    throw new Error(`${operation}: its worker's timeout is not a positive whole number of ` +
+      "milliseconds");
+  }
+  workerTargetCheck(registry, operation, worker.failed, "its failure operation");
+  if (!Array.isArray(worker.operations)) {
+    throw new Error(`${operation}: its worker's operations are not a list`);
+  }
+  for (const target of worker.operations) {
+    workerTargetCheck(registry, operation, target, "an operation its body names");
+  }
+}
+
+/** An operation a worker submits: one with handlers, not root, not a
+ *  worker and not a cron. */
+function workerTargetCheck(
+  registry: SidecarRegistry, worker: string, target: unknown, what: string,
+): void {
+  if (typeof target !== "string" || !Object.hasOwn(registry.phases, target) || target === "root") {
+    throw new Error(`${worker}: ${what}, ${JSON.stringify(target)}, is not an operation ` +
+      "with handlers");
+  }
+  if (Object.hasOwn(registry.workerFunctions, target)) {
+    throw new Error(`${worker}: ${what}, .${target}, is a worker`);
+  }
+  if (Object.hasOwn(registry.crons, target)) {
+    throw new Error(`${worker}: ${what}, .${target}, is a cron`);
+  }
+}
+
+/** No worker's body names a failure operation, its own or another's:
+ *  the server submits one only for a run that failed, with a body of
+ *  its own shape. To fail, a worker throws. */
+function workerFailuresCheck(workerFunctions: SidecarRegistry["workerFunctions"]): void {
+  const failures = new Set(Object.values(workerFunctions).map((worker) => worker.failed));
+  for (const [operation, worker] of Object.entries(workerFunctions)) {
+    for (const target of worker.operations) {
+      if (!failures.has(target)) continue;
+      throw new Error(`${operation}: its body names .${target}, a worker's failure ` +
+        "operation: to fail, throw");
+    }
+  }
 }
 
 function tableRefuse(name: string): never {
@@ -228,10 +331,15 @@ export function registryFrom(generated: any): SidecarRegistry {
     prefetchParams: generated.prefetchParams,
     OperationValues: generated.OperationValues,
     workerFunctions: generated.workerFunctions,
+    submitted: new Set<string>(),
     crons: generated.crons,
     bodyMax: generated.bodyMax,
     buildDigest: generated.buildDigest,
   };
+  // Derived from the workers table once it is known to be one.
+  if (operationTableIs(registry.workerFunctions)) {
+    registry.submitted = submittedOf(registry.workerFunctions);
+  }
   registryCheck(registry);
   return registry;
 }
@@ -274,7 +382,7 @@ export async function generatedLoad(genPath: string): Promise<SidecarRegistry> {
 export const callFunctions: Record<string, number> = {
   handle_render: 4,
   route_prefetch: 5,
-  worker_completion: 6,
+  submitted_prefetch: 6,
 };
 
 /** Answer one CALL: its function's index, its request id and its args
@@ -333,10 +441,14 @@ for (const [operation, entry] of Object.entries(phases)) {
   }
 }
 
-// A cron is a prefetch and a handle, and a worker's operation a worker
-// and a handle: the server runs neither for a request, so there is
-// nothing to route and nobody to render for (`registryCheck`).
-const crons = registry.crons;
+// A cron and an operation a worker submits are a prefetch and a handle,
+// and a worker is no phase at all: the server runs none of them for a
+// request, so there is nothing to route and nobody to render for
+// (`registryCheck`). An operation a worker submits that has a route is
+// a request too, and runs as one when a browser asks for it.
+const { submitted, workerFunctions } = registry;
+const kinds: Record<string, OperationKind> = Object.create(null);
+for (const operation of Object.keys(phases)) kinds[operation] = operationKind(registry, operation);
 
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
@@ -372,33 +484,6 @@ const _handleCtx: any = {
 };
 const _writeDb = { execute: dbExecute };
 
-// The context of a handler that completes a worker. Its own object: a
-// request's context has no `outcome`, and a completion's always has
-// one. Its `body` is a getter: only a worker that returned has one, and
-// a handler that reads it after any other outcome throws, so the
-// completion fails with nothing written, rather than writing an empty
-// value. Enumerable, so a spread or `JSON.stringify` of the context
-// reads it too.
-const _completionCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, params: _emptyParams,
-  rows: _emptyRows, prefetched: {}, outcome: "returned",
-  write: ctxWrite,
-};
-let _completionBody: unknown = {};
-Object.defineProperty(_completionCtx, "body", {
-  enumerable: true,
-  get(): unknown {
-    const outcome = _completionCtx.outcome;
-    if (outcome !== "returned") {
-      throw new Error(
-        `ctx.body of .${_completionCtx.operation} read when ctx.outcome is "${outcome}": ` +
-        `a worker has a body only when it returned (ctx.outcome === "returned")`,
-      );
-    }
-    return _completionBody;
-  },
-});
-
 const _renderCtx: any = {
   operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", body: {},
   params: _emptyParams,
@@ -417,7 +502,7 @@ for (const [name, val] of Object.entries(OperationValues)) {
 // `user` and `random` (from its seed) every phase of that operation is
 // given. The rest of the args follow it.
 // funcIndex: 4=handle_render (1-RT), 5=route_prefetch (2-RT first half),
-// 6=worker_completion (a worker's outcome, for the handler that completes it)
+// 6=submitted_prefetch (the first trip of an operation a worker submitted)
 function answerCall(funcIndex: number, requestId: bigint, args: Uint8Array): Uint8Array {
   try {
     if (funcIndex < 4 || funcIndex > 6) {
@@ -432,7 +517,7 @@ function answerCall(funcIndex: number, requestId: bigint, args: Uint8Array): Uin
     switch (funcIndex) {
       case 4: return dispatchHandleRender(requestId, context, rest);
       case 5: return dispatchRoutePrefetch(requestId, context, rest);
-      case 6: return dispatchWorkerCompletion(requestId, context, rest);
+      case 6: return dispatchSubmittedPrefetch(requestId, context, rest);
       default: throw new Error(`unreachable: function index ${funcIndex}`);
     }
   } catch (e: any) {
@@ -673,6 +758,10 @@ function dispatchHandleRender(
   if (entry === undefined) {
     return failureResult(requestId, `operation ${opName} has no handlers in this sidecar`);
   }
+  if (Object.hasOwn(workerFunctions, opName)) {
+    return failureResult(requestId,
+      `${opName} is a worker: a worker process runs it, and nothing is handled for it`);
+  }
 
   // Decode id (16 bytes LE → hex string, no dashes).
   let id = "";
@@ -684,16 +773,11 @@ function dispatchHandleRender(
   // it would have been given on 2-RT. Absent (route_len 0) when `route`
   // already ran: id and body are final.
   const routeLen = dv.getUint16(pos, false); pos += 2;
-  // A cron's run has no request: the server sends no route section.
-  const cron = Object.hasOwn(crons, opName);
-  if (cron && routeLen > 0) {
-    return failureResult(requestId, `${opName} is a cron, and the server sent it a request`);
-  }
-  // A request has a visitor; a cron's run has no browser.
-  if (cron !== (context.visitor === null)) {
-    return failureResult(
-      requestId, `${opName}: ${cron ? "a cron's run names a visitor" : "a request has no visitor"}`);
-  }
+  // A request has a visitor. A cron's run and an operation a worker
+  // submitted have no browser, and no request: no route section.
+  const browser = context.visitor !== null;
+  const refusal = browserRefusal(opName, browser, routeLen);
+  if (refusal !== null) return failureResult(requestId, `${opName}${refusal}`);
   const routeMethod = routeLen > 0 ? methodNames[args[pos]] : undefined;
   const routePath = routeLen > 0
     ? _decoder.decode(args.subarray(pos + 1, pos + routeLen)) : "";
@@ -765,73 +849,86 @@ function dispatchHandleRender(
   ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.body = body;
   ctx.visitor = context.visitor; ctx.user = context.user;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
-  // A cron's run is a handle_render with no route: there is no page.
-  return handleRender(requestId, opName, entry, ctx, !cron, startTime, t0);
+  // A cron's run and a submitted operation have no visitor: no page.
+  return handleRender(requestId, opName, entry, ctx, browser, startTime, t0);
 }
 
-/// `ctx.outcome` by the outcome byte of a worker_completion CALL:
-/// `WorkerOutcome` in src/framework/protocol.zig, the same names.
-const workerOutcomes = ["returned", "failed", "no_answer"] as const;
+/// Why a handle_render of `opName` cannot be run, said after the
+/// operation's name, or null. A cron's run and an operation a worker
+/// submitted come with no visitor and no route section; a request with
+/// a visitor. An operation a worker names that has a route is either.
+function browserRefusal(opName: string, browser: boolean, routeLen: number): string | null {
+  const kind = kinds[opName];
+  if (kind === "cron" && routeLen > 0) return " is a cron, and the server sent it a request";
+  if (kind === "cron") return browser ? ": a cron's run names a visitor" : null;
+  if (browser) {
+    return kind === "submitted"
+      ? ": a worker submits it and it has no [route], and a request names a visitor"
+      : null;
+  }
+  if (!submitted.has(opName)) return ": a request has no visitor";
+  if (routeLen > 0) return ": a worker submits it, and the server sent it a request";
+  return null;
+}
 
-/// A worker finished, failed or was given up on: run the handler that
-/// completes it. Not a request: no route, no prefetched rows, no render
-/// (`registryCheck`). The answer has the layout of a handle_render
-/// RESULT, with no page: the server refuses one.
-function dispatchWorkerCompletion(
+// --- Submitted prefetch (the first of an operation's two trips) ---
+// A worker named an operation, or failed and its failure operation is
+// run: the server submits it with the id and data, and no request. Its
+// `prefetch` declares what to read from them; the server reads it and
+// sends a handle_render with no route section and no visitor, and
+// `handle` runs. Nothing renders: nobody asked for a page.
+
+function dispatchSubmittedPrefetch(
   requestId: bigint, context: RequestContext, args: Uint8Array,
 ): Uint8Array {
-  const startTime = _handlerTimingEnabled ? performance.now() : 0;
-  const t0 = _budgetProfileEnabled ? performance.now() : 0;
-  const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
-  let pos = 0;
-
-  // Parse, after the context: [operation:2 BE][id:16 LE][outcome:1][body_len:2 BE][body]
-  const opValue = dv.getUint16(pos, false); pos += 2;
-  const opName = reverseOpMap[opValue];
-  if (!opName) {
-    return failureResult(requestId, `worker completion: unknown operation number ${opValue}`);
+  // Submitted by the server for a worker: nobody is asking.
+  if (context.visitor !== null || context.user !== null) {
+    return failureResult(requestId, "submitted_prefetch: it names a visitor or a user");
   }
-  const entry = phases[opName];
-  if (entry === undefined) {
-    return failureResult(requestId, `operation ${opName} has no handlers in this sidecar`);
+  // After the context: [operation:2 BE][id:16 LE][body_len:2 BE][body]
+  const fixed = 2 + 16 + 2;
+  if (args.length < fixed) {
+    return failureResult(requestId, `submitted_prefetch: args of ${args.length} bytes`);
+  }
+  const dv = new DataView(args.buffer, args.byteOffset, args.byteLength);
+  const opValue = dv.getUint16(0, false);
+  const opName = reverseOpMap[opValue];
+  if (opName === undefined) {
+    return failureResult(requestId, `submitted_prefetch: unknown operation number ${opValue}`);
+  }
+  if (!submitted.has(opName)) {
+    return failureResult(requestId, `submitted_prefetch: no worker names ${opName}`);
   }
   let id = "";
-  for (let i = 15; i >= 0; i--) id += _hexTable[args[pos + i]];
-  pos += 16;
-  const outcomeByte = args[pos]; pos += 1;
-  const outcome = workerOutcomes[outcomeByte];
-  if (outcome === undefined) {
-    return failureResult(requestId, `worker completion of ${opName}: unknown outcome ${outcomeByte}`);
+  for (let i = 15; i >= 0; i--) id += _hexTable[args[2 + i]];
+  const bodyLen = dv.getUint16(2 + 16, false);
+  if (fixed + bodyLen !== args.length) {
+    return failureResult(requestId,
+      `submitted_prefetch of ${opName}: a body of ${bodyLen} bytes in ${args.length} bytes ` +
+      "of args");
   }
-  const bodyLen = dv.getUint16(pos, false); pos += 2;
-  if (pos + bodyLen !== args.length) {
-    return failureResult(
-      requestId,
-      `worker completion of ${opName}: body of ${bodyLen} bytes in ${args.length} bytes of args`,
-    );
+  const body = JSON.parse(_decoder.decode(args.subarray(fixed)));
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return failureResult(requestId, `submitted_prefetch of ${opName}: the body is not an object`);
   }
-
-  // The worker's return value, only when it returned one. Any other
-  // outcome carries no body: what went wrong is in the server's log,
-  // and a handler must not mistake an error text for a result.
-  const returned = outcome === "returned";
-  if (!returned && bodyLen !== 0) {
-    return failureResult(
-      requestId, `worker completion of ${opName}: a body of ${bodyLen} bytes with "${outcome}"`,
-    );
+  // A submitted operation, or a request a worker names: both have one.
+  const prefetch = phases[opName].prefetch;
+  assert(typeof prefetch === "function", `${opName} has a prefetch`);
+  const msg = {
+    operation: opName, id, body,
+    now: context.now, visitor: null, user: null, random: context.random,
+  };
+  let captured: PrefetchCapture;
+  try {
+    captured = capturePrefetch(prefetch, msg, prefetchKeyMap[opName] || []);
+  } catch (e: any) {
+    throw phaseError("prefetch", opName, e);
   }
-  // The completion's own time: a new operation, not its dispatch's.
-  const ctx = _completionCtx;
-  // A completion has no browser (src/framework/sidecar_dispatch.zig).
-  if (context.visitor !== null) {
-    return failureResult(requestId, `worker completion of ${opName} names a visitor`);
-  }
-  ctx.operation = opName; ctx.id = id; ctx.now = context.now;
-  ctx.outcome = outcome;
-  _completionBody = returned && bodyLen > 0
-    ? JSON.parse(_decoder.decode(args.subarray(pos, pos + bodyLen))) : {};
-  ctx.prefetched = {}; ctx.rows = _emptyRows;
-  return handleRender(requestId, opName, entry, ctx, false, startTime, t0);
+  // [query_count:1][declarations][key_count:1][keys]: a route result's
+  // declarations, with nothing before them.
+  const length = declarationsEncode(
+    _routePayloadBuf, _routePayloadDv, 0, opName, captured.queries, captured.keys);
+  return buildResult(requestId, FLAG_SUCCESS, _routePayloadBuf.subarray(0, length));
 }
 
 /// What a handler's function threw, named as the annotation names the
@@ -843,14 +940,14 @@ function phaseError(phase: string, operation: string, e: any): Error {
 }
 
 /// Run `handle` (and `render`, for a request) and build the RESULT. A
-/// completion's and a cron's carry no page: the server refuses one.
+/// submitted operation's and a cron's carry no page: the server refuses
+/// one.
 function handleRender(
   requestId: bigint, opName: string, entry: OperationEntry, ctx: any, render: boolean,
   startTime: number, t0: number,
 ): Uint8Array {
   const id: string = ctx.id;
-  // A request's, for its render. Not a completion's: its `body` throws
-  // when the worker did not return, and a completion has no render.
+  // A request's, for its render.
   const body = render ? ctx.body : undefined;
   const prefetched = ctx.prefetched;
   const t1 = _budgetProfileEnabled ? performance.now() : 0;

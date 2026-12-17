@@ -14,7 +14,7 @@ import {
   TypeTag, CallTag, ResultFlag, QueryMode,
   frame_max, columns_max, column_name_max, cell_value_max, sql_max, writes_max,
   RegionHeader, SlotHeader,
-  protocol_version, ready_frame_size,
+  protocol_version, ready_frame_size, ProcessRole,
   buildCallFrame, buildResultFrame, buildReadyFrame, registryChecksum,
   parseCallFrame, parseResultFrame,
 } from "../src/protocol_generated.ts";
@@ -119,11 +119,14 @@ let passed = 0;
   const buf = new Uint8Array(48);
   const fingerprint = 0x1112131415161718_191a1b1c1d1e1f20n;
   const digest = 0x2122232425262728_292a2b2c2d2e2f30n;
-  const len = buildReadyFrame(buf, 0xDEADBEEF, 0x0102030405060708n, fingerprint, digest);
+  const len = buildReadyFrame(
+    buf, 0xDEADBEEF, 0x0102030405060708n, fingerprint, digest, ProcessRole.worker);
   assert(len === ready_frame_size, "READY frame length");
+  assert(len === 48, "READY is 48 bytes: the 47 of protocol 15, then the role");
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
   assert(dv.getUint16(1, false) === protocol_version, "READY version");
+  assert(protocol_version === 16, "protocol 16: a worker's RESULT names an operation");
   assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
   assert(dv.getBigUint64(7, false) === 0x0102030405060708n, "READY process id");
   // The fingerprint, big-endian, as protocol.zig's test builds it.
@@ -135,26 +138,34 @@ let passed = 0;
   assert(buf[31] === 0x21 && buf[46] === 0x30, "READY build digest bytes");
   assert((dv.getBigUint64(31, false) << 64n | dv.getBigUint64(39, false)) === digest,
     "READY build digest");
-  let refused = false;
-  try { buildReadyFrame(buf, 1, 0n, 1n, 1n); } catch { refused = true; }
-  assert(refused, "READY refuses the process id 0");
-  refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 0n, 1n); } catch { refused = true; }
-  assert(refused, "READY refuses the fingerprint 0: the SDK always knows its code");
-  refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 1n << 128n, 1n); } catch { refused = true; }
-  assert(refused, "READY refuses a fingerprint past 128 bits");
-  refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 1n, -1n); } catch { refused = true; }
-  assert(refused, "READY refuses a negative build digest");
-  refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 1n, 1n << 128n); } catch { refused = true; }
-  assert(refused, "READY refuses a build digest past 128 bits");
-  refused = false;
-  try { buildReadyFrame(buf, 1, 1n, 1n, 1 as unknown as bigint); } catch { refused = true; }
-  assert(refused, "READY refuses a build digest that is a number, not a bigint");
+  // The role, last: what the server may give the process.
+  assert(buf[47] === 2 && ProcessRole.worker === 2, "READY role: worker is 2");
+  buildReadyFrame(buf, 1, 1n, 1n, 1n, ProcessRole.requests);
+  assert(buf[47] === 1 && ProcessRole.requests === 1, "READY role: requests is 1");
+  const refuses = (build: () => number) => {
+    try { build(); } catch { return true; }
+    return false;
+  };
+  assert(refuses(() => buildReadyFrame(buf, 1, 0n, 1n, 1n, ProcessRole.requests)),
+    "READY refuses the process id 0");
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 0n, 1n, ProcessRole.requests)),
+    "READY refuses the fingerprint 0: the SDK always knows its code");
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 1n << 128n, 1n, ProcessRole.requests)),
+    "READY refuses a fingerprint past 128 bits");
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 1n, -1n, ProcessRole.requests)),
+    "READY refuses a negative build digest");
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 1n, 1n << 128n, ProcessRole.requests)),
+    "READY refuses a build digest past 128 bits");
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 1n, 1 as unknown as bigint,
+    ProcessRole.requests)), "READY refuses a build digest that is a number, not a bigint");
+  // A role is one of the two: the server refuses any other READY.
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 1n, 1n, 0 as never)),
+    "READY refuses the role 0");
+  assert(refuses(() => buildReadyFrame(buf, 1, 1n, 1n, 1n, 3 as never)),
+    "READY refuses the role 3");
   // 0 is no sentinel: a digest is any 128 bits.
-  assert(buildReadyFrame(buf, 1, 1n, 1n, 0n) === ready_frame_size, "READY takes the digest 0");
+  assert(buildReadyFrame(buf, 1, 1n, 1n, 0n, ProcessRole.requests) === ready_frame_size,
+    "READY takes the digest 0");
   assert(buf.subarray(31, 47).every((byte) => byte === 0), "READY build digest 0 bytes");
 
   passed++;

@@ -13,7 +13,8 @@
 // same guard on the clock and randomness (ambient.ts), the same phases.
 // Nothing here opens shared memory or a database, applies a write or
 // runs a worker: the answer is bytes, compared by the server with the
-// recorded ones.
+// recorded ones. An operation a worker submitted is replayed as any
+// other: its submitted_prefetch CALL, then its handle_render.
 //
 // Each frame, both ways, is [len: u32 LE][frame]. The first frame this
 // process writes is a READY (the live sidecar's, `buildReadyFrame`):
@@ -24,11 +25,12 @@
 // comes from changed handlers. It states the build's digest of the
 // generated table too, as the live sidecar does; replay does not
 // compare it (a recorded CALL is given to the handlers as they are now,
-// and the registry is what must agree).
+// and the registry is what must agree). Its role is a request
+// process's: the CALLs it answers are the ones a request process does.
 
 import { readSync, writeSync } from "node:fs";
 import {
-  buildReadyFrame, frame_max, ready_frame_size, registryChecksum,
+  buildReadyFrame, frame_max, ProcessRole, ready_frame_size, registryChecksum,
 } from "./protocol_generated.ts";
 import { callFunctions, type AnswerCall } from "./dispatch.ts";
 
@@ -85,7 +87,7 @@ export function replayHello(
   const payload = new Uint8Array(ready_frame_size);
   buildReadyFrame(
     payload, registryChecksum(operationValues), replay_process_id, handlersFingerprint,
-    buildDigest);
+    buildDigest, ProcessRole.requests);
   return payload;
 }
 

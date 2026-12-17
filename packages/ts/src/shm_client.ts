@@ -8,21 +8,32 @@ import { createRequire } from "node:module";
 // Platform detection follows TigerBeetle's index.ts pattern:
 // The tiger-web CLI extracts to native/shm.node (flat path), npm distribution
 // uses native/dist/{arch}-{os}/shm.node (platform subdirectory).
+//
+// Loaded at the first use, not at import: a module that imports this
+// one for a constant, or a test of the worker host on a region in
+// memory, needs no native code. One loader for the package: the
+// request loop's and the worker host's (worker_host.ts).
 const require_ = createRequire(import.meta.url);
-const shmAddon = (() => {
-  try {
-    // The CLI extracts the correct platform binary to this flat path.
-    return require_("../native/shm.node");
-  } catch {
-    // npm distribution: platform-specific subdirectory.
-    const archMap: Record<string, string> = { "arm64": "aarch64", "x64": "x86_64" };
-    const platformMap: Record<string, string> = { "linux": "linux", "darwin": "macos" };
-    const arch = archMap[process.arch];
-    const platform = platformMap[process.platform];
-    if (!arch || !platform) throw new Error(`Unsupported platform: ${process.arch}-${process.platform}`);
-    return require_(`../native/dist/${arch}-${platform}/shm.node`);
-  }
-})();
+let shmAddonLoaded: any = null;
+export function shmAddon(): any {
+  shmAddonLoaded ??= (() => {
+    try {
+      // The CLI extracts the correct platform binary to this flat path.
+      return require_("../native/shm.node");
+    } catch {
+      // npm distribution: platform-specific subdirectory.
+      const archMap: Record<string, string> = { "arm64": "aarch64", "x64": "x86_64" };
+      const platformMap: Record<string, string> = { "linux": "linux", "darwin": "macos" };
+      const arch = archMap[process.arch];
+      const platform = platformMap[process.platform];
+      if (!arch || !platform) {
+        throw new Error(`Unsupported platform: ${process.arch}-${process.platform}`);
+      }
+      return require_(`../native/dist/${arch}-${platform}/shm.node`);
+    }
+  })();
+  return shmAddonLoaded;
+}
 
 export interface ShmClientOptions {
   shmName: string;
@@ -36,7 +47,7 @@ const REGION_HEADER_SIZE = 64;
 const SLOT_HEADER_SIZE = 64;
 
 /** How long without work before a poll loop backs off to a 1 ms timer.
- * Shared by the request loop (here) and the worker loop (sidecar.ts). */
+ * Shared by the request loop (here) and the worker host (worker_host.ts). */
 export const idle_after_ms = 10;
 
 /**
@@ -62,6 +73,8 @@ export class ShmClient {
   private slotPairSize: number;
   private lastSeenSeqs: Uint32Array;
   private processId: bigint;
+  /** The native poll, loaded when the first client is made. */
+  private readonly addon: any = shmAddon();
   // Handler receives pre-parsed fields: (slotIndex, funcIndex, requestId, argsBuffer)
   // funcIndex: 0=route, 1=prefetch, 2=handle, 3=render, 4=handle_render
   // Must return Uint8Array with the RESULT frame payload.
@@ -76,7 +89,7 @@ export class ShmClient {
 
     const regionSize = REGION_HEADER_SIZE + this.slotCount * this.slotPairSize;
     const shmPath = opts.shmName.startsWith("/") ? opts.shmName : "/" + opts.shmName;
-    this.buf = shmAddon.mmapShm(shmPath, regionSize);
+    this.buf = shmAddon().mmapShm(shmPath, regionSize);
     this.lastSeenSeqs = new Uint32Array(this.slotCount);
 
     console.log(`[shm] mapped ${opts.shmName}: ${regionSize} bytes, ${this.slotCount} slots`);
@@ -87,7 +100,7 @@ export class ShmClient {
   static open(shmName: string, processId: bigint): ShmClient {
     // First map just the header to read slot_count and frame_max.
     const shmPath = shmName.startsWith("/") ? shmName : "/" + shmName;
-    const headerBuf: Buffer = shmAddon.mmapShm(shmPath, REGION_HEADER_SIZE);
+    const headerBuf: Buffer = shmAddon().mmapShm(shmPath, REGION_HEADER_SIZE);
     const slotCount = headerBuf.readUInt16LE(0);   // RegionHeader.slot_count @ offset 0.
     const frameMax = headerBuf.readUInt32LE(4);     // RegionHeader.frame_max @ offset 4.
     // Boundary assertion: external data (mmap'd header) must be sane.
@@ -105,7 +118,7 @@ export class ShmClient {
   // Native poll+dispatch+respond — all in C. JS only runs the handler.
   poll(): number {
     if (!this.onDispatch) return 0;
-    return shmAddon.pollDispatch(
+    return this.addon.pollDispatch(
       this.buf,
       this.slotCount,
       this.slotPairSize,
@@ -117,7 +130,7 @@ export class ShmClient {
     );
   }
 
-  startPolling(busy: () => boolean = () => false): void {
+  startPolling(): void {
     // Adaptive polling: poll aggressively (setImmediate) when active,
     // back off to 1ms setTimeout when idle. Prevents 100% CPU at idle
     // while maintaining low latency under load.
@@ -128,7 +141,6 @@ export class ShmClient {
     // fourth request (four of them) then waited 1 ms for each: the
     // server holds the mutation turn while it waits, so orders fell
     // from 1,550 to 1,200 a second (docs/internal/concurrency-findings.md).
-    // Not while `busy()`: work is known to be on its way.
     // Transition: idle → active on first dispatched frame.
     let lastWork = performance.now();
 
@@ -137,7 +149,7 @@ export class ShmClient {
       if (dispatched > 0) {
         lastWork = performance.now();
         setImmediate(activeTick);
-      } else if (!busy() && performance.now() - lastWork >= idle_after_ms) {
+      } else if (performance.now() - lastWork >= idle_after_ms) {
         idleTick();
       } else {
         setImmediate(activeTick);
@@ -150,8 +162,7 @@ export class ShmClient {
         lastWork = performance.now();
         setImmediate(activeTick);
       } else {
-        if (busy()) setImmediate(activeTick);
-        else setTimeout(idleTick, 1);
+        setTimeout(idleTick, 1);
       }
     };
 

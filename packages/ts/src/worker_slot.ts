@@ -1,17 +1,18 @@
-// Which worker CALLs are this process's to run.
+// Which worker CALLs are this process's to run, and when to stop one.
 //
-// The server owns a worker's state; a sidecar process runs what it is
-// given. A slot of the worker region names the process its CALL is for
-// (the id that process gave in READY), and names none once the
-// worker's run is over. So this is the whole rule:
+// The server owns a worker's state; a worker process runs what it is
+// given (worker_host.ts). A slot of the worker region names the process
+// its CALL is for (the id that process gave in READY), and names none
+// once the server is done with the run. So this is the whole rule:
 //
-//   run the CALL of a slot that names this process, and no other.
+//   run the CALL of a slot that names this process, and no other;
+//   a run whose slot no longer names this process is to stop.
 //
 // What follows from it, without this process knowing anything else: a
 // worker that finished is not run again by a process that starts
 // later; a worker given to another process is not run here as well;
-// and a worker whose process ended is run again only when the server
-// says so, by naming a process in its slot anew.
+// and a run the server gave up on (its timeout passed) is told so by
+// the one clock that decided it, the server's.
 
 import { crcFrame } from "./shm_layout.ts";
 import { SlotHeader } from "./protocol_generated.ts";
@@ -61,9 +62,27 @@ export function workerCallOwned(
   };
 }
 
-/** Slot header: the two counts, by offset. */
+/** The process the slot's CALL is for, 0 for none. */
+export function workerSlotOwner(buf: Buffer, slotHeader: number): bigint {
+  return buf.readBigUInt64LE(slotHeader + SlotHeader.owner.offset);
+}
+
+/**
+ * True while the slot is still on the exchange `requestId` began: the
+ * server's last frame in it (the CALL, or a QUERY_RESULT) carries that
+ * id.
+ */
+export function workerSlotHolds(buf: Buffer, slotHeader: number, requestId: bigint): boolean {
+  const length = buf.readUInt32LE(slotHeader + REQUEST_LEN);
+  if (length < 1 + 8) return false;
+  return buf.readBigUInt64BE(slotHeader + SLOT_HEADER_SIZE + 1) === requestId;
+}
+
+/** Slot header: the two counts and the answer's length and checksum, by offset. */
 const SERVER_SEQ = 0;
 const SIDECAR_SEQ = 4;
+const RESPONSE_LEN = 12;
+const RESPONSE_CRC = 20;
 
 /**
  * Tell the server the slot's response area holds an answer to its last
@@ -79,4 +98,17 @@ export function workerSlotAnswered(buf: Buffer, slotHeader: number): number {
   const serverSeq = buf.readUInt32LE(slotHeader + SERVER_SEQ);
   buf.writeUInt32LE(serverSeq, slotHeader + SIDECAR_SEQ);
   return serverSeq;
+}
+
+/**
+ * The answer of a run the server stopped: no frame, written once the
+ * worker's function has settled. The server reads nothing from a slot
+ * it stopped, and takes any answer there to mean only that this process
+ * is free again (docs/internal/lifecycles.md). Zero bytes, their
+ * checksum, then the count, last.
+ */
+export function workerSlotStopped(buf: Buffer, slotHeader: number): number {
+  buf.writeUInt32LE(0, slotHeader + RESPONSE_LEN);
+  buf.writeUInt32LE(crcFrame(0, new Uint8Array(0)), slotHeader + RESPONSE_CRC);
+  return workerSlotAnswered(buf, slotHeader);
 }
