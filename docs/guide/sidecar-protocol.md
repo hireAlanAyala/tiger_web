@@ -37,14 +37,15 @@ framework's failure page, saying nothing was changed and to try again
 (`src/framework/failure_page.zig`).
 
 Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
-[CRC Convention](#crc-convention). READY payload (47 bytes):
+[CRC Convention](#crc-convention). READY payload (48 bytes):
 
 ```
 [tag: u8 = 0x20][version: u16 BE][registry_checksum: u32 BE][process: u64 BE]
-[handlers_fingerprint: u128 BE][build_digest: u128 BE]
+[handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8]
 ```
 
-- `version` is `protocol_version` (15, the build's digest).
+- `version` is `protocol_version` (16, a worker's RESULT naming an
+  operation and `submitted_prefetch`).
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -76,6 +77,14 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
   and start the server that build makes. A server left running across
   `tiger-web build` refuses the next sidecar it starts until it is
   restarted. Replay does not compare it.
+- `role` is what this process is for: 1 `requests`, 2 `worker`. The
+  server starts each process with `ROLE` in its environment, beside
+  `SHM` and `SOCK` (`requests` or `worker`; unset means `requests`),
+  and the process sends it back here. A request process is given
+  request CALLs and never a worker's; a worker process is given
+  workers' CALLs, one at a time, and never a request's. Any other byte
+  is refused as a READY of the wrong length is, and so is a worker
+  process past `worker_processes_max` ready ones.
 
 `registry_checksum` is CRC32 (the same CRC as frames, no length
 prefix) over these bytes for each operation, in ascending value order:
@@ -267,11 +276,14 @@ rows still has its columns, so the two cannot be confused. The adapter
 must give the worker an error for the first and "no rows" for the
 second.
 
-A worker that the server gave up on (its timeout passed) may still be running in
-the adapter. Its slot can hold another worker's exchange by then.
-Before writing a QUERY or a RESULT, check that the server's last frame
-in the slot (the CALL or a QUERY_RESULT) carries this worker's
-`request_id`, and drop the write if it does not.
+A worker that the server gave up on (its timeout passed) may still be
+running in the adapter. The server withdraws the slot from it (its
+`owner` becomes 0) and gives the slot to no other run until the
+process answers or is killed. Before writing a QUERY or a RESULT, check
+that the slot still names this process and that the server's last
+frame in it (the CALL or a QUERY_RESULT) carries this worker's
+`request_id`; when it does not, write the stopped run's answer instead
+([Worker Dispatch](#worker-dispatch), "Stopping a run").
 
 ## Type Tags
 
@@ -293,12 +305,12 @@ text in the next, so every value carries its own tag.
 ### The operation's context: its time, who is asking, its seed
 
 The args of every CALL of an operation (`route_prefetch`,
-`handle_render`, `worker_completion`) begin with its context, 72 bytes
+`handle_render`, `submitted_prefetch`) begin with its context, 72 bytes
 (`operation_context_size`):
 
 ```
 [now_ms: u64 BE]              — milliseconds since the Unix epoch, never 0
-[visitor: 16 bytes LE]        — the browser's id; 0 for a completion or a cron's run
+[visitor: 16 bytes LE]        — the browser's id; 0 for a submitted operation or a cron's run
 [user: 16 bytes LE]           — the user signed in; 0 for nobody (always 0 when visitor is)
 [seed: 32 bytes]              — the operation's randomness; never all zeros
 ```
@@ -308,8 +320,8 @@ reading when it starts. Every CALL of that operation carries the same
 value: the two of a two-trip request agree, however long they are
 apart. The adapter gives it to each function of the operation as
 `now` (`req.now`, `msg.now`, `ctx.now`); a handler uses it instead of
-the system clock. A worker's completion is an operation of its own,
-with its own time. Worker CALLs carry none.
+the system clock. The operation submitted for a worker's end is an
+operation of its own, with its own time. Worker CALLs carry none.
 
 It is the wall clock, not an ordering: two operations may carry the
 same time, and a later one an earlier time after the clock is set back.
@@ -328,10 +340,11 @@ checked by the server once per request. A request without one, or
 with one that does not verify, is a new visitor: the server makes an
 id for it, the user is 0, and the response sets the cookie. The
 adapter gives them to every function of a request as `visitor` and
-`user`, 32 lowercase hex digits, with `user` null for 0; a completion
-and a cron's run are given null for both (nobody's browser is asking).
-An adapter refuses as a failure a request CALL with visitor 0, a
-completion or cron with a visitor, and a user with no visitor.
+`user`, 32 lowercase hex digits, with `user` null for 0; a submitted
+operation and a cron's run are given null for both (nobody's browser is
+asking). An adapter refuses as a failure a request CALL with visitor 0,
+a submitted operation or cron with a visitor, and a user with no
+visitor.
 Prefetch parameters `{ "source": "visitor" }` and
 `{ "source": "user" }` are these ids as text (the user's as NULL when
 0), written by the server into the params of a 1-RT `handle_render`.
@@ -339,7 +352,7 @@ Prefetch parameters `{ "source": "visitor" }` and
 `seed` is the operation's randomness: 32 bytes, the HMAC of the
 operation's reference under the server's secret key, taken when the
 operation starts. Every CALL of the operation carries the same seed; a
-completion and a cron's run have their own. The adapter gives every
+submitted operation and a cron's run have their own. The adapter gives every
 function of the operation `random` (`req.random`, `msg.random`,
 `ctx.random`), which draws values from the seed by name: `id(name)`,
 `int(name, n)`, `bytes(name, n)`. The derivation is fixed, and an
@@ -411,8 +424,11 @@ The route section says whether the handler's `route` still has to run.
   as another: it is most often the client's, and names nothing. A
   `route` that returns no id (undefined, null or the empty string)
   gives the zero id.
-- **Absent.** `route` already ran in a `route_prefetch` CALL (2-RT).
-  `id` and `body` are final.
+- **Absent.** `route` already ran in a `route_prefetch` CALL (2-RT),
+  or there is no route: a cron's run, or an operation a worker
+  submitted (after `submitted_prefetch`). `id` and `body` are final.
+  With visitor 0 nothing is rendered: the adapter does not call
+  `render`, and answers no page.
 
 ### handle_render RESULT data
 
@@ -452,7 +468,7 @@ the cookie only once the answer's writes have committed and the page is
 sent (or the page that says the writes were saved but not shown), with
 the same visitor and the new user (0 after a sign-out). A session byte
 other than 0, 1 or 2, a sign-in as user 0, and any session change from a
-`worker_completion` or a cron's run (which have no browser) are refused
+submitted operation or a cron's run (which have no browser) are refused
 as a broken protocol.
 
 An answer that does not parse, or is over one of these limits, breaks
@@ -470,51 +486,53 @@ or whose declarations are over a limit closes the connection; a route
 body over `body_max` does not. So does a `route_declined` or `rerouted`
 answer to a CALL that carried no route.
 
-### worker_completion CALL args
+### submitted_prefetch CALL args
 
-A worker has answered, or will not: run the `handle` of the worker's
-own operation. This is not a request, so there is no route, no
-prefetched rows, and nobody to render for.
+A worker's run has ended, and the server submits an ordinary
+operation for it: the operation the worker named, or the worker's
+failure operation. This is the first of two trips, as `route_prefetch`
+is for a request, with no route: run the operation's `prefetch` on the
+id and body given.
 
 ```
-[context: 72 bytes]           — this completion's context (above): its own time and seed, not its dispatch's
-[operation: u16 BE]           — the worker's operation
-[id: 16 bytes LE]             — the id the worker was dispatched with
-[outcome: u8]                 — 0=returned, 1=failed, 2=no_answer
+[context: 72 bytes]           — this operation's context (above): its own time and seed, visitor and user 0
+[operation: u16 BE]           — the named or failure operation
+[id: 16 bytes LE]             — the id the worker named, or the one that was dispatched
 [body_len: u16 BE]
-[body: body_len bytes]        — the worker's return value (JSON); empty unless returned
+[body: body_len bytes]        — JSON: the data the worker named, or { worker, ended, data }
 ```
 
-The adapter gives `handle` a context with `id`, with `now`, with
-`outcome` (the byte's name: `"returned"`, `"failed"` or `"no_answer"`),
-and with `body`, the worker's return value, which may be read only when
-the outcome is `returned`: read after any other, it throws, and the
-completion fails. A body with another outcome, or an outcome past 2,
-fails the CALL. What a failed worker threw is in the server's log and
-is not passed on.
+An adapter refuses an operation that no worker can submit (the
+generated table's targets). For a failure operation the body is
 
-`failed` is a worker that threw, returned more than fits, or asked too
-many queries. `no_answer` is a worker that did not answer within its
-timeout, or whose process ended under it once too often. A worker's timeout is 30
-seconds unless its annotation is followed by a `// timeout` line (a
-whole number of seconds or minutes, `// timeout 2m`, from 1 second to
-10 minutes; the build refuses any other and writes each worker's into
-the project file and into its manifest entry as `timeout_ms`). It
-counts from the CALL, and each run of the worker gets the whole of it.
-The server stops waiting and runs the completion handler; the adapter
-is not told, and the worker function goes on running. If a QUERY or
-RESULT for that CALL arrives later it is refused (see "A worker that
-the server gave up on" above).
+```
+{"worker":"<worker's name>","ended":"<threw|no_answer|operation_failed>","data":<the dispatched JSON>}
+```
 
-A long timeout has a cost: a running worker holds one of the server's
-16 worker slots for as long as it runs, so a worker waiting on a
-service that has gone down holds its slot for its whole timeout, and
-while every slot is held no other worker runs and every handle that
-dispatches one is refused. Set it to what the job needs.
+at most `worker_failure_body_max` (4,208) bytes; a project with a
+worker sets its `body_max` at least that high, and the build checks
+it.
 
-The RESULT data has the layout of the handle_render RESULT: status,
-writes, dispatches (a completion may dispatch the next worker). The
-html is ignored.
+The RESULT, with the success flag, is the declarations part of a
+`route_prefetch` RESULT and nothing before it:
+
+```
+[query_count: u8]
+[queries: ...]                — query_count × { mode:1, sql_len:2, sql, param_count:1, params }
+[key_count: u8]
+[keys: ...]                   — key_count × { key_len:1, key_bytes, mode:1 }
+```
+
+With the failure flag, a text for the server's log: the operation did
+not commit. `route_declined` and `rerouted` break the protocol here.
+The server runs the queries and sends `handle_render` with no route
+section and visitor 0: run `handle`, not `render`. Its RESULT is a
+`handle_render` RESULT with no page; its dispatches are taken as any
+handle's.
+
+Until protocol 16 this function index (6) was `worker_completion`,
+which ran a worker's own `handle` with the worker's outcome. It is
+gone with that `handle`.
 
 ### route_prefetch CALL args (2-RT first half)
 
@@ -552,20 +570,26 @@ promise or anything that is not one of its queries, and answers
 ## Worker Dispatch
 
 The worker SHM uses the same slot layout and frame format as the
-request SHM. Differences:
+request SHM. Only worker processes (READY `role` 2) poll it. Differences:
 
 - **Slot count**: `max_in_flight_workers` (default 16), read from region header.
 - **CALL**: server sends worker function name + args (the id and the
   body the handler dispatched).
+- **One run per process.** The server gives a worker process a CALL
+  only when it runs none, so at most one slot names a process at a
+  time. A process that finds a second slot naming it while it runs
+  one has met a broken server: it exits.
 - **QUERY sub-protocol**: during worker execution, the sidecar may
   send QUERY frames (0x12) and wait for QUERY_RESULT (0x13). The
   slot alternates between sidecar-writes and server-writes. Each
   exchange bumps the respective seq counter. See diagram below.
-- **RESULT**: terminates the worker execution. Tag 0x11 marks completion.
+- **RESULT**: terminates the worker execution. Tag 0x11 marks it.
 - **Maximum QUERY round-trips**: 64 per worker execution
   (`worker_queries_max`). The 65th is answered as a query that could
   not run, the database is not asked, and the worker has failed:
   whatever it sends after that is ignored.
+- **A second row** of a single-row QUERY (mode 0) fails it: it is
+  answered as a query that could not run, as a prefetch's would be.
 
 ### Worker QUERY sequence diagram
 
@@ -592,14 +616,14 @@ Server                          Sidecar (worker slot N)
   │◄── RESULT ────────────────────┤  sidecar writes slot.response (tag 0x11), bumps sidecar_seq
   │                                │
   │    server detects RESULT       │
-  │    worker dispatch completed   │
+  │    the run has ended           │
 ```
 
 **Whose CALL**: a worker slot's header holds `owner: u64 LE @ 32`, as a
-request slot's does: the id of the process its CALL is for, or 0. The server writes it with the
-CALL and sets it back to 0 when the worker's run is over (answered,
-past its deadline, or its process gone). The whole rule for an
-adapter:
+request slot's does: the id of the process its CALL is for, or 0. The
+server writes it with the CALL and sets it back to 0 when it is done
+with the run (answered, past its deadline, or its process gone). The
+whole rule for an adapter:
 
 - Run the CALL of a slot whose `owner` is your id and whose
   `request_crc` matches. Run no other. A process that starts later
@@ -611,8 +635,21 @@ adapter:
   was there: the process before you may have died between a frame and
   its answer.
 
-When a process ends with a worker running, the server gives the worker
-to a ready process again (three runs at most), with a new CALL.
+When a process ends with a worker running, the run ends `no_answer`
+and the server submits the worker's failure operation. The worker is
+not given to another process.
+
+**Stopping a run.** At a run's deadline the server sets the slot's
+`owner` to 0 while the run is still going. That is the signal: the
+adapter aborts the run's `AbortSignal` (`ctx.signal`). There is no
+timer in the adapter and no timeout on the wire. When the function has
+settled, the adapter writes the stopped run's answer into the slot:
+`response_len` 0, the CRC of nothing, and `sidecar_seq` set to
+`server_seq`. The server reads nothing of it; it only frees the slot
+and the process. If no answer comes within `worker_stop_grace_ms`
+(the same 5 seconds as a request's time limit), the server kills the
+process's group and starts another. Until one of the two, the slot is
+given to no other run and the process to no other worker.
 
 **Turn tracking**: the seq counters determine whose turn it is.
 After the server bumps `server_seq` (CALL or QUERY_RESULT), the
@@ -631,15 +668,32 @@ detect QUERY_RESULT arrivals.
 [args: remaining bytes]       — as dispatched: [id: 16 bytes LE][body: JSON]
 ```
 
-The worker function is given the id and the parsed body. No time: a
+The worker function is given the id and the parsed body (`ctx.id`,
+`ctx.data`) and the run's `AbortSignal` (`ctx.signal`). No time: a
 worker runs outside any operation, and its CALL is not one.
 
 ### Worker RESULT data
 
-Same as standard RESULT frame. With the success flag, `data` is the
-worker's return value as JSON, at most `worker_result_max` bytes: a
-longer one is not cut short, the worker counts as failed. With the
-failure flag, `data` is an error text for the server's log.
+After the RESULT's tag and request id:
+
+```
+success  [flag: 0x00][operation: u16 BE]
+         operation == 0: nothing follows. The run named no operation.
+         operation != 0: [id: 16 bytes LE][data: JSON, 2 to worker_result_max bytes]
+failure  [flag: 0x01][text: 0 to worker_result_max bytes]
+```
+
+`operation` is the value of the operation the worker named with
+`operation.x(id, data)`, as a CALL carries one. The server checks that
+it names an operation and one this worker's source names; a RESULT
+that fails either check, or does not parse (bytes after operation 0,
+data under 2 bytes or over the limit, a flag that is neither), fails
+the run as `threw`, with the cause `answer_violation`. With the failure
+flag, `data` is an error text for the server's log: the worker threw,
+or the adapter refused what it did (a second `operation` call, a throw
+after one, a returned value). `route_declined` and `rerouted` break
+the protocol. `packages/vectors/worker_result_vectors.json` holds
+frames and their meaning for testing an implementation.
 
 ### Dispatch serialization (in handle_render RESULT)
 
@@ -657,8 +711,8 @@ serialized in the handle_render RESULT's dispatch section:
 ```
 
 `id` is the entity the work is about, in the encoding of the
-handle_render CALL's `id`. The worker receives it, and so does the
-handler that completes the worker, whether the worker answered or not.
+handle_render CALL's `id`. The worker receives it, and so does its
+failure operation, whatever the run ended with.
 
 The server refuses the whole RESULT (the client gets the failure page
 saying trying again will not help, no write is
@@ -669,8 +723,7 @@ applied, nothing is logged) when the section is not exactly this:
   4096 bytes or shorter than the 16 bytes of the id;
 - an entry that is cut short;
 - a name that is not one of the project's workers (an operation with a
-  `[worker]` phase). The worker's own operation is the one whose
-  `handle` and `render` run when the worker has answered.
+  `[worker]` phase).
 
 ## Row Set Format
 
@@ -698,16 +751,20 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 15 | Sent in READY; the server refuses any other |
-| `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and worker_completion |
+| `protocol_version` | 16 | Sent in READY; the server refuses any other |
+| `ready_frame_size` | 48 | READY payload, its `role` last |
+| `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |
+| `worker_processes_max` | 16 | Max worker processes ready at once |
+| `worker_stop_grace_ms` | 5000 | After a run's deadline, how long its process has to answer before it is killed |
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |
 | `worker_name_max` | 64 | Max worker function name length |
 | `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
 | `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
-| `worker_result_max` | 4096 | Max worker return value (JSON) |
+| `worker_result_max` | 4096 | Max data of the operation a worker names (JSON) |
+| `worker_failure_body_max` | 4208 | Max body of a failure operation: the dispatched JSON, the worker's name and the envelope |
 | `sql_max` | 4096 | Max SQL of one statement, at least 1 byte: a write, a prefetch query, a worker query |
 | `parameters_max` | 255 | Max parameters of one statement |
 | `writes_max` | 21 | Max writes in one handle answer |
@@ -733,16 +790,20 @@ An adapter must:
 2. **Poll request slots**: scan for `server_seq > last_seen`, skip a
    slot whose `request_crc` is 0, validate CRC, parse CALL, dispatch to
    handler, write RESULT, bump `sidecar_seq`.
-3. **Handle two CALL types**:
+3. **Handle three CALL types**:
    - `handle_render` (name = "handle_render") — run `handle` and
      `render`; first run `route` when the CALL carries a route section.
    - `route_prefetch` (name = "route_prefetch") — 2-RT first half: try
      each route in the table, answer `route_declined` if none accepts.
      A route whose id is not one has not accepted (see
      [handle_render CALL args](#handle_render-call-args)).
-4. **Optionally poll worker slots**: same protocol, different region.
-   Worker CALLs name the worker function. QUERY sub-protocol for
-   database reads during worker execution.
+   - `submitted_prefetch` (name = "submitted_prefetch") — the first
+     trip of an operation a worker submitted: run its `prefetch`.
+4. **Poll worker slots, in a worker process** (`ROLE=worker`): same
+   protocol, different region, one run at a time. Worker CALLs name
+   the worker function. QUERY sub-protocol for database reads during
+   worker execution; the RESULT names the operation, and a withdrawn
+   slot gets the stopped run's answer.
 5. **Signal readiness**: connect to the control socket and send READY
    (see [READY handshake](#ready-handshake)). Keep the socket open:
    the server treats its close as the sidecar dying.

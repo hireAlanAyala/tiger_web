@@ -172,7 +172,10 @@ reproduces. Neither replaces the other.
   completion's context (owner, 2026-12-12): whether it threw and with
   what, returned too much, ran out of time or lost its process is a
   developer's detail, as the teapot decision has it, and a handle
-  decides on `ctx.outcome` alone. Today the why is one line in the
+  decides on `ctx.outcome` alone. (Since 2026-12-17 a worker has no
+  handle: its failure operation is given `ended`, `threw`,
+  `no_answer` or `operation_failed`, and the record still holds the
+  why; a worker is started once, `docs/guide/workers.md`.) Today the why is one line in the
   server's log and one in the sidecar's output, kept only as long as
   the operator keeps them; the log of writes does not hold it. The
   record should also name the dispatch (its log entry and index) and
@@ -442,7 +445,8 @@ change to what a render returns waits.
   right once written. Starts if guarded status changes keep going
   wrong.
 - **Naming, in a completion, which dispatch it is for** when two were
-  sent for one id. From the TigerBeetle review. Why deferred: new API,
+  sent for one id (since 2026-12-17: in the operation a worker's run
+  submits). From the TigerBeetle review. Why deferred: new API,
   and no bug found needs it.
 - **Write ownership (`// writes:`)**: after the MVP, as the owner
   placed it (`todo.md`). It would have prevented none of the eleven.

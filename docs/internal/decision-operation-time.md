@@ -16,8 +16,9 @@ time of the last idle moment.
 ## The decisions
 
 1. **Every phase gets `now`.** `req.now` in `route`, `msg.now` in
-   `prefetch`, `ctx.now` in `handle` and `render`, and in the `handle`
-   that completes a worker. Unix time in milliseconds. Worker
+   `prefetch`, `ctx.now` in `handle` and `render`, and in the
+   operation a worker names or its failure operation. Unix time in
+   milliseconds. Worker
    functions are not given it: they run outside any operation, and
    may read the clock.
 2. **One value per operation, fixed at dispatch.** The operation takes
@@ -25,21 +26,22 @@ time of the last idle moment.
    (`PipelineSlot.now_ms`), and keeps it across both round trips and
    any wait for the mutation turn. The log entry's timestamp and a
    dispatch's `dispatched_at` come from it, in the log's unit (seconds,
-   rounded down; the log format is unchanged). A worker's completion is
-   a new operation, with its own value.
+   rounded down; the log format is unchanged). The operation submitted
+   for a worker's end is a new operation, with its own value.
 3. **The clock always moves.** `update_time` reads the clock every tick
    (10 ms), whatever is in flight. A Zig handler keeps `ctx.fw.now` in
    seconds, per operation. `StateMachine.now_ms` is now the server's
    clock as of the last tick and nothing else; the one reader left is
-   the dead-dispatch entry the server writes on its own account
-   (`worker_resolve_dead`), stamped with the server's time.
+   the entries the server writes on its own account to resolve a
+   dispatch (`dead_dispatch`, `run_named_none`: `dispatch_end`), stamped
+   with the server's time.
 4. **Not clamped.** Asserted only positive and within the wire type
    (the SDK refuses 0 and past 2^53, which a JS number cannot hold
    exactly). Stable within an operation; not an ordering.
 
 On the wire: `route_prefetch`, both `handle_render` CALLs and
-`worker_completion` begin their args with `[now_ms: u64 BE]`, protocol
-version 10. Since version 11 the visitor and user follow it, 40 bytes
+`submitted_prefetch` (`worker_completion` until protocol 16) begin
+their args with `[now_ms: u64 BE]`, protocol version 10. Since version 11 the visitor and user follow it, 40 bytes
 in all (`protocol.operation_context_size`;
 `docs/internal/decision-sessions.md`); since version 13 the
 operation's random seed, 72 (`decision-handler-random.md`).

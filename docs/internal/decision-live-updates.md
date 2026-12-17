@@ -42,7 +42,8 @@ A plain navigation to a live route is answered once, as any request.
 So is a Datastar GET over HTTP/1.0, which has no chunked response, and
 a request the sidecar's route sends to an operation that is not live.
 
-A worker's completion and a cron push nothing. A page changes because
+An operation a worker's run submitted (a worker's completion until
+2026-12-17) and a cron push nothing. A page changes because
 writes were committed to a table it read, whoever committed them.
 
 ## The rules, as built
@@ -84,7 +85,7 @@ not sent. A new event is never started while a send of the stream is in
 progress.
 
 **Admission** (`Streams.next` in `src/framework/live.zig`). Tried after
-worker completions and crons. One re-render in flight for the whole
+operations submitted for workers and crons. One re-render in flight for the whole
 server: one sidecar runs handlers in turn, so each more would only
 delay requests. While a connection waits for a slot, only a stream due
 for more than 5 s goes first; a request waiting for the mutation turn

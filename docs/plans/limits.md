@@ -56,6 +56,20 @@ declarations buffer: about 1.6 MB at the default 4 slots and 12.7 MB
 at 32. The response pool adds its count × 128 KiB (1 MiB at 8).
 Nothing is allocated during a request.
 
+Since 2026-12-17 (workers, sidecar protocol 16) the numbers of a
+worker's run: the data a worker names its operation with is at most
+`worker_result_max`, 4,096 bytes; the failure operation's body, its
+`{ worker, ended, data }` around the dispatch's data, is at most
+`worker_failure_body_max`, 4,208, so the build refuses a project with
+a worker whose `body_max` is under 4,208; worker processes are 4 by
+default and at most `worker_processes_max`, 16 (`--workers`); a
+process whose run is past its deadline is killed after
+`worker_stop_grace_ms`, which is `sidecar_response_timeout_ms` (5
+seconds). Gone with that change: `worker_runs_max` (3) and
+`worker_completion_deliveries_max` (3), since nothing is run or
+delivered again, and the default worker timeout (30 seconds), since
+every worker says its own.
+
 ## Answers
 
 ### Built (da17a4c, 2026-12-10)
@@ -116,7 +130,11 @@ The developer gets the detail in the log; the page never shows it.
     comparison against its build's `bodyMax`, and READY does not check
     that it is the server's `App.body_max`.
 - **(c) A worker completion whose answer is refused is not delivered
-  again.** Its failure flag, an answer that breaks the protocol, or
+  again.** (Since 2026-12-17 there are no completions and nothing is
+  delivered again: a named operation that does not commit is followed
+  by the worker's failure operation, and a failure operation that does
+  not commit ends its dispatch dead, `docs/guide/workers.md`. What
+  follows is how it was built on 2026-12-10.) Its failure flag, an answer that breaks the protocol, or
   one refused in a gap: the same handler would answer the same result
   the same way, so its dispatch is dead at once (`cancel_slot`), as a
   completion whose write fails already was. Dead writes one entry to

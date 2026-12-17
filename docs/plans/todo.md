@@ -134,11 +134,15 @@ before anyone outside is handed the framework.
   scaffolded project's server refuses an older table of the same
   operations and pairs with the new one).
 
-**A worker's result does not run an ordinary operation.** Owner,
-2026-12-13: "a major problem and a miss. If we do anything we should
-fix this next. But not yet." Today a worker owns a `[handle]` of its
-own name that is given the outcome and cannot prefetch. The shape the
-owner approved: a worker is one function, and it names the ordinary
+~~**A worker's result does not run an ordinary operation.**~~ **Done**
+(2026-12-17, sidecar protocol 16): a worker is one function and names
+the operation that takes its result; a run that fails runs the
+worker's failure operation; nothing is run again. For users:
+`docs/guide/workers.md`; as built and what differs from the plan:
+`docs/plans/worker-operations.md`. Owner, 2026-12-13: "a major problem
+and a miss. If we do anything we should fix this next. But not yet."
+Before it, a worker owned a `[handle]` of its own name that was given
+the outcome and could not prefetch. The shape the owner approved: a worker is one function, and it names the ordinary
 operation that takes its result (`operation.payment_charged(id,
 data)`), chosen by its code; the call is a record the server takes when
 the worker ends and submits once, as a handle's `worker.name(...)` is
@@ -182,18 +186,23 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
      (`decision-worker-api.md`, section 11). Not done: the reference
      shop does not use it (it is served without a sidecar, and a
      worker runs in one).
-   - [ ] **A completion handler in Zig.** Not possible today: the
-     server sends every completion to a sidecar. Needs a native
-     completion path in the server and an API for what the handler is
-     given (outcome, the worker's result as a Zig value). For the
-     owner: the API. Until then lifecycle parity is dispatch only.
+   - [ ] **A worker's named or failure operation in Zig.** Not
+     possible today: the server sends a submitted operation's
+     `prefetch` to a sidecar (`submitted_prefetch`) and its `handle`
+     after it. Needs a native road for a submitted operation. Until
+     then lifecycle parity is dispatch only. (Was "a completion
+     handler in Zig"; completion handlers are gone since 2026-12-17.)
    - **Sixteen dispatches waiting at once** (`in_flight_workers_max`).
      The request that asks for the seventeenth gets the failure page
-     (nothing was changed, try again). Reasoned,
-     not measured: measure with the example under load.
-   - **A worker the server gave up on can still write into its slot**
-     in the window between its check and its write. Closing it needs
-     the server to wait for the sidecar before it reuses a slot.
+     (nothing was changed, try again). Since 2026-12-17 a dispatch
+     with no idle worker process waits here too, so busy processes
+     fill it sooner. Reasoned, not measured: measure with the example
+     under load.
+   - ~~**A worker the server gave up on can still write into its slot**
+     in the window between its check and its write.~~ **Done**
+     (2026-12-17): a slot whose run ended at its deadline is
+     `stopping` and is given to no other run until its process answers,
+     closes, or is killed (`decision-worker-architecture.md`).
    - [x] **A sidecar's route result may name a worker** (found
      2026-12-10, while refusing one that names a cron). Two-trip
      routing (`parse_route_result`, `sidecar_answer.zig`) refuses the
@@ -205,14 +214,17 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
      worker, as one that names a cron (`registryCheck`, `dispatch.ts`).
      Held by a simulation test (`sim_sidecar_round_trips.zig`), the
      SDK's limits test and the sidecar answer fuzzer's oracle.
-   - **The scanner proves a completion handler tests each value of
-     `ctx.outcome`** (`"returned"`, `"failed"`, `"no_answer"`), not
-     that it does the right thing for each. A value counts only where
+   - ~~**The scanner proves a completion handler tests each value of
+     `ctx.outcome`**~~ Gone (2026-12-17) with completion handlers and
+     `ctx.outcome`: a failure operation is given `ended` in its data
+     and nothing checks how it reads it. It proved each value
+     (`"returned"`, `"failed"`, `"no_answer"`) was tested, not that the
+     handler did the right thing for each. A value counts only where
      it is tested: `case "x":`, or a comparison with `===`, `==`, `!==`
      or `!=`, the literal on either side, in either quote. A status
      returned as `"failed"`, a SQL string or a comment does not count
      (fixed 2026-12-12; `body_tests_string`).
-   - [ ] **A worker past its timeout is not told** (found 2026-12-10,
+   - [x] **A worker past its timeout is not told** (found 2026-12-10,
      when a worker got its own timeout, `// timeout 2m`). The server
      stops waiting and runs the completion handler, but the sidecar is
      not told: the worker function keeps running, calling its service
@@ -221,7 +233,11 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
      is often one waiting on a service that has gone down, so these
      pile up exactly when things are already going wrong. Needs a way
      to tell the process (an abort signal handed to the worker, e.g.
-     `ctx.signal`), in the protocol and the SDK.
+     `ctx.signal`), in the protocol and the SDK. Done (2026-12-17): at
+     the deadline the server withdraws the slot, the worker process
+     aborts `ctx.signal`, and a process that has not answered within
+     `worker_stop_grace_ms` (5 seconds) is killed with its process
+     group (`docs/guide/workers.md`, "How long a worker may run").
    - [x] **A completion handler cannot tell a worker that threw from
      one that ran out of time** (found 2026-12-11, in the example's
      `charge_payment.ts`). Done (2026-12-12): `ctx.worker_failed` is
@@ -229,21 +245,24 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
      `"no_answer"`), the build requires a worker's handler to name all
      three, and `ctx.body` throws unless the worker returned
      (`decision-worker-api.md`, sections 6 and 7).
-   - [ ] **A completion cannot tell which dispatch it is for when two
-     were sent for one id** (recorded 2026-12-12). A handle can
-     dispatch the same worker twice for one id (or two handles can),
-     and each completion is given only the id, the outcome and the
-     body: its handler cannot tell which of the two dispatches it
-     completes, nor whether the other has completed. Not designed.
-   - [ ] **One worker can take every place** (found 2026-12-10). The 16
-     places for workers (`in_flight_workers_max`) are shared, and a
-     worker with a long timeout calling a service that has gone down
-     can hold all of them for its whole timeout (up to 10 minutes, or
-     three times that with process restarts: `protocol.zig`). Until
-     one ends, no other worker runs and every handle that dispatches
-     one is refused. A cap per worker on the places it may hold would
-     keep the others running. Not designed: how the cap is set, and
-     what a dispatch over it gets (refused, or waits).
+   - [ ] **An operation a worker submits cannot tell which dispatch it
+     is for when two were sent for one id** (recorded 2026-12-12 of
+     completions; still so 2026-12-17). A handle can dispatch the same
+     worker twice for one id (or two handles can), and the named or
+     failure operation is given the id and the data: it cannot tell
+     which of the two runs submitted it, nor whether the other has
+     ended, unless the worker puts that in its data. Not designed.
+   - [ ] **One worker can take every worker process** (found
+     2026-12-10 of places; reworded 2026-12-17). The worker processes
+     (4 by default, `--workers`) are shared, and a worker with a long
+     timeout calling a service that has gone down can hold all of them
+     for its whole timeout (up to 10 minutes, then the grace before the
+     kill; a run is no longer run again). Until one ends, no other
+     worker runs; dispatches wait in the 16 places, and once those are
+     full every handle that dispatches one is refused. A cap per worker
+     on the processes it may hold would keep the others running. Not
+     designed: how the cap is set, and what a dispatch over it gets
+     (refused, or waits).
    - [x] **A dispatch made while the log is off is recorded nowhere**
      (found 2026-12-11). It ran, but was lost with no record if the
      server stopped before its completion committed, though the client
@@ -629,7 +648,8 @@ rest is deferred, each with why and what would start it.
   framework failure page, by outcome, in the metrics the server
   already emits. With every answer a 200, this is the only signal.
   Done 2026-12-11: `requests_by_failure`, `worker_completions_by_failure`
-  and `cron_runs_by_failure`, each by outcome (`CancelOutcome`:
+  (since 2026-12-17 `submitted_by_failure`) and `cron_runs_by_failure`,
+  each by outcome (`CancelOutcome`:
   nothing_applied, no_room, failed, no_log, violation,
   saved_not_shown), counted once per piece of work the server gives up
   on (`failure_count` in `server.zig`; `src/trace_event.zig` says why
@@ -675,7 +695,8 @@ rest is deferred, each with why and what would start it.
   a decision rejected twice, `decision-wal-dispatch-crash.md`, "Why
   not a SQLite table?"; the owner agreed on 2026-12-11 to reopen it
   after the MVP, measured first). A row per waiting dispatch, inserted
-  in the handle's transaction and deleted in the completion's, makes a
+  in the handle's transaction and deleted in the transaction of the
+  operation the worker's run submits, makes a
   dispatch exactly as durable as its order. It would remove the
   marker, the lineage check of the log, setting a tail aside and the
   rebuild of the pending index from the log; the log stays as a record.
@@ -690,14 +711,16 @@ rest is deferred, each with why and what would start it.
   never reused, the framework's own prepared statements outside
   `writes_max`. Once it exists, a log that is off no longer needs to
   refuse dispatches.
-- [ ] **A worker past its time limit keeps running** (see "Worker
+- [x] **A worker past its time limit keeps running** (see "Worker
   system" above: the abort signal). A late result cannot be taken for
   a current one (request ids are never reused and are checked), but
   the sidecar's check and its write are not one step, so a late result
   can overwrite a reused place's fresh one, which then ends dead: lost
   work, not a wrong result. Fix: kill the process, as a request's
-  timeout does. Until then the records say that the outcome after a
-  timeout means no result arrived in time.
+  timeout does. Done (2026-12-17): the run ends `no_answer` at its
+  deadline, its slot is `stopping` and given to no other run, the
+  process aborts `ctx.signal`, and after `worker_stop_grace_ms` the
+  server kills it.
 - [ ] **A real TypeScript parser for the scanner** (the chat). Text
   matching misread handlers several times this month. The worst case
   is bounded: a mutation misread as a read is refused at run time when
@@ -1444,8 +1467,11 @@ Reported by the same checks and not yet looked at again:
   `packages/ts/test/shm_poll_test.ts`.
 - `tiger-web schema reset` leaves the log and SQLite's `-wal` and
   `-shm` beside the new database, and the next start is refused.
-- A worker past its deadline that then queries the database waits,
-  keeping a sidecar core busy, until its slot is given to another.
+- ~~A worker past its deadline that then queries the database waits,
+  keeping a sidecar core busy, until its slot is given to another.~~
+  Done (2026-12-17): its slot is `stopping` and given to no other run;
+  its process aborts `ctx.signal` and is killed after
+  `worker_stop_grace_ms`.
 - None of the commits since 2026-05-31 has been pushed, so CI has run
   on none of them; that day's run failed.
 
@@ -1489,6 +1515,9 @@ Found 2026-12-10, with the failure page (da17a4c,
 - [x] **A worker completion whose answer is refused was delivered three
   times** (read). Done: it is dead at once, not delivered again, to the
   same process or to one replacing it (`docs/plans/limits.md`, (c)).
+  Since 2026-12-17 there are no completions: a named operation that
+  does not commit is followed by the failure operation, and a failure
+  operation that does not commit ends the dispatch dead.
 - [ ] **Four refusals the SDK does not make at the call** (read), so
   they fail their request and keep the sidecar instead of closing it:
   a dispatch naming no worker (`worker.<name>` takes any name at run
@@ -1819,7 +1848,7 @@ three time horizons, three output formats:
 **What each metric covers:**
 - `requests_by_operation` (count): which operations are hot
 - `requests_by_status` (count): the statuses handlers returned
-- `requests_by_failure`, `worker_completions_by_failure`,
+- `requests_by_failure`, `submitted_by_failure`,
   `cron_runs_by_failure` (count, by `outcome`): what the server gave
   up on, and how: every answer is a 200, so these are where failures
   show (`metric: requests_by_failure outcome=violation value=3`)

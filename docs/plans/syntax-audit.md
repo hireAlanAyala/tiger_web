@@ -34,7 +34,8 @@ application.
    **Reviewed 2026-12-16.**
 10. Workers: `// [worker]`, `// timeout`, `worker.name(id, body)`, the
     completion and `ctx.outcome`.
-    **Reviewed 2026-12-16.**
+    **Reviewed 2026-12-16. Built 2026-12-17** (the named operation,
+    `// failed`, worker processes; protocol 16).
 11. Crons: `// [cron]`, `// every`.
     **Reviewed 2026-12-16.**
 12. Live pages: `// live`.
@@ -344,6 +345,12 @@ stays the request's own). The id is not repeated inside it.
 - Corrections to what this session said during the review: a route that
   returns nothing is read as a refusal, not as accepting; a request's
   id is not written into the log entry.
+- `body` to `data` ("The record a route passes on"): every phase still
+  reads `ctx.body` (and `msg.body`). A worker's own `ctx` came first: it
+  has `ctx.data` since the worker change of 2026-12-17, built as
+  recommended and not ruled (`worker-operations.md`, "Decided in
+  building, not ruled"), while the operations a worker names and its
+  failure operation read `ctx.body` until this rename.
 
 ## 3. Prefetch
 
@@ -671,6 +678,15 @@ Open in it: how the failure operation is told "threw" or "did not
 answer" (a field such as `ctx.outcome` exists on no other ordinary
 operation); whether an operation named by a worker may also have an
 address.
+
+**Built 2026-12-17** (`worker-operations.md`, "What was built"): the
+worker is one function that names an ordinary operation with
+`operation.x(id, data)`; `// failed .operation` is required; the named
+operation enters at its prefetch with no route, no visitor, no user and
+no render, and may also have an address; one run names at most one
+operation and its end is submitted once; the failure operation is told
+`{ worker, ended, data }`. The questions this section left open are
+answered there and in piece 10.
 
 Ideas from that history worth keeping that are not in what is built:
 one way in for every source (a worker's result runs an ordinary
@@ -1488,25 +1504,60 @@ consistency as medium. It proposed no new syntax beyond the five.
 
 ### Owed
 
-- The build refuses a `// [worker]` with no `// timeout`;
-  `worker_timeout_default_ms` and its uses go.
-- The failure operation's data as `{ worker, ended, data }`, in the
-  SDK's types, the guide and `worker-operations.md` (rule 4).
-- Rule 6 of `worker-operations.md` confirmed, with a throw after the
-  call ending the run as a failure.
-- `ctx.signal` in the worker's `ctx` (`sidecar.ts`), aborted at the
+All eight were built by the worker change of 2026-12-17 (sidecar
+protocol 16), with `worker-operations.md`'s decisions 1 to 6. Where
+each is:
+
+- ~~The build refuses a `// [worker]` with no `// timeout`;
+  `worker_timeout_default_ms` and its uses go.~~ **Done.** The scanner's
+  walk refuses it ("has no timeout: say how long it may run"),
+  `worker_timeout_ms` returns the annotation's own, and
+  `worker_timeout_default_ms` is deleted from `protocol.zig`.
+- ~~The failure operation's data as `{ worker, ended, data }`, in the
+  SDK's types, the guide and `worker-operations.md` (rule 4).~~ **Done.**
+  `pending_dispatch.failure_body_build`; `WorkerFailure` and
+  `WorkerEnded` in `types.ts`; the guide's "The failure operation";
+  rule 4. `ended` has a third value, `"operation_failed"`, for a worker
+  that returned and whose named operation did not commit: built as
+  recommended, waiting on the owner's word (`worker-operations.md`,
+  "Decided in building, not ruled").
+- ~~Rule 6 of `worker-operations.md` confirmed, with a throw after the
+  call ending the run as a failure.~~ **Done.** `operation.ts`
+  (`RunScope.refused`, `runWorker`); rule 6 says it is confirmed.
+- ~~`ctx.signal` in the worker's `ctx` (`sidecar.ts`), aborted at the
   timeout; and a way for the server to end a run that ignores it,
   which today means ending the sidecar process the worker runs in.
   What that does to the other handlers in that process is to be
-  designed with it.
-- A worker's `db.query` holds to piece 3's rules; `operation[name]` is
-  refused by the build.
-- How a person's retry carries the key of the attempt it repeats, in
-  the example and in the guide's "Naming what the worker does".
-- `worker-operations.md` decisions 1 and 2 built: `worker_runs_max`
-  and its code go, one delivery of a completion.
-- The guide says what happens when worker slots are full, and that a
-  worker's reads are not one snapshot.
+  designed with it.~~ **Done.** Workers run in processes of their own,
+  one run per process and no request handler (`worker_host.ts`,
+  `supervisor.zig`, `--workers`); at the timeout the server withdraws
+  the slot, the process aborts `ctx.signal`, and after
+  `worker_stop_grace_ms` the server kills that process alone
+  (`worker_dispatch.stop`, `stop_overdue`). So no other handler is in
+  the process that is killed (`decision-worker-architecture.md`).
+- ~~A worker's `db.query` holds to piece 3's rules; `operation[name]` is
+  refused by the build.~~ **Done.** `worker_reads_check` (the SQL one
+  string literal) and `operation_uses_check` in
+  `annotation_body_checks.zig`; a second row fails a worker's
+  `db.query` in `worker_dispatch.zig`'s `query_run`, as it fails a
+  prefetch's.
+- ~~How a person's retry carries the key of the attempt it repeats, in
+  the example and in the guide's "Naming what the worker does".~~
+  **Done.** The example's `orders.charge_key` and `retry_payment.ts` (the
+  same key after `unknown`, a new one after `declined`); the guide's
+  "Naming what the worker does" says the key belongs to the attempt,
+  not the dispatch.
+- ~~`worker-operations.md` decisions 1 and 2 built: `worker_runs_max`
+  and its code go, one delivery of a completion.~~ **Done.** A restart
+  ends an unresolved dispatch `no_answer` (`recovered_end`); a process
+  that ends under a run ends it `no_answer`; `worker_runs_max`,
+  `run_again`, `worker_completion_deliveries_max` and the completion
+  are gone; a named operation is submitted once, then the failure
+  operation once, then the dispatch ends (`dead_dispatch`).
+- ~~The guide says what happens when worker slots are full, and that a
+  worker's reads are not one snapshot.~~ **Done.** The guide's "Worker
+  processes, and what waits when they are busy" and "A worker's
+  reads".
 
 ## 11. Crons
 

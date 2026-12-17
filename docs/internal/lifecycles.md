@@ -268,12 +268,6 @@ a re-render would run its writes again).
 
 ## Records this page overrules, until they are brought up to date
 
-- Worker retries (three runs after a process death):
-  `decision-worker-architecture.md`, `decision-worker-api.md` 7,
-  `docs/guide/workers.md`. Ruled out 2026-12-13.
-- The worker's own `[handle]` and `ctx.outcome`: `decision-worker-api.md`
-  6 and 7. Named operations and the failure operation take their
-  place.
 - Shared addresses and a route choosing the operation:
   `decision-annotation-routing.md`; `docs/guide/prefetch.md` on the id
   of all zeros and "the same queries on every request".

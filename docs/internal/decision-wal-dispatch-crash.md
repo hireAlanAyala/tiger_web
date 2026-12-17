@@ -1,6 +1,9 @@
 # Decision: WAL dispatch crash semantics
 
-**Status:** accepted 2026-04-09; facts corrected and decision reconfirmed
+**Status:** accepted 2026-04-09; brought up to date with the worker
+change on 2026-12-17 (four kinds of entry resolve a dispatch, and a
+start ends an unresolved dispatch instead of running its worker
+again); facts corrected and decision reconfirmed
 by the owner on 2026-12-04; a marker for worker transactions and a
 start that checks the log against it adopted on 2026-12-05 (the section
 "Decision: a marker for worker transactions" below, which changes what
@@ -37,10 +40,12 @@ in-memory pending index (`commit_execute_writes` in
   log for an order that rolled back. Before 2026-12-05 its worker ran
   at the next start, for a row that does not exist. Now the marker
   shows that the entry did not commit, and the start sets it aside:
-  the worker does not run. A completion caught the same way leaves its
-  dispatch pending, and the worker runs again.
-- Every dispatch in flight (at most `in_flight_workers_max`) runs again
-  after restart.
+  the worker does not run. An entry that resolves a dispatch, caught
+  the same way, leaves the dispatch unresolved.
+- Every dispatch unresolved at the restart (at most
+  `in_flight_workers_max`) is ended `no_answer` at the start, and its
+  failure operation runs. No worker runs again (`worker-operations.md`,
+  decision 1; until 2026-12-17 each ran again).
 
 **The machine dies** (power, kernel, VM host):
 
@@ -52,7 +57,10 @@ in-memory pending index (`commit_execute_writes` in
   before the machine failed, what it did outside stays done.
 - The order without its dispatch is reported at the next start
   (committed worker work the log does not hold) and cannot be rebuilt.
-- A lost completion entry means a finished worker runs again.
+- A lost entry that resolved a dispatch, whose writes the database
+  kept, means the dispatch is ended `no_answer` at the next start: its
+  failure operation runs after the operation that resolved it had
+  committed. (Until 2026-12-17: a finished worker ran again.)
 
 ## Decision: accept the gap
 
@@ -76,15 +84,18 @@ when the input log in `roadmap_v1.md` is designed, whichever comes
 first.
 
 **Why this is acceptable now:** a process crash, the common failure,
-loses nothing. Workers and completion handlers must already be
-idempotent, because a restart re-runs anything in flight.
+loses nothing. Failure operations must already write only when the
+row is still in the state the worker was dispatched for, because a
+restart ends anything in flight as a failure.
 
 ## What the developer must do
 
-- Make workers safe to run twice, and safe to run for a row that does
-  not exist.
-- Make completion handlers idempotent
-  (`WHERE payment_status != 'paid'`).
+- Make workers safe to run for a row that does not exist, and give the
+  service each attempt's idempotency key, which a person's retry
+  repeats (`docs/guide/workers.md`).
+- Make the operations a worker names, and its failure operation,
+  change nothing when the row is no longer in the state the worker was
+  dispatched for (`WHERE payment_status = 'charging'`).
 - Give stuck states a column that makes them findable, for example an
   order in `processing` with an old `updated_at`.
 
@@ -111,7 +122,7 @@ depended on whether that earlier one had finished.
 **No new dispatch while the log is off** (2026-12-11). A dispatch is
 recorded only in its handle's log entry. Made while the log is off it
 would be queued in memory and run, but if the server stopped before
-its completion committed it would be gone with no record, though the
+it was resolved it would be gone with no record, though the
 client had been told the request succeeded. So an operation whose
 handle dispatches at least one worker is refused whole while the
 server has no log, or its log is off (`dispatches_have_log` in
@@ -124,17 +135,19 @@ server has no log, or its log is off (`dispatches_have_log` in
   beside the check for room: when a sidecar's answer is parsed
   (`parse_combined_result_into_slot`), and after a Zig handle returns
   (`native_dispatches_refused`, whose transaction is rolled back);
-- a worker completion whose handler dispatches ends its dispatch dead
-  at once, as an answer refused as failed does: delivered again it
-  would be refused again until a restart. Its end is not recorded
-  either, so a dispatch the log holds runs again after the restart,
-  with its completion;
+- an operation a worker submitted (named or failure) whose handle
+  dispatches does not commit, as an answer refused as failed does: a
+  named operation is followed by the failure operation
+  (`operation_failed`), and a failure operation ends its dispatch
+  (`dead_dispatch`). That end is not recorded either, so a dispatch the
+  log holds is ended `no_answer` after the restart, and its failure
+  operation runs;
 - a cron's run that dispatches ends as a refusal for room
   (`cron.Outcome.no_room`): the server, not the cron, lacks what the
   run needs, so it is not counted a failure and does not back off.
 
-Reads, mutations that dispatch nothing, and completions that dispatch
-nothing go on as before: their writes are in the database, which is
+Reads, mutations that dispatch nothing, and submitted operations that
+dispatch nothing go on as before: their writes are in the database, which is
 the record of them. One dispatch can still run unrecorded: that of the
 entry whose own write failed and turned the log off. It was checked
 with the log working and its transaction commits.
@@ -149,10 +162,10 @@ What running without the log costs, until the next start:
 | | With the log | Without it |
 |---|---|---|
 | A request whose handler dispatches a worker | succeeds | **refused**, nothing applied: the failure page, asking again will not help. Only the request whose own entry failed to write dispatches |
-| A dispatch runs and its completion handler commits | yes | yes, for those made before the failure and the one whose write failed. A completion handler that dispatches is refused, and its dispatch ends dead |
-| A result is delivered to its handler again when the handler did not commit | yes | yes (it is kept in memory) |
-| A dispatch that is unfinished when the server stops runs after the restart | yes | **no**, for the one whose write failed: it was never recorded, and its row stays as its first handler left it. The next start says that worker work is missing |
-| A worker that finished does not run again after a restart | yes | **no**, for a dispatch that was logged before the failure: its end could not be recorded |
+| A dispatch runs and the operation it names commits | yes | yes, for those made before the failure and the one whose write failed. A submitted operation that dispatches is refused, and counts as not committed |
+| The failure operation runs when the named one did not commit | yes | yes (the run's end is kept in memory) |
+| A dispatch that is unfinished when the server stops ends `no_answer` at the restart, and its failure operation runs | yes | **no**, for the one whose write failed: it was never recorded, and its row stays as its first handler left it. The next start says that worker work is missing |
+| A dispatch that was resolved is not ended again after a restart | yes | **no**, for a dispatch that was logged before the failure: its end could not be recorded, so its failure operation runs after the restart with `no_answer` |
 | The log holds every committed write | yes | **no**: everything from the failure on is missing |
 
 The server says so when it happens (one warning with all of the above)
@@ -254,9 +267,10 @@ Worker execution agrees with committed transactions:
 
 1. A worker runs only for a dispatch whose transaction is in the
    database.
-2. A dispatch counts as finished only when its completion's
-   transaction is in the database (or the dispatch was given up:
-   `dead`).
+2. A dispatch counts as finished only when the transaction of the
+   operation that resolved it is in the database (entry kinds 1 and
+   4), or when it was resolved by an entry of no transaction: the run
+   named none (3), or neither operation committed (2).
 3. A committed worker transaction whose entry the log does not hold is
    reported at the next start, and at every start after it.
 4. A start on a database and a log that are not one history is
@@ -276,9 +290,10 @@ project's database:
   chained from the root, so every entry belongs to that lineage. No
   write per transaction.
 - **The marker**: the number and checksum of the last entry that
-  dispatched or completed a worker and whose transaction committed.
-  It is written inside that transaction and no other. A plain mutation
-  and a `dead` entry do not touch the database for it.
+  dispatched a worker or resolved a dispatch in its transaction (kinds
+  1 and 4) and whose transaction committed. It is written inside that
+  transaction and no other. A plain mutation and an entry of kind 2 or
+  3 do not touch the database for it.
 
 Nothing about what a worker is or was given is in SQLite. That stays
 in the log.
@@ -307,6 +322,14 @@ COMMIT that fails stops the process.
 | The file is not a log; or the database's row is not what the server wrote | Refuses |
 | The file is a log in another version's format | Refuses, and says both version numbers (`LogVersionUnsupported`) |
 | The copy of a tail cannot be written or synced | Refuses. The log still holds the tail |
+
+Then, once the log is read: every dispatch the kept log holds and no
+entry resolves is ended `no_answer`, with a failure record (cause
+`worker_server_restarted`), and its failure operation is submitted
+once the server runs (`recovered_end`). Its worker is not run, whether
+it had not started, was running, or had ended and the operation it
+named had not committed (`worker-operations.md`, decision 1, ruled
+2026-12-13). Until 2026-12-17 the start ran each such worker again.
 
 **Why the marker alone is not enough.** After a process dies between
 the log write and COMMIT, the marker says rightly that the entry did
@@ -365,7 +388,7 @@ holds.
 - **An effect outside can outlive its transaction.** A worker that
   charged the card, followed by a machine failure that took the
   order's row and the dispatch's entry, leaves a charge with no order.
-  Idempotency keeps a rerun from charging twice. It does not undo an
+  An idempotency key keeps a person's retry from charging twice. It does not undo an
   effect whose row is gone.
 - **Not every divergence after a restore is seen.** Two files of one
   lineage that went separate ways are refused when the log holds an
@@ -421,7 +444,8 @@ the syncs is fixed in code; what they are worth is the file system's.
 Through the real sidecar, as built: a scaffolded TypeScript project
 with a plain insert, an insert that dispatches a worker, the worker
 (it answers at once) and its completion handler, which updates the
-row. So a worker request is two transactions that each write the
+row (measured when a worker had a completion handler; since 2026-12-17
+the operation the worker names does that, in two trips). So a worker request is two transactions that each write the
 marker, plus the trips to the sidecar. 64 connections, 100,000
 requests, ReleaseSafe, ext4 on NVMe, one sidecar process, a machine
 with other load. Medians of five alternating runs against the commit
@@ -573,16 +597,23 @@ mutations, like the marker.
 ## What the framework guarantees
 
 1. If the WAL entry survives and its transaction is in the database,
-   the dispatch resolves: success, failure or dead.
-2. The pending index is rebuilt from the WAL at startup.
-3. A completion handler runs for every resolved dispatch.
-4. The scanner checks at build time that a completion handler names
-   each value of `ctx.outcome` (`"returned"`, `"failed"`, `"no_answer"`).
+   the dispatch resolves, by exactly one entry of one of four kinds:
+   the named operation committed (`completion`), the failure operation
+   committed (`completion_failure`), the run named none
+   (`run_named_none`), or neither operation committed
+   (`dead_dispatch`).
+2. The pending index is rebuilt from the WAL at startup, and what it
+   holds then is ended `no_answer`.
+3. A worker's function runs at most once for a dispatch, and at most
+   one operation submitted for it commits.
+4. The scanner checks at build time that every worker names its
+   failure operation (`// failed`) and its timeout.
 
-Guarantee 3 has one limit. The handler runs for a worker that answered,
-one that failed, and one that missed its deadline (`no_answer`).
-What ends a dispatch without its handler's writes is that handler
-itself: one whose answer or write is refused (at once: running it
-again would fail the same way), or one cut off before it answered in
-`worker_completion_deliveries_max` deliveries. The dispatch's end is
-written to the log as dead and a warning names it.
+Guarantee 1 has one limit. What ends a dispatch without any
+operation's writes is the failure operation itself not committing (its
+handle threw, its answer or a write was refused, its sidecar died): it
+is not submitted again. The dispatch's end is written to the log as
+`dead_dispatch`, with a failure record and an error that names it.
+Until 2026-12-17 a completion handler ran for every resolved dispatch,
+and one cut off before it answered was delivered again, up to
+`worker_completion_deliveries_max` times.

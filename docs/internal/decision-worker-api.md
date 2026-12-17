@@ -1,9 +1,14 @@
 # Decision: Worker API — what the handler author writes
 
-**Status:** accepted, 2026-12-04.
+**Status:** accepted, 2026-12-04. Sections 5, 6, 7, 9 and 10 revised
+on 2026-12-17 by the worker change (sidecar protocol 16), which builds
+the owner's rulings of 2026-12-13 (`docs/plans/worker-operations.md`)
+and 2026-12-16 (`docs/plans/syntax-audit.md`, piece 10): a worker is
+one function that names an ordinary operation, and the completion
+handler, `ctx.outcome` and the reruns are gone.
 **Scope:** the user-facing worker API and the wire fields it needs. The
-server-side mechanism (WAL as queue, separate SHM region, deadlines) is
-in `decision-worker-architecture.md` and is unchanged.
+server-side mechanism (WAL as queue, separate SHM region, deadlines,
+worker processes) is in `decision-worker-architecture.md`.
 **Driver:** the server half of workers was built without the SDK half
 ever being specified. `decision-multi-language-sidecar.md` has no worker
 section, so the TS runtime grew a `worker` proxy no handler can reach, a
@@ -19,35 +24,29 @@ not from taste. Where an earlier doc disagrees, this one wins.
 ## The shape
 
 ```ts
-import { worker } from "tigerweb-node";
+import { operation, worker } from "tigerweb-node";
 
 // [handle] .create_order
 export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute("INSERT INTO orders ...", ctx.id, total);
-  worker.charge_payment(ctx.id, { amount: total });
+  worker.charge_payment(ctx.id, { amount: total, key: ctx.id });
   return "ok";
 }
 
 // [worker] .charge_payment
+// timeout 30s
+// failed .payment_failed
 export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
-  const order = await db.query("SELECT total_cents FROM orders WHERE id = ?", ctx.id);
-  const charge = await stripe.charge(order.total_cents);   // external IO allowed here
-  return { charge_id: charge.id };
+  const charge = await provider.charge(ctx.data.amount, { key: ctx.data.key, signal: ctx.signal });
+  if (charge.status === "succeeded") operation.payment_charged(ctx.id, { charge_id: charge.id });
+  else operation.payment_declined(ctx.id, { reason: charge.reason });
 }
 
-// [handle] .charge_payment
-export function handle(ctx: CompletionContext, db: WriteDb): string {
-  switch (ctx.outcome) {
-    case "returned":
-      db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ? WHERE id = ?",
-        ctx.body.charge_id, ctx.id);
-      return "ok";
-    case "failed":
-    case "no_answer":
-      db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?", ctx.id);
-      return "failed";
-  }
-}
+// [prefetch] .payment_charged       an ordinary operation
+// [handle] .payment_charged
+
+// [prefetch] .payment_failed        an ordinary operation, given
+// [handle] .payment_failed          { worker, ended, data }
 ```
 
 ## 1. Dispatch is `worker.<name>(id, body)` and returns nothing
@@ -161,168 +160,185 @@ CALL, and moves with it when the wire format is unified.
   design time, and the current encoder has no tag for an object, so it
   writes the body as null.
 - **Right primitive.** The server needs the id as a `u128` to build the
-  completion message. With a fixed layout that is a 16-byte read.
+  failure operation's message. With a fixed layout that is a 16-byte
+  read.
 
-## 5. The completion's `ctx.id` is the id that was dispatched
+## 5. The failure operation's `id` is the id that was dispatched
 
-Not a field picked out of the worker's return value. The `// id field`
-directive on `[worker]` is deleted.
+Not a field picked out of anything the worker gave. The `// id field`
+directive on `[worker]` is deleted. A named operation's id is the one
+the worker passes to `operation.x(id, data)`, usually `ctx.id`.
 
-- **Safety.** A failed or timed-out worker has no return value, so an id
-  taken from the result does not exist on the path that most needs it:
+- **Safety.** A failed or timed-out worker gives nothing, so an id
+  taken from its answer does not exist on the path that most needs it:
   marking the order failed.
 - **Right primitive.** The framework already holds the id in the WAL
-  dispatch record. Asking the worker to hand it back is a round trip for
-  data we already have.
+  dispatch record. Asking the worker to hand it back is a round trip
+  for data we already have.
 
-## 6. The handler is told how the worker ended: `ctx.outcome`
+Until 2026-12-17 this section said the same of the completion handler's
+`ctx.id`, whatever the outcome.
 
-Completions get their own CALL function instead of reusing
-`handle_render` with a flag:
+## 6. The worker names its operation: `operation.x(id, data)`
+
+Reversed on 2026-12-17. Until then a worker returned a value and its
+own `[handle]`, the completion handler, was told how the worker ended
+(`ctx.outcome`, `"returned"`, `"failed"` or `"no_answer"`) through a
+`worker_completion` CALL. The owner, on seeing that it was not what
+was designed in March 2026: "a major problem and a miss." The note of
+2026-03-19: "The worker decides then which operation to trigger based
+on the data."
+
+A worker is one `async` function and nothing else. It names the
+operation that takes its result with a call its code chooses:
+
+```ts
+operation.payment_charged(ctx.id, { charge_id: charge.id });
+```
+
+- **The call is a record.** It returns nothing. The SDK keeps it in
+  the run's scope and writes it into the worker's RESULT when the
+  function has returned; the server submits it once. A call that took
+  effect at its line would take effect again on any second run.
+- **One call per run** (piece 10, ruling 3). A second call fails the
+  run even if the worker catches what it throws, and so does a throw
+  after the call: the recorded call is dropped. A run has one outcome.
+- **A worker returns nothing.** A returned value other than
+  `undefined` fails the run, so that a worker written for the old
+  shape fails loudly and not silently (decided in building; the owner
+  may reverse it).
+- **The named operation is ordinary.** It enters at its prefetch with
+  the id and data given, then its handle, in two trips to a request
+  sidecar (`submitted_prefetch`, then `handle_render` with no route
+  section). No route, no visitor, no user, no render
+  (`worker-operations.md`, decisions 4 and 5). It may have an address
+  of its own.
+- **The build checks the names** (`operation_uses_check` in
+  `annotation_body_checks.zig`, `worker_targets_check` in the scanner):
+  `operation` may appear in a handler file only as the SDK import and
+  as `operation.<name>(` in the body of a `[worker]`'s function. A
+  target exists, is not a worker or a cron, is not `// live`, has a
+  `[handle]` with a function, and is no worker's failure operation
+  ("to fail, throw"). The server checks again that the RESULT's
+  operation is one this worker's source names (`App.worker_names`); a
+  RESULT that fails is the run's failure, cause `answer_violation`.
+
+How the TypeScript SDK binds the call to its run is the adapter's
+(decision 3 of `worker-operations.md`, ruled by the owner: a global,
+not a parameter). It is imported as `worker` is (`import { operation }
+from "tigerweb-node"`), and found through one `AsyncLocalStorage` scope
+per run (`packages/ts/src/operation.ts`). A call outside a running
+worker, or after its run has ended, throws. Because a worker process
+runs one run at a time (`decision-worker-architecture.md`), the scope
+of another live run cannot be reached by mistake.
+
+The wire (protocol 16): a worker's RESULT is `[flag: 0][operation:
+u16 BE]`, then nothing for a run that named none, or `[id: 16 LE][data:
+JSON]` for a named one; a failure is `[flag: 1][text]` as before
+(`protocol.parse_worker_result`). The `worker_completion` CALL and
+function index 6 went; index 6 is `submitted_prefetch`.
+
+- **Explicit.** One kind of operation changes state, whoever starts it,
+  and the worker's code says which.
+- **Safety.** The operation that takes the result prefetches the rows
+  as they are now, not as they were when the worker was dispatched.
+
+## 7. A failed run runs the failure operation; no failure means nothing happened
+
+Reversed on 2026-12-17 with section 6. Every `[worker]` says
+`// failed .operation`, and the build refuses one without it (the
+owner: "all workers must handle failure and also all failures must
+communicate back"). Several workers may name the same one. The server
+submits it, with the id that was dispatched and the body:
 
 ```
-worker_completion args := [now_ms: u64 BE][visitor: 16 = 0][user: 16 = 0]
-                          [operation: u16 BE][id: 16 bytes LE]
-                          [outcome: u8][body_len: u16 BE][body]
-outcome := 0 returned | 1 failed | 2 no_answer
+{ "worker": "<name>", "ended": "<how>", "data": <what was dispatched> }
 ```
 
-`now_ms` is the completion's own operation time, which begins every
-CALL's args since protocol version 10 (e6f3cb0, 2026-12-10). Since
-version 11 a visitor and a user follow it, both zero for a completion,
-which no browser asked for, and since version 13 the completion's own
-random seed (`protocol.operation_context_size`,
-`build_worker_completion_frame` in `src/framework/sidecar_dispatch.zig`).
-
-The RESULT is identical to the `handle_render` RESULT, so the server
-parses both with the same code.
-
-The SDK gives the byte to the handler as `ctx.outcome`, a string with
-the names of `protocol.WorkerOutcome`:
-
-| `ctx.outcome` | What the server saw |
+| `ended` | What the server saw |
 |---|---|
-| `"returned"` | The worker returned, and the result fit (`worker_result_max`). `ctx.body` is the result |
-| `"failed"` | The worker threw (its RESULT's failure flag); or returned more than `worker_result_max`; or asked one query more than `worker_queries_max` (`worker_dispatch.zig`, `handle_result`, `handle_query`) |
-| `"no_answer"` | No answer by the worker's timeout (`expire_past_deadline`), or its process ended during the last of its `worker_runs_max` runs (`end_dead`, from `server_workers.zig`). A RESULT the server cannot read is ignored, so it too ends here, at the timeout |
+| `"threw"` | The RESULT's failure flag: the worker threw, broke a rule of `operation`, or passed a limit (`worker_queries_max`); or a RESULT the server cannot take (`answer_violation`) |
+| `"no_answer"` | No answer by the worker's timeout (`expire_past_deadline`); its process ended while it ran; or the dispatch was found unresolved in the log at start (`recovered_end`, cause `worker_server_restarted`) |
+| `"operation_failed"` | The worker named an operation, and that operation did not commit |
 
-`ctx.body` is a getter. It returns the result when the outcome is
-`"returned"`, and throws otherwise, naming the operation and the
-outcome: the handler fails, its completion is refused with nothing
-written, and the dispatch is dead (a completion handler that answered
-and was refused is not delivered again: "What does not change"). The CALL carries
-no body for the other two, and the SDK refuses one that does. The
-worker's error text goes to the server log, not to the handler.
+`"operation_failed"` is the one value not in the ruling of 2026-12-16,
+which lists `"threw"` and `"no_answer"`. Built as recommended, because
+neither word is true of a worker that returned, and the failure
+operation must know that the outside effect happened and only its
+recording failed. It waits on the owner's word; refused, the value
+goes and that case is told `"threw"` (`protocol.WorkerEnded`, the
+type in `types.ts`, a row of the guide).
 
-The build checks that a worker's `[handle]` tests all three values as
-string literals of its code (`worker_outcome_check` in
-`annotation_body_checks.zig`): a value counts where it is tested, `case
-"x":` or a comparison with `===`, `==`, `!==` or `!=` (the literal on
-either side), and nowhere else. A status returned as `"failed"` is not
-a test of the outcome `"failed"`, and the error says so. It refuses a
-handler that reads `worker_failed`, the boolean this replaced, and
-says what replaced it. It checks that each outcome is tested, not what
-the handler does for it.
+If the failure operation does not commit either, the dispatch is
+resolved by a log entry of its own (`dead_dispatch`), a failure record
+and an error in the log, and nothing more runs
+(`worker-operations.md`, decision 2).
 
-The names are the same in the Zig enum, on the wire and in the SDK.
-Renaming the enum's values (from `success`, `failure`, `dead`) did not
-change the bytes, so the protocol version did not change.
+What the failure operation may conclude:
 
-Until 2026-12-12 the handler was given `ctx.worker_failed`, a boolean,
-and `ctx.body` was `{}` when it was true. Two things were wrong with
-that:
-
-- **It hid whether the worker ran out of time.** A worker that threw
-  has given its answer. One that did not answer may still be running,
-  and what it does (a charge, an email) may land after its handler has
-  run. A handler that must not assume the work is undone has to know
-  which happened; the boolean made both one value.
-- **An empty body let a handler write an empty value.** A handler that
-  forgot the flag, or read `ctx.body.charge_id` on the wrong branch,
-  wrote `undefined` into a row and committed. Now that read throws, and
-  nothing is written.
-
-- **Explicit.** A completion is not a request: it has an outcome and no
-  prefetched rows. Giving it its own function means neither side can
-  mistake one for the other, and the hot request path's frame does not
-  change. Three names for three cases, not a flag for two of them.
-- **Safety.** A failed worker's error text is not sent as the body, so
-  there is nothing to misparse; and a body that does not exist cannot
-  be read as if it did.
-
-## 7. Every outcome runs the completion handler; neither failure means nothing happened
-
-A worker that throws, that misses its deadline, and one whose process
-ended on every run, all run the completion handler, with `"failed"` or
-`"no_answer"`. `decision-wal-dispatch-crash.md` promises that a
-completion handler runs for every resolved dispatch; before this
-decision the deadline path wrote a log entry and stopped, so an order
-stayed `processing` for ever.
-
-What the handler may conclude from each:
-
-- **Neither `"failed"` nor `"no_answer"` means nothing happened
-  outside.** A worker that threw may have thrown after the provider
-  took the money.
-- **After `"no_answer"` the worker may still be running.** It is not
-  stopped: JavaScript cannot interrupt a function that is running
-  (`expire_past_deadline` in `worker_dispatch.zig` only ends the
-  server's wait; the SDK refuses what the worker sends afterwards,
-  `sidecar.ts`).
-  Its effect may land after the handler has run.
-- **A worker can run more than once,** and so can its handler: a
-  dispatch in flight when the server restarts runs again, a worker
-  whose process ended is run on the next one, and a completion cut off
-  before it committed is delivered again (`What does not change`,
-  below).
-- **A second completion can follow a machine failure.** The log is not
-  synced: a machine failure can lose a completion's log entry whose
-  writes the database kept, and the worker then runs again and its
-  handler is told again (`decision-wal-dispatch-crash.md`, "A lost
-  completion entry means a finished worker runs again").
+- **No value of `ended` means nothing happened outside.** A worker that
+  threw may have thrown after the provider took the money; one that
+  did not answer may have been cut off after it.
+- **A worker runs at most once for a dispatch.** No restart, no process
+  death and no failed operation runs it again
+  (`worker-operations.md`, decision 1). A late answer is never read: at
+  its timeout its slot stops naming its process, `ctx.signal` is
+  aborted, and the process is killed after a grace period if the
+  function has not settled (`decision-worker-architecture.md`).
+- **The failure operation can follow a named one that committed.** The
+  log is not synced: a machine failure can lose the entry that
+  resolved a dispatch while the database kept its writes, and the next
+  start then ends the dispatch `"no_answer"`
+  (`decision-wal-dispatch-crash.md`). So a failure operation writes
+  only when the row is still in the state the worker was dispatched
+  for.
 
 The guide says each of these (`docs/guide/workers.md`). The example's
-`charge_payment` marks an order it cannot know about `unknown`, and
+`payment_failed` marks an order it cannot know about `unknown`, and
 only one still `charging`.
 
 - **Safety.** "All errors must be handled." The build forces every
-  completion handler to name each outcome, and the SDK makes the body
-  of a worker that did not return unreadable.
+  worker to name the operation that handles its failure, and the
+  failure operation is told which worker failed and how.
 
 ## 8. A dispatch is identified by (WAL op, index)
 
 All dispatches from one handle share one WAL entry, so the op alone
-cannot tell them apart. The pending index and the completion entry both
-carry the index.
+cannot tell them apart. The pending index and the entry that resolves
+the dispatch both carry the index.
 
 - **Safety.** Today the pending index keys on op and rejects the second
   dispatch as a duplicate, with only a log line.
 - This is the one on-disk format change in the plan. It is taken now,
   before the first release, because the WAL has no users to migrate.
 
-## 9. The worker's result stays until its completion commits
+## 9. A run's end is kept until the operation submitted for it commits
 
-The server keeps the worker's result until the completion handler's
-writes are committed. If the sidecar dies in between, the completion is
-delivered again, up to `worker_completion_deliveries_max` (3) times. A
-completion handler that answers and is refused (it threw, or its answer
-is over a limit) is not: its dispatch is dead at once (2026-12-10).
+The server keeps what a run ended with (the named operation, its id
+and data, or how it failed) in the dispatch's place in the pending
+index until the operation submitted for it commits, which resolves the
+dispatch in the same transaction. Each operation is submitted once: a
+named operation that does not commit is followed by the failure
+operation (`"operation_failed"`), and a failure operation that does not
+commit ends the dispatch. Nothing is delivered twice.
 
-- **Safety.** Today the result is released when the completion CALL is
-  sent. If that CALL is lost, the dispatch is stuck until restart, and
-  on restart the worker runs a second time.
-- Completion handlers must still be idempotent
-  (`WHERE payment_status != 'paid'`): a crash between the commit and the
-  WAL flush replays the dispatch.
+Until 2026-12-17 a completion cut off before its commit was delivered
+again, up to `worker_completion_deliveries_max` (3) times; that number
+is gone with the rule against automatic retries.
 
-## 10. Completion handlers may dispatch
+- **Bounded.** At most two operations are submitted for a dispatch, and
+  at most one commits.
 
-A completion's dispatches are written to the WAL in its completion
-entry, like any handle's.
+## 10. Named and failure operations may dispatch
+
+They are ordinary operations: a submitted operation's dispatches are
+written to the WAL in the entry that resolves its own dispatch, like
+any handle's. `dispatches_have_room` counts the dispatch it resolves
+as leaving.
 
 - **Bounded fan-out, unbounded chains.** Four dispatches per handle
-  covers fan-out; anything longer is a chain (`charge_payment` completes,
-  then dispatches `send_order_email`).
+  covers fan-out; anything longer is a chain (`payment_charged`
+  dispatches `send_order_email`).
 
 ## 11. A Zig `handle` dispatches with the same call
 
@@ -361,22 +377,22 @@ sidecar, by the same code from the log onwards:
   throws in the handler, which reaches the server as the sidecar's
   failure flag and is answered as the native refusal is: nothing was
   changed, trying again will not help (`docs/plans/limits.md`, (a)).)
-- The same recovery: a restart reads the dispatch back from the log,
-  and a server that died at the COMMIT does not run its worker.
+- The same recovery: a restart reads the dispatch back from the log
+  and ends it `"no_answer"`, and a server that died at the COMMIT runs
+  nothing for it.
 
 The build reads the call off the source in either language: it must be
 in the body of a `[handle]`, name a `[worker]`, and it makes the
 operation one that writes.
 
-Two things stay the sidecar's. The worker function itself runs there
-(it is where external IO is allowed), so a project that dispatches
-needs a sidecar to be served. And a worker's completion handler runs
-only there: the server sends every completion to a sidecar
-(`server.zig`, the worker poll that starts a completion), so a
-completion handler cannot be written in Zig today. Running one
-natively needs the server to run it as it runs a native handle, and an
-API for what it is given (the outcome, and the worker's JSON result as
-a Zig value): not built, and the API is the owner's to decide
+Two things stay the sidecar's. The worker function itself runs there,
+in a worker process (it is where external IO is allowed), so a project
+that dispatches needs a sidecar to be served. And the operation a run
+names, or its failure operation, is sent to a request sidecar: the
+server submits it with `submitted_prefetch` (`server_workers.zig`,
+`submitted_start`), so an operation a worker submits cannot have a Zig
+handler today. Running one natively needs the server to run its
+prefetch and handle as it runs a native handle's: not built
 (`docs/plans/todo.md`).
 
 Proved by: `zig build test-sidecar`, the "native worker" tests, in
@@ -388,20 +404,17 @@ dispatch comes from the sidecar.
 
 ## What does not change
 
-- A worker operation is `[worker]` + `[handle]`, with no `[route]`
-  and no `[prefetch]` (decided 2026-04-09: the worker queries what it
-  needs; a prefetch after it adds no determinism) and no `[render]`
-  (2026-12-11). A completion has no browser and no connection to send
-  a page on: a page that shows what a completion wrote is updated
-  because the completion's writes committed, a live page that read the
-  table being sent again (`decision-live-updates.md`). The render was
-  required until then and nothing ran it. Now the build refuses one
-  (`phases_check` in `annotation_binding.zig`), the sidecar refuses at
-  load a phases table that gives a worker one (`registryCheck` in
-  `dispatch.ts`), as both do for a cron, and the server takes a page in
-  a completion's or a cron's answer as a protocol violation
-  (`page_refused` in `server.zig`), as it takes a session change from
-  them.
+- A worker has no `[route]`, no `[prefetch]` (decided 2026-04-09: the
+  worker queries what it needs; a prefetch before it adds no
+  determinism) and no `[render]` (2026-12-11), and since 2026-12-17 no
+  `[handle]`: its result is an ordinary operation, which has its own
+  prefetch. The build refuses each (`phase_need` in
+  `annotation_binding.zig`), and the sidecar refuses at load a phases
+  table that gives a worker one (`registryCheck` in `dispatch.ts`). A
+  submitted operation has no browser: the server takes a page in its
+  answer as a protocol violation, as it takes one in a cron's, and a
+  page that shows what it wrote is updated because its writes
+  committed (`decision-live-updates.md`).
 - The handler author's steps are the same in Zig and TypeScript
   (section 11).
 - No fire-and-forget workers (owner, 2026-04-09).
@@ -412,14 +425,11 @@ dispatch comes from the sidecar.
   separate IO, CPU or memory pools: nothing in the workload asks for
   them, and each pool is another bound to size and another state space
   to fuzz.
-- Returned, failed, or no answer. Two kinds of failure are tried again,
-  both machinery's, never the application's: a worker whose sidecar
-  process ends before it answers is run again on another process, up
-  to `worker_runs_max` (3) runs in all, then `no_answer`; a completion cut off
-  before its commit (its process gone, no answer in time, no room) is
-  delivered again, up to `worker_completion_deliveries_max` (3), then
-  dead (`src/framework/constants.zig`). A worker that answered or ran
-  out of time (threw, returned too much, ran past its deadline) is not
-  run again, and a
-  completion handler that answered and was refused is dead at once
-  (2026-12-10, e12220b). Changed from "no retries".
+- No automatic retries. Until 2026-12-17 two kinds of failure were
+  tried again, both machinery's: a worker whose sidecar process ended
+  before it answered was run again, up to `worker_runs_max` (3) runs,
+  and a completion cut off before its commit was delivered again, up
+  to `worker_completion_deliveries_max` (3). The owner, 2026-12-13: "We
+  will remove the automatic retries." Both numbers are gone; a process
+  that ends under a run ends it `"no_answer"`, and a retry is a
+  person's, a new request and a new dispatch.
