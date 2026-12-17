@@ -23,10 +23,10 @@ pub const Marker = struct {
         return true;
     }
 
-    pub fn log_marker_advance(marker: *Marker, op: u64, checksum: u128) bool {
+    pub fn log_marker_advance(marker: *Marker, op: u64, op_checksum: u128) bool {
         assert(op > marker.op);
         marker.op = op;
-        marker.checksum = checksum;
+        marker.checksum = op_checksum;
         return true;
     }
 

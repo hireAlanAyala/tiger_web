@@ -649,7 +649,7 @@ test "worker reads: db is only called, so every read is one the build sees" {
         &report,
     ));
 
-    const not_a_call = "error: src/charge.ts:3: [worker] .charge " ++
+    const db_not_a_call = "error: src/charge.ts:3: [worker] .charge " ++
         comptime worker_read_message(error.DbNotACall) ++ "\n";
     for ([_][]const u8{
         "{ const read = db.query; await read(sql); }",
@@ -663,7 +663,7 @@ test "worker reads: db is only called, so every read is one the build sees" {
         "{ log(`${db.query}`); }",
     }) |body| {
         try std.testing.expectEqual(@as(u32, 1), try test_reads(body, &report));
-        try std.testing.expectEqualStrings(not_a_call, report.items);
+        try std.testing.expectEqualStrings(db_not_a_call, report.items);
     }
 }
 
