@@ -13,6 +13,12 @@
 //!     marks prove a log site was reached; a failure's reference
 //!     (`failure_record.zig`) has to be shown to be the value the line
 //!     printed, which the format string alone does not say.
+//!   - An error a test expects: `log.mark.err` whose mark is active and
+//!     matches is logged at `warn`. The test runner fails a test that
+//!     logs an error; an error the code must log on a path a test drives
+//!     on purpose (a dispatch dead, `server_workers.zig`) is the test's
+//!     to assert, by its mark (`expect_hit`), not the runner's to fail.
+//!     An error no mark expects still fails the test.
 //!   - `enabled` predicate adds an `enable_marks` opt-in for executables
 //!     (line 16-20 below). TB's marks are gated only on `builtin.is_test`
 //!     because TB's only mark consumers are unit tests. Tiger-web also runs
@@ -94,23 +100,28 @@ pub fn check(name: []const u8) Mark {
 pub fn wrap_log(comptime base: type) type {
     return struct {
         pub const mark = if (enabled) struct {
+            /// An error the active mark expects is the test's
+            /// assertion, not a failure of it: logged at `warn` (ours).
             pub fn err(comptime fmt: []const u8, args: anytype) void {
-                record(fmt, args);
-                base.err(fmt, args);
+                if (record(fmt, args)) {
+                    base.warn(fmt, args);
+                } else {
+                    base.err(fmt, args);
+                }
             }
 
             pub fn warn(comptime fmt: []const u8, args: anytype) void {
-                record(fmt, args);
+                _ = record(fmt, args);
                 base.warn(fmt, args);
             }
 
             pub fn info(comptime fmt: []const u8, args: anytype) void {
-                record(fmt, args);
+                _ = record(fmt, args);
                 base.info(fmt, args);
             }
 
             pub fn debug(comptime fmt: []const u8, args: anytype) void {
-                record(fmt, args);
+                _ = record(fmt, args);
                 base.debug(fmt, args);
             }
         } else base;
@@ -122,16 +133,16 @@ pub fn wrap_log(comptime base: type) type {
     };
 }
 
-fn record(comptime fmt: []const u8, args: anytype) void {
+/// Whether the line hits the active mark.
+fn record(comptime fmt: []const u8, args: anytype) bool {
     comptime assert(enabled);
-    if (global_state.mark_name) |mark_active| {
-        if (std.mem.indexOf(u8, fmt, mark_active) != null) {
-            global_state.mark_hit_count += 1;
-            const buffer = &global_state.message_buffer;
-            const line = std.fmt.bufPrint(buffer, fmt, args) catch buffer;
-            global_state.message_len = @intCast(line.len);
-        }
-    }
+    const mark_active = global_state.mark_name orelse return false;
+    if (std.mem.indexOf(u8, fmt, mark_active) == null) return false;
+    global_state.mark_hit_count += 1;
+    const buffer = &global_state.message_buffer;
+    const line = std.fmt.bufPrint(buffer, fmt, args) catch buffer;
+    global_state.message_len = @intCast(line.len);
+    return true;
 }
 
 test "mark hit" {
@@ -141,6 +152,16 @@ test "mark hit" {
     try std.testing.expectEqualStrings("", mark.message());
     log.mark.warn("something happened fd={d}", .{42});
     try std.testing.expectEqualStrings("something happened fd=42", mark.message());
+    try mark.expect_hit();
+}
+
+test "mark: an error the mark expects is the test's, not the runner's" {
+    const log = wrap_log(std.log.scoped(.test_marks));
+
+    // Logged as an error, this would fail the test.
+    const mark = check("dispatch dead");
+    log.mark.err("dispatch dead: op={d}", .{7});
+    try std.testing.expectEqualStrings("dispatch dead: op=7", mark.message());
     try mark.expect_hit();
 }
 

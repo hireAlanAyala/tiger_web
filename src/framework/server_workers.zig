@@ -959,12 +959,11 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 .failed => {
                     assert(slot.sidecar.worker_failure);
                     assert(slot.sidecar.operation == App.worker_failure(worker));
-                    // An error by its meaning (a failure operation that
-                    // did not commit is a dispatch nothing handled), a
-                    // warning by its level: the test runner fails a
-                    // test that logs an error, and the simulation makes
-                    // this happen on purpose.
-                    log.mark.warn("ref={x:0>32}: dispatch dead: worker .{s} (dispatch op={d} " ++
+                    // An error: a dispatch nothing handled. Its worker
+                    // may have done its work, and nothing recorded it.
+                    // A test that makes this happen expects it by its
+                    // mark (`marks.zig`).
+                    log.mark.err("ref={x:0>32}: dispatch dead: worker .{s} (dispatch op={d} " ++
                         "index={d}) ended {s}, and its failure operation .{s} did not " ++
                         "commit. Nothing more is submitted for it", .{
                         slot.reference,

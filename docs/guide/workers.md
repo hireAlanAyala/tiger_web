@@ -207,7 +207,8 @@ project with a worker must allow that much: set `body_max` in
 ### When the failure operation fails too
 
 If the failure operation does not commit either, the server stops
-there: it writes an error to its log and a failure record, and the
+there: it writes an error to its log (a line with `dispatch dead`,
+naming the worker and the dispatch) and a failure record, and the
 dispatch is done. Nothing more runs. The row stays as the last
 operation that committed left it (`'charging'`), which is why that
 first write is worth making, and why a row in such a state should be
